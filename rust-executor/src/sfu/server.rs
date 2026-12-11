@@ -56,6 +56,9 @@ pub struct TrackOrigin {
 pub struct SfuPeer {
     pub id: ParticipantId,
     pub room_id: RoomId,
+    /// The public instance of that room ([`super::room::SfuRoom`]), which
+    /// the session's data messages carry. `None` for a pipe.
+    pub room_instance: Option<String>,
     pub agent_did: String,
     pub rtc: Rtc,
     /// Maps incoming Mid (media the peer sends us) to MediaKind
@@ -307,6 +310,7 @@ impl SfuPeer {
         Self {
             id,
             room_id,
+            room_instance: None,
             agent_did,
             rtc,
             tracks_in: HashMap::new(),
@@ -1727,6 +1731,7 @@ impl SfuServer {
                             origin_did.clone(),
                             participant_id.to_string(),
                             origin_room.clone(),
+                            room_instance_of(&peers, &origin_room, &participant_id),
                             channel_label.clone(),
                             binary,
                             &data,
@@ -1808,9 +1813,9 @@ impl SfuServer {
             // track, so this is what seeds it with the room's existing origins.
             let mut pipes_usable: Vec<ParticipantId> = Vec::new();
             let mut keyframe_requests: Vec<(ParticipantId, KeyframeRequest)> = Vec::new();
-            // Data channel messages, published once the poll loop no longer borrows `peers`.
-            let mut data_received: Vec<(ParticipantId, crate::sfu::types::SfuDataMessage)> =
-                Vec::new();
+            // Data channel messages (sender, label, binary, bytes), published once
+            // the poll loop no longer borrows `peers`.
+            let mut data_received = Vec::new();
 
             for pid in std::mem::take(&mut to_poll) {
                 let pid = &pid;
@@ -1893,23 +1898,15 @@ impl SfuServer {
                                 // label.  Collected here and relayed after
                                 // the poll loop (same pattern as media).
                                 if let Some(label) = peer.channels.get(&data.id).cloned() {
-                                    let origin_room = peer.room_id.clone();
-                                    let origin_did = peer.agent_did.clone();
-                                    let relay_binary = data.binary;
-                                    let relay_data = data.data;
-
                                     // Can't relay inside this loop (borrows
                                     // peers mutably): published after it, to
                                     // the room's agents, as `sfu-data`.
-                                    let payload = crate::sfu::types::SfuDataMessage::new(
-                                        origin_did,
-                                        pid.to_string(),
-                                        origin_room,
+                                    data_received.push((
+                                        pid.clone(),
                                         label,
-                                        relay_binary,
-                                        &relay_data,
-                                    );
-                                    data_received.push((pid.clone(), payload));
+                                        data.binary,
+                                        data.data,
+                                    ));
                                 }
                             }
                             Event::MediaEgressStats(_) => {
@@ -1995,18 +1992,23 @@ impl SfuServer {
                 }
             }
 
-            if !data_received.is_empty() {
-                for (sender, payload) in data_received {
-                    // The sender's room: the payload names it only as
-                    // clients know it.
-                    let recipients = peers.get(&sender).map_or_else(Vec::new, |peer| {
-                        data_recipients(&peers, &peer.room_id, &sender)
-                    });
-                    events(SfuEvent::Data {
-                        message: payload,
-                        recipients,
-                    });
-                }
+            for (sender, label, binary, data) in data_received {
+                let Some(peer) = peers.get(&sender) else {
+                    continue;
+                };
+                let message = crate::sfu::types::SfuDataMessage::new(
+                    peer.agent_did.clone(),
+                    sender.to_string(),
+                    peer.room_id.clone(),
+                    room_instance_of(&peers, &peer.room_id, &sender),
+                    label,
+                    binary,
+                    &data,
+                );
+                events(SfuEvent::Data {
+                    message,
+                    recipients: data_recipients(&peers, &peer.room_id, &sender),
+                });
             }
 
             // Relay media data to other peers in the same room
@@ -2683,6 +2685,25 @@ fn offer_new_tracks(
         offers.push((target_pid, sdp_offer_json, track_mapping));
     }
     offers
+}
+
+/// The public instance of the room `room_id` that data from `sender` is in:
+/// the sender's own, or, for a pipe, that of a client in the room.
+fn room_instance_of(
+    peers: &HashMap<ParticipantId, SfuPeer>,
+    room_id: &RoomId,
+    sender: &ParticipantId,
+) -> String {
+    peers
+        .get(sender)
+        .and_then(|peer| peer.room_instance.clone())
+        .or_else(|| {
+            peers
+                .values()
+                .filter(|peer| peer.room_id == *room_id)
+                .find_map(|peer| peer.room_instance.clone())
+        })
+        .unwrap_or_default()
 }
 
 /// The agents that get a data channel message the session `sender` sent in `room`: the agent

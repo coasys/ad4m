@@ -301,7 +301,8 @@ fn opener(config: SfuServiceConfig, spawner: Spawner) -> Opener {
                 }
                 Err(e) => {
                     return Err(not_started(format!(
-                        "The SFU service process answered its start with an unreadable line: {e}"
+                        "The SFU service process answered its start with an unreadable line: {}",
+                        unreadable(&e)
                     )))
                 }
             };
@@ -482,6 +483,25 @@ mod tests {
                 output: child_out,
             },
         )
+    }
+
+    /// The parser's own message quotes the line, which can hold a room key:
+    /// the error of a start does not.
+    #[tokio::test]
+    async fn an_unreadable_start_answer_is_reported_without_quoting_it() {
+        let (io, mut child) = fake_child();
+        let (events, _seen) = event_channel();
+        let answer = async {
+            assert!(matches!(child.next().await, ToService::Start { .. }));
+            child.send_raw(b"\"a-room-key\"\n").await;
+        };
+        let (started, ()) = tokio::join!(
+            start(spawner_of(vec![io]), events, SfuSessions::new()),
+            answer
+        );
+        let why = started.err().expect("the child did not start");
+        assert!(why.contains("unreadable line"), "{why}");
+        assert!(!why.contains("a-room-key"), "{why}");
     }
 
     fn status() -> SfuNodeStatus {

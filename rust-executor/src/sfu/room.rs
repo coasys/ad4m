@@ -29,17 +29,10 @@ pub(crate) fn random_upper_half_u64() -> u64 {
 static PARTICIPANT_IDS: LazyLock<AtomicU64> =
     LazyLock::new(|| AtomicU64::new(random_upper_half_u64()));
 
-/// The public instance of the primary room of every name this process holds
-/// ([`RoomId::public_instance`]). Random per process, as one process runs
-/// one service.
-static PRIMARY_INSTANCE: LazyLock<AtomicU64> =
-    LazyLock::new(|| AtomicU64::new(random_upper_half_u64()));
-
 /// The process's random identities start again, as they do when it starts.
 #[cfg(test)]
 pub fn restart_process_ids() {
     PARTICIPANT_IDS.store(random_upper_half_u64(), Ordering::SeqCst);
-    PRIMARY_INSTANCE.store(random_upper_half_u64(), Ordering::SeqCst);
 }
 
 /// Unique identifier for a participant in the SFU.
@@ -91,15 +84,6 @@ impl RoomId {
             room_name: room_name.into(),
             instance: None,
         }
-    }
-
-    /// The instance as clients know it ([`super::types::CallSessionInfo`]):
-    /// the tag, or for the first instance of a name this service's own. So
-    /// the rooms of one name on two services differ too.
-    pub fn public_instance(&self) -> String {
-        self.instance
-            .clone()
-            .unwrap_or_else(|| format!("{:x}", PRIMARY_INSTANCE.load(Ordering::SeqCst)))
     }
 
     /// The name cascade nodes know this room by, in the form
@@ -156,6 +140,11 @@ pub struct ParticipantInfo {
 #[derive(Debug)]
 pub struct SfuRoom {
     pub id: RoomId,
+    /// The room as clients know it ([`super::types::CallSessionInfo`]):
+    /// its own for as long as it is open, so a later room of the same name,
+    /// here or on another service, is another instance. An instance beside
+    /// the first one of its name has it as its tag.
+    pub public_instance: String,
     pub participants: HashMap<ParticipantId, ParticipantInfo>,
     /// Epoch millis when the room was created.
     pub created_at: u64,
@@ -172,6 +161,10 @@ pub struct SfuRoom {
 impl SfuRoom {
     pub fn new(id: RoomId, max_participants: Option<usize>) -> Self {
         Self {
+            public_instance: id
+                .instance
+                .clone()
+                .unwrap_or_else(|| format!("{:x}", random_upper_half_u64())),
             id,
             participants: HashMap::new(),
             created_at: SystemTime::now()
@@ -552,6 +545,7 @@ impl super::types::SfuDataMessage {
         sender_did: String,
         sender_participant_id: String,
         room: RoomId,
+        room_instance: String,
         channel_label: String,
         binary: bool,
         data: &[u8],
@@ -564,7 +558,7 @@ impl super::types::SfuDataMessage {
         Self {
             sender_did,
             sender_participant_id,
-            room_instance: room.public_instance(),
+            room_instance,
             neighbourhood_url: room.neighbourhood_url,
             room_name: room.room_name,
             channel_label,

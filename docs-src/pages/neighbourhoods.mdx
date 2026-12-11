@@ -325,8 +325,10 @@ keeps it: a later session reads it locally, `agent-status-changed` updates it,
 and a lost socket makes the next session ask the executor again. With
 `topology: "auto"` and no `sfuConfig`, the session reads `sfu.getConfig`
 and uses its `mode`. A neighbourhood that stores no call policy gets
-`designated`. When the read fails, as on an executor with no SFU service, the
-session uses mesh.
+`designated`. When the read fails, as on an executor with no SFU service, or the
+config says `serviceUnavailable` (the executor's SFU service does not answer),
+the session uses mesh. A session with a room target does not depend on that
+service: it joins the target's, with the executor's ICE servers.
 
 An SFU call is in one room on one SFU service. When the session joins, it
 emits `topology-changed` with `"sfu"` and the room's target
@@ -348,7 +350,8 @@ hosting platform. Without `service`, a room opens on the service of the
 executor whose member joins first. `sfu.getConfig` returns `service`, and as
 `executorService` the public URL of this executor's own service when it has
 one. Its node fields (cascade peers, capacity) describe that own service, so
-they are unset when `service` names another one.
+they are unset when `service` names another one, and when it does not answer
+(`serviceUnavailable: true`).
 
 A target outlives its room: when the room has closed, as after a restart of
 the service, a join with the target opens a room with the same key, and

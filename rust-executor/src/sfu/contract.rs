@@ -151,7 +151,7 @@ pub enum SfuRequest {
     /// Open the first room of a name, or get it when it is open. Reply:
     /// [`SfuReply::Room`].
     StartRoom(SfuStartRoom),
-    /// Close a room and end its sessions. Reply: [`SfuReply::Done`].
+    /// Close a room and end its sessions. Reply: [`SfuReply::Stopped`].
     StopRoom(SfuRoomRef),
     /// Every room of the service. Reply: [`SfuReply::Rooms`].
     ListRooms,
@@ -237,6 +237,8 @@ pub enum SfuReply {
     Room(SfuRoomInfo),
     Rooms(Vec<SfuRoomInfo>),
     Done(bool),
+    /// The participant ids of the sessions a stop ended.
+    Stopped(Vec<String>),
     Session(SfuJoined),
     Answer(SfuAnswerResult),
     Resume(SfuResumeResult),
@@ -534,6 +536,7 @@ mod tests {
             Ok(SfuReply::Room(room_info.clone())),
             Ok(SfuReply::Rooms(vec![room_info])),
             Ok(SfuReply::Done(true)),
+            Ok(SfuReply::Stopped(vec!["P1".into()])),
             Ok(SfuReply::Session(SfuJoined {
                 session: CallSessionInfo {
                     room_name: "r".into(),
@@ -659,6 +662,7 @@ mod tests {
                         room_name: "r".into(),
                         instance: Some("i1".into()),
                     },
+                    "i1".into(),
                     "chat".into(),
                     false,
                     b"hi",

@@ -124,9 +124,11 @@ async fn loop_reply<T>(rx: tokio::sync::oneshot::Receiver<T>) -> Result<T, SfuEr
     .await
 }
 
-/// One roster publish's local sessions, and the full list (local plus
-/// announced remote sessions, sorted). Recipients are the local DIDs only.
+/// One roster publish's local sessions, the full list (local plus
+/// announced remote sessions, sorted) and the instance of the room, `None`
+/// when it is not open. Recipients are the local DIDs only.
 struct RosterSnapshot {
+    instance: Option<String>,
     local: Vec<super::SfuRosterParticipant>,
     participants: Vec<super::SfuRosterParticipant>,
 }
@@ -214,6 +216,7 @@ fn note_roster(changed: &mut Vec<(String, &'static str)>, room_id: String, reaso
 fn emit_roster(
     events: &SfuEventSink,
     room_id: &RoomId,
+    room_instance: String,
     revision: u64,
     participants: Vec<super::SfuRosterParticipant>,
     mut recipients: Vec<String>,
@@ -222,7 +225,7 @@ fn emit_roster(
     let roster = super::SfuRoomRoster {
         neighbourhood_url: room_id.neighbourhood_url.clone(),
         room_name: room_id.room_name.clone(),
-        room_instance: room_id.public_instance(),
+        room_instance,
         revision,
         participants,
     };
@@ -987,9 +990,15 @@ impl SfuService {
     /// (ids qualified by node, `P3@did:key:...`). Called after every join
     /// and every departure, and when a cascade node's sessions change, so
     /// clients follow membership without inferring it from media. A
-    /// departure also reaches the removed DID, including when the room
-    /// became empty; the payload still lists only current participants.
-    async fn publish_roster(&self, room_id: &RoomId, departed: Option<&str>, reason: &'static str) {
+    /// departure (`departed`: the removed DID and the instance of the room
+    /// it was in) also reaches that DID, including when that room closed;
+    /// the payload lists only the current participants of that room.
+    async fn publish_roster(
+        &self,
+        room_id: &RoomId,
+        departed: Option<(&str, &str)>,
+        reason: &'static str,
+    ) {
         self.publish_roster_to(room_id, departed, None, reason)
             .await
     }
@@ -1001,7 +1010,7 @@ impl SfuService {
     async fn publish_roster_to(
         &self,
         room_id: &RoomId,
-        departed: Option<&str>,
+        departed: Option<(&str, &str)>,
         only: Option<&str>,
         reason: &'static str,
     ) {
@@ -1009,20 +1018,34 @@ impl SfuService {
         // One snapshot: cascade then rooms, the same order as a join. The
         // two reads used to be separate, so a session could join between
         // them and the published list matched neither moment.
-        let snapshot = self.roster_snapshot(room_id).await;
+        let mut snapshot = self.roster_snapshot(room_id).await;
+        // The roster of a departure is of the room that was left, also when
+        // it closed and another one has its name now.
+        let instance = departed
+            .map(|(_, left)| left.to_string())
+            .or_else(|| snapshot.instance.clone());
+        // No room: nobody is in it to tell.
+        let Some(instance) = instance else {
+            return;
+        };
+        if snapshot.instance.as_ref() != Some(&instance) {
+            snapshot.local.clear();
+            snapshot.participants.clear();
+        }
         let recipients: Vec<String> = match only {
             Some(did) => vec![did.to_string()],
             None => snapshot
                 .local
                 .iter()
                 .map(|p| p.agent_did.clone())
-                .chain(departed.map(str::to_string))
+                .chain(departed.map(|(did, _)| did.to_string()))
                 .collect(),
         };
         let revision = self.bump_roster_revision(room_id).await;
         emit_roster(
             &self.events,
             room_id,
+            instance,
             revision,
             snapshot.participants,
             recipients,
@@ -1065,10 +1088,9 @@ impl SfuService {
     async fn roster_snapshot(&self, room_id: &RoomId) -> RosterSnapshot {
         let cascade = self.cascade_manager.read().await;
         let rooms = self.rooms.read().await;
-        let local = rooms
-            .get_room(room_id)
-            .map(SfuRoom::sessions)
-            .unwrap_or_default();
+        let room = rooms.get_room(room_id);
+        let instance = room.map(|room| room.public_instance.clone());
+        let local = room.map(SfuRoom::sessions).unwrap_or_default();
         let mut participants = local.clone();
         if let Some(key) = room_id.cascade_key() {
             participants.extend(cascade.remote_sessions(&key));
@@ -1077,20 +1099,21 @@ impl SfuService {
         drop(cascade);
         participants.sort();
         RosterSnapshot {
+            instance,
             local,
             participants,
         }
     }
 
-    /// The room's sessions when `pid` is still `agent_did`'s, from the same
-    /// snapshot as [`Self::roster_snapshot`]. `None` when the session is
+    /// The room's instance and sessions when `pid` is still `agent_did`'s,
+    /// from the same snapshot as [`Self::roster_snapshot`]. `None` when the session is
     /// gone, so a resume does not publish a roster for it.
     async fn roster_if_own(
         &self,
         room_id: &RoomId,
         pid: &ParticipantId,
         agent_did: &str,
-    ) -> Option<Vec<super::SfuRosterParticipant>> {
+    ) -> Option<(String, Vec<super::SfuRosterParticipant>)> {
         let cascade = self.cascade_manager.read().await;
         let rooms = self.rooms.read().await;
         let room = rooms.get_room(room_id)?;
@@ -1098,6 +1121,7 @@ impl SfuService {
             SessionAccess::Own(_) => {}
             SessionAccess::Absent | SessionAccess::OtherAgent => return None,
         }
+        let instance = room.public_instance.clone();
         let mut participants = room.sessions();
         if let Some(key) = room_id.cascade_key() {
             participants.extend(cascade.remote_sessions(&key));
@@ -1105,7 +1129,7 @@ impl SfuService {
         drop(rooms);
         drop(cascade);
         participants.sort();
-        Some(participants)
+        Some((instance, participants))
     }
 
     /// This node's addresses, reachability, media loop counters and cascade
@@ -1207,12 +1231,13 @@ impl SfuService {
         Ok(info)
     }
 
-    /// Stop every room of a name, disconnecting all participants.
+    /// Stop every room of a name, disconnecting all participants. Returns the
+    /// participant ids of the sessions this ended.
     pub async fn stop_room(
         &self,
         neighbourhood_url: &str,
         room_name: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<Vec<String>, String> {
         let mut rooms = self.rooms.write().await;
         let ids: Vec<RoomId> = rooms
             .instances(neighbourhood_url, room_name)
@@ -1222,9 +1247,11 @@ impl SfuService {
             return Err(RoomError::NotFound.to_string());
         }
 
+        let mut ended = Vec::new();
         for id in ids {
             // Send remove commands for all participants
             for pid in rooms.destroy_room(&id).map_err(|e| e.to_string())? {
+                ended.push(pid.to_string());
                 let _ = self
                     .server
                     .command_tx
@@ -1233,7 +1260,7 @@ impl SfuService {
             }
         }
 
-        Ok(true)
+        Ok(ended)
     }
 
     /// List all active rooms.
@@ -1367,7 +1394,8 @@ impl SfuService {
                         redirect_to: Some(node.did.clone()),
                         stream_mapping: Vec::new(),
                         room: None,
-                        room_instance: primary.public_instance(),
+                        // Not in a room of this node.
+                        room_instance: String::new(),
                     },
                     room_key: None,
                 });
@@ -1395,7 +1423,7 @@ impl SfuService {
         // order the room made it: a session's peer is always added before
         // the removal of a later replacement, so the media loop holds the
         // sessions the room holds.
-        let (room_id, replaced, key) = {
+        let (room_id, replaced, key, instance) = {
             let mut rooms = self.rooms.write().await;
             // The caller may have lost its token while the join waited (the
             // join outlives its request). Asked under the lock, so a
@@ -1427,11 +1455,13 @@ impl SfuService {
             rooms
                 .create_room(room_id.clone(), Some(max_per_room))
                 .map_err(|e| e.to_string())?;
-            if let Some(room) = rooms.get_room_mut(&room_id).filter(|room| room.is_empty()) {
-                if let Some(given) = &room_key {
-                    room.key = given.clone();
-                }
-            }
+            let takes_empty = rooms.get_room(&room_id).is_some_and(SfuRoom::is_empty);
+            // The instances of the name, to name the one a replaced session
+            // left: it may close.
+            let instances: HashMap<RoomId, String> = rooms
+                .instances(neighbourhood_url, room_name)
+                .map(|room| (room.id.clone(), room.public_instance.clone()))
+                .collect();
             // Each replaced session, the room it left and who is still there.
             let admitted =
                 rooms.add_session(&room_id, pid.clone(), agent_did, device_id, session_key);
@@ -1439,15 +1469,27 @@ impl SfuService {
                 // A refused join leaves no room behind: it would hold a slot.
                 let _ = rooms.destroy_room(&room_id);
             }
-            let replaced: Vec<(RoomId, ParticipantId, u32)> = admitted?
+            let replaced: Vec<(RoomId, ParticipantId, u32, String)> = admitted?
                 .into_iter()
                 .map(|(left, old)| {
                     let count = rooms
                         .get_room(&left)
                         .map_or(0, |room| room.participant_count() as u32);
-                    (left, old, count)
+                    let instance = instances[&left].clone();
+                    (left, old, count, instance)
                 })
                 .collect();
+            // The join that takes an empty room gives it its key, once the
+            // room admitted it: a refused join leaves the key as it was.
+            if let (true, Some(given), Some(room)) =
+                (takes_empty, &room_key, rooms.get_room_mut(&room_id))
+            {
+                room.key = given.clone();
+            }
+            let instance = rooms
+                .get_room(&room_id)
+                .map(|room| room.public_instance.clone())
+                .expect("the room that admitted the session");
             if accept_redirect {
                 if let Some(room) = rooms.get_room_mut(&room_id) {
                     room.mark_redirectable(&pid);
@@ -1455,20 +1497,21 @@ impl SfuService {
             }
 
             // The replaced sessions are out of their rooms: drop their peers.
-            for (_, old, _) in &replaced {
+            for (_, old, _, _) in &replaced {
                 let _ = self
                     .server
                     .command_tx
                     .send(SfuCommand::RemovePeer(old.clone()))
                     .await;
             }
-            let peer = SfuPeer::new(
+            let mut peer = SfuPeer::new(
                 pid.clone(),
                 room_id.clone(),
                 agent_did.to_string(),
                 rtc,
                 false,
             );
+            peer.room_instance = Some(instance.clone());
             if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
                 // AddPeer failed — roll back the participant, and the room
                 // only if this join created it and it is empty again. A room
@@ -1485,11 +1528,11 @@ impl SfuService {
                 )));
             }
             let key = rooms.get_room(&room_id).map(|room| room.key.clone());
-            (room_id, replaced, key)
+            (room_id, replaced, key, instance)
         };
 
         // Tell each replaced session, then settle the room it left.
-        for (left, old, count) in &replaced {
+        for (left, old, count, left_instance) in &replaced {
             info!(
                 "SFU: {} joined {} again from the same device; replaced {} with {}",
                 agent_did, room_id, old, pid
@@ -1503,7 +1546,7 @@ impl SfuService {
             if *left == room_id {
                 self.forget_quality_preference(&room_id, old).await;
             } else {
-                self.after_participant_left(left, old, agent_did, *count, "leave")
+                self.after_participant_left(left, left_instance, old, agent_did, *count, "leave")
                     .await;
             }
         }
@@ -1536,7 +1579,7 @@ impl SfuService {
                 redirect_to: None,
                 stream_mapping,
                 room: None,
-                room_instance: room_id.public_instance(),
+                room_instance: instance,
             },
             room_key: key,
         })
@@ -1574,7 +1617,7 @@ impl SfuService {
         agent_did: &str,
         participant_id: &str,
     ) -> Result<bool, String> {
-        let (room_id, pid, local_count) = {
+        let (room_id, pid, local_count, instance) = {
             let mut rooms = self.rooms.write().await;
             // Already gone — the server dropped the connection first, the
             // room ended with it, or a later join replaced it: there is
@@ -1588,8 +1631,8 @@ impl SfuService {
             else {
                 return Ok(false);
             };
-            let local_count = Self::remove_from_room(&mut rooms, &room_id, &pid);
-            (room_id, pid, local_count)
+            let (local_count, instance) = Self::remove_from_room(&mut rooms, &room_id, &pid);
+            (room_id, pid, local_count, instance)
         };
 
         // Notify event loop
@@ -1599,7 +1642,7 @@ impl SfuService {
             .send(SfuCommand::RemovePeer(pid.clone()))
             .await;
 
-        self.after_participant_left(&room_id, &pid, agent_did, local_count, "leave")
+        self.after_participant_left(&room_id, &instance, &pid, agent_did, local_count, "leave")
             .await;
         Ok(true)
     }
@@ -1608,7 +1651,7 @@ impl SfuService {
     /// already dropped the peer. Matched by participant id, so a late
     /// notice for an old session never evicts the same DID's rejoin.
     async fn remove_dead_participant(&self, dead: super::server::DeadPeer) {
-        let local_count = {
+        let (local_count, instance) = {
             let mut rooms = self.rooms.write().await;
             let in_room = rooms
                 .get_room(&dead.room_id)
@@ -1624,6 +1667,7 @@ impl SfuService {
         );
         self.after_participant_left(
             &dead.room_id,
+            &instance,
             &dead.participant_id,
             &dead.agent_did,
             local_count,
@@ -1633,16 +1677,21 @@ impl SfuService {
     }
 
     /// Remove `pid` from its room, destroying the room once empty. Returns
-    /// the room's remaining local participant count.
-    fn remove_from_room(rooms: &mut RoomManager, room_id: &RoomId, pid: &ParticipantId) -> u32 {
+    /// the room's remaining local participant count and its instance.
+    fn remove_from_room(
+        rooms: &mut RoomManager,
+        room_id: &RoomId,
+        pid: &ParticipantId,
+    ) -> (u32, String) {
         let Some(room) = rooms.get_room_mut(room_id) else {
-            return 0;
+            return (0, String::new());
         };
+        let instance = room.public_instance.clone();
         if room.remove_participant(pid) {
             rooms.destroy_room(room_id).ok();
-            0
+            (0, instance)
         } else {
-            room.participant_count() as u32
+            (room.participant_count() as u32, instance)
         }
     }
 
@@ -1653,6 +1702,7 @@ impl SfuService {
     async fn after_participant_left(
         &self,
         room_id: &RoomId,
+        instance: &str,
         pid: &ParticipantId,
         agent_did: &str,
         local_count: u32,
@@ -1666,7 +1716,8 @@ impl SfuService {
         // by the next non-zero Announce from us, which for a vacated
         // room will never come.
         self.announce_room(room_id).await;
-        self.publish_roster(room_id, Some(agent_did), reason).await;
+        self.publish_roster(room_id, Some((agent_did, instance)), reason)
+            .await;
         if let Some(key) = room_id.cascade_key().filter(|_| local_count == 0) {
             let signal = CascadeSignal::Leave {
                 did: self.gossip.local_did().to_string(),
@@ -1842,13 +1893,16 @@ impl SfuService {
             let Some(room_id) = room_id else {
                 return SfuResumeResult::unlisted();
             };
-            let Some(participants) = self.roster_if_own(&room_id, &pid, agent_did).await else {
+            let Some((instance, participants)) =
+                self.roster_if_own(&room_id, &pid, agent_did).await
+            else {
                 return SfuResumeResult::unlisted();
             };
             let revision = self.bump_roster_revision(&room_id).await;
             emit_roster(
                 &self.events,
                 &room_id,
+                instance.clone(),
                 revision,
                 participants.clone(),
                 vec![agent_did.to_string()],
@@ -1860,7 +1914,7 @@ impl SfuService {
                     revision,
                     participants,
                 },
-                room_id.public_instance(),
+                instance,
             )
         };
         match tokio::time::timeout_at(deadline, published).await {
@@ -3892,23 +3946,86 @@ mod tests {
         assert_eq!(svc.rooms.read().await.list_rooms().len(), open);
     }
 
-    /// The first room of a name on one service is not the first room of that
-    /// name on another: a client in both tells their rosters and data apart.
+    /// A join that is refused does not leave its key on a room that was
+    /// started ahead of its first join.
     #[tokio::test]
-    async fn the_first_rooms_of_a_name_on_two_services_have_different_instances() {
-        let url = "neighbourhood://room-two-services";
-        let mut instances = Vec::new();
-        for _ in 0..2 {
-            // A service in a process of its own.
-            crate::sfu::room::restart_process_ids();
-            let joined = test_service()
-                .await
-                .call_join(join_request(url, "did:a", "laptop", "ka"), held())
-                .await
-                .unwrap();
-            instances.push(joined.session.room_instance);
-        }
-        assert_ne!(instances[0], instances[1]);
+    async fn a_refused_join_leaves_no_key_on_a_started_room() {
+        let svc = test_service().await;
+        let url = "neighbourhood://started-key";
+        let join = |did: &str, device: &str, key: &str| join_request(url, did, device, key);
+        // Two rooms of the name; alice's session "old" in the second is
+        // superseded there, and the first goes with its last session.
+        let first = svc
+            .call_join(join("did:b", "laptop", "kb"), held())
+            .await
+            .unwrap();
+        let old = svc
+            .call_join(join("did:a", "laptop", "old"), held())
+            .await
+            .unwrap();
+        let second_key = old.room_key.clone().expect("a join names its room's key");
+        svc.call_join(
+            with_key(join("did:a", "laptop", "new"), &second_key),
+            held(),
+        )
+        .await
+        .unwrap();
+        svc.call_join(with_key(join("did:c", "laptop", "kc"), &second_key), held())
+            .await
+            .unwrap();
+        svc.call_leave(url, "r", "did:b", &first.session.participant_id)
+            .await
+            .unwrap();
+        svc.start_room(url, "r", crate::sfu::MAX_ROOM_CAPACITY)
+            .await
+            .unwrap();
+
+        let refused_key = crate::sfu::SfuRoomKey::from("0".repeat(64));
+        let refused = svc
+            .call_join(
+                with_key(join("did:a", "laptop", "old"), &refused_key),
+                held(),
+            )
+            .await;
+        assert!(refused.is_err(), "a superseded session key is refused");
+
+        let next = svc
+            .call_join(join("did:d", "laptop", "kd"), held())
+            .await
+            .unwrap();
+        assert!(
+            next.room_key != Some(refused_key),
+            "the refused join's key opens the room"
+        );
+    }
+
+    /// Every room has a public instance of its own for its lifetime: two rooms
+    /// of one service differ, a name opened again is another room, and the
+    /// roster that tells the last session it left names the room it left.
+    #[tokio::test]
+    async fn every_room_has_an_instance_of_its_own_for_its_lifetime() {
+        let svc = test_service().await;
+        let url = "neighbourhood://room-instance";
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let join_room = |name: &str| {
+            let mut join = join_request(url, "did:a", "laptop", "ka");
+            join.room.room_name = name.into();
+            svc.call_join(join, held())
+        };
+        let first = join_room("r").await.unwrap().session;
+        let other = join_room("other").await.unwrap().session;
+        assert_ne!(first.room_instance, other.room_instance);
+
+        drain(&mut events);
+        assert!(svc
+            .call_leave(url, "r", "did:a", &first.participant_id)
+            .await
+            .unwrap());
+        let departure = published(&drain(&mut events), Topic::SfuRoomRoster, url);
+        assert_eq!(departure[0]["roomInstance"], first.room_instance.as_str());
+
+        let again = join_room("r").await.unwrap().session;
+        assert_ne!(again.room_instance, first.room_instance);
     }
 
     /// Two joins without a key at the same moment are both served, each in a

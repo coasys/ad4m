@@ -388,8 +388,10 @@ change. Every written key takes effect at the next start
 (`restartPending: true`); `runtime.restart` answers, then exits 75 so the
 supervisor starts the executor again. `sfu_service_url`,
 `sfu_service_public_url`, `sfu_service_listen` and `sfu_process` depend on each
-other, so the changes to them in one call are checked together: all are written,
-or none. The answer lists each key it did not write, with a reason:
+other. A change to one of them that the call may not make, such as a pinned key,
+is refused on its own first; the others in the call are then checked together:
+all are written, or none. The answer lists each key it did not write, with a
+reason:
 
 | Reason | When |
 |---|---|

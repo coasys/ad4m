@@ -107,6 +107,9 @@ fn reply_value(reply: SfuReply) -> Result<Value, WsRpcError> {
     Ok(match reply {
         SfuReply::Rooms(rooms) => serde_json::to_value(rooms)?,
         SfuReply::Done(done) => Value::Bool(done),
+        // `sfu.stopRoom` answers that it stopped; which sessions that
+        // ended is for the hub and the executor's placements.
+        SfuReply::Stopped(_) => Value::Bool(true),
         SfuReply::Answer(answer) => serde_json::to_value(answer)?,
         SfuReply::Resume(resume) => serde_json::to_value(resume)?,
         other => return Err(unexpected_reply(&other)),

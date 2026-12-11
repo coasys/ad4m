@@ -287,7 +287,9 @@ export function createSession(config: SessionImplConfig): Session {
      * Explicit "sfu" or "mesh" returns immediately. "auto" with an `sfu`
      * room target is the SFU: the room is open. Else the mode of the call
      * config decides: the `sfuConfig` option, or the executor's config. Any
-     * SFU mode is the SFU, `mesh` is mesh. A failed read is mesh.
+     * SFU mode is the SFU, `mesh` is mesh. A failed read is mesh, and so is
+     * a config that says the executor's SFU service does not answer: this
+     * join has no room target, so it would go to that service.
      */
     async function resolveTopology(): Promise<"sfu" | "mesh"> {
         if (topology === "sfu") return "sfu"
@@ -296,7 +298,7 @@ export function createSession(config: SessionImplConfig): Session {
 
         try {
             const config = sfuConfig ?? (await api.sfuGetConfig(neighbourhoodUrl))
-            return config.mode === "mesh" ? "mesh" : "sfu"
+            return config.mode === "mesh" || config.serviceUnavailable ? "mesh" : "sfu"
         } catch (err) {
             console.warn("session: the call config read failed, using mesh:", err)
             return "mesh"
@@ -682,10 +684,12 @@ export function createSession(config: SessionImplConfig): Session {
             } catch (e) {
                 // The manager has undone its join; the session goes back to idle,
                 // unless the call ended (or the session was destroyed) meanwhile.
+                // Destroying the manager ends the listeners it set up to join.
                 if (!destroyed() && sfuManager === manager) {
                     if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
                     sfuManager = null
                     setState("idle")
+                    await manager.destroy()
                 }
                 throw e
             }

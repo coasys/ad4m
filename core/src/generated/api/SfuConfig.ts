@@ -7,7 +7,8 @@ import type { IceServer } from "./IceServer";
  * `sfu::config_store`); `sfu.getConfig` fills the node fields,
  * `executorService` and `iceServers` from the executor, and `sfu.setConfig`
  * refuses them. The node fields describe the executor's own SFU service and
- * are unset when `service` names another one.
+ * are unset when `service` names another one, or when the own one does not
+ * answer (`serviceUnavailable`).
  */
 export type SfuConfig = { 
 /**
@@ -41,6 +42,12 @@ service?: string,
  * `sfu.getConfig` reports it. Not stored in the neighbourhood.
  */
 executorService?: string, 
+/**
+ * The call lives on the executor's own SFU service, and it did not
+ * answer `sfu.getConfig`: the node fields are unset because they are
+ * unknown. Never stored in the neighbourhood.
+ */
+serviceUnavailable?: boolean, 
 /**
  * This node's cascade peers (`--sfu-cascade-peers`), as
  * `sfu.getConfig` reports them. Not stored in the neighbourhood.

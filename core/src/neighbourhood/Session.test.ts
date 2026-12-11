@@ -227,6 +227,15 @@ describe("topology resolution", () => {
         consoleWarn.mockRestore()
     })
 
+    it("resolves 'auto' without a room target to mesh when the executor's SFU service does not answer", async () => {
+        const api = fakeApi()
+        api.sfuGetConfig.mockResolvedValue({ mode: "designated", fallback: "mesh", maxMeshParticipants: 6, serviceUnavailable: true })
+        const session = createSession(baseConfig({ topology: "auto", api, channel: fakeChannel() }))
+        await session.join(fakeMediaStream())
+        expect(MeshManager).toHaveBeenCalled()
+        expect(SfuManager).not.toHaveBeenCalled()
+    })
+
     // A room target is an open room: a member on another executor joins it on the SFU.
     it("resolves 'auto' with an sfu room target to SFU without a config read", async () => {
         const api = fakeApi()
@@ -757,6 +766,14 @@ describe("SFU path", () => {
             "this-device", // deviceId: the SDK's default
             undefined, // sfu: the room on this executor's service
         )
+    })
+
+    it("destroys the manager of a join that fails, and goes idle", async () => {
+        mockSfuManagerInstance.join.mockRejectedValue(new Error("refused"))
+        const session = createSession(baseConfig({ topology: "sfu" }))
+        await expect(session.join(fakeMediaStream())).rejects.toThrow("refused")
+        expect(mockSfuManagerInstance.destroy).toHaveBeenCalledTimes(1)
+        expect(session.getState()).toBe("idle")
     })
 
     it("passes the app's device id to the SFU manager", async () => {

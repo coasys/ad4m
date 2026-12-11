@@ -136,7 +136,12 @@ impl Outbox {
         }
     }
 
-    /// A message was written, or a request has its reply in the queue.
+    /// Queue the reply of a request in the place that the request holds.
+    fn reply(&self, message: FromService) {
+        let _ = self.out.send(message);
+    }
+
+    /// A message was written.
     pub(crate) fn done(&self) {
         self.backlog.held.fetch_sub(1, Ordering::SeqCst);
     }
@@ -182,8 +187,7 @@ pub(crate) fn serve_message(hub: &Arc<SfuHub>, conn: ConnId, message: &[u8], out
                 // The executor asks the join gate before it sends the join
                 // and again on the reply.
                 let result = hub.handle(conn, request, Arc::new(|| true)).await;
-                out.send(FromService::Reply { id, result });
-                out.done();
+                out.reply(FromService::Reply { id, result });
             });
         }
         Ok(ToService::Start { .. }) => {
@@ -786,6 +790,32 @@ mod tests {
         let why = result.unwrap_err().message().to_string();
         assert!(why.contains("could not read"), "{why}");
         assert!(!why.contains("a-room-key"), "{why}");
+        hub.service().shutdown().await;
+    }
+
+    /// A request holds one place of the outbox from its arrival until its
+    /// reply is written: a connection at its limit still gets that reply.
+    #[tokio::test]
+    async fn a_reply_takes_the_place_of_its_request() {
+        let (sink, _events) = channel_sink();
+        let hub = SfuHub::for_tests(sink, "ws://service", RESUME_WINDOW).await;
+        let (out, mut messages) = Outbox::new(1);
+        let frame = serde_json::to_vec(&ToService::Request {
+            id: 7,
+            request: SfuRequest::ListRooms,
+        })
+        .unwrap();
+
+        serve_message(&hub, crate::sfu::hub::LOCAL_CONN, &frame, &out);
+
+        tokio::select! {
+            biased;
+            _ = out.overflowed() => panic!("the reply was dropped"),
+            message = messages.recv() => assert!(
+                matches!(message, Some(FromService::Reply { id: 7, result: Ok(_) })),
+                "{message:?}"
+            ),
+        }
         hub.service().shutdown().await;
     }
 

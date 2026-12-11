@@ -587,3 +587,168 @@ async fn a_network_connection_has_limits() {
         assert!(matches!(refused, SfuError::Unauthorized(_)), "{refused:?}");
     }
 }
+
+/// A replaced notice held for another session of the agent in the room is not
+/// the resumed session's to take.
+#[tokio::test]
+async fn a_resume_takes_only_its_own_sessions_notices() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "held", "a-1").await;
+    let mut second = keyed(&hub, signed_join(&alice, &room("held"), "a-2", AUDIENCE)).await;
+    if let SfuRequest::Join(join) = &mut second {
+        join.device_id = "phone".into();
+    }
+    let b = session_of(hub.handle(one, second, open()).await.unwrap());
+    hub.disconnect(one);
+    let replaced = |pid: &str| {
+        SfuEvent::SessionReplaced(crate::sfu::types::SfuSessionReplaced {
+            target_did: alice.did.clone(),
+            neighbourhood_url: room("held").neighbourhood_url,
+            room_name: "held".into(),
+            participant_id: pid.into(),
+        })
+    };
+    hub.routes.route(replaced(&b));
+    // The room's next roster leaves the replaced session out.
+    hub.routes.route(SfuEvent::Roster {
+        roster: crate::sfu::types::SfuRoomRoster {
+            neighbourhood_url: room("held").neighbourhood_url,
+            room_name: "held".into(),
+            room_instance: hub.owner(&a).unwrap().1.instance,
+            revision: u64::MAX,
+            participants: vec![crate::sfu::types::SfuRosterParticipant {
+                agent_did: alice.did.clone(),
+                participant_id: a.clone(),
+            }],
+        },
+        recipients: vec![alice.did.clone()],
+    });
+
+    hub.handle(
+        two,
+        signed_resume(&alice, &room("held"), &a, AUDIENCE),
+        open(),
+    )
+    .await
+    .unwrap();
+
+    let got = drain(&mut on_two);
+    assert!(
+        !got.iter()
+            .any(|event| matches!(event, SfuEvent::SessionReplaced(_))),
+        "{got:?}"
+    );
+}
+
+/// A move of alice's session `a` from `from` to `to` that the service has not
+/// answered yet.
+fn begin_move(hub: &SfuHub, from: u64, to: u64, pid: &str) {
+    let session = hub.owner(pid).expect("an owned session").1;
+    hub.routes.lock().moving = Some(super::Moving {
+        from,
+        to,
+        pid: pid.into(),
+        session,
+        events: Vec::new(),
+    });
+}
+
+/// Data that arrived while the move was open reaches the new connection once,
+/// also when it claimed the agent only after the data arrived.
+#[tokio::test]
+async fn data_during_a_move_reaches_the_new_connection_once() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "twice", "a-1").await;
+    let instance = hub.owner(&a).unwrap().1.instance;
+    let data = |text: &str| SfuEvent::Data {
+        message: crate::sfu::types::SfuDataMessage {
+            neighbourhood_url: room("twice").neighbourhood_url,
+            room_name: "twice".into(),
+            room_instance: instance.clone(),
+            sender_did: "did:sender".into(),
+            sender_participant_id: "P1".into(),
+            channel_label: "chat".into(),
+            binary: false,
+            data: text.into(),
+        },
+        recipients: vec![alice.did.clone()],
+    };
+    begin_move(&hub, one, two, &a);
+    // Before the new connection claims the agent: it does not get this.
+    hub.routes.route(data("before"));
+    // Alice's second session in the same room, on the new connection.
+    let mut second = keyed(&hub, signed_join(&alice, &room("twice"), "a-2", AUDIENCE)).await;
+    if let SfuRequest::Join(join) = &mut second {
+        join.device_id = "phone".into();
+    }
+    hub.handle(two, second, open()).await.unwrap();
+    // After: it gets this at once.
+    hub.routes.route(data("after"));
+    hub.finish_move(true);
+
+    let got: Vec<String> = drain(&mut on_two)
+        .into_iter()
+        .filter_map(|event| match event {
+            SfuEvent::Data { message, .. } => Some(message.data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, ["after", "before"]);
+}
+
+/// A session that ends while its move is open is not made again on the new
+/// connection.
+#[tokio::test]
+async fn a_session_that_leaves_during_its_move_stays_gone() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "departed", "a-1").await;
+    begin_move(&hub, one, two, &a);
+    hub.handle(
+        one,
+        SfuRequest::Leave(session(&alice, "departed", &a)),
+        open(),
+    )
+    .await
+    .unwrap();
+
+    hub.finish_move(true);
+
+    assert!(hub.owned_by(two).is_empty(), "{:?}", hub.owned_by(two));
+}
+
+/// While the window's end leaves a session, a resume of another session does
+/// not wait for it.
+#[tokio::test]
+async fn a_resume_does_not_wait_for_another_sessions_expiry() {
+    // The window's own timer never fires here: the test ends the window.
+    let (hub, _local) = hub(Duration::from_secs(3600)).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let (three, _on_three) = connect(&hub);
+    let (alice, bob) = (agent(), agent());
+    join(&hub, one, &alice, "slow-a", "a-1").await;
+    let b = join(&hub, two, &bob, "slow-b", "b-1").await;
+    hub.disconnect(one);
+
+    // The expiry stops in the middle of its leave: nothing polls it.
+    let mut expiry = Box::pin(hub.expire(one, 1));
+    assert!(futures::poll!(&mut expiry).is_pending());
+    let resume = signed_resume(&bob, &room("slow-b"), &b, AUDIENCE);
+    let reply = tokio::time::timeout(Duration::from_secs(10), hub.handle(three, resume, open()))
+        .await
+        .expect("the resume does not wait for the expiry");
+    assert!(
+        matches!(&reply, Ok(SfuReply::Resume(r)) if r.listed),
+        "{reply:?}"
+    );
+    expiry.await;
+}

@@ -108,8 +108,6 @@ fn opener_with(url: &str, liveness: Liveness) -> Opener {
                                 "SFU: the SFU service sent nothing for {:?}; closing the socket",
                                 liveness.silence_limit
                             );
-                            // The writer may wait on a socket that takes nothing.
-                            writer.abort();
                             break;
                         }
                     };
@@ -130,6 +128,9 @@ fn opener_with(url: &str, liveness: Liveness) -> Opener {
                         ),
                     }
                 }
+                // The writer may wait on a socket that takes nothing, and
+                // nobody reads the replies to what it still holds.
+                writer.abort();
             });
             Ok(SfuStream {
                 to_service,
@@ -142,7 +143,7 @@ fn opener_with(url: &str, liveness: Liveness) -> Opener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sfu::contract::SfuReply;
+    use crate::sfu::contract::{SfuReply, SfuRequest, SfuRoomRef, SfuSessionRef};
     use tokio_tungstenite::WebSocketStream;
 
     const QUICK: Liveness = Liveness {
@@ -152,9 +153,15 @@ mod tests {
 
     /// A stream to a server the test plays.
     async fn connected() -> (SfuStream, WebSocketStream<tokio::net::TcpStream>) {
+        connected_with(QUICK).await
+    }
+
+    async fn connected_with(
+        liveness: Liveness,
+    ) -> (SfuStream, WebSocketStream<tokio::net::TcpStream>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let open = opener_with(&url, QUICK);
+        let open = opener_with(&url, liveness);
         let accept = async {
             let (socket, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(socket).await.unwrap()
@@ -172,6 +179,40 @@ mod tests {
             stream.to_service.closed().await;
         });
         ended.await.expect("both halves end");
+    }
+
+    /// A writer that waits on a socket that takes nothing ends with the
+    /// stream, not only when the socket falls silent.
+    #[tokio::test]
+    async fn a_stream_that_the_link_drops_ends_a_blocked_writer() {
+        let patient = Liveness {
+            ping_every: Duration::from_secs(600),
+            silence_limit: Duration::from_secs(600),
+        };
+        // The server never reads.
+        let (stream, _server) = connected_with(patient).await;
+        let SfuStream {
+            to_service,
+            from_service,
+        } = stream;
+        // More than the socket's buffers hold, so the write cannot finish.
+        to_service
+            .send(ToService::Request {
+                id: 1,
+                request: SfuRequest::Leave(SfuSessionRef {
+                    room: SfuRoomRef {
+                        neighbourhood_url: "neighbourhood://remote".into(),
+                        room_name: "r".into(),
+                    },
+                    agent_did: "did:agent".into(),
+                    participant_id: "p".repeat(64 << 20),
+                }),
+            })
+            .unwrap();
+        drop(from_service);
+        tokio::time::timeout(Duration::from_secs(20), to_service.closed())
+            .await
+            .expect("the writer ends");
     }
 
     #[tokio::test]

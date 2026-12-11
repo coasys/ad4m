@@ -41,15 +41,17 @@
 //! for the resume window. The executor connects again and resumes each
 //! session with a fresh statement; the session moves to the new connection
 //! with the events held for it. When the window ends first, the hub leaves
-//! every session of the old connection. A resume and that leave are one
-//! transition at a time ([`SfuHub::transitions`]): a resume that comes
-//! first keeps the session, and one that comes after does not find it.
+//! every session of the old connection. A resume and the start of that
+//! leave are one transition at a time ([`SfuHub::transitions`]): a resume
+//! that comes first keeps the session, and one that comes after does not
+//! find it, also while the leave is under way. A session that ends while
+//! the service answers its resume stays ended.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 
 use super::contract::{
     SfuError, SfuEvent, SfuEventSink, SfuJoinGate, SfuReply, SfuRequest, SfuResult, SfuRoomRef,
@@ -57,6 +59,7 @@ use super::contract::{
 };
 use super::service::{SfuService, SfuServiceConfig};
 use super::statement::{now_ms, SfuAction, SfuStatement};
+use super::types::SfuResumeResult;
 
 /// One connection of an executor to the service.
 pub type ConnId = u64;
@@ -110,7 +113,7 @@ impl JoinBucket {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Owned {
     room: SfuRoomRef,
-    /// Which room of that name ([`super::room::RoomId::public_instance`]).
+    /// Which room of that name ([`super::room::SfuRoom::public_instance`]).
     instance: String,
     agent_did: String,
 }
@@ -123,8 +126,10 @@ struct Moving {
     pid: String,
     session: Owned,
     /// The events for the session's owner since the resume began, oldest
-    /// first. They go to `to` when the session is listed, else to `from`.
-    events: Vec<SfuEvent>,
+    /// first, each with whether `to` got it too, through another claim. All
+    /// go to `from` when the session stays there, else `to` gets those it
+    /// did not.
+    events: Vec<(SfuEvent, bool)>,
 }
 
 /// Ends the move of a resume that did not finish it
@@ -245,6 +250,9 @@ struct RouteState {
     conns: HashMap<ConnId, Conn>,
     next: ConnId,
     moving: Option<Moving>,
+    /// The sessions whose lost connection's window ended, until the service
+    /// has left them. A resume does not take them.
+    ending: HashSet<String>,
 }
 
 impl Routes {
@@ -256,6 +264,7 @@ impl Routes {
                 conns,
                 next: LOCAL_CONN + 1,
                 moving: None,
+                ending: HashSet::new(),
             }),
         }
     }
@@ -271,7 +280,7 @@ impl Routes {
         let state = &mut *guard;
         if let Some(pid) = event_session(&event) {
             if let Some(moving) = state.moving.as_mut().filter(|moving| moving.pid == pid) {
-                moving.events.push(event);
+                moving.events.push((event, false));
                 return;
             }
             if let Some(conn) = state
@@ -286,6 +295,12 @@ impl Routes {
         let room = event_room(&event);
         let instance = event_instance(&event);
         let recipients = event.recipients();
+        let target_got_it = state.moving.as_ref().is_some_and(|moving| {
+            state
+                .conns
+                .get(&moving.to)
+                .is_some_and(|to| to.claims(&room, instance, &moving.session.agent_did))
+        });
         for (id, conn) in state.conns.iter_mut() {
             let mut mine: Vec<String> = recipients
                 .iter()
@@ -309,7 +324,8 @@ impl Routes {
                             && instance.is_none_or(|instance| owned.instance == instance)
                     });
                 if !other {
-                    moving.events.push(narrowed(&event, vec![did.clone()]));
+                    let held = narrowed(&event, vec![did.clone()]);
+                    moving.events.push((held, target_got_it));
                     mine.retain(|mine| mine != did);
                 }
             }
@@ -338,7 +354,8 @@ pub struct SfuHub {
     routes: Arc<Routes>,
     window: Duration,
     /// Held while a session changes hands: by a resume until the service
-    /// has answered it, and by [`SfuHub::expire`] for each session it ends.
+    /// has answered it, and by [`SfuHub::expire`] while it takes the route
+    /// of a session it ends.
     transitions: tokio::sync::Mutex<()>,
 }
 
@@ -430,12 +447,14 @@ impl SfuHub {
 
     /// End the sessions of the lost connection `conn`, unless it was lost
     /// again since (`losses` differs) or is gone. One session at a time: a
-    /// resume can still take each one that is not ending yet.
+    /// resume can still take each one that is not ending yet, and no resume
+    /// waits for a leave.
     async fn expire(&self, conn: ConnId, losses: u64) {
         let mut ended = 0;
         loop {
-            let _transition = self.transitions.lock().await;
             let (participant_id, owned) = {
+                // Not in the middle of a resume, which may move the session.
+                let _transition = self.transitions.lock().await;
                 let mut state = self.routes.lock();
                 let Some(c) = state
                     .conns
@@ -449,17 +468,19 @@ impl SfuHub {
                     break;
                 };
                 let owned = c.sessions.remove(&pid).expect("a key of the map");
+                state.ending.insert(pid.clone());
                 (pid, owned)
             };
             ended += 1;
             let leave = SfuRequest::Leave(SfuSessionRef {
                 room: owned.room,
                 agent_did: owned.agent_did,
-                participant_id,
+                participant_id: participant_id.clone(),
             });
             if let Err(e) = self.service.handle(leave, Arc::new(|| true)).await {
                 warn!("SFU: could not end a session of a lost connection: {e}");
             }
+            self.routes.lock().ending.remove(&participant_id);
         }
         if ended > 0 {
             info!("SFU: connection {conn} did not come back: ended its {ended} sessions");
@@ -566,11 +587,15 @@ impl SfuHub {
                     &resume.proof,
                 )?;
                 let _transition = self.transitions.lock().await;
+                if self.routes.lock().ending.contains(&s.participant_id) {
+                    return Ok(SfuReply::Resume(SfuResumeResult::unlisted()));
+                }
                 // A session of another room is not this one: the service
                 // answers that it does not list it.
                 let owner = self
                     .owner(&s.participant_id)
                     .filter(|(_, owned)| owned.room == s.room);
+                let was_owned = owner.is_some();
                 if let Some((owner, owned)) = owner {
                     if owned.agent_did != s.agent_did {
                         return Err(SfuError::Forbidden(format!(
@@ -598,17 +623,23 @@ impl SfuHub {
                 self.finish_move(listed.is_some());
                 if let Some(instance) = listed {
                     if self.owner(&s.participant_id).is_none() {
+                        // It had an owner and has none now: it ended while
+                        // the service answered.
+                        if was_owned {
+                            return Ok(SfuReply::Resume(SfuResumeResult::unlisted()));
+                        }
                         self.own(conn, &s.participant_id, &s.room, instance, &s.agent_did);
                     }
                 }
                 result
             }
-            SfuRequest::StopRoom(room) => {
-                let room = room.clone();
+            SfuRequest::StopRoom(_) => {
                 let result = self.service.handle(request, authorised).await;
-                if result.is_ok() {
+                // By id: a session that joined the name's next room, while the
+                // service answered, keeps its route.
+                if let Ok(SfuReply::Stopped(ended)) = &result {
                     for c in self.routes.lock().conns.values_mut() {
-                        c.sessions.retain(|_, owned| owned.room != room);
+                        c.sessions.retain(|pid, _| !ended.contains(pid));
                     }
                 }
                 result
@@ -662,10 +693,11 @@ impl SfuHub {
     }
 
     /// End the move of the resume in flight: when the service lists the
-    /// session, give it to the new connection with the events the old one
-    /// holds for it. The events that waited for the resume follow, to the
-    /// connection that has the session now. An offer the old connection held
-    /// is not moved: the resume sends the pending offer again.
+    /// session and the old connection still has it, give it to the new
+    /// connection with the events the old one holds for it. The events that
+    /// waited for the resume follow, to the connection that has the session
+    /// now, or had it until it ended. An offer the old connection held is
+    /// not moved: the resume sends the pending offer again.
     fn finish_move(&self, listed: bool) {
         let mut state = self.routes.lock();
         let Some(moving) = state.moving.take() else {
@@ -680,21 +712,33 @@ impl SfuHub {
         } = moving;
         let mut moved = Vec::new();
         let mut target = from;
-        // A new connection that ended meanwhile takes nothing.
-        let listed = listed && state.conns.contains_key(&to);
+        // A session that ended while the service answered (a roster left it
+        // out, or its room stopped) stays gone, and a new connection that
+        // ended meanwhile takes nothing.
+        let listed = listed
+            && state.conns.contains_key(&to)
+            && state
+                .conns
+                .get(&from)
+                .is_some_and(|old| old.sessions.contains_key(&pid));
         if listed {
             target = to;
-            // A roster of the resume itself may have left the session on the
-            // old connection's list; it moves from there.
             if let Some(old) = state.conns.get_mut(&from) {
                 old.sessions.remove(&pid);
                 let (room, did) = (&session.room, &session.agent_did);
                 if !old.claims(room, Some(&session.instance), did) {
                     let held = std::mem::take(&mut old.held);
                     for event in held {
-                        let ours = event_room(&event) == *room
-                            && event_instance(&event).is_none_or(|i| i == session.instance)
-                            && event.recipients().contains(did);
+                        // A notice about one session moves with that session
+                        // only; the others go by room and agent.
+                        let ours = match event_session(&event) {
+                            Some(about) => about == pid,
+                            None => {
+                                event_room(&event) == *room
+                                    && event_instance(&event).is_none_or(|i| i == session.instance)
+                                    && event.recipients().contains(did)
+                            }
+                        };
                         if !ours {
                             old.held.push_back(event);
                             continue;
@@ -718,21 +762,16 @@ impl SfuHub {
                     state.conns.remove(&from);
                 }
             }
-            info!("SFU: session {pid} moved from connection {from} to {to}");
+            debug!("SFU: session {pid} moved from connection {from} to {to}");
         }
         if let Some(conn) = state.conns.get_mut(&target) {
-            // What it claims through another session it already got.
-            let claimed = |conn: &Conn, event: &SfuEvent| {
-                event_session(event).is_none()
-                    && conn.claims(&session.room, event_instance(event), &session.agent_did)
-            };
-            let waiting: Vec<SfuEvent> = events
-                .into_iter()
-                .filter(|event| target == from || !claimed(conn, event))
-                .collect();
             if listed {
-                conn.sessions.insert(pid, session.clone());
+                conn.sessions.insert(pid, session);
             }
+            let waiting = events
+                .into_iter()
+                .filter(|(_, target_got_it)| target == from || !target_got_it)
+                .map(|(event, _)| event);
             for event in moved.into_iter().chain(waiting) {
                 conn.deliver(event);
             }

@@ -582,6 +582,7 @@ mod tests {
                         room_name: "r".into(),
                         instance: None,
                     },
+                    "i1".into(),
                     "chat".into(),
                     false,
                     b"hi",

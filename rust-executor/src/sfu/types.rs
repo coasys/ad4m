@@ -13,7 +13,8 @@ use ts_rs::TS;
 /// `sfu::config_store`); `sfu.getConfig` fills the node fields,
 /// `executorService` and `iceServers` from the executor, and `sfu.setConfig`
 /// refuses them. The node fields describe the executor's own SFU service and
-/// are unset when `service` names another one.
+/// are unset when `service` names another one, or when the own one does not
+/// answer (`serviceUnavailable`).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -48,6 +49,12 @@ pub struct SfuConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub executor_service: Option<String>,
+    /// The call lives on the executor's own SFU service, and it did not
+    /// answer `sfu.getConfig`: the node fields are unset because they are
+    /// unknown. Never stored in the neighbourhood.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub service_unavailable: bool,
     /// This node's cascade peers (`--sfu-cascade-peers`), as
     /// `sfu.getConfig` reports them. Not stored in the neighbourhood.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -116,6 +123,7 @@ impl Default for SfuConfig {
             max_mesh_participants: default_max_mesh(),
             service: None,
             executor_service: None,
+            service_unavailable: false,
             sfu_peers: Vec::new(),
             max_participants_per_node: None,
             preferred_sfu_did: None,

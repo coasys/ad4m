@@ -33,7 +33,7 @@ impl SfuService {
             }) => self
                 .stop_room(&neighbourhood_url, &room_name)
                 .await
-                .map(SfuReply::Done)
+                .map(SfuReply::Stopped)
                 .map_err(SfuError::from),
             SfuRequest::ListRooms => Ok(SfuReply::Rooms(self.list_rooms().await)),
             SfuRequest::Join(join) => self

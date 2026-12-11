@@ -89,6 +89,7 @@ pub fn call_policy(config: SfuConfig) -> Result<CallPolicy, String> {
         ("preferredSfuDid", config.preferred_sfu_did.is_some()),
         ("iceServers", !config.ice_servers.is_empty()),
         ("executorService", config.executor_service.is_some()),
+        ("serviceUnavailable", config.service_unavailable),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
