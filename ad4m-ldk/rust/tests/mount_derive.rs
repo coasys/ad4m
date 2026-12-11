@@ -10,9 +10,9 @@ use ad4m_ldk::types::{MountShapes, MountSnapshot};
 
 /// Same class as the `GoldenRecord` in `ad4m-ldk/tests/mount-fixtures.ts`:
 /// flag, optional literal, collection, an ordinary writable property
-/// with an alias map, read-only, `hasOne`, `hasMany` with call
-/// adder/remover, a `datatype` hasMany (`node_kind` Literal), call
-/// setter, call constructor/destructor. `members` declares before every
+/// with an alias map, read-only, `hasOne`, `hasMany` with interact
+/// adder/remover, a `datatype` hasMany (`node_kind` Literal), interact
+/// setter, interact constructor/destructor. `members` declares before every
 /// property, yet the namespace still derives from the first property
 /// entry (`rdf://type` → `rdf://`) and the shape still lists properties
 /// before relations. `T` occurs only in the undecorated `scratch`
@@ -23,9 +23,9 @@ use ad4m_ldk::types::{MountShapes, MountSnapshot};
 #[ad4m(
     name = "GoldenRecord",
     target_class = "mountgold://Record",
-    constructor = call("create", source = "{language}://class/GoldenRecord"),
-    constructor = call("index", source = "{language}://class/GoldenRecord", params = "{\"kind\":\"record\"}"),
-    destructor = call("delete"),
+    constructor = interact("create", source = "{language}://class/GoldenRecord"),
+    constructor = interact("index", source = "{language}://class/GoldenRecord", params = "{\"kind\":\"record\"}"),
+    destructor = interact("delete"),
 )]
 struct GoldenRecord<T> {
     /// Declared first — a `kind = many` relation, so its `through`
@@ -33,15 +33,15 @@ struct GoldenRecord<T> {
     #[ad4m_relation(
         kind = many,
         through = "mountgold://member",
-        adder = call("add_member"),
-        remover = call("remove_member", params = "{\"soft\":true}"),
+        adder = interact("add_member"),
+        remover = interact("remove_member", params = "{\"soft\":true}"),
     )]
     members: Vec<String>,
     #[ad4m_property(through = "rdf://type", flag = "mountgold://Record")]
     r#type: String,
-    #[ad4m_property(through = "mountgold://title", setter = call("update"))]
+    #[ad4m_property(through = "mountgold://title", setter = interact("update"))]
     title: String,
-    #[ad4m_property(through = "mountgold://tag", collection, setter = call("update"))]
+    #[ad4m_property(through = "mountgold://tag", collection, setter = interact("update"))]
     tags: Vec<String>,
     #[ad4m_property(through = "mountgold://note", alias(TextContent = "text"))]
     note: String,
@@ -133,7 +133,7 @@ fn mount_envelope_resolves_language() {
 }
 
 /// The placeholder walker is deliberately narrow — like the JS
-/// `resolveMountCallSources`, only an interaction command's `source`/`target`
+/// `resolveMountInteractionSources`, only an interaction command's `source`/`target`
 /// substitutes `{language}`; a `name`, `path` or `has_value` keeps it
 /// verbatim.
 #[allow(dead_code)]
@@ -142,13 +142,13 @@ fn mount_envelope_resolves_language() {
     name = "Keep",
     namespace = "keep://",
     target_class = "keep://Keep",
-    constructor = call("create", source = "{language}://class/Keep"),
+    constructor = interact("create", source = "{language}://class/Keep"),
 )]
 struct Keep {
     #[ad4m_property(
         through = "keep://data/{language}",
         flag = "keep://flag-{language}",
-        setter = call("update", source = "{language}://act"),
+        setter = interact("update", source = "{language}://act"),
     )]
     p: String,
 }

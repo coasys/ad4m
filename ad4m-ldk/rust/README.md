@@ -140,15 +140,15 @@ use ad4m_ldk::prelude::*;
     name = "Thing",
     namespace = "things://",
     target_class = "things://Thing",
-    constructor = call("create", source = "{language}://class/Thing"),
-    destructor = call("delete"),
+    constructor = interact("create", source = "{language}://class/Thing"),
+    destructor = interact("delete"),
 )]
 struct Thing {
     #[ad4m_property(through = "rdf://type", flag = "things://Thing")]
     r#type: String,
-    #[ad4m_property(through = "things://title", setter = call("update"))]
+    #[ad4m_property(through = "things://title", setter = interact("update"))]
     title: String,
-    #[ad4m_property(through = "things://tag", collection, setter = call("update"))]
+    #[ad4m_property(through = "things://tag", collection, setter = interact("update"))]
     tags: Vec<String>,
 }
 
@@ -181,7 +181,7 @@ ad4m_language! {
 The struct's fields only carry the shape. The derive adds no instance
 behaviour. `Thing::generate_shacl()` returns `{ name, shape }`, and
 `MountShapes::from_classes` builds the `mountShapes()` answer from those.
-It replaces `{language}` in a call's `source` or `target` with your
+It replaces `{language}` in an interaction command's `source` or `target` with your
 Language's address (the `language_address()` host import). Tests that
 run outside the runtime use `MountShapes::from_classes_at(version,
 classes, address)`.
@@ -190,19 +190,19 @@ classes, address)`.
 
 - **Class, `#[ad4m(...)]`:** `name`, `namespace` (defaults to the scheme
   of the first property's `through`, else `ad4m://`), `target_class`,
-  and repeatable `constructor = call(...)` / `destructor = call(...)`.
+  and repeatable `constructor = interact(...)` / `destructor = interact(...)`.
 - **Property, `#[ad4m_property(...)]`:** `through` (required), `name`,
   `required`, `collection`, `flag = "iri"` (a fixed value, implies
   `required`), `read_only`, `writable`, `local`, `datatype`, `node_kind`,
-  `relation_kind`, `alias(Key = "name")`, `setter = call(...)`.
+  `relation_kind`, `alias(Key = "name")`, `setter = interact(...)`.
 - **Relation, `#[ad4m_relation(...)]`:** `kind = one | many` (required),
-  `through`, the property options, and `adder = call(...)` /
-  `remover = call(...)`.
-- **`call("interaction", source = "...", params = "...")`:** `source`
+  `through`, the property options, and `adder = interact(...)` /
+  `remover = interact(...)`.
+- **`interact("interaction", source = "...", params = "...")`:** `source`
   defaults to `"this"`, but a constructor must name it. `params` is a
   JSON object as text and defaults to `"{}"`.
 
-### How a call finds your Language
+### How an interaction finds your Language
 
 1. The URL of a mounted record is your Language's own expression URL:
    `<language address>://<expression address>`.
@@ -236,7 +236,7 @@ record, and the create returns `<language address>://t2`.
 
 ### Pushing changes
 
-When a record changes outside a call, send the same delta as a signal:
+When a record changes outside an interaction, send the same delta as a signal:
 
 ```rust
 rt::emit_signal_typed(&serde_json::json!({
@@ -249,9 +249,9 @@ again every 15 seconds, so a missed signal is corrected then.
 
 ### Rules
 
-- Calls are not rolled back, and a write that calls your Language cannot
-  run inside a batch.
-- A call runs as the agent who made the write. On a multi-user executor
+- Interactions are not rolled back, and a write that interacts with your
+  Language cannot run inside a batch.
+- An interaction runs as the agent who made the write. On a multi-user executor
   that can be a managed user, so read the agent through the host imports
   (`rt::agent_did()`) instead of caching it.
 - `mount_snapshot()` runs as the mounting perspective's single owner.

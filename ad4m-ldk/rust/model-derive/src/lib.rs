@@ -15,15 +15,15 @@
 //! #[ad4m(
 //!     namespace = "mounttest://",
 //!     target_class = "mounttest://Thing",
-//!     constructor = call("create", source = "{language}://class/MountThing"),
-//!     destructor = call("delete"),
+//!     constructor = interact("create", source = "{language}://class/MountThing"),
+//!     destructor = interact("delete"),
 //! )]
 //! struct MountThing {
 //!     #[ad4m_property(through = "rdf://type", flag = "mounttest://Thing")]
 //!     r#type: String,
-//!     #[ad4m_property(through = "mounttest://title", setter = call("update"))]
+//!     #[ad4m_property(through = "mounttest://title", setter = interact("update"))]
 //!     title: String,
-//!     #[ad4m_property(through = "mounttest://tag", collection, setter = call("update"))]
+//!     #[ad4m_property(through = "mounttest://tag", collection, setter = interact("update"))]
 //!     tags: Vec<String>,
 //! }
 //! ```
@@ -31,15 +31,15 @@
 //! Grammar — class `#[ad4m(...)]`: `name`, `namespace` (defaults to the
 //! scheme of the first property's `through`, as the TS decorators
 //! infer it — `ad4m://` when nothing provides one),
-//! `target_class`, repeatable `constructor`/`destructor` `call(...)`s.
+//! `target_class`, repeatable `constructor`/`destructor` `interact(...)`s.
 //! Property `#[ad4m_property(...)]`: `through` (required), `name`,
 //! `required`, `collection`, `flag = "iri"` (a `has_value` constant,
 //! implies `required`), `read_only`, `writable`, `local`, `datatype`,
 //! `node_kind`, `relation_kind`, `alias(Key = "name")` (a `K = "v"`
-//! map), `setter = call(...)`.
+//! map), `setter = interact(...)`.
 //! Relation `#[ad4m_relation(...)]`: `kind = one|many` (required —
 //! `many` also sets `collection`), `through`, plus the property options
-//! and `adder`/`remover = call(...)`. `call("interaction", source =
+//! and `adder`/`remover = interact(...)`. `interact("interaction", source =
 //! "...", params = "...")`: `source` defaults to `this` except on
 //! constructors where it is required; `params` is the action's `target`
 //! JSON verbatim and defaults to `{}`. The Rust struct's fields only
@@ -56,20 +56,20 @@ use syn::{
     Token,
 };
 
-/// One parsed `call("interaction", source = "...", params = "...")`.
-struct CallSpec {
+/// One parsed `interact("interaction", source = "...", params = "...")`.
+struct InteractSpec {
     interaction: LitStr,
     source: Option<LitStr>,
     params: Option<LitStr>,
     span: Span,
 }
 
-impl Parse for CallSpec {
+impl Parse for InteractSpec {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let kw: Ident = input.parse()?;
         let span = kw.span();
-        if kw != "call" {
-            return Err(Error::new(span, "expected `call(\"interaction\", …)`"));
+        if kw != "interact" {
+            return Err(Error::new(span, "expected `interact(\"interaction\", …)`"));
         }
         let inner;
         parenthesized!(inner in input);
@@ -90,7 +90,7 @@ impl Parse for CallSpec {
                 other => {
                     return Err(Error::new(
                         key.span(),
-                        format!("unknown call option `{other}` — `source` or `params`"),
+                        format!("unknown interact option `{other}` — `source` or `params`"),
                     ))
                 }
             }
@@ -104,12 +104,12 @@ impl Parse for CallSpec {
     }
 }
 
-/// One `key`, `key = "value"`, `key = word`, `key = call(...)` or
+/// One `key`, `key = "value"`, `key = word`, `key = interact(...)` or
 /// `key(K = "v", ...)` item of an attribute's comma list.
 enum AttrVal {
     Flag,
     Str(String),
-    Call(CallSpec),
+    Interact(InteractSpec),
     /// `alias(TextContent = "text", …)` — the `K = "v"` map; only
     /// `alias` takes this form.
     Map(Vec<(String, String)>),
@@ -127,9 +127,9 @@ impl Parse for AttrItem {
         let key_span = key.span();
         let val = if input.peek(Token![=]) {
             input.parse::<Token![=]>()?;
-            // `call(...)` — a `call` ident followed by parens.
+            // `interact(...)` — an `interact` ident followed by parens.
             if input.peek(Ident) && input.peek2(syn::token::Paren) {
-                AttrVal::Call(input.parse::<CallSpec>()?)
+                AttrVal::Interact(input.parse::<InteractSpec>()?)
             } else if input.peek(LitStr) {
                 AttrVal::Str(input.parse::<LitStr>()?.value())
             } else if input.peek(Ident) {
@@ -137,7 +137,7 @@ impl Parse for AttrItem {
             } else {
                 return Err(Error::new(
                     input.span(),
-                    "expected a string, a word, or `call(...)`",
+                    "expected a string, a word, or `interact(...)`",
                 ));
             }
         } else if input.peek(syn::token::Paren) {
@@ -180,16 +180,16 @@ impl Parse for Attrs {
     }
 }
 
-/// Emit `(interaction, source, target-params)` literals for a call
-/// list. `default_source` applies per call when the spec names none —
+/// Emit `(interaction, source, target-params)` literals for an interact
+/// list. `default_source` applies per interact when the spec names none —
 /// `None` (a constructor) makes a missing `source` an authoring error,
 /// as the TS generator does (`this` means nothing before the record
 /// exists).
-fn call_tuples(
-    calls: &[&CallSpec],
+fn interact_tuples(
+    specs: &[&InteractSpec],
     default_source: Option<&str>,
 ) -> syn::Result<Vec<proc_macro2::TokenStream>> {
-    calls
+    specs
         .iter()
         .map(|c| {
             let source = match &c.source {
@@ -199,7 +199,7 @@ fn call_tuples(
                     None => {
                         return Err(Error::new(
                             c.span,
-                            "a constructor call needs a `source` expression URL — \
+                            "a constructor `interact` needs a `source` expression URL — \
                              `this` means nothing before the record exists",
                         ))
                     }
@@ -256,8 +256,8 @@ fn derive_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut name = struct_name.to_string();
     let mut namespace: Option<String> = None;
     let mut target_class: Option<String> = None;
-    let mut constructors: Vec<&CallSpec> = Vec::new();
-    let mut destructors: Vec<&CallSpec> = Vec::new();
+    let mut constructors: Vec<&InteractSpec> = Vec::new();
+    let mut destructors: Vec<&InteractSpec> = Vec::new();
     let mut class_attr: Option<Attrs> = None;
     for attr in &input.attrs {
         if attr.path().is_ident("ad4m") {
@@ -270,8 +270,8 @@ fn derive_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 ("name", AttrVal::Str(v)) => name = v.clone(),
                 ("namespace", AttrVal::Str(v)) => namespace = Some(v.clone()),
                 ("target_class", AttrVal::Str(v)) => target_class = Some(v.clone()),
-                ("constructor", AttrVal::Call(c)) => constructors.push(c),
-                ("destructor", AttrVal::Call(c)) => destructors.push(c),
+                ("constructor", AttrVal::Interact(c)) => constructors.push(c),
+                ("destructor", AttrVal::Interact(c)) => destructors.push(c),
                 (k, _) => {
                     return Err(Error::new(
                         item.key_span,
@@ -343,9 +343,9 @@ fn derive_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let mut relation_kind: Option<String> = None;
         let mut alias: Option<Vec<(String, String)>> = None;
         let mut datatype: Option<String> = None;
-        let mut setters: Vec<&CallSpec> = Vec::new();
-        let mut adders: Vec<&CallSpec> = Vec::new();
-        let mut removers: Vec<&CallSpec> = Vec::new();
+        let mut setters: Vec<&InteractSpec> = Vec::new();
+        let mut adders: Vec<&InteractSpec> = Vec::new();
+        let mut removers: Vec<&InteractSpec> = Vec::new();
         let mut kind: Option<String> = None;
         for item in &attrs.0 {
             match (item.key.as_str(), &item.val) {
@@ -370,9 +370,9 @@ fn derive_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     ))
                 }
                 ("datatype", AttrVal::Str(v)) => datatype = Some(v.clone()),
-                ("setter", AttrVal::Call(c)) => setters.push(c),
-                ("adder", AttrVal::Call(c)) => adders.push(c),
-                ("remover", AttrVal::Call(c)) => removers.push(c),
+                ("setter", AttrVal::Interact(c)) => setters.push(c),
+                ("adder", AttrVal::Interact(c)) => adders.push(c),
+                ("remover", AttrVal::Interact(c)) => removers.push(c),
                 ("kind", AttrVal::Str(v)) if is_relation => kind = Some(v.clone()),
                 (k, AttrVal::Map(_)) => {
                     return Err(Error::new(
@@ -478,9 +478,9 @@ fn derive_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             None => quote! { &[] },
         };
         let dt_lit = opt_lit(&datatype);
-        let setter_ts = call_tuples(&setters, Some("this"))?;
-        let adder_ts = call_tuples(&adders, Some("this"))?;
-        let remover_ts = call_tuples(&removers, Some("this"))?;
+        let setter_ts = interact_tuples(&setters, Some("this"))?;
+        let adder_ts = interact_tuples(&adders, Some("this"))?;
+        let remover_ts = interact_tuples(&removers, Some("this"))?;
         let member_ts = quote! {
             shape.property(
                 #name_lit, #path_lit,
@@ -511,8 +511,8 @@ fn derive_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let target_class = target_class.unwrap_or_else(|| format!("{namespace}{name}"));
     let shape_uri = format!("{namespace}{name}Shape");
 
-    let ctor_ts = call_tuples(&constructors, None)?;
-    let dtor_ts = call_tuples(&destructors, Some("this"))?;
+    let ctor_ts = interact_tuples(&constructors, None)?;
+    let dtor_ts = interact_tuples(&destructors, Some("this"))?;
     let name_lit = LitStr::new(&name, struct_name.span());
     let shape_uri_lit = LitStr::new(&shape_uri, struct_name.span());
     let target_class_lit = LitStr::new(&target_class, struct_name.span());

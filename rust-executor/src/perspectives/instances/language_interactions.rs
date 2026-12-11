@@ -1,4 +1,4 @@
-//! Validated collection interaction commands shared by mutate and the single writes.
+//! Validated collection language interactions shared by mutate and the single writes.
 use super::{
     class_properties, coerce_scalar, require_instance, resolve_writable_class,
     validate::resolve_collection, InstanceError, Pending, WriteStep,
@@ -8,9 +8,10 @@ use crate::perspectives::perspective_instance::PerspectiveInstance;
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Validate every call-backed collection first, then group and run its language
-/// calls. The returned keys are handled; the remaining collections use links.
-pub(super) async fn collection_calls(
+/// Validate every interaction-backed collection first, then group and run its
+/// language interactions. The returned keys are handled; the remaining
+/// collections use links.
+pub(super) async fn collection_language_interactions(
     perspective: &PerspectiveInstance,
     agent: &AgentContext,
     targets: &[(String, String, Vec<String>)],
@@ -27,7 +28,7 @@ pub(super) async fn collection_calls(
 
 pub(super) struct PreparedCollections {
     handled: HashSet<(String, String)>,
-    calls: Vec<(String, String, Vec<Value>)>,
+    interactions: Vec<(String, String, Vec<Value>)>,
     stored: String,
     action: &'static str,
     class_name: String,
@@ -40,7 +41,7 @@ impl PreparedCollections {
         agent: &AgentContext,
         batch: Option<&str>,
     ) -> Result<HashSet<(String, String)>, InstanceError> {
-        if !self.calls.is_empty() {
+        if !self.interactions.is_empty() {
             super::write::check_batch(perspective, batch).await?;
             #[cfg(test)]
             {
@@ -50,7 +51,13 @@ impl PreparedCollections {
                 }
             }
             perspective
-                .run_collection_calls(self.calls, self.action, &self.stored, batch, agent)
+                .run_collection_language_interactions(
+                    self.interactions,
+                    self.action,
+                    &self.stored,
+                    batch,
+                    agent,
+                )
                 .await
                 .map_err(|error| InstanceError::Failed {
                     class_name: self.class_name,
@@ -76,7 +83,7 @@ pub(super) async fn prepare_collections(
         "ad4m://adder"
     };
     let mut handled = HashSet::new();
-    let mut calls = Vec::new();
+    let mut interactions = Vec::new();
     let mut stored = id.to_string();
     for (class, collection, items) in targets {
         let failed = |error| InstanceError::Failed {
@@ -100,14 +107,14 @@ pub(super) async fn prepare_collections(
             .validate_property_actions(&class_name, property, action, id)
             .await
             .map_err(failed)?;
-        let calls_language = perspective
+        let has_language_interaction = perspective
             .has_interaction_command(&shape.target_class, property, action)
             .await
             .map_err(failed)?;
         let mut values = Vec::with_capacity(items.len());
         for item in items {
             let value = Value::String(item.clone());
-            values.push(if remove && !calls_language {
+            values.push(if remove && !has_language_interaction {
                 value
             } else {
                 coerce_scalar(info, &value).map_err(invalid)?
@@ -115,15 +122,15 @@ pub(super) async fn prepare_collections(
         }
         stored =
             require_instance(perspective, &class_name, &shape.target_class, id, pending).await?;
-        if !calls_language {
+        if !has_language_interaction {
             continue;
         }
         handled.insert((class.clone(), collection.clone()));
-        calls.push((class_name, property.to_string(), values));
+        interactions.push((class_name, property.to_string(), values));
     }
     Ok(PreparedCollections {
         handled,
-        calls,
+        interactions,
         stored,
         action,
         class_name: targets.first().map(|t| t.0.clone()).unwrap_or_default(),

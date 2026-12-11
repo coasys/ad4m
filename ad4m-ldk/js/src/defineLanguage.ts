@@ -207,7 +207,7 @@ function isInteractionCommand(action: unknown): action is { source?: unknown; ta
  * `target`. Returns a new shape; the `generateSHACL()` output (which callers
  * may memoize) is never mutated.
  */
-export function resolveMountCallSources<T>(shape: T, languageAddress: string): T {
+export function resolveMountInteractionSources<T>(shape: T, languageAddress: string): T {
     const sub = (v: unknown) =>
         typeof v === "string" && v.includes("{language}")
             ? v.replaceAll("{language}", languageAddress)
@@ -252,7 +252,7 @@ function listHasLanguage(list: unknown): boolean {
 
 /**
  * Whether an interaction command's `source` or `target` still contains `{language}`.
- * Only the lists `resolveMountCallSources` rewrites are checked — constructor,
+ * Only the lists `resolveMountInteractionSources` rewrites are checked — constructor,
  * destructor, setter, adder and remover. Other shape text (an
  * `interpretation_hint`, a path, a `has_value`) is left alone and must not
  * force a `languageAddress()` call.
@@ -590,7 +590,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
                     }
                     shapes.push({
                         name,
-                        shape: address === undefined ? shape : resolveMountCallSources(shape, address),
+                        shape: address === undefined ? shape : resolveMountInteractionSources(shape, address),
                     });
                 }
                 for (const entry of shapes) {

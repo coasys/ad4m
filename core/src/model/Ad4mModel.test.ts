@@ -4560,10 +4560,10 @@ describe("Model writes: one mutate op per write", () => {
   });
 });
 
-describe("call writers on the SDK save path", () => {
-  // Shape actions own the dispatch of call-backed fields.
-  @Model({ name: "CallBackedPost" })
-  class CallBackedPost extends Ad4mModel {
+describe("interact writers on the SDK save path", () => {
+  // Shape actions own the dispatch of interaction-backed fields.
+  @Model({ name: "InteractBackedPost" })
+  class InteractBackedPost extends Ad4mModel {
     @Optional({ through: "cb://title", setter: { interaction: "set_title" } })
     title?: string;
 
@@ -4579,9 +4579,9 @@ describe("call writers on the SDK save path", () => {
       uuid: "test-perspective-uuid",
     }) as any;
 
-  it("a property with a call setter is sent through mutate", async () => {
+  it("a property with an interact setter is sent through mutate", async () => {
     const perspective = makePerspective();
-    const card = new CallBackedPost(perspective, "cb://post/1") as any;
+    const card = new InteractBackedPost(perspective, "cb://post/1") as any;
     card.takeSnapshot(); // as fetched — save() takes the update path
     card.title = "new title";
 
@@ -4589,9 +4589,9 @@ describe("call writers on the SDK save path", () => {
     expect(perspective.mutate).toHaveBeenCalledWith([expect.objectContaining({ op: "update", set: { title: "new title" } })], { batch: "batch-1" });
   });
 
-  it("relation helpers send call-backed collections through mutate", async () => {
+  it("relation helpers send interaction-backed collections through mutate", async () => {
     const perspective = makePerspective();
-    const card = new CallBackedPost(perspective, "cb://post/1") as any;
+    const card = new InteractBackedPost(perspective, "cb://post/1") as any;
     await card.addMembers("cb://m/1");
     await card.removeMembers("cb://m/1");
     await card.setMembers(["cb://m/1"]);
@@ -4602,9 +4602,9 @@ describe("call writers on the SDK save path", () => {
     ]);
   });
 
-  it("create() still hands a call-setter property to the executor, which runs the shape's call", async () => {
+  it("create() still hands an interact-setter property to the executor, which runs the shape's interaction", async () => {
     const perspective = makePerspective();
-    await CallBackedPost.create(perspective, { title: "t" }, { batchId: "batch-1" });
+    await InteractBackedPost.create(perspective, { title: "t" }, { batchId: "batch-1" });
 
     expect(perspective.mutate).toHaveBeenCalledTimes(1);
     const [ops] = perspective.mutate.mock.calls[0];
