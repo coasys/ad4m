@@ -159,7 +159,7 @@ export default defineLanguage({
 ```
 
 `mount.classes` builds `mountShapes()` from each class's
-`generateSHACL()`. It replaces `{language}` in a call's `source` or
+`generateSHACL()`. It replaces `{language}` in an interaction command's `source` or
 `target` with your Language's address (the `languageAddress()` host
 import). `mount.snapshot` becomes `mountSnapshot()`. If you prefer to
 write the SHACL yourself, `mount: { shapes, snapshot }` still works.
@@ -180,13 +180,13 @@ your interactions:
 | `@Model` `constructorActions` | an instance is created |
 | `@Model` `destructorActions` | an instance is removed |
 
-A call option is `{ interaction, source?, params? }`. `params` is a JSON
+An interaction command option is `{ interaction, source?, params? }`. `params` is a JSON
 object as text and defaults to `{}`. The executor merges the caller's
 values over it and passes the merged object to your interaction as its
 only argument. Properties that share a source and an interaction in one
-write share one call.
+write share one interaction.
 
-### How a call finds your Language
+### How an interaction finds your Language
 
 1. The URL of a mounted record is your Language's own expression URL:
    `<language address>://<expression address>`.
@@ -201,7 +201,7 @@ write share one call.
 
 ### What an interaction returns
 
-An interaction that a call runs returns a delta:
+An interaction returns a delta:
 
 ```typescript
 {
@@ -216,7 +216,7 @@ record, and the create returns `<language address>://t2`.
 
 ### Pushing changes
 
-When a record changes outside a call (another agent, a remote service),
+When a record changes outside an interaction (another agent, a remote service),
 send the same delta as a signal:
 
 ```typescript
@@ -228,11 +228,11 @@ every 15 seconds, so a missed signal is corrected then.
 
 ### Rules
 
-- A class's action list holds either calls or links, never both. The
+- A class's action list holds either interactions or links, never both. The
   decorators make sure of this.
-- Calls are not rolled back, and a write that calls your Language cannot
-  run inside a batch.
-- A call runs as the agent who made the write. On a multi-user executor
+- Interactions are not rolled back, and a write that interacts with your
+  Language cannot run inside a batch.
+- An interaction runs as the agent who made the write. On a multi-user executor
   that can be a managed user, so use the host imports (`agentDid()` and
   the rest) instead of a cached identity.
 - `mountSnapshot()` runs as the owner of the mounting perspective. A perspective
