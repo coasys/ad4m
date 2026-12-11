@@ -438,7 +438,6 @@ pub struct SfuDataMessage {
     pub data: String,
 }
 
-
 /// Result of a `call_join` — SDP answer + optional cascade redirect +
 /// stream mapping for the joining peer.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
