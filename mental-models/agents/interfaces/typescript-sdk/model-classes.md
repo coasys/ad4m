@@ -11,7 +11,7 @@ A **model class** is a TypeScript class that extends `Ad4mModel` and carries dec
 | App call | SDK path | Executor RPC |
 |---|---|---|
 | `Message.register(perspective)`, `Ad4mModel.registerAll(perspective, [..])` | `generateSHACL()` from the decorators → `PerspectiveProxy.registerShapes`, one call for all classes | `perspective.registerShapes` (`RegisterResult`: `unchanged`, `written`, `generation`) |
-| `new Message(perspective); m.save()` (new), `Message.create(..)` | one `create` op with the initial values and relations (and `parent` when given); adopts the returned id, including a call constructor's minted URL | `perspective.mutate` |
+| `new Message(perspective); m.save()` (new), `Message.create(..)` | one `create` op with the initial values and relations (and `parent` when given); adopts the returned id, including an interaction constructor's minted URL | `perspective.mutate` |
 | `m.save()` (fetched), `Message.update(..)` | one `update` op with only the fields changed since the snapshot; a value of `null` or `''` clears the property (the executor refuses it on a required one) | `perspective.mutate` |
 | `m.delete()`, `Message.delete(..)` | one `delete` op: the executor runs the destructor, or for a class without one removes the links of its own predicates, then every incoming link | `perspective.mutate` |
 | `Message.findAll(perspective, query)`, `findOne`, `count`, `paginate`, `page` | `prepareModelQueryParams` → class name + query JSON; `page` sends `after`, a keyset cursor on the timestamp order | `perspective.modelQuery` |
