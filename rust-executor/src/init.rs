@@ -62,60 +62,168 @@ pub fn init(
     Ok(())
 }
 
-/// Names that mark a folder as an executor's data folder. A reset empties only a
-/// folder holding at least one, so `init --reset` with a mistyped `--data-path` does
-/// not delete an unrelated folder's contents.
-const STATE_MARKERS: &[&str] = &[
-    "ad4m",
-    "ad4m_db.sqlite",
-    "ad4m_db.sqlite-wal",
-    "ad4m_db.sqlite-shm",
+/// The file that alone proves a folder is an executor's data folder: `run`'s
+/// database, written at the folder's root and nowhere else.
+const PRIMARY_MARKER: &str = "ad4m_db.sqlite";
+
+/// Further files `init` and `run` write at a data folder's root, and only there.
+/// Secondary evidence: two of them together also prove the folder is the
+/// executor's own — the pair `init` writes (`last-seen-version`,
+/// `mainnet_seed.seed`) is the minimum an initialized folder holds.
+/// `executor.lock` counts: before the lock is taken, its presence means an
+/// executor once ran in the folder.
+const SECONDARY_MARKERS: &[&str] = &[
     "ad4m.log",
     "ad4m-host-config.json",
+    "ad4m_db.sqlite-shm",
+    "ad4m_db.sqlite-wal",
     "apps_data.json",
     "executor.lock",
     "executor-port",
     "last-seen-version",
     "launcher-state.json",
     "mainnet_seed.seed",
-    "mainnet_seed.json",
 ];
+
+/// Canonical locations a reset must never empty, reached through symlinks or
+/// `..` components alike: the filesystem root, the system temp dir, and the
+/// well-known parent directories (home, config, data, documents…) a mistaken
+/// `--data-path` lands on — each holds far more than one executor's state.
+fn dangerous_reset_roots() -> Vec<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    roots.extend(
+        [
+            dirs::home_dir(),
+            dirs::config_dir(),
+            dirs::config_local_dir(),
+            dirs::data_dir(),
+            dirs::data_local_dir(),
+            dirs::cache_dir(),
+            dirs::state_dir(),
+            dirs::document_dir(),
+            dirs::download_dir(),
+            dirs::desktop_dir(),
+            dirs::picture_dir(),
+            dirs::video_dir(),
+            dirs::audio_dir(),
+            dirs::public_dir(),
+            dirs::template_dir(),
+            dirs::font_dir(),
+            dirs::executable_dir(),
+            dirs::runtime_dir(),
+            dirs::preference_dir(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    roots
+}
+
+/// Whether `canonical` (the target folder, already resolved) is a location a
+/// reset must never empty: the filesystem root or a [`dangerous_reset_roots`]
+/// entry.
+fn dangerous_reset_target(canonical: &Path) -> bool {
+    if canonical.parent().is_none() {
+        return true;
+    }
+    dangerous_reset_roots()
+        .iter()
+        .any(|root| root.canonicalize().unwrap_or_else(|_| root.clone()) == canonical)
+}
+
+/// Whether `entries` proves `folder` is an executor's data folder: the database
+/// itself, or two [`SECONDARY_MARKERS`] files. A marker counts only as a regular
+/// file — a symlink at a marker name is refused outright (an executor writes no
+/// symlinks there), and anything else is skipped: a directory, so a parent that
+/// merely contains a folder named `ad4m` (a checkout, the CLI's config dir) is
+/// not the executor's, and `mainnet_seed.json` is no marker (the source tree
+/// ships a file by that name).
+fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), AnyError> {
+    let mut primary = false;
+    let mut secondary = 0;
+    for entry in entries {
+        let name = entry.file_name();
+        if !(name == PRIMARY_MARKER || SECONDARY_MARKERS.contains(&name.to_string_lossy().as_ref()))
+        {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            bail!(
+                "Refusing to reset {}: {} is a symlink — an executor writes only \
+                 regular files into its data folder. Check --data-path.",
+                folder.display(),
+                name.to_string_lossy()
+            );
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if name == PRIMARY_MARKER {
+            primary = true;
+        } else {
+            secondary += 1;
+        }
+    }
+    if primary || secondary >= 2 {
+        return Ok(());
+    }
+    bail!(
+        "Refusing to reset {}: it holds no executor state, so it does not look like \
+         an executor's data folder. Check --data-path, or empty the folder by hand \
+         if it is meant to be one.",
+        folder.display()
+    );
+}
 
 /// Empties an executor's data folder: the agent file with the keystore, the SQLite
 /// database, the perspectives, the conductor's data, the seed, the launcher's config —
 /// everything `init` and `run` ever wrote. The `init` after it starts the folder from
 /// nothing, so the next `run` holds no agent and `agent.generate` makes a new DID.
 /// The folder itself stays (it may be a mount point, and `init` repopulates it) and so
-/// does the lock file: taking that lock is what keeps a fresh `run` from starting on a
-/// half-wiped folder while the wipe runs.
+/// does the lock file.
 ///
-/// Refuses while another executor holds the folder's lock (`DataFolderBusy`): wiping
-/// under a running executor would corrupt its state. A missing or empty folder is not
-/// an error — there is nothing to reset. A non-empty folder without any
-/// [`STATE_MARKERS`] entry is refused: a reset must not empty a folder that is not the
-/// executor's.
-pub fn reset_data_folder(app_data_path: &Path) -> Result<(), AnyError> {
-    let entries = match fs::read_dir(app_data_path) {
-        Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if entries.is_empty() {
-        return Ok(());
+/// The returned guard is the folder's [`DataFolderLock`], taken before the wipe's
+/// enumeration. The caller keeps it through the `init` and the operator record
+/// after it — including on an empty or missing folder — so a `run` can never
+/// start on a half-initialized one.
+///
+/// Refusals run before anything is written, so a refused folder keeps no
+/// `executor.lock` either:
+/// - the canonical target is the filesystem root or a well-known parent
+///   directory ([`dangerous_reset_target`]);
+/// - another executor holds the folder's lock ([`ExitReason::DataFolderBusy`]);
+/// - the folder is non-empty (more than `executor.lock`) with no evidence of
+///   being the executor's own, or a marker name is a symlink
+///   ([`check_executor_state`]). A mistyped `--data-path` cannot empty an
+///   unrelated folder.
+///
+/// A missing or empty folder is not an error — there is nothing to reset.
+pub fn reset_data_folder(app_data_path: &Path) -> Result<DataFolderLock, AnyError> {
+    if app_data_path.exists() {
+        let canonical = app_data_path.canonicalize()?;
+        if dangerous_reset_target(&canonical) {
+            bail!(
+                "Refusing to reset {}: it resolves to {}, a location a reset \
+                 must never empty — check --data-path.",
+                app_data_path.display(),
+                canonical.display()
+            );
+        }
+        let entries = fs::read_dir(app_data_path)?.collect::<Result<Vec<fs::DirEntry>, _>>()?;
+        if entries
+            .iter()
+            .any(|entry| entry.file_name() != DataFolderLock::FILE_NAME)
+        {
+            check_executor_state(app_data_path, &entries)?;
+        }
     }
-    if !entries
-        .iter()
-        .any(|entry| STATE_MARKERS.contains(&entry.file_name().to_string_lossy().as_ref()))
-    {
-        bail!(
-            "Refusing to reset {}: it holds no executor state, so it does not look like \
-             an executor's data folder. Check --data-path, or empty the folder by hand \
-             if it is meant to be one.",
-            app_data_path.display()
-        );
-    }
-    let _lock = DataFolderLock::take(app_data_path)?;
-    for entry in entries {
+    let lock = DataFolderLock::take(app_data_path)?;
+    // The listing the wipe deletes from is read under the lock: entries created
+    // between the evidence check and here are removed too, and an executor that
+    // started meanwhile was already refused by `take`.
+    for entry in fs::read_dir(app_data_path)? {
+        let entry = entry?;
         if entry.file_name() == DataFolderLock::FILE_NAME {
             continue;
         }
@@ -126,7 +234,7 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(), AnyError> {
             fs::remove_file(&path)?;
         }
     }
-    Ok(())
+    Ok(lock)
 }
 
 fn write_seed_config(
@@ -253,7 +361,7 @@ mod tests {
     fn reset_empties_a_used_data_folder_and_init_repopulates_it() {
         let dir = tempfile::tempdir().unwrap();
         used_data_folder(dir.path());
-        reset_data_folder(dir.path()).unwrap();
+        let _guard = reset_data_folder(dir.path()).unwrap();
         let rest: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -274,12 +382,124 @@ mod tests {
     fn reset_refuses_a_folder_without_executor_state() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("notes.txt"), "mine").unwrap();
-        let err = reset_data_folder(dir.path()).unwrap_err().to_string();
+        let err = reset_data_folder(dir.path()).err().unwrap().to_string();
         assert!(
             err.contains("does not look like an executor's data folder"),
             "{err}"
         );
         assert!(dir.path().join("notes.txt").exists());
+    }
+
+    /// A parent directory that merely contains a folder named `ad4m` is not the
+    /// executor's data folder: a projects directory holding the AD4M checkout,
+    /// and a config parent holding the CLI's `ad4m/` session directory, are
+    /// refused with every sibling kept.
+    #[test]
+    fn reset_refuses_a_parent_with_an_ad4m_child() {
+        // A checkout-like child: a directory named `ad4m` is no evidence.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("ad4m").join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("other-project")).unwrap();
+        fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        let err = reset_data_folder(dir.path()).err().unwrap().to_string();
+        assert!(
+            err.contains("does not look like an executor's data folder"),
+            "{err}"
+        );
+        assert!(dir.path().join("ad4m/src").exists());
+        assert!(dir.path().join("notes.txt").exists());
+
+        // A config-parent-like child: `ad4m/hosting-session.json` beside
+        // unrelated application directories.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("ad4m")).unwrap();
+        fs::write(dir.path().join("ad4m/hosting-session.json"), "{}").unwrap();
+        fs::create_dir_all(dir.path().join("other-app")).unwrap();
+        fs::write(dir.path().join("other-app/config.toml"), "k = 1").unwrap();
+        let err = reset_data_folder(dir.path()).err().unwrap().to_string();
+        assert!(
+            err.contains("does not look like an executor's data folder"),
+            "{err}"
+        );
+        assert!(dir.path().join("ad4m/hosting-session.json").exists());
+        assert!(dir.path().join("other-app/config.toml").exists());
+    }
+
+    /// One weak file is no evidence: `mainnet_seed.json` (the name the source
+    /// tree ships its seed under) or a lone `ad4m.log` does not prove the
+    /// folder is the executor's own.
+    #[test]
+    fn reset_refuses_a_single_weak_marker() {
+        for marker in ["mainnet_seed.json", "ad4m.log", "last-seen-version"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(marker), "{}").unwrap();
+            fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+            let err = reset_data_folder(dir.path()).err().unwrap().to_string();
+            assert!(
+                err.contains("does not look like an executor's data folder"),
+                "{marker}: {err}"
+            );
+            assert!(dir.path().join("notes.txt").exists(), "{marker}");
+        }
+    }
+
+    /// A marker name held by a symlink is refused outright: an executor writes
+    /// only regular files into its data folder.
+    #[cfg(unix)]
+    #[test]
+    fn reset_refuses_a_symlinked_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ad4m_db.sqlite"), "db").unwrap();
+        fs::write(dir.path().join("last-seen-version"), "0.0.0").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("elsewhere"), "untouched").unwrap();
+        std::os::unix::fs::symlink(
+            target.path().join("elsewhere"),
+            dir.path().join("mainnet_seed.seed"),
+        )
+        .unwrap();
+        let err = reset_data_folder(dir.path()).err().unwrap().to_string();
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(
+            fs::read_to_string(target.path().join("elsewhere")).unwrap(),
+            "untouched"
+        );
+        assert!(dir.path().join("ad4m_db.sqlite").exists());
+    }
+
+    /// The canonical target must not be a dangerous parent: the system temp dir
+    /// and the filesystem root are refused before anything is written (a
+    /// refusal drops no `executor.lock` into the folder either).
+    #[test]
+    fn reset_refuses_dangerous_targets() {
+        let temp = std::env::temp_dir();
+        let had_lock = temp.join(DataFolderLock::FILE_NAME).exists();
+        let err = reset_data_folder(&temp).err().unwrap().to_string();
+        assert!(err.contains("must never empty"), "{err}");
+        assert_eq!(
+            temp.join(DataFolderLock::FILE_NAME).exists(),
+            had_lock,
+            "a refused folder keeps no trace"
+        );
+        if Path::new("/").exists() {
+            let err = reset_data_folder(Path::new("/")).err().unwrap().to_string();
+            assert!(err.contains("must never empty"), "{err}");
+        }
+    }
+
+    /// The returned guard is the folder's lock: a competing executor start is
+    /// refused while the reset and the `init` after it run.
+    #[test]
+    fn reset_holds_the_lock_for_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ad4m_db.sqlite"), "db").unwrap();
+        let guard = reset_data_folder(dir.path()).unwrap();
+        let err = DataFolderLock::take(dir.path())
+            .err()
+            .expect("a competing take must be refused while the guard is held");
+        assert_eq!(exit_code_of(&err), ExitReason::DataFolderBusy.code());
+        drop(guard);
+        DataFolderLock::take(dir.path()).expect("free again once the guard is dropped");
     }
 
     /// While an executor holds the folder's lock, a reset is refused (79) and the
@@ -288,17 +508,30 @@ mod tests {
     fn reset_refuses_while_an_executor_holds_the_folder() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("ad4m")).unwrap();
+        fs::write(dir.path().join("ad4m_db.sqlite"), "db").unwrap();
         let _held = DataFolderLock::take(dir.path()).unwrap();
-        let err = reset_data_folder(dir.path()).unwrap_err();
+        let err = reset_data_folder(dir.path()).err().unwrap();
         assert_eq!(exit_code_of(&err), ExitReason::DataFolderBusy.code());
         assert!(dir.path().join("ad4m").exists());
+        assert!(dir.path().join("ad4m_db.sqlite").exists());
     }
 
-    /// Nothing to reset is not an error.
+    /// Nothing to reset is not an error: an empty folder, a missing folder and a
+    /// folder holding only `executor.lock` all succeed and hand back the lock.
     #[test]
     fn reset_accepts_an_empty_or_missing_folder() {
         let dir = tempfile::tempdir().unwrap();
         reset_data_folder(dir.path()).unwrap();
         reset_data_folder(&dir.path().join("not-there")).unwrap();
+        // Only `executor.lock` (e.g. an already wiped folder): the guard still
+        // comes back, so `init` runs under it.
+        let wiped = tempfile::tempdir().unwrap();
+        fs::write(wiped.path().join(DataFolderLock::FILE_NAME), "").unwrap();
+        let guard = reset_data_folder(wiped.path()).unwrap();
+        let err = DataFolderLock::take(wiped.path())
+            .err()
+            .expect("a competing take must be refused while the guard is held");
+        assert_eq!(exit_code_of(&err), ExitReason::DataFolderBusy.code());
+        drop(guard);
     }
 }
