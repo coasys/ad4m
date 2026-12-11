@@ -984,7 +984,9 @@ async fn run_op(
                         class_name = added.class_name;
                     }
                     details.links_added += added.links_added;
-                    details.already_member = added.already_member;
+                    // One flag for the whole `add` map: any item already a member
+                    // makes it true, as `links_added` counts them all.
+                    details.already_member |= added.already_member;
                     base_uri = added.base_uri;
                 }
             }
