@@ -164,7 +164,9 @@ struct Pending {
     joins: Vec<PendingJoin>,
     /// The sessions of the agent in the room that a later join of the same
     /// device replaced, with the order number of the replacement. Only those
-    /// a join in flight can still need ([`Pending::prune`]).
+    /// a join in flight can still need: a named join that of its own session,
+    /// a join that waits for the service those of sessions without a route
+    /// ([`Routes::route`], [`Pending::prune`]).
     replaced: Vec<(u64, String)>,
 }
 
@@ -342,12 +344,19 @@ impl Routes {
                 e.target_did.clone(),
             );
             state.order += 1;
+            let pid = &e.participant_id;
+            // A session with a route is a settled or named join's, never that
+            // of a join still waiting for the service.
+            let routed = state.conns.values().any(|c| c.sessions.contains_key(pid));
             for conn in state.conns.values_mut() {
                 if let Some(pending) = conn.pending.get_mut(&claim) {
-                    pending
-                        .replaced
-                        .push((state.order, e.participant_id.clone()));
-                    pending.prune();
+                    let needed = pending.joins.iter().any(|join| match &join.session {
+                        Some(session) => session == pid,
+                        None => !routed,
+                    });
+                    if needed {
+                        pending.replaced.push((state.order, pid.clone()));
+                    }
                 }
             }
         }
@@ -673,8 +682,7 @@ impl SfuHub {
                     let pid = &joined.session.participant_id;
                     if !pid.is_empty() {
                         let instance = joined.session.room_instance.clone();
-                        self.own(conn, pid, &claim.0, instance.clone(), &claim.1);
-                        self.name_session(conn, &claim, start, pid);
+                        self.own_join(conn, &claim, start, pid, instance.clone());
                         #[cfg(test)]
                         self.pause_before_join_check().await;
                         // Asked after the route is there: whatever ends the
@@ -831,16 +839,31 @@ impl SfuHub {
         }
     }
 
-    /// The service gave the join of `claim` on `conn` that started at `start`
-    /// the session `pid`: from now on it needs only that session's
-    /// replacement.
-    fn name_session(&self, conn: ConnId, claim: &(SfuRoomRef, String), start: u64, pid: &str) {
+    /// Give the session `pid` that the service gave the join of `claim` on
+    /// `conn` (started at `start`) its route, and name it on the join, under
+    /// one lock: from now on the join needs only that session's replacement,
+    /// and a session with a route is never a waiting join's.
+    fn own_join(
+        &self,
+        conn: ConnId,
+        claim: &(SfuRoomRef, String),
+        start: u64,
+        pid: &str,
+        instance: String,
+    ) {
         let mut state = self.routes.lock();
-        let Some(pending) = state
-            .conns
-            .get_mut(&conn)
-            .and_then(|c| c.pending.get_mut(claim))
-        else {
+        let Some(c) = state.conns.get_mut(&conn) else {
+            return;
+        };
+        c.sessions.insert(
+            pid.to_string(),
+            Owned {
+                room: claim.0.clone(),
+                instance,
+                agent_did: claim.1.clone(),
+            },
+        );
+        let Some(pending) = c.pending.get_mut(claim) else {
             return;
         };
         if let Some(join) = pending.joins.iter_mut().find(|join| join.start == start) {

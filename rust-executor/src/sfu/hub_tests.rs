@@ -1152,6 +1152,40 @@ async fn overlapping_joins_keep_only_the_replacements_they_can_need() {
     assert_eq!(recorded(), 0);
 }
 
+/// A join that still waits for the service keeps no replacement of a session
+/// that has a route (that session is another join's), only those of sessions
+/// without one, of which its own may be one.
+#[tokio::test]
+async fn a_join_waiting_for_the_service_keeps_only_replacements_of_unrouted_sessions() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let alice = agent();
+    let claim = (room("waiting"), alice.did.clone());
+    let recorded = || {
+        hub.routes
+            .lock()
+            .conns
+            .get(&LOCAL_CONN)
+            .unwrap()
+            .pending
+            .get(&claim)
+            .map_or(0, |pending| pending.replaced.len())
+    };
+    // A join of the claim that the service has not answered yet.
+    let start = hub.pend(LOCAL_CONN, &claim);
+    for n in 1..=50 {
+        join(&hub, LOCAL_CONN, &alice, "waiting", &format!("k{n}")).await;
+    }
+    assert_eq!(recorded(), 0);
+    // A session the service made and no route holds yet, as the waiting
+    // join's own would be: its replacement is kept.
+    let unrouted = signed_join(&alice, &room("waiting"), "unrouted", AUDIENCE);
+    hub.service().handle(unrouted, open()).await.unwrap();
+    join(&hub, LOCAL_CONN, &alice, "waiting", "k51").await;
+    assert_eq!(recorded(), 1);
+    hub.settle(LOCAL_CONN, &claim, start);
+    assert_eq!(recorded(), 0);
+}
+
 /// A join that stays in flight while many later joins of its device replace
 /// one another keeps only the replacement of its own session.
 #[tokio::test]
