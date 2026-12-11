@@ -1493,12 +1493,14 @@ mod tests {
         let previous = std::env::var(SESSION_ENV).ok();
         std::env::set_var(SESSION_ENV, &override_path);
         let resolved = session_path();
-        match previous {
-            Some(v) => std::env::set_var(SESSION_ENV, v),
-            None => std::env::remove_var(SESSION_ENV),
+        // The default path is resolved with the variable unset — a caller's own
+        // AD4M_HOSTING_SESSION must not leak into it — then restored.
+        std::env::remove_var(SESSION_ENV);
+        let default = session_path();
+        if let Some(v) = previous {
+            std::env::set_var(SESSION_ENV, v);
         }
         assert_eq!(resolved, override_path);
-        let default = session_path();
         assert_eq!(default.file_name().unwrap(), "hosting-session.json");
         assert_eq!(default.parent().unwrap().file_name().unwrap(), "ad4m");
     }
