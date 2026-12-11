@@ -359,6 +359,54 @@ async fn a_request_without_expression_update_may_not_make_an_interaction() {
     assert_eq!(url, Some(format!("{lang}://t1")));
 }
 
+/// A link-constructor create mints no id: reusing a provisional id an
+/// interaction minted must not replace the alias with an identity one, or
+/// later ops would name the second create's instance.
+#[tokio::test]
+async fn a_same_id_link_create_keeps_the_minted_alias() {
+    let lang = load_mount_test_language().await;
+    let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
+    p.register_shape_json(
+        r#"{
+            "target_class": "ns://Note",
+            "constructor_actions": [
+                {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+            ],
+            "properties": [
+                {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
+                 "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://note_title","target":"value"}]}
+            ]
+        }"#,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    crate::perspectives::instances::mutate(
+        &mut p,
+        &ctx,
+        serde_json::from_value(json!([
+            {"op":"create","class":"MountThing","id":"test://temporary","values":{"title":"a"}},
+            {"op":"create","class":"Note","id":"test://temporary","values":{"title":"note"}},
+            {"op":"update","class":"MountThing","id":"test://temporary","set":{"title":"b"}}
+        ]))
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // The update named the minted id, not the Note the provisional now names.
+    let served = interactions(&lang).await;
+    assert_eq!(
+        served,
+        vec![
+            json!({"address": "class/MountThing", "name": "create", "params": {"title": "a"}}),
+            json!({"address": "t1", "name": "update", "params": {"title": "b"}}),
+        ]
+    );
+}
+
 #[test]
 fn an_interaction_result_parses_or_says_why_not() {
     use super::interaction_commands::parse_language_interaction_result;

@@ -482,7 +482,13 @@ async fn run_ops(
             pending.removed(&shape.target_class, &mutated.id);
         }
         if let Some(provisional) = provisional.filter(|id| !id.trim().is_empty()) {
-            aliases.insert(link_target(provisional.trim()), mutated.id.clone());
+            let given = link_target(provisional.trim());
+            // Only an interaction constructor mints a different id. An identity alias
+            // rewrites nothing, and under a reused id it would hide the minted id an
+            // earlier create recorded.
+            if given != mutated.id {
+                aliases.insert(given, mutated.id.clone());
+            }
         }
         done.push(mutated);
         #[cfg(test)]
