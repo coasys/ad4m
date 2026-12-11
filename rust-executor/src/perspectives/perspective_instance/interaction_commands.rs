@@ -592,10 +592,12 @@ impl PerspectiveInstance {
     /// Refuse, before the first interaction, one whose language this
     /// perspective has not given to the class it writes for.
     ///
-    /// A shape is a shared link any member may write, so a member can
-    /// give a class a setter that invokes any interaction on any installed
-    /// language; another member's ordinary write then makes that interaction
-    /// run under their own identity (final review P1-1). The mount engine
+    /// An interaction always runs under the identity of the agent doing the
+    /// write, never the instance's creator or the shape's author. But a shape
+    /// is a shared link any member may write: member A can give a class a
+    /// setter that invokes any interaction on any installed language, and
+    /// member B's ordinary write then runs A's chosen interaction under B's
+    /// identity (final review P1-1). The mount engine
     /// (#1914) narrows this: the interaction's language must be held by a
     /// purpose in force, and that purpose must claim the class. Without
     /// the mount engine there are no purposes, so this build does not
