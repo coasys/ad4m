@@ -23,7 +23,7 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`)
 
 Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, friends, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists.
 
-`ad4m-executor init --reset` empties the folder (`init::reset_data_folder`): every entry above goes, the folder itself and `executor.lock` stay. It refuses while an executor holds the lock, and on a non-empty folder that shows none of the executor's files at all. The `init` after it writes only `last-seen-version` and `mainnet_seed.seed`, so the next `run` starts with no agent.
+`ad4m-executor init --reset` empties the folder (`init::reset_data_folder`): every entry above goes, the folder itself and `executor.lock` stay, and the lock is held from before the wipe through the `init` and the operator record after it — a `run` never starts on a half-initialized folder. It refuses while an executor holds the lock, on a canonical target it must never empty (the filesystem root, the home or config/data directories), and on a non-empty folder that shows no executor state of its own — evidence is `ad4m_db.sqlite` or two of the files `init`/`run` write only at this root; a folder merely containing an `ad4m` child does not qualify, and a marker name held by a symlink refuses it outright. A refused folder keeps no trace, not even an `executor.lock`. The `init` after it writes only `last-seen-version` and `mainnet_seed.seed`, so the next `run` starts with no agent.
 
 Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 
