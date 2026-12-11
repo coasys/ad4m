@@ -104,7 +104,7 @@ impl LanguageController {
     pub async fn expression_interact(
         &self,
         url: &str,
-        _call: &crate::types::InteractionCall,
+        _interaction: &crate::types::InteractionCall,
         _agent: &AgentContext,
     ) -> Result<Option<String>, LanguageError> {
         Err(unavailable(url))

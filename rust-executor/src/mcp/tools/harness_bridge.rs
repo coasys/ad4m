@@ -73,19 +73,19 @@ impl Ad4mMcpHandler {
     /// or widen a session have none on purpose.
     pub(crate) async fn call_tool_by_name(&self, name: &str, args: Value) -> Result<String> {
         // The same scopes `call_tool` puts a tool call under: the link writes the
-        // tool makes count for the caller's agent (`GET /metrics`), and a call
-        // action needs `expression:update`.
+        // tool makes count for the caller's agent (`GET /metrics`), and an
+        // interaction command needs `expression:update`.
         let session = self.session().await.ok();
         let did = session.as_ref().and_then(|s| s.acts_as_did());
         let may_interact = session.is_some_and(|s| {
             s.require(&crate::agent::capabilities::defs::EXPRESSION_UPDATE_CAPABILITY)
                 .is_ok()
         });
-        let call = crate::perspectives::perspective_instance::with_interact_grant(
+        let work = crate::perspectives::perspective_instance::with_interact_grant(
             may_interact,
             self.dispatch_by_name(name, args),
         );
-        crate::metrics::as_caller(did.as_deref(), call).await
+        crate::metrics::as_caller(did.as_deref(), work).await
     }
 
     /// [`Self::call_tool_by_name`]'s dispatch, unscoped.

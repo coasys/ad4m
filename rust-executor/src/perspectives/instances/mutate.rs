@@ -14,33 +14,35 @@
 //!   may no longer follow from it, so nothing is merged (`BatchConflict`, retryable).
 //! - An update op writes its `set` properties, then its `remove` items, then its `add` items.
 
-//! Shape calls execute as the writer after each op stages, except constructors whose ids
-//! are needed to stage. They execute outside link staging. Their
+//! Shape language interactions execute as the writer after each op stages, except
+//! constructors whose ids are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
 //! them; the write core's own batch only makes the graph writes atomic.
 //!
 //! ## Why there is more here than a loop over ops: interaction commands
 //!
-//! A shape action can call a language (`interact`) instead of only writing links. Links stage
-//! in the batch and can be discarded; a language call takes effect at once and cannot. Most of
-//! this module exists to keep "the call fails as a whole" true in that world, by refusing
-//! before the first call whatever would make the call fail after it:
+//! A shape action can invoke a language interaction (`interact`) instead of only writing
+//! links. Links stage in the batch and can be discarded; a language interaction takes effect
+//! at once and cannot. Most of this module exists to keep "the call fails as a whole" true
+//! in that world, by refusing before the first interaction whatever would make the call
+//! fail after it:
 //!
 //! - Admission (`check_interaction_caller` (in `perspective_instance::interaction_commands`), the caller-batch refusal) runs before any
 //!   value of an interaction-bearing op is resolved, since custom resolvers can already create
 //!   expressions.
-//! - A constructor that calls a language mints the new instance's id, so it has to run before
-//!   the op can stage, and before the parent link exists. [`preflight_parent`] therefore checks
-//!   that parent write (parent exists, relation declared, setter/collection/container rules)
-//!   with a stand-in child id first; the real parent write still goes through the write core.
+//! - A constructor backed by a language interaction mints the new instance's id, so it has to
+//!   run before the op can stage, and before the parent link exists. [`preflight_parent`]
+//!   therefore checks that parent write (parent exists, relation declared,
+//!   setter/collection/container rules) with a stand-in child id first; the real parent
+//!   write still goes through the write core.
 //! - Later ops may name a created instance by the id the client gave it before the language
 //!   minted the real one (a provisional id, e.g. `test://temporary`). [`rewrite_aliases`] swaps
 //!   it for the minted id, in reference positions only.
 //! - [`parent_class`] and [`collection_targets`] resolve which class a parent relation or an
 //!   `add`/`remove` writes to, including classes created or removed earlier in this call, so the
 //!   checks above see the same state the writes will.
-//! - If something still fails after a call ran, the error names the effects that happened
-//!   (partial effects) instead of saying nothing was written.
+//! - If something still fails after an interaction ran, the error names the effects that
+//!   happened (partial effects) instead of saying nothing was written.
 //!
 //! Without interaction commands all of this reduces to: stage each op, commit once.
 
@@ -212,10 +214,11 @@ pub(super) async fn mutate_validated(
     batch: Option<String>,
     json_objects: bool,
 ) -> Result<Vec<Mutated>, MutateError> {
-    let (result, effects) = crate::perspectives::perspective_instance::track_call_effects(
-        mutate_tracked(perspective, agent, ops, batch, json_objects),
-    )
-    .await;
+    let (result, effects) =
+        crate::perspectives::perspective_instance::track_language_interaction_effects(
+            mutate_tracked(perspective, agent, ops, batch, json_objects),
+        )
+        .await;
     result.map_err(|mut failure| {
         if effects.attempted {
             failure.error = InstanceError::PartialEffects {
@@ -272,7 +275,7 @@ async fn mutate_tracked(
         None => {
             let batch_id = perspective.create_batch().await;
             let guard = DropDiscard::new(perspective, &batch_id);
-            match crate::perspectives::perspective_instance::with_owned_call_batch(
+            match crate::perspectives::perspective_instance::with_owned_language_interaction_batch(
                 batch_id.clone(),
                 run_ops(perspective, agent, ops, &batch_id, json_objects),
             )
@@ -417,26 +420,26 @@ async fn run_ops(
             op_index: Some(index),
             error,
         };
-        let call_step = match &op {
+        let interaction_step = match &op {
             MutateOp::Create { .. } => WriteStep::CreateSubject,
             MutateOp::Update { .. } => WriteStep::UpdateSubject,
             MutateOp::Delete { .. } => WriteStep::RemoveSubject,
         };
         // An op holds the large class-resolution and language futures. Keep that state
         // off the enclosing mutate's inline frame, including when mutations nest.
-        let (mutated, calls) =
+        let (mutated, interactions) =
             crate::perspectives::perspective_instance::defer_interaction_commands(Box::pin(
                 run_op(perspective, agent, op, batch_id, &mut pending),
             ))
             .await;
         let mutated = mutated.map_err(at)?;
-        calls
+        interactions
             .run(perspective, batch_id, agent)
             .await
             .map_err(|error| {
                 at(InstanceError::Failed {
                     class_name: mutated.class_name.clone(),
-                    step: call_step,
+                    step: interaction_step,
                     error,
                 })
             })?;
@@ -714,7 +717,7 @@ async fn preflight_parent(
                 error,
             })?;
     } else {
-        super::calls::prepare_collections(
+        super::language_interactions::prepare_collections(
             perspective,
             &[(model, relation.clone(), vec![child.into()])],
             &base,
@@ -744,7 +747,7 @@ async fn run_op(
             let (class, _) = resolve_class(perspective, &class).await?;
             if let Some(parent) = &parent {
                 if perspective
-                    .has_call_constructor(&class)
+                    .has_language_interaction_constructor(&class)
                     .await
                     .map_err(|error| InstanceError::Failed {
                         class_name: class.clone(),
@@ -877,10 +880,15 @@ async fn run_op(
                     }
                 }
             }
-            let remove_calls =
-                super::calls::prepare_collections(perspective, &removals, &base_uri, true, pending)
-                    .await?;
-            let add_calls = super::calls::prepare_collections(
+            let remove_interactions = super::language_interactions::prepare_collections(
+                perspective,
+                &removals,
+                &base_uri,
+                true,
+                pending,
+            )
+            .await?;
+            let add_interactions = super::language_interactions::prepare_collections(
                 perspective,
                 &additions,
                 &base_uri,
@@ -907,20 +915,21 @@ async fn run_op(
                 details.properties = updated.updated_properties;
             }
             let mut emptied = Vec::new();
-            let called = remove_calls
+            let interacted = remove_interactions
                 .run(perspective, agent, batch.as_deref())
                 .await?;
             for (target_class, own, items) in removals {
                 if !items.is_empty() {
-                    let call_remove = called.contains(&(target_class.clone(), own.clone()));
+                    let interaction_remove =
+                        interacted.contains(&(target_class.clone(), own.clone()));
                     emptied.push((
                         target_class.clone(),
                         own.clone(),
                         items.clone(),
-                        call_remove,
+                        interaction_remove,
                     ));
                 }
-                if called.contains(&(target_class.clone(), own.clone())) {
+                if interacted.contains(&(target_class.clone(), own.clone())) {
                     continue;
                 }
                 for item in &items {
@@ -944,9 +953,11 @@ async fn run_op(
                     base_uri = removed.base_uri;
                 }
             }
-            let called = add_calls.run(perspective, agent, batch.as_deref()).await?;
+            let interacted = add_interactions
+                .run(perspective, agent, batch.as_deref())
+                .await?;
             for (target_class, own, items) in additions.clone() {
-                if called.contains(&(target_class.clone(), own.clone())) {
+                if interacted.contains(&(target_class.clone(), own.clone())) {
                     continue;
                 }
                 for item in &items {
@@ -972,9 +983,9 @@ async fn run_op(
                 }
             }
             // After the additions: replacing the last member in one update is not emptying.
-            for (target_class, own, removed, call_remove) in emptied {
-                let call_members =
-                    call_remove || called.contains(&(target_class.clone(), own.clone()));
+            for (target_class, own, removed, interaction_remove) in emptied {
+                let interaction_members =
+                    interaction_remove || interacted.contains(&(target_class.clone(), own.clone()));
                 let added: Vec<String> = additions
                     .iter()
                     .filter(|(target, name, _)| {
@@ -992,7 +1003,7 @@ async fn run_op(
                         })
                         .map(|_| value)
                 });
-                let call_set = if set_members.is_some() {
+                let interaction_set = if set_members.is_some() {
                     perspective
                         .has_interaction_command(&target_class, &own, "ad4m://setter")
                         .await
@@ -1011,7 +1022,7 @@ async fn run_op(
                     &id,
                     batch.as_deref(),
                     pending,
-                    (call_members || call_set).then_some((
+                    (interaction_members || interaction_set).then_some((
                         removed.as_slice(),
                         added.as_slice(),
                         set_members,

@@ -246,7 +246,7 @@ pub(super) fn common_error(error: &InstanceError) -> Option<String> {
             "Batch '{batch_id}' was written to meanwhile — nothing was written; try again."
         )),
         InstanceError::PartialEffects { minted_ids, cause } => error_json(format!(
-            "Language effects happened or may have happened; this call is not safe to repeat. No staged graph writes were published. Minted ids: {}. Failure: {}",
+            "Language effects happened or may have happened; the mutate is not safe to repeat. No staged graph writes were published. Minted ids: {}. Failure: {}",
             minted_ids.join(", "), serde_json::to_string(cause).unwrap_or_default()
         )),
         InstanceError::ConcurrentWrite => error_json(

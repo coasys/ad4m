@@ -16,7 +16,7 @@ use anyhow::Error as AnyError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::interaction_commands::{CallGroup, CallRun};
+use super::interaction_commands::{LanguageInteractionGroup, LanguageInteractionRun};
 use super::{Action, Command, Parameter, PerspectiveInstance};
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
@@ -69,11 +69,11 @@ pub(super) struct ReadTargets {
 pub(super) const UNRESOLVED: u64 = u64::MAX;
 
 /// What [`PerspectiveInstance::update_through_abstract`] built: the
-/// `execute_commands` runs and, beside them, the language calls a `call`
-/// action asks for — made before the runs, outside any batch (§3.3).
+/// `execute_commands` runs and, beside them, the language interactions an
+/// `interact` command asks for — made before the runs, outside any batch (§3.3).
 pub(super) struct AbstractWrite {
     pub(super) runs: Vec<Run>,
-    pub(super) calls: Vec<CallRun>,
+    pub(super) interactions: Vec<LanguageInteractionRun>,
 }
 
 impl PerspectiveInstance {
@@ -373,7 +373,7 @@ impl PerspectiveInstance {
     /// A relation or collection name also takes `{"action": "adder" |
     /// "remover" | "setter", "value": [...]}` (the SDK's `addX` / `removeX`
     /// / `setX`): each class's adder or remover runs once per member, a
-    /// setter as for a plain value; a `call` adder or remover carries the
+    /// setter as for a plain value; an `interact` adder or remover carries the
     /// whole member list as its property's value. A class with no setter
     /// for it sets the members with a `collectionSetter` on its adder's
     /// predicate, as the SDK does for a concrete class. A
@@ -397,7 +397,7 @@ impl PerspectiveInstance {
                             commands: write.commands,
                             parameters: vec![],
                         }],
-                        calls: vec![],
+                        interactions: vec![],
                     });
                 }
                 has_child = write.commands;
@@ -406,7 +406,7 @@ impl PerspectiveInstance {
         let Value::Object(values) = values else {
             return Ok(AbstractWrite {
                 runs: vec![],
-                calls: vec![],
+                interactions: vec![],
             });
         };
         let (alias_key, shape) = self.abstract_shape(abstract_class)?;
@@ -437,7 +437,8 @@ impl PerspectiveInstance {
         let mut commands = Vec::new();
         let mut runs = Vec::new();
         let mut link_plans = Vec::new();
-        let mut call_groups: BTreeMap<(String, String), CallGroup> = BTreeMap::new();
+        let mut interaction_groups: BTreeMap<(String, String), LanguageInteractionGroup> =
+            BTreeMap::new();
         for (name, value) in values {
             let membership = memberships.contains(name.as_str());
             let (op, value) = match membership {
@@ -455,18 +456,18 @@ impl PerspectiveInstance {
                     continue;
                 };
                 has_action = true;
-                // A `call` is made, not written: split it out before the
+                // An `interact` command is invoked, not written: split it out before the
                 // dedupe below, which keys on (action, source, predicate)
                 // and would collapse two properties that share one
                 // interaction into the first. The params carry the
                 // concrete name `own`, not the abstract `name`.
                 let where_ = format!("{class}.{own}");
-                let (call_commands, link_commands) = Self::partition_actions(actions, &where_)?;
-                if !call_commands.is_empty() {
-                    // The whole member list is the call's payload for
+                let (interact_commands, link_commands) = Self::partition_actions(actions, &where_)?;
+                if !interact_commands.is_empty() {
+                    // The whole member list is the interaction's payload for
                     // `own`: grouped per member, every member lands on the
                     // same `(source, interaction)` key and only the last
-                    // reaches the language. An empty list is no call, as a
+                    // reaches the language. An empty list is no interaction, as a
                     // link adder/remover writes no commands for it.
                     let payload: Option<Value> = match op {
                         Op::Set => Some(value.clone()),
@@ -485,10 +486,16 @@ impl PerspectiveInstance {
                         }
                     };
                     if let Some(payload) = payload {
-                        for command in &call_commands {
+                        for command in &interact_commands {
                             let mut one = serde_json::Map::new();
                             one.insert(own.to_string(), payload.clone());
-                            Self::group_call(&mut call_groups, command, Some(base), one, &where_)?;
+                            Self::group_language_interaction(
+                                &mut interaction_groups,
+                                command,
+                                Some(base),
+                                one,
+                                &where_,
+                            )?;
                         }
                     }
                 }
@@ -515,8 +522,8 @@ impl PerspectiveInstance {
                 ));
             }
         }
-        if !call_groups.is_empty() {
-            Self::check_call_admission(batch_id, context)?;
+        if !interaction_groups.is_empty() {
+            Self::check_language_interaction_admission(batch_id, context)?;
         }
         for (class, own, op, actions, value) in link_plans {
             if op != Op::Set {
@@ -560,7 +567,10 @@ impl PerspectiveInstance {
         }
         Ok(AbstractWrite {
             runs,
-            calls: call_groups.into_values().map(CallGroup::into_run).collect(),
+            interactions: interaction_groups
+                .into_values()
+                .map(LanguageInteractionGroup::into_run)
+                .collect(),
         })
     }
 
@@ -754,7 +764,7 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> Result<(), AnyError> {
         let mut commands: Vec<Command> = Vec::new();
-        let mut calls: Vec<CallRun> = Vec::new();
+        let mut interactions: Vec<LanguageInteractionRun> = Vec::new();
         for class in &classes {
             let destructor = match self
                 .get_shape_actions_from_shacl(class, "ad4m://destructor")
@@ -795,18 +805,26 @@ impl PerspectiveInstance {
                     constructor.chain(declared).collect()
                 }
             };
-            // A `call` destructor is made, not written: it runs before
+            // An `interact` destructor is invoked, not written: it runs before
             // the destructor's links and outside any batch.
             let where_ = format!("{class}.destructor");
-            let (call_commands, link_commands) = Self::partition_actions(destructor, &where_)?;
-            for command in &call_commands {
+            let (interact_commands, link_commands) = Self::partition_actions(destructor, &where_)?;
+            for command in &interact_commands {
                 // Only its own `target` params: there are no values.
-                let call = Self::call_run(command, Some(&base), serde_json::Map::new(), &where_)?;
-                // An identical call of another class is one call that
+                let interaction = Self::language_interaction_run(
+                    command,
+                    Some(&base),
+                    serde_json::Map::new(),
+                    &where_,
+                )?;
+                // An identical interaction of another class is one interaction that
                 // writes for both: it keeps both classes.
-                match calls.iter_mut().find(|c| c.same_call(&call)) {
-                    Some(existing) => existing.add_classes(&call),
-                    None => calls.push(call),
+                match interactions
+                    .iter_mut()
+                    .find(|c| c.same_interaction(&interaction))
+                {
+                    Some(existing) => existing.add_classes(&interaction),
+                    None => interactions.push(interaction),
                 }
             }
             for command in link_commands {
@@ -815,7 +833,7 @@ impl PerspectiveInstance {
                 }
             }
         }
-        self.run_interaction_commands(&calls, batch_id.as_deref(), context)
+        self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
             .await?;
         if commands.is_empty() {
             return Ok(());
@@ -824,7 +842,7 @@ impl PerspectiveInstance {
             .await
     }
 
-    /// Check the parent's action lists before a child constructor can call a language.
+    /// Check the parent's action lists before a child constructor can invoke a language.
     pub(crate) async fn validate_container_actions(
         &self,
         parent: &str,
@@ -870,7 +888,7 @@ impl PerspectiveInstance {
                 context,
             )
             .await?;
-        self.run_interaction_commands(&write.calls, batch_id.as_deref(), context)
+        self.run_interaction_commands(&write.interactions, batch_id.as_deref(), context)
             .await?;
         self.execute_runs(write.runs, parent.to_string(), batch_id, context)
             .await

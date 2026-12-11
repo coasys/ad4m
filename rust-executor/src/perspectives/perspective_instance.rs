@@ -70,7 +70,7 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
-// `interact` commands: shape actions that call into a language (design §3).
+// `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 pub(crate) use abstract_classes::Staged;
 mod containment;
@@ -80,8 +80,9 @@ mod shapes;
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use interaction_commands::with_interact_grant;
 pub(crate) use interaction_commands::{
-    call_attempted, complete_started_interaction_commands, defer_interaction_commands,
-    track_call_effects, with_owned_call_batch,
+    complete_started_interaction_commands, defer_interaction_commands,
+    language_interaction_attempted, track_language_interaction_effects,
+    with_owned_language_interaction_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
@@ -5339,9 +5340,9 @@ impl PerspectiveInstance {
         //log::info!("⚙️ EXECUTE COMMANDS: Starting execution of {} commands for expression '{}', batch_id: {:?}",
         //    commands.len(), expression, batch_id);
 
-        // Calls into a language are made by `interaction_commands` before a command
-        // list gets here. Refuse one before any command of the list writes
-        // (or stages) a link.
+        // Language interactions are made by `interaction_commands` before a
+        // command list gets here. Refuse one before any command of the list
+        // writes (or stages) a link.
         if commands.iter().any(|c| c.action == Action::Interact) {
             return Err(anyhow!(
                 "an interaction command cannot run through executeCommands: write the instance \
@@ -6009,18 +6010,26 @@ impl PerspectiveInstance {
         let mut commands = self.get_constructor_actions(&class_name).await?;
         //log::info!("🎯 CREATE SUBJECT: Got {} constructor actions in {:?}",
         //    commands.len(), constructor_start.elapsed());
-        // A constructor that is a call into a language mints the record
+        // A constructor that is a language interaction mints the record
         // there; its answer names the instance (design §3.3).
         if commands.iter().any(|c| c.action == Action::Interact) {
             return self
-                .create_through_call(&class_name, commands, initial_values, batch_id, context)
+                .create_through_language_interaction(
+                    &class_name,
+                    commands,
+                    initial_values,
+                    batch_id,
+                    context,
+                )
                 .await;
         }
         // Each `collectionSetter`, run after the merged commands with the
         // members as its parameters (as in `update_subject`).
         let mut collection_runs = Vec::new();
-        let mut call_groups: BTreeMap<(String, String), interaction_commands::CallGroup> =
-            BTreeMap::new();
+        let mut interaction_groups: BTreeMap<
+            (String, String),
+            interaction_commands::LanguageInteractionGroup,
+        > = BTreeMap::new();
 
         // Handle initial values if provided
         if let Some(obj) = initial_values {
@@ -6033,17 +6042,17 @@ impl PerspectiveInstance {
                     if let Some(setter_commands) =
                         self.get_property_setter_actions(&class_name, prop).await?
                     {
-                        // A `call` setter is made, not written — as in
+                        // An `interact` setter is invoked, not written — as in
                         // `update_subject`, grouped per interaction and
                         // run before the constructor's links.
                         let where_ = format!("{class_name}.{prop}");
-                        let (call_commands, setter_commands) =
+                        let (interact_commands, setter_commands) =
                             Self::partition_actions(setter_commands, &where_)?;
-                        for command in &call_commands {
+                        for command in &interact_commands {
                             let mut one = serde_json::Map::new();
                             one.insert(prop.clone(), value.clone());
-                            Self::group_call(
-                                &mut call_groups,
+                            Self::group_language_interaction(
+                                &mut interaction_groups,
                                 command,
                                 Some(&expression_address),
                                 one,
@@ -6074,8 +6083,8 @@ impl PerspectiveInstance {
                         );
                     }
                 }
-                if !call_groups.is_empty() {
-                    Self::check_call_admission(batch_id.as_deref(), context)?;
+                if !interaction_groups.is_empty() {
+                    Self::check_language_interaction_admission(batch_id.as_deref(), context)?;
                 }
                 for (prop, setter_commands, value) in link_setters {
                     let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
@@ -6171,12 +6180,12 @@ impl PerspectiveInstance {
 
         //let execute_start = std::time::Instant::now();
         //log::info!("🎯 CREATE SUBJECT: Executing {} commands...", commands.len());
-        // The calls run before the constructor's links, outside any batch.
-        let calls: Vec<interaction_commands::CallRun> = call_groups
+        // The interactions run before the constructor's links, outside any batch.
+        let interactions: Vec<interaction_commands::LanguageInteractionRun> = interaction_groups
             .into_values()
-            .map(interaction_commands::CallGroup::into_run)
+            .map(interaction_commands::LanguageInteractionGroup::into_run)
             .collect();
-        self.run_interaction_commands(&calls, batch_id.as_deref(), context)
+        self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
             .await?;
         // Execute the merged commands, then each collection setter
         let mut runs = vec![abstract_classes::Run {
@@ -6257,8 +6266,8 @@ impl PerspectiveInstance {
                     context,
                 )
                 .await?;
-            // Its calls run before the link runs, outside any batch.
-            self.run_interaction_commands(&write.calls, batch_id.as_deref(), context)
+            // Its interactions run before the link runs, outside any batch.
+            self.run_interaction_commands(&write.interactions, batch_id.as_deref(), context)
                 .await?;
             return self
                 .execute_runs(write.runs, expression_address, batch_id, context)
@@ -6268,12 +6277,14 @@ impl PerspectiveInstance {
         let mut commands: Vec<Command> = Vec::new();
         let mut runs = Vec::new();
         if let serde_json::Value::Object(obj) = values {
-            // A `call` setter is made, not written: split every property's
-            // list into calls and link actions first. The calls run before
-            // any link run and outside any batch, so they are collected
-            // here and the link setters resolved after.
-            let mut call_groups: BTreeMap<(String, String), interaction_commands::CallGroup> =
-                BTreeMap::new();
+            // An `interact` setter is invoked, not written: split every property's
+            // list into interaction commands and link actions first. The
+            // interactions run before any link run and outside any batch, so they
+            // are collected here and the link setters resolved after.
+            let mut interaction_groups: BTreeMap<
+                (String, String),
+                interaction_commands::LanguageInteractionGroup,
+            > = BTreeMap::new();
             let mut link_setters: Vec<(&String, Vec<Command>, &serde_json::Value)> = Vec::new();
             for (prop, value) in obj.iter() {
                 let Some(setter_commands) =
@@ -6291,13 +6302,13 @@ impl PerspectiveInstance {
                     continue;
                 };
                 let where_ = format!("{class_name}.{prop}");
-                let (call_commands, setter_commands) =
+                let (interact_commands, setter_commands) =
                     Self::partition_actions(setter_commands, &where_)?;
-                for command in &call_commands {
+                for command in &interact_commands {
                     let mut one = serde_json::Map::new();
                     one.insert(prop.clone(), value.clone());
-                    Self::group_call(
-                        &mut call_groups,
+                    Self::group_language_interaction(
+                        &mut interaction_groups,
                         command,
                         Some(&expression_address),
                         one,
@@ -6308,11 +6319,12 @@ impl PerspectiveInstance {
                     link_setters.push((prop, setter_commands, value));
                 }
             }
-            let calls: Vec<interaction_commands::CallRun> = call_groups
-                .into_values()
-                .map(interaction_commands::CallGroup::into_run)
-                .collect();
-            self.run_interaction_commands(&calls, batch_id.as_deref(), context)
+            let interactions: Vec<interaction_commands::LanguageInteractionRun> =
+                interaction_groups
+                    .into_values()
+                    .map(interaction_commands::LanguageInteractionGroup::into_run)
+                    .collect();
+            self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
                 .await?;
             for (prop, setter_commands, value) in link_setters {
                 // A `collectionSetter` sets the members as its parameters, in

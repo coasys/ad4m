@@ -50,8 +50,8 @@ pub(crate) async fn interact(url: &str, name: &str, params: Value) -> Result<Val
 }
 
 /// The `MountThing` shape `mount-test` exports as its `mountShapes`
-/// reports it — the `call`-action shape a perspective can `add_sdna` to
-/// make creates, updates and deletes language calls.
+/// reports it — the `interact`-command shape a perspective can `add_sdna`
+/// to make creates, updates and deletes language interactions.
 pub(crate) async fn mount_thing_shape(lang: &str) -> String {
     LanguageController::global_instance()
         .mount_shapes(lang)
@@ -290,8 +290,8 @@ fn the_bootstrap_copies_the_mount_exports() {
     }
 }
 
-/// A language whose `expressionCreate` counts its calls; `count` on its
-/// `project` address reads the count back.
+/// A language whose `expressionCreate` counts its invocations; `count` on
+/// its `project` address reads the count back.
 pub(crate) async fn load_counting_resolve_language() -> String {
     let source = format!(
         "export const name = \"counting-resolve\";\n\

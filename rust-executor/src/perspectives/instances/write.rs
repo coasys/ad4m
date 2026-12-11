@@ -6,7 +6,7 @@
 //!
 //! The public adapters in `single` run one op through `mutate`. The `_with` functions
 //! here stage into mutate's private batch and read its `Pending` view. Mutate owns
-//! preflight, deferred calls, publication, failure cleanup and effect tracking.
+//! preflight, deferred language interactions, publication, failure cleanup and effect tracking.
 
 use super::validate::{resolve_collection, value_text};
 use super::{
@@ -265,11 +265,15 @@ pub(crate) async fn create_with(
     // Normalize once: a bare caller-supplied id ("my-channel") becomes a literal URI here, and
     // this single value is used for the subject, the collection links AND the parent link —
     // otherwise they would target different nodes.
-    let call_constructor = perspective
-        .has_call_constructor(&class_name)
+    let interaction_constructor = perspective
+        .has_language_interaction_constructor(&class_name)
         .await
         .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
-    let mut base_uri = match params.base_uri.as_deref().filter(|_| !call_constructor) {
+    let mut base_uri = match params
+        .base_uri
+        .as_deref()
+        .filter(|_| !interaction_constructor)
+    {
         Some(uri) if !uri.trim().is_empty() => link_target(uri.trim()),
         _ => generate_instance_uri(),
     };
@@ -288,7 +292,7 @@ pub(crate) async fn create_with(
     // read only travels with it.
     for predicate in existence_predicates(&shape)
         .into_iter()
-        .filter(|_| !call_constructor)
+        .filter(|_| !interaction_constructor)
     {
         let query = LinkQuery {
             source: Some(base_uri.clone()),
@@ -320,7 +324,7 @@ pub(crate) async fn create_with(
     // found" and let the create land on top of an existing instance, merging its property
     // links.
     // An id this call removed or created as another class is not found again in the store.
-    let existing = if call_constructor {
+    let existing = if interaction_constructor {
         Ok(None)
     } else {
         match pending.lookup(&shape.target_class, &base_uri) {
@@ -346,8 +350,9 @@ pub(crate) async fn create_with(
         }
     }
 
-    // Resolve collection predicates before creating the subject. Collections without call
-    // writers use direct links, whose status comes from the property shape (`ad4m://local`).
+    // Resolve collection predicates before creating the subject. Collections without
+    // interaction writers use direct links, whose status comes from the property shape
+    // (`ad4m://local`).
     let mut collection_links: HashMap<String, (String, LinkStatus)> = HashMap::new();
     for (collection, _) in &validated.collections {
         let status =
@@ -367,35 +372,35 @@ pub(crate) async fn create_with(
     }
 
     let mut initial_values = validated.scalars.clone();
-    let mut called_collections = std::collections::HashSet::new();
-    let mut call_adders = Vec::new();
+    let mut interaction_collections = std::collections::HashSet::new();
+    let mut interaction_adders = Vec::new();
     for (name, members) in &validated.collections {
-        if call_constructor
+        if interaction_constructor
             || perspective
                 .has_interaction_command(&class_name, name, "ad4m://setter")
                 .await
                 .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?
         {
             initial_values.insert(name.clone(), Value::Array(members.clone()));
-            called_collections.insert(name.clone());
+            interaction_collections.insert(name.clone());
         } else if perspective
             .has_interaction_command(&class_name, name, "ad4m://adder")
             .await
             .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?
         {
-            called_collections.insert(name.clone());
-            call_adders.push((class_name.clone(), name.clone(), members.clone()));
+            interaction_collections.insert(name.clone());
+            interaction_adders.push((class_name.clone(), name.clone(), members.clone()));
         }
     }
     // Action-list errors are refusals, before a resolver or constructor can interact.
-    if !call_constructor {
+    if !interaction_constructor {
         for name in initial_values.keys() {
             perspective
                 .validate_property_actions(&class_name, name, "ad4m://setter", &base_uri)
                 .await
                 .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
         }
-        for (_, name, _) in &call_adders {
+        for (_, name, _) in &interaction_adders {
             perspective
                 .validate_property_actions(&class_name, name, "ad4m://adder", &base_uri)
                 .await
@@ -404,10 +409,13 @@ pub(crate) async fn create_with(
     }
     // Admission before create_subject_raw: that step can expression_create, and
     // discarding the batch does not remove the expression. Link-only creates
-    // (no call adder) stay batchable.
-    if !call_adders.is_empty() {
-        PerspectiveInstance::check_call_admission(params.batch_id.as_deref(), agent)
-            .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
+    // (no interaction adder) stay batchable.
+    if !interaction_adders.is_empty() {
+        PerspectiveInstance::check_language_interaction_admission(
+            params.batch_id.as_deref(),
+            agent,
+        )
+        .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
     }
     let batch = params.batch_id;
     check_batch(perspective, batch.as_deref()).await?;
@@ -429,8 +437,8 @@ pub(crate) async fn create_with(
     }
 
     if let Err(e) = perspective
-        .run_collection_calls(
-            call_adders,
+        .run_collection_language_interactions(
+            interaction_adders,
             "ad4m://adder",
             &base_uri,
             batch.as_deref(),
@@ -444,7 +452,7 @@ pub(crate) async fn create_with(
     // Collections: one link per item, same path as `add_to_collection`.
     let mut collections_set = Vec::with_capacity(validated.collections.len());
     for (collection, items) in &validated.collections {
-        if called_collections.contains(collection) {
+        if interaction_collections.contains(collection) {
             collections_set.push(CollectionItems {
                 collection: collection.clone(),
                 items: items.iter().map(value_text).collect(),
@@ -744,7 +752,7 @@ pub(crate) async fn add_to_collection_with(
     .await?;
     check_batch(perspective, params.batch_id.as_deref()).await?;
 
-    if !super::calls::collection_calls(
+    if !super::language_interactions::collection_language_interactions(
         perspective,
         agent,
         &[(
@@ -905,7 +913,7 @@ pub(super) async fn require_members_left(
     base_uri: &str,
     batch_id: Option<&str>,
     pending: &Pending,
-    call_changes: Option<(&[String], &[String], Option<&Value>)>,
+    interaction_changes: Option<(&[String], &[String], Option<&Value>)>,
 ) -> Result<(), InstanceError> {
     let (class_name, shape) = resolve_writable_class(perspective, class_name).await?;
     let infos = class_properties(&shape);
@@ -971,10 +979,10 @@ pub(super) async fn require_members_left(
     let left = perspective.overlay_batch(committed, &query, batch_id).await;
     let mut members: Vec<String> = left
         .into_iter()
-        .filter(|e| call_changes.is_none() || e.link.proof.valid == Some(true))
+        .filter(|e| interaction_changes.is_none() || e.link.proof.valid == Some(true))
         .map(|e| e.link.data.target)
         .collect();
-    if let Some((remove, add, set)) = call_changes {
+    if let Some((remove, add, set)) = interaction_changes {
         if let Some(value) = set {
             let values = match value {
                 Value::Array(values) => values.as_slice(),
@@ -986,10 +994,10 @@ pub(super) async fn require_members_left(
                 .collect::<Result<_, _>>()
                 .map_err(|error| invalid(&class_name, vec![error]))?;
         } else if (!mirrored && members.is_empty())
-            || crate::perspectives::perspective_instance::call_attempted()
+            || crate::perspectives::perspective_instance::language_interaction_attempted()
         {
             return Err(failed(&class_name, WriteStep::ReadCollection { collection: collection.to_string() },
-                anyhow!("cannot establish authoritative membership of required call-backed collection '{collection}'")));
+                anyhow!("cannot establish authoritative membership of required interaction-backed collection '{collection}'")));
         }
         for item in remove {
             let coerced = coerce_scalar(info, &Value::String(item.clone())).ok();
@@ -1049,7 +1057,7 @@ pub(crate) async fn remove_from_collection_with(
     .await?;
     check_batch(perspective, params.batch_id.as_deref()).await?;
 
-    if !super::calls::collection_calls(
+    if !super::language_interactions::collection_language_interactions(
         perspective,
         agent,
         &[(
