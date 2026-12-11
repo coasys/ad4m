@@ -85,33 +85,30 @@ const SECONDARY_MARKERS: &[&str] = &[
     "mainnet_seed.seed",
 ];
 
-/// The canonical path `app_data_path` names, resolved before anything is
-/// created so the checks and the wipe work on one folder identity. An existing
-/// folder canonicalizes directly. A folder that does not exist yet resolves as
-/// its nearest canonical existing ancestor plus the missing tail — and a
-/// spelling with a `..` component is refused then: it would resolve against
-/// directories `create_dir_all` has yet to make, so it could name a different
-/// folder than it does now (`existing/../missing` is empty today but the
-/// existing parent once `missing` is created).
-fn canonical_reset_target(app_data_path: &Path) -> Result<PathBuf, AnyError> {
-    if let Ok(canonical) = app_data_path.canonicalize() {
+/// The canonical path `path` names, resolved before anything is created. An
+/// existing path canonicalizes directly. A path that does not exist yet
+/// resolves as its nearest canonical existing ancestor plus the missing tail —
+/// and a spelling with a `..` component in that tail is refused: it would
+/// resolve against directories `create_dir_all` has yet to make, so it could
+/// name a different folder than it does now (`existing/../missing` is empty
+/// today but the existing parent once `missing` is created).
+pub fn canonical_through_existing(path: &Path) -> Result<PathBuf, AnyError> {
+    if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
     }
-    if app_data_path
+    if path
         .components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         bail!(
-            "Refusing to reset {}: it does not exist and its spelling holds a \
-             `..` component, which could resolve against folders that do not \
-             exist yet. Check --data-path.",
-            app_data_path.display()
+            "it does not exist and its spelling holds a `..` component, which \
+             could resolve against folders that do not exist yet",
         );
     }
-    let absolute = if app_data_path.is_absolute() {
-        app_data_path.to_path_buf()
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        std::env::current_dir()?.join(app_data_path)
+        std::env::current_dir()?.join(path)
     };
     let mut ancestor = absolute.as_path();
     loop {
@@ -124,14 +121,24 @@ fn canonical_reset_target(app_data_path: &Path) -> Result<PathBuf, AnyError> {
             }
             Err(_) => {
                 ancestor = ancestor.parent().ok_or_else(|| {
-                    deno_core::anyhow::anyhow!(
-                        "Refusing to reset {}: no existing ancestor resolves it.",
-                        app_data_path.display()
-                    )
+                    deno_core::anyhow::anyhow!("no existing ancestor resolves it")
                 })?;
             }
         }
     }
+}
+
+/// [`canonical_through_existing`] for the reset's `--data-path` target, with
+/// the refusal worded for it — so the checks and the wipe work on one folder
+/// identity. Also called by a caller that needs the target the wipe would
+/// resolve before running it.
+pub fn canonical_reset_target(app_data_path: &Path) -> Result<PathBuf, AnyError> {
+    canonical_through_existing(app_data_path).map_err(|e| {
+        deno_core::anyhow::anyhow!(
+            "Refusing to reset {}: {e}. Check --data-path.",
+            app_data_path.display()
+        )
+    })
 }
 
 /// Canonical locations a reset must never empty, reached through symlinks or
@@ -582,6 +589,42 @@ mod tests {
         let regular = tempfile::tempdir().unwrap();
         fs::write(regular.path().join(DataFolderLock::FILE_NAME), "").unwrap();
         assert!(reset_data_folder(regular.path()).is_ok());
+    }
+
+    /// `canonical_through_existing` resolves a missing tail through its
+    /// nearest canonical existing ancestor — a symlinked ancestor lands the
+    /// tail on its real directory — and refuses a `..` in the missing tail:
+    /// that spelling could resolve elsewhere once the gap is created.
+    #[test]
+    fn canonical_through_existing_resolves_a_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let canonical_real = real.canonicalize().unwrap();
+        assert_eq!(
+            canonical_through_existing(&real.join("missing").join("deep")).unwrap(),
+            canonical_real.join("missing").join("deep")
+        );
+        assert_eq!(
+            canonical_through_existing(&real).unwrap(),
+            canonical_real,
+            "an existing path canonicalizes directly"
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(
+                canonical_through_existing(&link.join("missing")).unwrap(),
+                canonical_real.join("missing"),
+                "a symlinked ancestor resolves to its real directory"
+            );
+        }
+        let err = canonical_through_existing(&dir.path().join("missing").join("..").join("x"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("`..`"), "{err}");
     }
 
     /// The canonical target must not be a dangerous parent: the system temp dir

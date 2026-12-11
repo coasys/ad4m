@@ -172,6 +172,43 @@ impl DataFolderLock {
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
+
+    /// Whether `path` names the file this guard holds — whatever its spelling.
+    /// Compared by file identity (device and inode; volume and file index on
+    /// Windows), so another hard link to the lock, a symlink standing at
+    /// `path`, or a spelling a case-insensitive volume folds onto the lock's
+    /// real name all match. A path that cannot be examined does not match.
+    pub fn holds_file(&self, path: &Path) -> bool {
+        let Ok(held) = self._file.metadata() else {
+            return false;
+        };
+        let Ok(candidate) = path.metadata() else {
+            return false;
+        };
+        same_file(&held, &candidate)
+    }
+}
+
+/// Whether two metadata values describe one file: the same inode on the same
+/// device (volume and file index on Windows). Other platforms expose no file
+/// identity, so they answer false.
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    #[cfg(windows)]
+    let same = {
+        use std::os::windows::fs::MetadataExt;
+        a.volume_serial_number() == b.volume_serial_number() && a.file_index() == b.file_index()
+    };
+    #[cfg(not(any(unix, windows)))]
+    let same = {
+        let _ = (a, b);
+        false
+    };
+    same
 }
 
 /// The lock `run` took, kept for the life of the process.
@@ -270,6 +307,30 @@ mod tests {
         );
         drop(first);
         DataFolderLock::take(folder.path()).expect("free again once the first lets go");
+    }
+
+    /// `holds_file` answers by file identity, not by spelling: another hard
+    /// link to the lock matches (as would a case-folded name on a
+    /// case-insensitive volume), an unrelated or missing file does not.
+    #[test]
+    fn the_lock_recognizes_its_file_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = DataFolderLock::take(dir.path()).unwrap();
+        let lock = dir.path().join(DataFolderLock::FILE_NAME);
+        assert!(held.holds_file(&lock));
+        let alias = dir.path().join("second-name");
+        std::fs::hard_link(&lock, &alias).unwrap();
+        assert!(held.holds_file(&alias), "another hard link to the lock");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link-to-lock");
+            std::os::unix::fs::symlink(&lock, &link).unwrap();
+            assert!(held.holds_file(&link), "a symlink standing at it");
+        }
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        assert!(!held.holds_file(&other));
+        assert!(!held.holds_file(&dir.path().join("missing")));
     }
 
     #[test]
