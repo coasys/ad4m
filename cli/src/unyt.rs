@@ -179,12 +179,20 @@ fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
 }
 
 /// The file names of the provision caches beside `session_file`:
-/// `<name>.proof-<key hash>.json`, as [`proof_path`] writes them.
+/// `<name>.proof-<key hash>.json`, as [`proof_path`] writes them — the hash is
+/// 64 lowercase hex chars (SHA-256). The match is exact: a sibling like
+/// `<name>.proof-backup.json` is no cache of this session and stays.
 fn proof_file_name(name: &str) -> impl Fn(&std::ffi::OsStr) -> bool {
     let prefix = format!("{name}.proof-");
     move |file_name: &std::ffi::OsStr| {
         let file_name = file_name.to_string_lossy();
-        file_name.starts_with(&prefix) && file_name.ends_with(".json")
+        let Some(hex) = file_name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            return false;
+        };
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 }
 
@@ -1423,6 +1431,56 @@ mod tests {
         remove_saved_session(&session).unwrap();
         remove_saved_session(&dir.path().join("absent").join("s.json")).unwrap();
         assert!(dir.path().exists(), "the folder itself is never removed");
+    }
+
+    /// The cache predicate matches the exact name `proof_path` writes —
+    /// `<sel>.proof-<64 lowercase hex>.json`: another session's file that merely
+    /// starts like a cache, `<sel>.proof-backup.json`, survives, as do names
+    /// with a hash that is short or not lowercase.
+    #[test]
+    fn remove_saved_session_keeps_files_named_only_like_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("sel");
+        let s = HostSession {
+            index: "https://i".into(),
+            host_id: "h".into(),
+            auth_token: "t".into(),
+            email: "e".into(),
+        };
+        save_session(&session, &s).unwrap();
+        let cache = proof_path(&session, &s, "key");
+        std::fs::write(&cache, "{}").unwrap();
+
+        // Another session saved under a name the loose prefix match would take
+        // for a cache of `sel`.
+        let backup = dir.path().join("sel.proof-backup.json");
+        save_session(
+            &backup,
+            &HostSession {
+                host_id: "h2".into(),
+                ..s.clone()
+            },
+        )
+        .unwrap();
+        let short = dir
+            .path()
+            .join(format!("sel.proof-{}.json", "a".repeat(63)));
+        let upper = dir
+            .path()
+            .join(format!("sel.proof-{}.json", "A".repeat(64)));
+        std::fs::write(&short, "{}").unwrap();
+        std::fs::write(&upper, "{}").unwrap();
+
+        remove_saved_session(&session).unwrap();
+        assert!(!session.exists());
+        assert!(!cache.exists(), "the real cache goes");
+        assert_eq!(
+            load_session(&backup).unwrap().host_id,
+            "h2",
+            "the other session survives"
+        );
+        assert!(short.exists());
+        assert!(upper.exists());
     }
 
     /// `session_path` is the one resolver: `AD4M_HOSTING_SESSION` wins, else the

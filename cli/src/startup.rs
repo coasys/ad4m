@@ -39,7 +39,8 @@ fn clear_login_state_under(cap_token: &Path, session_file: &Path) -> Result<()> 
 
 /// Removes the `ad4m` CLI's login state: `~/.ad4m-cli/cap_token` and the host
 /// session the Unyt resolver points at (`AD4M_HOSTING_SESSION`, else
-/// `<config dir>/ad4m/hosting-session.json`) with its `*.proof-*.json` caches.
+/// `<config dir>/ad4m/hosting-session.json`) with its `.proof-<hash>.json`
+/// caches.
 /// `ad4m-executor init --reset` calls it once the data folder is wiped.
 pub fn clear_login_state() -> Result<()> {
     clear_login_state_under(
@@ -132,7 +133,7 @@ mod tests {
 
     /// `init --reset` removes only the CLI's own login files — the capability
     /// token, and the Unyt host session the resolver names (here an
-    /// `AD4M_HOSTING_SESSION`-style override path) with its `*.proof-*.json`
+    /// `AD4M_HOSTING_SESSION`-style override path) with its `.proof-<hash>.json`
     /// caches. The folders and every unrelated file in them stay — a
     /// `--data-path` may put freshly initialized executor state there, or the
     /// override's parent may hold other files.
@@ -153,16 +154,11 @@ mod tests {
         std::fs::write(cli_dir.join("last-seen-version"), "1.0.0").unwrap();
         std::fs::write(cli_dir.join("mainnet_seed.seed"), "{}").unwrap();
         std::fs::write(&session, "{}").unwrap();
-        std::fs::write(
-            session_dir.join("my-session.json.proof-deadbeef.json"),
-            "{}",
-        )
-        .unwrap();
-        std::fs::write(
-            session_dir.join("my-session.json.proof-01234567.json"),
-            "{}",
-        )
-        .unwrap();
+        // Two provision caches, named as `proof_path` writes them:
+        // `.proof-` plus the 64 lowercase hex of the key hash, plus `.json`.
+        let cache = |hex: &str| format!("my-session.json.proof-{hex}.json");
+        std::fs::write(session_dir.join(cache(&"d".repeat(64))), "{}").unwrap();
+        std::fs::write(session_dir.join(cache(&"0123456789abcdef".repeat(4))), "{}").unwrap();
         std::fs::write(session_dir.join("unrelated.txt"), "keep me").unwrap();
         // A different session file's caches are not touched.
         std::fs::write(
@@ -174,11 +170,9 @@ mod tests {
         clear_login_state_under(&cap_token, &session).unwrap();
         assert!(!cap_token.exists());
         assert!(!session.exists());
+        assert!(!session_dir.join(cache(&"d".repeat(64))).exists());
         assert!(!session_dir
-            .join("my-session.json.proof-deadbeef.json")
-            .exists());
-        assert!(!session_dir
-            .join("my-session.json.proof-01234567.json")
+            .join(cache(&"0123456789abcdef".repeat(4)))
             .exists());
         assert!(cli_dir.join("other.json").exists());
         assert!(cli_dir.join("last-seen-version").exists());
