@@ -38,7 +38,7 @@ function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
 }
 
-const updateCall = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
+const updateInteraction = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
 
 /**
  * The shape `mount_test_language.js#mountShapes` builds by hand, at
@@ -58,9 +58,9 @@ const HAND_WRITTEN_MOUNT_THING = {
     ],
     properties: [
         { path: "rdf://type", name: "type", has_value: "mounttest://Thing", min_count: 1, max_count: 1 },
-        { path: "mounttest://title", name: "title", max_count: 1, writable: true, setter: updateCall },
-        { path: "mounttest://done", name: "done", max_count: 1, writable: true, setter: updateCall },
-        { path: "mounttest://tag", name: "tags", collection: true, writable: true, setter: updateCall },
+        { path: "mounttest://title", name: "title", max_count: 1, writable: true, setter: updateInteraction },
+        { path: "mounttest://done", name: "done", max_count: 1, writable: true, setter: updateInteraction },
+        { path: "mounttest://tag", name: "tags", collection: true, writable: true, setter: updateInteraction },
     ],
 };
 
@@ -72,7 +72,7 @@ describe("mounted MountThing — decorator parity with the hand-written fixture"
 });
 
 describe("interaction command options", () => {
-    it("emits call setter/adder/remover/constructor/destructor in the executor's wire form", () => {
+    it("emits interact setter/adder/remover/constructor/destructor in the executor's wire form", () => {
         const json = (GoldenRecord as any).generateSHACL().shape.toJSON();
 
         expect(json.constructor_actions).toEqual([
@@ -84,8 +84,8 @@ describe("interaction command options", () => {
         ]);
 
         const props = Object.fromEntries(json.properties.map((p: any) => [p.name, p]));
-        expect(props.title.setter).toEqual(updateCall);
-        expect(props.tags.setter).toEqual(updateCall);
+        expect(props.title.setter).toEqual(updateInteraction);
+        expect(props.tags.setter).toEqual(updateInteraction);
         expect(props.tags.collection).toBe(true);
         expect(props.tags.max_count).toBeUndefined();
         expect(props.members.adder).toEqual([
@@ -112,7 +112,7 @@ describe("interaction command options", () => {
         expect(props.owner).toEqual({
             path: "mountgold://owner", name: "owner", node_kind: "IRI", relation_kind: "hasOne", max_count: 1,
         });
-        // IRI collection with call adder/remover.
+        // IRI collection with interact adder/remover.
         expect(props.members.node_kind).toBe("IRI");
         expect(props.members.relation_kind).toBe("hasMany");
         expect(props.members.collection).toBe(true);
@@ -134,7 +134,7 @@ describe("interaction command options", () => {
         expect(canonicalJson(json)).toBe(golden);
     });
 
-    it("requires a source on a constructor call — 'this' does not exist yet", () => {
+    it("requires a source on a constructor interaction — 'this' does not exist yet", () => {
         @Model({
             name: "Bad",
             mount: true,
@@ -191,7 +191,7 @@ describe("declared interaction commands replace link actions per list", () => {
         expect(json.constructor_actions).toEqual([
             { action: "interact", source: "lang://class/Mixed", predicate: "create", target: "{}" },
         ]);
-        // The destructor keeps its generated link writes — a call list
+        // The destructor keeps its generated link writes — an action list
         // must stay homogeneous, and this one is all-link.
         expect(json.destructor_actions).toEqual([
             { action: "removeLink", source: "this", predicate: "mix://title", target: "*" },
