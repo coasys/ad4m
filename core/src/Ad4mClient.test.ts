@@ -1130,7 +1130,7 @@ describe('NeighbourhoodClient', () => {
         ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:other', participantId: 'P2', offerId: 'o2', ...room, sdpOffer: '{}' }));
         ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}' }));
         ws.emit(event('sfu-migrate', { targetDid: 'did:me', ...room, migrateToDid: 'did:node' }));
-        const message = { senderDid: 'did:other', senderParticipantId: 'P2', ...room, channelLabel: 'chat', binary: false, data: 'hi' };
+        const message = { senderDid: 'did:other', senderParticipantId: 'P2', ...room, roomInstance: 'i1', channelLabel: 'chat', binary: false, data: 'hi' };
         ws.emit(event('sfu-data', message));
 
         expect(offers).toHaveBeenCalledTimes(1);
