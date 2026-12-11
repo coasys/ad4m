@@ -1186,6 +1186,74 @@ async fn a_join_waiting_for_the_service_keeps_only_replacements_of_unrouted_sess
     assert_eq!(recorded(), 0);
 }
 
+/// While one join waits for the service, each later join of its device is
+/// replaced by the next before the service answers it, and then settles. The
+/// replaced join still finds its replacement, and a settled join's record
+/// goes with it, so the record does not grow with the chain.
+#[tokio::test]
+async fn a_chain_of_joins_replaced_before_their_answers_leaves_no_records() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let alice = agent();
+    let claim = (room("chain"), alice.did.clone());
+    let replaced = || {
+        hub.routes
+            .lock()
+            .conns
+            .get(&LOCAL_CONN)
+            .unwrap()
+            .pending
+            .get(&claim)
+            .map_or(Vec::new(), |pending| {
+                pending
+                    .replaced
+                    .iter()
+                    .map(|(_, pid)| pid.clone())
+                    .collect::<Vec<_>>()
+            })
+    };
+    // Join A waits for the service throughout.
+    let a = hub.pend(LOCAL_CONN, &claim);
+    let mut previous: Option<(u64, crate::sfu::contract::SfuJoined)> = None;
+    for n in 1..=50 {
+        // Join B starts; the service makes its session, which replaces the
+        // previous join's session before that join has its answer.
+        let b = hub.pend(LOCAL_CONN, &claim);
+        let request = keyed(
+            &hub,
+            signed_join(&alice, &room("chain"), &format!("b{n}"), AUDIENCE),
+        )
+        .await;
+        let SfuReply::Session(joined) = hub.service().handle(request, open()).await.unwrap() else {
+            panic!("a session");
+        };
+        if let Some((start, settled)) = previous.take() {
+            let pid = settled.session.participant_id.clone();
+            hub.own_join(
+                LOCAL_CONN,
+                &claim,
+                start,
+                &pid,
+                settled.session.room_instance,
+            );
+            assert!(
+                replaced().contains(&pid),
+                "the replaced join {n} answers Replaced"
+            );
+            hub.routes
+                .lock()
+                .conns
+                .get_mut(&LOCAL_CONN)
+                .unwrap()
+                .sessions
+                .remove(&pid);
+            hub.settle(LOCAL_CONN, &claim, start);
+            assert!(replaced().len() <= 1, "after {n}: {:?}", replaced());
+        }
+        previous = Some((b, joined));
+    }
+    hub.settle(LOCAL_CONN, &claim, a);
+}
+
 /// A join that stays in flight while many later joins of its device replace
 /// one another keeps only the replacement of its own session.
 #[tokio::test]

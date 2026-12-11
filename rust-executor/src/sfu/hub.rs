@@ -831,7 +831,16 @@ impl SfuHub {
         let Some(pending) = c.pending.get_mut(claim) else {
             return;
         };
+        let session = pending
+            .joins
+            .iter()
+            .find(|join| join.start == start)
+            .and_then(|join| join.session.clone());
         pending.joins.retain(|join| join.start != start);
+        // The settled join's session is no other join's.
+        if let Some(session) = session {
+            pending.replaced.retain(|(_, pid)| *pid != session);
+        }
         if pending.joins.is_empty() {
             c.pending.remove(claim);
         } else {
