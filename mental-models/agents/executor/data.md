@@ -23,6 +23,8 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`)
 
 Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, friends, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists.
 
+`ad4m-executor init --reset` empties the folder (`init::reset_data_folder`): every entry above goes, the folder itself and `executor.lock` stay. It refuses while an executor holds the lock, and on a non-empty folder that shows none of the executor's files at all. The `init` after it writes only `last-seen-version` and `mainnet_seed.seed`, so the next `run` starts with no agent.
+
 Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 
 1. `SharedWallet` fetches key material from `wallet_backend_url` with `internal_api_token`.
