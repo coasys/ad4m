@@ -664,12 +664,12 @@ mod tests {
         fs::write(dir.path().join(DataFolderLock::FILE_NAME), "").unwrap();
         fs::hard_link(
             dir.path().join(DataFolderLock::FILE_NAME),
-            dir.path().join("EXECUTOR.LOCK"),
+            dir.path().join("lock-alias"),
         )
         .unwrap();
         let (lock, target) = reset_data_folder(dir.path()).unwrap();
-        assert!(target.join("EXECUTOR.LOCK").exists());
-        assert!(lock.holds_file(&target.join("EXECUTOR.LOCK")));
+        assert!(target.join("lock-alias").exists());
+        assert!(lock.holds_file(&target.join("lock-alias")));
         assert!(!target.join("ad4m_db.sqlite").exists());
     }
 
