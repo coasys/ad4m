@@ -1008,16 +1008,13 @@ async fn paused_request(
     (task, go)
 }
 
-/// The session named on the one join in flight of `agent` in `room_name` on
+/// The session named on the last join in flight of `agent` in `room_name` on
 /// `conn`.
 fn named(hub: &SfuHub, conn: u64, agent: &Arc<TestSigner>, room_name: &str) -> String {
     let state = hub.routes.lock();
     let joins = &state.conns[&conn].pending[&(room(room_name), agent.did.clone())];
-    assert_eq!(joins.len(), 1);
-    joins[0]
-        .session
-        .clone()
-        .expect("the join's session is named")
+    let join = joins.last().expect("a join in flight");
+    join.session.clone().expect("the join's session is named")
 }
 
 /// A join whose session a later join of the same device replaced before the
@@ -1118,22 +1115,29 @@ async fn a_paused_join_that_ends_early_fails_the_test() {
     paused_request(&hub, LOCAL_CONN, request).await;
 }
 
-/// Joins of one device that overlap each find the replacement of their own
-/// session, whichever settles first.
+/// A replacement marks only the join whose session it names: of two joins in
+/// flight, the first is replaced by the second, and the second's session then
+/// leaves. The first says replaced, the second failed.
 #[tokio::test]
-async fn overlapping_joins_each_find_their_own_replacement() {
+async fn a_replacement_marks_only_the_join_whose_session_it_names() {
     let (hub, _local) = hub(RESUME_WINDOW).await;
     let alice = agent();
     let (first, go_first) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k1").await;
-    join(&hub, LOCAL_CONN, &alice, "overlap", "c1").await;
     let (second, go_second) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k2").await;
-    join(&hub, LOCAL_CONN, &alice, "overlap", "c2").await;
+    let pid = named(&hub, LOCAL_CONN, &alice, "overlap");
+    hub.service()
+        .handle(
+            SfuRequest::Leave(session(&alice, "overlap", &pid)),
+            Arc::new(|_| true),
+        )
+        .await
+        .unwrap();
     go_first.send(()).unwrap();
     let result = first.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
     go_second.send(()).unwrap();
     let result = second.await.unwrap();
-    assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
+    assert!(matches!(result, Err(SfuError::Failed(_))), "{result:?}");
     assert!(hub.routes.lock().conns[&LOCAL_CONN].pending.is_empty());
 }
 
@@ -1169,11 +1173,9 @@ async fn a_join_waiting_for_the_service_is_marked_by_no_other_replacement() {
     assert!(hub.routes.lock().conns[&LOCAL_CONN].pending.is_empty());
 }
 
-/// The original join's session is resumed on a second connection while the
-/// join waits for its answer, so a route holds the session before the join's
-/// own does. A later join of the device then replaces it: the original join
-/// still says it was replaced, because the join named its session when the
-/// service made it.
+/// Another connection cannot resume a session whose join waits for its
+/// answer: the session is that join's. A later join of the device that
+/// replaces it still makes the original join say replaced.
 #[tokio::test]
 async fn a_join_whose_session_another_connection_resumed_and_a_join_replaced_says_replaced() {
     let (hub, _local) = hub(RESUME_WINDOW).await;
@@ -1185,12 +1187,47 @@ async fn a_join_whose_session_another_connection_resumed_and_a_join_replaced_say
     let resume = signed_resume(&alice, &room("moved"), &pid, AUDIENCE);
     let reply = hub.handle(two, resume, open()).await.unwrap();
     assert!(
-        matches!(&reply, SfuReply::Resume(r) if r.listed),
+        matches!(&reply, SfuReply::Resume(r) if !r.listed),
         "{reply:?}"
     );
-    assert!(hub.routes.lock().conns[&two].sessions.contains_key(&pid));
+    assert!(!hub.routes.lock().conns[&two].sessions.contains_key(&pid));
     join(&hub, two, &alice, "moved", "k2").await;
     go.send(()).unwrap();
     let result = task.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
+}
+
+/// The same refused resume, and nothing replaces the session: the original
+/// join is answered, its connection alone routes the session, and the end of
+/// the other connection leaves the session live.
+#[tokio::test]
+async fn a_join_whose_session_another_connection_tried_to_resume_keeps_one_route() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let (task, go) = paused_join(&hub, one, &alice, "kept", "k1").await;
+    let pid = named(&hub, one, &alice, "kept");
+    let resume = signed_resume(&alice, &room("kept"), &pid, AUDIENCE);
+    let reply = hub.handle(two, resume, open()).await.unwrap();
+    assert!(
+        matches!(&reply, SfuReply::Resume(r) if !r.listed),
+        "{reply:?}"
+    );
+    go.send(()).unwrap();
+    let result = task.await.unwrap();
+    assert!(matches!(result, Ok(SfuReply::Session(_))), "{result:?}");
+    let owners: Vec<u64> = {
+        let state = hub.routes.lock();
+        state
+            .conns
+            .iter()
+            .filter(|(_, c)| c.sessions.contains_key(&pid))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    assert_eq!(owners, vec![one]);
+    hub.disconnect(two);
+    hub.expire(two, 1).await;
+    assert!(hub.service().has_session(&pid).await);
 }

@@ -270,6 +270,20 @@ pub(super) fn narrowed(event: &SfuEvent, recipients: Vec<String>) -> SfuEvent {
     }
 }
 
+impl RouteState {
+    /// Whether a session's lost connection's window ended, or a join in
+    /// flight named it: a resume does not take it.
+    fn claimed(&self, pid: &str) -> bool {
+        self.ending.contains(pid)
+            || self.conns.values().any(|c| {
+                c.pending
+                    .values()
+                    .flatten()
+                    .any(|join| join.session.as_deref() == Some(pid))
+            })
+    }
+}
+
 /// Every connection and what it owns.
 pub(crate) struct Routes {
     state: StdMutex<RouteState>,
@@ -722,7 +736,9 @@ impl SfuHub {
                     &resume.proof,
                 )?;
                 let _transition = self.transitions.lock().await;
-                if self.routes.lock().ending.contains(&s.participant_id) {
+                // A session whose join waits for its answer belongs to that
+                // join: the join gives it its one route.
+                if self.routes.lock().claimed(&s.participant_id) {
                     return Ok(SfuReply::Resume(SfuResumeResult::unlisted()));
                 }
                 // A session of another room is not this one: the service
@@ -760,13 +776,15 @@ impl SfuHub {
                 };
                 self.finish_move(listed.is_some());
                 if let Some(instance) = listed {
-                    if self.owner(&s.participant_id).is_none() {
+                    let kept = if was_owned {
                         // It had an owner and has none now: it ended while
                         // the service answered.
-                        if was_owned {
-                            return Ok(SfuReply::Resume(SfuResumeResult::unlisted()));
-                        }
-                        self.own(conn, &s.participant_id, &s.room, instance, &s.agent_did);
+                        self.owner(&s.participant_id).is_some()
+                    } else {
+                        self.adopt(conn, &s.participant_id, &s.room, instance, &s.agent_did)
+                    };
+                    if !kept {
+                        return Ok(SfuReply::Resume(SfuResumeResult::unlisted()));
                     }
                 }
                 result
@@ -848,6 +866,35 @@ impl SfuHub {
                 },
             );
         }
+    }
+
+    /// Give a session that had no owner when its resume began its route on
+    /// `conn`, unless a connection owns it or a join claims it by now (under
+    /// one lock, so a session never has two routes).
+    fn adopt(
+        &self,
+        conn: ConnId,
+        pid: &str,
+        room: &SfuRoomRef,
+        instance: String,
+        agent_did: &str,
+    ) -> bool {
+        let mut state = self.routes.lock();
+        if state.claimed(pid) || state.conns.values().any(|c| c.sessions.contains_key(pid)) {
+            return false;
+        }
+        let Some(c) = state.conns.get_mut(&conn) else {
+            return false;
+        };
+        c.sessions.insert(
+            pid.to_string(),
+            Owned {
+                room: room.clone(),
+                instance,
+                agent_did: agent_did.to_string(),
+            },
+        );
+        true
     }
 
     /// End the move of the resume in flight: when the service lists the
