@@ -318,7 +318,7 @@ pub(crate) async fn load_counting_resolve_language() -> String {
 }
 
 #[tokio::test]
-async fn m1e_fixture_removes_children_from_missing_and_populated_collections() {
+async fn fixture_removes_children_from_missing_and_populated_collections() {
     let lang = load_mount_test_language().await;
     for (values, removed, expected) in [
         (

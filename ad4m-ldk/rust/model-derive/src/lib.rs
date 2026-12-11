@@ -7,7 +7,7 @@
 //! `ad4m_ldk::model::MountClassShape` (`{ name, shape }`) whose `shape`
 //! is the same JSON `generateSHACL().shape.toJSON()` produces for the
 //! equivalent decorated class — the mount form: no datatype inference,
-//! `writable` only when a property really is writable, `call` actions
+//! `writable` only when a property really is writable, `interact` commands
 //! instead of link writes.
 //!
 //! ```ignore

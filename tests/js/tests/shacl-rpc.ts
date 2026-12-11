@@ -78,17 +78,17 @@ export default function shaclRpcTests(testContext: TestContext) {
                 }
             }
 
-            it("call actions through mutate return minted ids and write through the language", async () => {
+            it("interaction commands through mutate return minted ids and write through the language", async () => {
                 const client = testContext.ad4mClient;
                 const bundle = fileURLToPath(new URL("../../../rust-executor/src/languages/fixtures/mount_test_language.js", import.meta.url));
-                const published = await client.languages.publish(bundle, new LanguageMetaInput("mount-test", "Call action integration fixture"));
+                const published = await client.languages.publish(bundle, new LanguageMetaInput("mount-test", "Interaction command integration fixture"));
                 await client.languages.byAddress(published.address);
                 const lang = published.address;
                 const interact = async (address: string, name: string, params = {}) =>
                     JSON.parse((await client.expression.interact(`${lang}://${address}`, { name, parametersStringified: JSON.stringify(params) }))!);
                 await interact("project", "reset");
                 await withPerspective("call-actions", async p => {
-                    const call = (source: string, predicate: string) => [{ action: "call", source, predicate, target: "{}" }];
+                    const call = (source: string, predicate: string) => [{ action: "interact", source, predicate, target: "{}" }];
                     // A call goes only to a language a purpose in force holds for the class:
                     // mount it, then pin the shape this test writes through.
                     await p.mount(lang);
@@ -157,7 +157,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                         properties: [
                             { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
                             { path: "mounttest://child", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
-                                remover: [{ action: "call", source: `${lang}://project`, predicate: "removeChildren", target: JSON.stringify({ id: "t5" }) }] },
+                                remover: [{ action: "interact", source: `${lang}://project`, predicate: "removeChildren", target: JSON.stringify({ id: "t5" }) }] },
                         ],
                     } as any)]);
                     await interact("project", "outsideChange", { address: "t5", data: { children: ["test://A", "test://B"] } });
@@ -176,8 +176,8 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect((await interact("project", "calls")).length).to.equal(beforeRemovals + 1);
 
                 });
-                await withPerspective("review-call-actions", async p => {
-                    const action = (predicate: string, params = {}) => ({ action: "call", source: "this", predicate, target: JSON.stringify(params) });
+                await withPerspective("review-interaction-commands", async p => {
+                    const action = (predicate: string, params = {}) => ({ action: "interact", source: "this", predicate, target: JSON.stringify(params) });
                     const shape: any = {
                         target_class: "mounttest://MountThing",
                         constructor_actions: [{ ...action("create"), source: `${lang}://class/MountThing` }],
@@ -252,7 +252,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect(child.ids).to.deep.equal(["test://child"]);
                     expect((await p.get(new LinkQuery({ source: "test://parent", predicate: "test://child" }))).map(l => l.data.target)).to.deep.equal(["test://child"]);
 
-                    const action = { action: "call", source: `${lang}://class/MountThing`, predicate: "create", target: "{}" };
+                    const action = { action: "interact", source: `${lang}://class/MountThing`, predicate: "create", target: "{}" };
                     shape.constructor_actions = [action, action];
                     await p.registerShapes([SHACLShape.fromJSON(shape)]);
                     const before = (await interact("project", "calls")).length;
@@ -264,7 +264,7 @@ export default function shaclRpcTests(testContext: TestContext) {
 
                     shape.constructor_actions = [action];
                     shape.properties.push({ path: "test://children", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
-                        setter: [{ action: "call", source: "this", predicate: "update", target: "{}" }] });
+                        setter: [{ action: "interact", source: "this", predicate: "update", target: "{}" }] });
                     await p.registerShapes([SHACLShape.fromJSON(shape)]);
                     const created = await p.mutate([{ op: "create", class: "Card", values: { children: ["test://A"] } }]);
                     await p.add({ source: created.ids[0], predicate: "rdf://type", target: "test://Card" });

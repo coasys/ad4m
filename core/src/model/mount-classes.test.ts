@@ -1,6 +1,6 @@
 /**
  * Mount-mode decorator tests: `@Model({ mount, constructorActions,
- * destructorActions })`, the call-action options (`setter`, `adder`,
+ * destructorActions })`, the interaction-command options (`setter`, `adder`,
  * `remover`), and the parity gate against the hand-written mount shape in
  * `rust-executor/src/languages/fixtures/mount_test_language.js`.
  *
@@ -38,7 +38,7 @@ function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
 }
 
-const updateCall = [{ action: "call", source: "this", predicate: "update", target: "{}" }];
+const updateCall = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
 
 /**
  * The shape `mount_test_language.js#mountShapes` builds by hand, at
@@ -51,10 +51,10 @@ const HAND_WRITTEN_MOUNT_THING = {
     node_shape_uri: "mounttest://MountThingShape",
     target_class: "mounttest://Thing",
     constructor_actions: [
-        { action: "call", source: "{language}://class/MountThing", predicate: "create", target: "{}" },
+        { action: "interact", source: "{language}://class/MountThing", predicate: "create", target: "{}" },
     ],
     destructor_actions: [
-        { action: "call", source: "this", predicate: "delete", target: "{}" },
+        { action: "interact", source: "this", predicate: "delete", target: "{}" },
     ],
     properties: [
         { path: "rdf://type", name: "type", has_value: "mounttest://Thing", min_count: 1, max_count: 1 },
@@ -71,16 +71,16 @@ describe("mounted MountThing — decorator parity with the hand-written fixture"
     });
 });
 
-describe("call action options", () => {
+describe("interaction command options", () => {
     it("emits call setter/adder/remover/constructor/destructor in the executor's wire form", () => {
         const json = (GoldenRecord as any).generateSHACL().shape.toJSON();
 
         expect(json.constructor_actions).toEqual([
-            { action: "call", source: "{language}://class/GoldenRecord", predicate: "create", target: "{}" },
-            { action: "call", source: "{language}://class/GoldenRecord", predicate: "index", target: '{"kind":"record"}' },
+            { action: "interact", source: "{language}://class/GoldenRecord", predicate: "create", target: "{}" },
+            { action: "interact", source: "{language}://class/GoldenRecord", predicate: "index", target: '{"kind":"record"}' },
         ]);
         expect(json.destructor_actions).toEqual([
-            { action: "call", source: "this", predicate: "delete", target: "{}" },
+            { action: "interact", source: "this", predicate: "delete", target: "{}" },
         ]);
 
         const props = Object.fromEntries(json.properties.map((p: any) => [p.name, p]));
@@ -89,10 +89,10 @@ describe("call action options", () => {
         expect(props.tags.collection).toBe(true);
         expect(props.tags.max_count).toBeUndefined();
         expect(props.members.adder).toEqual([
-            { action: "call", source: "this", predicate: "add_member", target: "{}" },
+            { action: "interact", source: "this", predicate: "add_member", target: "{}" },
         ]);
         expect(props.members.remover).toEqual([
-            { action: "call", source: "this", predicate: "remove_member", target: '{"soft":true}' },
+            { action: "interact", source: "this", predicate: "remove_member", target: '{"soft":true}' },
         ]);
     });
 
@@ -179,7 +179,7 @@ describe("non-mount classes are unchanged", () => {
     });
 });
 
-describe("declared call actions replace link actions per list", () => {
+describe("declared interaction commands replace link actions per list", () => {
     @Model({ name: "Mixed", constructorActions: { interaction: "create", source: "lang://class/Mixed" } })
     class Mixed {
         @Property({ through: "mix://title", required: true, initial: "x" })
@@ -189,7 +189,7 @@ describe("declared call actions replace link actions per list", () => {
     it("declared constructor suppresses only the constructor list's link actions", () => {
         const json = (Mixed as any).generateSHACL().shape.toJSON();
         expect(json.constructor_actions).toEqual([
-            { action: "call", source: "lang://class/Mixed", predicate: "create", target: "{}" },
+            { action: "interact", source: "lang://class/Mixed", predicate: "create", target: "{}" },
         ]);
         // The destructor keeps its generated link writes — a call list
         // must stay homogeneous, and this one is all-link.

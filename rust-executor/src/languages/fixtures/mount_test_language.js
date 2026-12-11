@@ -164,7 +164,7 @@ export function interactions(address) {
 export function mountShapes() {
   ranAs("mountShapes");
   const lang = languageAddress();
-  const update = [{ action: "call", source: "this", predicate: "update", target: "{}" }];
+  const update = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
   return {
     version: mountVersion,
     shapes: shapeClasses.map(({ name, target, nodeShapeUri }) => ({
@@ -172,8 +172,8 @@ export function mountShapes() {
       shape: {
         ...(nodeShapeUri ? { node_shape_uri: nodeShapeUri } : {}),
         target_class: target,
-        constructor_actions: [{ action: "call", source: lang + "://class/" + name, predicate: "create", target: "{}" }],
-        destructor_actions: [{ action: "call", source: "this", predicate: "delete", target: "{}" }],
+        constructor_actions: [{ action: "interact", source: lang + "://class/" + name, predicate: "create", target: "{}" }],
+        destructor_actions: [{ action: "interact", source: "this", predicate: "delete", target: "{}" }],
         properties: [
           { path: "rdf://type", name: "type", has_value: target, min_count: 1, max_count: 1 },
           { path: "mounttest://title", name: "title", max_count: 1, writable: true, alias: { TextContent: "text" }, setter: update },

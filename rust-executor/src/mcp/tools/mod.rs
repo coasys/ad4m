@@ -215,7 +215,7 @@ impl ServerHandler for Ad4mMcpHandler {
             // The link writes the tool makes count for its caller's agent
             // (`GET /metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
-            // A call action the tool makes needs `expression:update`, as on RPC.
+            // A interaction command the tool makes needs `expression:update`, as on RPC.
             Ok(this) => {
                 let session = this.session().await.ok();
                 let did = session.as_ref().and_then(|s| s.acts_as_did());

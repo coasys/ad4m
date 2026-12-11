@@ -119,7 +119,7 @@ fn mount_envelope_resolves_language() {
     assert_eq!(shape["target_class"], "mountgold://Record");
     let ctors = shape["constructor_actions"].as_array().unwrap();
     assert_eq!(ctors[0]["source"], "lang://abc://class/GoldenRecord");
-    assert_eq!(ctors[0]["action"], "call");
+    assert_eq!(ctors[0]["action"], "interact");
     // `this` stays `this`; params text keeps its JSON.
     assert_eq!(shape["destructor_actions"][0]["source"], "this");
     assert_eq!(shape["destructor_actions"][0]["target"], "{}");
@@ -133,7 +133,7 @@ fn mount_envelope_resolves_language() {
 }
 
 /// The placeholder walker is deliberately narrow — like the JS
-/// `resolveMountCallSources`, only a call action's `source`/`target`
+/// `resolveMountCallSources`, only an interaction command's `source`/`target`
 /// substitutes `{language}`; a `name`, `path` or `has_value` keeps it
 /// verbatim.
 #[allow(dead_code)]
@@ -154,7 +154,7 @@ struct Keep {
 }
 
 #[test]
-fn mount_envelope_resolves_language_only_in_call_actions() {
+fn mount_envelope_resolves_language_only_in_interaction_commands() {
     let shapes = MountShapes::from_classes_at("1", &[Keep::generate_shacl()], "lang://abc");
     let prop = &shapes.shapes[0].shape["properties"][0];
     assert_eq!(prop["path"], "keep://data/{language}");

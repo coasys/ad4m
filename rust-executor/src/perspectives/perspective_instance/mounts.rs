@@ -1703,7 +1703,7 @@ pub(super) fn untrusted_author(message: &str) -> Option<String> {
 
 #[cfg(test)]
 impl PerspectiveInstance {
-    /// Test support for call actions (final review P1-1): put in force, as a
+    /// Test support for interaction commands (final review P1-1): put in force, as a
     /// remote member's signed entry, a purpose per language a call source of
     /// `shape_json` names (not "this"), claiming the shape's target class.
     /// Nothing is read or mirrored: the shape stays as registered.

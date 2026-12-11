@@ -1149,7 +1149,7 @@ export class PerspectiveProxy {
      * `InstanceError` (status 422 and `kind: 'validation'` for a shape violation, with one
      * `ValidationError` per property) plus the `opIndex` of the failing op, and stages nothing.
      * With `batch` the ops land on that batch's commit.
-     * Call actions run as the writer and also require `expression:update`. Their language
+     * Interaction commands run as the writer and also require `expression:update`. Their language
      * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      *
      * @example

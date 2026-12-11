@@ -6,7 +6,7 @@ The validated instance writes: the one implementation behind the MCP `instance_*
 
 | File | Role |
 |---|---|
-| `calls.rs` | Validates collection call actions and groups their complete member payloads before invoking the language |
+| `calls.rs` | Validates collection interaction commands and groups their complete member payloads before invoking the language |
 | `single.rs` | `create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`: one-op adapters through `mutate`, retaining the tools' typed results |
 | `write.rs` | Staged writers used by mutate; single-write params (`Instance*`, camelCase) and results |
 | `mutate.rs` | `mutate`: an ordered list of `MutateOp` (create, update with `set` / `add` / `remove`, delete) run with atomic graph writes over the `write.rs` functions; `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
@@ -59,7 +59,7 @@ Invariants:
   Links are compared in full (author, timestamp, target). Another writer that changed them
   meanwhile makes a call with no language effects fail with `ConcurrentWrite` (409, retryable): two calls that set one
   single-valued property or relation cannot both commit, whether it had a value or not.
-- `mutate` applies all staged links or none. Shape call actions run as the writer outside graph staging;
+- `mutate` applies all staged links or none. Shape interaction commands run as the writer outside graph staging;
   their language effects cannot be rolled back. Only a batch owned by the write core permits
   them (`with_owned_call_batch`); caller-owned batches refuse them. Each op defers calls whose
   answers are not needed until its graph work validates and stages. A call constructor receives

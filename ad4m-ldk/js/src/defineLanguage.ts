@@ -146,7 +146,7 @@ export interface MountClassesSpec {
     /** The records to show in the mounted perspective. */
     snapshot(): MountSnapshot | Promise<MountSnapshot>;
     /**
-     * How the `{language}` placeholder in a call action's `source`/`target`
+     * How the `{language}` placeholder in an interaction command's `source`/`target`
      * resolves to this language's own address. Defaults to the
      * `languageAddress()` host call — override only where the host import
      * is unavailable (e.g. tests outside a language runtime).
@@ -190,16 +190,22 @@ export interface LanguageSpec {
     mount?: MountCapability | MountClassesSpec;
 }
 
-/** A link action the placeholder applies to. Other actions stay as written. */
-function isCallAction(action: unknown): action is { source?: unknown; target?: unknown } {
-    return !!action && typeof action === "object" && (action as { action?: unknown }).action === "call";
+/** A link action the placeholder applies to. Other actions stay as written.
+ *  `"interact"` is canonical; `"call"` is the legacy spelling the executor
+ *  still accepts (serde alias), so classes generated before the rename keep
+ *  their `{language}` discovery and resolution. */
+function isInteractionCommand(action: unknown): action is { source?: unknown; target?: unknown } {
+    if (!action || typeof action !== "object") return false;
+    const kind = (action as { action?: unknown }).action;
+    return kind === "interact" || kind === "call";
 }
 
 /**
- * Replace every `{language}` in a call action's `source` and `target`
+ * Replace every `{language}` in an interaction command's `source` and `target`
  * with the language's own address. A class is decorated before it knows
  * which language mounts it, so `source: "{language}://class/X"` defers the
- * address to `mountShapes()` time. An action whose `action` is not `"call"`
+ * address to `mountShapes()` time. An action whose `action` is not `"interact"`
+ * (or its legacy alias `"call"`)
  * is returned unchanged, including literal `{language}` text in `source` or
  * `target`. Returns a new shape; the `generateSHACL()` output (which callers
  * may memoize) is never mutated.
@@ -211,7 +217,7 @@ export function resolveMountCallSources<T>(shape: T, languageAddress: string): T
             : v;
     const actions = (list: unknown) =>
         Array.isArray(list)
-            ? list.map((a) => (isCallAction(a)
+            ? list.map((a) => (isInteractionCommand(a)
                 ? { ...a, source: sub(a.source), target: sub(a.target) }
                 : a))
             : list;
@@ -239,7 +245,7 @@ function textHasLanguage(value: unknown): boolean {
 }
 
 function actionHasLanguage(action: unknown): boolean {
-    if (!isCallAction(action)) return false;
+    if (!isInteractionCommand(action)) return false;
     return textHasLanguage(action.source) || textHasLanguage(action.target);
 }
 
@@ -248,7 +254,7 @@ function listHasLanguage(list: unknown): boolean {
 }
 
 /**
- * Whether a call action's `source` or `target` still contains `{language}`.
+ * Whether an interaction command's `source` or `target` still contains `{language}`.
  * Only the lists `resolveMountCallSources` rewrites are checked — constructor,
  * destructor, setter, adder and remover. Other shape text (an
  * `interpretation_hint`, a path, a `has_value`) is left alone and must not
@@ -536,7 +542,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         const m = spec.mount;
         if ("classes" in m) {
             // `mount.classes` form: `mountShapes()` builds itself from each
-            // class's `generateSHACL()`; `{language}` in call action
+            // class's `generateSHACL()`; `{language}` in interaction command
             // sources resolves to the language's own address (the
             // `languageAddress()` host call unless overridden).
             const resolveAddress = async (): Promise<string> => {

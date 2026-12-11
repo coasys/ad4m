@@ -685,7 +685,7 @@ export class PerspectiveClient {
      *
      * With `batch` the ops are staged into that open batch and land on its commit; a refused
      * call leaves the batch as it was.
-     * Call actions run as the writer and also require `expression:update`. Their language
+     * Interaction commands run as the writer and also require `expression:update`. Their language
      * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      */
     async mutate(

@@ -909,6 +909,7 @@ mod tests {
             hash,
             "uhC0kOBWuVS8XSQI7R2XR8ejKufABXyMGyTETbfEzrC6GPd_2hlSf"
         );
+        assert_eq!(hash, crate::unyt_service::MAINNET_DNA_HASH);
     }
 
     /// A2: an installed wallet cell is never removed without an explicit replace, and an
