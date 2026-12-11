@@ -188,10 +188,13 @@ export type CallEnded =
  * The code of an executor's refusal of a room target (`sfu.callJoin`,
  * `sfu.callResume`), else `null`. `sfu-unreachable`: the room's service
  * takes no joins from this executor, or the executor cannot connect to it.
+ *
+ * Read from the error's shape (`data.code`), not with `instanceof RpcError`:
+ * an app in the browser holds the client of AD4M Connect, which bundles its
+ * own copy of this SDK, so its `RpcError` is another class.
  */
 export function sfuRefusal(err: unknown): SfuRefusal | null {
-    if (!(err instanceof RpcError)) return null
-    const code = (err.data as { code?: unknown } | undefined)?.code
+    const code = ((err as { data?: { code?: unknown } } | null | undefined)?.data)?.code
     return code === "sfu-unreachable" ? code : null
 }
 

@@ -3756,6 +3756,17 @@ test("sfuRefusal reads the code of a room refusal, and nothing else", () => {
     expect(sfuRefusal(new RpcError(403, "Session P1 belongs to another agent"))).toBeNull()
     expect(sfuRefusal(new RpcError(500, "x", { code: "other" }))).toBeNull()
     expect(sfuRefusal(new Error("x"))).toBeNull()
+    expect(sfuRefusal(undefined)).toBeNull()
+})
+
+test("sfuRefusal reads the refusal of another copy of the SDK, whose RpcError is another class", () => {
+    class OtherRpcError extends Error {
+        constructor(readonly status: number, readonly body: string, readonly data?: unknown) {
+            super(body)
+        }
+    }
+    expect(sfuRefusal(new OtherRpcError(502, "x", { code: "sfu-unreachable" }))).toBe("sfu-unreachable")
+    expect(sfuRefusal(new OtherRpcError(500, "x", { code: "other" }))).toBeNull()
 })
 
 test("a join without a target sends none, and names the room it opened in topology-changed and sfuRoom", async () => {
