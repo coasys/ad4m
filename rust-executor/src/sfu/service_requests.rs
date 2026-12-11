@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use super::contract::{
-    SfuAnswerOffer, SfuError, SfuIceCandidate, SfuJoinGate, SfuPipeInfo, SfuQualityPreference,
-    SfuReply, SfuRequest, SfuResult, SfuResume, SfuRoomRef, SfuSendData, SfuSessionPreference,
-    SfuSessionRef, SfuStartRoom,
+    SfuAnswerOffer, SfuError, SfuIceCandidate, SfuPipeInfo, SfuQualityPreference, SfuReply,
+    SfuRequest, SfuResult, SfuResume, SfuRoomRef, SfuSendData, SfuSessionGate,
+    SfuSessionPreference, SfuSessionRef, SfuStartRoom,
 };
 use super::service::SfuService;
 
@@ -19,7 +19,7 @@ impl SfuService {
     pub async fn handle(
         self: &Arc<Self>,
         request: SfuRequest,
-        authorised: SfuJoinGate,
+        authorised: SfuSessionGate,
     ) -> SfuResult {
         match request {
             SfuRequest::StartRoom(SfuStartRoom { room, capacity }) => self

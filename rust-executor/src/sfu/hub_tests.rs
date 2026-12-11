@@ -204,7 +204,7 @@ async fn a_network_connection_cannot_act_on_a_session_nobody_owns() {
     let (alice, bob) = (agent(), agent());
     // Alice's session is in the service and in no route, as in that gap.
     let join_alice = signed_join(&alice, &room("ownerless"), "a-1", AUDIENCE);
-    let a = session_of(hub.service().handle(join_alice, open()).await.unwrap());
+    let a = session_of(hub.service().handle(join_alice, Arc::new(|_| true)).await.unwrap());
     let b = join(&hub, LOCAL_CONN, &bob, "ownerless", "b-1").await;
     drain(&mut local);
     let of_alice = || session(&alice, "ownerless", &a);
@@ -952,9 +952,10 @@ async fn a_leave_that_does_not_finish_does_not_hold_the_expiry() {
     drop(held);
 }
 
-/// `agent`'s join of `room_name` with key `key` on `conn`, paused after its
-/// route is installed and before the hub asks whether its session still
-/// exists. Returns the join's task and the signal that lets it go on.
+/// `agent`'s join of `room_name` with key `key` on `conn`, paused after the
+/// service answered it and before the hub gives its session a route and asks
+/// whether the session still exists. Returns the join's task and the signal
+/// that lets it go on.
 async fn paused_join(
     hub: &Arc<SfuHub>,
     conn: u64,
@@ -1000,6 +1001,15 @@ async fn paused_request(
         Err(_) => panic!("the join neither reached its check nor ended"),
     }
     (task, go)
+}
+
+/// The session named on the one join in flight of `agent` in `room_name` on
+/// `conn`.
+fn named(hub: &SfuHub, conn: u64, agent: &Arc<TestSigner>, room_name: &str) -> String {
+    let state = hub.routes.lock();
+    let joins = &state.conns[&conn].pending[&(room(room_name), agent.did.clone())];
+    assert_eq!(joins.len(), 1);
+    joins[0].session.clone().expect("the join's session is named")
 }
 
 /// A join whose session a later join of the same device replaced before the
@@ -1061,20 +1071,9 @@ async fn a_join_ended_by_a_leave_and_a_fresh_join_says_failed() {
     let (alice, bob) = (agent(), agent());
     join(&hub, LOCAL_CONN, &bob, "regroup", "b").await;
     let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "regroup", "k1").await;
-    // The session of the paused join is in its room: find it by its roster.
     let rooms = hub.service().list_rooms().await;
     assert_eq!(rooms.iter().map(|r| r.participant_count).sum::<usize>(), 2);
-    let pid = hub
-        .routes
-        .lock()
-        .conns
-        .get(&LOCAL_CONN)
-        .unwrap()
-        .sessions
-        .iter()
-        .find(|(_, owned)| owned.agent_did == alice.did)
-        .map(|(pid, _)| pid.clone())
-        .expect("the paused join's route");
+    let pid = named(&hub, LOCAL_CONN, &alice, "regroup");
     hub.handle(
         LOCAL_CONN,
         SfuRequest::Leave(session(&alice, "regroup", &pid)),
@@ -1111,173 +1110,74 @@ async fn a_paused_join_that_ends_early_fails_the_test() {
     paused_request(&hub, LOCAL_CONN, request).await;
 }
 
-/// Joins of one claim that overlap, so that the claim is never without a join
-/// in flight, keep only the replacements that a join in flight can still
-/// need: one that settles lets go of the replacements older than the joins
-/// that remain.
+/// Joins of one device that overlap each find the replacement of their own
+/// session, whichever settles first.
 #[tokio::test]
-async fn overlapping_joins_keep_only_the_replacements_they_can_need() {
+async fn overlapping_joins_each_find_their_own_replacement() {
     let (hub, _local) = hub(RESUME_WINDOW).await;
     let alice = agent();
-    let claim = (room("overlap"), alice.did.clone());
-    let recorded = || {
-        hub.routes
-            .lock()
-            .conns
-            .get(&LOCAL_CONN)
-            .unwrap()
-            .pending
-            .get(&claim)
-            .map_or(0, |pending| pending.replaced.len())
-    };
-    // `first` is in flight when `c1` replaces it.
     let (first, go_first) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k1").await;
     join(&hub, LOCAL_CONN, &alice, "overlap", "c1").await;
-    assert_eq!(recorded(), 1);
-    // `second` starts after that replacement and replaces `c1`; `c2` then
-    // replaces `second`.
     let (second, go_second) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k2").await;
     join(&hub, LOCAL_CONN, &alice, "overlap", "c2").await;
-    // The replacement of `c1` is kept by no join: `c1`'s join has settled.
-    assert_eq!(recorded(), 2);
-    // `first` settles while `second` is in flight, so the claim never has no
-    // join in flight; the replacement of `first` is no use to `second`.
     go_first.send(()).unwrap();
     let result = first.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
-    assert_eq!(recorded(), 1);
     go_second.send(()).unwrap();
     let result = second.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
-    assert_eq!(recorded(), 0);
+    assert!(hub.routes.lock().conns[&LOCAL_CONN].pending.is_empty());
 }
 
-/// A join that still waits for the service keeps no replacement of a session
-/// that has a route (that session is another join's), only those of sessions
-/// without one, of which its own may be one.
+/// A join that waits for the service has no session yet: the replacement of
+/// a session that no join in flight named does not mark it, even when no
+/// route holds that session.
 #[tokio::test]
-async fn a_join_waiting_for_the_service_keeps_only_replacements_of_unrouted_sessions() {
+async fn a_join_waiting_for_the_service_is_marked_by_no_other_replacement() {
     let (hub, _local) = hub(RESUME_WINDOW).await;
     let alice = agent();
     let claim = (room("waiting"), alice.did.clone());
-    let recorded = || {
-        hub.routes
-            .lock()
-            .conns
-            .get(&LOCAL_CONN)
-            .unwrap()
-            .pending
-            .get(&claim)
-            .map_or(0, |pending| pending.replaced.len())
-    };
-    // A join of the claim that the service has not answered yet.
     let start = hub.pend(LOCAL_CONN, &claim);
-    for n in 1..=50 {
-        join(&hub, LOCAL_CONN, &alice, "waiting", &format!("k{n}")).await;
+    // A session the service made outside the hub: no join names it and no
+    // route holds it.
+    let unrouted = keyed(
+        &hub,
+        signed_join(&alice, &room("waiting"), "unrouted", AUDIENCE),
+    )
+    .await;
+    hub.service()
+        .handle(unrouted, Arc::new(|_| true))
+        .await
+        .unwrap();
+    join(&hub, LOCAL_CONN, &alice, "waiting", "k1").await;
+    {
+        let state = hub.routes.lock();
+        let joins = &state.conns[&LOCAL_CONN].pending[&claim];
+        assert!(joins.iter().all(|join| join.session.is_none() && !join.replaced));
     }
-    assert_eq!(recorded(), 0);
-    // A session the service made and no route holds yet, as the waiting
-    // join's own would be: its replacement is kept.
-    let unrouted = signed_join(&alice, &room("waiting"), "unrouted", AUDIENCE);
-    hub.service().handle(unrouted, open()).await.unwrap();
-    join(&hub, LOCAL_CONN, &alice, "waiting", "k51").await;
-    assert_eq!(recorded(), 1);
     hub.settle(LOCAL_CONN, &claim, start);
-    assert_eq!(recorded(), 0);
+    assert!(hub.routes.lock().conns[&LOCAL_CONN].pending.is_empty());
 }
 
-/// While one join waits for the service, each later join of its device is
-/// replaced by the next before the service answers it, and then settles. The
-/// replaced join still finds its replacement, and a settled join's record
-/// goes with it, so the record does not grow with the chain.
+/// The original join's session is resumed on a second connection while the
+/// join waits for its answer, so a route holds the session before the join's
+/// own does. A later join of the device then replaces it: the original join
+/// still says it was replaced, because the join named its session when the
+/// service made it.
 #[tokio::test]
-async fn a_chain_of_joins_replaced_before_their_answers_leaves_no_records() {
+async fn a_join_whose_session_another_connection_resumed_and_a_join_replaced_says_replaced() {
     let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
     let alice = agent();
-    let claim = (room("chain"), alice.did.clone());
-    let replaced = || {
-        hub.routes
-            .lock()
-            .conns
-            .get(&LOCAL_CONN)
-            .unwrap()
-            .pending
-            .get(&claim)
-            .map_or(Vec::new(), |pending| {
-                pending
-                    .replaced
-                    .iter()
-                    .map(|(_, pid)| pid.clone())
-                    .collect::<Vec<_>>()
-            })
-    };
-    // Join A waits for the service throughout.
-    let a = hub.pend(LOCAL_CONN, &claim);
-    let mut previous: Option<(u64, crate::sfu::contract::SfuJoined)> = None;
-    for n in 1..=50 {
-        // Join B starts; the service makes its session, which replaces the
-        // previous join's session before that join has its answer.
-        let b = hub.pend(LOCAL_CONN, &claim);
-        let request = keyed(
-            &hub,
-            signed_join(&alice, &room("chain"), &format!("b{n}"), AUDIENCE),
-        )
-        .await;
-        let SfuReply::Session(joined) = hub.service().handle(request, open()).await.unwrap() else {
-            panic!("a session");
-        };
-        if let Some((start, settled)) = previous.take() {
-            let pid = settled.session.participant_id.clone();
-            hub.own_join(
-                LOCAL_CONN,
-                &claim,
-                start,
-                &pid,
-                settled.session.room_instance,
-            );
-            assert!(
-                replaced().contains(&pid),
-                "the replaced join {n} answers Replaced"
-            );
-            hub.routes
-                .lock()
-                .conns
-                .get_mut(&LOCAL_CONN)
-                .unwrap()
-                .sessions
-                .remove(&pid);
-            hub.settle(LOCAL_CONN, &claim, start);
-            assert!(replaced().len() <= 1, "after {n}: {:?}", replaced());
-        }
-        previous = Some((b, joined));
-    }
-    hub.settle(LOCAL_CONN, &claim, a);
-}
-
-/// A join that stays in flight while many later joins of its device replace
-/// one another keeps only the replacement of its own session.
-#[tokio::test]
-async fn a_join_in_flight_keeps_only_its_own_replacement() {
-    let (hub, _local) = hub(RESUME_WINDOW).await;
-    let alice = agent();
-    let claim = (room("churn"), alice.did.clone());
-    let recorded = || {
-        hub.routes
-            .lock()
-            .conns
-            .get(&LOCAL_CONN)
-            .unwrap()
-            .pending
-            .get(&claim)
-            .map_or(0, |pending| pending.replaced.len())
-    };
-    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "churn", "k0").await;
-    for n in 1..=50 {
-        join(&hub, LOCAL_CONN, &alice, "churn", &format!("k{n}")).await;
-        assert_eq!(recorded(), 1, "after {n} replacements");
-    }
+    let (task, go) = paused_join(&hub, one, &alice, "moved", "k1").await;
+    let pid = named(&hub, one, &alice, "moved");
+    let resume = signed_resume(&alice, &room("moved"), &pid, AUDIENCE);
+    let reply = hub.handle(two, resume, open()).await.unwrap();
+    assert!(matches!(&reply, SfuReply::Resume(r) if r.listed), "{reply:?}");
+    assert!(hub.routes.lock().conns[&two].sessions.contains_key(&pid));
+    join(&hub, two, &alice, "moved", "k2").await;
     go.send(()).unwrap();
     let result = task.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
-    assert_eq!(recorded(), 0);
 }

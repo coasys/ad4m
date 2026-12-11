@@ -415,6 +415,11 @@ pub type SfuEventSink = Arc<dyn Fn(SfuEvent) + Send + Sync>;
 /// asks it under the room lock, before the join changes the room.
 pub type SfuJoinGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// The gate that [`super::service::SfuService::call_join`] asks under the
+/// room lock, with the id of the session the join makes. The hub names the
+/// join's session in it ([`super::hub::SfuHub::handle`]).
+pub type SfuSessionGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,7 +643,7 @@ mod tests {
 
     #[test]
     fn every_event_round_trips_and_names_its_recipients() {
-        let events = vec![
+        let events = [
             SfuEvent::Renegotiation(SfuCallRenegotiationOffer {
                 target_did: "did:a".into(),
                 participant_id: "P1".into(),

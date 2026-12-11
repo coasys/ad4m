@@ -19,7 +19,7 @@ use tokio::sync::RwLock;
 
 use super::cascade::{CascadeManager, CascadeSignal};
 use super::contract::{
-    SfuError, SfuEvent, SfuEventSink, SfuJoin, SfuJoinGate, SfuJoined, SfuNodeStatus,
+    SfuError, SfuEvent, SfuEventSink, SfuJoin, SfuJoined, SfuNodeStatus, SfuSessionGate,
 };
 use super::gossip::{CascadeGossip, GossipTarget, SfuGossipConfig};
 use super::reachability::SfuReachability;
@@ -1308,10 +1308,12 @@ impl SfuService {
     /// got, or a replaced session that was never removed or told.
     ///
     /// `authorised` tells whether the caller's session still holds. The
-    /// task asks once more when it holds the room, before changing it: a
-    /// join whose token was revoked (or expired) meanwhile ends with
-    /// [`SfuError::Unauthorized`] and changes nothing. A caller that
-    /// only stopped waiting still holds, so its join completes.
+    /// task asks once more when it holds the room, before changing it, with
+    /// the id of the session the join makes: a join whose token was revoked
+    /// (or expired) meanwhile ends with [`SfuError::Unauthorized`] and
+    /// changes nothing. A caller that only stopped waiting still holds, so
+    /// its join completes. The hub names the join's session when it is
+    /// asked, so it knows the session before anything can replace it.
     ///
     /// The room key: a join with a key goes to the room of this name that
     /// the key opens, and opens a room with that key when none does. A join
@@ -1321,7 +1323,7 @@ impl SfuService {
     pub async fn call_join(
         self: &Arc<Self>,
         join: SfuJoin,
-        authorised: SfuJoinGate,
+        authorised: SfuSessionGate,
     ) -> Result<SfuJoined, SfuError> {
         let this = self.clone();
         tokio::spawn(async move { this.join_call(&join, authorised.as_ref()).await })
@@ -1332,7 +1334,7 @@ impl SfuService {
     async fn join_call(
         &self,
         join: &SfuJoin,
-        authorised: &(dyn Fn() -> bool + Send + Sync),
+        authorised: &(dyn Fn(&str) -> bool + Send + Sync),
     ) -> Result<SfuJoined, SfuError> {
         let SfuJoin {
             room:
@@ -1436,7 +1438,7 @@ impl SfuService {
             // The caller may have lost its token while the join waited (the
             // join outlives its request). Asked under the lock, so a
             // revocation that came before the room changes stops the join.
-            if !authorised() {
+            if !authorised(&pid.to_string()) {
                 return Err(SfuError::caller_revoked());
             }
             // Chosen under the same lock that opens the room: of two joins
@@ -2384,8 +2386,8 @@ mod tests {
     }
 
     /// A gate whose caller always holds.
-    fn held() -> SfuJoinGate {
-        Arc::new(|| true)
+    fn held() -> SfuSessionGate {
+        Arc::new(|_| true)
     }
 
     async fn join(svc: &Arc<SfuService>, url: &str, did: &str, device: &str) -> String {
@@ -2917,7 +2919,7 @@ mod tests {
             async move {
                 svc.call_join(
                     request,
-                    Arc::new(move || held.load(std::sync::atomic::Ordering::SeqCst)),
+                    Arc::new(move |_| held.load(std::sync::atomic::Ordering::SeqCst)),
                 )
                 .await
             }
