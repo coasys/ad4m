@@ -62,8 +62,6 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use super::mount_classes::parse_mount_shapes;
 #[cfg(not(target_arch = "wasm32"))]
-use super::mount_entry::SharedMount;
-#[cfg(not(target_arch = "wasm32"))]
 use super::mount_lifecycle::next_mount_seq;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::languages::mount_types::MountShapes;
@@ -316,6 +314,7 @@ impl PerspectiveInstance {
 
     /// [`Self::mount_purpose`] for a language built from `template`, which
     /// the entry then carries (design §3.4).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn mount_purpose_from(
         &mut self,
         lang_address: &str,
@@ -1858,6 +1857,7 @@ impl PerspectiveInstance {
 /// Build the language a template describes on this node: install its
 /// source under the trust rule (an untrusted author waits for the install
 /// prompt, `PendingApproval`), then `apply_template_local`.
+#[cfg(not(target_arch = "wasm32"))]
 async fn build_from_template(template: &MountTemplate) -> Result<String, MountState> {
     let controller = LanguageController::global_instance();
     if !controller.is_language_loaded(&template.source).await {

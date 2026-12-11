@@ -745,7 +745,7 @@ pub(crate) async fn property_target(
     property_name: &str,
     value: &str,
     agent_context: &AgentContext,
-) -> Result<String, deno_core::anyhow::Error> {
+) -> Result<String, anyhow::Error> {
     // Short-circuit only when the value is a well-formed absolute IRI — the same predicate the
     // SPARQL query builder uses to gate its `UNION { ?s <pred> <val> }` IRI arm. Sharing the
     // check keeps write and read agreeing on what "already a URI" means; otherwise values like
@@ -779,7 +779,7 @@ pub(crate) async fn property_value_target(
     property_name: &str,
     value: &Value,
     agent_context: &AgentContext,
-) -> Result<String, deno_core::anyhow::Error> {
+) -> Result<String, anyhow::Error> {
     if let Some(text) = value.as_str().filter(|s| is_safe_iri_target(s)) {
         return Ok(text.to_string());
     }
