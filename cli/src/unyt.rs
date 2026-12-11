@@ -178,6 +178,60 @@ fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
     }
 }
 
+/// The file names of the provision caches beside `session_file`:
+/// `<name>.proof-<key hash>.json`, as [`proof_path`] writes them.
+fn proof_file_name(name: &str) -> impl Fn(&std::ffi::OsStr) -> bool {
+    let prefix = format!("{name}.proof-");
+    move |file_name: &std::ffi::OsStr| {
+        let file_name = file_name.to_string_lossy();
+        file_name.starts_with(&prefix) && file_name.ends_with(".json")
+    }
+}
+
+/// Removes the saved session at `session_file` and every provision cache beside
+/// it — never the folder or anything else it holds: `AD4M_HOSTING_SESSION` may
+/// point into a directory of unrelated files, and a `--data-path` may make that
+/// directory the executor's data folder. `init --reset` calls this once the
+/// executor's agent is deleted: session and provisions name a key that is gone.
+/// Missing files are fine.
+pub fn remove_saved_session(session_file: &Path) -> Result<()> {
+    if session_file.exists() {
+        std::fs::remove_file(session_file).with_context(|| {
+            format!(
+                "could not remove the session file {}",
+                session_file.display()
+            )
+        })?;
+    }
+    let name = session_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() {
+        return Ok(());
+    }
+    let dir = session_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let is_proof = proof_file_name(&name);
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if is_proof(&entry.file_name()) && entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path()).with_context(|| {
+                    format!(
+                        "could not remove the provision cache {}",
+                        entry.path().display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Export a raw provision for `join --provision-file` without replacing any existing
 /// file, such as the session or the bound retry cache.
 fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -1324,6 +1378,71 @@ mod tests {
             .await
             .is_err());
         rejected.assert_async().await;
+    }
+
+    /// `init --reset`'s cleanup: the session file the resolver names and its
+    /// `*.proof-*.json` caches go; the folder, unrelated files and another
+    /// session's caches stay — an `AD4M_HOSTING_SESSION` override may point into
+    /// a directory of other files.
+    #[test]
+    fn remove_saved_session_drops_only_the_session_and_its_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("my-session.json");
+        save_session(
+            &session,
+            &HostSession {
+                index: "https://i".into(),
+                host_id: "h".into(),
+                auth_token: "t".into(),
+                email: "e".into(),
+            },
+        )
+        .unwrap();
+        let proof = proof_path(
+            &session,
+            &HostSession {
+                index: "https://i".into(),
+                host_id: "h".into(),
+                auth_token: "t".into(),
+                email: "e".into(),
+            },
+            "key",
+        );
+        std::fs::write(&proof, "{}").unwrap();
+        std::fs::write(dir.path().join("unrelated.txt"), "keep me").unwrap();
+        std::fs::write(dir.path().join("other.json.proof-x.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+
+        remove_saved_session(&session).unwrap();
+        assert!(!session.exists());
+        assert!(!proof.exists());
+        assert!(dir.path().join("unrelated.txt").exists());
+        assert!(dir.path().join("other.json.proof-x.json").exists());
+        assert!(dir.path().join("nested").exists());
+        // Missing everything is fine.
+        remove_saved_session(&session).unwrap();
+        remove_saved_session(&dir.path().join("absent").join("s.json")).unwrap();
+        assert!(dir.path().exists(), "the folder itself is never removed");
+    }
+
+    /// `session_path` is the one resolver: `AD4M_HOSTING_SESSION` wins, else the
+    /// config dir's `ad4m/hosting-session.json` — `init --reset` cleans the
+    /// session through it so an override path is removed too.
+    #[test]
+    fn the_session_path_honours_ad4m_hosting_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_path = dir.path().join("custom/session.json");
+        let previous = std::env::var(SESSION_ENV).ok();
+        std::env::set_var(SESSION_ENV, &override_path);
+        let resolved = session_path();
+        match previous {
+            Some(v) => std::env::set_var(SESSION_ENV, v),
+            None => std::env::remove_var(SESSION_ENV),
+        }
+        assert_eq!(resolved, override_path);
+        let default = session_path();
+        assert_eq!(default.file_name().unwrap(), "hosting-session.json");
+        assert_eq!(default.parent().unwrap().file_name().unwrap(), "ad4m");
     }
 
     #[test]
