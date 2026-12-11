@@ -25,7 +25,7 @@ function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
 }
 
-const updateCall = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
+const updateCall = [{ action: "call", source: "this", predicate: "update", target: "{}" }];
 
 /**
  * The shape `rust-executor/src/languages/fixtures/mount_test_language.js`
@@ -35,10 +35,10 @@ const updateCall = [{ action: "interact", source: "this", predicate: "update", t
 const HAND_WRITTEN_SHAPE = {
     target_class: "mounttest://Thing",
     constructor_actions: [
-        { action: "interact", source: "langtest://class/MountThing", predicate: "create", target: "{}" },
+        { action: "call", source: "langtest://class/MountThing", predicate: "create", target: "{}" },
     ],
     destructor_actions: [
-        { action: "interact", source: "this", predicate: "delete", target: "{}" },
+        { action: "call", source: "this", predicate: "delete", target: "{}" },
     ],
     properties: [
         { path: "rdf://type", name: "type", has_value: "mounttest://Thing", min_count: 1, max_count: 1 },
@@ -130,11 +130,11 @@ test("mount.classes: a class without generateSHACL fails loudly", async () => {
 
 test("resolveMountCallSources substitutes {language} in every action list", () => {
     const shape = {
-        constructor_actions: [{ action: "interact", source: "{language}://class/X", predicate: "create", target: "{}" }],
+        constructor_actions: [{ action: "call", source: "{language}://class/X", predicate: "create", target: "{}" }],
         properties: [
-            { path: "p", setter: [{ action: "interact", source: "{language}://rec/1", predicate: "s", target: "{}" }] },
-            { path: "q", adder: [{ action: "interact", source: "this", predicate: "a", target: "{}" }] },
-            { path: "r", remover: [{ action: "interact", source: "this", predicate: "r", target: "{\"to\":\"{language}://x\"}" }] },
+            { path: "p", setter: [{ action: "call", source: "{language}://rec/1", predicate: "s", target: "{}" }] },
+            { path: "q", adder: [{ action: "call", source: "this", predicate: "a", target: "{}" }] },
+            { path: "r", remover: [{ action: "call", source: "this", predicate: "r", target: "{\"to\":\"{language}://x\"}" }] },
         ],
     };
     const out = resolveMountCallSources(shape, "langabc") as any;
@@ -146,7 +146,7 @@ test("resolveMountCallSources substitutes {language} in every action list", () =
     assert.equal(shape.properties[0].setter[0].source, "{language}://rec/1");
 });
 
-test("mount.classes: {language} on a non-interaction command stays byte-identical and does not import the host", async () => {
+test("mount.classes: {language} on a non-call action stays byte-identical and does not import the host", async () => {
     const link = {
         action: "addLink",
         source: "this",
@@ -169,7 +169,7 @@ test("mount.classes: {language} on a non-interaction command stays byte-identica
             };
         }
     }
-    // No languageAddress: a placeholder on a non-interaction command must not
+    // No languageAddress: a placeholder on a non-call action must not
     // reach `import("./imports.js")` (that module loads `ad4m:host`).
     const lang = defineLanguage({
         name: "m",
@@ -182,9 +182,9 @@ test("mount.classes: {language} on a non-interaction command stays byte-identica
     assert.equal(canonicalJson(got), canonicalJson(link));
 });
 
-test("mount.classes: an interaction command substitutes source and target; a non-interaction command stays byte-identical", async () => {
+test("mount.classes: a call action substitutes source and target; a non-call action stays byte-identical", async () => {
     const call = {
-        action: "interact",
+        action: "call",
         source: "{language}://class/X",
         predicate: "create",
         target: "see {language}://other",
@@ -281,7 +281,7 @@ test("mount.classes: languageAddress keeps the mount receiver", async () => {
                         node_shape_uri: "n://NeedsAddrShape",
                         target_class: "n://NeedsAddr",
                         constructor_actions: [
-                            { action: "interact", source: "{language}://class/NeedsAddr", predicate: "create", target: "{}" },
+                            { action: "call", source: "{language}://class/NeedsAddr", predicate: "create", target: "{}" },
                         ],
                         properties: [],
                     }),
@@ -343,57 +343,4 @@ test("mount.classes: parent_shapes use the URI the executor derives from target_
     // Declared shape is `declared://NsParentShape`. The executor stores the
     // parent at `other://ParentRecShape` (`{namespace of target_class}{local}Shape`).
     assert.deepEqual(byName.NsChild.parent_shapes, ["other://ParentRecShape"]);
-});
-
-test("resolveMountCallSources: legacy \"call\" commands are still resolved; link commands stay unchanged", () => {
-    const link = { action: "addLink", source: "{language}://keep", predicate: "p", target: "{language}://keep" };
-    const rm = { action: "removeLink", source: "{language}://keep", predicate: "p", target: "{language}://keep" };
-    const shape = {
-        constructor_actions: [{ action: "interact", source: "{language}://class/Legacy", predicate: "create", target: "{\"to\":\"{language}://t\"}" }],
-        properties: [{ path: "p", setter: [link], remover: [rm] }],
-    };
-    const out = resolveMountCallSources(shape, "langabc") as any;
-    assert.equal(out.constructor_actions[0].action, "call");
-    assert.equal(out.constructor_actions[0].source, "langabc://class/Legacy");
-    assert.equal(out.constructor_actions[0].target, '{"to":"langabc://t"}');
-    assert.deepEqual(out.properties[0].setter[0], link);
-    assert.deepEqual(out.properties[0].remover[0], rm);
-});
-
-test("mount.classes: a class whose only placeholder is in a legacy \"call\" command discovers the address", async () => {
-    class LegacyOnly {
-        static className = "LegacyOnly";
-        static generateSHACL() {
-            return {
-                name: "LegacyOnly",
-                shape: {
-                    toJSON: () => ({
-                        node_shape_uri: "l://LegacyOnlyShape",
-                        target_class: "l://LegacyOnly",
-                        constructor_actions: [
-                            { action: "interact", source: "{language}://class/LegacyOnly", predicate: "create", target: "{language}://seed" },
-                        ],
-                        properties: [{ path: "l://n", setter: [{ action: "setSingleTarget", source: "this", predicate: "l://n", target: "value" }] }],
-                    }),
-                },
-            };
-        }
-    }
-    let asked = 0;
-    const lang = defineLanguage({
-        name: "m",
-        async init() {},
-        mount: {
-            classes: [LegacyOnly as any],
-            version: "1",
-            snapshot: emptySnapshot,
-            languageAddress() { asked++; return "legacyaddr"; },
-        },
-    });
-    const shapes = await lang.mountShapes!();
-    const ctor = (shapes.shapes[0].shape as any).constructor_actions[0];
-    assert.equal(asked, 1);
-    assert.equal(ctor.source, "legacyaddr://class/LegacyOnly");
-    assert.equal(ctor.target, "legacyaddr://seed");
-    assert.equal((shapes.shapes[0].shape as any).properties[0].setter[0].target, "value");
 });

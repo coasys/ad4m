@@ -1721,7 +1721,7 @@ impl PerspectiveInstance {
         }
         let languages: BTreeSet<String> = actions
             .into_iter()
-            .filter(|a| a["action"] == "call")
+            .filter(|a| a["action"] == "interact" || a["action"] == "call")
             .filter_map(|a| a["source"].as_str())
             .filter(|s| *s != "this")
             .filter_map(|s| LanguageController::parse_expr_url(s).ok().map(|(l, _)| l))
