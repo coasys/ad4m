@@ -157,10 +157,14 @@ function fakeStream(...tracks: FakeTrack[]): MediaStream {
     return new FakeMediaStream(tracks) as unknown as MediaStream
 }
 
+/** The room instance of this manager's session. */
+const INSTANCE = "mine"
+
 function session(overrides: Partial<CallSessionInfo> = {}): CallSessionInfo {
     return {
         roomName: ROOM,
         neighbourhoodUrl: URL,
+        roomInstance: INSTANCE,
         participantId: MINE,
         sdpAnswer: JSON.stringify({ type: "answer", sdp: "server-answer" }),
         streamMapping: [],
@@ -205,7 +209,7 @@ function roster(
         withoutMe || sessions.some((s) => s.participantId === MINE)
             ? sessions
             : [...sessions, { participantId: MINE, agentDid: ME }]
-    return { neighbourhoodUrl: URL, roomName: ROOM, revision: nextRevision++, participants: listed, ...overrides }
+    return { neighbourhoodUrl: URL, roomName: ROOM, roomInstance: INSTANCE, revision: nextRevision++, participants: listed, ...overrides }
 }
 
 /** `sfu.callResume` saying this session is still listed, its room's roster attached. */
@@ -1812,7 +1816,7 @@ test("data this session sent never comes back to it; data from this agent's othe
     await manager.join(fakeStream())
 
     const message = (senderParticipantId: string, data: string): SfuDataMessage => ({
-        senderDid: ME, senderParticipantId, neighbourhoodUrl: URL, roomName: ROOM, channelLabel: "chat", binary: false, data,
+        senderDid: ME, senderParticipantId, neighbourhoodUrl: URL, roomName: ROOM, roomInstance: INSTANCE, channelLabel: "chat", binary: false, data,
     })
     deliver(message(MINE, "echo"))
     deliver(message("P5", "from my phone"))
@@ -1824,7 +1828,6 @@ test("data this session sent never comes back to it; data from this agent's othe
 // the same moment. This agent's other device may be in the other one.
 test("rosters and data of another room of the same name are not this call's", async () => {
     const api = fakeApi()
-    api.sfuCallJoin.mockResolvedValueOnce(session({ roomInstance: "mine" }))
     let deliver!: (message: SfuDataMessage) => void
     api.subscribeSfuDataChannel.mockImplementation(((handler: (message: SfuDataMessage) => void) => {
         deliver = handler
@@ -1835,17 +1838,17 @@ test("rosters and data of another room of the same name are not this call's", as
     manager.subscribeDataChannel((message) => received.push(message.data))
     await manager.join(fakeStream())
 
-    api.emitRoster({ ...roster([["P8", ALICE]]), roomInstance: "mine" })
+    api.emitRoster(roster([["P8", ALICE]]))
     await flush()
-    api.emitRoster(roster([["P9", ALICE]]))
+    api.emitRoster(roster([["P9", ALICE]], { roomInstance: "other" }))
     await flush()
     expect(manager.getParticipants().map((p) => p.participantId)).toEqual(["P8"])
 
-    const message = (roomInstance: string | undefined, data: string): SfuDataMessage => ({
+    const message = (roomInstance: string, data: string): SfuDataMessage => ({
         senderDid: ALICE, senderParticipantId: "P8", neighbourhoodUrl: URL, roomName: ROOM, roomInstance, channelLabel: "chat", binary: false, data,
     })
-    deliver(message(undefined, "the other room"))
-    deliver(message("mine", "this room"))
+    deliver(message("other", "the other room"))
+    deliver(message(INSTANCE, "this room"))
     expect(received).toEqual(["this room"])
 })
 

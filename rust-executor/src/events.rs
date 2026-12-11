@@ -558,7 +558,7 @@ mod tests {
                 &SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
-                    room_instance: None,
+                    room_instance: "i1".into(),
                     revision: 1,
                     participants: vec![
                         SfuRosterParticipant {

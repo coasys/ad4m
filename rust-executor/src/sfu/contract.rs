@@ -543,7 +543,7 @@ mod tests {
                     redirect_to: None,
                     stream_mapping: vec!["P0:did:b".into()],
                     room: None,
-                    room_instance: Some("i1".into()),
+                    room_instance: "i1".into(),
                 },
                 room_key: Some(SfuRoomKey::from("rk".to_string())),
             })),
@@ -556,7 +556,7 @@ mod tests {
                     revision: 3,
                     participants: vec![],
                 },
-                Some("i1".into()),
+                "i1".into(),
             ))),
             Ok(SfuReply::Status(SfuNodeStatus {
                 node_did: "did:node".into(),
@@ -669,7 +669,7 @@ mod tests {
                 roster: SfuRoomRoster {
                     neighbourhood_url: "neighbourhood://n".into(),
                     room_name: "r".into(),
-                    room_instance: Some("i1".into()),
+                    room_instance: "i1".into(),
                     revision: 4,
                     participants: vec![SfuRosterParticipant {
                         agent_did: "did:a".into(),

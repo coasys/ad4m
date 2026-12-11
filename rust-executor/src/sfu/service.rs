@@ -222,7 +222,7 @@ fn emit_roster(
     let roster = super::SfuRoomRoster {
         neighbourhood_url: room_id.neighbourhood_url.clone(),
         room_name: room_id.room_name.clone(),
-        room_instance: room_id.instance.clone(),
+        room_instance: room_id.public_instance(),
         revision,
         participants,
     };
@@ -1367,7 +1367,7 @@ impl SfuService {
                         redirect_to: Some(node.did.clone()),
                         stream_mapping: Vec::new(),
                         room: None,
-                        room_instance: None,
+                        room_instance: primary.public_instance(),
                     },
                     room_key: None,
                 });
@@ -1433,8 +1433,13 @@ impl SfuService {
                 }
             }
             // Each replaced session, the room it left and who is still there.
-            let replaced: Vec<(RoomId, ParticipantId, u32)> = rooms
-                .add_session(&room_id, pid.clone(), agent_did, device_id, session_key)?
+            let admitted =
+                rooms.add_session(&room_id, pid.clone(), agent_did, device_id, session_key);
+            if admitted.is_err() && created {
+                // A refused join leaves no room behind: it would hold a slot.
+                let _ = rooms.destroy_room(&room_id);
+            }
+            let replaced: Vec<(RoomId, ParticipantId, u32)> = admitted?
                 .into_iter()
                 .map(|(left, old)| {
                     let count = rooms
@@ -1531,7 +1536,7 @@ impl SfuService {
                 redirect_to: None,
                 stream_mapping,
                 room: None,
-                room_instance: room_id.instance.clone(),
+                room_instance: room_id.public_instance(),
             },
             room_key: key,
         })
@@ -1855,7 +1860,7 @@ impl SfuService {
                     revision,
                     participants,
                 },
-                room_id.instance.clone(),
+                room_id.public_instance(),
             )
         };
         match tokio::time::timeout_at(deadline, published).await {
@@ -3206,7 +3211,7 @@ mod tests {
     /// stays fixed so the helper's extra `ParticipantId::next` cannot move it.
     #[tokio::test]
     async fn an_old_clients_resume_after_a_restart_is_not_listed() {
-        crate::sfu::room::restart_participant_ids();
+        crate::sfu::room::restart_process_ids();
         let first = test_service().await;
         let url = "neighbourhood://id-restart";
         let old = first
@@ -3215,7 +3220,7 @@ mod tests {
             .unwrap()
             .session
             .participant_id;
-        crate::sfu::room::restart_participant_ids();
+        crate::sfu::room::restart_process_ids();
         let second = test_service().await;
         let fresh = second
             .call_join(join_request(url, "did:a", "phone", "session-kept"), held())
@@ -3772,14 +3777,14 @@ mod tests {
             .call_join(join_request(url, "did:a", "laptop", "ka"), held())
             .await
             .unwrap();
-        assert_eq!(a.session.room_instance, None);
+        let a_instance = a.session.room_instance.clone();
         let a_key = a.room_key.unwrap();
 
         let b = svc
             .call_join(join_request(url, "did:b", "phone", "kb"), held())
             .await
             .unwrap();
-        assert!(b.session.room_instance.is_some());
+        assert_ne!(b.session.room_instance, a_instance);
         assert!(b.session.stream_mapping.is_empty(), "b reached a's room");
         let b_key = b.room_key.unwrap();
         assert!(!a_key.matches(&b_key), "two rooms share a key");
@@ -3796,7 +3801,7 @@ mod tests {
         assert!(c.room_key.unwrap().matches(&other));
 
         for (did, key, instance) in [
-            ("did:d", &a_key, None),
+            ("did:d", &a_key, a_instance),
             ("did:e", &b_key, b.session.room_instance.clone()),
             ("did:f", &other, c.session.room_instance.clone()),
         ] {
@@ -3839,7 +3844,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(joined.session.room_instance, None);
             assert!(joined.room_key.unwrap().matches(&key));
         }
         assert_eq!(
@@ -3860,13 +3864,51 @@ mod tests {
             .call_join(join_request(url, "did:a", "laptop", "ka"), held())
             .await
             .unwrap();
-        assert_eq!(a.session.room_instance, None);
         assert_eq!(dids_by_room(&svc, url).await, vec![vec!["did:a"]]);
         let b = svc
             .call_join(join_request(url, "did:b", "phone", "kb"), held())
             .await
             .unwrap();
-        assert!(b.session.room_instance.is_some());
+        assert_ne!(b.session.room_instance, a.session.room_instance);
+    }
+
+    /// A join that the room rules refuse opens no room.
+    #[tokio::test]
+    async fn a_refused_join_leaves_no_room() {
+        let svc = test_service().await;
+        let url = "neighbourhood://room-key-refused";
+        for device in 0..crate::sfu::room::MAX_DEVICES_PER_DID {
+            let device = format!("device-{device}");
+            svc.call_join(join_request(url, "did:a", &device, &device), held())
+                .await
+                .unwrap();
+        }
+        let open = svc.rooms.read().await.list_rooms().len();
+
+        let refused = svc
+            .call_join(join_request(url, "did:a", "one-more", "k"), held())
+            .await;
+        assert!(refused.is_err(), "{:?}", refused.map(|r| r.session));
+        assert_eq!(svc.rooms.read().await.list_rooms().len(), open);
+    }
+
+    /// The first room of a name on one service is not the first room of that
+    /// name on another: a client in both tells their rosters and data apart.
+    #[tokio::test]
+    async fn the_first_rooms_of_a_name_on_two_services_have_different_instances() {
+        let url = "neighbourhood://room-two-services";
+        let mut instances = Vec::new();
+        for _ in 0..2 {
+            // A service in a process of its own.
+            crate::sfu::room::restart_process_ids();
+            let joined = test_service()
+                .await
+                .call_join(join_request(url, "did:a", "laptop", "ka"), held())
+                .await
+                .unwrap();
+            instances.push(joined.session.room_instance);
+        }
+        assert_ne!(instances[0], instances[1]);
     }
 
     /// Two joins without a key at the same moment are both served, each in a
@@ -3922,7 +3964,7 @@ mod tests {
 
         let resumed = svc.call_resume(url, "r", "did:b", pid).await.unwrap();
         assert!(resumed.listed);
-        assert_eq!(resumed.room_instance, b.room_instance);
+        assert_eq!(resumed.room_instance, Some(b.room_instance));
         let listed: Vec<String> = resumed
             .roster
             .unwrap()

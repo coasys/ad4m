@@ -412,6 +412,17 @@ fn write_atomically(file: &Path, values: &Map<String, Value>) -> Result<(), Stri
     })
 }
 
+/// Keys that [`ConfigFileError::SfuService`] relates to each other: a change
+/// of one alone can be refused where a change of several is not. A
+/// `runtime.setConfig` checks the ones it changes as one, and writes or
+/// refuses them together.
+const CHECKED_TOGETHER: [&str; 4] = [
+    "sfu_service_url",
+    "sfu_service_public_url",
+    "sfu_service_listen",
+    "sfu_process",
+];
+
 /// `runtime.setConfig`: writes the keys of `params` that the caller may write to the file
 /// `start` began with, and answers the others with their refusals. `start`: this start's
 /// config (its file, pinned keys and overrides). `on_machine`: the caller is the operator on
@@ -451,40 +462,65 @@ pub async fn set_config(
         )
         .collect();
 
-    for (key, value) in changes {
-        let Some(spec) = spec_of(&key) else {
-            refused.push(refuse(&key, RefusalReason::UnknownKey, None));
-            continue;
-        };
-        if spec.class == KeyClass::Machine && !on_machine {
-            refused.push(refuse(&key, RefusalReason::LocalOnly, None));
-            continue;
-        }
-        if pinned.iter().any(|p| p == &key) {
-            refused.push(refuse(&key, RefusalReason::PinnedByConfig, None));
-            continue;
-        }
+    // The keys of [`CHECKED_TOGETHER`] are one group, every other key one of
+    // its own.
+    let (together, alone): (Vec<_>, Vec<_>) = changes
+        .into_iter()
+        .partition(|(key, _)| CHECKED_TOGETHER.contains(&key.as_str()));
+    let groups = alone
+        .into_iter()
+        .map(|change| vec![change])
+        .chain(std::iter::once(together));
+
+    'groups: for group in groups {
         let mut candidate = values.clone();
-        match &value {
-            Some(value) => set_at(&mut candidate, &key, value.clone()),
-            None => remove_at(&mut candidate, &key),
+        let mut checked = Vec::new();
+        for (key, value) in group {
+            let Some(spec) = spec_of(&key) else {
+                refused.push(refuse(&key, RefusalReason::UnknownKey, None));
+                continue;
+            };
+            if spec.class == KeyClass::Machine && !on_machine {
+                refused.push(refuse(&key, RefusalReason::LocalOnly, None));
+                continue;
+            }
+            if pinned.iter().any(|p| p == &key) {
+                refused.push(refuse(&key, RefusalReason::PinnedByConfig, None));
+                continue;
+            }
+            match &value {
+                Some(value) => set_at(&mut candidate, &key, value.clone()),
+                None => remove_at(&mut candidate, &key),
+            }
+            checked.push((key, value, spec));
         }
-        if let Err(detail) = next_start_accepts(&candidate, start) {
-            refused.push(refuse(&key, RefusalReason::Invalid, Some(detail)));
+        if checked.is_empty() {
             continue;
         }
-        if let (Some(value), Some(validator)) = (&value, &spec.validator) {
-            let verdict = match tokio::time::timeout(limit, validator(value.clone())).await {
-                Ok(verdict) => verdict,
-                Err(_) => Err("check timed out".to_string()),
-            };
-            if let Err(detail) = verdict {
-                refused.push(refuse(&key, RefusalReason::Invalid, Some(detail)));
-                continue;
+        let refuse_all = |detail: &str| {
+            checked
+                .iter()
+                .map(|(key, ..)| refuse(key, RefusalReason::Invalid, Some(detail.to_string())))
+                .collect::<Vec<_>>()
+        };
+        if let Err(detail) = next_start_accepts(&candidate, start) {
+            refused.extend(refuse_all(&detail));
+            continue;
+        }
+        for (_, value, spec) in &checked {
+            if let (Some(value), Some(validator)) = (value, &spec.validator) {
+                let verdict = match tokio::time::timeout(limit, validator(value.clone())).await {
+                    Ok(verdict) => verdict,
+                    Err(_) => Err("check timed out".to_string()),
+                };
+                if let Err(detail) = verdict {
+                    refused.extend(refuse_all(&detail));
+                    continue 'groups;
+                }
             }
         }
         values = candidate;
-        written.insert(key);
+        written.extend(checked.into_iter().map(|(key, ..)| key));
     }
 
     if !written.is_empty() {
@@ -542,6 +578,49 @@ mod tests {
             .iter()
             .map(|r| (r.key.clone(), r.reason))
             .collect()
+    }
+
+    /// Keys that are only valid together are set and unset in one call, and
+    /// one of them alone is still refused.
+    #[tokio::test]
+    async fn keys_that_go_together_are_written_together() {
+        let (_dir, path) = config_file("{}");
+        let start = started(Some(&path), &[]);
+        let hosting = json!({
+            "sfu_service_public_url": "wss://sfu.example",
+            "sfu_service_listen": "127.0.0.1:0",
+        });
+        let written = || serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap());
+        let both = ["sfu_service_listen", "sfu_service_public_url"];
+
+        let alone = json!({"sfu_service_listen": "127.0.0.1:0"});
+        let result = set_config(&start, true, set(alone), VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            reasons(&result),
+            vec![("sfu_service_listen".to_string(), RefusalReason::Invalid)]
+        );
+        assert_eq!(written().unwrap(), json!({}));
+
+        // A key of its own is not held back by the group.
+        let mut with_other = hosting.clone();
+        with_other["mcp_port"] = json!(4000);
+        let result = set_config(&start, true, set(with_other.clone()), VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(result.refused.is_empty(), "{:?}", result.refused);
+        assert_eq!(written().unwrap(), with_other);
+
+        let unset = SetConfigParams {
+            set: None,
+            unset: Some(both.map(String::from).to_vec()),
+        };
+        let result = set_config(&start, true, unset, VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(result.refused.is_empty(), "{:?}", result.refused);
+        assert_eq!(written().unwrap(), json!({"mcp_port": 4000}));
     }
 
     #[test]

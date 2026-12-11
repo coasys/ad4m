@@ -12,7 +12,8 @@ use ts_rs::TS;
 /// `maxMeshParticipants` and `service` are stored in the neighbourhood (see
 /// `sfu::config_store`); `sfu.getConfig` fills the node fields,
 /// `executorService` and `iceServers` from the executor, and `sfu.setConfig`
-/// refuses them.
+/// refuses them. The node fields describe the executor's own SFU service and
+/// are unset when `service` names another one.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -335,13 +336,13 @@ impl SfuResumeResult {
     pub fn listed(
         offer: Option<SfuCallRenegotiationOffer>,
         roster: SfuResumeRoster,
-        room_instance: Option<String>,
+        room_instance: String,
     ) -> Self {
         Self {
             listed: true,
             offer,
             roster: Some(roster),
-            room_instance,
+            room_instance: Some(room_instance),
         }
     }
 }
@@ -371,9 +372,7 @@ pub struct SfuRoomRoster {
     /// Which instance of the room name this is
     /// ([`CallSessionInfo::room_instance`]): a client in another one drops
     /// the roster.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub room_instance: Option<String>,
+    pub room_instance: String,
     /// One sequence for every roster this process publishes: 1 the first
     /// time, then one more on every publish, a resume included. A later
     /// room, and a room created again, continues it, so a roster from an
@@ -427,9 +426,7 @@ pub struct SfuDataMessage {
     pub neighbourhood_url: String,
     pub room_name: String,
     /// [`SfuRoomRoster::room_instance`] of the sender's room.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub room_instance: Option<String>,
+    pub room_instance: String,
     /// Label of the data channel.
     pub channel_label: String,
     /// True when the payload is binary (base64-encoded in `data`).
@@ -448,12 +445,10 @@ pub struct CallSessionInfo {
     pub neighbourhood_url: String,
     pub participant_id: String,
     /// Which room of this name the session is in. One name can hold several
-    /// rooms at once, opened by joins that named none; each roster and data
-    /// message carries the same value. Not a secret. Absent for the first
-    /// room of the name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub room_instance: Option<String>,
+    /// rooms at once, opened by joins that named none, on one service or on
+    /// several; each roster and data message carries the same value. Not a
+    /// secret.
+    pub room_instance: String,
     pub sdp_answer: String,
     /// When set, the join was not served here: the caller should join this
     /// DID's SFU node instead (cascade load redirect). Only a `callJoin` with

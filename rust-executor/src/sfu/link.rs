@@ -31,14 +31,14 @@
 //! The service side of the same messages is [`serve_message`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::client::SfuSessions;
 use super::contract::{
@@ -86,12 +86,78 @@ pub enum FromService {
 
 // ── The service's side ─────────────────────────────────────────────────────
 
+/// What waits to go to one executor, in order. It counts the messages that
+/// are not written yet and the requests that have no reply yet, and takes no
+/// more once they are `limit`.
+#[derive(Clone)]
+pub(crate) struct Outbox {
+    out: mpsc::UnboundedSender<FromService>,
+    backlog: Arc<Backlog>,
+}
+
+struct Backlog {
+    held: AtomicUsize,
+    limit: usize,
+    overflow: Notify,
+}
+
+impl Outbox {
+    /// An outbox and the channel its writer reads. The writer calls
+    /// [`Self::done`] for each message it wrote.
+    pub(crate) fn new(limit: usize) -> (Outbox, mpsc::UnboundedReceiver<FromService>) {
+        let (out, messages) = mpsc::unbounded_channel();
+        let backlog = Arc::new(Backlog {
+            held: AtomicUsize::new(0),
+            limit,
+            overflow: Notify::new(),
+        });
+        (Outbox { out, backlog }, messages)
+    }
+
+    /// Count one more message or request. False, and
+    /// [`Self::overflowed`] returns, when that passes the limit.
+    fn take(&self) -> bool {
+        let taken = self.backlog.held.fetch_add(1, Ordering::SeqCst) < self.backlog.limit;
+        if !taken {
+            self.backlog.overflow.notify_one();
+        }
+        taken
+    }
+
+    pub(crate) fn send(&self, message: FromService) {
+        if self.take() {
+            let _ = self.out.send(message);
+        }
+    }
+
+    /// A message was written, or a request has its reply in the queue.
+    pub(crate) fn done(&self) {
+        self.backlog.held.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Returns once the limit was passed. A message was lost then, so the
+    /// stream is of no more use.
+    pub(crate) async fn overflowed(&self) {
+        self.backlog.overflow.notified().await
+    }
+}
+
 /// A sink that sends each event of the service to `out`.
-pub(crate) fn event_sink(out: &mpsc::UnboundedSender<FromService>) -> SfuEventSink {
+pub(crate) fn event_sink(out: &Outbox) -> SfuEventSink {
     let out = out.clone();
-    Arc::new(move |event| {
-        let _ = out.send(FromService::Event { event });
-    })
+    Arc::new(move |event| out.send(FromService::Event { event }))
+}
+
+/// Why a frame is not readable, for logs and replies: the kind of error and
+/// where it is. The parser's own message quotes the frame, which can hold a
+/// room key or a credential.
+pub(crate) fn unreadable(e: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        e.classify(),
+        e.line(),
+        e.column()
+    )
 }
 
 /// Answer one message from the executor at connection `conn` of `hub`. A
@@ -99,38 +165,35 @@ pub(crate) fn event_sink(out: &mpsc::UnboundedSender<FromService>) -> SfuEventSi
 /// reply goes to `out` after the events it made: `out` carries both. A
 /// message that is not readable gets a failure when it has an id; anything
 /// else has nobody waiting for it.
-pub(crate) fn serve_message(
-    hub: &Arc<SfuHub>,
-    conn: ConnId,
-    message: &[u8],
-    out: &mpsc::UnboundedSender<FromService>,
-) {
+pub(crate) fn serve_message(hub: &Arc<SfuHub>, conn: ConnId, message: &[u8], out: &Outbox) {
     match serde_json::from_slice::<ToService>(message) {
         Ok(ToService::Request { id, request }) => {
+            if !out.take() {
+                return;
+            }
             let (hub, out) = (Arc::clone(hub), out.clone());
             tokio::spawn(async move {
                 // The executor asks the join gate before it sends the join
                 // and again on the reply.
                 let result = hub.handle(conn, request, Arc::new(|| true)).await;
-                let _ = out.send(FromService::Reply { id, result });
+                out.send(FromService::Reply { id, result });
+                out.done();
             });
         }
         Ok(ToService::Start { .. }) => {
             warn!("SFU: connection {conn} sent a start message to a running service; ignored")
         }
         Err(e) => {
-            warn!(
-                "SFU: connection {conn} sent an unreadable message ({e}): {}",
-                String::from_utf8_lossy(message)
-            );
+            let why = unreadable(&e);
             let id = serde_json::from_slice::<serde_json::Value>(message)
                 .ok()
                 .and_then(|value| value.get("id").and_then(|id| id.as_u64()));
+            warn!("SFU: connection {conn} sent an unreadable message (request {id:?}): {why}");
             if let Some(id) = id {
-                let _ = out.send(FromService::Reply {
+                out.send(FromService::Reply {
                     id,
                     result: Err(SfuError::Failed(format!(
-                        "The SFU service could not read the request: {e}"
+                        "The SFU service could not read the request: {why}"
                     ))),
                 });
             }
@@ -168,6 +231,8 @@ struct Open {
     /// `None` once the stream ended.
     waiting: StdMutex<Option<Waiters>>,
     since: Instant,
+    /// Notified when the link gives the stream up ([`Open::retire`]).
+    retired: Notify,
 }
 
 impl Open {
@@ -222,6 +287,12 @@ impl Open {
         // Dropping the waiters fails their requests.
         self.waiting.lock().expect("waiting poisoned").take();
     }
+
+    /// Give the stream up: end it and read no more of it.
+    fn retire(&self) {
+        self.end();
+        self.retired.notify_one();
+    }
 }
 
 /// The last roster of each room this link carried, so that it can send the
@@ -229,7 +300,7 @@ impl Open {
 #[derive(Default)]
 struct Rosters {
     /// Keyed by room and instance.
-    rooms: HashMap<(SfuRoomRef, Option<String>), Vec<SfuRosterParticipant>>,
+    rooms: HashMap<(SfuRoomRef, String), Vec<SfuRosterParticipant>>,
     /// The highest revision carried. One sequence covers every room.
     revision: u64,
 }
@@ -250,8 +321,8 @@ impl Rosters {
     }
 
     /// The roster of `session`'s room without it, newer than every roster
-    /// carried, for its agent.
-    fn without(&mut self, session: &SfuSessionRef) -> SfuEvent {
+    /// carried, for its agent. `None` when no carried roster lists it.
+    fn without(&mut self, session: &SfuSessionRef) -> Option<SfuEvent> {
         // A room's roster arrives before the reply that made the session, so
         // the one that lists it is known.
         let (room_instance, participants) = self
@@ -270,8 +341,7 @@ impl Rosters {
                     .cloned()
                     .collect();
                 (instance.clone(), rest)
-            })
-            .unwrap_or_default();
+            })?;
         self.revision += 1;
         let roster = SfuRoomRoster {
             neighbourhood_url: session.room.neighbourhood_url.clone(),
@@ -281,10 +351,10 @@ impl Rosters {
             participants,
         };
         self.note(&roster);
-        SfuEvent::Roster {
+        Some(SfuEvent::Roster {
             roster,
             recipients: vec![session.agent_did.clone()],
-        }
+        })
     }
 }
 
@@ -407,10 +477,20 @@ impl SfuLink {
             to_service: StdMutex::new(Some(to_service)),
             waiting: StdMutex::new(Some(HashMap::new())),
             since: Instant::now(),
+            retired: Notify::new(),
         });
         let (reader, link) = (open.clone(), Arc::downgrade(self));
         tokio::spawn(async move {
-            while let Some(message) = from_service.recv().await {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    // A retired stream is not lost: the link replaces it.
+                    _ = reader.retired.notified() => return,
+                    message = from_service.recv() => message,
+                };
+                let Some(message) = message else {
+                    break;
+                };
                 let Some(this) = link.upgrade() else {
                     break;
                 };
@@ -513,6 +593,7 @@ impl SfuLink {
                         this.reopening.store(false, Ordering::SeqCst);
                         return;
                     }
+                    open.retire();
                 }
                 Err(e) => warn!("SFU: {e}; trying again in {pause:?} or more"),
             }
@@ -584,7 +665,9 @@ impl SfuLink {
             .lock()
             .expect("rosters poisoned")
             .without(session);
-        (self.events)(roster);
+        if let Some(roster) = roster {
+            (self.events)(roster);
+        }
     }
 
     /// Close the stream and open no other. The child of a process stops when
@@ -623,4 +706,32 @@ fn ended(service: &str) -> SfuError {
     SfuError::Failed(format!(
         "The link to the SFU service {service} ended before it answered"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sfu::client::tests::channel_sink;
+    use crate::sfu::hub::RESUME_WINDOW;
+
+    #[tokio::test]
+    async fn an_unreadable_request_is_answered_without_quoting_it() {
+        let (sink, _events) = channel_sink();
+        let hub = SfuHub::for_tests(sink, "ws://service", RESUME_WINDOW).await;
+        let (out, mut messages) = Outbox::new(usize::MAX);
+        let frame = br#"{"kind":"request","id":7,"request":"a-room-key"}"#;
+        // The parser's own message quotes it.
+        let parsed = serde_json::from_slice::<ToService>(frame).unwrap_err();
+        assert!(parsed.to_string().contains("a-room-key"), "{parsed}");
+
+        serve_message(&hub, 1, frame, &out);
+
+        let Some(FromService::Reply { id: 7, result }) = messages.recv().await else {
+            panic!("the request is answered");
+        };
+        let why = result.unwrap_err().message().to_string();
+        assert!(why.contains("could not read"), "{why}");
+        assert!(!why.contains("a-room-key"), "{why}");
+        hub.service().shutdown().await;
+    }
 }

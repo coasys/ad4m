@@ -235,12 +235,15 @@ Each executor that uses it:
 
 The service trusts no executor: each join and resume carries a statement the
 member's agent key signed, for the service's public URL, valid for 60 s. A
-connected executor may not read the service's diagnostics or stop its rooms
-(`sfu.listRooms`, `sfu.stopRoom`, `sfu.cascadeStatus` and
-`sfu.qualityPreferences` answer 403 on it), and it may send 20 joins at once
-and 5 a second after that. When its connection ends, its calls keep their
-media for 120 s; the executor connects again and resumes them, and after a
-restart its members' clients resume them.
+connected executor may not start or stop the service's rooms or read its
+diagnostics (`sfu.startRoom`, `sfu.listRooms`, `sfu.stopRoom`,
+`sfu.cascadeStatus` and `sfu.qualityPreferences` answer 403 on it), and it may
+send 20 joins at once and 5 a second after that. The service closes a
+connection that sends a message over 1 MiB, or that leaves more than 4096
+messages and requests waiting. An executor that hears nothing from the service
+for 30 s, not even the answer to a ping, takes the connection as lost. When a
+connection ends, its calls keep their media for 120 s; the executor connects
+again and resumes them, and after a restart its members' clients resume them.
 
 A file that holds a `secret` or a `credential` should be readable by the
 executor's user only. `config print` and the log show both as `"<redacted>"`;
@@ -383,8 +386,10 @@ answers 409 `no-config-file`. It writes a temporary file in the same folder,
 mode 0600, then renames it over the file, and keeps the keys it does not
 change. Every written key takes effect at the next start
 (`restartPending: true`); `runtime.restart` answers, then exits 75 so the
-supervisor starts the executor again. The answer lists each key it did not
-write, with a reason:
+supervisor starts the executor again. `sfu_service_url`,
+`sfu_service_public_url`, `sfu_service_listen` and `sfu_process` depend on each
+other, so the changes to them in one call are checked together: all are written,
+or none. The answer lists each key it did not write, with a reason:
 
 | Reason | When |
 |---|---|

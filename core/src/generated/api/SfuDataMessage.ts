@@ -18,7 +18,7 @@ senderParticipantId: string, neighbourhoodUrl: string, roomName: string,
 /**
  * [`SfuRoomRoster::room_instance`] of the sender's room.
  */
-roomInstance?: string, 
+roomInstance: string, 
 /**
  * Label of the data channel.
  */

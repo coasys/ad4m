@@ -29,10 +29,17 @@ pub(crate) fn random_upper_half_u64() -> u64 {
 static PARTICIPANT_IDS: LazyLock<AtomicU64> =
     LazyLock::new(|| AtomicU64::new(random_upper_half_u64()));
 
-/// The next participant id starts again, as it does when the process starts.
+/// The public instance of the primary room of every name this process holds
+/// ([`RoomId::public_instance`]). Random per process, as one process runs
+/// one service.
+static PRIMARY_INSTANCE: LazyLock<AtomicU64> =
+    LazyLock::new(|| AtomicU64::new(random_upper_half_u64()));
+
+/// The process's random identities start again, as they do when it starts.
 #[cfg(test)]
-pub fn restart_participant_ids() {
+pub fn restart_process_ids() {
     PARTICIPANT_IDS.store(random_upper_half_u64(), Ordering::SeqCst);
+    PRIMARY_INSTANCE.store(random_upper_half_u64(), Ordering::SeqCst);
 }
 
 /// Unique identifier for a participant in the SFU.
@@ -44,9 +51,12 @@ impl ParticipantId {
         Self(PARTICIPANT_IDS.fetch_add(1, Ordering::SeqCst))
     }
 
-    /// Read back the `Display` form (`P{n}`) a join returned.
+    /// Read back the `Display` form (`P{n}`) a join returned. No other
+    /// spelling of the number names the session: the hub finds a session's
+    /// owner by the string.
     pub fn parse(s: &str) -> Option<Self> {
-        s.strip_prefix('P')?.parse().ok().map(Self)
+        let id = Self(s.strip_prefix('P')?.parse().ok()?);
+        (id.to_string() == s).then_some(id)
     }
 }
 
@@ -70,8 +80,7 @@ pub struct RoomId {
     pub neighbourhood_url: String,
     pub room_name: String,
     /// `None` for the first instance of a name, the one a cascade pipes
-    /// ([`RoomId::cascade_key`]). Sent to clients, so they tell the instances
-    /// of one name apart.
+    /// ([`RoomId::cascade_key`]).
     pub instance: Option<String>,
 }
 
@@ -82,6 +91,15 @@ impl RoomId {
             room_name: room_name.into(),
             instance: None,
         }
+    }
+
+    /// The instance as clients know it ([`super::types::CallSessionInfo`]):
+    /// the tag, or for the first instance of a name this service's own. So
+    /// the rooms of one name on two services differ too.
+    pub fn public_instance(&self) -> String {
+        self.instance
+            .clone()
+            .unwrap_or_else(|| format!("{:x}", PRIMARY_INSTANCE.load(Ordering::SeqCst)))
     }
 
     /// The name cascade nodes know this room by, in the form
@@ -546,9 +564,9 @@ impl super::types::SfuDataMessage {
         Self {
             sender_did,
             sender_participant_id,
+            room_instance: room.public_instance(),
             neighbourhood_url: room.neighbourhood_url,
             room_name: room.room_name,
-            room_instance: room.instance,
             channel_label,
             binary,
             data,
@@ -829,10 +847,14 @@ mod tests {
     #[test]
     fn a_participant_id_reads_back_from_its_display_form() {
         let pid = ParticipantId::next();
-        assert_eq!(ParticipantId::parse(&pid.to_string()), Some(pid));
+        let number = pid.0;
+        assert_eq!(ParticipantId::parse(&pid.to_string()), Some(pid.clone()));
         assert_eq!(ParticipantId::parse("P"), None);
         assert_eq!(ParticipantId::parse("Q1"), None);
         assert_eq!(ParticipantId::parse("P-1"), None);
+        // Spellings of a number that `u64` reads but a join never returns.
+        assert_eq!(ParticipantId::parse(&format!("P0{number}")), None);
+        assert_eq!(ParticipantId::parse(&format!("P+{number}")), None);
     }
 
     /// A fresh process does not hand out a low id. After a restart a client
@@ -858,9 +880,9 @@ mod tests {
     /// A client can still hold that id, and a new session must not take it.
     #[test]
     fn two_boots_do_not_hand_out_the_same_first_participant_id() {
-        restart_participant_ids();
+        restart_process_ids();
         let first = ParticipantId::next();
-        restart_participant_ids();
+        restart_process_ids();
         let second = ParticipantId::next();
         assert_ne!(
             first, second,

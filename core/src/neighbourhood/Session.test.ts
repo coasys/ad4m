@@ -879,6 +879,23 @@ describe("SFU path", () => {
         expect(heard).toHaveBeenCalledTimes(1)
     })
 
+    it("a refused join leaves the session idle, to be joined again", async () => {
+        const session = createSession(baseConfig({ topology: "sfu" }))
+        const dataUnsubscribe = jest.fn()
+        mockSfuManagerInstance.subscribeDataChannel.mockReturnValueOnce(dataUnsubscribe)
+        mockSfuManagerInstance.join.mockRejectedValueOnce(new Error("sfu-unreachable"))
+        const states = collectStates(session)
+
+        await expect(session.join(fakeMediaStream())).rejects.toThrow("sfu-unreachable")
+        expect(states).toEqual(["joining", "idle"])
+        expect(dataUnsubscribe).toHaveBeenCalledTimes(1)
+        expect(session.participants).toEqual([])
+
+        await session.join(fakeMediaStream())
+        expect(session.getState()).toBe("active")
+        expect(SfuManager).toHaveBeenCalledTimes(2)
+    })
+
     it("a call replaced while it joins stays idle", async () => {
         const session = createSession(baseConfig({ topology: "sfu" }))
         const event = { reason: "replaced", session: { targetDid: "did:test", neighbourhoodUrl: "neighbourhood://test", roomName: "test-room", participantId: "P1" } }

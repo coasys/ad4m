@@ -6,7 +6,8 @@ import type { IceServer } from "./IceServer";
  * `maxMeshParticipants` and `service` are stored in the neighbourhood (see
  * `sfu::config_store`); `sfu.getConfig` fills the node fields,
  * `executorService` and `iceServers` from the executor, and `sfu.setConfig`
- * refuses them.
+ * refuses them. The node fields describe the executor's own SFU service and
+ * are unset when `service` names another one.
  */
 export type SfuConfig = { 
 /**

@@ -12,7 +12,7 @@ export type SfuRoomRoster = { neighbourhoodUrl: string, roomName: string,
  * ([`CallSessionInfo::room_instance`]): a client in another one drops
  * the roster.
  */
-roomInstance?: string, 
+roomInstance: string, 
 /**
  * One sequence for every roster this process publishes: 1 the first
  * time, then one more on every publish, a resume included. A later

@@ -1997,9 +1997,11 @@ impl SfuServer {
 
             if !data_received.is_empty() {
                 for (sender, payload) in data_received {
-                    let mut room = RoomId::new(&payload.neighbourhood_url, &payload.room_name);
-                    room.instance = payload.room_instance.clone();
-                    let recipients = data_recipients(&peers, &room, &sender);
+                    // The sender's room: the payload names it only as
+                    // clients know it.
+                    let recipients = peers.get(&sender).map_or_else(Vec::new, |peer| {
+                        data_recipients(&peers, &peer.room_id, &sender)
+                    });
                     events(SfuEvent::Data {
                         message: payload,
                         recipients,

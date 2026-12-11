@@ -430,6 +430,22 @@ async fn a_broadcast_to_only_local_members_skips_the_language() {
     crate::perspectives::unregister_perspective(&instance.uuid);
 }
 
+/// A link language that cannot list its peers says nothing about who is a
+/// member: the broadcasts keep going to it.
+#[tokio::test(start_paused = true)]
+async fn a_language_that_lists_no_peers_keeps_remote_delivery() {
+    test_setup();
+    let stub = stub_language(Vec::new(), &[Capability::TelepresenceSendBroadcast]).await;
+    let instance = neighbourhood(&stub, vec![crate::agent::did()]).await;
+    let url = instance.persisted.load().shared_url.clone().unwrap();
+
+    assert!(!local_members::check(&instance, &url).await.unwrap());
+    assert!(!local_members::every_member_local(&url));
+
+    stub.stop().await;
+    crate::perspectives::unregister_perspective(&instance.uuid);
+}
+
 /// No link language: local delivery still happens and the call fails, as
 /// before.
 #[tokio::test(start_paused = true)]

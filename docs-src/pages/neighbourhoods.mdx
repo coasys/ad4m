@@ -347,7 +347,8 @@ service, run by a member's executor or by someone who is no member, such as a
 hosting platform. Without `service`, a room opens on the service of the
 executor whose member joins first. `sfu.getConfig` returns `service`, and as
 `executorService` the public URL of this executor's own service when it has
-one.
+one. Its node fields (cascade peers, capacity) describe that own service, so
+they are unset when `service` names another one.
 
 A target outlives its room: when the room has closed, as after a restart of
 the service, a join with the target opens a room with the same key, and

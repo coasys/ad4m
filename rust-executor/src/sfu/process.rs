@@ -44,7 +44,8 @@ use super::client::SfuSessions;
 use super::contract::{SfuError, SfuEventSink};
 use super::hub::{SfuHub, LOCAL_CONN};
 use super::link::{
-    event_sink, serve_message, Backoff, FromService, Opener, SfuLink, SfuStream, ToService,
+    event_sink, serve_message, unreadable, Backoff, FromService, Opener, Outbox, SfuLink,
+    SfuStream, ToService,
 };
 use super::service::SfuServiceConfig;
 
@@ -135,10 +136,11 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<FromService>();
-    spawn_writer(output, out_rx);
+    // No limit: the peer is the executor that started this process.
+    let (out, messages) = Outbox::new(usize::MAX);
+    spawn_writer(output, messages);
     let refuse = |reason: String| {
-        let _ = out_tx.send(FromService::Started {
+        out.send(FromService::Started {
             result: Err(reason.clone()),
         });
         Err(io_error(reason))
@@ -149,11 +151,16 @@ where
         Some(line) => match serde_json::from_slice::<ToService>(&line) {
             Ok(ToService::Start { config }) => config,
             Ok(other) => return refuse(format!("the first message is not a start: {other:?}")),
-            Err(e) => return refuse(format!("the start message is not readable: {e}")),
+            Err(e) => {
+                return refuse(format!(
+                    "the start message is not readable: {}",
+                    unreadable(&e)
+                ))
+            }
         },
     };
 
-    let hub = match SfuHub::launch(config, event_sink(&out_tx)).await {
+    let hub = match SfuHub::launch(config, event_sink(&out)).await {
         Ok(hub) => hub,
         Err(e) => return refuse(e),
     };
@@ -163,10 +170,10 @@ where
         std::process::id(),
         status.bind_address
     );
-    let _ = out_tx.send(FromService::Started { result: Ok(status) });
+    out.send(FromService::Started { result: Ok(status) });
 
     while let Some(line) = read_line(&mut input).await? {
-        serve_message(&hub, LOCAL_CONN, &line, &out_tx);
+        serve_message(&hub, LOCAL_CONN, &line, &out);
     }
     hub.service().shutdown().await;
     info!("SFU service process {} stopping", std::process::id());
@@ -323,9 +330,8 @@ fn opener(config: SfuServiceConfig, spawner: Spawner) -> Opener {
                             }
                         }
                         Err(e) => warn!(
-                            "SFU service process link: unreadable message ({}): {}",
-                            e,
-                            String::from_utf8_lossy(&line)
+                            "SFU service process link: unreadable message: {}",
+                            unreadable(&e)
                         ),
                     }
                 }
@@ -709,7 +715,7 @@ mod tests {
         let roster = SfuRoomRoster {
             neighbourhood_url: room().neighbourhood_url,
             room_name: room().room_name,
-            room_instance: None,
+            room_instance: "i1".into(),
             revision: 5,
             participants: vec![participant(&lost_session), participant(&kept_session)],
         };
@@ -788,7 +794,7 @@ mod tests {
                         revision: 1,
                         participants: vec![participant(&kept_session)],
                     },
-                    None,
+                    "i1".into(),
                 )
             };
             second
@@ -909,7 +915,7 @@ mod tests {
                                 redirect_to: None,
                                 stream_mapping: vec![],
                                 room: None,
-                                room_instance: None,
+                                room_instance: "i1".into(),
                             },
                             room_key: Some(crate::sfu::SfuRoomKey::random()),
                         })),

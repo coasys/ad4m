@@ -24,10 +24,17 @@ use axum::Router;
 use futures::{SinkExt, StreamExt};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 
 use super::hub::SfuHub;
-use super::link::{event_sink, serve_message, FromService};
+use super::link::{event_sink, serve_message, Outbox};
+
+/// The largest request an executor can send. The longest ones carry an SDP
+/// or a data channel message.
+const MAX_REQUEST_BYTES: usize = 1 << 20;
+
+/// How many messages and unanswered requests may wait for one executor. It
+/// is above what a resume sends at once (the events the hub held).
+const BACKLOG_LIMIT: usize = 4096;
 
 /// The certificate and key of the listener, PEM files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,39 +121,105 @@ pub(crate) async fn serve(
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(hub): State<Arc<SfuHub>>) -> Response {
-    ws.on_upgrade(move |socket| serve_connection(hub, socket))
+    ws.max_message_size(MAX_REQUEST_BYTES)
+        .on_upgrade(move |socket| serve_connection(hub, socket))
 }
 
-/// Serve one executor until its socket closes.
+/// Serve one executor until its socket closes, or until it leaves more than
+/// [`BACKLOG_LIMIT`] messages and requests waiting.
 async fn serve_connection(hub: Arc<SfuHub>, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<FromService>();
-    let conn = hub.connect(event_sink(&out_tx));
+    let (out, mut messages) = Outbox::new(BACKLOG_LIMIT);
+    let conn = hub.connect(event_sink(&out));
     info!("SFU: executor connection {conn} opened");
     // One channel carries the events and the replies, so a reply goes out
     // after the events its request made.
-    tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
-            let text = match serde_json::to_string(&message) {
-                Ok(text) => text,
-                Err(e) => {
-                    warn!("SFU: a message to connection {conn} is not JSON: {e}");
-                    continue;
+    let written = out.clone();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = messages.recv().await {
+            match serde_json::to_string(&message) {
+                Ok(text) => {
+                    if sender.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
                 }
-            };
-            if sender.send(Message::Text(text.into())).await.is_err() {
-                break;
+                Err(e) => warn!("SFU: a message to connection {conn} is not JSON: {e}"),
             }
+            written.done();
         }
     });
-    while let Some(Ok(message)) = receiver.next().await {
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Close(_) => break,
-            _ => continue,
+    loop {
+        let message = tokio::select! {
+            _ = out.overflowed() => {
+                warn!("SFU: executor connection {conn} does not read what it asks for; closing it");
+                break;
+            }
+            message = receiver.next() => message,
         };
-        serve_message(&hub, conn, text.as_bytes(), &out_tx);
+        let text = match message {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+            Some(Ok(_)) => continue,
+        };
+        serve_message(&hub, conn, text.as_bytes(), &out);
     }
+    // The writer may wait on a peer that reads nothing.
+    writer.abort();
     info!("SFU: executor connection {conn} closed");
     hub.disconnect(conn);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::sfu::client::tests::{channel_sink, listening_hub};
+    use crate::sfu::contract::SfuRequest;
+    use crate::sfu::hub::RESUME_WINDOW;
+    use crate::sfu::link::ToService;
+
+    #[tokio::test]
+    async fn an_executor_that_reads_nothing_is_disconnected() {
+        let (sink, _events) = channel_sink();
+        let (hub, url) = listening_hub(sink, RESUME_WINDOW).await;
+        let (socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (mut sender, _receiver) = socket.split();
+        let request = serde_json::to_string(&ToService::Request {
+            id: 1,
+            request: SfuRequest::Status,
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while sender
+                .send(Message::Text(request.clone().into()))
+                .await
+                .is_ok()
+            {}
+        })
+        .await
+        .expect("the service closes the socket");
+        hub.service().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_over_the_size_limit_closes_the_socket() {
+        let (sink, _events) = channel_sink();
+        let (hub, url) = listening_hub(sink, RESUME_WINDOW).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let oversize = "a".repeat(super::MAX_REQUEST_BYTES + 1);
+        let _ = socket.send(Message::Text(oversize.into())).await;
+
+        let next = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("the service closes the socket");
+        assert!(
+            !matches!(next, Some(Ok(Message::Text(_)))),
+            "the service answered {next:?}"
+        );
+        hub.service().shutdown().await;
+    }
 }

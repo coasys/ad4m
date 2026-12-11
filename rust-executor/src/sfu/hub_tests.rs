@@ -193,6 +193,70 @@ async fn a_request_about_another_connections_session_is_refused() {
     assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
 }
 
+/// Another spelling of a session's id is no session: the owner check goes by
+/// the id's text, so the service must not read two texts as one session.
+#[tokio::test]
+async fn another_spelling_of_a_session_id_reaches_no_session() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "spelling", "a-1").await;
+    let number = a.strip_prefix('P').unwrap();
+
+    for other in [format!("P+{number}"), format!("P0{number}")] {
+        let left = hub
+            .handle(
+                two,
+                SfuRequest::Leave(session(&alice, "spelling", &other)),
+                open(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(left, SfuReply::Done(false)), "{other}: {left:?}");
+    }
+    // The session is still there to leave.
+    let left = hub
+        .handle(
+            one,
+            SfuRequest::Leave(session(&alice, "spelling", &a)),
+            open(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
+}
+
+/// An agent with sessions in two rooms of one name, on two connections:
+/// each connection gets the rosters of its own room only.
+#[tokio::test]
+async fn a_roster_reaches_the_sessions_of_its_room_instance_only() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, mut on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
+    let (three, _on_three) = connect(&hub);
+    let (alice, bob) = (agent(), agent());
+    join(&hub, one, &alice, "instances", "a-1").await;
+    // From another device and without the first room's key: a second room
+    // of the name.
+    let mut second = signed_join(&alice, &room("instances"), "a-2", AUDIENCE);
+    if let SfuRequest::Join(join) = &mut second {
+        join.device_id = "phone".into();
+    }
+    hub.handle(two, second, open()).await.unwrap();
+    drain(&mut on_one);
+    drain(&mut on_two);
+
+    // Bob joins the first room.
+    join(&hub, three, &bob, "instances", "b-1").await;
+    assert_eq!(
+        roster_recipients(&drain(&mut on_one)),
+        vec![vec![alice.did.clone()]]
+    );
+    let stray = drain(&mut on_two);
+    assert!(stray.is_empty(), "{stray:?}");
+}
+
 /// A join holds only with a statement its agent signed for this service.
 #[tokio::test]
 async fn a_join_needs_its_agents_statement() {
@@ -282,6 +346,75 @@ async fn a_resume_takes_the_session_over_with_its_held_events() {
             SfuRequest::Leave(session(&alice, "resume", &a)),
             open(),
         )
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
+}
+
+/// A session moves when the service has listed it, not before: while the
+/// resume runs, and when it ends without an answer, the old connection
+/// keeps it.
+#[tokio::test]
+async fn a_resume_that_does_not_finish_leaves_the_session_where_it_was() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "unfinished", "a-1").await;
+
+    let resume = signed_resume(&alice, &room("unfinished"), &a, AUDIENCE);
+    let mut pending = Box::pin(hub.handle(two, resume, open()));
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert_eq!(hub.owned_by(one), vec![a.clone()]);
+    assert!(hub.owned_by(two).is_empty());
+    drop(pending);
+
+    assert_eq!(hub.owned_by(one), vec![a.clone()]);
+    let left = hub
+        .handle(
+            one,
+            SfuRequest::Leave(session(&alice, "unfinished", &a)),
+            open(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
+}
+
+/// A resume that arrives while the window's end is leaving the connection's
+/// other session takes its session over, and that session stays.
+#[tokio::test]
+async fn a_resume_during_expiry_keeps_the_session_it_takes() {
+    // The window's own timer never fires here: the test ends the window.
+    let (hub, _local) = hub(Duration::from_secs(3600)).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "expiry-a", "a-1").await;
+    let b = join(&hub, one, &alice, "expiry-b", "a-2").await;
+    hub.disconnect(one);
+
+    let mut expiry = Box::pin(hub.expire(one, 1));
+    assert!(futures::poll!(&mut expiry).is_pending());
+    // The session the expiry has not taken.
+    let remaining = hub.owned_by(one);
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    let (kept, name) = if remaining[0] == a {
+        (a, "expiry-a")
+    } else {
+        (b, "expiry-b")
+    };
+    let resume = signed_resume(&alice, &room(name), &kept, AUDIENCE);
+    let (_, reply) = tokio::join!(expiry, hub.handle(two, resume, open()));
+    assert!(
+        matches!(&reply, Ok(SfuReply::Resume(r)) if r.listed),
+        "{reply:?}"
+    );
+    assert_eq!(hub.owned_by(two), vec![kept.clone()]);
+
+    // The expiry did not leave it.
+    let left = hub
+        .handle(two, SfuRequest::Leave(session(&alice, name, &kept)), open())
         .await
         .unwrap();
     assert!(matches!(left, SfuReply::Done(true)), "{left:?}");

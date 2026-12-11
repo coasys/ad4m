@@ -21,6 +21,7 @@ use tokio::time::Instant;
 
 use super::PerspectiveInstance;
 use crate::agent::{did_for_context, AgentContext};
+use crate::languages::capability::Capability;
 
 /// How long a verdict of a check holds before the next broadcast checks
 /// again. A member that joined meanwhile and did not signal yet gets no
@@ -93,8 +94,10 @@ pub(crate) fn saw_member(neighbourhood_url: &str, did: &str) {
 }
 
 /// Ask the link language of `perspective` for the members of
-/// `neighbourhood_url`, and keep the verdict. Fails, and changes nothing,
-/// when the language does not answer in [`CHECK_TIMEOUT`].
+/// `neighbourhood_url`, and keep the verdict. A language that cannot list
+/// its peers leaves the membership unknown: never "every member local".
+/// Fails, and changes nothing, when the language does not answer in
+/// [`CHECK_TIMEOUT`].
 pub(crate) async fn check(
     perspective: &PerspectiveInstance,
     neighbourhood_url: &str,
@@ -102,7 +105,14 @@ pub(crate) async fn check(
     let members = tokio::time::timeout(CHECK_TIMEOUT, perspective.others())
         .await
         .map_err(|_| anyhow!("the member check did not answer in {CHECK_TIMEOUT:?}"))??;
-    let hosted = all_hosted(&members, &hosted_dids());
+    // Without it, `members` holds the owners here and nobody else.
+    let lists_peers = perspective
+        .link_language
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|language| language.has(Capability::PeersRemote));
+    let hosted = lists_peers && all_hosted(&members, &hosted_dids());
     let mut all = MEMBERS.lock().expect("members lock");
     let known = all.entry(neighbourhood_url.to_string()).or_default();
     // A member from elsewhere that signalled while the check ran can be

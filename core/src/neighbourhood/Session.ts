@@ -677,7 +677,18 @@ export function createSession(config: SessionImplConfig): Session {
                 for (const cb of dataListeners) cb(msg)
             })
 
-            await manager.join(localStream)
+            try {
+                await manager.join(localStream)
+            } catch (e) {
+                // The manager has undone its join; the session goes back to idle,
+                // unless the call ended (or the session was destroyed) meanwhile.
+                if (!destroyed() && sfuManager === manager) {
+                    if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
+                    sfuManager = null
+                    setState("idle")
+                }
+                throw e
+            }
             if (destroyed()) throw new Error("Session destroyed")
             // Replaced while joining: the session is idle again.
             if (sfuManager !== manager) return
