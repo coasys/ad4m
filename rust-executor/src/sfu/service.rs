@@ -1512,6 +1512,19 @@ impl SfuService {
                     .send(SfuCommand::RemovePeer(old.clone()))
                     .await;
             }
+            // Told under the lock that took each session out of its room,
+            // so whoever finds a session gone has had the notice: the sink
+            // takes no lock of the service and does not wait. Told before
+            // the new peer is queued: a failed AddPeer leaves the replaced
+            // sessions out of their rooms all the same.
+            for (_, old, _, _) in &replaced {
+                (self.events)(SfuEvent::SessionReplaced(super::SfuSessionReplaced {
+                    target_did: agent_did.to_string(),
+                    neighbourhood_url: neighbourhood_url.to_string(),
+                    room_name: room_name.to_string(),
+                    participant_id: old.to_string(),
+                }));
+            }
             let mut peer = SfuPeer::new(
                 pid.clone(),
                 room_id.clone(),
@@ -1534,17 +1547,6 @@ impl SfuService {
                     "Failed to add peer to SFU: {}",
                     e
                 )));
-            }
-            // Told under the lock that took each session out of its room,
-            // so whoever finds a session gone has had the notice: the sink
-            // takes no lock of the service and does not wait.
-            for (_, old, _, _) in &replaced {
-                (self.events)(SfuEvent::SessionReplaced(super::SfuSessionReplaced {
-                    target_did: agent_did.to_string(),
-                    neighbourhood_url: neighbourhood_url.to_string(),
-                    room_name: room_name.to_string(),
-                    participant_id: old.to_string(),
-                }));
             }
             let key = rooms.get_room(&room_id).map(|room| room.key.clone());
             (room_id, replaced, key, instance)
@@ -2838,6 +2840,44 @@ mod tests {
         second.abort();
         assert!(second.await.unwrap_err().is_cancelled());
         drop(barrier);
+
+        let mut replaced = Vec::new();
+        eventually(|| {
+            replaced.extend(published(
+                &drain(&mut events),
+                Topic::SfuSessionReplaced,
+                url,
+            ));
+            let told = !replaced.is_empty();
+            async move { told }
+        })
+        .await;
+        assert_eq!(replaced.len(), 1, "{replaced:?}");
+        assert_eq!(replaced[0]["participantId"], p1.as_str());
+    }
+
+    /// A replacing join whose peer cannot be queued (the media loop is gone)
+    /// fails, and the session it took out of its room is still told.
+    #[tokio::test]
+    async fn a_join_whose_peer_cannot_be_queued_still_tells_the_replaced_session() {
+        let mut svc = test_service().await;
+        let url = "neighbourhood://failed-add-peer";
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let p1 = join(&svc, url, "did:a", "laptop").await;
+
+        // The media loop's end of the channel is gone.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        Arc::get_mut(&mut svc).unwrap().server.command_tx = tx;
+        let key = format!("key-{}", ParticipantId::next());
+        let result = svc
+            .call_join(
+                keyed_request(&svc, url, "did:a", "laptop", &key).await,
+                held(),
+            )
+            .await;
+        assert!(matches!(result, Err(SfuError::Failed(_))), "{result:?}");
+        assert!(sessions(&svc, url).await.is_empty());
 
         let mut replaced = Vec::new();
         eventually(|| {

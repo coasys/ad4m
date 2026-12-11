@@ -965,15 +965,40 @@ async fn paused_join(
     tokio::task::JoinHandle<crate::sfu::contract::SfuResult>,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    let request = keyed(hub, signed_join(agent, &room(room_name), key, AUDIENCE)).await;
+    paused_request(hub, conn, request).await
+}
+
+/// `request` on `conn`, paused as `paused_join` pauses a join. Fails the test
+/// when the request ends before the pause, or never gets there.
+async fn paused_request(
+    hub: &Arc<SfuHub>,
+    conn: u64,
+    request: SfuRequest,
+) -> (
+    tokio::task::JoinHandle<crate::sfu::contract::SfuResult>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let (installed_tx, installed) = tokio::sync::oneshot::channel();
     let (go, go_rx) = tokio::sync::oneshot::channel();
     *hub.before_join_check.lock().unwrap() = Some((installed_tx, go_rx));
-    let request = keyed(hub, signed_join(agent, &room(room_name), key, AUDIENCE)).await;
-    let task = {
+    let mut task = {
         let hub = hub.clone();
         tokio::spawn(async move { hub.handle(conn, request, open()).await })
     };
-    installed.await.expect("the join reached its check");
+    // A join that ends before the barrier fails the test with its result.
+    let reached = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            reached = installed => reached.map_err(|_| "the barrier was dropped".to_string()),
+            ended = &mut task => Err(format!("the join ended before its check: {ended:?}")),
+        }
+    })
+    .await;
+    match reached {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => panic!("{why}"),
+        Err(_) => panic!("the join neither reached its check nor ended"),
+    }
     (task, go)
 }
 
@@ -1072,4 +1097,56 @@ async fn a_join_whose_session_stays_is_answered() {
     go.send(()).unwrap();
     let result = task.await.unwrap();
     assert!(matches!(result, Ok(SfuReply::Session(_))), "{result:?}");
+}
+
+/// A join that ends before the pause fails the test with the join's result,
+/// instead of leaving it to wait for a signal that never comes.
+#[tokio::test]
+#[should_panic(expected = "the join ended before its check")]
+async fn a_paused_join_that_ends_early_fails_the_test() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let alice = agent();
+    let elsewhere = signed_join(&alice, &room("early"), "k1", "wss://other.example");
+    let request = keyed(&hub, elsewhere).await;
+    paused_request(&hub, LOCAL_CONN, request).await;
+}
+
+/// Joins of one claim that overlap, so that the claim is never without a join
+/// in flight, keep only the replacements that a join in flight can still
+/// need: one that settles lets go of the replacements older than the joins
+/// that remain.
+#[tokio::test]
+async fn overlapping_joins_keep_only_the_replacements_they_can_need() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let alice = agent();
+    let claim = (room("overlap"), alice.did.clone());
+    let recorded = || {
+        hub.routes
+            .lock()
+            .conns
+            .get(&LOCAL_CONN)
+            .unwrap()
+            .pending
+            .get(&claim)
+            .map_or(0, |pending| pending.replaced.len())
+    };
+    // `first` is in flight when `c1` replaces it.
+    let (first, go_first) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k1").await;
+    join(&hub, LOCAL_CONN, &alice, "overlap", "c1").await;
+    assert_eq!(recorded(), 1);
+    // `second` starts after that replacement and replaces `c1`; `c2` then
+    // replaces `second`.
+    let (second, go_second) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k2").await;
+    join(&hub, LOCAL_CONN, &alice, "overlap", "c2").await;
+    assert_eq!(recorded(), 3);
+    // `first` settles while `second` is in flight, so the claim never has no
+    // join in flight; the replacement of `first` is no use to `second`.
+    go_first.send(()).unwrap();
+    let result = first.await.unwrap();
+    assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
+    assert_eq!(recorded(), 2);
+    go_second.send(()).unwrap();
+    let result = second.await.unwrap();
+    assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
+    assert_eq!(recorded(), 0);
 }

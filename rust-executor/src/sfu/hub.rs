@@ -161,10 +161,14 @@ impl Drop for UndoMove<'_> {
 /// The joins in flight of one room and agent on a connection.
 #[derive(Default)]
 struct Pending {
-    count: usize,
+    /// The order numbers at which the joins in flight started.
+    starts: Vec<u64>,
     /// The sessions of the agent in the room that a later join of the same
-    /// device replaced since the first of these joins began.
-    replaced: HashSet<String>,
+    /// device replaced, with the order number of the replacement. A join
+    /// makes its session after it starts, so the replacement of that session
+    /// is numbered above the join's start; a settled join lets go of the
+    /// replacements below the start of the oldest join still in flight.
+    replaced: Vec<(u64, String)>,
 }
 
 /// One connection's routes.
@@ -280,6 +284,9 @@ struct RouteState {
     /// The sessions whose lost connection's window ended, until the service
     /// has left them. A resume does not take them.
     ending: HashSet<String>,
+    /// The last order number: every join start and every replacement takes
+    /// the next one.
+    order: u64,
 }
 
 impl Routes {
@@ -292,6 +299,7 @@ impl Routes {
                 next: LOCAL_CONN + 1,
                 moving: None,
                 ending: HashSet::new(),
+                order: 0,
             }),
         }
     }
@@ -313,9 +321,12 @@ impl Routes {
                 },
                 e.target_did.clone(),
             );
+            state.order += 1;
             for conn in state.conns.values_mut() {
                 if let Some(pending) = conn.pending.get_mut(&claim) {
-                    pending.replaced.insert(e.participant_id.clone());
+                    pending
+                        .replaced
+                        .push((state.order, e.participant_id.clone()));
                 }
             }
         }
@@ -635,7 +646,7 @@ impl SfuHub {
                     &join.proof,
                 )?;
                 let claim = (join.room.clone(), join.agent_did.clone());
-                self.pend(conn, &claim, true);
+                let start = self.pend(conn, &claim);
                 let result = self.service.handle(request, authorised).await;
                 if let Ok(SfuReply::Session(joined)) = &result {
                     let pid = &joined.session.participant_id;
@@ -658,11 +669,11 @@ impl SfuHub {
                                     ));
                                 };
                                 c.sessions.remove(pid);
-                                c.pending
-                                    .get(&claim)
-                                    .is_some_and(|pending| pending.replaced.contains(pid))
+                                c.pending.get(&claim).is_some_and(|pending| {
+                                    pending.replaced.iter().any(|(_, replaced)| replaced == pid)
+                                })
                             };
-                            self.pend(conn, &claim, false);
+                            self.settle(conn, &claim, start);
                             return Err(if replaced {
                                 RoomError::Replaced.into()
                             } else {
@@ -673,7 +684,7 @@ impl SfuHub {
                         }
                     }
                 }
-                self.pend(conn, &claim, false);
+                self.settle(conn, &claim, start);
                 result
             }
             SfuRequest::Resume(resume) => {
@@ -762,18 +773,39 @@ impl SfuHub {
         }
     }
 
-    /// Add (`add`) or remove one join in flight of `claim` on `conn`.
-    fn pend(&self, conn: ConnId, claim: &(SfuRoomRef, String), add: bool) {
+    /// A join in flight of `claim` on `conn` starts. Returns its order number,
+    /// to give back to [`Self::settle`].
+    fn pend(&self, conn: ConnId, claim: &(SfuRoomRef, String)) -> u64 {
+        let mut state = self.routes.lock();
+        state.order += 1;
+        let start = state.order;
+        if let Some(c) = state.conns.get_mut(&conn) {
+            c.pending
+                .entry(claim.clone())
+                .or_default()
+                .starts
+                .push(start);
+        }
+        start
+    }
+
+    /// The join of `claim` on `conn` that started at `start` is answered.
+    fn settle(&self, conn: ConnId, claim: &(SfuRoomRef, String), start: u64) {
         let mut state = self.routes.lock();
         let Some(c) = state.conns.get_mut(&conn) else {
             return;
         };
-        if add {
-            c.pending.entry(claim.clone()).or_default().count += 1;
-        } else if let Some(pending) = c.pending.get_mut(claim) {
-            pending.count -= 1;
-            if pending.count == 0 {
+        let Some(pending) = c.pending.get_mut(claim) else {
+            return;
+        };
+        pending.starts.retain(|s| *s != start);
+        match pending.starts.iter().min() {
+            None => {
                 c.pending.remove(claim);
+            }
+            Some(oldest) => {
+                let oldest = *oldest;
+                pending.replaced.retain(|(number, _)| *number > oldest);
             }
         }
     }

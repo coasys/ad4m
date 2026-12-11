@@ -149,10 +149,6 @@ pub struct SfuRoom {
     /// Epoch millis when the room was created.
     pub created_at: u64,
     pub max_participants: Option<usize>,
-    /// Per DID and device, the session keys a join with another key
-    /// replaced, newest last, at most [`MAX_SUPERSEDED_KEYS`]: a session
-    /// that was replaced never comes back by rebuilding itself.
-    superseded: HashMap<(String, String), VecDeque<String>>,
     /// The room's key: the key of the join that opened the room, else made
     /// then. Every later join must give it to get into this room.
     pub key: SfuRoomKey,
@@ -172,7 +168,6 @@ impl SfuRoom {
                 .unwrap_or_default()
                 .as_millis() as u64,
             max_participants,
-            superseded: HashMap::new(),
             key: SfuRoomKey::random(),
         }
     }
@@ -194,7 +189,8 @@ impl SfuRoom {
     /// Add the session `pid` of `agent_did` on `device_id`, keyed
     /// `session_key`. A session of the same DID on the same device leaves
     /// the room for it, and its id is returned: the caller drops its peer
-    /// and tells it so. It does not count against the room's capacity.
+    /// and tells it so, with the key it held. It does not count against the
+    /// room's capacity.
     ///
     /// [`RoomManager::add_session`] calls this once the rules that hold
     /// across the instances of a name let the session in.
@@ -204,7 +200,7 @@ impl SfuRoom {
         agent_did: String,
         device_id: String,
         session_key: String,
-    ) -> Result<Option<ParticipantId>, RoomError> {
+    ) -> Result<Option<(ParticipantId, String)>, RoomError> {
         let device = (agent_did, device_id);
         let replaced = self
             .participants
@@ -217,11 +213,8 @@ impl SfuRoom {
             }
         }
 
-        if let Some((old, old_key)) = &replaced {
+        if let Some((old, _)) = &replaced {
             self.participants.remove(old);
-            if *old_key != session_key {
-                self.supersede(device.clone(), old_key.clone());
-            }
         }
         let (agent_did, device_id) = device;
         self.participants.insert(
@@ -239,16 +232,7 @@ impl SfuRoom {
             },
         );
 
-        Ok(replaced.map(|(old, _)| old))
-    }
-
-    /// Remember that a later join replaced the session key `key` of `device`.
-    fn supersede(&mut self, device: (String, String), key: String) {
-        let keys = self.superseded.entry(device).or_default();
-        if keys.len() >= MAX_SUPERSEDED_KEYS {
-            keys.pop_front();
-        }
-        keys.push_back(key);
+        Ok(replaced)
     }
 
     /// Mark a participant as able to follow a redirect to another node.
@@ -358,7 +342,16 @@ pub struct RoomManager {
     /// The agents of the sessions that left a room instance since its last
     /// roster ([`Self::note_departed`]).
     departed: HashMap<(RoomId, String), BTreeSet<String>>,
+    /// Per call (neighbourhood URL, room name), then per DID and device, the
+    /// session keys a join with another key replaced, newest last, at most
+    /// [`MAX_SUPERSEDED_KEYS`]: a session that was replaced never comes back
+    /// by rebuilding itself, in whichever instance of the call. A call's
+    /// record goes with its last room instance.
+    superseded: HashMap<(String, String), SupersededKeys>,
 }
+
+/// The keys of a call's replaced sessions, per DID and device.
+type SupersededKeys = HashMap<(String, String), VecDeque<String>>;
 
 /// A room that [`RoomManager::stop`] ended.
 pub struct StoppedRoom {
@@ -373,6 +366,7 @@ impl RoomManager {
             rooms: HashMap::new(),
             roster_revision: 0,
             departed: HashMap::new(),
+            superseded: HashMap::new(),
         }
     }
 
@@ -421,9 +415,30 @@ impl RoomManager {
     /// Destroy a room, removing all participants.
     pub fn destroy_room(&mut self, id: &RoomId) -> Result<Vec<ParticipantId>, RoomError> {
         match self.rooms.remove(id) {
-            Some(room) => Ok(room.participants.keys().cloned().collect()),
+            Some(room) => {
+                let call = (id.neighbourhood_url.clone(), id.room_name.clone());
+                if self.instances(&call.0, &call.1).next().is_none() {
+                    self.superseded.remove(&call);
+                }
+                Ok(room.participants.keys().cloned().collect())
+            }
             None => Err(RoomError::NotFound),
         }
+    }
+
+    /// Remember that a later join replaced the session key `key` of `device`
+    /// in `call`.
+    fn supersede(&mut self, call: &(String, String), device: &(String, String), key: String) {
+        let keys = self
+            .superseded
+            .entry(call.clone())
+            .or_default()
+            .entry(device.clone())
+            .or_default();
+        if keys.len() >= MAX_SUPERSEDED_KEYS {
+            keys.pop_front();
+        }
+        keys.push_back(key);
     }
 
     /// Destroy a room whose sessions did not leave it themselves.
@@ -532,16 +547,18 @@ impl RoomManager {
         session_key: &str,
     ) -> Result<Vec<(RoomId, ParticipantId)>, RoomError> {
         let device = (agent_did.to_string(), device_id.to_string());
+        let call = (id.neighbourhood_url.clone(), id.room_name.clone());
+        if self
+            .superseded
+            .get(&call)
+            .and_then(|devices| devices.get(&device))
+            .is_some_and(|keys| keys.iter().any(|key| key == session_key))
+        {
+            return Err(RoomError::Replaced);
+        }
         let mut other_devices = 0;
         let mut elsewhere = Vec::new();
-        for room in self.instances(&id.neighbourhood_url, &id.room_name) {
-            if room
-                .superseded
-                .get(&device)
-                .is_some_and(|keys| keys.iter().any(|key| key == session_key))
-            {
-                return Err(RoomError::Replaced);
-            }
+        for room in self.instances(&call.0, &call.1) {
             for p in room.participants.values() {
                 if p.agent_did != agent_did {
                     continue;
@@ -563,27 +580,26 @@ impl RoomManager {
             device.1.clone(),
             session_key.to_string(),
         )?;
-        let mut replaced: Vec<_> = here.map(|old| (id.clone(), old)).into_iter().collect();
+        let mut replaced = Vec::new();
+        if let Some((old, old_key)) = here {
+            if old_key != session_key {
+                self.supersede(&call, &device, old_key);
+            }
+            replaced.push((id.clone(), old));
+        }
         for (other, old) in elsewhere {
             let Some(room) = self.rooms.get_mut(&other) else {
                 continue;
             };
-            let mut keys = room.superseded.remove(&device).unwrap_or_default();
             let left = room.public_instance.clone();
-            if let Some(gone) = room.participants.remove(&old) {
-                if gone.session_key != session_key {
-                    keys.push_back(gone.session_key);
-                }
-            }
+            let gone = room.participants.remove(&old);
             if room.is_empty() {
                 self.rooms.remove(&other);
             }
-            self.note_departed(&other, &left, agent_did);
-            if let Some(room) = self.rooms.get_mut(id) {
-                for key in keys {
-                    room.supersede(device.clone(), key);
-                }
+            if let Some(gone) = gone.filter(|gone| gone.session_key != session_key) {
+                self.supersede(&call, &device, gone.session_key);
             }
+            self.note_departed(&other, &left, agent_did);
             replaced.push((other, old));
         }
         Ok(replaced)
@@ -770,8 +786,8 @@ mod tests {
         for i in 0..=MAX_SUPERSEDED_KEYS + 1 {
             join_keyed(&mut rooms, &id, "did:a", "phone", &format!("K{i}")).unwrap();
         }
-        let room = rooms.get_room(&id).unwrap();
-        let kept = &room.superseded[&("did:a".to_string(), "phone".to_string())];
+        let kept = &rooms.superseded[&(id.neighbourhood_url.clone(), id.room_name.clone())]
+            [&("did:a".to_string(), "phone".to_string())];
         assert_eq!(kept.len(), MAX_SUPERSEDED_KEYS);
         assert_eq!(kept.back().unwrap(), &format!("K{}", MAX_SUPERSEDED_KEYS));
         // The oldest fell out of the record; a newer one is still refused.
@@ -780,6 +796,79 @@ mod tests {
             join_keyed(&mut rooms, &id, "did:a", "phone", "K3"),
             Err(RoomError::Replaced)
         ));
+    }
+
+    /// A session leaves the way the service takes it out: its room is
+    /// destroyed when it was the last.
+    fn leave(rooms: &mut RoomManager, id: &RoomId, pid: &ParticipantId) {
+        let room = rooms.get_room_mut(id).unwrap();
+        if room.remove_participant(pid) {
+            rooms.destroy_room(id).unwrap();
+        }
+    }
+
+    /// K2 replaces K1 in the first instance. K2 leaves it, so it closes, and
+    /// joins a sibling instance of the same call: the call still refuses K1,
+    /// and K2's own rebuild still goes in.
+    #[test]
+    fn a_replaced_key_is_refused_after_its_room_instance_closes() {
+        let (mut rooms, first) = one_room(Some(8));
+        let mut sibling = first.clone();
+        sibling.instance = Some("i".into());
+        rooms.create_room(sibling.clone(), Some(8)).unwrap();
+        join_keyed(&mut rooms, &first, "did:a", "phone", "K1").unwrap();
+        let (k2, _) = join_keyed(&mut rooms, &first, "did:a", "phone", "K2").unwrap();
+        // A session of another device keeps the sibling instance open.
+        join_keyed(&mut rooms, &sibling, "did:b", "laptop", "B1").unwrap();
+        leave(&mut rooms, &first, &k2);
+        assert!(rooms.get_room(&first).is_none());
+        let (k2, _) = join_keyed(&mut rooms, &sibling, "did:a", "phone", "K2").unwrap();
+
+        assert!(matches!(
+            join_keyed(&mut rooms, &sibling, "did:a", "phone", "K1"),
+            Err(RoomError::Replaced)
+        ));
+        assert_eq!(
+            rooms
+                .get_room(&sibling)
+                .unwrap()
+                .session_of(&k2.to_string(), "did:a"),
+            Some(k2.clone())
+        );
+        let (_, replaced) = join_keyed(&mut rooms, &sibling, "did:a", "phone", "K2").unwrap();
+        assert_eq!(replaced, Some(k2));
+    }
+
+    /// A call's record of replaced keys goes with its last room instance, and
+    /// no other call's record goes with it.
+    #[test]
+    fn the_replaced_keys_of_a_call_go_when_its_last_instance_closes() {
+        let (mut rooms, first) = one_room(Some(8));
+        let mut sibling = first.clone();
+        sibling.instance = Some("i".into());
+        rooms.create_room(sibling.clone(), Some(8)).unwrap();
+        let other = RoomId::new("n", "other");
+        rooms.create_room(other.clone(), Some(8)).unwrap();
+        for id in [&first, &other] {
+            join_keyed(&mut rooms, id, "did:a", "phone", "K1").unwrap();
+            join_keyed(&mut rooms, id, "did:a", "phone", "K2").unwrap();
+        }
+        join_keyed(&mut rooms, &sibling, "did:b", "laptop", "B1").unwrap();
+        assert_eq!(rooms.superseded.len(), 2);
+
+        rooms.destroy_room(&first).unwrap();
+        assert_eq!(
+            rooms.superseded.len(),
+            2,
+            "the sibling instance keeps the call"
+        );
+        rooms.stop(&sibling).unwrap();
+        assert_eq!(rooms.superseded.len(), 1);
+        assert!(rooms
+            .superseded
+            .contains_key(&("n".to_string(), "other".to_string())));
+        rooms.stop(&other).unwrap();
+        assert!(rooms.superseded.is_empty());
     }
 
     #[test]
