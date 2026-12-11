@@ -30,8 +30,8 @@
 // the caller to show), not a rare path to keep small.
 #![allow(clippy::result_large_err)]
 
-mod calls;
 pub mod error;
+mod language_interactions;
 pub mod mutate;
 mod single;
 pub mod validate;

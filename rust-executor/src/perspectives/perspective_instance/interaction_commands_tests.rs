@@ -1,7 +1,7 @@
 //! `interact` commands on a shape (design §3): the constructor, a property's
-//! setter and the destructor call into a language instead of writing
+//! setter and the destructor interact with a language instead of writing
 //! links. `mount-test` stands in for Acorn's language; its `project`
-//! address records every call it served, which these tests read back.
+//! address records every interaction it served, which these tests read back.
 
 use super::*;
 use crate::languages::mount_tests::load_counting_resolve_language;
@@ -16,7 +16,7 @@ fn class(name: &str) -> SubjectClassOption {
 }
 
 /// The `MountThing` shape, plus a `fail` property on the same `update`
-/// call as `done`: `{"fail": "boom"}` makes the language throw
+/// interaction as `done`: `{"fail": "boom"}` makes the language throw
 /// `update: boom`.
 async fn thing_shape(lang: &str) -> String {
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(lang).await).unwrap();
@@ -46,12 +46,12 @@ async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, Agent
         "{class_name} is not the target class name"
     );
     p.register_shape_json(&shape, &ctx).await.unwrap();
-    p.hold_call_purposes(&shape).await;
+    p.hold_interaction_purposes(&shape).await;
     (p, ctx)
 }
 
-/// Every call the language has served, in order: `{address, name, params}`.
-async fn calls(lang: &str) -> Vec<Value> {
+/// Every interaction the language has served, in order: `{address, name, params}`.
+async fn interactions(lang: &str) -> Vec<Value> {
     interact(&format!("{lang}://project"), "calls", json!({}))
         .await
         .unwrap()
@@ -79,7 +79,7 @@ async fn link_count(p: &PerspectiveInstance) -> usize {
 }
 
 #[tokio::test]
-async fn create_through_a_call_returns_the_new_url() {
+async fn create_through_an_interaction_returns_the_new_url() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
 
@@ -95,13 +95,13 @@ async fn create_through_a_call_returns_the_new_url() {
         .unwrap();
     assert_eq!(url, Some(format!("{lang}://t1")));
 
-    let calls = calls(&lang).await;
+    let served = interactions(&lang).await;
     assert_eq!(
-        calls,
+        served,
         vec![json!({"address": "class/MountThing", "name": "create", "params": {"title": "a"}})]
     );
 
-    // The call itself wrote no links: neither the caller's address nor
+    // The interaction itself wrote no links: neither the caller's address nor
     // the new one appears in the perspective.
     for source in ["ignored".to_string(), format!("{lang}://t1")] {
         assert!(
@@ -118,7 +118,7 @@ async fn create_through_a_call_returns_the_new_url() {
 }
 
 #[tokio::test]
-async fn two_properties_make_one_update_call() {
+async fn two_properties_make_one_update_interaction() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
@@ -133,19 +133,19 @@ async fn two_properties_make_one_update_call() {
     .await
     .unwrap();
 
-    let calls = calls(&lang).await;
-    let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
+    let served = interactions(&lang).await;
+    let updates: Vec<&Value> = served.iter().filter(|c| c["name"] == "update").collect();
     assert_eq!(
         updates.len(),
         1,
-        "the two setters must group into one update call: {calls:?}"
+        "the two setters must group into one update interaction: {served:?}"
     );
     assert_eq!(updates[0]["address"], json!("t1"));
     assert_eq!(updates[0]["params"], json!({"title": "b", "done": true}));
 }
 
 #[tokio::test]
-async fn remove_calls_delete() {
+async fn remove_invokes_delete_interaction() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
@@ -154,15 +154,15 @@ async fn remove_calls_delete() {
         .await
         .unwrap();
 
-    let calls = calls(&lang).await;
+    let served = interactions(&lang).await;
     assert_eq!(
-        calls.last().unwrap(),
+        served.last().unwrap(),
         &json!({"address": "t1", "name": "delete", "params": {}})
     );
 }
 
 #[tokio::test]
-async fn a_throwing_call_fails_with_its_text_and_writes_nothing() {
+async fn a_throwing_interaction_fails_with_its_text_and_writes_nothing() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
@@ -183,7 +183,7 @@ async fn a_throwing_call_fails_with_its_text_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn a_call_inside_a_caller_batch_is_refused() {
+async fn an_interaction_inside_a_caller_batch_is_refused() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
@@ -203,7 +203,7 @@ async fn a_call_inside_a_caller_batch_is_refused() {
         err.to_string().contains("cannot run inside a batch"),
         "{err}"
     );
-    assert_eq!(calls(&lang).await.len(), 1, "the update never ran");
+    assert_eq!(interactions(&lang).await.len(), 1, "the update never ran");
     p.discard_batch(&batch).await;
 }
 
@@ -226,10 +226,10 @@ async fn a_constructor_must_return_an_address() {
         .create_subject_raw(class("MountBad"), "ignored".to_string(), None, None, &ctx)
         .await
         .unwrap_err();
-    // An array is a malformed result: the call ran, so the error says so.
+    // An array is a malformed result: the interaction ran, so the error says so.
     let err = err.to_string();
     assert!(
-        err.contains("the call succeeded but its result was malformed"),
+        err.contains("the interaction succeeded but its result was malformed"),
         "{err}"
     );
     assert!(err.contains("names no address"), "{err}");
@@ -253,11 +253,11 @@ async fn a_malformed_create_result_keeps_its_address() {
         .await
         .unwrap();
     assert_eq!(url, Some(format!("{lang}://t1")));
-    assert_eq!(calls(&lang).await.len(), 1);
+    assert_eq!(interactions(&lang).await.len(), 1);
 }
 
 #[tokio::test]
-async fn a_managed_users_calls_run_as_that_user() {
+async fn a_managed_users_interactions_run_as_that_user() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
@@ -289,7 +289,7 @@ async fn a_managed_users_calls_run_as_that_user() {
         .await
         .unwrap();
 
-    let names: Vec<String> = calls(&lang)
+    let names: Vec<String> = interactions(&lang)
         .await
         .iter()
         .map(|c| c["name"].as_str().unwrap_or_default().to_string())
@@ -325,7 +325,7 @@ async fn a_managed_users_calls_run_as_that_user() {
 }
 
 #[tokio::test]
-async fn a_request_without_expression_update_may_not_make_a_call() {
+async fn a_request_without_expression_update_may_not_make_an_interaction() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
 
@@ -342,7 +342,7 @@ async fn a_request_without_expression_update_may_not_make_a_call() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("expression:update"), "{err}");
-    assert!(calls(&lang).await.is_empty());
+    assert!(interactions(&lang).await.is_empty());
 
     let url = with_interact_grant(
         true,
@@ -360,36 +360,43 @@ async fn a_request_without_expression_update_may_not_make_a_call() {
 }
 
 #[test]
-fn a_call_result_parses_or_says_why_not() {
-    use super::interaction_commands::parse_call_result;
+fn an_interaction_result_parses_or_says_why_not() {
+    use super::interaction_commands::parse_language_interaction_result;
 
-    let none = parse_call_result(None);
+    let none = parse_language_interaction_result(None);
     assert_eq!(
         none.delta,
         crate::languages::mount_types::MountDelta::default()
     );
     assert!(none.malformed.is_none());
-    assert!(parse_call_result(Some("null")).malformed.is_none());
+    assert!(parse_language_interaction_result(Some("null"))
+        .malformed
+        .is_none());
 
-    let good = parse_call_result(Some(
+    let good = parse_language_interaction_result(Some(
         r#"{"address":"a","changed":[{"class":"C","address":"a","data":{}}]}"#,
     ));
     assert!(good.malformed.is_none());
     assert_eq!(good.delta.changed.len(), 1);
 
     // A bad `changed` entry drops the delta but keeps the address.
-    let bad_changed = parse_call_result(Some(r#"{"address":"a","changed":[{"address":"a"}]}"#));
+    let bad_changed =
+        parse_language_interaction_result(Some(r#"{"address":"a","changed":[{"address":"a"}]}"#));
     assert!(bad_changed.malformed.is_some());
     assert_eq!(bad_changed.delta.address.as_deref(), Some("a"));
     assert!(bad_changed.delta.changed.is_empty());
 
     // A bad `address` is lost, and said so.
-    let bad_address = parse_call_result(Some(r#"{"address":42}"#));
+    let bad_address = parse_language_interaction_result(Some(r#"{"address":42}"#));
     assert!(bad_address.malformed.is_some());
     assert_eq!(bad_address.delta.address, None);
 
-    assert!(parse_call_result(Some("[1]")).malformed.is_some());
-    assert!(parse_call_result(Some("not json")).malformed.is_some());
+    assert!(parse_language_interaction_result(Some("[1]"))
+        .malformed
+        .is_some());
+    assert!(parse_language_interaction_result(Some("not json"))
+        .malformed
+        .is_some());
 }
 
 #[tokio::test]
@@ -413,16 +420,17 @@ async fn a_mixed_action_list_is_refused() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("mixes call and link actions"),
+        err.to_string()
+            .contains("mixes interaction and link actions"),
         "{err}"
     );
 }
 
 #[tokio::test]
-async fn a_call_target_is_not_parameter_substituted() {
+async fn an_interaction_target_is_not_parameter_substituted() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
-    // The call's own params are its `target` object; the caller's values
+    // The interaction's own params are its `target` object; the caller's values
     // merge over them and are never substituted inside the text.
     shape["properties"][2]["setter"][0]["target"] = json!("{\"title\":\"fixed\"}");
     let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
@@ -432,8 +440,8 @@ async fn a_call_target_is_not_parameter_substituted() {
         .await
         .unwrap();
 
-    let calls = calls(&lang).await;
-    let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
+    let served = interactions(&lang).await;
+    let updates: Vec<&Value> = served.iter().filter(|c| c["name"] == "update").collect();
     assert_eq!(updates.len(), 1);
     assert_eq!(
         updates[0]["params"],
@@ -448,12 +456,12 @@ async fn a_call_target_is_not_parameter_substituted() {
 /// merge first, the caller values last — so the caller wins regardless of
 /// which property's contribution lands last.
 #[tokio::test]
-async fn grouped_calls_merge_defaults_before_caller_values() {
+async fn grouped_interactions_merge_defaults_before_caller_values() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
     // `done`'s setter defaults `title`; `title`'s setter defaults `done`
     // and `tags`; `tags`' setter defaults `title`. Every setter shares the
-    // `update` interaction, so all three land in one call group.
+    // `update` interaction, so all three land in one interaction group.
     shape["properties"][2]["setter"][0]["target"] = json!("{\"title\":\"from-done-default\"}");
     shape["properties"][1]["setter"][0]["target"] =
         json!("{\"done\":\"from-title-default\",\"tags\":\"from-title-tags\"}");
@@ -486,33 +494,33 @@ async fn grouped_calls_merge_defaults_before_caller_values() {
     .await
     .unwrap();
 
-    let calls = calls(&lang).await;
-    let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
-    assert_eq!(updates.len(), 2, "one grouped update per write: {calls:?}");
+    let served = interactions(&lang).await;
+    let updates: Vec<&Value> = served.iter().filter(|c| c["name"] == "update").collect();
+    assert_eq!(updates.len(), 2, "one grouped update per write: {served:?}");
     assert_eq!(
         updates[0]["params"],
         json!({"title": "x", "done": true, "tags": "from-title-tags"}),
-        "a later property's default overwrote a caller value: {calls:?}"
+        "a later property's default overwrote a caller value: {served:?}"
     );
     assert_eq!(
         updates[1]["params"],
         json!({"title": "y", "tags": ["g"], "done": "from-title-default"}),
-        "caller values must win over every default, defaults over nothing: {calls:?}"
+        "caller values must win over every default, defaults over nothing: {served:?}"
     );
 }
 
 /// an adder/remover on a collection reached through an abstract
 /// class grouped each member under the same `(source, interaction)` key
-/// as `{own: member}`, so the call carried only the last member. The call
+/// as `{own: member}`, so the interaction carried only the last member. The interaction
 /// must carry the whole member list as the collection payload — one
 /// `update` with `{children: [..]}`, which is what the mount-test
-/// language's record merge can express (a per-member call would leave
+/// language's record merge can express (a per-member interaction would leave
 /// only the last member on the record).
 #[tokio::test]
-async fn an_abstract_collection_call_carries_every_member() {
+async fn an_abstract_collection_interaction_carries_every_member() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
-    // `children` gets call adder/remover sharing the `update` interaction.
+    // `children` gets interact adder/remover sharing the `update` interaction.
     let update = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = update.clone();
     shape["properties"][4]["remover"] = update;
@@ -565,9 +573,9 @@ async fn an_abstract_collection_call_carries_every_member() {
     .await
     .unwrap();
 
-    let log = calls(&lang).await;
+    let log = interactions(&lang).await;
     let updates: Vec<&Value> = log.iter().filter(|c| c["name"] == "update").collect();
-    assert_eq!(updates.len(), 3, "one call per member op: {log:?}");
+    assert_eq!(updates.len(), 3, "one interaction per member op: {log:?}");
     assert_eq!(
         updates[0]["params"],
         json!({"children": [format!("{lang}://k1"), format!("{lang}://k2")]}),
@@ -584,7 +592,7 @@ async fn an_abstract_collection_call_carries_every_member() {
         "a single member stays an array payload: {log:?}"
     );
 
-    // An empty member list calls nothing: there is nothing to add or
+    // An empty member list invokes nothing: there is nothing to add or
     // remove, as for link actions which write no commands for it.
     for action in ["adder", "remover"] {
         p.update_subject_raw(
@@ -597,8 +605,11 @@ async fn an_abstract_collection_call_carries_every_member() {
         .await
         .unwrap();
     }
-    let after = calls(&lang).await;
-    assert_eq!(after, log, "an empty member op made a call: {after:?}");
+    let after = interactions(&lang).await;
+    assert_eq!(
+        after, log,
+        "an empty member op made an interaction: {after:?}"
+    );
 }
 
 #[tokio::test]
@@ -606,7 +617,7 @@ async fn abstract_update_groups_by_concrete_name() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
     // `title` answers to the abstract `TextContent.text` through this
-    // alias; the call's params carry the concrete name, `title`.
+    // alias; the interaction's params carry the concrete name, `title`.
     shape["properties"][1]["alias"] = json!({"TextContent": "text"});
     let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
@@ -636,18 +647,18 @@ async fn abstract_update_groups_by_concrete_name() {
     .await
     .unwrap();
 
-    let calls = calls(&lang).await;
-    let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
-    assert_eq!(updates.len(), 1, "one grouped update: {calls:?}");
+    let served = interactions(&lang).await;
+    let updates: Vec<&Value> = served.iter().filter(|c| c["name"] == "update").collect();
+    assert_eq!(updates.len(), 1, "one grouped update: {served:?}");
     assert_eq!(updates[0]["params"], json!({"title": "z"}));
 }
 
 #[tokio::test]
-async fn an_abstract_call_adder_never_runs_the_link_resolver() {
+async fn an_abstract_interaction_adder_never_runs_the_link_resolver() {
     let lang = load_mount_test_language().await;
     let resolver = load_counting_resolve_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
-    // `children` gets call adder/remover, and a resolve language a link
+    // `children` gets interact adder/remover, and a resolve language a link
     // adder would create its members on.
     let update = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = update.clone();
@@ -674,7 +685,7 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     };
     let children = json!({"children": {"action": "adder", "value": [format!("{lang}://k1")]}});
 
-    // Denied: a request without expression:update may not make the call.
+    // Denied: a request without expression:update may not make the interaction.
     let err = with_interact_grant(
         false,
         p.update_subject_raw(
@@ -688,9 +699,13 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("expression:update"), "{err}");
-    assert_eq!(resolved().await, json!(0), "a denied call ran the resolver");
+    assert_eq!(
+        resolved().await,
+        json!(0),
+        "a denied interaction ran the resolver"
+    );
 
-    // Batched: the call is refused inside a caller batch.
+    // Batched: the interaction is refused inside a caller batch.
     let batch = p.create_batch().await;
     let err = p
         .update_subject_raw(
@@ -710,15 +725,19 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     assert_eq!(
         resolved().await,
         json!(0),
-        "a batched call ran the resolver"
+        "a batched interaction ran the resolver"
     );
 
-    // Allowed: the call runs, and still nothing is resolved.
+    // Allowed: the interaction runs, and still nothing is resolved.
     p.update_subject_raw(class("ad4m://Container"), base, children, None, &ctx)
         .await
         .unwrap();
-    assert_eq!(resolved().await, json!(0), "a call adder ran the resolver");
-    let log = calls(&lang).await;
+    assert_eq!(
+        resolved().await,
+        json!(0),
+        "an interact adder ran the resolver"
+    );
+    let log = interactions(&lang).await;
     let updates: Vec<&Value> = log.iter().filter(|c| c["name"] == "update").collect();
     assert_eq!(
         updates.len(),
@@ -732,10 +751,10 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     );
 }
 
-/// A create whose collection adder calls a language is refused before the
-/// subject exists when the caller may not make that call.
+/// A create whose collection adder interacts with a language is refused before the
+/// subject exists when the caller may not make that interaction.
 #[tokio::test]
-async fn a_refused_call_adder_on_create_leaves_no_subject() {
+async fn a_refused_interaction_adder_on_create_leaves_no_subject() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
     shape["constructor_actions"] = json!([{
@@ -749,7 +768,7 @@ async fn a_refused_call_adder_on_create_leaves_no_subject() {
     let child_name = shape["properties"][4]["name"].as_str().unwrap().to_string();
     let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
     let before = link_count(&p).await;
-    let before_calls = calls(&lang).await.len();
+    let before_interactions = interactions(&lang).await.len();
     let mut properties = Map::new();
     properties.insert("title".to_string(), json!("a"));
     properties.insert(child_name, json!([format!("{lang}://k1")]));
@@ -770,7 +789,7 @@ async fn a_refused_call_adder_on_create_leaves_no_subject() {
     let text = format!("{err:?}");
     assert!(
         text.contains("expression:update"),
-        "the refusal is the call admission, not a later error: {text}"
+        "the refusal is the interaction admission, not a later error: {text}"
     );
     assert_eq!(
         link_count(&p).await,
@@ -778,9 +797,9 @@ async fn a_refused_call_adder_on_create_leaves_no_subject() {
         "the refused create minted a subject"
     );
     assert_eq!(
-        calls(&lang).await.len(),
-        before_calls,
-        "the refused create called the language"
+        interactions(&lang).await.len(),
+        before_interactions,
+        "the refused create interacted with the language"
     );
 }
 
@@ -806,7 +825,7 @@ async fn a_create_address_with_whitespace_is_refused() {
 }
 
 #[tokio::test]
-async fn execute_commands_refuses_a_call_before_writing_anything() {
+async fn execute_commands_refuses_an_interaction_before_writing_anything() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let before = link_count(&p).await;
@@ -837,7 +856,7 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
     assert_eq!(
         link_count(&p).await,
         before,
-        "the addLink before the call was written"
+        "the addLink before the interaction was written"
     );
 
     let batch = p.create_batch().await;
@@ -854,14 +873,14 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
     assert!(err.to_string().contains("interaction command"), "{err}");
     p.commit_batch(batch, &ctx).await.unwrap();
     assert_eq!(link_count(&p).await, before, "the batch staged the addLink");
-    assert!(calls(&lang).await.is_empty(), "the call ran");
+    assert!(interactions(&lang).await.is_empty(), "the interaction ran");
 }
 
-/// Final review P1-1: a call knows the classes it writes for, so the
-/// mount engine can check that the call's language is held by a purpose
+/// Final review P1-1: an interaction knows the classes it writes for, so the
+/// mount engine can check that the interaction's language is held by a purpose
 /// that claims each of them.
 #[test]
-fn a_call_run_names_the_classes_it_writes_for() {
+fn a_language_interaction_run_names_the_classes_it_writes_for() {
     let command: Command = serde_json::from_value(json!({
         "action": "interact",
         "source": "lang://project",
@@ -869,15 +888,31 @@ fn a_call_run_names_the_classes_it_writes_for() {
         "target": "{}",
     }))
     .unwrap();
-    let run = PerspectiveInstance::call_run(&command, None, Map::new(), "Task.title").unwrap();
+    let run =
+        PerspectiveInstance::language_interaction_run(&command, None, Map::new(), "Task.title")
+            .unwrap();
     assert_eq!(run.classes, vec!["Task".to_string()]);
 
     let mut groups = BTreeMap::new();
-    PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Task.title").unwrap();
-    PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Note.body").unwrap();
-    let runs: Vec<interaction_commands::CallRun> = groups
+    PerspectiveInstance::group_language_interaction(
+        &mut groups,
+        &command,
+        None,
+        Map::new(),
+        "Task.title",
+    )
+    .unwrap();
+    PerspectiveInstance::group_language_interaction(
+        &mut groups,
+        &command,
+        None,
+        Map::new(),
+        "Note.body",
+    )
+    .unwrap();
+    let runs: Vec<interaction_commands::LanguageInteractionRun> = groups
         .into_values()
-        .map(interaction_commands::CallGroup::into_run)
+        .map(interaction_commands::LanguageInteractionGroup::into_run)
         .collect();
     assert_eq!(runs.len(), 1);
     assert_eq!(
@@ -886,20 +921,29 @@ fn a_call_run_names_the_classes_it_writes_for() {
     );
 }
 
-/// An identical call two classes make is one call that keeps both
+/// An identical interaction two classes make is one interaction that keeps both
 /// classes (the destructor dedup must ignore the class).
 #[test]
-fn an_identical_call_of_two_classes_is_one_call() {
+fn an_identical_interaction_of_two_classes_is_one_interaction() {
     let command: Command = serde_json::from_value(json!({
         "action": "interact", "source": "this", "predicate": "update", "target": "{}",
     }))
     .unwrap();
-    let mut a =
-        PerspectiveInstance::call_run(&command, Some("l://x"), Map::new(), "Task.destructor")
-            .unwrap();
-    let b = PerspectiveInstance::call_run(&command, Some("l://x"), Map::new(), "Note.destructor")
-        .unwrap();
-    assert!(a.same_call(&b));
+    let mut a = PerspectiveInstance::language_interaction_run(
+        &command,
+        Some("l://x"),
+        Map::new(),
+        "Task.destructor",
+    )
+    .unwrap();
+    let b = PerspectiveInstance::language_interaction_run(
+        &command,
+        Some("l://x"),
+        Map::new(),
+        "Note.destructor",
+    )
+    .unwrap();
+    assert!(a.same_interaction(&b));
     a.add_classes(&b);
     assert_eq!(a.classes, vec!["Note".to_string(), "Task".to_string()]);
 }
@@ -931,7 +975,10 @@ async fn a_call_on_a_language_no_purpose_holds_is_refused() {
         .to_string();
     assert!(error.contains(&lang), "{error}");
     assert!(error.contains("no purpose in force"), "{error}");
-    assert!(calls(&lang).await.is_empty(), "the language was called");
+    assert!(
+        interactions(&lang).await.is_empty(),
+        "the language was called"
+    );
 }
 
 /// Final review P1-1: a purpose holds the language but does not claim
@@ -962,7 +1009,10 @@ async fn a_call_for_a_class_its_purpose_does_not_claim_is_refused() {
         .to_string();
     assert!(error.contains("mounttest://MountThing"), "{error}");
     assert!(error.contains("does not claim"), "{error}");
-    assert!(calls(&lang).await.is_empty(), "the language was called");
+    assert!(
+        interactions(&lang).await.is_empty(),
+        "the language was called"
+    );
 }
 
 /// Lal (#1914, 12-04): one language may be held by two purposes. A call
@@ -998,7 +1048,7 @@ async fn a_call_is_allowed_when_any_purpose_holding_its_language_claims_the_clas
     .await
     .unwrap();
     assert!(
-        !calls(&lang).await.is_empty(),
+        !interactions(&lang).await.is_empty(),
         "the language was not called"
     );
 }

@@ -32,8 +32,8 @@
 //! caller's `perspective:READ` on the perspective too (`Guard::perspective` with
 //! `perspective_query_capability`, checked before anything is written).
 
-//! Shape calls execute as the writer after each op stages, except constructors whose ids
-//! are needed to stage. They execute outside link staging. Their
+//! Shape language interactions execute as the writer after each op stages, except
+//! constructors whose ids are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
 //! them; the write core's own batch only makes the graph writes atomic.
 
@@ -170,7 +170,7 @@ pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
         InstanceError::PartialEffects { minted_ids, cause } => (
             500,
             format!(
-                "Language effects happened or may have happened; this call is not safe to repeat. \
+                "Language effects happened or may have happened; the mutate is not safe to repeat. \
                  No staged graph writes were published. Minted ids: {}. Failure: {}",
                 minted_ids.join(", "),
                 serde_json::to_string(cause).unwrap_or_default()

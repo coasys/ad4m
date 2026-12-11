@@ -527,7 +527,7 @@ impl HandlerMap {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
-            // A interaction command in it runs an interaction, so it needs what
+            // An interaction command in it runs an interaction, so it needs what
             // `expression.interact` needs.
             Ok(()) => {
                 let did = ctx.session.acts_as_did();

@@ -87,31 +87,31 @@ export default function shaclRpcTests(testContext: TestContext) {
                 const interact = async (address: string, name: string, params = {}) =>
                     JSON.parse((await client.expression.interact(`${lang}://${address}`, { name, parametersStringified: JSON.stringify(params) }))!);
                 await interact("project", "reset");
-                await withPerspective("call-actions", async p => {
-                    const call = (source: string, predicate: string) => [{ action: "interact", source, predicate, target: "{}" }];
-                    // A call goes only to a language a purpose in force holds for the class:
+                await withPerspective("interaction-commands", async p => {
+                    const command = (source: string, predicate: string) => [{ action: "interact", source, predicate, target: "{}" }];
+                    // An interaction goes only to a language a purpose in force holds for the class:
                     // mount it, then pin the shape this test writes through.
                     await p.mount(lang);
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "mounttest://MountThing",
-                        constructor_actions: call(`${lang}://class/MountThing`, "create"),
-                        destructor_actions: call("this", "delete"),
+                        constructor_actions: command(`${lang}://class/MountThing`, "create"),
+                        destructor_actions: command("this", "delete"),
                         properties: [
                             { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
-                            { path: "mounttest://title", name: "title", writable: true, max_count: 1, setter: call("this", "update") },
+                            { path: "mounttest://title", name: "title", writable: true, max_count: 1, setter: command("this", "update") },
                             { path: "mounttest://tag", name: "tags", datatype: "xsd:string", collection: true, writable: true,
-                                setter: call("this", "update"), adder: call("this", "update"), remover: call("this", "update") },
+                                setter: command("this", "update"), adder: command("this", "update"), remover: command("this", "update") },
                         ],
                     } as any)]);
                     const { ids } = await p.mutate([{ op: "create", class: "mounttest://MountThing", id: "ignored://id", values: { title: "a" } }]);
                     expect(ids).to.deep.equal([`${lang}://t1`]);
-                    // Call delta application belongs to mounting; seed its mirror's flag here.
+                    // Interaction delta application belongs to mounting; seed its mirror's flag here.
                     await p.add({ source: ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
                     await p.mutate([{ op: "update", class: "mounttest://MountThing", id: ids[0], set: { title: "b" } }]);
                     await p.mutate([{ op: "delete", class: "mounttest://MountThing", id: ids[0] }]);
-                    const calls = await interact("project", "calls");
-                    expect(calls.map(c => c.name)).to.deep.equal(["create", "update", "delete"]);
-                    expect(calls[1]).to.deep.equal({ address: "t1", name: "update", params: { title: "b" } });
+                    const log = await interact("project", "calls");
+                    expect(log.map(c => c.name)).to.deep.equal(["create", "update", "delete"]);
+                    expect(log[1]).to.deep.equal({ address: "t1", name: "update", params: { title: "b" } });
                     const aliased = await p.mutate([
                         { op: "create", class: "MountThing", id: "test://temporary", values: { title: "c" } },
                         { op: "update", class: "MountThing", id: "test://temporary", set: { title: "d" } },
@@ -153,7 +153,7 @@ export default function shaclRpcTests(testContext: TestContext) {
 
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "mounttest://MountThing",
-                        constructor_actions: call(`${lang}://class/MountThing`, "create"),
+                        constructor_actions: command(`${lang}://class/MountThing`, "create"),
                         properties: [
                             { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
                             { path: "mounttest://child", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
@@ -215,7 +215,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
                     await p.discardBatch(batch);
 
-                    // The same abstract property reaches a call setter and a custom link resolver.
+                    // The same abstract property reaches an interact setter and a custom link resolver.
                     const other = JSON.parse(JSON.stringify(shape));
                     other.target_class = "test://Other";
                     other.properties[0].has_value = "test://Other";
@@ -231,7 +231,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
                     await p.discardBatch(abstractBatch);
                 });
-                await withPerspective("m1e-call-review", async p => {
+                await withPerspective("m1e-interaction-review", async p => {
                     const shape: any = {
                         target_class: "test://Card",
                         constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Card" }],

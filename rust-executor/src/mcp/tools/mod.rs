@@ -215,7 +215,7 @@ impl ServerHandler for Ad4mMcpHandler {
             // The link writes the tool makes count for its caller's agent
             // (`GET /metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
-            // A interaction command the tool makes needs `expression:update`, as on RPC.
+            // An interaction command the tool makes needs `expression:update`, as on RPC.
             Ok(this) => {
                 let session = this.session().await.ok();
                 let did = session.as_ref().and_then(|s| s.acts_as_did());
@@ -223,11 +223,11 @@ impl ServerHandler for Ad4mMcpHandler {
                     s.require(&crate::agent::capabilities::defs::EXPRESSION_UPDATE_CAPABILITY)
                         .is_ok()
                 });
-                let call = crate::perspectives::perspective_instance::with_interact_grant(
+                let work = crate::perspectives::perspective_instance::with_interact_grant(
                     may_interact,
                     this.dispatch_tool(request, context),
                 );
-                crate::metrics::as_caller(did.as_deref(), call).await
+                crate::metrics::as_caller(did.as_deref(), work).await
             }
             Err(refusal) => Ok(refusal),
         }

@@ -1981,7 +1981,7 @@ impl PerspectiveInstance {
     /// remote member's signed entry, a purpose per language a call source of
     /// `shape_json` names (not "this"), claiming the shape's target class.
     /// Nothing is read or mirrored: the shape stays as registered.
-    pub(crate) async fn hold_call_purposes(&self, shape_json: &str) {
+    pub(crate) async fn hold_interaction_purposes(&self, shape_json: &str) {
         let shape: Value = serde_json::from_str(shape_json).unwrap();
         let target = shape["target_class"].as_str().unwrap().to_string();
         let mut actions: Vec<&Value> = Vec::new();

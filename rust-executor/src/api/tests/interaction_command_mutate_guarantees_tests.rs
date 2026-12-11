@@ -18,18 +18,18 @@ async fn scalar_tags(stages: Vec<Value>) {
             .extend(stage.as_object().unwrap().clone());
         ops.push(op);
     }
-    let result = call("perspective.mutate", json!({"uuid":p.0,"ops":ops}))
+    let result = rpc("perspective.mutate", json!({"uuid":p.0,"ops":ops}))
         .await
         .unwrap();
     assert_eq!(result["ids"][0], format!("{lang}://t1"));
-    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+    let served = interact(&format!("{lang}://project"), "calls", json!({}))
         .await
         .unwrap();
-    for write in &calls.as_array().unwrap()[1..] {
+    for write in &served.as_array().unwrap()[1..] {
         assert_eq!(
             write["params"]["tags"],
             json!(["test://temporary"]),
-            "{calls}"
+            "{served}"
         );
     }
 }
@@ -83,8 +83,10 @@ async fn fixed_endpoint_does_not_make_required_membership_fresh() {
         )
         .await
         .unwrap();
-    perspective.hold_call_purposes(&shape.to_string()).await;
-    let result = call(
+    perspective
+        .hold_interaction_purposes(&shape.to_string())
+        .await;
+    let result = rpc(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[
             {"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]}},
@@ -92,13 +94,13 @@ async fn fixed_endpoint_does_not_make_required_membership_fresh() {
         ]}),
     )
     .await;
-    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+    let served = interact(&format!("{lang}://project"), "calls", json!({}))
         .await
         .unwrap();
     assert_eq!(
-        calls.as_array().unwrap().len(),
+        served.as_array().unwrap().len(),
         2,
-        "only the seeded create and first removal may run: {result:?}, {calls}"
+        "only the seeded create and first removal may run: {result:?}, {served}"
     );
     let error = result.unwrap_err();
     assert!(error.1.contains("not safe to repeat"), "{error:?}");
@@ -122,7 +124,7 @@ async fn alias_preflight_registers_the_first_hardwired_class() {
     }"#).await;
     let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
     assert!(perspective.get_shape("ad4m://FlowInstance").is_err());
-    let result = call("perspective.mutate", json!({"uuid":p.0,"ops":[
+    let result = rpc("perspective.mutate", json!({"uuid":p.0,"ops":[
         {"op":"create","class":"test://Ordinary","id":"test://ordinary"},
         {"op":"create","class":"ad4m://FlowInstance","id":"test://flow","values":{"flowUri":"test://definition","subject":"test://ordinary"}}
     ]})).await.unwrap();
@@ -163,7 +165,11 @@ async fn mcp_required_collection_cannot_lose_its_last_member() {
     )).await;
     let result: Value = serde_json::from_str(&result).unwrap();
     assert!(result["error"].is_string(), "{result}");
-    assert_eq!(call_count(&lang).await, 1, "the forbidden remover ran");
+    assert_eq!(
+        interaction_count(&lang).await,
+        1,
+        "the forbidden remover ran"
+    );
 }
 
 #[tokio::test]
@@ -172,7 +178,11 @@ async fn harness_required_collection_cannot_lose_its_last_member() {
     let result = tool_handler().call_tool_by_name("instance_remove_from_collection", json!({"perspective_id":p.0,"class_name":"MountThing","base_uri":id,"collection":"children","item_uri":"test://sole"})).await.unwrap();
     let result: Value = serde_json::from_str(&result).unwrap();
     assert!(result["error"].is_string(), "{result}");
-    assert_eq!(call_count(&lang).await, 1, "the forbidden remover ran");
+    assert_eq!(
+        interaction_count(&lang).await,
+        1,
+        "the forbidden remover ran"
+    );
 }
 
 async fn create_tool(harness: bool, args: Value) -> Value {
@@ -204,7 +214,7 @@ async fn parent_preflight(harness: bool) {
     let result = create_tool(harness, json!({"perspective_id":p.0,"class_name":"MountThing","properties":{"title":"child"},"parent":format!("{lang}://parent")})).await;
     assert!(result["error"].is_string(), "{result}");
     assert_eq!(
-        call_count(&lang).await,
+        interaction_count(&lang).await,
         0,
         "constructor must wait for parent preflight: {result}"
     );
