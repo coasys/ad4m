@@ -271,6 +271,23 @@
         "seq": 3,
         "subject": "coasys:room-key"
       }
+    },
+    {
+      "domain": "coasys:sfu-join:v1",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "1ceba4fecaab73b2d1413982eb014d927a55574740f544c7e924fe07319d67317a46590010a62a18bc503241d3630b5256c2badff29ccbc2f81b616da49f6104",
+      "signingBytes": "{\"domain\":\"coasys:sfu-join:v1\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:sfu-join:v1\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:sfu-join:v1"
+      }
     }
   ],
   "description": "The domain-field scheme: Ed25519 over JCS(value + {\"domain\": d}). A signature verifies only under its own domain; labels and coasys:kel are refused.",
@@ -358,6 +375,11 @@
     {
       "name": "coasys:room-key",
       "owner": "server link language",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:sfu-join:v1",
+      "owner": "SFU",
       "scheme": "domain-field"
     }
   ],
