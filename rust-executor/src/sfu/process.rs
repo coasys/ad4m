@@ -693,8 +693,11 @@ mod tests {
             participant_id: pid.into(),
         };
         let (lost_session, kept_session) = (session_of(&a, "P1"), session_of(&b, "P2"));
-        sessions.place(lost_session.clone(), LOCAL_AUDIENCE, Some(signer_of(&a)));
-        sessions.place(kept_session.clone(), LOCAL_AUDIENCE, Some(signer_of(&b)));
+        let instance = crate::sfu::link::scoped_instance(LOCAL_AUDIENCE, "i1");
+        for (session, agent) in [(&lost_session, &a), (&kept_session, &b)] {
+            let signer = Some(signer_of(agent));
+            sessions.place(session.clone(), LOCAL_AUDIENCE, &instance, signer);
+        }
         let (process, ()) = tokio::join!(
             async {
                 start(

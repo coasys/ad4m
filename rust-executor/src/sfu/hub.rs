@@ -11,7 +11,9 @@
 //!   ([`super::statement`]), for this service's audience. The session's
 //!   agent is the agent of the statement;
 //! - a request about a session (leave, answer, ICE, quality, data, ICE
-//!   restart) comes from the connection that owns the session. A resume
+//!   restart) comes from the connection that owns the session. The executor
+//!   that runs the service may also act on a session that nobody owns; a
+//!   network connection may not, and its leave of one does nothing. A resume
 //!   from another connection, with a statement of the session's agent,
 //!   moves the session to that connection once the service lists it. Until
 //!   then the events for it wait, and a resume that fails leaves it where
@@ -211,7 +213,7 @@ pub(super) fn event_session(event: &SfuEvent) -> Option<&str> {
 }
 
 /// The room instance an event names.
-fn event_instance(event: &SfuEvent) -> Option<&str> {
+pub(super) fn event_instance(event: &SfuEvent) -> Option<&str> {
     match event {
         SfuEvent::Data { message, .. } => Some(&message.room_instance),
         SfuEvent::Roster { roster, .. } => Some(&roster.room_instance),
@@ -473,11 +475,17 @@ impl SfuHub {
             .find_map(|(id, conn)| conn.sessions.get(pid).map(|owned| (*id, owned.clone())))
     }
 
-    /// Refuse a request about session `pid` that another connection owns.
+    /// Refuse a request about session `pid` from a connection that does not
+    /// own it. The executor that runs the service ([`LOCAL_CONN`]) may also
+    /// act on a session that nobody owns; a network connection may not, so
+    /// that it cannot reach a session that is ending.
     fn check_owner(&self, conn: ConnId, pid: &str) -> Result<(), SfuError> {
         match self.owner(pid) {
             Some((owner, _)) if owner != conn => Err(SfuError::Forbidden(format!(
                 "Session {pid} belongs to another connection"
+            ))),
+            None if conn != LOCAL_CONN => Err(SfuError::Forbidden(format!(
+                "Session {pid} does not belong to this connection"
             ))),
             _ => Ok(()),
         }
@@ -609,6 +617,14 @@ impl SfuHub {
             // request acts on.
             _ => {
                 if let Some(session) = request.session() {
+                    // A leave of a session that nobody owns has nothing
+                    // to end: the session left, or the hub leaves it now.
+                    if remote
+                        && matches!(request, SfuRequest::Leave(_))
+                        && self.owner(&session.participant_id).is_none()
+                    {
+                        return Ok(SfuReply::Done(false));
+                    }
                     self.check_owner(conn, &session.participant_id)?;
                 }
                 self.service.handle(request, authorised).await

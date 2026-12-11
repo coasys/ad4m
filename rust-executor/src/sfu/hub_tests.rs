@@ -193,6 +193,62 @@ async fn a_request_about_another_connections_session_is_refused() {
     assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
 }
 
+/// A session that no connection owns is no network connection's to act on:
+/// the hub drops a lost connection's route before the service has left the
+/// session. A mutation is refused and a leave answers that it left nothing,
+/// neither reaching the service.
+#[tokio::test]
+async fn a_network_connection_cannot_act_on_a_session_nobody_owns() {
+    let (hub, mut local) = hub(RESUME_WINDOW).await;
+    let (two, _on_two) = connect(&hub);
+    let (alice, bob) = (agent(), agent());
+    // Alice's session is in the service and in no route, as in that gap.
+    let join_alice = signed_join(&alice, &room("ownerless"), "a-1", AUDIENCE);
+    let a = session_of(hub.service().handle(join_alice, open()).await.unwrap());
+    let b = join(&hub, LOCAL_CONN, &bob, "ownerless", "b-1").await;
+    drain(&mut local);
+    let of_alice = || session(&alice, "ownerless", &a);
+
+    for request in [
+        SfuRequest::RestartIce(of_alice()),
+        SfuRequest::AnswerServerOffer(SfuAnswerOffer {
+            session: of_alice(),
+            offer_id: "offer".into(),
+            sdp_answer: "{}".into(),
+        }),
+        SfuRequest::AddIceCandidate(SfuIceCandidate {
+            session: of_alice(),
+            candidate: "candidate".into(),
+        }),
+        SfuRequest::SetQualityPreference(SfuQualityPreference {
+            session: of_alice(),
+            preference: "low".into(),
+        }),
+        SfuRequest::SendData(SfuSendData {
+            session: of_alice(),
+            channel_label: "chat".into(),
+            data: vec![1],
+            binary: true,
+        }),
+    ] {
+        let refused = hub.handle(two, request, open()).await.unwrap_err();
+        assert!(matches!(refused, SfuError::Forbidden(_)), "{refused:?}");
+    }
+    let left = hub
+        .handle(two, SfuRequest::Leave(of_alice()), open())
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(false)), "{left:?}");
+
+    // The executor that runs the service may, and finds the session there.
+    let left = hub
+        .handle(LOCAL_CONN, SfuRequest::Leave(of_alice()), open())
+        .await
+        .unwrap();
+    assert!(matches!(left, SfuReply::Done(true)), "{left:?}");
+    assert_eq!(hub.owned_by(LOCAL_CONN), vec![b]);
+}
+
 /// Another spelling of a session's id is no session: the owner check goes by
 /// the id's text, so the service must not read two texts as one session.
 #[tokio::test]

@@ -8,7 +8,10 @@
 //! - each [`SfuEvent`] of the service comes back as a [`FromService::Event`],
 //!   in order with the replies, and goes to the executor's event sink for the
 //!   agents that the executor admitted on this service
-//!   ([`super::client::SfuSessions::admitted`]).
+//!   ([`super::client::SfuSessions::admitted`]);
+//! - each room instance of a reply or an event is the service's own name for
+//!   a room. The executor binds it to the service ([`scoped_instance`]), so
+//!   that no service can name a room of another.
 //!
 //! [`SfuLink`] is the executor's end. It opens its stream through an
 //! [`Opener`]: the child process spawns a child and frames lines on its
@@ -26,7 +29,9 @@
 //! sessions of a connection that does not come back in its resume window)
 //! is lost: the link sends its agent the room's roster without it. The SDK
 //! sees that its session is not listed, asks `sfu.callResume`, gets
-//! `listed: false`, and rebuilds or ends the call.
+//! `listed: false`, and rebuilds or ends the call. A stream whose resume
+//! pass fails is retired: it is closed, and no event of it is published
+//! after that.
 //!
 //! The service side of the same messages is [`serve_message`].
 
@@ -38,6 +43,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::client::SfuSessions;
@@ -203,6 +209,18 @@ pub(crate) fn serve_message(hub: &Arc<SfuHub>, conn: ConnId, message: &[u8], out
 
 // ── The executor's side ────────────────────────────────────────────────────
 
+/// The room instance `instance` of `service`, as this executor names it to
+/// its clients. A service picks its own instance names, and a client takes a
+/// roster or data by the instance of its session, so the name is bound to
+/// the service that gave it.
+pub(crate) fn scoped_instance(service: &str, instance: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(service.as_bytes());
+    hash.update([0]);
+    hash.update(instance.as_bytes());
+    hex::encode(&hash.finalize()[..16])
+}
+
 /// One open stream to a service, as channels. Dropping `to_service` closes
 /// the stream; `from_service` ends when the stream ends.
 pub(crate) struct SfuStream {
@@ -232,7 +250,10 @@ struct Open {
     waiting: StdMutex<Option<Waiters>>,
     since: Instant,
     /// Notified when the link gives the stream up ([`Open::retire`]).
-    retired: Notify,
+    give_up: Notify,
+    /// Set by [`Open::retire`]. The reader holds the lock while it publishes
+    /// an event.
+    retired: StdMutex<bool>,
 }
 
 impl Open {
@@ -288,10 +309,12 @@ impl Open {
         self.waiting.lock().expect("waiting poisoned").take();
     }
 
-    /// Give the stream up: end it and read no more of it.
+    /// Give the stream up: end it and read no more of it. No event of the
+    /// stream is published once this returns.
     fn retire(&self) {
         self.end();
-        self.retired.notify_one();
+        *self.retired.lock().expect("retired poisoned") = true;
+        self.give_up.notify_one();
     }
 }
 
@@ -433,7 +456,20 @@ impl SfuLink {
     pub async fn request(self: &Arc<Self>, request: SfuRequest) -> SfuResult {
         let open = self.connect().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        open.request(id, request, &self.service).await
+        let mut reply = open.request(id, request, &self.service).await?;
+        match &mut reply {
+            SfuReply::Session(joined) => {
+                let instance = &mut joined.session.room_instance;
+                *instance = scoped_instance(&self.service, instance);
+            }
+            SfuReply::Resume(resumed) => {
+                if let Some(instance) = &mut resumed.room_instance {
+                    *instance = scoped_instance(&self.service, instance);
+                }
+            }
+            _ => {}
+        }
+        Ok(reply)
     }
 
     /// Open the link now. Fails as a request would.
@@ -477,7 +513,8 @@ impl SfuLink {
             to_service: StdMutex::new(Some(to_service)),
             waiting: StdMutex::new(Some(HashMap::new())),
             since: Instant::now(),
-            retired: Notify::new(),
+            give_up: Notify::new(),
+            retired: StdMutex::new(false),
         });
         let (reader, link) = (open.clone(), Arc::downgrade(self));
         tokio::spawn(async move {
@@ -485,7 +522,7 @@ impl SfuLink {
                 let message = tokio::select! {
                     biased;
                     // A retired stream is not lost: the link replaces it.
-                    _ = reader.retired.notified() => return,
+                    _ = reader.give_up.notified() => return,
                     message = from_service.recv() => message,
                 };
                 let Some(message) = message else {
@@ -512,7 +549,24 @@ impl SfuLink {
                     let _ = waiter.send(result);
                 }
             }
-            FromService::Event { event } => {
+            FromService::Event { mut event } => {
+                // The reader may take an event just before the stream is
+                // retired.
+                let retired = open.retired.lock().expect("retired poisoned");
+                if *retired {
+                    return;
+                }
+                match &mut event {
+                    SfuEvent::Data { message, .. } => {
+                        message.room_instance =
+                            scoped_instance(&self.service, &message.room_instance);
+                    }
+                    SfuEvent::Roster { roster, .. } => {
+                        roster.room_instance =
+                            scoped_instance(&self.service, &roster.room_instance);
+                    }
+                    _ => {}
+                }
                 let Some(event) = self.sessions.admitted(&self.service, &event) else {
                     debug!(
                         "SFU: dropped an event of the SFU service {}: it names no agent admitted there",
@@ -659,7 +713,7 @@ impl SfuLink {
             "SFU: session {} is no longer on the SFU service {}",
             session.participant_id, self.service
         );
-        self.sessions.unplace(session);
+        self.sessions.unplace(&self.service, session);
         let roster = self
             .rosters
             .lock()
@@ -733,5 +787,56 @@ mod tests {
         assert!(why.contains("could not read"), "{why}");
         assert!(!why.contains("a-room-key"), "{why}");
         hub.service().shutdown().await;
+    }
+
+    /// The reader may take an event just before the link gives its stream up
+    /// and handle it after: nothing of a retired stream is published.
+    #[tokio::test]
+    async fn an_event_in_flight_when_its_stream_is_retired_is_not_published() {
+        let (sink, mut events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let room = SfuRoomRef {
+            neighbourhood_url: "neighbourhood://link".into(),
+            room_name: "retired".into(),
+        };
+        let session = SfuSessionRef {
+            room: room.clone(),
+            agent_did: "did:agent".into(),
+            participant_id: "p1".into(),
+        };
+        sessions.place(session.clone(), "ws://service", "i1", None);
+        let open: Opener = Arc::new(|| {
+            Box::pin(async {
+                let (to_service, _) = mpsc::unbounded_channel();
+                let (_, from_service) = mpsc::unbounded_channel();
+                Ok(SfuStream {
+                    to_service,
+                    from_service,
+                })
+            })
+        });
+        let backoff = Backoff {
+            first: Duration::from_secs(60),
+            max: Duration::from_secs(60),
+        };
+        let link = SfuLink::new("ws://service", open, sink, sessions.clone(), false, backoff);
+        let stream = link.start_stream().await.unwrap();
+        let replaced = || FromService::Event {
+            event: SfuEvent::SessionReplaced(crate::sfu::types::SfuSessionReplaced {
+                target_did: session.agent_did.clone(),
+                neighbourhood_url: room.neighbourhood_url.clone(),
+                room_name: room.room_name.clone(),
+                participant_id: session.participant_id.clone(),
+            }),
+        };
+
+        stream.retire();
+        link.receive(&stream, replaced());
+
+        assert!(events.try_recv().is_err(), "a retired stream's event");
+        assert!(
+            sessions.service_of(&session).is_some(),
+            "a retired stream ended a session"
+        );
     }
 }
