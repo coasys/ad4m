@@ -38,9 +38,10 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// (`reset_data_folder`, which refuses while an executor runs on it, on a
 /// dangerous or non-UTF-8 canonical target, or while it holds no evidence of
 /// being the executor's own — and `init --reset` refuses a `session_file`
-/// resolving inside the folder: the login cleanup after the wipe removes the
-/// session it names, and the `executor.lock` the reset then holds must stay,
-/// so a spelling the volume folds onto it is refused with it):
+/// that names no file or resolves inside the folder: the login cleanup after
+/// the wipe removes the session it names, and the `executor.lock` the reset
+/// then holds must stay, so a spelling the volume folds onto it is refused
+/// with it):
 /// the operator record dies with it, so nothing is checked or refused before
 /// `init`, and the operator is recorded on the fresh database. Everything the
 /// wipe could destroy is validated or read first: the operator must be a
@@ -57,7 +58,9 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// after it succeeds. The session's parent is resolved before the wipe
 /// (`unyt::session_path_before_wipe`): a directory the spelling went through
 /// may not survive it — a symlinked `session-dir` inside the folder pointing
-/// outside — and the file the session really names is still removed then.
+/// outside — and the file the session really names is still removed then. A
+/// `session_file` that names no file — a trailing separator or a `.`/`..`
+/// final component — is refused rather than normalized.
 /// The folder's lock stays held through all of it — `reset_data_folder`'s
 /// guard — so no `run` can come up on a half-initialized folder.
 /// Without `--reset`, on a data folder `init` made before (it holds the seed),
@@ -119,7 +122,7 @@ pub fn init_with_operator(
         // the rest — and the original spelling then resolves to nothing while
         // the session it really names lives on. `on_reset` gets the stable
         // path so the session and its proof caches are still removed.
-        let session_file = crate::unyt::session_path_before_wipe(session_file);
+        let session_file = crate::unyt::session_path_before_wipe(session_file)?;
         let (guard, canonical) = rust_executor::init::reset_data_folder(&dir)?;
         // Past the wipe the canonical target it ran on is the only spelling
         // used: the original one may now resolve through an entry the wipe
@@ -1439,6 +1442,56 @@ mod tests {
                 "{session:?}: nothing was wiped"
             );
             assert!(dir.join("executor.lock").exists(), "{session:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `init --reset` refuses a session path that is no file spelling —
+    /// a trailing separator, a final `.` or `..`, or no final component at
+    /// all — before the wipe: `file_name` would fold each onto a name the
+    /// operator never gave. The sessions point outside the folder so the
+    /// inside-the-folder refusal does not answer first.
+    #[test]
+    fn init_with_reset_refuses_a_session_that_names_no_file() {
+        let dir =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-noname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
+        let outside = dir.with_file_name("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for session in [
+            // A trailing separator: `file_name` reads the directory's name.
+            PathBuf::from(format!("{}/", outside.display())),
+            PathBuf::from(format!("{}/missing/", outside.display())),
+            // A final `.` or `..`: `file_name` folds it away.
+            outside.join("."),
+            outside.join(".."),
+            PathBuf::from("."),
+            // No final component at all.
+            PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
+            PathBuf::new(),
+        ] {
+            let err = init_with_operator(
+                Some(dir.to_str().unwrap().to_string()),
+                None,
+                None,
+                true,
+                &session,
+                |_, _| panic!("init must not run"),
+                |_, _| panic!("the login state must not be touched"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("AD4M_HOSTING_SESSION"), "{session:?}: {err}");
+            assert!(
+                dir.join("ad4m_db.sqlite").exists(),
+                "{session:?}: nothing was wiped"
+            );
+            assert!(
+                !dir.join("executor.lock").exists(),
+                "{session:?}: refused before the lock was taken"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

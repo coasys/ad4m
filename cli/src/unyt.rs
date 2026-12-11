@@ -230,17 +230,44 @@ pub(crate) fn session_in_reset_target(
 /// nothing, so the session and the provision caches it really names would
 /// survive. The selected filename is kept, never resolved through, and a
 /// parent that cannot be resolved keeps the given spelling.
-pub(crate) fn session_path_before_wipe(session_file: &Path) -> PathBuf {
-    let Some(name) = session_file.file_name() else {
-        return session_file.to_path_buf();
-    };
+///
+/// A `session_file` that names no file is refused, never normalized: a
+/// trailing separator (`file_name` folds it onto the directory's own name —
+/// a file the operator never meant) or a final component that is `.` or
+/// `..`, which `file_name` folds away entirely, or no final component at
+/// all (the filesystem root).
+pub(crate) fn session_path_before_wipe(session_file: &Path) -> Result<PathBuf> {
+    // `file_name` and the components see past a trailing separator and fold
+    // `.`/`..` into what came before, so the spelled final segment is
+    // checked on the raw bytes before either of them.
+    let bytes = session_file.as_os_str().as_encoded_bytes();
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if bytes.last().is_some_and(|&b| is_sep(b)) {
+        bail!(
+            "AD4M_HOSTING_SESSION names {}: it ends in a separator — point it \
+             at the session file, not a directory",
+            session_file.display()
+        );
+    }
+    let tail = bytes
+        .iter()
+        .rposition(|&b| is_sep(b))
+        .map_or(bytes, |i| &bytes[i + 1..]);
+    if matches!(tail, b"." | b"..") || session_file.file_name().is_none() {
+        bail!(
+            "AD4M_HOSTING_SESSION names {}: its final component is not a file \
+             name — point it at the session file",
+            session_file.display()
+        );
+    }
+    let name = session_file.file_name().expect("the check above passed");
     let parent = session_file
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    rust_executor::init::canonical_through_existing(parent)
+    Ok(rust_executor::init::canonical_through_existing(parent)
         .map(|parent| parent.join(name))
-        .unwrap_or_else(|_| session_file.to_path_buf())
+        .unwrap_or_else(|_| session_file.to_path_buf()))
 }
 
 /// Removes the saved session at `session_file` and every provision cache beside
