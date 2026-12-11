@@ -48,8 +48,11 @@ import type {
  *  manager calls.  NeighbourhoodClient satisfies this directly —
  *  pass the client through without an adapter. */
 export interface SfuNeighbourhoodApi {
-    /** The call config (`sfu.getConfig`); the manager reads its ICE servers. */
+    /** The call config (`sfu.getConfig`); a session reads its policy. */
     sfuGetConfig(neighbourhoodUrl: string): Promise<SfuConfig>
+    /** The executor's ICE servers (`sfu.getIceServers`), which a call reads
+     *  without waiting for its SFU service. */
+    sfuGetIceServers(neighbourhoodUrl: string): Promise<RTCIceServer[]>
     /** Without `target`, the room on this executor's SFU service; with it, the target's room. */
     sfuCallJoin(
         neighbourhoodUrl: string,
@@ -231,9 +234,9 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
     { urls: "stun:stun.l.google.com:19302" },
 ]
 
-/** A call config's ICE servers; public STUN when it has none. */
-function iceServersOf(config?: SfuConfig): RTCIceServer[] {
-    return config?.iceServers?.length ? config.iceServers : DEFAULT_ICE_SERVERS
+/** `servers`, or public STUN when there are none. */
+function iceServersOr(servers?: RTCIceServer[]): RTCIceServer[] {
+    return servers?.length ? servers : DEFAULT_ICE_SERVERS
 }
 
 /**
@@ -383,7 +386,7 @@ export class SfuManager {
     private sessionKey: string = randomId()
     private state: SfuCallState
     private callbacks: Map<SfuEvent, SfuEventCallback[]> = new Map()
-    /** The ICE servers of the newest config read: see `refreshIceServers`. */
+    /** The ICE servers of the newest read: see `refreshIceServers`. */
     private iceServers: RTCIceServer[]
     /** How long a connection waits for the executor's ICE servers before it goes on with those it has. */
     private static readonly ICE_SERVERS_TIMEOUT_MS = 5_000
@@ -513,7 +516,7 @@ export class SfuManager {
         }
 
         // Used only while no read of the executor's has answered.
-        this.iceServers = iceServersOf(sfuConfig)
+        this.iceServers = iceServersOr(sfuConfig?.iceServers)
     }
 
     /**
@@ -526,7 +529,7 @@ export class SfuManager {
      */
     private refreshIceServers(): Promise<void> {
         return this.timeBoxed(async () => {
-            this.iceServers = iceServersOf(await this.neighbourhood.sfuGetConfig(this.neighbourhoodUrl))
+            this.iceServers = iceServersOr(await this.neighbourhood.sfuGetIceServers(this.neighbourhoodUrl))
         }, SfuManager.ICE_SERVERS_TIMEOUT_MS)
     }
 

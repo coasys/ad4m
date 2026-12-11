@@ -676,6 +676,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1", "channelLabel": "c", "data": "d" }),
     ),
     ("sfu.getConfig", sfu_neighbourhood),
+    ("sfu.getIceServers", sfu_neighbourhood),
     ("sfu.sfuPeerForNeighbourhood", sfu_neighbourhood),
     ("sfu.sfuPeersForNeighbourhood", sfu_neighbourhood),
     (

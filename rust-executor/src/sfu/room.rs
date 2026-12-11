@@ -9,7 +9,7 @@
 //! agent on another device is another participant; a join from the same
 //! device (another browser tab) replaces the earlier session.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -355,6 +355,22 @@ pub struct RoomManager {
     /// sequence, so a revision never looks older than one a client applied.
     /// A map keyed by room id grew without bound as names came and went.
     roster_revision: u64,
+    /// The instances [`Self::stop`] ended, oldest first: the last
+    /// [`STOPPED_KEPT`].
+    stopped: VecDeque<String>,
+}
+
+/// How many stopped instances [`RoomManager::was_stopped`] remembers: a join
+/// asks about its own right after the service answered it.
+const STOPPED_KEPT: usize = 1024;
+
+/// A room that [`RoomManager::stop`] ended.
+pub struct StoppedRoom {
+    /// [`SfuRoom::public_instance`].
+    pub instance: String,
+    pub sessions: Vec<ParticipantId>,
+    /// The agents of the sessions, each once.
+    pub agents: BTreeSet<String>,
 }
 
 impl RoomManager {
@@ -362,6 +378,7 @@ impl RoomManager {
         Self {
             rooms: HashMap::new(),
             roster_revision: 0,
+            stopped: VecDeque::new(),
         }
     }
 
@@ -395,6 +412,30 @@ impl RoomManager {
             Some(room) => Ok(room.participants.keys().cloned().collect()),
             None => Err(RoomError::NotFound),
         }
+    }
+
+    /// Destroy a room whose sessions did not leave it themselves, and
+    /// remember that this instance was stopped.
+    pub fn stop(&mut self, id: &RoomId) -> Result<StoppedRoom, RoomError> {
+        let room = self.rooms.get(id).ok_or(RoomError::NotFound)?;
+        let instance = room.public_instance.clone();
+        let agents = room.sessions().into_iter().map(|s| s.agent_did).collect();
+        let sessions = self.destroy_room(id)?;
+        if self.stopped.len() >= STOPPED_KEPT {
+            self.stopped.pop_front();
+        }
+        self.stopped.push_back(instance.clone());
+        Ok(StoppedRoom {
+            instance,
+            sessions,
+            agents,
+        })
+    }
+
+    /// Whether [`Self::stop`] ended the room `instance`. A join that a stop
+    /// overtook has no session.
+    pub fn was_stopped(&self, instance: &str) -> bool {
+        self.stopped.iter().any(|stopped| stopped == instance)
     }
 
     /// Get a room by ID.

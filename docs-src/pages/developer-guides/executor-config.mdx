@@ -153,8 +153,8 @@ startup only: after the public IP changes, restart the executor.
 
 **`sfu_ice_servers`** are the STUN and TURN servers callers use, in calls
 through the SFU and in mesh calls. A TURN server is the relay a caller falls
-back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
-list to the members of a neighbourhood, and the SDK takes a call's ICE servers
+back to when it cannot send UDP to the other end. `sfu.getConfig` and
+`sfu.getIceServers` return the list to the members of a neighbourhood, and the SDK takes a call's ICE servers
 from there only: no neighbourhood or app sets them. The list replaces the
 SDK's public STUN, so include a STUN server if callers need one. The executor
 does not use the list for its own media. A relay entry takes one of two forms:
@@ -173,7 +173,7 @@ start, and so does a URL that holds a user name and password
 ```
 
 **With `secret`** (the TURN REST API scheme, which coturn calls
-`use-auth-secret`), each `sfu.getConfig` returns the entry's `urls` with a pair
+`use-auth-secret`), each of these reads returns the entry's `urls` with a pair
 minted for the calling member:
 
 ```text
@@ -184,7 +184,7 @@ credential = base64(HMAC-SHA1(secret, username))
 The pair is valid for 24 hours. The relay checks the expiry when a connection to
 it first authenticates, so a call that is already relayed keeps running past it;
 a new allocation (a join, an ICE restart, a rebuilt connection) needs an
-unexpired pair. A call through the SFU reads `sfu.getConfig` again before each
+unexpired pair. A call through the SFU reads `sfu.getIceServers` again before each
 new connection (a join or a rebuild); an ICE restart that cannot allocate ends
 in a rebuild, which reads it. A mesh session keeps the `sfuConfig` it was created with, so an
 app that holds one for longer than that reads the config again and creates a new

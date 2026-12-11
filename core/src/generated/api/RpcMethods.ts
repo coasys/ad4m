@@ -82,6 +82,7 @@ import type { HostRate } from "./HostRate";
 import type { HostingInfoResult } from "./HostingInfoResult";
 import type { HostingRequestPaymentResult } from "./HostingRequestPaymentResult";
 import type { HostingWalletResult } from "./HostingWalletResult";
+import type { IceServer } from "./IceServer";
 import type { IdentityLog } from "./IdentityLog";
 import type { IdentityStatus } from "./IdentityStatus";
 import type { ImportAgentRequest } from "./ImportAgentRequest";
@@ -509,6 +510,7 @@ export interface RpcMethods {
   "sfu.cascadeStatus": { params: Record<string, never>; result: SfuCascadeStatus };
   "sfu.ensureMembership": { params: SfuEnsureMembershipParams; result: boolean };
   "sfu.getConfig": { params: SfuNeighbourhoodParams; result: SfuConfig };
+  "sfu.getIceServers": { params: SfuNeighbourhoodParams; result: Array<IceServer> };
   "sfu.listRooms": { params: Record<string, never>; result: Array<SfuRoomInfo> };
   "sfu.qualityPreferences": { params: Record<string, never>; result: Array<SfuParticipantQualityPreference> };
   "sfu.sendData": { params: SfuSendDataParams; result: boolean };
@@ -631,6 +633,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.verifySignature",
   "sfu.cascadeStatus",
   "sfu.getConfig",
+  "sfu.getIceServers",
   "sfu.listRooms",
   "sfu.qualityPreferences",
   "sfu.sfuPeerForNeighbourhood",

@@ -5,7 +5,7 @@
 //! now routed through the per-domain handler pattern.
 //!
 //! Two gates, in this order:
-//! - a capability, in each method's guard: reads (`getConfig`, `listRooms`, `sfuPeer*`, `status`,
+//! - a capability, in each method's guard: reads (`getConfig`, `getIceServers`, `listRooms`, `sfuPeer*`, `status`,
 //!   `cascadeStatus`, `qualityPreferences`) need
 //!   `NEIGHBOURHOOD_READ`, writes
 //!   (`startRoom`, `stopRoom`, `setConfig`, `call*`, `addIceCandidate`,
@@ -47,8 +47,8 @@ use crate::sfu::contract::{
 };
 use crate::sfu::statement::agent_signer;
 use crate::sfu::{
-    get_sfu_client, CallSessionInfo, SfuAnswerResult, SfuCaller, SfuClient, SfuConfig, SfuError,
-    SfuRefusalData, SfuReply, SfuRequest, SfuResumeResult, SfuRoomInfo, SfuRoomTarget,
+    get_sfu_client, CallSessionInfo, IceServer, SfuAnswerResult, SfuCaller, SfuClient, SfuConfig,
+    SfuError, SfuRefusalData, SfuReply, SfuRequest, SfuResumeResult, SfuRoomInfo, SfuRoomTarget,
 };
 use crate::types::RequestContext;
 
@@ -349,6 +349,14 @@ async fn get_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     Ok(serde_json::to_value(cfg)?)
 }
 
+/// The ICE part of `sfu.getConfig` alone, which does not wait for the SFU
+/// service.
+async fn get_ice_servers(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: SfuNeighbourhoodParams = parse(params)?;
+    let did = member_did(&ctx, &p.neighbourhood_url)?;
+    Ok(serde_json::to_value(client()?.ice_servers(&did))?)
+}
+
 async fn set_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: SfuSetConfigParams = parse(params)?;
     // The config is a link every member's node reads, and they read only
@@ -646,6 +654,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<SfuResumeParams, SfuResumeResult>("sfu.callResume", call_resume)
         .guard(update());
     map.method::<SfuNeighbourhoodParams, SfuConfig>("sfu.getConfig", get_config)
+        .read()
+        .guard(read());
+    map.method::<SfuNeighbourhoodParams, Vec<IceServer>>("sfu.getIceServers", get_ice_servers)
         .read()
         .guard(read());
     map.method::<SfuSetConfigParams, bool>("sfu.setConfig", set_config)
@@ -1064,6 +1075,7 @@ mod tests {
             [
                 "sfu.cascadeStatus",
                 "sfu.getConfig",
+                "sfu.getIceServers",
                 "sfu.listRooms",
                 "sfu.qualityPreferences",
                 "sfu.sfuPeerForNeighbourhood",

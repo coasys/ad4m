@@ -44,8 +44,11 @@
 //! every session of the old connection. A resume and the start of that
 //! leave are one transition at a time ([`SfuHub::transitions`]): a resume
 //! that comes first keeps the session, and one that comes after does not
-//! find it, also while the leave is under way. A session that ends while
-//! the service answers its resume stays ended.
+//! find it, also while the leave is under way. A leave that is slow
+//! ([`LEAVE_DEADLINE`]) does not delay the next one. A session that ends
+//! while the service answers its resume stays ended.
+//!
+//! A join that a stop of its room overtook fails and owns no session.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -75,6 +78,14 @@ pub const RESUME_WINDOW: Duration = Duration::from_secs(120);
 /// The most events the hub holds for one lost connection. The oldest go
 /// first.
 pub const HELD_EVENTS_MAX: usize = 1024;
+
+/// How long the end of a lost connection waits for one leave before it goes
+/// on to the next session. Short in tests, which wait it out.
+const LEAVE_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Joins a network connection may send at once.
 const JOIN_BURST: f64 = 20.0;
@@ -450,8 +461,9 @@ impl SfuHub {
     /// End the sessions of the lost connection `conn`, unless it was lost
     /// again since (`losses` differs) or is gone. One session at a time: a
     /// resume can still take each one that is not ending yet, and no resume
-    /// waits for a leave.
-    async fn expire(&self, conn: ConnId, losses: u64) {
+    /// waits for a leave. A leave that takes longer than [`LEAVE_DEADLINE`]
+    /// goes on alone, and the next session ends.
+    async fn expire(self: &Arc<Self>, conn: ConnId, losses: u64) {
         let mut ended = 0;
         loop {
             let (participant_id, owned) = {
@@ -479,10 +491,18 @@ impl SfuHub {
                 agent_did: owned.agent_did,
                 participant_id: participant_id.clone(),
             });
-            if let Err(e) = self.service.handle(leave, Arc::new(|| true)).await {
-                warn!("SFU: could not end a session of a lost connection: {e}");
+            let hub = Arc::clone(self);
+            // A task of its own: past the deadline the leave still ends, and
+            // the session stays closed to a resume until it did.
+            let leaving = tokio::spawn(async move {
+                if let Err(e) = hub.service.handle(leave, Arc::new(|| true)).await {
+                    warn!("SFU: could not end a session of a lost connection: {e}");
+                }
+                hub.routes.lock().ending.remove(&participant_id);
+            });
+            if tokio::time::timeout(LEAVE_DEADLINE, leaving).await.is_err() {
+                warn!("SFU: a session of a lost connection is slow to end");
             }
-            self.routes.lock().ending.remove(&participant_id);
         }
         if ended > 0 {
             info!("SFU: connection {conn} did not come back: ended its {ended} sessions");
@@ -573,7 +593,18 @@ impl SfuHub {
                     let pid = &joined.session.participant_id;
                     if !pid.is_empty() {
                         let instance = joined.session.room_instance.clone();
-                        self.own(conn, pid, &claim.0, instance, &claim.1);
+                        self.own(conn, pid, &claim.0, instance.clone(), &claim.1);
+                        // Asked after the route is there: a stop recorded
+                        // later than this takes the route itself.
+                        if self.service.was_stopped(&instance).await {
+                            if let Some(c) = self.routes.lock().conns.get_mut(&conn) {
+                                c.sessions.remove(pid);
+                            }
+                            self.pend(conn, &claim, false);
+                            return Err(SfuError::Failed(
+                                "The room was stopped before the join was answered".into(),
+                            ));
+                        }
                     }
                 }
                 self.pend(conn, &claim, false);

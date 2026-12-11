@@ -25,6 +25,8 @@
 //! session when it no longer holds (see [`super::client::SfuClient`]).
 //!
 //! The child stops when its stdin closes, so it never outlives the executor.
+//! The reader of its stdout owns the process: it kills and reaps the child
+//! when stdout ends and when the link drops the stream.
 //! When the child ends, the link starts a new child, after a pause that
 //! grows while children end soon after their start ([`BACKOFF`]), and
 //! resumes the sessions of the old one. The new child knows none of them,
@@ -315,7 +317,14 @@ fn opener(config: SfuServiceConfig, spawner: Spawner) -> Opener {
             let (incoming, from_service) = mpsc::unbounded_channel::<FromService>();
             tokio::spawn(async move {
                 loop {
-                    let line = match read_line(&mut reader).await {
+                    // A retired stream is one nobody reads: the child may
+                    // write nothing more and never close its stdout. The
+                    // half of a line a cancelled read held is not needed.
+                    let read = tokio::select! {
+                        _ = incoming.closed() => break,
+                        read = read_line(&mut reader) => read,
+                    };
+                    let line = match read {
                         Ok(Some(line)) => line,
                         Ok(None) => break,
                         Err(e) => {
@@ -336,7 +345,8 @@ fn opener(config: SfuServiceConfig, spawner: Spawner) -> Opener {
                     }
                 }
                 if let Some(mut child) = child {
-                    // Its stdout closed; make sure the process is gone too.
+                    // Its stdout closed or the link dropped the stream: end the
+                    // process and reap it.
                     let _ = child.start_kill();
                     match child.wait().await {
                         Ok(status) => error!("SFU: the service process {pid:?} ended ({status})"),
@@ -501,6 +511,39 @@ mod tests {
         let why = started.err().expect("the child did not start");
         assert!(why.contains("unreadable line"), "{why}");
         assert!(!why.contains("a-room-key"), "{why}");
+    }
+
+    /// A stream that the link gives up takes its child process with it, also
+    /// while the child's stdout stays open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retired_stream_ends_and_reaps_its_child() {
+        let (mut io, mut child) = fake_child();
+        let process = tokio::process::Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = process.id().unwrap() as libc::pid_t;
+        io.child = Some(process);
+        let (events, _seen) = event_channel();
+        let (link, ()) = tokio::join!(
+            start(spawner_of(vec![io]), events, SfuSessions::new()),
+            child.start()
+        );
+        let link = link.unwrap();
+
+        link.retire_now();
+
+        // A process that ended and was not waited for still takes signal 0.
+        let gone = || unsafe { libc::kill(pid, 0) } != 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !gone() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the child is killed and reaped");
     }
 
     /// A child that never reads its stdin cannot hold the start: one deadline

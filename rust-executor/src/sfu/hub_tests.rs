@@ -752,3 +752,104 @@ async fn a_resume_does_not_wait_for_another_sessions_expiry() {
     );
     expiry.await;
 }
+
+/// Wait until the service of `hub` holds `count` participants.
+async fn participants_become(hub: &SfuHub, count: usize) {
+    let held = || async {
+        let rooms = hub.service().list_rooms().await;
+        rooms.iter().map(|r| r.participant_count).sum::<usize>()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held().await != count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the service never held {count} participants"));
+}
+
+/// A stop tells every session that it ended, with a roster of the room that
+/// no longer lists it: also the sessions of other executors.
+#[tokio::test]
+async fn a_stop_sends_each_agent_its_departure_roster() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, mut on_one) = connect(&hub);
+    let alice = agent();
+    join(&hub, one, &alice, "stopped", "a-1").await;
+    drain(&mut on_one);
+
+    hub.handle(LOCAL_CONN, SfuRequest::StopRoom(room("stopped")), open())
+        .await
+        .unwrap();
+
+    let rosters: Vec<_> = drain(&mut on_one)
+        .into_iter()
+        .filter_map(|event| match event {
+            SfuEvent::Roster { roster, recipients } => Some((roster.participants, recipients)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rosters, vec![(vec![], vec![alice.did.clone()])]);
+}
+
+/// A join that a stop overtook fails, and leaves the connection with no
+/// session of the stopped room.
+#[tokio::test]
+async fn a_join_that_a_stop_overtook_leaves_no_session() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let (one, _on_one) = connect(&hub);
+    let alice = agent();
+    let request = keyed(
+        &hub,
+        signed_join(&alice, &room("overtaken"), "a-1", AUDIENCE),
+    )
+    .await;
+
+    // The join has its participant and waits to publish its roster.
+    let held = hub.service().hold_rosters().await;
+    let joining = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.handle(one, request, open()).await })
+    };
+    participants_become(&hub, 1).await;
+    let stopping = {
+        let hub = hub.clone();
+        let stop = SfuRequest::StopRoom(room("overtaken"));
+        tokio::spawn(async move { hub.handle(LOCAL_CONN, stop, open()).await })
+    };
+    participants_become(&hub, 0).await;
+    drop(held);
+
+    stopping.await.unwrap().unwrap();
+    let joined = joining.await.unwrap();
+    assert!(matches!(joined, Err(SfuError::Failed(_))), "{joined:?}");
+    assert!(hub.owned_by(one).is_empty(), "{:?}", hub.owned_by(one));
+}
+
+/// A leave that does not finish does not hold the end of the window: the
+/// other sessions end too, and a session that is ending takes no resume.
+#[tokio::test]
+async fn a_leave_that_does_not_finish_does_not_hold_the_expiry() {
+    // The window's own timer never fires here: the test ends the window.
+    let (hub, _local) = hub(Duration::from_secs(3600)).await;
+    let (one, _on_one) = connect(&hub);
+    let (two, _on_two) = connect(&hub);
+    let alice = agent();
+    let a = join(&hub, one, &alice, "stuck-a", "a-1").await;
+    join(&hub, one, &alice, "stuck-b", "a-2").await;
+    hub.disconnect(one);
+
+    // A leave ends after its roster is published.
+    let held = hub.service().hold_rosters().await;
+    tokio::time::timeout(Duration::from_secs(30), hub.expire(one, 1))
+        .await
+        .expect("the expiry ends while its leaves do not");
+    participants_become(&hub, 0).await;
+    let resume = signed_resume(&alice, &room("stuck-a"), &a, AUDIENCE);
+    let reply = hub.handle(two, resume, open()).await.unwrap();
+    assert!(
+        matches!(&reply, SfuReply::Resume(r) if !r.listed),
+        "{reply:?}"
+    );
+    drop(held);
+}

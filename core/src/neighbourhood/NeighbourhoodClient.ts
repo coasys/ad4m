@@ -12,6 +12,7 @@ import type {
     SfuCallRenegotiationOffer,
     SfuCascadeStatus,
     SfuConfig,
+    IceServer,
     SfuDataMessage,
     SfuMigrateEvent,
     SfuParticipantQualityPreference,
@@ -304,6 +305,12 @@ export class NeighbourhoodClient {
 
     async sfuGetConfig(neighbourhoodUrl: string): Promise<SfuConfig> {
         return this.#apiClient.call("sfu.getConfig", { neighbourhoodUrl })
+    }
+
+    /** The ICE servers of the executor, as `sfuGetConfig` reports them, without
+     *  waiting for its SFU service. */
+    async sfuGetIceServers(neighbourhoodUrl: string): Promise<IceServer[]> {
+        return this.#apiClient.call("sfu.getIceServers", { neighbourhoodUrl })
     }
 
     async sfuSetConfig(neighbourhoodUrl: string, config: SfuConfig): Promise<boolean> {

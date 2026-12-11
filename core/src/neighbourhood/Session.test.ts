@@ -67,6 +67,7 @@ function fakeApi() {
     return {
         // The executor's call config with no stored policy and no SFU service.
         sfuGetConfig: jest.fn().mockResolvedValue({ mode: "mesh", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [] }),
+        sfuGetIceServers: jest.fn().mockResolvedValue([]),
         sfuCallJoin: jest.fn(),
         sfuCallLeave: jest.fn(),
         sfuCallSetQualityPreference: jest.fn(),

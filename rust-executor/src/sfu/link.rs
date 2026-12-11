@@ -20,8 +20,8 @@
 //!
 //! **A lost link.** When the stream ends, every request that waits for a
 //! reply fails, and the link opens again after a pause that grows while
-//! links end soon after they open. Until then a request fails at once, as a
-//! failure and not as a refusal. A stream that does not open at all is
+//! links end soon after they open. Until it is open and has resumed its
+//! sessions, a request fails at once, as a failure and not as a refusal. A stream that does not open at all is
 //! [`SfuError::Unreachable`]. Once open, the link resumes each session that
 //! the executor holds on this service ([`super::client::SfuSessions`]), with
 //! a fresh statement of its agent. A session whose resume the service
@@ -256,9 +256,43 @@ struct Open {
     since: Instant,
     /// Notified when the link gives the stream up ([`Open::retire`]).
     give_up: Notify,
-    /// Set by [`Open::retire`]. The reader holds the lock while it publishes
-    /// an event.
-    retired: StdMutex<bool>,
+    /// Publishes the stream's events until [`Open::retire`].
+    origin: EventOrigin,
+}
+
+/// Where an event of a link comes from: one stream, which publishes it only
+/// while the link has not given the stream up. An event that waits for a
+/// placement ([`SfuSessions::admitted`]) keeps its origin.
+#[derive(Clone)]
+pub(crate) struct EventOrigin {
+    /// Set by [`Open::retire`]. Held while an event is published.
+    retired: Arc<StdMutex<bool>>,
+    publish: SfuEventSink,
+}
+
+impl EventOrigin {
+    fn new(publish: SfuEventSink) -> EventOrigin {
+        EventOrigin {
+            retired: Arc::new(StdMutex::new(false)),
+            publish,
+        }
+    }
+
+    /// Publish `event` of `service` to those that `sessions` admits, unless
+    /// the stream is retired.
+    pub(crate) fn publish(&self, sessions: &SfuSessions, service: &str, event: SfuEvent) {
+        let retired = self.retired.lock().expect("retired poisoned");
+        if *retired {
+            return;
+        }
+        let Some(event) = sessions.admitted(service, &event, self) else {
+            debug!(
+                "SFU: kept back an event of the SFU service {service}: no agent admitted there takes it now"
+            );
+            return;
+        };
+        (self.publish)(event);
+    }
 }
 
 impl Open {
@@ -318,7 +352,7 @@ impl Open {
     /// stream is published once this returns.
     fn retire(&self) {
         self.end();
-        *self.retired.lock().expect("retired poisoned") = true;
+        *self.origin.retired.lock().expect("retired poisoned") = true;
         self.give_up.notify_one();
     }
 }
@@ -403,8 +437,10 @@ pub struct SfuLink {
     pause: StdMutex<Duration>,
     current: tokio::sync::Mutex<Option<Arc<Open>>>,
     /// Set from the loss of a link until the link is open again and has
-    /// resumed its sessions.
-    reopening: AtomicBool,
+    /// resumed its sessions: one task opens it meanwhile ([`Self::reopen`]).
+    /// A stream ends and this changes under the one lock, so no end of a
+    /// stream falls between that task and the next.
+    reopening: StdMutex<bool>,
     closed: AtomicBool,
     rosters: StdMutex<Rosters>,
     next_id: AtomicU64,
@@ -433,7 +469,7 @@ impl SfuLink {
             backoff,
             pause: StdMutex::new(backoff.first),
             current: tokio::sync::Mutex::new(None),
-            reopening: AtomicBool::new(false),
+            reopening: StdMutex::new(false),
             closed: AtomicBool::new(false),
             rosters: StdMutex::new(Rosters::default()),
             next_id: AtomicU64::new(1),
@@ -482,25 +518,29 @@ impl SfuLink {
         self.connect().await.map(|_| ())
     }
 
-    /// The open stream, or a new one. While a lost link waits to open
-    /// again, fail at once.
+    /// The open stream, or a new one. While a lost link is not open again
+    /// and has not resumed its sessions, fail at once: the service does not
+    /// know them on the new stream before.
     async fn connect(self: &Arc<Self>) -> Result<Arc<Open>, SfuError> {
         let mut current = self.current.lock().await;
-        if let Some(open) = current.as_ref().filter(|open| open.is_open()) {
-            return Ok(open.clone());
-        }
         // Not a refusal: the SDK ends a call it rebuilds on a room refusal,
-        // and tries again on this. The link resumes its sessions once it is
-        // open.
-        if self.reopening.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+        // and tries again on this.
+        if self.is_reopening() || self.closed.load(Ordering::SeqCst) {
             return Err(SfuError::Failed(format!(
                 "The link to the SFU service {} is not open: it opens again",
                 self.service
             )));
         }
+        if let Some(open) = current.as_ref().filter(|open| open.is_open()) {
+            return Ok(open.clone());
+        }
         let open = self.start_stream().await?;
         *current = Some(open.clone());
         Ok(open)
+    }
+
+    fn is_reopening(&self) -> bool {
+        *self.reopening.lock().expect("reopening poisoned")
     }
 
     /// Open a stream and read it until it ends.
@@ -514,12 +554,26 @@ impl SfuLink {
             "SFU: link {opened} to the SFU service {} is open",
             self.service
         );
+        // What the stream publishes: the roster is noted for
+        // [`Rosters::without`] on its way to the sink.
+        let publish: SfuEventSink = {
+            let link = Arc::downgrade(self);
+            Arc::new(move |event| {
+                let Some(this) = link.upgrade() else {
+                    return;
+                };
+                if let SfuEvent::Roster { roster, .. } = &event {
+                    this.rosters.lock().expect("rosters poisoned").note(roster);
+                }
+                (this.events)(event);
+            })
+        };
         let open = Arc::new(Open {
             to_service: StdMutex::new(Some(to_service)),
             waiting: StdMutex::new(Some(HashMap::new())),
             since: Instant::now(),
             give_up: Notify::new(),
-            retired: StdMutex::new(false),
+            origin: EventOrigin::new(publish),
         });
         let (reader, link) = (open.clone(), Arc::downgrade(self));
         tokio::spawn(async move {
@@ -555,12 +609,6 @@ impl SfuLink {
                 }
             }
             FromService::Event { mut event } => {
-                // The reader may take an event just before the stream is
-                // retired.
-                let retired = open.retired.lock().expect("retired poisoned");
-                if *retired {
-                    return;
-                }
                 match &mut event {
                     SfuEvent::Data { message, .. } => {
                         message.room_instance =
@@ -576,17 +624,9 @@ impl SfuLink {
                     }
                     SfuEvent::Renegotiation(_) | SfuEvent::SessionReplaced(_) => {}
                 }
-                let Some(event) = self.sessions.admitted(&self.service, &event) else {
-                    debug!(
-                        "SFU: dropped an event of the SFU service {}: it names no agent admitted there",
-                        self.service
-                    );
-                    return;
-                };
-                if let SfuEvent::Roster { roster, .. } = &event {
-                    self.rosters.lock().expect("rosters poisoned").note(roster);
-                }
-                (self.events)(event);
+                // The origin drops the event of a stream that was retired
+                // after the reader took it.
+                open.origin.publish(&self.sessions, &self.service, event);
             }
             FromService::Started { .. } => {
                 warn!("SFU: the service {} started again; ignored", self.service)
@@ -597,8 +637,11 @@ impl SfuLink {
     /// The stream of `open` ended: fail its requests, and open the link
     /// again unless the executor closed it.
     fn lost(self: &Arc<Self>, open: &Open) {
-        let start = !self.reopening.swap(true, Ordering::SeqCst);
-        open.end();
+        let start = {
+            let mut reopening = self.reopening.lock().expect("reopening poisoned");
+            open.end();
+            !std::mem::replace(&mut *reopening, true)
+        };
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
@@ -633,7 +676,7 @@ impl SfuLink {
                 return;
             }
             if !this.always_open && this.sessions.on(&this.service).is_empty() {
-                this.reopening.store(false, Ordering::SeqCst);
+                *this.reopening.lock().expect("reopening poisoned") = false;
                 return;
             }
             let opened = {
@@ -653,10 +696,17 @@ impl SfuLink {
                 }
                 Ok(open) => {
                     if this.resume_all(&open).await {
-                        this.reopening.store(false, Ordering::SeqCst);
-                        return;
+                        let mut reopening = this.reopening.lock().expect("reopening poisoned");
+                        // A stream that ends after this is lost to a
+                        // new task. One that ended after its last reply
+                        // is this task's to replace.
+                        if open.is_open() {
+                            *reopening = false;
+                            return;
+                        }
+                    } else {
+                        open.retire();
                     }
-                    open.retire();
                 }
                 Err(e) => warn!("SFU: {e}; trying again in {pause:?} or more"),
             }
@@ -665,9 +715,10 @@ impl SfuLink {
 
     /// Resume every session the executor holds on this service over
     /// `open`. A session whose resume the service refuses is lost
-    /// ([`Self::lose`]). False when the link failed on the way, so the
-    /// caller tries again.
+    /// ([`Self::lose`]), and one that was left meanwhile is left again.
+    /// False when the link failed on the way, so the caller tries again.
     async fn resume_all(&self, open: &Open) -> bool {
+        let mut taken_over = Vec::new();
         for (session, signer) in self.sessions.on(&self.service) {
             let proof = signer
                 .ok_or_else(|| "no signer".to_string())
@@ -708,8 +759,22 @@ impl SfuLink {
                     false
                 }
             };
-            if !resumed {
+            if resumed {
+                taken_over.push(session);
+            } else {
                 self.lose(&session);
+            }
+        }
+        // A session that lost its place meanwhile (its agent left it, and
+        // the link refused the leave) is on the service again: leave it.
+        for session in taken_over {
+            if self.sessions.service_of(&session).as_deref() == Some(self.service.as_str()) {
+                continue;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let leave = SfuRequest::Leave(session);
+            if let Err(e) = open.request(id, leave, &self.service).await {
+                warn!("SFU: leaving a resumed session failed: {e}");
             }
         }
         true
@@ -744,6 +809,17 @@ impl SfuLink {
                 open.end();
             }
         }
+    }
+
+    /// Give the open stream up, as a failed resume pass does.
+    #[cfg(test)]
+    pub(crate) fn retire_now(&self) {
+        self.current
+            .try_lock()
+            .expect("no stream is opening")
+            .as_ref()
+            .expect("a stream is open")
+            .retire();
     }
 
     /// Close the stream, as if the network dropped it or the child ended.

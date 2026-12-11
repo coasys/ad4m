@@ -230,7 +230,10 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "did": fx.main_did, "data": "leak", "signedData": "00" })
         }
         "user.wallet" => json!({ "email": fx.user_email }),
-        "sfu.getConfig" | "sfu.sfuPeerForNeighbourhood" | "sfu.sfuPeersForNeighbourhood" => {
+        "sfu.getConfig"
+        | "sfu.getIceServers"
+        | "sfu.sfuPeerForNeighbourhood"
+        | "sfu.sfuPeersForNeighbourhood" => {
             json!({ "neighbourhoodUrl": "neighbourhood://leak" })
         }
         "identity.log" => {

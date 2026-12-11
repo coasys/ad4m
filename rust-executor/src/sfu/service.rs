@@ -1008,7 +1008,7 @@ impl SfuService {
     /// [`Self::publish_roster`], to `only` when it is set: a client that
     /// asked for the roster again gets it without everyone else.
     /// `reason` is the one word on the roster log line (`join`, `leave`,
-    /// `drop`, `timeout`, `announce`, `resume`).
+    /// `drop`, `timeout`, `announce`, `resume`, `stop`).
     async fn publish_roster_to(
         &self,
         room_id: &RoomId,
@@ -1059,6 +1059,12 @@ impl SfuService {
     /// number and the snapshot published with it are one publish.
     async fn bump_roster_revision(&self, room_id: &RoomId) -> u64 {
         self.rooms.write().await.next_roster_revision(room_id)
+    }
+
+    /// Hold every roster publication back until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_rosters(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.roster_order.lock().await
     }
 
     fn loop_reply_timeout(&self) -> Duration {
@@ -1233,7 +1239,8 @@ impl SfuService {
         Ok(info)
     }
 
-    /// Stop every room of a name, disconnecting all participants. Returns the
+    /// Stop every room of a name, disconnecting all participants. Each agent
+    /// of an ended session gets the roster of its room without it. Returns the
     /// participant ids of the sessions this ended.
     pub async fn stop_room(
         &self,
@@ -1250,9 +1257,11 @@ impl SfuService {
         }
 
         let mut ended = Vec::new();
+        let mut departures = Vec::new();
         for id in ids {
+            let stopped = rooms.stop(&id).map_err(|e| e.to_string())?;
             // Send remove commands for all participants
-            for pid in rooms.destroy_room(&id).map_err(|e| e.to_string())? {
+            for pid in stopped.sessions {
                 ended.push(pid.to_string());
                 let _ = self
                     .server
@@ -1260,9 +1269,24 @@ impl SfuService {
                     .send(SfuCommand::RemovePeer(pid))
                     .await;
             }
+            departures.push((id, stopped.instance, stopped.agents));
+        }
+        // A publish reads the rooms.
+        drop(rooms);
+
+        for (id, instance, agents) in departures {
+            for did in agents {
+                self.publish_roster(&id, Some((&did, &instance)), "stop")
+                    .await;
+            }
         }
 
         Ok(ended)
+    }
+
+    /// [`RoomManager::was_stopped`].
+    pub(crate) async fn was_stopped(&self, instance: &str) -> bool {
+        self.rooms.read().await.was_stopped(instance)
     }
 
     /// List all active rooms.

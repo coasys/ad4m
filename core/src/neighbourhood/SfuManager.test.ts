@@ -279,6 +279,7 @@ function fakeApi() {
             for (const handler of rosterHandlers) handler(event)
         },
         sfuGetConfig: jest.fn(async (_url: string): Promise<SfuConfig> => callConfig()),
+        sfuGetIceServers: jest.fn(async (_url: string): Promise<RTCIceServer[]> => []),
         sfuCallJoin: jest.fn(async (..._args: Parameters<SfuNeighbourhoodApi["sfuCallJoin"]>) => {
             log.push("sfuCallJoin")
             return session()
@@ -396,19 +397,26 @@ test("the executor's ICE servers reach the connection as given, instead of the p
         credential: "pass",
     }
     const api = fakeApi()
-    api.sfuGetConfig.mockResolvedValue(callConfig([relay]))
+    api.sfuGetIceServers.mockResolvedValue([relay])
     await new SfuManager(api, ROOM, ME, URL).join(fakeStream())
-    expect(api.sfuGetConfig).toHaveBeenCalledWith(URL)
+    expect(api.sfuGetIceServers).toHaveBeenCalledWith(URL)
     expect(FakePeerConnection.instances[0].configuration).toEqual({ iceServers: [relay] })
 })
 
-// An executor with none configured sends no list, or an empty one.
-test.each([
-    ["no list", undefined],
-    ["an empty list", []],
-])("the connection uses public STUN when the executor sends %s", async (_, iceServers) => {
+// The config also reports the own SFU service, which may take longer than a
+// call waits; the ICE servers do not depend on it.
+test("a slow call config does not keep the executor's relay from the connection", async () => {
     const api = fakeApi()
-    api.sfuGetConfig.mockResolvedValue(callConfig(iceServers))
+    api.sfuGetConfig.mockImplementation(() => new Promise<SfuConfig>(() => {}))
+    api.sfuGetIceServers.mockResolvedValue(turn(2))
+    await new SfuManager(api, ROOM, ME, URL).join(fakeStream())
+    expect(api.sfuGetIceServers).toHaveBeenCalledWith(URL)
+    expect(currentPc().configuration).toEqual({ iceServers: turn(2) })
+})
+
+// An executor with none configured sends an empty list.
+test("the connection uses public STUN when the executor has no ICE servers", async () => {
+    const api = fakeApi()
     // The session's older list does not outlive the executor's answer.
     await new SfuManager(api, ROOM, ME, URL, callConfig(turn(1))).join(fakeStream())
     expect(FakePeerConnection.instances[0].configuration).toEqual({
@@ -423,14 +431,14 @@ test.each([
 
 test("a join takes the executor's current ICE servers, not those of the session's config", async () => {
     const api = fakeApi()
-    api.sfuGetConfig.mockResolvedValue(callConfig(turn(2)))
+    api.sfuGetIceServers.mockResolvedValue(turn(2))
     await new SfuManager(api, ROOM, ME, URL, callConfig(turn(1))).join(fakeStream())
     expect(currentPc().configuration).toEqual({ iceServers: turn(2) })
 })
 
 test("a rebuilt connection gets ICE servers fetched for it", async () => {
     const api = fakeApi()
-    api.sfuGetConfig.mockResolvedValueOnce(callConfig(turn(1))).mockResolvedValueOnce(callConfig(turn(2)))
+    api.sfuGetIceServers.mockResolvedValueOnce(turn(1)).mockResolvedValueOnce(turn(2))
     const manager = new SfuManager(api, ROOM, ME, URL)
     await manager.join(fakeStream())
 
@@ -444,8 +452,8 @@ test("a rebuilt connection gets ICE servers fetched for it", async () => {
 
 test("a failed ICE server fetch rebuilds with the servers the call has", async () => {
     const api = fakeApi()
-    api.sfuGetConfig
-        .mockResolvedValueOnce(callConfig(turn(1)))
+    api.sfuGetIceServers
+        .mockResolvedValueOnce(turn(1))
         .mockRejectedValueOnce(new RpcError(503, "socket closed"))
     const manager = new SfuManager(api, ROOM, ME, URL)
     await manager.join(fakeStream())
@@ -459,7 +467,7 @@ test("a failed ICE server fetch rebuilds with the servers the call has", async (
 
 test("a first join whose fetch fails uses the session config's ICE servers", async () => {
     const api = fakeApi()
-    api.sfuGetConfig.mockRejectedValue(new RpcError(408, "no reply"))
+    api.sfuGetIceServers.mockRejectedValue(new RpcError(408, "no reply"))
     await new SfuManager(api, ROOM, ME, URL, callConfig(turn(1))).join(fakeStream())
     expect(currentPc().configuration).toEqual({ iceServers: turn(1) })
 })
@@ -468,7 +476,7 @@ test("an ICE server fetch with no reply does not hold the join", async () => {
     jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
     try {
         const api = fakeApi()
-        api.sfuGetConfig.mockImplementation(() => new Promise<SfuConfig>(() => {}))
+        api.sfuGetIceServers.mockImplementation(() => new Promise<RTCIceServer[]>(() => {}))
         const manager = new SfuManager(api, ROOM, ME, URL, callConfig(turn(1)))
         const joining = manager.join(fakeStream())
         await jest.advanceTimersByTimeAsync(5_000)
@@ -483,12 +491,12 @@ test("an ICE server fetch with no reply does not hold the join", async () => {
 
 test("leaving while the ICE servers are fetched builds no connection", async () => {
     const api = fakeApi()
-    const fetched = deferred<SfuConfig>()
-    api.sfuGetConfig.mockImplementation(() => fetched.promise)
+    const fetched = deferred<RTCIceServer[]>()
+    api.sfuGetIceServers.mockImplementation(() => fetched.promise)
     const manager = new SfuManager(api, ROOM, ME, URL)
     const joining = manager.join(fakeStream())
     await manager.leave()
-    fetched.resolve(callConfig(turn(1)))
+    fetched.resolve(turn(1))
     await joining
     expect(FakePeerConnection.instances).toHaveLength(0)
     expect(api.sfuCallJoin).not.toHaveBeenCalled()
