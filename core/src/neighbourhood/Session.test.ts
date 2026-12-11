@@ -25,6 +25,7 @@ const mockSfuManagerInstance = {
 }
 
 jest.mock("./SfuManager", () => ({
+    readIceServers: jest.requireActual("./SfuManager").readIceServers,
     SfuManager: jest.fn().mockImplementation(() => mockSfuManagerInstance),
     defaultDeviceId: () => "this-device",
 }))
@@ -326,6 +327,27 @@ describe("mesh path", () => {
 
         expect(api.sfuGetIceServers).toHaveBeenCalledWith("neighbourhood://test")
         expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers }))
+    })
+
+    // The read is bounded as the SFU path's is: an executor that never answers holds the join 5 s, not forever.
+    it("goes on with the mesh join when the ICE servers do not come within 5 s", async () => {
+        jest.useFakeTimers()
+        try {
+            const api = fakeApi()
+            api.sfuGetConfig.mockResolvedValue({ mode: "designated", fallback: "mesh", maxMeshParticipants: 6, serviceUnavailable: true })
+            api.sfuGetIceServers.mockReturnValue(new Promise(() => {}))
+            const session = createSession(baseConfig({ api, topology: "auto", channel: fakeChannel() }))
+            const joined = session.join(fakeMediaStream())
+
+            await jest.advanceTimersByTimeAsync(4_999)
+            expect(MeshManager).not.toHaveBeenCalled()
+            await jest.advanceTimersByTimeAsync(1)
+            await joined
+
+            expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers: undefined }))
+        } finally {
+            jest.useRealTimers()
+        }
     })
 
     it("calls mesh.join with the local stream", async () => {

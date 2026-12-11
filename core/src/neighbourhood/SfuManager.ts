@@ -239,6 +239,32 @@ function iceServersOr(servers?: RTCIceServer[]): RTCIceServer[] {
     return servers?.length ? servers : DEFAULT_ICE_SERVERS
 }
 
+/** How long a connection waits for the executor's ICE servers before it goes on with those it has. */
+const ICE_SERVERS_TIMEOUT_MS = 5_000
+
+/**
+ * The executor's ICE servers for `neighbourhoodUrl`, or undefined when the
+ * read fails or takes over ICE_SERVERS_TIMEOUT_MS: a slow read never holds
+ * up a join.
+ */
+export function readIceServers(
+    api: Pick<SfuNeighbourhoodApi, "sfuGetIceServers">,
+    neighbourhoodUrl: string,
+): Promise<RTCIceServer[] | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+            console.warn(`SFU: the ICE servers took over ${ICE_SERVERS_TIMEOUT_MS} ms; going on without them`)
+            resolve(undefined)
+        }, ICE_SERVERS_TIMEOUT_MS)
+    })
+    const read = api.sfuGetIceServers(neighbourhoodUrl).catch((err) => {
+        console.warn("SFU: the ICE servers could not be read:", err)
+        return undefined
+    })
+    return Promise.race([read, timeout]).finally(() => clearTimeout(timer))
+}
+
 /**
  * Where a browser profile keeps its device id. The prefix versions the
  * stored value, as `connect`'s `{version}/ad4m-token` does; it is not the
@@ -388,8 +414,6 @@ export class SfuManager {
     private callbacks: Map<SfuEvent, SfuEventCallback[]> = new Map()
     /** The ICE servers of the newest read: see `refreshIceServers`. */
     private iceServers: RTCIceServer[]
-    /** How long a connection waits for the executor's ICE servers before it goes on with those it has. */
-    private static readonly ICE_SERVERS_TIMEOUT_MS = 5_000
     /** When each rebuild of this call started, those within the last
      *  REBUILD_WINDOW_MS. ICE connecting does not clear it: a socket that
      *  flaps can rebuild a call whose ICE connects every time. */
@@ -529,10 +553,9 @@ export class SfuManager {
      * rebuilds the call, and the rebuild reads them. A read that fails or takes too
      * long keeps the servers the call has: it never holds up a join.
      */
-    private refreshIceServers(): Promise<void> {
-        return this.timeBoxed(async () => {
-            this.iceServers = iceServersOr(await this.neighbourhood.sfuGetIceServers(this.neighbourhoodUrl))
-        }, SfuManager.ICE_SERVERS_TIMEOUT_MS)
+    private async refreshIceServers(): Promise<void> {
+        const servers = await readIceServers(this.neighbourhood, this.neighbourhoodUrl)
+        if (servers) this.iceServers = iceServersOr(servers)
     }
 
     /**
@@ -1272,21 +1295,6 @@ export class SfuManager {
         })
 
         for (const unsubscribe of previous) unsubscribe?.()
-    }
-
-    /** Run one bounded RPC wait — a read of the ICE servers;
-     *  after `withinMs` whoever waits on it goes on without it. Never an SDP step: one given up on
-     *  would go on changing the connection. */
-    private timeBoxed(step: () => Promise<void>, withinMs: number): Promise<void> {
-        let timer: ReturnType<typeof setTimeout> | undefined
-        const timeout = new Promise<void>((resolve) => {
-            timer = setTimeout(() => {
-                console.warn(`SFU: an RPC wait took over ${withinMs} ms; going on without it`)
-                resolve()
-            }, withinMs)
-        })
-        const run = step().catch((err) => console.warn("SFU: an RPC step failed:", err))
-        return Promise.race([run, timeout]).finally(() => clearTimeout(timer))
     }
 
     /** Apply the newest of `offers` (in arrival order) to `pc` and answer it, with the track mappings of all. */

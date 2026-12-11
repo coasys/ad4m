@@ -449,6 +449,24 @@ impl RoomManager {
         })
     }
 
+    /// Whether a later join from the device `device_id` of `agent_did`
+    /// replaced the session with `session_key` in the call `(neighbourhood
+    /// URL, room name)`.
+    pub fn is_superseded(
+        &self,
+        (neighbourhood_url, room_name): (&str, &str),
+        agent_did: &str,
+        device_id: &str,
+        session_key: &str,
+    ) -> bool {
+        let device = (agent_did.to_string(), device_id.to_string());
+        self.instances(neighbourhood_url, room_name).any(|room| {
+            room.superseded
+                .get(&device)
+                .is_some_and(|keys| keys.iter().any(|key| key == session_key))
+        })
+    }
+
     /// Get a room by ID.
     pub fn get_room(&self, id: &RoomId) -> Option<&SfuRoom> {
         self.rooms.get(id)
@@ -531,17 +549,14 @@ impl RoomManager {
         device_id: &str,
         session_key: &str,
     ) -> Result<Vec<(RoomId, ParticipantId)>, RoomError> {
+        let call = (id.neighbourhood_url.as_str(), id.room_name.as_str());
+        if self.is_superseded(call, agent_did, device_id, session_key) {
+            return Err(RoomError::Replaced);
+        }
         let device = (agent_did.to_string(), device_id.to_string());
         let mut other_devices = 0;
         let mut elsewhere = Vec::new();
         for room in self.instances(&id.neighbourhood_url, &id.room_name) {
-            if room
-                .superseded
-                .get(&device)
-                .is_some_and(|keys| keys.iter().any(|key| key == session_key))
-            {
-                return Err(RoomError::Replaced);
-            }
             for p in room.participants.values() {
                 if p.agent_did != agent_did {
                     continue;

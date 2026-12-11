@@ -1,4 +1,4 @@
-import { defaultDeviceId, SfuManager, SfuNeighbourhoodApi, type CallEnded } from "./SfuManager"
+import { defaultDeviceId, readIceServers, SfuManager, SfuNeighbourhoodApi, type CallEnded } from "./SfuManager"
 import { agentOfMeshPeer, MeshManager, meshPeerId, type MeshParticipant, type SignallingChannel } from "./MeshManager"
 import type { OnlineAgent } from "../language/Language"
 import type {
@@ -627,10 +627,10 @@ export function createSession(config: SessionImplConfig): Session {
                 }
 
                 // The executor's ICE servers, so a mesh call has its TURN
-                // relay too; public STUN when the read fails.
+                // relay too; public STUN when the read fails or is slow.
                 const iceServers = sfuConfig?.iceServers?.length
                     ? sfuConfig.iceServers
-                    : await api.sfuGetIceServers(neighbourhoodUrl).catch(() => undefined)
+                    : await readIceServers(api, neighbourhoodUrl)
                 if (destroyed()) throw new Error("Session destroyed")
 
                 const mesh = new MeshManager({
