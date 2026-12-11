@@ -272,6 +272,18 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
     }
     if canonical.exists() {
         let entries = fs::read_dir(&canonical)?.collect::<Result<Vec<fs::DirEntry>, _>>()?;
+        // `take` opens `executor.lock` and would follow a symlink there, creating
+        // its target outside the folder: refuse that before the lock-only
+        // exception below can skip the evidence check.
+        for entry in &entries {
+            if entry.file_name() == DataFolderLock::FILE_NAME && entry.file_type()?.is_symlink() {
+                bail!(
+                    "Refusing to reset {}: {} is a symlink — nothing was removed.",
+                    app_data_path.display(),
+                    DataFolderLock::FILE_NAME
+                );
+            }
+        }
         if entries
             .iter()
             .any(|entry| entry.file_name() != DataFolderLock::FILE_NAME)
@@ -539,6 +551,24 @@ mod tests {
             "untouched"
         );
         assert!(dir.path().join("ad4m_db.sqlite").exists());
+    }
+
+    /// A lock-only folder whose `executor.lock` is a (dangling) symlink is
+    /// refused: `take` would otherwise create the link's target outside the
+    /// folder. A regular lock-only folder is still accepted.
+    #[test]
+    fn reset_refuses_a_symlinked_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("created-by-take");
+        std::os::unix::fs::symlink(&target, dir.path().join(DataFolderLock::FILE_NAME)).unwrap();
+        let err = reset_data_folder(dir.path()).err().unwrap().to_string();
+        assert!(err.contains("is a symlink"), "{err}");
+        assert!(!target.exists(), "take followed the symlink");
+
+        let regular = tempfile::tempdir().unwrap();
+        fs::write(regular.path().join(DataFolderLock::FILE_NAME), "").unwrap();
+        assert!(reset_data_folder(regular.path()).is_ok());
     }
 
     /// The canonical target must not be a dangerous parent: the system temp dir
