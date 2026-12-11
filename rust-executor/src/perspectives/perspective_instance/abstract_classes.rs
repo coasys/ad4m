@@ -16,7 +16,7 @@ use anyhow::Error as AnyError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::call_actions::{CallGroup, CallRun};
+use super::interaction_commands::{CallGroup, CallRun};
 use super::{Action, Command, Parameter, PerspectiveInstance};
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
@@ -826,7 +826,7 @@ impl PerspectiveInstance {
                 }
             }
         }
-        self.run_call_actions(&calls, batch_id.as_deref(), context)
+        self.run_interaction_commands(&calls, batch_id.as_deref(), context)
             .await?;
         if commands.is_empty() {
             return Ok(());
@@ -881,7 +881,7 @@ impl PerspectiveInstance {
                 context,
             )
             .await?;
-        self.run_call_actions(&write.calls, batch_id.as_deref(), context)
+        self.run_interaction_commands(&write.calls, batch_id.as_deref(), context)
             .await?;
         self.execute_runs(write.runs, parent.to_string(), batch_id, context)
             .await

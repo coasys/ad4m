@@ -14,7 +14,7 @@ fn graph_shape() -> Value {
 }
 
 #[tokio::test]
-async fn m1e_blank_create_ids_do_not_replace_relation_clears() {
+async fn blank_create_ids_do_not_replace_relation_clears() {
     let p = mount_thing_perspective(&graph_shape().to_string()).await;
     for blank in ["", "   "] {
         let parent = format!("test://parent{}", blank.len());
@@ -50,7 +50,7 @@ async fn m1e_blank_create_ids_do_not_replace_relation_clears() {
 }
 
 #[tokio::test]
-async fn m1e_parented_create_resolves_class_casing() {
+async fn parented_create_resolves_class_casing() {
     let p = mount_thing_perspective(&graph_shape().to_string()).await;
     let result = call("perspective.mutate", json!({"uuid":p.0,"ops":[
         {"op":"create","class":"card","id":"test://child","parent":{"id":"test://parent","predicate":"test://child"}}
@@ -70,7 +70,7 @@ async fn m1e_parented_create_resolves_class_casing() {
 }
 
 #[tokio::test]
-async fn m1e_required_collection_accepts_call_set_with_link_remove() {
+async fn required_collection_accepts_call_set_with_link_remove() {
     let (lang, p, id) = m1b_collection_fixture(true).await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["min_count"] = json!(1);
@@ -113,7 +113,7 @@ async fn m1e_required_collection_accepts_call_set_with_link_remove() {
 }
 
 #[tokio::test]
-async fn m1e_changed_collection_action_cannot_silently_drop_members() {
+async fn changed_collection_action_cannot_silently_drop_members() {
     let (lang, p, id) = m1b_collection_fixture(false).await;
     let shape = mount_thing_shape(&lang).await;
     let mut other = crate::perspectives::get_perspective(&p.0).unwrap();
@@ -136,7 +136,7 @@ async fn m1e_changed_collection_action_cannot_silently_drop_members() {
     .await;
     assert!(
         result.is_err(),
-        "changed call action silently succeeded: {result:?}"
+        "changed interaction command silently succeeded: {result:?}"
     );
     assert_eq!(call_count(&lang).await, 1);
     let snapshot = crate::languages::LanguageController::global_instance()
@@ -147,7 +147,7 @@ async fn m1e_changed_collection_action_cannot_silently_drop_members() {
 }
 
 #[tokio::test]
-async fn m1e_multiple_constructor_calls_are_refused_before_minting() {
+async fn multiple_constructor_calls_are_refused_before_minting() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     let second = shape["constructor_actions"][0].clone();
@@ -183,7 +183,7 @@ async fn gate_script(lang: &str, script: &str) -> String {
 }
 
 #[tokio::test]
-async fn m1e_cancel_during_constructor_keeps_the_minted_result() {
+async fn cancel_during_constructor_keeps_the_minted_result() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["constructor_actions"][0]["target"] = json!(r#"{"waitForRelease":true}"#);
@@ -230,7 +230,7 @@ async fn m1e_cancel_during_constructor_keeps_the_minted_result() {
 }
 
 #[tokio::test]
-async fn m1e_cancel_before_dispatch_does_not_mint() {
+async fn cancel_before_dispatch_does_not_mint() {
     let lang = load_mount_test_language().await;
     let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
     let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();

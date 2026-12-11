@@ -168,7 +168,7 @@ write the SHACL yourself, `mount: { shapes, snapshot }` still works.
 inference, no link actions, `writable` only on properties that have a
 writer, and a `targetClass` that can differ from the class name.
 
-### Call actions
+### Interaction commands
 
 A property, relation or lifecycle action of a mounted class runs one of
 your interactions:

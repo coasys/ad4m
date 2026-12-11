@@ -62,7 +62,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`, `call`), `source`,
   `predicate`, `target`, optional `local`. `execute_commands` puts the instance address in
   place of `this` and each parameter's value in place of its name (`value`).
-  `call` actions run through `call_actions.rs` as the writer, with `expression:update`;
+  `interact` commands run through `interaction_commands.rs` as the writer, with `expression:update`;
   constructor calls return the new instance URL. Caller-owned batches refuse calls.
 - `register_shapes` compares the own links a shape gives with the own links stored, as
   triples. Equal sets write nothing (`unchanged`); otherwise one Shared diff adds what is

@@ -2909,8 +2909,9 @@ fn pinned_sdna(class: &str, adder: &str, remover: &str) -> String {
 
 const LINK_PIN: &str =
     r#"[{"action":"addLink","source":"this","predicate":"ns://pinned","target":"value"}]"#;
-const CALL_PIN: &str = r#"[{"action":"call","source":"this","predicate":"pin","target":"{}"}]"#;
-const CALL_UNPIN: &str = r#"[{"action":"call","source":"this","predicate":"unpin","target":"{}"}]"#;
+const CALL_PIN: &str = r#"[{"action":"interact","source":"this","predicate":"pin","target":"{}"}]"#;
+const CALL_UNPIN: &str =
+    r#"[{"action":"interact","source":"this","predicate":"unpin","target":"{}"}]"#;
 
 /// A scalar whose adder or remover is a `call` is not written as raw links:
 /// the one-member replace through a synthesized `collectionSetter` would

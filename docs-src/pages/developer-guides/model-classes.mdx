@@ -1776,7 +1776,7 @@ try {
 
 ### Shape actions that call a language
 
-A shape may use `call` actions for its constructor, setters, collection adders and
+A shape may use `interact` commands for its constructor, setters, collection adders and
 removers, and destructor. `perspective.mutate` runs these interactions as the
 writing agent and requires `expression:update` in addition to the perspective
 write capability. Setters sharing an expression and interaction run as one call;
@@ -1798,7 +1798,7 @@ interaction attempt stops the mutation; after that attempt, the mutation finishe
 and returns its result or partial-effects error. Required collection removals count
 a call setter's replacement and additions in the same update, and refuse when
 authoritative membership is unavailable. A collection prepared as a language call
-is refused if a concurrent shape change removes its call actions before dispatch.
+is refused if a concurrent shape change removes its interaction commands before dispatch.
 Their preflight accepts signed members and unsigned members marked by the mount
 engine. The call's delta may refresh those members before the graph batch commits.
 Flow evidence queries still accept only signed links.

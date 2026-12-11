@@ -7,16 +7,16 @@ import { SHACLShape } from "../shacl/SHACLShape";
 // executor runs the shape's actions (a `call` reaches the mounted language).
 // These tests pin the SDK half: which op goes out, under which class key,
 // with which values and batch. The executor half — that the call reaches the language — is in
-// `rust-executor/src/perspectives/perspective_instance/call_actions_tests.rs`.
+// `rust-executor/src/perspectives/perspective_instance/interaction_commands_tests.rs`.
 
-const update = [{ action: "call", source: "this", predicate: "update", target: "{}" }];
+const update = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
 
 /** A mount-test-like shape: a `call` constructor, setters and destructor. */
 function callShape(target: string, opts: { flag?: boolean } = {}) {
   return SHACLShape.fromJSON({
     target_class: target,
-    constructor_actions: [{ action: "call", source: "mounttest://class/Thing", predicate: "create", target: "{}" }],
-    destructor_actions: [{ action: "call", source: "this", predicate: "delete", target: "{}" }],
+    constructor_actions: [{ action: "interact", source: "mounttest://class/Thing", predicate: "create", target: "{}" }],
+    destructor_actions: [{ action: "interact", source: "this", predicate: "delete", target: "{}" }],
     properties: [
       ...(opts.flag ? [{ path: "rdf://type", name: "type", has_value: target, min_count: 1, max_count: 1 }] : []),
       { path: "mounttest://title", name: "title", max_count: 1, writable: true, setter: update },

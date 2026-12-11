@@ -18,6 +18,31 @@
 //! are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
 //! them; the write core's own batch only makes the graph writes atomic.
+//!
+//! ## Why there is more here than a loop over ops: interaction commands
+//!
+//! A shape action can call a language (`interact`) instead of only writing links. Links stage
+//! in the batch and can be discarded; a language call takes effect at once and cannot. Most of
+//! this module exists to keep "the call fails as a whole" true in that world, by refusing
+//! before the first call whatever would make the call fail after it:
+//!
+//! - Admission (`check_interaction_caller` (in `perspective_instance::interaction_commands`), the caller-batch refusal) runs before any
+//!   value of an interaction-bearing op is resolved, since custom resolvers can already create
+//!   expressions.
+//! - A constructor that calls a language mints the new instance's id, so it has to run before
+//!   the op can stage, and before the parent link exists. [`preflight_parent`] therefore checks
+//!   that parent write (parent exists, relation declared, setter/collection/container rules)
+//!   with a stand-in child id first; the real parent write still goes through the write core.
+//! - Later ops may name a created instance by the id the client gave it before the language
+//!   minted the real one (a provisional id, e.g. `test://temporary`). [`rewrite_aliases`] swaps
+//!   it for the minted id, in reference positions only.
+//! - [`parent_class`] and [`collection_targets`] resolve which class a parent relation or an
+//!   `add`/`remove` writes to, including classes created or removed earlier in this call, so the
+//!   checks above see the same state the writes will.
+//! - If something still fails after a call ran, the error names the effects that happened
+//!   (partial effects) instead of saying nothing was written.
+//!
+//! Without interaction commands all of this reduces to: stage each op, commit once.
 
 use super::write::{
     add_to_collection_with, create_with, remove_from_collection_with, remove_with,
@@ -399,10 +424,11 @@ async fn run_ops(
         };
         // An op holds the large class-resolution and language futures. Keep that state
         // off the enclosing mutate's inline frame, including when mutations nest.
-        let (mutated, calls) = crate::perspectives::perspective_instance::defer_call_actions(
-            Box::pin(run_op(perspective, agent, op, batch_id, &mut pending)),
-        )
-        .await;
+        let (mutated, calls) =
+            crate::perspectives::perspective_instance::defer_interaction_commands(Box::pin(
+                run_op(perspective, agent, op, batch_id, &mut pending),
+            ))
+            .await;
         let mutated = mutated.map_err(at)?;
         calls
             .run(perspective, batch_id, agent)
@@ -467,8 +493,13 @@ async fn run_ops(
     Ok(done)
 }
 
-/// Rewrite only typed reference positions; a scalar string can equal a provisional id
-/// without denoting that instance.
+/// Replace provisional ids with the ids constructors minted earlier in this call.
+///
+/// A client cannot know the id a language constructor will mint, so it names the new
+/// instance by an id of its own in the create and in later ops; `run_ops` records
+/// provisional -> minted. Rewrite only typed reference positions (parent ids, relation values,
+/// relation members): a scalar string such as a tag can equal a provisional id without
+/// denoting that instance.
 async fn rewrite_aliases(
     perspective: &PerspectiveInstance,
     op: &mut MutateOp,
@@ -605,8 +636,13 @@ fn collection_targets(
     Ok(targets)
 }
 
-/// A constructor needs to run before its id is available, so validate its parent
-/// independently of that id. The real parent write still uses the shared write core.
+/// Check a create's parent write before a language constructor runs.
+///
+/// The constructor's language effect cannot be undone, and the parent link can only be
+/// written once the constructor returned the id. So the checks the parent write would make
+/// (parent exists, relation declared, setter / collection / container rules) run here first,
+/// with a stand-in child id; a failure refuses the op before anything happened. The real
+/// parent write still uses the shared write core.
 async fn preflight_parent(
     perspective: &PerspectiveInstance,
     parent: &ParentRef,
@@ -958,7 +994,7 @@ async fn run_op(
                 });
                 let call_set = if set_members.is_some() {
                     perspective
-                        .has_call_action(&target_class, &own, "ad4m://setter")
+                        .has_interaction_command(&target_class, &own, "ad4m://setter")
                         .await
                         .map_err(|error| InstanceError::Failed {
                             class_name: target_class.clone(),

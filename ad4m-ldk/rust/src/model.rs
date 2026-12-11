@@ -11,7 +11,7 @@
 //! The generated shape is the *mount* form: the fields the mount
 //! contract reads, emitted the way `generateSHACL()` emits them for a
 //! `mount: true` model — no datatype inference, `writable` only when a
-//! property really is writable, and `call` actions in place of link
+//! property really is writable, and `interact` commands in place of link
 //! writes.
 
 use crate::types::{MountShapeEntry, MountShapes};
@@ -35,20 +35,25 @@ pub struct MountShapeBuilder {
     properties: Vec<serde_json::Value>,
 }
 
-/// One `call` action — `{ action: "call", source, predicate, target }`,
-/// the wire form the executor's call-action engine reads. `target` is
+/// One `interact` command — `{ action: "interact", source, predicate, target }`,
+/// the wire form the executor's interaction-command engine reads. `target` is
 /// the params JSON verbatim (a string, already-encoded).
-fn call_action(interaction: &str, source: &str, target_params: &str) -> serde_json::Value {
+fn interaction_command(interaction: &str, source: &str, target_params: &str) -> serde_json::Value {
     serde_json::json!({
-        "action": "call",
+        "action": "interact",
         "source": source,
         "predicate": interaction,
         "target": target_params,
     })
 }
 
-fn call_actions(calls: &[(&str, &str, &str)]) -> serde_json::Value {
-    serde_json::Value::Array(calls.iter().map(|c| call_action(c.0, c.1, c.2)).collect())
+fn interaction_commands(calls: &[(&str, &str, &str)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        calls
+            .iter()
+            .map(|c| interaction_command(c.0, c.1, c.2))
+            .collect(),
+    )
 }
 
 impl MountShapeBuilder {
@@ -63,21 +68,21 @@ impl MountShapeBuilder {
         }
     }
 
-    /// `constructor_actions` — declared `call` actions only (a mounted
+    /// `constructor_actions` — declared `interact` commands only (a mounted
     /// class's lifecycle belongs to the language). `(interaction,
     /// source, target-params-json)` triples; constructors must name
     /// their `source` — `this` means nothing before the record exists.
     pub fn constructor_actions(&mut self, calls: &[(&str, &str, &str)]) -> &mut Self {
         self.shape
-            .insert("constructor_actions".into(), call_actions(calls));
+            .insert("constructor_actions".into(), interaction_commands(calls));
         self
     }
 
-    /// `destructor_actions` — declared `call` actions; `source` is
+    /// `destructor_actions` — declared `interact` commands; `source` is
     /// usually `this`.
     pub fn destructor_actions(&mut self, calls: &[(&str, &str, &str)]) -> &mut Self {
         self.shape
-            .insert("destructor_actions".into(), call_actions(calls));
+            .insert("destructor_actions".into(), interaction_commands(calls));
         self
     }
 
@@ -142,13 +147,13 @@ impl MountShapeBuilder {
             p.insert("datatype".into(), v.into());
         }
         if !setter_calls.is_empty() {
-            p.insert("setter".into(), call_actions(setter_calls));
+            p.insert("setter".into(), interaction_commands(setter_calls));
         }
         if !adder_calls.is_empty() {
-            p.insert("adder".into(), call_actions(adder_calls));
+            p.insert("adder".into(), interaction_commands(adder_calls));
         }
         if !remover_calls.is_empty() {
-            p.insert("remover".into(), call_actions(remover_calls));
+            p.insert("remover".into(), interaction_commands(remover_calls));
         }
         self.properties.push(serde_json::Value::Object(p));
         self
@@ -163,7 +168,7 @@ impl MountShapeBuilder {
 }
 
 /// Replace `{language}` with the mounting language's address — in a
-/// call action's `source`/`target` only, the same fields the JS LDK's
+/// interaction command's `source`/`target` only, the same fields the JS LDK's
 /// `resolveMountCallSources` touches (a class is decorated before it
 /// knows which language mounts it, so `{language}` defers the address
 /// to `mountShapes()` time). A `{language}` inside a `name`, `path` or

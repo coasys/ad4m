@@ -322,21 +322,30 @@ impl HolochainService {
             // Without this the authenticated Unyt bootstrap will refuse the
             // connection. CodeRabbit review PR #907 finding #5.
             // Only material made for this DNA hash and the current auth server.
-            let (joining, auth_material) = crate::unyt_service::space_override_snapshot(&dna_hash);
-            if auth_material.is_none() {
-                info!(
-                    "Applying unyt space override for DNA {} (no auth material \
+            // Fail closed: an old alliance DNA gets no override (no bootstrap, relay or auth).
+            if let Some((joining, auth_material)) =
+                crate::unyt_service::space_override_snapshot(&dna_hash)
+            {
+                if auth_material.is_none() {
+                    info!(
+                        "Applying unyt space override for DNA {} (no auth material \
                      stashed yet — first-run bootstrap; setup_bootstrap_auth \
                      will populate it)",
-                    dna_hash
-                );
+                        dna_hash
+                    );
+                } else {
+                    info!(
+                        "Applying unyt space override for DNA {} with base64 auth material",
+                        dna_hash
+                    );
+                }
+                apply_unyt_space_override(&mut config, &dna_hash, &joining, auth_material);
             } else {
-                info!(
-                    "Applying unyt space override for DNA {} with base64 auth material",
+                log::warn!(
+                    "Unyt DNA {} is not the current alliance DNA: no space override (needs reinstall)",
                     dna_hash
                 );
             }
-            apply_unyt_space_override(&mut config, &dna_hash, &joining, auth_material);
         }
 
         info!(
