@@ -61,9 +61,9 @@ function writeResults(dir, name, metrics) {
   return f;
 }
 
-/** Record `value` of metric m (lower is better, ms) as run `id` at day `day`. */
-function recordValue(h, id, day, value, { metric = "m.latency_ms", params, status, job = "j" } = {}) {
-  const f = writeResults(tmp(), "r.json", [{ metric, value, unit: "ms", better: "lower", ...(params ? { params } : {}) }]);
+/** Record `value` of metric m (lower is better) as run `id` at day `day`. */
+function recordValue(h, id, day, value, { metric = "m.latency_ms", params, status, job = "j", unit = "ms" } = {}) {
+  const f = writeResults(tmp(), "r.json", [{ metric, value, unit, better: "lower", ...(params ? { params } : {}) }]);
   const args = ["record", "--job", job, "--ad4m-sha", SHA, "--run-id", id, "--run-at", `2026-11-${String(day).padStart(2, "0")}T02:00:00Z`];
   if (status) args.push("--status", status);
   const r = perf([...args, f], h.env);
@@ -115,6 +115,29 @@ describe("judge", () => {
 
   test("a zero median takes no factor rule", () => {
     assert.equal(judge(rec(3), [0, 0, 0], limits).regressed, false);
+  });
+
+  test("max_cv: a noisy baseline does not fail the factor rule; a ceiling still does", () => {
+    // The cited join window. Its first three runs already vary (CV above 0.5), so the jump to 7.2 reports.
+    const join = [1.29, 0.94, 0.38, 7.2, 3.6, 2.3, 4.2];
+    const noisy = { factor: 1.5, min_delta: 1, max_cv: 0.5 };
+    const jump = judge(rec(7.2), join.slice(0, 3), noisy);
+    assert.ok(jump.cv > 0.5);
+    assert.equal(jump.regressed, false);
+    assert.equal(jump.reportOnly, true);
+    assert.match(jump.report, /does not fail/);
+    // The same jump with no max_cv is a regression: the field is what suppresses it.
+    assert.equal(judge(rec(7.2), join.slice(0, 3), { factor: 1.5, min_delta: 1 }).regressed, true);
+    // A calm baseline (CV near 0) still fails a jump.
+    const calm = judge(rec(4), [1.2, 1.25, 1.1, 1.3, 1.15, 1.22, 1.18], noisy);
+    assert.ok(calm.cv < 0.5);
+    assert.equal(calm.regressed, true);
+    assert.match(calm.reasons[0], /above the median/);
+    // A ceiling fails at once, including when the factor hit would only have been reported.
+    const capped = judge(rec(20), join, { ...noisy, ceiling: 5 });
+    assert.equal(capped.regressed, true);
+    assert.match(capped.reasons.join(" "), /ceiling 5/);
+    assert.doesNotMatch(capped.reasons.join(" "), /median/);
   });
 });
 
@@ -182,8 +205,12 @@ describe("thresholds.json", () => {
     assert.equal(limits("agent_scale.events.leaked").ceiling, 0);
     assert.equal(limits("agent_scale.rss_peak_mib").factor, 1.3);
     // A growth name also matches the rules of the metric it is the growth of: the last rule wins.
-    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 1.5, min_delta: 1 });
-    assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    // Only the growth rule opts into max_cv. The absolute series and other jobs do not.
+    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 1.5, min_delta: 1, max_cv: 0.5 });
+    assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1, max_cv: 0.5 });
+    assert.equal(limits("agent_scale.read.query_ms.median").max_cv, undefined);
+    assert.equal(limits("agent_scale.events.leaked").max_cv, undefined);
+    assert.equal(limitsFor({ job: "feed-scale", metric: "feed.newest_page.median" }, rules).max_cv, undefined);
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
@@ -429,6 +456,85 @@ describe("check", () => {
     r = check(h, "r12");
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /median 300 ms of 4 runs/);
+  });
+
+  test("agent-scale growth ratios: one noisy jump reports, a calm series still fails, a ceiling fails at once", () => {
+    const rules = loadThresholds();
+    const params = { from: 10, to: 100, links: 200 };
+    // Judge `value` against the earlier runs of one series. The window keeps the last 7.
+    const at = (metric, before, value, job = "agent-scale") => {
+      const rec = (id, day, v) => ({
+        job, metric, value: v, unit: "ratio", better: "lower", params, run_id: id, status: "passed",
+        run_at: `2026-11-${String(day).padStart(2, "0")}T03:00:00Z`,
+      });
+      const records = before.map((v, i) => rec(`b${i}`, i + 1, v)).concat([rec("now", before.length + 1, value)]);
+      return evaluateRun(records, [], "now", rules).results[0];
+    };
+
+    // shared.join p95 growth, the cited window, oldest to newest. The jump from the first three to 7.2
+    // is one noisy run: it does not fail. The same numbers on the absolute series (no max_cv) do.
+    const join = [1.29, 0.94, 0.38, 7.2, 3.6, 2.3, 4.2];
+    const once = at("agent_scale.shared.join_ms.p95.growth_10_100", join.slice(0, 3), 7.2);
+    assert.equal(once.regressed, false);
+    assert.match(once.report, /baseline CV .* is above 0\.5, so this does not fail/);
+    const tail = at("agent_scale.shared.join_ms.p95.growth_10_100", join.slice(0, -1), 4.2);
+    assert.equal(tail.regressed, false);
+    assert.match(tail.report, /does not fail/);
+    const absolute = at("agent_scale.read.query_ms.median", join.slice(0, 3), 7.2);
+    assert.equal(absolute.regressed, true, "a non-growth series keeps the factor rule");
+
+    // read.query median growth, wind-tunnel ratios, oldest to newest. The series runs from 1.5 to 25.
+    const read = [4.94, 14.63, 10.89, 7.75, 9.82, 7.29, 3.23, 7.04, 25.05, 5.11, 8.47, 1.46, 4.13, 2.56, 6.18, 10.07];
+    assert.ok(Math.min(...read) <= 1.5 && Math.max(...read) >= 25);
+    const readHit = at("agent_scale.read.query_ms.median.growth_10_100", read.slice(0, -1), read.at(-1));
+    assert.ok(readHit.cv > 0.5);
+    assert.equal(readHit.regressed, false);
+    assert.match(readHit.report, /does not fail/);
+
+    // restart first_query median growth, oldest to newest. The series runs from 6 to 205.
+    // 35.27 is a single jump off a baseline that already spans that noise.
+    const restart = [118.41, 57.01, 75.45, 175.63, 204.69, 10.44, 13.86, 18.02, 137.51, 15.49, 12.03, 10.55, 6.43, 7.77, 35.27, 15.61];
+    assert.ok(Math.min(...restart) < 7 && Math.max(...restart) > 200);
+    const restartHit = at("agent_scale.restart.first_query_ms.median.growth_10_100", restart.slice(0, 14), 35.27);
+    assert.ok(restartHit.cv > 0.5);
+    assert.equal(restartHit.regressed, false);
+    assert.match(restartHit.report, /does not fail/);
+
+    // A calm growth series that then jumps still fails.
+    const calm = at("agent_scale.shared.join_ms.p95.growth_10_100", [1.2, 1.25, 1.1, 1.3, 1.15, 1.22, 1.18], 4);
+    assert.ok(calm.cv < 0.5);
+    assert.equal(calm.regressed, true);
+    assert.match(calm.reasons[0], /above the median/);
+
+    // feed-scale is unchanged: a high-CV series still fails, and it has no max_cv.
+    const feed = at("feed.newest_page.median", [1000, 5000, 1200, 4800, 1100, 4700, 1300], 20000, "feed-scale");
+    assert.ok(feed.cv > 0.5);
+    assert.equal(feed.regressed, true);
+    assert.equal(feed.report, undefined);
+
+    // The leaked-events ceiling fails on the first run, before any baseline exists.
+    const leak = {
+      job: "agent-scale", metric: "agent_scale.events.leaked", value: 1, unit: "count", better: "lower",
+      params: { agents: 100, links: 200 }, run_id: "r1", run_at: "2026-11-01T00:00:00Z", status: "passed",
+    };
+    const leaked = evaluateRun([leak], [], "r1", rules).results[0];
+    assert.equal(leaked.regressed, true);
+    assert.match(leaked.reasons[0], /above the ceiling 0 count/);
+  });
+
+  test("a noisy growth jump prints why it did not fail and exits 0", () => {
+    const h = history();
+    const metric = "agent_scale.shared.join_ms.p95.growth_10_100";
+    const params = { from: 10, to: 100, links: 200 };
+    const opt = { metric, params, job: "agent-scale", unit: "ratio" };
+    [1.29, 0.94, 0.38].forEach((v, i) => recordValue(h, `b${i}`, i + 1, v, opt));
+    recordValue(h, "jump", 4, 7.2, opt);
+    const r = check(h, "jump", [], "agent-scale");
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, /REPORT agent-scale agent_scale\.shared\.join_ms\.p95\.growth_10_100/);
+    assert.match(r.out, /7\.2 ratio .* baseline CV .* above 0\.5, so this does not fail/);
+    assert.match(r.out, /1 metrics, 0 regressed, 1 report-only - OK/);
+    assert.equal(h.checks("agent-scale").at(-1).verdict, "report-only");
   });
 
   test("defaults to the newest run in the history; exit 2 without history", () => {
