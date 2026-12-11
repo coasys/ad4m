@@ -1,6 +1,6 @@
 # Mounts
 
-A **mount entry** is a signed Shared link that binds a **purpose** to any language, including expression-only languages such as file storage. A language exporting both `mountShapes` and `mountSnapshot` also brings subject classes and a local **mirror**.
+A **mount entry** is a signed Shared link that binds a **purpose** to any language, including expression-only languages such as file storage. A language exporting both `mountShapes` and `mountSnapshot` also brings subject classes and a local **mirror**. The web executor has no language runtime and no mount engine: its `perspective.mount`, `perspective.unmount` and `perspective.syncMount` answer 501, while `perspective.mounts` answers what the store holds.
 
 **Why:** The neighbourhood shares the language choice and shapes through its link language. The mounted language carries its own records, so the mirror does not duplicate that sync path.
 

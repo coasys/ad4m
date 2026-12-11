@@ -10,20 +10,32 @@
 //! that no purpose holds (registered by hand). Peers do not check anything:
 //! only the member who mounts writes shapes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 
-use super::mount_entry::PurposeInForce;
 use super::PerspectiveInstance;
+use crate::perspectives::shacl_parser::class_name_of;
+
+// Shape parsing and the ownership check run only when a mount writes its
+// entry — the engine side, native-only.
+#[cfg(not(target_arch = "wasm32"))]
+use super::mount_entry::PurposeInForce;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::languages::mount_types::MountShapes;
-use crate::perspectives::shacl_parser::{class_name_of, SHACLShape};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::perspectives::shacl_parser::SHACLShape;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::types::LinkQuery;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::anyhow;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::{BTreeMap, HashSet};
 
 /// Parse a `mountShapes()` set into the shapes `register_shapes` writes,
 /// refusing a shape whose name is not the last segment of its target class
 /// (#1981) and a set that names one class twice.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn parse_mount_shapes(
     lang_address: &str,
     shapes: &MountShapes,
@@ -62,6 +74,7 @@ impl PerspectiveInstance {
     /// classes is held by another purpose in force, or is a class with
     /// shape links that no purpose holds. A class `purpose` holds already
     /// may be installed over (a new build, a new shapes version).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn check_class_ownership(
         &self,
         lang_address: &str,
@@ -118,6 +131,7 @@ impl PerspectiveInstance {
 
     /// Every class node with a class index link (`<class> rdf://type
     /// ad4m://SubjectClass`).
+    #[cfg(not(target_arch = "wasm32"))]
     async fn class_nodes(&self) -> Result<Vec<String>, AnyError> {
         let mut nodes: Vec<String> = self
             .get_links(&LinkQuery {

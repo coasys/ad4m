@@ -5,7 +5,7 @@
 //! `literal:` URI scheme ([`parse_literal_value`]), and numeric/timestamp
 //! coercion helpers used by the filtering engine.
 
-use ad4m_client::literal::Literal;
+use ad4m_literal::Literal;
 use anyhow::{anyhow, Error};
 #[cfg(test)]
 use percent_encoding::utf8_percent_encode;

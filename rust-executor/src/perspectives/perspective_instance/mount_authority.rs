@@ -11,12 +11,17 @@
 //!   only Shared entries with a verified proof count. With governance draft 4 step 1: the
 //!   same "DNA link counts" predicate as the shape readers.
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::anyhow;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Error as AnyError;
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::mount_entry::SharedMount;
+#[cfg(not(target_arch = "wasm32"))]
 use super::mounts::owner_context_of;
 use super::PerspectiveInstance;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::agent::AgentContext;
 use crate::types::{DecoratedLinkExpression, LinkStatus};
 
@@ -24,6 +29,7 @@ impl PerspectiveInstance {
     /// H1: may `ctx` write `change`? Refused unless `ctx` owns this
     /// perspective: one of its owners, or the main agent of a perspective
     /// with no owner. The RPC guard has already checked the capability.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn authorise_mount_change(
         &self,
         ctx: &AgentContext,

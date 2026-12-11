@@ -23,10 +23,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ad4m_client::literal::{Literal, LiteralValue};
+use ad4m_literal::{Literal, LiteralValue};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use anyhow::anyhow;
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use anyhow::Error as AnyError;
 use chrono::{DateTime, Duration, Utc};
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
@@ -83,6 +85,7 @@ pub struct SharedMount {
 
 impl SharedMount {
     /// An entry that mounts `language` in `purpose`.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn mount(
         purpose: impl Into<String>,
         language: impl Into<String>,
@@ -100,6 +103,7 @@ impl SharedMount {
     }
 
     /// An entry that empties `purpose`.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn empty(purpose: impl Into<String>) -> Self {
         SharedMount {
             v: MOUNT_ENTRY_VERSION,
@@ -112,6 +116,7 @@ impl SharedMount {
     }
 
     /// The entry link.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn to_link(&self) -> Result<Link, AnyError> {
         let json = serde_json::to_value(self)?;
         Ok(Link {

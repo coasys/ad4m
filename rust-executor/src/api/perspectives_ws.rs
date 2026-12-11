@@ -1026,7 +1026,8 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
 }
 
 /// Preserve the typed first-mount failure across the anyhow/RPC boundary.
-fn mount_error_ws(error: deno_core::error::AnyError) -> WsRpcError {
+#[cfg(not(target_arch = "wasm32"))]
+fn mount_error_ws(error: anyhow::Error) -> WsRpcError {
     let mut rpc = WsRpcError::internal(error.to_string());
     if let Some(error) = error.downcast_ref::<crate::languages::mount_init::MountError>() {
         // All fields are strings/integers; serialization cannot fail.
@@ -1035,6 +1036,15 @@ fn mount_error_ws(error: deno_core::error::AnyError) -> WsRpcError {
     rpc
 }
 
+/// The web executor's answer for the mount engine methods (no language
+/// runtime runs there): the stub refusal of `web/stubs/`, as the identity
+/// stub's handlers return it.
+#[cfg(target_arch = "wasm32")]
+fn mount_engine_ws() -> WsRpcError {
+    WsRpcError::not_implemented(crate::web::stubs::NotAvailable("the mount engine").to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let mut perspective = guarded_perspective(&params).await?;
     let purpose = params
@@ -1065,7 +1075,13 @@ async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
     Ok(Value::Bool(true))
 }
 
+#[cfg(target_arch = "wasm32")]
+async fn mount_handler(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    Err(mount_engine_ws())
+}
+
 /// The same gate as `perspective.mount` (hook H1, mount review finding 4).
+#[cfg(not(target_arch = "wasm32"))]
 async fn unmount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let language_address = params.require_str("languageAddress")?;
     let mut perspective = guarded_perspective(&params).await?;
@@ -1082,8 +1098,14 @@ async fn unmount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(Value::Bool(true))
 }
 
+#[cfg(target_arch = "wasm32")]
+async fn unmount_handler(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    Err(mount_engine_ws())
+}
+
 /// A sync reads the language as the perspective's owner, so only its owner
 /// may ask for one (mount review finding 4).
+#[cfg(not(target_arch = "wasm32"))]
 async fn sync_mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let language_address = params.require_str("languageAddress")?;
     let mut perspective = guarded_perspective(&params).await?;
@@ -1098,6 +1120,14 @@ async fn sync_mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<V
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(report)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sync_mount_handler(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    Err(mount_engine_ws())
 }
 
 async fn mounts_handler(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
