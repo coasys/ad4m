@@ -2241,7 +2241,7 @@ export class Ad4mModel {
     }
     Object.assign(instance, data);
     // Every field given is sent, even when it equals what the read showed: the
-    // read can be stale (a call-backed language keeps its own value, e.g. Untag
+    // read can be stale (a interaction-backed language keeps its own value, e.g. Untag
     // with tags = []). The executor's set is idempotent for an unchanged value.
     (instance as any)._forced = new Set(Object.keys(data));
     await instance.save();

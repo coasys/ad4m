@@ -815,7 +815,10 @@ impl PerspectiveInstance {
     /// Whether `class_name`'s constructor makes a language call — MCP's
     /// `instance_create` checks this to keep its batch out of
     /// `create_subject`'s way, since calls cannot run inside one.
-    pub(crate) async fn constructor_is_call(&self, class_name: &str) -> Result<bool, AnyError> {
+    pub(crate) async fn constructor_is_interaction(
+        &self,
+        class_name: &str,
+    ) -> Result<bool, AnyError> {
         Ok(self
             .get_constructor_actions(class_name)
             .await?
@@ -825,7 +828,7 @@ impl PerspectiveInstance {
 
     /// `class_name`'s `ad4m://setter` for `prop` classified as calls or
     /// link actions, `None` when the shape declares none. A write that
-    /// involves a `Call` setter cannot run inside a batch
+    /// involves a `Interaction` setter cannot run inside a batch
     /// (`run_interaction_commands`), so `instances` asks here before it opens its
     /// own.
     pub(crate) async fn property_setter_kind(
@@ -838,7 +841,7 @@ impl PerspectiveInstance {
             .await?
             .map(|commands| {
                 if commands.iter().any(|c| c.action == Action::Interact) {
-                    SetterKind::Call
+                    SetterKind::Interaction
                 } else {
                     SetterKind::Links
                 }
@@ -859,7 +862,7 @@ impl PerspectiveInstance {
             .await?
             .map(|commands| {
                 if commands.iter().any(|c| c.action == Action::Interact) {
-                    SetterKind::Call
+                    SetterKind::Interaction
                 } else {
                     SetterKind::Links
                 }
@@ -870,7 +873,7 @@ impl PerspectiveInstance {
     /// on the instance `base`: one call per interaction, with
     /// `{prop: members}` as its params — what an adder or remover through
     /// an abstract class sends. Unbatched, like every call.
-    pub(crate) async fn run_member_calls(
+    pub(crate) async fn run_member_interactions(
         &self,
         class_name: &str,
         prop: &str,
@@ -884,14 +887,17 @@ impl PerspectiveInstance {
             .get_property_actions_from_shacl(class_name, prop, predicate)
             .await?
             .ok_or_else(|| anyhow!("{where_} declares no {predicate}"))?;
-        let (call_commands, _) = Self::partition_actions(commands, &where_)?;
-        let mut groups: BTreeMap<(String, String), CallGroup> = BTreeMap::new();
-        for command in &call_commands {
+        let (interaction_command_list, _) = Self::partition_actions(commands, &where_)?;
+        let mut groups: BTreeMap<(String, String), LanguageInteractionGroup> = BTreeMap::new();
+        for command in &interaction_command_list {
             let mut one = Map::new();
             one.insert(prop.to_string(), Value::Array(members.clone()));
-            Self::group_call(&mut groups, command, Some(base), one, &where_)?;
+            Self::group_language_interaction(&mut groups, command, Some(base), one, &where_)?;
         }
-        let calls: Vec<CallRun> = groups.into_values().map(CallGroup::into_run).collect();
+        let calls: Vec<LanguageInteractionRun> = groups
+            .into_values()
+            .map(LanguageInteractionGroup::into_run)
+            .collect();
         self.run_interaction_commands(&calls, None, context).await?;
         Ok(())
     }
@@ -908,7 +914,7 @@ impl PerspectiveInstance {
             .await?
             .map(|commands| {
                 if commands.iter().any(|c| c.action == Action::Interact) {
-                    SetterKind::Call
+                    SetterKind::Interaction
                 } else {
                     SetterKind::Links
                 }
@@ -918,12 +924,12 @@ impl PerspectiveInstance {
 
 /// How a property's `ad4m://setter` writes: language calls or links.
 /// `interaction_commands` refuses a mixed list (`partition_actions`), so one
-/// `Call` member classifies the whole setter.
+/// `Interaction` member classifies the whole setter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetterKind {
     /// `call` actions — the write calls into a language and cannot run
     /// inside a batch.
-    Call,
+    Interaction,
     /// Link actions (`collectionSetter`, `addLink`, `setSingleTarget`, …).
     Links,
 }
