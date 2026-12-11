@@ -801,7 +801,7 @@ pub fn envelope_signing_bytes(scid: &str, sealed: &SealedRecord) -> Result<Vec<u
 
 /// The writer of `sealed` when its signature verifies against `chain` at its head: `signer`
 /// must name a device key without the bot mark valid at the head, or the current master, and
-/// `sig` must be that key over [`envelope_signing_bytes`]. A key revoked, removed or replaced
+/// `sig` must be that key over [`envelope_signing_bytes`]. A key revoked, removed or rotated out
 /// before the head no longer counts, nor does a bot key. This is the check of a new write; a
 /// reader of a stored record checks the writer at the receipt's seq ([`verify_receipt`]).
 pub fn verify_envelope(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, RecordError> {
@@ -858,7 +858,7 @@ pub fn envelope_hash(
 /// `stores` (the multikeys the reader trusts for signed heads), and names a seq the reader's
 /// log has reached with the event `kelHash` there ([`RecordError::KelHash`] otherwise); and the
 /// envelope's `signer` was a device key without the bot mark or the
-/// master key valid at that seq, and signed it. A key revoked or replaced after the seq still
+/// master key valid at that seq, and signed it. A key revoked or rotated out after the seq still
 /// counts for this record; one revoked at or before it does not, nor one whose revoke names a
 /// `since` at or before the receipt's `time` (spec rule K17, [`RecordError::Distrusted`]).
 pub fn verify_receipt(
@@ -959,7 +959,7 @@ pub fn attestation_signing_bytes(
 }
 
 /// Checks that `attestation` is the log's current master over `key` for the identity of
-/// `chain`. An attestation by a master a rotation replaced no longer counts.
+/// `chain`. An attestation by a rotated-out master no longer counts.
 pub fn verify_attestation(
     key: &str,
     attestation: &RecoveryAttestation,
@@ -1352,7 +1352,7 @@ pub fn unwrap_key(
 /// Decrypts `sealed` of the identity whose log is `chain` with its record `key` (from
 /// [`unwrap_key`], or a key the executor unwrapped for the caller). Like [`open_record`] it
 /// checks the store's `receipt` (the writer at the receipt's seq, so a record whose writer was
-/// revoked or replaced after the write still opens), checks the recovery attestation against the
+/// revoked or rotated out after the write still opens), checks the recovery attestation against the
 /// log, refuses a record older than `seen` ([`Seen::check`], [`Seen::check_facts`]), refuses a
 /// key other than the one `keyHash` names, and raises `seen` only when the record opens.
 pub fn decrypt_record(

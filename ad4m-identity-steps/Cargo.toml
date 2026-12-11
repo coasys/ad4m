@@ -1,5 +1,5 @@
 # The identity steps that do not depend on where they run: make an identity from new words,
-# restore one from its 12 words, and replace its master key with them. The desktop's custody
+# restore one from its 12 words, and rotate its master key with them. The desktop's custody
 # service (`ad4m-custody`, over the executor's RPC) and the phone (`ad4m-phone-custody`, over
 # the identity store's HTTPS through `ViaStore`) both run these, so the two say the same things
 # and take the same decisions.

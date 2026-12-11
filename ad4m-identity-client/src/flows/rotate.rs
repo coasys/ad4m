@@ -1,4 +1,4 @@
-//! `rotate`: replace the master key. A `rotate` reveals master *n*+1 and is signed by it alone,
+//! `rotate`: rotate the master key. A `rotate` reveals master *n*+1 and is signed by it alone,
 //! so it needs the 12 words, not master *n*: a stolen device that holds master *n* cannot
 //! rotate, and the words rotate even when no device holds a master key any more.
 //!
@@ -48,7 +48,7 @@
 //!    rotation lets keep it ([`ad4m_identity_core::link::may_keep_master`]; the record's device
 //!    kind grants nothing, any linked device can write the record), sealed to its `enc` key in its joined inbox ([`super::master`], with the retry list). The store
 //!    drops every message master *n* wrote when the rotation lands, so no device takes the
-//!    replaced key after it. Each device sent the key is marked `holdsMaster: "offered"`.
+//!    rotated-out key after it. Each device sent the key is marked `holdsMaster: "offered"`.
 
 use ad4m_identity_core::build::{rotate as rotate_event, Signer};
 use ad4m_identity_core::link::may_keep_master;
@@ -369,7 +369,7 @@ async fn publish_staged<R: ExecutorRpc>(
 /// ([`held_master`], which also needs the key valid at `chain`'s head), and let keep it by the
 /// log `events` (`chain`'s events, [`may_keep_master`]). Any linked device can write the record,
 /// so neither the record's device kind nor its `holdsMaster` grants anything on its own. A
-/// fact that names a replaced master counts: that device was away at a rotation.
+/// fact that names a rotated-out master counts: that device was away at a rotation.
 pub(crate) fn kept_holders(
     record: &PrivateRecord,
     events: &[Event],
