@@ -121,15 +121,15 @@ export function interactions(address) {
 export function mountShapes() {
   ranAs("mountShapes");
   const lang = languageAddress();
-  const update = [{ action: "call", source: "this", predicate: "update", target: "{}" }];
+  const update = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
   return {
     version: mountVersion,
     shapes: [{
       name: CLASS,
       shape: {
         target_class: "mounttest://MountThing",
-        constructor_actions: [{ action: "call", source: lang + "://class/" + CLASS, predicate: "create", target: "{}" }],
-        destructor_actions: [{ action: "call", source: "this", predicate: "delete", target: "{}" }],
+        constructor_actions: [{ action: "interact", source: lang + "://class/" + CLASS, predicate: "create", target: "{}" }],
+        destructor_actions: [{ action: "interact", source: "this", predicate: "delete", target: "{}" }],
         properties: [
           { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
           { path: "mounttest://title", name: "title", max_count: 1, writable: true, alias: { TextContent: "text" }, setter: update },

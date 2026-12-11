@@ -27,7 +27,7 @@ function callingProxy(minted = MINTED) {
   return { proxy, mutate };
 }
 
-describe("a call constructor's minted URL through mutate", () => {
+describe("an interaction constructor's minted URL through mutate", () => {
   it("returns the URL in ids", async () => {
     const { proxy } = callingProxy();
     expect((await proxy.mutate([{ op: "create", class: "MountThing", id: "ignored://id", values: { title: "a" } }])).ids).toEqual([MINTED]);

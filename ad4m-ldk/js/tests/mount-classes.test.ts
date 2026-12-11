@@ -345,22 +345,22 @@ test("mount.classes: parent_shapes use the URI the executor derives from target_
     assert.deepEqual(byName.NsChild.parent_shapes, ["other://ParentRecShape"]);
 });
 
-test("resolveMountCallSources: legacy \"call\" commands are still resolved; link commands stay unchanged", () => {
+test("resolveMountCallSources: \"interact\" commands are resolved; link commands stay unchanged", () => {
     const link = { action: "addLink", source: "{language}://keep", predicate: "p", target: "{language}://keep" };
     const rm = { action: "removeLink", source: "{language}://keep", predicate: "p", target: "{language}://keep" };
     const shape = {
-        constructor_actions: [{ action: "call", source: "{language}://class/Legacy", predicate: "create", target: "{\"to\":\"{language}://t\"}" }],
+        constructor_actions: [{ action: "interact", source: "{language}://class/Legacy", predicate: "create", target: "{\"to\":\"{language}://t\"}" }],
         properties: [{ path: "p", setter: [link], remover: [rm] }],
     };
     const out = resolveMountCallSources(shape, "langabc") as any;
-    assert.equal(out.constructor_actions[0].action, "call");
+    assert.equal(out.constructor_actions[0].action, "interact");
     assert.equal(out.constructor_actions[0].source, "langabc://class/Legacy");
     assert.equal(out.constructor_actions[0].target, '{"to":"langabc://t"}');
     assert.deepEqual(out.properties[0].setter[0], link);
     assert.deepEqual(out.properties[0].remover[0], rm);
 });
 
-test("mount.classes: a class whose only placeholder is in a legacy \"call\" command discovers the address", async () => {
+test("mount.classes: a class whose only placeholder is in an \"interact\" command discovers the address", async () => {
     class LegacyOnly {
         static className = "LegacyOnly";
         static generateSHACL() {
@@ -371,7 +371,7 @@ test("mount.classes: a class whose only placeholder is in a legacy \"call\" comm
                         node_shape_uri: "l://LegacyOnlyShape",
                         target_class: "l://LegacyOnly",
                         constructor_actions: [
-                            { action: "call", source: "{language}://class/LegacyOnly", predicate: "create", target: "{language}://seed" },
+                            { action: "interact", source: "{language}://class/LegacyOnly", predicate: "create", target: "{language}://seed" },
                         ],
                         properties: [{ path: "l://n", setter: [{ action: "setSingleTarget", source: "this", predicate: "l://n", target: "value" }] }],
                     }),
@@ -396,4 +396,10 @@ test("mount.classes: a class whose only placeholder is in a legacy \"call\" comm
     assert.equal(ctor.source, "legacyaddr://class/LegacyOnly");
     assert.equal(ctor.target, "legacyaddr://seed");
     assert.equal((shapes.shapes[0].shape as any).properties[0].setter[0].target, "value");
+});
+
+test("resolveMountCallSources: a \"call\" action is not an interaction command and stays unchanged", () => {
+    const call = { action: "call", source: "{language}://class/X", predicate: "create", target: "{language}://t" };
+    const out = resolveMountCallSources({ constructor_actions: [call] }, "langabc") as any;
+    assert.deepEqual(out.constructor_actions[0], call);
 });
