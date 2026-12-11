@@ -992,13 +992,15 @@ impl SfuService {
     /// (ids qualified by node, `P3@did:key:...`). Called after every join
     /// and every departure, and when a cascade node's sessions change, so
     /// clients follow membership without inferring it from media. A
-    /// departure (`departed`: the removed DID and the instance of the room
-    /// it was in) also reaches that DID, including when that room closed;
-    /// the payload lists only the current participants of that room.
+    /// departure (`departed`: the removed DIDs and the instance of the room
+    /// they were in) also reaches those DIDs, including when that room
+    /// closed; the payload lists only the current participants of that room.
+    /// One roster names every departed DID: the hub ends the routes of an
+    /// instance with its first empty roster.
     async fn publish_roster(
         &self,
         room_id: &RoomId,
-        departed: Option<(&str, &str)>,
+        departed: Option<(&[String], &str)>,
         reason: &'static str,
     ) {
         self.publish_roster_to(room_id, departed, None, reason)
@@ -1012,7 +1014,7 @@ impl SfuService {
     async fn publish_roster_to(
         &self,
         room_id: &RoomId,
-        departed: Option<(&str, &str)>,
+        departed: Option<(&[String], &str)>,
         only: Option<&str>,
         reason: &'static str,
     ) {
@@ -1040,7 +1042,11 @@ impl SfuService {
                 .local
                 .iter()
                 .map(|p| p.agent_did.clone())
-                .chain(departed.map(|(did, _)| did.to_string()))
+                .chain(
+                    departed
+                        .into_iter()
+                        .flat_map(|(dids, _)| dids.iter().cloned()),
+                )
                 .collect(),
         };
         let revision = self.bump_roster_revision(room_id).await;
@@ -1275,10 +1281,9 @@ impl SfuService {
         drop(rooms);
 
         for (id, instance, agents) in departures {
-            for did in agents {
-                self.publish_roster(&id, Some((&did, &instance)), "stop")
-                    .await;
-            }
+            let agents: Vec<String> = agents.into_iter().collect();
+            self.publish_roster(&id, Some((&agents, &instance)), "stop")
+                .await;
         }
 
         Ok(ended)
@@ -1742,7 +1747,7 @@ impl SfuService {
         // by the next non-zero Announce from us, which for a vacated
         // room will never come.
         self.announce_room(room_id).await;
-        self.publish_roster(room_id, Some((agent_did, instance)), reason)
+        self.publish_roster(room_id, Some((&[agent_did.to_string()], instance)), reason)
             .await;
         if let Some(key) = room_id.cascade_key().filter(|_| local_count == 0) {
             let signal = CascadeSignal::Leave {

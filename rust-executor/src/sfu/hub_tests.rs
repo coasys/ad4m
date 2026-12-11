@@ -769,27 +769,41 @@ async fn participants_become(hub: &SfuHub, count: usize) {
 }
 
 /// A stop tells every session that it ended, with a roster of the room that
-/// no longer lists it: also the sessions of other executors.
+/// no longer lists it: also the sessions of other executors, each on its
+/// own connection.
 #[tokio::test]
 async fn a_stop_sends_each_agent_its_departure_roster() {
     let (hub, _local) = hub(RESUME_WINDOW).await;
     let (one, mut on_one) = connect(&hub);
+    let (two, mut on_two) = connect(&hub);
     let alice = agent();
+    let bob = agent();
     join(&hub, one, &alice, "stopped", "a-1").await;
+    join(&hub, two, &bob, "stopped", "b-1").await;
     drain(&mut on_one);
+    drain(&mut on_two);
 
     hub.handle(LOCAL_CONN, SfuRequest::StopRoom(room("stopped")), open())
         .await
         .unwrap();
 
-    let rosters: Vec<_> = drain(&mut on_one)
-        .into_iter()
-        .filter_map(|event| match event {
-            SfuEvent::Roster { roster, recipients } => Some((roster.participants, recipients)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(rosters, vec![(vec![], vec![alice.did.clone()])]);
+    let rosters = |events: Vec<SfuEvent>| -> Vec<_> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                SfuEvent::Roster { roster, recipients } => Some((roster.participants, recipients)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        rosters(drain(&mut on_one)),
+        vec![(vec![], vec![alice.did.clone()])]
+    );
+    assert_eq!(
+        rosters(drain(&mut on_two)),
+        vec![(vec![], vec![bob.did.clone()])]
+    );
 }
 
 /// A join that a stop overtook fails, and leaves the connection with no
