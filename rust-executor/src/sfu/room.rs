@@ -525,6 +525,37 @@ impl RoomManager {
     }
 }
 
+/// Here and not beside the type in `types.rs`: the web executor compiles
+/// `types.rs` without this module.
+impl super::types::SfuDataMessage {
+    /// Encode `data` as the wire form: base64 when `binary`, else UTF-8
+    /// text (lossy).
+    pub fn new(
+        sender_did: String,
+        sender_participant_id: String,
+        room: RoomId,
+        channel_label: String,
+        binary: bool,
+        data: &[u8],
+    ) -> Self {
+        let data = if binary {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data)
+        } else {
+            String::from_utf8_lossy(data).into_owned()
+        };
+        Self {
+            sender_did,
+            sender_participant_id,
+            neighbourhood_url: room.neighbourhood_url,
+            room_name: room.room_name,
+            room_instance: room.instance,
+            channel_label,
+            binary,
+            data,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,6 @@
 //! structs serialised straight to the WebSocket reply. The `#[ts(export)]`
 //! ones are part of the SDK contract (`core/src/generated/api/`).
 
-use crate::sfu::room::RoomId;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -439,34 +438,6 @@ pub struct SfuDataMessage {
     pub data: String,
 }
 
-impl SfuDataMessage {
-    /// Encode `data` as the wire form: base64 when `binary`, else UTF-8
-    /// text (lossy).
-    pub fn new(
-        sender_did: String,
-        sender_participant_id: String,
-        room: RoomId,
-        channel_label: String,
-        binary: bool,
-        data: &[u8],
-    ) -> Self {
-        let data = if binary {
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data)
-        } else {
-            String::from_utf8_lossy(data).into_owned()
-        };
-        Self {
-            sender_did,
-            sender_participant_id,
-            neighbourhood_url: room.neighbourhood_url,
-            room_name: room.room_name,
-            room_instance: room.instance,
-            channel_label,
-            binary,
-            data,
-        }
-    }
-}
 
 /// Result of a `call_join` — SDP answer + optional cascade redirect +
 /// stream mapping for the joining peer.
