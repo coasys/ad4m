@@ -119,19 +119,17 @@ struct Conn {
     /// Counts the losses, so a resume window that a later loss restarted
     /// does not end the connection.
     losses: u64,
-    remote: bool,
     joins: JoinBucket,
 }
 
 impl Conn {
-    fn new(sink: SfuEventSink, remote: bool) -> Self {
+    fn new(sink: SfuEventSink) -> Self {
         Conn {
             sink: Some(sink),
             held: VecDeque::new(),
             sessions: HashMap::new(),
             pending: HashMap::new(),
             losses: 0,
-            remote,
             joins: JoinBucket::new(),
         }
     }
@@ -208,7 +206,7 @@ struct RouteState {
 impl Routes {
     fn new(local: SfuEventSink) -> Self {
         let mut conns = HashMap::new();
-        conns.insert(LOCAL_CONN, Conn::new(local, false));
+        conns.insert(LOCAL_CONN, Conn::new(local));
         Routes {
             state: StdMutex::new(RouteState {
                 conns,
@@ -326,7 +324,7 @@ impl SfuHub {
         let mut state = self.routes.lock();
         let id = state.next;
         state.next += 1;
-        state.conns.insert(id, Conn::new(sink, true));
+        state.conns.insert(id, Conn::new(sink));
         id
     }
 
@@ -422,18 +420,19 @@ impl SfuHub {
         request: SfuRequest,
         authorised: SfuJoinGate,
     ) -> SfuResult {
-        let remote = {
+        // Every other connection is from the network ([`Self::connect`]).
+        let remote = conn != LOCAL_CONN;
+        {
             let mut state = self.routes.lock();
             let Some(c) = state.conns.get_mut(&conn) else {
                 return Err(SfuError::Failed("The connection has ended".into()));
             };
-            if c.remote && matches!(request, SfuRequest::Join(_)) && !c.joins.take() {
+            if remote && matches!(request, SfuRequest::Join(_)) && !c.joins.take() {
                 return Err(SfuError::Failed(
                     "Too many joins on this connection: wait and try again".into(),
                 ));
             }
-            c.remote
-        };
+        }
         match &request {
             SfuRequest::StopRoom(_)
             | SfuRequest::ListRooms
