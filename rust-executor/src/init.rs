@@ -556,6 +556,7 @@ mod tests {
     /// A lock-only folder whose `executor.lock` is a (dangling) symlink is
     /// refused: `take` would otherwise create the link's target outside the
     /// folder. A regular lock-only folder is still accepted.
+    #[cfg(unix)]
     #[test]
     fn reset_refuses_a_symlinked_lock_file() {
         let dir = tempfile::tempdir().unwrap();
