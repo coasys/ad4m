@@ -111,8 +111,9 @@ through the `init` and operator record after it, so it refuses while an
 executor runs on the folder; it also refuses a folder that shows no
 executor state of its own (merely containing an `ad4m` folder does not
 qualify), a canonical target it must never empty (the filesystem root, the
-home or config/data directories), a target that does not exist yet spelled
-with a `..` component, or a marker held by a symlink.
+home or config/data directories), a canonical target that is not valid
+UTF-8, a target that does not exist yet spelled with a `..` component, or a
+marker held by a symlink.
 `--operator` is checked and the seed is read before the wipe — unusable
 inputs leave the old state untouched — and a supplied
 `--network-bootstrap-seed` is staged at the wiped folder's

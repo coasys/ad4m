@@ -246,6 +246,8 @@ fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), A
 ///   ([`canonical_reset_target`]);
 /// - the canonical target is the filesystem root or a well-known parent
 ///   directory ([`dangerous_reset_target`]);
+/// - the canonical target is not valid UTF-8 — the caller hands it to the
+///   `init` after the wipe as a `String`;
 /// - the folder is non-empty (more than `executor.lock`) with no evidence of
 ///   being the executor's own, or a marker name is a symlink
 ///   ([`check_executor_state`]). A mistyped `--data-path` cannot empty an
@@ -268,6 +270,16 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
              must never empty — check --data-path.",
             app_data_path.display(),
             canonical.display()
+        );
+    }
+    // The caller hands the canonical target to the `init` after the wipe as a
+    // `String`: a target that is not valid UTF-8 could not be named to it
+    // without a lossy `�` conversion, which would populate a sibling folder.
+    if canonical.to_str().is_none() {
+        bail!(
+            "Refusing to reset {}: it resolves to {canonical:?}, which is not \
+             valid UTF-8 — check --data-path.",
+            app_data_path.display(),
         );
     }
     if canonical.exists() {
@@ -701,5 +713,26 @@ mod tests {
         assert!(!used.join("ad4m_db.sqlite").exists());
         assert!(!used.join("extra.txt").exists());
         assert!(used.join(DataFolderLock::FILE_NAME).exists());
+    }
+
+    /// A canonical target that is not valid UTF-8 is refused before the wipe:
+    /// the `init` after it takes the folder as a `String`, and a lossy
+    /// conversion would make it populate a sibling directory instead.
+    /// (Unix-only: a non-UTF-8 name needs `OsStr::from_bytes`.)
+    #[cfg(unix)]
+    #[test]
+    fn reset_refuses_a_non_utf8_target() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let weird = dir.path().join(std::ffi::OsStr::from_bytes(b"data-\xff"));
+        fs::create_dir(&weird).unwrap();
+        fs::write(weird.join("ad4m_db.sqlite"), "db").unwrap();
+        let err = reset_data_folder(&weird).err().unwrap().to_string();
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(weird.join("ad4m_db.sqlite").exists(), "nothing was wiped");
+        assert!(
+            !weird.join(DataFolderLock::FILE_NAME).exists(),
+            "a refused folder keeps no trace"
+        );
     }
 }

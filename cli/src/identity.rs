@@ -35,8 +35,9 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 
 /// `ad4m-executor init [--operator <did>] [--reset]`: `init` runs the executor's init
 /// (`data_path`, `seed`). With `--reset` the data folder is emptied first
-/// (`reset_data_folder`, which refuses while an executor runs on it, on a dangerous
-/// canonical target, or while it holds no evidence of being the executor's own):
+/// (`reset_data_folder`, which refuses while an executor runs on it, on a
+/// dangerous or non-UTF-8 canonical target, or while it holds no evidence of
+/// being the executor's own):
 /// the operator record dies with it, so nothing is checked or refused before
 /// `init`, and the operator is recorded on the fresh database. Everything the
 /// wipe could destroy is validated or read first: the operator must be a
@@ -91,7 +92,12 @@ pub fn init_with_operator(
         // used: the original one may now resolve through an entry the wipe
         // removed (a `..` through a child inside the folder).
         dir = canonical;
-        data_path = Some(dir.to_string_lossy().into_owned());
+        // UTF-8 is a `reset_data_folder` precondition: this cannot lose.
+        data_path = Some(
+            dir.to_str()
+                .expect("the canonical reset target is valid UTF-8")
+                .to_owned(),
+        );
         db = database_path(data_path.as_deref());
         // The agent is deleted: the CLI's cached token and saved Unyt session go
         // too — whether or not the `init` after this succeeds.
@@ -102,7 +108,12 @@ pub fn init_with_operator(
             // included — has no surviving path for `init` to re-read.
             let staged = dir.join("mainnet_seed.seed");
             std::fs::write(&staged, seed_data)?;
-            seed = Some(staged.to_string_lossy().into_owned());
+            seed = Some(
+                staged
+                    .to_str()
+                    .expect("the canonical reset target is valid UTF-8")
+                    .to_owned(),
+            );
         }
         Some(guard)
     } else {
