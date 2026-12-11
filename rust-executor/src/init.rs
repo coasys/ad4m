@@ -240,17 +240,21 @@ fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), A
 /// wipe: the spelling it gave may now resolve through an entry the wipe removed
 /// (a `..` through a child inside the folder).
 ///
-/// Refusals run before anything is written, so a refused folder keeps no
-/// `executor.lock` either:
+/// The refusals before the lock is taken run before anything is written, so a
+/// folder refused there keeps no trace, not even an `executor.lock`:
 /// - the target does not exist yet and its spelling holds a `..` component
 ///   ([`canonical_reset_target`]);
 /// - the canonical target is the filesystem root or a well-known parent
 ///   directory ([`dangerous_reset_target`]);
-/// - another executor holds the folder's lock ([`ExitReason::DataFolderBusy`]);
 /// - the folder is non-empty (more than `executor.lock`) with no evidence of
 ///   being the executor's own, or a marker name is a symlink
 ///   ([`check_executor_state`]). A mistyped `--data-path` cannot empty an
 ///   unrelated folder.
+///
+/// At or past the lock step a refusal can leave `executor.lock` behind: a busy
+/// folder's is the running executor's own ([`ExitReason::DataFolderBusy`]), and
+/// one after `take` — the re-check or a failed removal — drops the guard but
+/// keeps the file `take` created.
 ///
 /// A missing or empty folder is not an error — there is nothing to reset.
 pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBuf), AnyError> {
@@ -584,6 +588,21 @@ mod tests {
         assert_eq!(exit_code_of(&err), ExitReason::DataFolderBusy.code());
         assert!(dir.path().join("ad4m").exists());
         assert!(dir.path().join("ad4m_db.sqlite").exists());
+    }
+
+    /// Unlike a refusal before the lock step, one at it leaves `executor.lock`
+    /// in the folder — the running executor's own, which must stay.
+    #[test]
+    fn reset_refused_on_a_busy_folder_keeps_the_executors_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ad4m_db.sqlite"), "db").unwrap();
+        let _held = DataFolderLock::take(dir.path()).unwrap();
+        let err = reset_data_folder(dir.path()).err().unwrap();
+        assert_eq!(exit_code_of(&err), ExitReason::DataFolderBusy.code());
+        assert!(
+            dir.path().join(DataFolderLock::FILE_NAME).exists(),
+            "the running executor's lock file is no trace of this refusal"
+        );
     }
 
     /// Nothing to reset is not an error: an empty folder, a missing folder and a
