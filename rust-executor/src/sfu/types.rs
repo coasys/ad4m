@@ -259,6 +259,12 @@ pub struct SfuMigrateEvent {
     pub target_did: String,
     pub neighbourhood_url: String,
     pub room_name: String,
+    /// The session the migration is about. Every session of `target_did`
+    /// gets it; only this one moves.
+    pub participant_id: String,
+    /// The room that session is in, as its join reply names it
+    /// ([`CallSessionInfo::room_instance`]).
+    pub room_instance: String,
     /// DID of the SFU node the participant should reconnect to.
     pub migrate_to_did: String,
 }

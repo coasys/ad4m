@@ -436,7 +436,9 @@ export class NeighbourhoodClient {
      * Subscribe to cascade rebalance migration events for `targetDid`.
      * The server publishes an `sfu-migrate` event when the cascade
      * rebalancer decides a participant should move to a less-loaded
-     * node.  Returns an unsubscribe function.
+     * node.  An agent in the call on two devices gets the events of both:
+     * each names the session that is to move (`participantId`) and its
+     * `roomInstance`.  Returns an unsubscribe function.
      */
     subscribeSfuMigrateEvent(
         targetDid: string,
@@ -448,6 +450,8 @@ export class NeighbourhoodClient {
                 targetDid: event.targetDid,
                 neighbourhoodUrl: event.neighbourhoodUrl,
                 roomName: event.roomName,
+                participantId: event.participantId,
+                roomInstance: event.roomInstance,
                 migrateToDid: event.migrateToDid,
             })
         })

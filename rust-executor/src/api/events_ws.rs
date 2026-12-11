@@ -2405,6 +2405,8 @@ mod event_spec_tests {
                     target_did: "did:a".into(),
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    participant_id: "p1".into(),
+                    room_instance: "i1".into(),
                     migrate_to_did: "did:b".into(),
                 }),
             ),

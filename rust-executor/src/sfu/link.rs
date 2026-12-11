@@ -27,7 +27,8 @@
 //! a fresh statement of its agent. A session whose resume the service
 //! refuses (a new child knows no session; a remote service ends the
 //! sessions of a connection that does not come back in its resume window)
-//! is lost: the link sends its agent the room's roster without it. The SDK
+//! is lost: when the last roster the link published for its room instance
+//! lists it, the link sends its agent that roster without it. The SDK
 //! sees that its session is not listed, asks `sfu.callResume`, gets
 //! `listed: false`, and rebuilds or ends the call. A stream whose resume
 //! pass fails is retired: it is closed, and no event of it is published
@@ -569,7 +570,11 @@ impl SfuLink {
                         roster.room_instance =
                             scoped_instance(&self.service, &roster.room_instance);
                     }
-                    _ => {}
+                    SfuEvent::Migrate(migrate) => {
+                        migrate.room_instance =
+                            scoped_instance(&self.service, &migrate.room_instance);
+                    }
+                    SfuEvent::Renegotiation(_) | SfuEvent::SessionReplaced(_) => {}
                 }
                 let Some(event) = self.sessions.admitted(&self.service, &event) else {
                     debug!(
@@ -659,9 +664,9 @@ impl SfuLink {
     }
 
     /// Resume every session the executor holds on this service over
-    /// `open`. A session whose resume the service refuses is lost: forget
-    /// it and send its agent the roster without it. False when the link
-    /// failed on the way, so the caller tries again.
+    /// `open`. A session whose resume the service refuses is lost
+    /// ([`Self::lose`]). False when the link failed on the way, so the
+    /// caller tries again.
     async fn resume_all(&self, open: &Open) -> bool {
         for (session, signer) in self.sessions.on(&self.service) {
             let proof = signer
@@ -711,7 +716,8 @@ impl SfuLink {
     }
 
     /// `session` is gone from the service: forget it, and send its agent the
-    /// roster without it.
+    /// roster without it, when a roster this link carried lists it
+    /// ([`Rosters::without`]).
     fn lose(&self, session: &SfuSessionRef) {
         info!(
             "SFU: session {} is no longer on the SFU service {}",

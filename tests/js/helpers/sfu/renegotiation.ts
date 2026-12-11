@@ -123,6 +123,8 @@ export interface JoinNode {
 export interface JoinReply {
   sdpAnswer: string;
   participantId: string;
+  /** The room the session is in; its rosters, data and migrations name it. */
+  roomInstance: string;
   redirectTo?: string;
   streamMapping: string[];
   /** Where the joined room is, with its key: another executor's join takes it as `target`. */

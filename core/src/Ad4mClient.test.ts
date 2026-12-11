@@ -1129,13 +1129,14 @@ describe('NeighbourhoodClient', () => {
         const room = { neighbourhoodUrl: 'neighbourhood://n', roomName: 'r' };
         ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:other', participantId: 'P2', offerId: 'o2', ...room, sdpOffer: '{}' }));
         ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}' }));
-        ws.emit(event('sfu-migrate', { targetDid: 'did:me', ...room, migrateToDid: 'did:node' }));
+        const migration = { targetDid: 'did:me', ...room, participantId: 'P1', roomInstance: 'i1', migrateToDid: 'did:node' };
+        ws.emit(event('sfu-migrate', migration));
         const message = { senderDid: 'did:other', senderParticipantId: 'P2', ...room, roomInstance: 'i1', channelLabel: 'chat', binary: false, data: 'hi' };
         ws.emit(event('sfu-data', message));
 
         expect(offers).toHaveBeenCalledTimes(1);
         expect(offers).toHaveBeenCalledWith({ targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}', trackMapping: undefined });
-        expect(migrations).toHaveBeenCalledWith({ targetDid: 'did:me', ...room, migrateToDid: 'did:node' });
+        expect(migrations).toHaveBeenCalledWith(migration);
         expect(data).toHaveBeenCalledWith(expect.objectContaining(message));
 
         releaseOffers();

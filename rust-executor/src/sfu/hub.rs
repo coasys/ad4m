@@ -213,7 +213,8 @@ pub(super) fn event_session(event: &SfuEvent) -> Option<&str> {
     match event {
         SfuEvent::Renegotiation(e) => Some(&e.participant_id),
         SfuEvent::SessionReplaced(e) => Some(&e.participant_id),
-        _ => None,
+        SfuEvent::Migrate(e) => Some(&e.participant_id),
+        SfuEvent::Data { .. } | SfuEvent::Roster { .. } => None,
     }
 }
 
@@ -222,7 +223,8 @@ pub(super) fn event_instance(event: &SfuEvent) -> Option<&str> {
     match event {
         SfuEvent::Data { message, .. } => Some(&message.room_instance),
         SfuEvent::Roster { roster, .. } => Some(&roster.room_instance),
-        SfuEvent::Renegotiation(_) | SfuEvent::SessionReplaced(_) | SfuEvent::Migrate(_) => None,
+        SfuEvent::Migrate(e) => Some(&e.room_instance),
+        SfuEvent::Renegotiation(_) | SfuEvent::SessionReplaced(_) => None,
     }
 }
 

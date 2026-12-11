@@ -692,6 +692,8 @@ mod tests {
                 target_did: "did:a".into(),
                 neighbourhood_url: "neighbourhood://n".into(),
                 room_name: "r".into(),
+                participant_id: "p1".into(),
+                room_instance: "i1".into(),
                 migrate_to_did: "did:node2".into(),
             }),
         ];

@@ -860,6 +860,8 @@ impl SfuService {
                                         target_did: victim.agent_did.clone(),
                                         neighbourhood_url: room.id.neighbourhood_url.clone(),
                                         room_name: room.id.room_name.clone(),
+                                        participant_id: victim.id.to_string(),
+                                        room_instance: room.public_instance.clone(),
                                         migrate_to_did: target_did,
                                     });
                                     mgr.record_rebalance(&room_id_str);

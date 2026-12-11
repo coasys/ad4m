@@ -52,8 +52,8 @@ use super::service::SfuServiceConfig;
 /// The hidden `ad4m-executor` subcommand that runs [`run_worker`].
 pub const WORKER_SUBCOMMAND: &str = "sfu-worker";
 
-/// How long the child may take to bind, probe and start before the executor
-/// gives up on it.
+/// How long the child may take to read the start message, bind, probe and
+/// start before the executor gives up on it.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The pauses before a new child starts.
 const BACKOFF: Backoff = Backoff {
@@ -278,19 +278,18 @@ fn opener(config: SfuServiceConfig, spawner: Spawner) -> Opener {
                 not_started(format!("Could not start the SFU service process: {e}"))
             })?;
             let pid = child.as_ref().and_then(|child| child.id());
-            write_line(&mut writer, &ToService::Start { config })
-                .await
-                .map_err(|e| {
-                    not_started(format!("Could not start the SFU service process: {e}"))
-                })?;
             let mut reader = BufReader::new(reader);
-            let first = tokio::time::timeout(READY_TIMEOUT, read_line(&mut reader))
-                .await
-                .map_err(|_| not_started("The SFU service process did not start in time".into()))?
-                .map_err(|e| not_started(format!("The SFU service process did not start: {e}")))?
-                .ok_or_else(|| {
-                    not_started("The SFU service process ended before it started".into())
-                })?;
+            // One deadline for the start message and its answer: a child that
+            // does not read its stdin blocks the write once the pipe is full.
+            // Returning drops the pipes and the child, which kills it.
+            let first = tokio::time::timeout(READY_TIMEOUT, async {
+                write_line(&mut writer, &ToService::Start { config }).await?;
+                read_line(&mut reader).await
+            })
+            .await
+            .map_err(|_| not_started("The SFU service process did not start in time".into()))?
+            .map_err(|e| not_started(format!("The SFU service process did not start: {e}")))?
+            .ok_or_else(|| not_started("The SFU service process ended before it started".into()))?;
             let status = match serde_json::from_slice::<FromService>(&first) {
                 Ok(FromService::Started { result: Ok(status) }) => status,
                 Ok(FromService::Started { result: Err(e) }) => return Err(not_started(e)),
@@ -502,6 +501,34 @@ mod tests {
         let why = started.err().expect("the child did not start");
         assert!(why.contains("unreadable line"), "{why}");
         assert!(!why.contains("a-room-key"), "{why}");
+    }
+
+    /// A child that never reads its stdin cannot hold the start: one deadline
+    /// covers the start message and its answer, and the child's pipes close.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_that_does_not_read_the_start_message_does_not_hold_the_start() {
+        // A pipe smaller than the start message, as a full pipe buffer is.
+        let (executor_end, mut child_end) = tokio::io::duplex(16);
+        let (reader, writer) = tokio::io::split(executor_end);
+        let io = ChildIo {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            child: None,
+        };
+        let (events, _seen) = event_channel();
+        let started = tokio::time::timeout(
+            READY_TIMEOUT * 2,
+            start(spawner_of(vec![io]), events, SfuSessions::new()),
+        )
+        .await
+        .expect("the start ends at its deadline");
+        let why = started.err().expect("the child did not start");
+        assert!(why.contains("did not start in time"), "{why}");
+        // The executor let go of the pipes: the stream ends.
+        let mut written = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut child_end, &mut written)
+            .await
+            .unwrap();
     }
 
     fn status() -> SfuNodeStatus {
