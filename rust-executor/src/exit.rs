@@ -138,6 +138,19 @@ pub fn stop_when_closed(
 /// The exclusive lock on a data folder: one executor per folder. Held until the process
 /// ends; the operating system frees it then, also after a crash.
 pub struct DataFolderLock {
+    /// The open lock file: the operating system frees the lock when it
+    /// closes, so the guard keeps it for its life. On Windows the handle
+    /// below already keeps it.
+    #[cfg(unix)]
+    _file: std::fs::File,
+    /// The held file's identity. On unix its metadata — compared against a
+    /// candidate's device and inode, never by opening the candidate: a FIFO
+    /// in the paths a caller checks cannot block (an open would wait for a
+    /// writer). On Windows the `same_file` handle — volume serial number and
+    /// file index.
+    #[cfg(unix)]
+    identity: std::fs::Metadata,
+    #[cfg(windows)]
     file: same_file::Handle,
 }
 
@@ -158,6 +171,11 @@ impl DataFolderLock {
             .open(&path)?;
         match file.try_lock() {
             Ok(()) => Ok(DataFolderLock {
+                #[cfg(unix)]
+                identity: file.metadata()?,
+                #[cfg(unix)]
+                _file: file,
+                #[cfg(windows)]
                 file: same_file::Handle::from_file(file)?,
             }),
             Err(std::fs::TryLockError::WouldBlock) => Err(StartRefused::new(
@@ -175,16 +193,34 @@ impl DataFolderLock {
     }
 
     /// Whether `path` names the file this guard holds — whatever its spelling.
-    /// Compared by file identity (`same_file::Handle`: device and inode on
-    /// unix, volume serial number and file index on Windows), so another hard
+    /// Compared by file identity (device and inode on unix, volume serial
+    /// number and file index on Windows), from metadata only — the candidate
+    /// is never opened, so a FIFO in the paths a caller checks cannot block:
+    /// an open would wait for a writer that may never come. Another hard
     /// link to the lock, a symlink standing at `path`, or a spelling a
     /// case-insensitive volume folds onto the lock's real name all match.
     /// A path that cannot be examined does not match.
     pub fn holds_file(&self, path: &Path) -> bool {
-        let Ok(candidate) = same_file::Handle::from_path(path) else {
-            return false;
-        };
-        candidate == self.file
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(candidate) = std::fs::metadata(path) else {
+                return false;
+            };
+            return candidate.dev() == self.identity.dev()
+                && candidate.ino() == self.identity.ino();
+        }
+        #[cfg(windows)]
+        {
+            let Ok(candidate) = same_file::Handle::from_path(path) else {
+                return false;
+            };
+            return candidate == self.file;
+        }
+        #[cfg(not(any(unix, windows)))]
+        compile_error!(
+            "the held lock's file identity has a unix and a windows implementation only"
+        );
     }
 }
 

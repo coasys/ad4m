@@ -1556,6 +1556,37 @@ mod tests {
         assert!(other_lock.exists(), "another folder's lock is kept");
     }
 
+    /// A FIFO in the cleanup's candidates — here the session path itself —
+    /// cannot hold the cleanup: the held-lock check compares file identity
+    /// from metadata and never opens the candidate, while opening a FIFO
+    /// would wait for a writer that may never come. Completion is the
+    /// assertion; the bound only keeps a regression from hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn remove_saved_session_does_not_block_on_a_fifo() {
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(held_dir.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&session)
+            .status()
+            .unwrap()
+            .success());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let session = session.clone();
+            move || {
+                let _ = done_tx.send(remove_saved_session(&session, &held));
+            }
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("the cleanup did not return")
+            .expect("the cleanup failed");
+        assert!(!session.exists(), "the FIFO the session named is removed");
+    }
+
     /// The cache predicate matches the exact name `proof_path` writes —
     /// `<sel>.proof-<64 lowercase hex>.json`: another session's file that merely
     /// starts like a cache, `<sel>.proof-backup.json`, survives, as do names
