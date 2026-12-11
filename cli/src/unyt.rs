@@ -223,6 +223,26 @@ pub(crate) fn session_in_reset_target(
     Ok(resolved.starts_with(canonical_target))
 }
 
+/// The session path the cleanup after the wipe uses: `session_file` with its
+/// parent resolved to canonical form before the wipe. The wipe may delete a
+/// directory the spelling goes through — a symlinked `session-dir` inside the
+/// data folder pointing outside — and the original spelling then resolves to
+/// nothing, so the session and the provision caches it really names would
+/// survive. The selected filename is kept, never resolved through, and a
+/// parent that cannot be resolved keeps the given spelling.
+pub(crate) fn session_path_before_wipe(session_file: &Path) -> PathBuf {
+    let Some(name) = session_file.file_name() else {
+        return session_file.to_path_buf();
+    };
+    let parent = session_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    rust_executor::init::canonical_through_existing(parent)
+        .map(|parent| parent.join(name))
+        .unwrap_or_else(|_| session_file.to_path_buf())
+}
+
 /// Removes the saved session at `session_file` and every provision cache beside
 /// it — never the folder or anything else it holds: `AD4M_HOSTING_SESSION` may
 /// point into a directory of unrelated files, and a `--data-path` may make that

@@ -54,9 +54,12 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// removed (a `..` through a child inside it).
 /// Once the wipe completes, `on_reset` runs on the held lock and the session
 /// file (the `ad4m` CLI's login state is dropped) whether or not the `init`
-/// after it succeeds. The
-/// folder's lock stays held through all of it — `reset_data_folder`'s guard —
-/// so no `run` can come up on a half-initialized folder.
+/// after it succeeds. The session's parent is resolved before the wipe
+/// (`unyt::session_path_before_wipe`): a directory the spelling went through
+/// may not survive it — a symlinked `session-dir` inside the folder pointing
+/// outside — and the file the session really names is still removed then.
+/// The folder's lock stays held through all of it — `reset_data_folder`'s
+/// guard — so no `run` can come up on a half-initialized folder.
 /// Without `--reset`, on a data folder `init` made before (it holds the seed),
 /// `--operator` records (or refuses) the operator
 /// first, and without `--network-bootstrap-seed` it stops there: the folder keeps its seed
@@ -110,6 +113,13 @@ pub fn init_with_operator(
                 session_file.display()
             );
         }
+        // The session's parent resolved before the wipe: a directory the
+        // spelling goes through may not survive it — a symlinked
+        // `session-dir` inside the folder pointing outside is removed with
+        // the rest — and the original spelling then resolves to nothing while
+        // the session it really names lives on. `on_reset` gets the stable
+        // path so the session and its proof caches are still removed.
+        let session_file = crate::unyt::session_path_before_wipe(session_file);
         let (guard, canonical) = rust_executor::init::reset_data_folder(&dir)?;
         // Past the wipe the canonical target it ran on is the only spelling
         // used: the original one may now resolve through an entry the wipe
@@ -124,7 +134,7 @@ pub fn init_with_operator(
         db = database_path(data_path.as_deref());
         // The agent is deleted: the CLI's cached token and saved Unyt session go
         // too — whether or not the `init` after this succeeds.
-        on_reset(&guard, session_file)?;
+        on_reset(&guard, &session_file)?;
         if let Some(seed_data) = seed_data {
             // `init` consumes the captured bytes, staged at its own target: a
             // seed given inside the wiped folder — a symlink to a file outside
@@ -1468,5 +1478,56 @@ mod tests {
         assert!(session.exists(), "its other name is kept too");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// `AD4M_HOSTING_SESSION` may name a file behind a symlinked directory
+    /// inside the data folder (`DATA/session-dir` -> an external config
+    /// directory). The wipe deletes the link with the rest, and the cleanup
+    /// still removes the session and its proof caches where they really
+    /// live: the session's parent is resolved before the wipe.
+    #[cfg(unix)]
+    #[test]
+    fn init_with_reset_removes_a_session_behind_a_symlinked_dir() {
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-slink-{}", std::process::id()));
+        let external =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-slink-out-{}", std::process::id()));
+        for d in [&dir, &external] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
+        std::os::unix::fs::symlink(&external, dir.join("session-dir")).unwrap();
+        let session = dir.join("session-dir").join("hosting-session.json");
+        std::fs::write(external.join("hosting-session.json"), "{}").unwrap();
+        let proof = external.join(format!(
+            "hosting-session.json.proof-{}.json",
+            "a".repeat(64)
+        ));
+        std::fs::write(&proof, "{}").unwrap();
+        std::fs::write(external.join("unrelated.txt"), "keep me").unwrap();
+
+        init_with_operator(
+            Some(dir.to_str().unwrap().to_string()),
+            None,
+            None,
+            true,
+            &session,
+            |_, _| Ok(()),
+            |held, session| crate::unyt::remove_saved_session(session, held),
+        )
+        .unwrap();
+        assert!(!dir.join("session-dir").exists(), "the link was wiped");
+        assert!(
+            !external.join("hosting-session.json").exists(),
+            "the session behind the deleted link is removed"
+        );
+        assert!(!proof.exists(), "its proof caches too");
+        assert!(
+            external.join("unrelated.txt").exists(),
+            "unrelated files stay"
+        );
+        assert!(dir.join("executor.lock").exists(), "the held lock survives");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&external);
     }
 }
