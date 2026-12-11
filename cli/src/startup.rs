@@ -28,25 +28,30 @@ pub fn executor_data_path() -> PathBuf {
 /// deleted: kept, the next call presents a dead token and `unyt join` reuses a
 /// provision bound to a key that is gone. Only those files are removed — the
 /// folders stay with whatever else they hold, and a `--data-path` naming one of
-/// them keeps the state `init` just wrote.
-fn clear_login_state_under(cap_token: &Path, session_file: &Path) -> Result<()> {
-    if cap_token.exists() {
+/// them keeps the state `init` just wrote. Whatever resolves to the file
+/// `held` locks is skipped, never unlinked.
+fn clear_login_state_under(
+    cap_token: &Path,
+    session_file: &Path,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    if !held.holds_file(cap_token) && cap_token.exists() {
         std::fs::remove_file(cap_token)
             .with_context(|| format!("Could not remove `{}`", cap_token.display()))?;
     }
-    crate::unyt::remove_saved_session(session_file)
+    crate::unyt::remove_saved_session(session_file, held)
 }
 
 /// Removes the `ad4m` CLI's login state: `~/.ad4m-cli/cap_token` and the host
-/// session the Unyt resolver points at (`AD4M_HOSTING_SESSION`, else
-/// `<config dir>/ad4m/hosting-session.json`) with its `.proof-<hash>.json`
-/// caches.
+/// session at `session_file` with its `.proof-<hash>.json` caches. `held` is
+/// the lock the reset holds on the wiped folder: whatever names its file is
+/// skipped, never unlinked.
 /// `ad4m-executor init --reset` calls it once the data folder is wiped.
-pub fn clear_login_state() -> Result<()> {
-    clear_login_state_under(
-        &data_path()?.join("cap_token"),
-        &crate::unyt::session_path(),
-    )
+pub fn clear_login_state(
+    session_file: &Path,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    clear_login_state_under(&data_path()?.join("cap_token"), session_file, held)
 }
 
 pub fn get_executor_port() -> Result<u16> {
@@ -136,13 +141,17 @@ mod tests {
     /// `AD4M_HOSTING_SESSION`-style override path) with its `.proof-<hash>.json`
     /// caches. The folders and every unrelated file in them stay — a
     /// `--data-path` may put freshly initialized executor state there, or the
-    /// override's parent may hold other files.
+    /// override's parent may hold other files. A file that is the lock the
+    /// reset holds is skipped by identity, whatever its name.
     #[test]
     fn a_reset_removes_only_the_cli_login_files() {
         let root = std::env::temp_dir().join(format!("ad4m-cli-loginstate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cli_dir = root.join("ad4m-cli");
         let session_dir = root.join("custom-config");
+        let held_dir = root.join("data");
+        std::fs::create_dir_all(&held_dir).unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(&held_dir).unwrap();
         let cap_token = cli_dir.join("cap_token");
         let session = session_dir.join("my-session.json");
         std::fs::create_dir_all(&cli_dir).unwrap();
@@ -167,7 +176,7 @@ mod tests {
         )
         .unwrap();
 
-        clear_login_state_under(&cap_token, &session).unwrap();
+        clear_login_state_under(&cap_token, &session, &held).unwrap();
         assert!(!cap_token.exists());
         assert!(!session.exists());
         assert!(!session_dir.join(cache(&"d".repeat(64))).exists());
@@ -182,8 +191,13 @@ mod tests {
             .join("other-session.json.proof-cafebabe.json")
             .exists());
         // Missing files are fine, and no folder is ever removed.
-        clear_login_state_under(&cap_token, &session).unwrap();
+        clear_login_state_under(&cap_token, &session, &held).unwrap();
         assert!(cli_dir.exists() && session_dir.exists());
+        // The lock the reset holds keeps all of its names.
+        let lock_alias = session_dir.join("held-lock.json");
+        std::fs::hard_link(held_dir.join("executor.lock"), &lock_alias).unwrap();
+        clear_login_state_under(&cap_token, &lock_alias, &held).unwrap();
+        assert!(lock_alias.exists() && held_dir.join("executor.lock").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

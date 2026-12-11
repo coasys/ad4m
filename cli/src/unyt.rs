@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_INDEX: &str = "https://hosting.ad4m.dev";
 const PASSWORD_ENV: &str = "AD4M_HOSTING_PASSWORD";
-pub(crate) const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
+const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
 
 #[derive(Debug, Subcommand)]
 pub enum UnytFunctions {
@@ -139,9 +139,18 @@ pub struct HostSession {
     pub email: String,
 }
 
+/// The session file the Unyt commands use. `SESSION_ENV` is read only here;
+/// everything that decides or acts on the session takes the resolved path as
+/// an argument.
 pub fn session_path() -> PathBuf {
-    if let Ok(p) = std::env::var(SESSION_ENV) {
-        return PathBuf::from(p);
+    session_path_for(std::env::var(SESSION_ENV).ok().map(PathBuf::from))
+}
+
+/// The resolution with `AD4M_HOSTING_SESSION` already read: an override wins,
+/// else `<config dir>/ad4m/hosting-session.json`.
+fn session_path_for(override_path: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = override_path {
+        return p;
     }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -196,17 +205,22 @@ fn proof_file_name(name: &str) -> impl Fn(&std::ffi::OsStr) -> bool {
     }
 }
 
-/// Whether `path` names a data folder's `executor.lock` — never a session
-/// file. An `AD4M_HOSTING_SESSION` override that names one (the folder a
-/// `init --reset` just emptied keeps and holds exactly this lock, and any
-/// other data folder's lock has its own live holder) would have the cleanup
-/// unlink the lock its holder relies on, freeing the folder for a second
-/// executor.
-pub(crate) fn names_executor_lock(path: &Path) -> bool {
-    path.file_name()
-        == Some(std::ffi::OsStr::new(
-            rust_executor::exit::DataFolderLock::FILE_NAME,
-        ))
+/// Whether the session file `session_file` — and so the provision caches
+/// beside it — resolves inside `canonical_target`, the reset's canonical
+/// target. The session resolves against the existing filesystem
+/// (`init::canonical_through_existing`, the resolution the wipe applies to
+/// its own target): a case-insensitive volume folds an equal spelling onto
+/// the same path, and a missing tail lands inside its canonical existing
+/// ancestor. `init --reset` refuses then: the cleanup after the wipe removes
+/// what the session names, and the folder's `executor.lock` is the file the
+/// reset holds.
+pub(crate) fn session_in_reset_target(
+    session_file: &Path,
+    canonical_target: &Path,
+) -> Result<bool> {
+    let resolved = rust_executor::init::canonical_through_existing(session_file)
+        .map_err(|e| anyhow!("AD4M_HOSTING_SESSION names {}: {e}", session_file.display()))?;
+    Ok(resolved.starts_with(canonical_target))
 }
 
 /// Removes the saved session at `session_file` and every provision cache beside
@@ -215,21 +229,41 @@ pub(crate) fn names_executor_lock(path: &Path) -> bool {
 /// directory the executor's data folder. `init --reset` calls this once the
 /// executor's agent is deleted: session and provisions name a key that is gone.
 /// Missing files are fine.
-pub fn remove_saved_session(session_file: &Path) -> Result<()> {
-    if names_executor_lock(session_file) {
-        bail!(
-            "refusing to remove the session file {}: it is a data folder's \
-             executor.lock, not a host session",
-            session_file.display()
-        );
-    }
-    if session_file.exists() {
-        std::fs::remove_file(session_file).with_context(|| {
-            format!(
-                "could not remove the session file {}",
+///
+/// `held` is the lock the reset holds on the wiped folder: whatever resolves
+/// to its file — the session path under a spelling the volume folds onto it,
+/// another hard link to it, a proof cache that is it — is skipped, never
+/// unlinked. And a session file is never a data folder's `executor.lock`:
+/// spelled or resolved to that name — another folder's lock, say — it is
+/// refused outright.
+pub fn remove_saved_session(
+    session_file: &Path,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    if !held.holds_file(session_file) {
+        let lock_name = std::ffi::OsStr::new(rust_executor::exit::DataFolderLock::FILE_NAME);
+        let names_lock = session_file.file_name() == Some(lock_name)
+            || session_file
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .and_then(Path::file_name)
+                == Some(lock_name);
+        if names_lock {
+            bail!(
+                "refusing to remove the session file {}: it names a data \
+                 folder's executor.lock, not a host session",
                 session_file.display()
-            )
-        })?;
+            );
+        }
+        if session_file.exists() {
+            std::fs::remove_file(session_file).with_context(|| {
+                format!(
+                    "could not remove the session file {}",
+                    session_file.display()
+                )
+            })?;
+        }
     }
     let name = session_file
         .file_name()
@@ -247,7 +281,10 @@ pub fn remove_saved_session(session_file: &Path) -> Result<()> {
     if dir.is_dir() {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if is_proof(&entry.file_name()) && entry.file_type()?.is_file() {
+            if is_proof(&entry.file_name())
+                && entry.file_type()?.is_file()
+                && !held.holds_file(&entry.path())
+            {
                 std::fs::remove_file(entry.path()).with_context(|| {
                     format!(
                         "could not remove the provision cache {}",
@@ -1414,6 +1451,8 @@ mod tests {
     /// a directory of other files.
     #[test]
     fn remove_saved_session_drops_only_the_session_and_its_caches() {
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(held_dir.path()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("my-session.json");
         save_session(
@@ -1441,35 +1480,60 @@ mod tests {
         std::fs::write(dir.path().join("other.json.proof-x.json"), "{}").unwrap();
         std::fs::create_dir_all(dir.path().join("nested")).unwrap();
 
-        remove_saved_session(&session).unwrap();
+        remove_saved_session(&session, &held).unwrap();
         assert!(!session.exists());
         assert!(!proof.exists());
         assert!(dir.path().join("unrelated.txt").exists());
         assert!(dir.path().join("other.json.proof-x.json").exists());
         assert!(dir.path().join("nested").exists());
         // Missing everything is fine.
-        remove_saved_session(&session).unwrap();
-        remove_saved_session(&dir.path().join("absent").join("s.json")).unwrap();
+        remove_saved_session(&session, &held).unwrap();
+        remove_saved_session(&dir.path().join("absent").join("s.json"), &held).unwrap();
         assert!(dir.path().exists(), "the folder itself is never removed");
     }
 
-    /// The session file is never named `executor.lock`: an
-    /// `AD4M_HOSTING_SESSION` override that names one — inside the folder a
-    /// `init --reset` just emptied, where it is the lock the reset holds —
-    /// is refused rather than removed, by name and even when it does not
-    /// exist.
+    /// Whatever resolves to the lock the reset holds is never unlinked: the
+    /// session path naming `<data>/executor.lock` itself, or another name for
+    /// the same file — a hard link (a case-folded spelling resolves the same
+    /// way on a case-insensitive volume). A session file that is a *different*
+    /// `executor.lock` — another data folder's, which has its own live holder
+    /// — is refused by the name it has on disk.
     #[test]
-    fn remove_saved_session_never_removes_an_executor_lock() {
+    fn remove_saved_session_never_removes_the_held_lock() {
         let dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(dir.path()).unwrap();
         let lock = dir.path().join("executor.lock");
-        std::fs::write(&lock, "").unwrap();
-        let err = remove_saved_session(&lock).unwrap_err().to_string();
-        assert!(err.contains("executor.lock"), "{err}");
-        assert!(lock.exists(), "the lock is kept");
-        let err = remove_saved_session(&dir.path().join("sub/executor.lock"))
+        remove_saved_session(&lock, &held).unwrap();
+        assert!(lock.exists(), "the held lock is kept");
+
+        // A proof cache that is the held lock's file is skipped too.
+        let session = dir.path().join("session.json");
+        let cache = dir
+            .path()
+            .join(format!("session.json.proof-{}.json", "a".repeat(64)));
+        std::fs::hard_link(&lock, &cache).unwrap();
+        remove_saved_session(&session, &held).unwrap();
+        assert!(
+            cache.exists() && lock.exists(),
+            "the lock's cache-name stays"
+        );
+
+        // Another name for the held file, outside the folder.
+        let outside = tempfile::tempdir().unwrap();
+        let alias = outside.path().join("other-session.json");
+        std::fs::hard_link(&lock, &alias).unwrap();
+        remove_saved_session(&alias, &held).unwrap();
+        assert!(alias.exists() && lock.exists(), "the file is kept");
+
+        // Another data folder's lock, not the held file: refused by name.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_lock = other_dir.path().join("executor.lock");
+        std::fs::write(&other_lock, "").unwrap();
+        let err = remove_saved_session(&other_lock, &held)
             .unwrap_err()
             .to_string();
         assert!(err.contains("executor.lock"), "{err}");
+        assert!(other_lock.exists(), "another folder's lock is kept");
     }
 
     /// The cache predicate matches the exact name `proof_path` writes —
@@ -1510,7 +1574,9 @@ mod tests {
         std::fs::write(&short, "{}").unwrap();
         std::fs::write(&upper, "{}").unwrap();
 
-        remove_saved_session(&session).unwrap();
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(held_dir.path()).unwrap();
+        remove_saved_session(&session, &held).unwrap();
         assert!(!session.exists());
         assert!(!cache.exists(), "the real cache goes");
         assert_eq!(
@@ -1522,26 +1588,67 @@ mod tests {
         assert!(upper.exists());
     }
 
-    /// `session_path` is the one resolver: `AD4M_HOSTING_SESSION` wins, else the
-    /// config dir's `ad4m/hosting-session.json` — `init --reset` cleans the
-    /// session through it so an override path is removed too.
+    /// `session_path` is the one resolver — the only place
+    /// `AD4M_HOSTING_SESSION` is read: an override wins, else the config dir's
+    /// `ad4m/hosting-session.json`. `init --reset` cleans the session through
+    /// it so an override path is removed too.
     #[test]
     fn the_session_path_honours_ad4m_hosting_session() {
         let dir = tempfile::tempdir().unwrap();
         let override_path = dir.path().join("custom/session.json");
-        let previous = std::env::var(SESSION_ENV).ok();
-        std::env::set_var(SESSION_ENV, &override_path);
-        let resolved = session_path();
-        // The default path is resolved with the variable unset — a caller's own
-        // AD4M_HOSTING_SESSION must not leak into it — then restored.
-        std::env::remove_var(SESSION_ENV);
-        let default = session_path();
-        if let Some(v) = previous {
-            std::env::set_var(SESSION_ENV, v);
-        }
-        assert_eq!(resolved, override_path);
+        assert_eq!(
+            session_path_for(Some(override_path.clone())),
+            override_path,
+            "an AD4M_HOSTING_SESSION-style override wins"
+        );
+        let default = session_path_for(None);
         assert_eq!(default.file_name().unwrap(), "hosting-session.json");
         assert_eq!(default.parent().unwrap().file_name().unwrap(), "ad4m");
+    }
+
+    /// Whether a session path resolves inside the reset's canonical target —
+    /// the check `init --reset` refuses on, so the cleanup can never remove a
+    /// file the reset keeps (the held `executor.lock` above all). Both sides
+    /// resolve against the existing filesystem, so an equal spelling — a
+    /// symlinked ancestor here; a case-folded name on a case-insensitive
+    /// volume — lands inside too, and a missing tail resolves through its
+    /// canonical ancestor.
+    #[test]
+    fn session_in_reset_target_resolves_through_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data");
+        std::fs::create_dir(&target).unwrap();
+        let canonical_target = target.canonicalize().unwrap();
+        let inside = |p: &Path| session_in_reset_target(p, &canonical_target).unwrap();
+        assert!(inside(&target.join("executor.lock")));
+        assert!(inside(&target.join("session.json")));
+        assert!(
+            inside(&target.join("missing").join("deep").join("s.json")),
+            "a missing tail inside resolves inside"
+        );
+        assert!(inside(&target), "the folder itself counts");
+        assert!(
+            !inside(&dir.path().join("s.json")),
+            "a sibling stays outside"
+        );
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            assert!(
+                inside(&alias.join("executor.lock")),
+                "a symlinked parent resolves inside"
+            );
+        }
+        // A `..` in a missing tail cannot be resolved — the check errors, so
+        // the reset is refused rather than guessed at.
+        let err = session_in_reset_target(
+            &target.join("missing").join("..").join("s"),
+            &canonical_target,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("AD4M_HOSTING_SESSION"), "{err}");
     }
 
     #[test]
