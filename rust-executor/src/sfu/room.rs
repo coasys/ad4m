@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 use std::time::SystemTime;
 
-use super::types::SfuRoomKey;
+use super::types::{SfuRoomKey, SfuRosterParticipant};
 
 /// A random `u64` with the high bit set (`>= 2^63`).
 ///
@@ -69,15 +69,11 @@ impl fmt::Display for ParticipantId {
 pub struct RoomId {
     pub neighbourhood_url: String,
     pub room_name: String,
-    /// `None` for the first instance, the one `start_room` opens and a
-    /// cascade pipes. Sent to clients, so they tell the instances of one
-    /// name apart.
+    /// `None` for the first instance of a name, the one a cascade pipes
+    /// ([`RoomId::cascade_key`]). Sent to clients, so they tell the instances
+    /// of one name apart.
     pub instance: Option<String>,
 }
-
-/// Parts the instance tag from the name in a [`RoomId`]'s `Display` form. A
-/// room name may not hold it.
-pub const INSTANCE_SEPARATOR: char = '\u{1f}';
 
 impl RoomId {
     pub fn new(neighbourhood_url: impl Into<String>, room_name: impl Into<String>) -> Self {
@@ -88,7 +84,15 @@ impl RoomId {
         }
     }
 
-    /// Parse a `RoomId` from its `Display` format
+    /// The name cascade nodes know this room by, in the form
+    /// [`RoomId::parse`] reads. A cascade matches rooms by neighbourhood and
+    /// name, so only the first instance of a name has one: nothing about
+    /// another instance goes to a pipe or comes from one.
+    pub fn cascade_key(&self) -> Option<String> {
+        self.instance.is_none().then(|| self.to_string())
+    }
+
+    /// Parse a `RoomId` from a [`RoomId::cascade_key`]
     /// (`{neighbourhood_url}:{room_name}`).
     ///
     /// Neighbourhood URLs contain their own `://`, so the split uses
@@ -105,7 +109,7 @@ impl fmt::Display for RoomId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.neighbourhood_url, self.room_name)?;
         match &self.instance {
-            Some(tag) => write!(f, "{INSTANCE_SEPARATOR}{tag}"),
+            Some(tag) => write!(f, " (instance {tag})"),
             None => Ok(()),
         }
     }
@@ -162,17 +166,28 @@ impl SfuRoom {
         }
     }
 
+    /// The room's sessions as a roster lists them, sorted.
+    pub fn sessions(&self) -> Vec<SfuRosterParticipant> {
+        let mut sessions: Vec<_> = self
+            .participants
+            .values()
+            .map(|p| SfuRosterParticipant {
+                agent_did: p.agent_did.clone(),
+                participant_id: p.id.to_string(),
+            })
+            .collect();
+        sessions.sort();
+        sessions
+    }
+
     /// Add the session `pid` of `agent_did` on `device_id`, keyed
     /// `session_key`. A session of the same DID on the same device leaves
     /// the room for it, and its id is returned: the caller drops its peer
-    /// and tells it so. It does not count against the room's capacity or
-    /// the DID's devices.
+    /// and tells it so. It does not count against the room's capacity.
     ///
-    /// A rebuild of a session joins with its key again and replaces its own
-    /// dead session. A key that another key replaced on this device is
-    /// refused with [`RoomError::Replaced`]: an older tab that missed its
-    /// notice must not take the call back from the newer one.
-    pub fn add_participant(
+    /// [`RoomManager::add_session`] calls this once the rules that hold
+    /// across the instances of a name let the session in.
+    fn add_participant(
         &mut self,
         pid: ParticipantId,
         agent_did: String,
@@ -180,33 +195,15 @@ impl SfuRoom {
         session_key: String,
     ) -> Result<Option<ParticipantId>, RoomError> {
         let device = (agent_did, device_id);
-        if self
-            .superseded
-            .get(&device)
-            .is_some_and(|keys| keys.contains(&session_key))
-        {
-            return Err(RoomError::Replaced);
-        }
         let replaced = self
             .participants
             .values()
             .find(|p| p.agent_did == device.0 && p.device_id == device.1)
             .map(|p| (p.id.clone(), p.session_key.clone()));
-        let staying = |p: &&ParticipantInfo| Some(&p.id) != replaced.as_ref().map(|(id, _)| id);
-
         if let Some(max) = self.max_participants {
-            if self.participants.values().filter(staying).count() >= max {
+            if replaced.is_none() && self.participants.len() >= max {
                 return Err(RoomError::RoomFull);
             }
-        }
-        let devices = self
-            .participants
-            .values()
-            .filter(staying)
-            .filter(|p| p.agent_did == device.0)
-            .count();
-        if devices >= MAX_DEVICES_PER_DID {
-            return Err(RoomError::TooManyDevices);
         }
 
         if let Some((old, old_key)) = &replaced {
@@ -441,27 +438,28 @@ impl RoomManager {
         id
     }
 
-    /// The instance of this name that holds the session `participant_id`,
-    /// else the first one, where the caller finds no such session.
-    pub fn room_of_session(
-        &self,
-        neighbourhood_url: &str,
-        room_name: &str,
+    /// The instance of this name that holds the session `participant_id`.
+    pub fn room_of_session<'a>(
+        &'a self,
+        neighbourhood_url: &'a str,
+        room_name: &'a str,
         participant_id: &str,
-    ) -> RoomId {
-        ParticipantId::parse(participant_id)
-            .and_then(|pid| {
-                self.instances(neighbourhood_url, room_name)
-                    .find(|room| room.participants.contains_key(&pid))
-            })
-            .map(|room| room.id.clone())
-            .unwrap_or_else(|| RoomId::new(neighbourhood_url, room_name))
+    ) -> Option<&'a SfuRoom> {
+        let pid = ParticipantId::parse(participant_id)?;
+        self.instances(neighbourhood_url, room_name)
+            .find(|room| room.participants.contains_key(&pid))
     }
 
-    /// [`SfuRoom::add_participant`] to the open room `id`, with the rules
-    /// that hold across the instances of its name: one session per device, a
-    /// replaced session key stays replaced, and [`MAX_DEVICES_PER_DID`].
-    /// Returns every session this one replaced, with the room it left.
+    /// Add the session `pid` of `agent_did` on `device_id`, keyed
+    /// `session_key`, to the open room `id`. The rules hold across the
+    /// instances of its name: one session per device, and at most
+    /// [`MAX_DEVICES_PER_DID`] devices. Returns every session this one
+    /// replaced, with the room it left.
+    ///
+    /// A rebuild of a session joins with its key again and replaces its own
+    /// dead session. A key that another key replaced on this device is
+    /// refused with [`RoomError::Replaced`]: an older tab that missed its
+    /// notice must not take the call back from the newer one.
     pub fn add_session(
         &mut self,
         id: &RoomId,
@@ -531,30 +529,35 @@ impl RoomManager {
 mod tests {
     use super::*;
 
+    /// A room manager with one open room.
+    fn one_room(capacity: Option<usize>) -> (RoomManager, RoomId) {
+        let mut rooms = RoomManager::new();
+        let id = RoomId::new("n", "r");
+        rooms.create_room(id.clone(), capacity).unwrap();
+        (rooms, id)
+    }
+
     /// A join from a new tab: a session key of its own.
     fn join(
-        room: &mut SfuRoom,
+        rooms: &mut RoomManager,
+        id: &RoomId,
         did: &str,
         device: &str,
     ) -> Result<(ParticipantId, Option<ParticipantId>), RoomError> {
-        let pid = ParticipantId::next();
-        join_keyed(room, did, device, &format!("key-{}", pid))
+        let key = format!("key-{}", ParticipantId::next());
+        join_keyed(rooms, id, did, device, &key)
     }
 
     fn join_keyed(
-        room: &mut SfuRoom,
+        rooms: &mut RoomManager,
+        id: &RoomId,
         did: &str,
         device: &str,
         key: &str,
     ) -> Result<(ParticipantId, Option<ParticipantId>), RoomError> {
         let pid = ParticipantId::next();
-        let replaced = room.add_participant(
-            pid.clone(),
-            did.to_string(),
-            device.to_string(),
-            key.to_string(),
-        )?;
-        Ok((pid, replaced))
+        let replaced = rooms.add_session(id, pid.clone(), did, device, key)?;
+        Ok((pid, replaced.into_iter().next().map(|(_, old)| old)))
     }
 
     /// Tab A (K1) is replaced by tab B (K2) and missed the notice: its
@@ -562,34 +565,81 @@ mod tests {
     /// rebuild, with K2, replaces its session as before.
     #[test]
     fn a_replaced_session_key_cannot_take_the_call_back() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), Some(8));
-        let (a, _) = join_keyed(&mut room, "did:a", "phone", "K1").unwrap();
-        let (b, replaced) = join_keyed(&mut room, "did:a", "phone", "K2").unwrap();
+        let (mut rooms, id) = one_room(Some(8));
+        let (a, _) = join_keyed(&mut rooms, &id, "did:a", "phone", "K1").unwrap();
+        let (b, replaced) = join_keyed(&mut rooms, &id, "did:a", "phone", "K2").unwrap();
         assert_eq!(replaced, Some(a));
 
         assert!(matches!(
-            join_keyed(&mut room, "did:a", "phone", "K1"),
+            join_keyed(&mut rooms, &id, "did:a", "phone", "K1"),
             Err(RoomError::Replaced)
         ));
-        assert_eq!(room.participants.keys().collect::<Vec<_>>(), vec![&b]);
+        let held = |rooms: &RoomManager| {
+            let room = rooms.get_room(&id).unwrap();
+            room.participants.keys().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(held(&rooms), vec![b.clone()]);
 
-        let (b2, replaced) = join_keyed(&mut room, "did:a", "phone", "K2").unwrap();
+        let (b2, replaced) = join_keyed(&mut rooms, &id, "did:a", "phone", "K2").unwrap();
         assert_eq!(replaced, Some(b));
-        assert_eq!(room.participants.keys().collect::<Vec<_>>(), vec![&b2]);
+        assert_eq!(held(&rooms), vec![b2]);
 
         // The key is refused on this device only, and only for this DID.
-        join_keyed(&mut room, "did:a", "laptop", "K1").unwrap();
-        join_keyed(&mut room, "did:b", "phone", "K1").unwrap();
+        join_keyed(&mut rooms, &id, "did:a", "laptop", "K1").unwrap();
+        join_keyed(&mut rooms, &id, "did:b", "phone", "K1").unwrap();
+    }
+
+    /// The device limit and the replaced keys hold across the instances of one
+    /// name, and a join to another instance moves the device there.
+    #[test]
+    fn the_session_rules_hold_across_the_instances_of_a_name() {
+        let (mut rooms, first) = one_room(None);
+        let mut second = first.clone();
+        second.instance = Some("i".into());
+        rooms.create_room(second.clone(), None).unwrap();
+
+        for device in 0..MAX_DEVICES_PER_DID {
+            join_keyed(
+                &mut rooms,
+                &first,
+                "did:a",
+                &format!("device-{device}"),
+                "K1",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            join(&mut rooms, &second, "did:a", "one-too-many"),
+            Err(RoomError::TooManyDevices)
+        ));
+
+        let (_, replaced) = join_keyed(&mut rooms, &second, "did:a", "device-0", "K2").unwrap();
+        assert!(replaced.is_some(), "the device left the first instance");
+        assert!(matches!(
+            join_keyed(&mut rooms, &first, "did:a", "device-0", "K1"),
+            Err(RoomError::Replaced)
+        ));
+    }
+
+    /// Only the first instance of a name is known to a cascade.
+    #[test]
+    fn only_the_first_instance_of_a_name_has_a_cascade_key() {
+        let first = RoomId::new("neighbourhood://n", "r");
+        let key = first.cascade_key().unwrap();
+        assert_eq!(RoomId::parse(&key), first);
+        let mut other = first;
+        other.instance = Some("i".into());
+        assert_eq!(other.cascade_key(), None);
     }
 
     /// A rebuild joins with its own key again: it replaces its dead session.
     #[test]
     fn a_rebuild_with_its_key_replaces_its_own_session() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), Some(8));
-        let (first, _) = join_keyed(&mut room, "did:a", "phone", "K1").unwrap();
-        let (second, replaced) = join_keyed(&mut room, "did:a", "phone", "K1").unwrap();
+        let (mut rooms, id) = one_room(Some(8));
+        let (first, _) = join_keyed(&mut rooms, &id, "did:a", "phone", "K1").unwrap();
+        let (second, replaced) = join_keyed(&mut rooms, &id, "did:a", "phone", "K1").unwrap();
         assert_eq!(replaced, Some(first));
-        let (_, replaced) = join_keyed(&mut room, "did:a", "phone", "K1").unwrap();
+        let (_, replaced) = join_keyed(&mut rooms, &id, "did:a", "phone", "K1").unwrap();
         assert_eq!(replaced, Some(second));
     }
 
@@ -597,68 +647,65 @@ mod tests {
     /// newest are kept.
     #[test]
     fn the_replaced_keys_kept_are_bounded() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), Some(8));
+        let (mut rooms, id) = one_room(Some(8));
         for i in 0..=MAX_SUPERSEDED_KEYS + 1 {
-            join_keyed(&mut room, "did:a", "phone", &format!("K{i}")).unwrap();
+            join_keyed(&mut rooms, &id, "did:a", "phone", &format!("K{i}")).unwrap();
         }
+        let room = rooms.get_room(&id).unwrap();
         let kept = &room.superseded[&("did:a".to_string(), "phone".to_string())];
         assert_eq!(kept.len(), MAX_SUPERSEDED_KEYS);
         assert_eq!(kept.back().unwrap(), &format!("K{}", MAX_SUPERSEDED_KEYS));
         // The oldest fell out of the record; a newer one is still refused.
-        join_keyed(&mut room, "did:a", "phone", "K0").unwrap();
+        join_keyed(&mut rooms, &id, "did:a", "phone", "K0").unwrap();
         assert!(matches!(
-            join_keyed(&mut room, "did:a", "phone", "K3"),
+            join_keyed(&mut rooms, &id, "did:a", "phone", "K3"),
             Err(RoomError::Replaced)
         ));
     }
 
     #[test]
     fn test_room_lifecycle() {
-        let mut mgr = RoomManager::new();
-        let room_id = RoomId::new("neighbourhood://test", "room1");
-
-        // Create room
-        mgr.create_room(room_id.clone(), Some(4)).unwrap();
+        let (mut mgr, room_id) = one_room(Some(4));
         assert_eq!(mgr.list_rooms().len(), 1);
 
+        let (p1, _) = join(&mut mgr, &room_id, "did:key:z6Mk1", "laptop").unwrap();
+        let (p2, _) = join(&mut mgr, &room_id, "did:key:z6Mk2", "laptop").unwrap();
         let room = mgr.get_room_mut(&room_id).unwrap();
-        let (p1, _) = join(room, "did:key:z6Mk1", "laptop").unwrap();
-        let (p2, _) = join(room, "did:key:z6Mk2", "laptop").unwrap();
         assert_eq!(room.participant_count(), 2);
 
         // Remove participant
         room.remove_participant(&p1);
         assert_eq!(room.participant_count(), 1);
 
-        // Remove last participant — room still exists (manager handles cleanup)
-        let room = mgr.get_room_mut(&room_id).unwrap();
+        // Remove last participant: the room still exists (the manager cleans up)
         room.remove_participant(&p2);
         assert!(room.is_empty());
     }
 
     #[test]
     fn test_room_capacity() {
-        let mut room = SfuRoom::new(RoomId::new("neighbourhood://test", "small"), Some(2));
-        join(&mut room, "did:key:z6MkA", "laptop").unwrap();
-        join(&mut room, "did:key:z6MkB", "laptop").unwrap();
+        let (mut rooms, id) = one_room(Some(2));
+        join(&mut rooms, &id, "did:key:z6MkA", "laptop").unwrap();
+        join(&mut rooms, &id, "did:key:z6MkB", "laptop").unwrap();
 
         assert!(matches!(
-            join(&mut room, "did:key:z6MkC", "laptop"),
+            join(&mut rooms, &id, "did:key:z6MkC", "laptop"),
             Err(RoomError::RoomFull)
         ));
         // A join that replaces a session takes its place: a full room still takes it.
-        let (_, replaced) = join(&mut room, "did:key:z6MkA", "laptop").unwrap();
+        let (_, replaced) = join(&mut rooms, &id, "did:key:z6MkA", "laptop").unwrap();
         assert!(replaced.is_some());
-        assert_eq!(room.participant_count(), 2);
+        assert_eq!(rooms.get_room(&id).unwrap().participant_count(), 2);
     }
 
     /// Another tab of one browser: the newest join wins.
     #[test]
     fn the_same_did_on_the_same_device_replaces_its_session() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), Some(8));
-        let (first, _) = join(&mut room, "did:a", "laptop").unwrap();
-        let (second, replaced) = join(&mut room, "did:a", "laptop").unwrap();
+        let (mut rooms, id) = one_room(Some(8));
+        let (first, _) = join(&mut rooms, &id, "did:a", "laptop").unwrap();
+        let (second, replaced) = join(&mut rooms, &id, "did:a", "laptop").unwrap();
 
+        let room = rooms.get_room(&id).unwrap();
         assert_eq!(replaced, Some(first.clone()));
         assert_eq!(room.participant_count(), 1);
         assert!(!room.participants.contains_key(&first));
@@ -668,43 +715,51 @@ mod tests {
     /// A phone and a laptop: both are in the call.
     #[test]
     fn the_same_did_on_another_device_is_another_participant() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), Some(8));
-        let (laptop, _) = join(&mut room, "did:a", "laptop").unwrap();
-        let (phone, replaced) = join(&mut room, "did:a", "phone").unwrap();
+        let (mut rooms, id) = one_room(Some(8));
+        let (laptop, _) = join(&mut rooms, &id, "did:a", "laptop").unwrap();
+        let (phone, replaced) = join(&mut rooms, &id, "did:a", "phone").unwrap();
 
         assert_eq!(replaced, None);
+        let room = rooms.get_room(&id).unwrap();
         assert_eq!(room.participant_count(), 2);
         assert!(room.participants.contains_key(&laptop));
         assert!(room.participants.contains_key(&phone));
         // Another DID on a device of the same name is someone else entirely.
-        let (_, replaced) = join(&mut room, "did:b", "laptop").unwrap();
+        let (_, replaced) = join(&mut rooms, &id, "did:b", "laptop").unwrap();
         assert_eq!(replaced, None);
-        assert_eq!(room.participant_count(), 3);
+        assert_eq!(rooms.get_room(&id).unwrap().participant_count(), 3);
     }
 
     #[test]
     fn a_did_holds_a_bounded_number_of_devices_in_a_room() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), None);
+        let (mut rooms, id) = one_room(None);
         for device in 0..MAX_DEVICES_PER_DID {
-            join(&mut room, "did:a", &format!("device-{device}")).unwrap();
+            join(&mut rooms, &id, "did:a", &format!("device-{device}")).unwrap();
         }
         assert!(matches!(
-            join(&mut room, "did:a", "one-too-many"),
+            join(&mut rooms, &id, "did:a", "one-too-many"),
             Err(RoomError::TooManyDevices)
         ));
         // Rejoining from a device already in the call still works, and others still join.
-        assert!(join(&mut room, "did:a", "device-0").unwrap().1.is_some());
-        join(&mut room, "did:b", "device-0").unwrap();
-        assert_eq!(room.participant_count(), MAX_DEVICES_PER_DID + 1);
+        assert!(join(&mut rooms, &id, "did:a", "device-0")
+            .unwrap()
+            .1
+            .is_some());
+        join(&mut rooms, &id, "did:b", "device-0").unwrap();
+        assert_eq!(
+            rooms.get_room(&id).unwrap().participant_count(),
+            MAX_DEVICES_PER_DID + 1
+        );
     }
 
     /// A call about a session acts only on that session, and only for its own DID.
     #[test]
     fn a_session_is_found_only_by_its_own_did() {
-        let mut room = SfuRoom::new(RoomId::new("n", "r"), None);
-        let (laptop, _) = join(&mut room, "did:a", "laptop").unwrap();
-        let (phone, _) = join(&mut room, "did:a", "phone").unwrap();
-        let (bobs, _) = join(&mut room, "did:b", "laptop").unwrap();
+        let (mut rooms, id) = one_room(None);
+        let (laptop, _) = join(&mut rooms, &id, "did:a", "laptop").unwrap();
+        let (phone, _) = join(&mut rooms, &id, "did:a", "phone").unwrap();
+        let (bobs, _) = join(&mut rooms, &id, "did:b", "laptop").unwrap();
+        let room = rooms.get_room(&id).unwrap();
 
         assert_eq!(
             room.session_of(&laptop.to_string(), "did:a"),

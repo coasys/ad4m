@@ -23,9 +23,7 @@ use super::contract::{
 };
 use super::gossip::{CascadeGossip, GossipTarget, SfuGossipConfig};
 use super::reachability::SfuReachability;
-use super::room::{
-    ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom, INSTANCE_SEPARATOR,
-};
+use super::room::{ParticipantId, RoomError, RoomId, RoomManager, SessionAccess, SfuRoom};
 use super::server::{SfuCommand, SfuPeer, SfuServer, SfuServerConfig};
 use super::types::{
     SfuAnswerRefusal, SfuAnswerResult, SfuMigrateEvent, SfuResumeResult, TrackMapEntry,
@@ -838,7 +836,9 @@ impl SfuService {
                         let mut events: Vec<SfuMigrateEvent> = Vec::new();
                         for room in rooms.list_rooms() {
                             let local_count = room.participant_count() as u32;
-                            let room_id_str = room.id.to_string();
+                            let Some(room_id_str) = room.id.cascade_key() else {
+                                continue;
+                            };
                             if let Some(target_did) =
                                 mgr.suggest_rebalance(&room_id_str, local_count)
                             {
@@ -907,9 +907,7 @@ impl SfuService {
     /// had the room. Without this, the dialer waits for the next Announce
     /// of the remote node, which is the 10 s heartbeat (t21, nightly 13973).
     async fn dial_known_nodes(&self, room_id: &RoomId) {
-        // Cascade nodes match rooms by neighbourhood and name, so only the
-        // first room of a name spans nodes.
-        if room_id.instance.is_some() {
+        if room_id.cascade_key().is_none() {
             return;
         }
         let dials = self.cascade_manager.write().await.dial_known_nodes(room_id);
@@ -944,14 +942,14 @@ impl SfuService {
     /// through the gossip transport so peers can keep cross-node counts
     /// fresh and list this node's sessions in their rosters.
     async fn announce_room(&self, room_id: &RoomId) {
-        if room_id.instance.is_some() {
+        let Some(key) = room_id.cascade_key() else {
             return;
-        }
+        };
         let sessions = self.local_sessions(room_id).await;
         let capacity_hint = self.gossip.max_participants_per_node();
         let signal = CascadeSignal::Announce {
             did: self.gossip.local_did().to_string(),
-            room_id: room_id.to_string(),
+            room_id: key,
             participant_count: sessions.len() as u32,
             capacity_hint,
             sessions,
@@ -961,25 +959,14 @@ impl SfuService {
         }
     }
 
-    /// The sessions this node serves in `room_id`, sorted.
+    /// The sessions this node serves in `room_id`.
     async fn local_sessions(&self, room_id: &RoomId) -> Vec<super::SfuRosterParticipant> {
-        let mut sessions: Vec<super::SfuRosterParticipant> = self
-            .rooms
+        self.rooms
             .read()
             .await
             .get_room(room_id)
-            .map(|room| {
-                room.participants
-                    .values()
-                    .map(|p| super::SfuRosterParticipant {
-                        agent_did: p.agent_did.clone(),
-                        participant_id: p.id.to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        sessions.sort();
-        sessions
+            .map(SfuRoom::sessions)
+            .unwrap_or_default()
     }
 
     /// `capacity` when a room may hold that many sessions: 1 to
@@ -1078,21 +1065,14 @@ impl SfuService {
     async fn roster_snapshot(&self, room_id: &RoomId) -> RosterSnapshot {
         let cascade = self.cascade_manager.read().await;
         let rooms = self.rooms.read().await;
-        let mut local = rooms
+        let local = rooms
             .get_room(room_id)
-            .map(|room| {
-                room.participants
-                    .values()
-                    .map(|p| super::SfuRosterParticipant {
-                        agent_did: p.agent_did.clone(),
-                        participant_id: p.id.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .map(SfuRoom::sessions)
             .unwrap_or_default();
-        local.sort();
         let mut participants = local.clone();
-        participants.extend(cascade.remote_sessions(&room_id.to_string()));
+        if let Some(key) = room_id.cascade_key() {
+            participants.extend(cascade.remote_sessions(&key));
+        }
         drop(rooms);
         drop(cascade);
         participants.sort();
@@ -1118,15 +1098,10 @@ impl SfuService {
             SessionAccess::Own(_) => {}
             SessionAccess::Absent | SessionAccess::OtherAgent => return None,
         }
-        let mut participants: Vec<_> = room
-            .participants
-            .values()
-            .map(|p| super::SfuRosterParticipant {
-                agent_did: p.agent_did.clone(),
-                participant_id: p.id.to_string(),
-            })
-            .collect();
-        participants.extend(cascade.remote_sessions(&room_id.to_string()));
+        let mut participants = room.sessions();
+        if let Some(key) = room_id.cascade_key() {
+            participants.extend(cascade.remote_sessions(&key));
+        }
         drop(rooms);
         drop(cascade);
         participants.sort();
@@ -1181,14 +1156,6 @@ impl SfuService {
         Ok(())
     }
 
-    /// The first room of a name, when the name may name a room.
-    fn named_room(neighbourhood_url: &str, room_name: &str) -> Result<RoomId, String> {
-        if room_name.contains(INSTANCE_SEPARATOR) {
-            return Err("A room name may not hold a control character".to_string());
-        }
-        Ok(RoomId::new(neighbourhood_url, room_name))
-    }
-
     /// Close rooms that have stayed empty for [`EMPTY_ROOM_TTL`].
     async fn reap_empty_rooms(&self) {
         let now_ms = std::time::SystemTime::now()
@@ -1218,7 +1185,7 @@ impl SfuService {
         room_name: &str,
         capacity: usize,
     ) -> Result<SfuRoomInfo, String> {
-        let room_id = Self::named_room(neighbourhood_url, room_name)?;
+        let room_id = RoomId::new(neighbourhood_url, room_name);
         let max = Self::checked_capacity(capacity)?;
         let mut rooms = self.rooms.write().await;
         if rooms.get_room(&room_id).is_none() {
@@ -1368,7 +1335,7 @@ impl SfuService {
         }
         // The room a keyless join takes when it is free, and the one the
         // cascade pipes.
-        let primary = Self::named_room(neighbourhood_url, room_name)?;
+        let primary = RoomId::new(neighbourhood_url, room_name);
         let pid = ParticipantId::next();
 
         // Cascade redirect check — read-only lock, no room creation yet.
@@ -1529,8 +1496,7 @@ impl SfuService {
                 participant_id: old.to_string(),
             }));
             if *left == room_id {
-                self.forget_quality_preference(&room_id.to_string(), old)
-                    .await;
+                self.forget_quality_preference(&room_id, old).await;
             } else {
                 self.after_participant_left(left, old, agent_did, *count, "leave")
                     .await;
@@ -1605,13 +1571,15 @@ impl SfuService {
     ) -> Result<bool, String> {
         let (room_id, pid, local_count) = {
             let mut rooms = self.rooms.write().await;
-            let room_id = rooms.room_of_session(neighbourhood_url, room_name, participant_id);
             // Already gone — the server dropped the connection first, the
             // room ended with it, or a later join replaced it: there is
             // nothing to leave.
-            let Some(pid) = rooms
-                .get_room(&room_id)
-                .and_then(|room| room.session_of(participant_id, agent_did))
+            let Some((room_id, pid)) = rooms
+                .room_of_session(neighbourhood_url, room_name, participant_id)
+                .and_then(|room| {
+                    let pid = room.session_of(participant_id, agent_did)?;
+                    Some((room.id.clone(), pid))
+                })
             else {
                 return Ok(false);
             };
@@ -1692,15 +1660,12 @@ impl SfuService {
         // Leave, the lifetime of a known_nodes entry is bounded only
         // by the next non-zero Announce from us, which for a vacated
         // room will never come.
-        let room_key = room_id.to_string();
         self.announce_room(room_id).await;
         self.publish_roster(room_id, Some(agent_did), reason).await;
-        // The cascade knows a room by its name, so only the first one of a
-        // name is announced, and only it is said to be gone.
-        if local_count == 0 && room_id.instance.is_none() {
+        if let Some(key) = room_id.cascade_key().filter(|_| local_count == 0) {
             let signal = CascadeSignal::Leave {
                 did: self.gossip.local_did().to_string(),
-                room_id: room_key.clone(),
+                room_id: key,
             };
             if let Err(e) = self.gossip.send(GossipTarget::Broadcast, signal).await {
                 warn!("SFU: gossip Leave broadcast failed: {}", e);
@@ -1709,12 +1674,16 @@ impl SfuService {
 
         // Clean up the session's quality preference and re-propagate the
         // aggregate to pipe peers (the max may have changed).
-        self.forget_quality_preference(&room_key, pid).await;
+        self.forget_quality_preference(room_id, pid).await;
     }
 
-    /// Drop the quality preference of a session that left `room_key`, and
+    /// Drop the quality preference of a session that left `room_id`, and
     /// re-propagate the room's aggregate.
-    async fn forget_quality_preference(&self, room_key: &str, pid: &ParticipantId) {
+    async fn forget_quality_preference(&self, room_id: &RoomId, pid: &ParticipantId) {
+        let Some(room_key) = room_id.cascade_key() else {
+            return;
+        };
+        let room_key = room_key.as_str();
         {
             let mut prefs = self.local_quality_preferences.write().await;
             if let Some(room_prefs) = prefs.get_mut(room_key) {
@@ -1790,7 +1759,7 @@ impl SfuService {
         agent_did: &str,
         participant_id: &str,
     ) -> Result<bool, String> {
-        let pid = self
+        let (_, pid) = self
             .own_session(neighbourhood_url, room_name, agent_did, participant_id)
             .await?;
         self.server
@@ -1859,11 +1828,15 @@ impl SfuService {
         // that cannot take them before it elapses is 408, not a hang.
         let published = async {
             let _order = self.roster_order.lock().await;
-            let room_id = self.rooms.read().await.room_of_session(
-                neighbourhood_url,
-                room_name,
-                participant_id,
-            );
+            let room_id = self
+                .rooms
+                .read()
+                .await
+                .room_of_session(neighbourhood_url, room_name, participant_id)
+                .map(|room| room.id.clone());
+            let Some(room_id) = room_id else {
+                return SfuResumeResult::unlisted();
+            };
             let Some(participants) = self.roster_if_own(&room_id, &pid, agent_did).await else {
                 return SfuResumeResult::unlisted();
             };
@@ -1905,7 +1878,7 @@ impl SfuService {
         participant_id: &str,
         candidate_sdp: &str,
     ) -> Result<bool, String> {
-        let pid = self
+        let (_, pid) = self
             .own_session(neighbourhood_url, room_name, agent_did, participant_id)
             .await?;
         self.server
@@ -1934,7 +1907,7 @@ impl SfuService {
         data: Vec<u8>,
         binary: bool,
     ) -> Result<bool, String> {
-        let pid = self
+        let (_, pid) = self
             .own_session(neighbourhood_url, room_name, agent_did, participant_id)
             .await?;
         self.server
@@ -2000,8 +1973,7 @@ impl SfuService {
                 ));
             }
         };
-        let room_id = rooms.room_of_session(neighbourhood_url, room_name, participant_id);
-        let Some(room) = rooms.get_room(&room_id) else {
+        let Some(room) = rooms.room_of_session(neighbourhood_url, room_name, participant_id) else {
             return Ok(SessionGate::Unknown);
         };
         Ok(match room.session_access(participant_id, agent_did) {
@@ -2011,22 +1983,31 @@ impl SfuService {
         })
     }
 
-    /// The session `participant_id` of `agent_did` in the call, or why there
-    /// is none: the room is gone, or the session is not in it (any more) or
-    /// is another agent's. A call about a session never falls back to
-    /// another session of the same agent.
+    /// The session `participant_id` of `agent_did` in the call and the room
+    /// it is in, or why there is none: the call is gone, or the session is
+    /// not in it (any more) or is another agent's. A call about a session
+    /// never falls back to another session of the same agent.
     async fn own_session(
         &self,
         neighbourhood_url: &str,
         room_name: &str,
         agent_did: &str,
         participant_id: &str,
-    ) -> Result<ParticipantId, String> {
+    ) -> Result<(RoomId, ParticipantId), String> {
         let rooms = self.rooms.read().await;
-        let room = rooms
-            .get_room(&rooms.room_of_session(neighbourhood_url, room_name, participant_id))
-            .ok_or_else(|| RoomError::NotFound.to_string())?;
-        room.session_of(participant_id, agent_did)
+        if rooms
+            .instances(neighbourhood_url, room_name)
+            .next()
+            .is_none()
+        {
+            return Err(RoomError::NotFound.to_string());
+        }
+        rooms
+            .room_of_session(neighbourhood_url, room_name, participant_id)
+            .and_then(|room| {
+                let pid = room.session_of(participant_id, agent_did)?;
+                Some((room.id.clone(), pid))
+            })
             .ok_or_else(|| format!("Session {} is not in this call", participant_id))
     }
 
@@ -2046,14 +2027,15 @@ impl SfuService {
             .collect()
     }
 
-    /// The neighbourhood of each local room, keyed by its room key (`url:room`,
-    /// which cannot be split back reliably: URLs contain `:`).
+    /// The neighbourhood of each local room a cascade can pipe, keyed by its
+    /// [`RoomId::cascade_key`] (`url:room`, which cannot be split back
+    /// reliably: URLs contain `:`).
     pub async fn room_neighbourhoods(&self) -> HashMap<String, String> {
         let rooms = self.rooms.read().await;
         rooms
             .list_rooms()
             .into_iter()
-            .map(|room| (room.id.to_string(), room.id.neighbourhood_url.clone()))
+            .filter_map(|room| Some((room.id.cascade_key()?, room.id.neighbourhood_url.clone())))
             .collect()
     }
 
@@ -2082,12 +2064,7 @@ impl SfuService {
             }
         }
 
-        let room_id =
-            self.rooms
-                .read()
-                .await
-                .room_of_session(neighbourhood_url, room_name, participant_id);
-        let pid = self
+        let (room_id, pid) = self
             .own_session(neighbourhood_url, room_name, agent_did, participant_id)
             .await?;
 
@@ -2100,12 +2077,15 @@ impl SfuService {
             .await
             .map_err(|e| format!("Failed to send quality preference command: {}", e))?;
 
-        // Track this preference for cascade aggregation and propagate. Only
+        // Track this preference for cascade aggregation and propagate: only
+        // for a room a cascade can pipe, and only
         // while the session is still in the room, checked under the
         // preference lock: a departure leaves the room before it forgets the
         // session's preference, so a session that left during the send above
         // is either seen gone here or has its entry forgotten after this.
-        let room_key = room_id.to_string();
+        let Some(room_key) = room_id.cascade_key() else {
+            return Ok(true);
+        };
         {
             let mut prefs = self.local_quality_preferences.write().await;
             let in_room = self
@@ -3982,12 +3962,9 @@ mod tests {
             .participant_id;
         assert_eq!(dids_by_room(&svc, url).await.len(), 2);
         assert!(svc.call_leave(url, "r", "did:b", &bob).await.unwrap());
-        assert_eq!(
-            sent.lock().unwrap().len(),
-            first,
-            "{:?}",
-            sent.lock().unwrap()
-        );
+        // One guard: a second lock in the message would deadlock a failure.
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), first, "{sent:?}");
         svc.shutdown().await;
     }
 
@@ -4057,28 +4034,21 @@ mod tests {
                 {
                     let mut rooms = service.rooms.write().await;
                     rooms.create_room(room_id.clone(), None).unwrap();
-                    let room = rooms.get_room_mut(&room_id).unwrap();
-                    assert_eq!(
-                        room.add_participant(
+                    assert!(rooms
+                        .add_session(
+                            &room_id,
                             ParticipantId(1),
-                            "did:departed".into(),
-                            "device-a".into(),
-                            "key-a".into()
+                            "did:departed",
+                            "device-a",
+                            "key-a"
                         )
-                        .unwrap(),
-                        None
-                    );
+                        .unwrap()
+                        .is_empty());
                     if let Some((did, device)) = stayer {
-                        assert_eq!(
-                            room.add_participant(
-                                ParticipantId(2),
-                                did.to_string(),
-                                device.to_string(),
-                                "key-r".to_string()
-                            )
-                            .unwrap(),
-                            None
-                        );
+                        assert!(rooms
+                            .add_session(&room_id, ParticipantId(2), did, device, "key-r")
+                            .unwrap()
+                            .is_empty());
                     }
                 }
                 let departed = session("did:departed", true);
