@@ -419,7 +419,8 @@ async fn a_mixed_action_list_is_refused() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("mixes interaction and link actions"),
+        err.to_string()
+            .contains("mixes interaction and link actions"),
         "{err}"
     );
 }
