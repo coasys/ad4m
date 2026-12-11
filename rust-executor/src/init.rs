@@ -294,19 +294,28 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
         // `take` opens `executor.lock` and would follow a symlink there, creating
         // its target outside the folder: refuse that before the lock-only
         // exception below can skip the evidence check.
-        for entry in &entries {
-            if entry.file_name() == DataFolderLock::FILE_NAME && entry.file_type()?.is_symlink() {
-                bail!(
-                    "Refusing to reset {}: {} is a symlink — nothing was removed.",
-                    app_data_path.display(),
-                    DataFolderLock::FILE_NAME
-                );
-            }
-        }
-        if entries
-            .iter()
-            .any(|entry| entry.file_name() != DataFolderLock::FILE_NAME)
+        // Inspect the path `take` will open, not a listed name: on a
+        // case-insensitive volume `EXECUTOR.LOCK` is that same entry.
+        let lock_path = canonical.join(DataFolderLock::FILE_NAME);
+        let lock_meta = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if lock_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink())
         {
+            bail!(
+                "Refusing to reset {}: {} is a symlink — nothing was removed.",
+                app_data_path.display(),
+                DataFolderLock::FILE_NAME
+            );
+        }
+        let lock_only = entries.len() == 1
+            && lock_meta.is_some()
+            && same_entry(&entries[0].path(), &lock_path)?;
+        if !entries.is_empty() && !lock_only {
             check_executor_state(&canonical, &entries)?;
         }
     }
@@ -329,10 +338,11 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
     // started meanwhile was already refused by `take`.
     for entry in fs::read_dir(&canonical)? {
         let entry = entry?;
-        if entry.file_name() == DataFolderLock::FILE_NAME {
+        let path = entry.path();
+        // The held lock is kept by identity, whatever spelling lists it.
+        if lock.holds_file(&path) {
             continue;
         }
-        let path = entry.path();
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(&path)?;
         } else {
@@ -340,6 +350,21 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
         }
     }
     Ok((lock, canonical))
+}
+
+/// Whether `a` and `b` name the same directory entry (no symlink followed).
+fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (ma, mb) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ma, mb);
+        Ok(a.canonicalize()? == b.canonicalize()?)
+    }
 }
 
 fn write_seed_config(
@@ -625,6 +650,27 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("`..`"), "{err}");
+    }
+
+    /// The wipe keeps the held lock by identity, not by its listed name: an
+    /// alias that names the same file (a hard link here; on a case-insensitive
+    /// volume, another spelling) is not removed out from under the lock.
+    #[cfg(unix)]
+    #[test]
+    fn reset_keeps_the_held_lock_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ad4m_db.sqlite"), "db").unwrap();
+        fs::write(dir.path().join("last-seen-version"), "0.0.0").unwrap();
+        fs::write(dir.path().join(DataFolderLock::FILE_NAME), "").unwrap();
+        fs::hard_link(
+            dir.path().join(DataFolderLock::FILE_NAME),
+            dir.path().join("EXECUTOR.LOCK"),
+        )
+        .unwrap();
+        let (lock, target) = reset_data_folder(dir.path()).unwrap();
+        assert!(target.join("EXECUTOR.LOCK").exists());
+        assert!(lock.holds_file(&target.join("EXECUTOR.LOCK")));
+        assert!(!target.join("ad4m_db.sqlite").exists());
     }
 
     /// The canonical target must not be a dangerous parent: the system temp dir
