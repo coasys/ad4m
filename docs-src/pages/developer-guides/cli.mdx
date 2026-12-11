@@ -111,10 +111,13 @@ through the `init` and operator record after it, so it refuses while an
 executor runs on the folder; it also refuses a folder that shows no
 executor state of its own (merely containing an `ad4m` folder does not
 qualify), a canonical target it must never empty (the filesystem root, the
-home or config/data directories), or a marker held by a symlink.
+home or config/data directories), a target that does not exist yet spelled
+with a `..` component, or a marker held by a symlink.
 `--operator` is checked and the seed is read before the wipe — unusable
-inputs leave the old state untouched — and a `--network-bootstrap-seed`
-inside the data folder is put back after it. The `ad4m` CLI's own login
+inputs leave the old state untouched — and a supplied
+`--network-bootstrap-seed` is staged at the wiped folder's
+`mainnet_seed.seed`, so `init` uses the captured bytes even when the
+seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
 state goes with the wipe — only the files it owns: the cached capability
 token and the saved Unyt host session and provision caches (an
 `AD4M_HOSTING_SESSION` override included) — once the wipe completes,

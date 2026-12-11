@@ -19,7 +19,7 @@
 
 | Command | Does |
 |---|---|
-| `init [--data-path] [--network-bootstrap-seed] [--operator <did:scid>] [--reset]` | prepares the data directory and seed; `--operator` records the operator ([Person identity](../identity/person-identity/README.md)); `--reset` empties the folder first under its lock (refused on a folder with no executor state) and drops the `ad4m` CLI's saved login files, so the next `run` starts with no agent |
+| `init [--data-path] [--network-bootstrap-seed] [--operator <did:scid>] [--reset]` | prepares the data directory and seed; `--operator` records the operator ([Person identity](../identity/person-identity/README.md)); `--reset` empties the folder first under its lock (the reset conditions live in [Executor data](../executor/data.md)) and drops the `ad4m` CLI's saved login files, so the next `run` starts with no agent |
 | `run [flags]` | merges config file, `AD4M_*` and flags ([Executor config](../executor/config.md)), calls `rust_executor::run`, optionally `unlock_agent_at_startup`, then `exit_when_api_fails` |
 | `config print` | prints the merged config with secrets redacted |
 | `claim <offer> [--hint] [--no-wait]` | with the admin credential, claims an identity's offer (`identity.claimOffer`), prints the match code and waits for the confirmation (`identity.joinStatus`) |
