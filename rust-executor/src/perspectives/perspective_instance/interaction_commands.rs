@@ -795,7 +795,7 @@ impl PerspectiveInstance {
             .get_constructor_actions(class_name)
             .await?
             .iter()
-            .any(|c| c.action == Action::Call))
+            .any(|c| c.action == Action::Interact))
     }
 
     /// `class_name`'s `ad4m://setter` for `prop` classified as calls or
@@ -812,7 +812,7 @@ impl PerspectiveInstance {
             .get_property_setter_actions(class_name, prop)
             .await?
             .map(|commands| {
-                if commands.iter().any(|c| c.action == Action::Call) {
+                if commands.iter().any(|c| c.action == Action::Interact) {
                     SetterKind::Call
                 } else {
                     SetterKind::Links
@@ -833,7 +833,7 @@ impl PerspectiveInstance {
             .get_property_actions_from_shacl(class_name, prop, predicate)
             .await?
             .map(|commands| {
-                if commands.iter().any(|c| c.action == Action::Call) {
+                if commands.iter().any(|c| c.action == Action::Interact) {
                     SetterKind::Call
                 } else {
                     SetterKind::Links
@@ -882,7 +882,7 @@ impl PerspectiveInstance {
             .get_shape_actions_from_shacl(class_name, "ad4m://destructor")
             .await?
             .map(|commands| {
-                if commands.iter().any(|c| c.action == Action::Call) {
+                if commands.iter().any(|c| c.action == Action::Interact) {
                     SetterKind::Call
                 } else {
                     SetterKind::Links
