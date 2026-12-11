@@ -1138,15 +1138,44 @@ async fn overlapping_joins_keep_only_the_replacements_they_can_need() {
     // replaces `second`.
     let (second, go_second) = paused_join(&hub, LOCAL_CONN, &alice, "overlap", "k2").await;
     join(&hub, LOCAL_CONN, &alice, "overlap", "c2").await;
-    assert_eq!(recorded(), 3);
+    // The replacement of `c1` is kept by no join: `c1`'s join has settled.
+    assert_eq!(recorded(), 2);
     // `first` settles while `second` is in flight, so the claim never has no
     // join in flight; the replacement of `first` is no use to `second`.
     go_first.send(()).unwrap();
     let result = first.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
-    assert_eq!(recorded(), 2);
+    assert_eq!(recorded(), 1);
     go_second.send(()).unwrap();
     let result = second.await.unwrap();
+    assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
+    assert_eq!(recorded(), 0);
+}
+
+/// A join that stays in flight while many later joins of its device replace
+/// one another keeps only the replacement of its own session.
+#[tokio::test]
+async fn a_join_in_flight_keeps_only_its_own_replacement() {
+    let (hub, _local) = hub(RESUME_WINDOW).await;
+    let alice = agent();
+    let claim = (room("churn"), alice.did.clone());
+    let recorded = || {
+        hub.routes
+            .lock()
+            .conns
+            .get(&LOCAL_CONN)
+            .unwrap()
+            .pending
+            .get(&claim)
+            .map_or(0, |pending| pending.replaced.len())
+    };
+    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "churn", "k0").await;
+    for n in 1..=50 {
+        join(&hub, LOCAL_CONN, &alice, "churn", &format!("k{n}")).await;
+        assert_eq!(recorded(), 1, "after {n} replacements");
+    }
+    go.send(()).unwrap();
+    let result = task.await.unwrap();
     assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
     assert_eq!(recorded(), 0);
 }

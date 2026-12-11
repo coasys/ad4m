@@ -161,14 +161,34 @@ impl Drop for UndoMove<'_> {
 /// The joins in flight of one room and agent on a connection.
 #[derive(Default)]
 struct Pending {
-    /// The order numbers at which the joins in flight started.
-    starts: Vec<u64>,
+    joins: Vec<PendingJoin>,
     /// The sessions of the agent in the room that a later join of the same
-    /// device replaced, with the order number of the replacement. A join
-    /// makes its session after it starts, so the replacement of that session
-    /// is numbered above the join's start; a settled join lets go of the
-    /// replacements below the start of the oldest join still in flight.
+    /// device replaced, with the order number of the replacement. Only those
+    /// a join in flight can still need ([`Pending::prune`]).
     replaced: Vec<(u64, String)>,
+}
+
+/// One join in flight: the order number it started at, and the session the
+/// service gave it, once the service answered.
+struct PendingJoin {
+    start: u64,
+    session: Option<String>,
+}
+
+impl Pending {
+    /// Keep the replacements a join in flight can still need: that of its own
+    /// session once the service named it, and, while it waits for the
+    /// service, those after its start (its session is made after it starts,
+    /// so a replacement of it is numbered above that).
+    fn prune(&mut self) {
+        let joins = &self.joins;
+        self.replaced.retain(|(number, pid)| {
+            joins.iter().any(|join| match &join.session {
+                Some(session) => session == pid,
+                None => join.start < *number,
+            })
+        });
+    }
 }
 
 /// One connection's routes.
@@ -327,6 +347,7 @@ impl Routes {
                     pending
                         .replaced
                         .push((state.order, e.participant_id.clone()));
+                    pending.prune();
                 }
             }
         }
@@ -653,6 +674,7 @@ impl SfuHub {
                     if !pid.is_empty() {
                         let instance = joined.session.room_instance.clone();
                         self.own(conn, pid, &claim.0, instance.clone(), &claim.1);
+                        self.name_session(conn, &claim, start, pid);
                         #[cfg(test)]
                         self.pause_before_join_check().await;
                         // Asked after the route is there: whatever ends the
@@ -783,8 +805,11 @@ impl SfuHub {
             c.pending
                 .entry(claim.clone())
                 .or_default()
-                .starts
-                .push(start);
+                .joins
+                .push(PendingJoin {
+                    start,
+                    session: None,
+                });
         }
         start
     }
@@ -798,16 +823,30 @@ impl SfuHub {
         let Some(pending) = c.pending.get_mut(claim) else {
             return;
         };
-        pending.starts.retain(|s| *s != start);
-        match pending.starts.iter().min() {
-            None => {
-                c.pending.remove(claim);
-            }
-            Some(oldest) => {
-                let oldest = *oldest;
-                pending.replaced.retain(|(number, _)| *number > oldest);
-            }
+        pending.joins.retain(|join| join.start != start);
+        if pending.joins.is_empty() {
+            c.pending.remove(claim);
+        } else {
+            pending.prune();
         }
+    }
+
+    /// The service gave the join of `claim` on `conn` that started at `start`
+    /// the session `pid`: from now on it needs only that session's
+    /// replacement.
+    fn name_session(&self, conn: ConnId, claim: &(SfuRoomRef, String), start: u64, pid: &str) {
+        let mut state = self.routes.lock();
+        let Some(pending) = state
+            .conns
+            .get_mut(&conn)
+            .and_then(|c| c.pending.get_mut(claim))
+        else {
+            return;
+        };
+        if let Some(join) = pending.joins.iter_mut().find(|join| join.start == start) {
+            join.session = Some(pid.to_string());
+        }
+        pending.prune();
     }
 
     fn own(&self, conn: ConnId, pid: &str, room: &SfuRoomRef, instance: String, agent_did: &str) {
