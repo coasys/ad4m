@@ -85,6 +85,55 @@ const SECONDARY_MARKERS: &[&str] = &[
     "mainnet_seed.seed",
 ];
 
+/// The canonical path `app_data_path` names, resolved before anything is
+/// created so the checks and the wipe work on one folder identity. An existing
+/// folder canonicalizes directly. A folder that does not exist yet resolves as
+/// its nearest canonical existing ancestor plus the missing tail — and a
+/// spelling with a `..` component is refused then: it would resolve against
+/// directories `create_dir_all` has yet to make, so it could name a different
+/// folder than it does now (`existing/../missing` is empty today but the
+/// existing parent once `missing` is created).
+fn canonical_reset_target(app_data_path: &Path) -> Result<PathBuf, AnyError> {
+    if let Ok(canonical) = app_data_path.canonicalize() {
+        return Ok(canonical);
+    }
+    if app_data_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!(
+            "Refusing to reset {}: it does not exist and its spelling holds a \
+             `..` component, which could resolve against folders that do not \
+             exist yet. Check --data-path.",
+            app_data_path.display()
+        );
+    }
+    let absolute = if app_data_path.is_absolute() {
+        app_data_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(app_data_path)
+    };
+    let mut ancestor = absolute.as_path();
+    loop {
+        match ancestor.canonicalize() {
+            Ok(canonical_ancestor) => {
+                let tail = absolute
+                    .strip_prefix(ancestor)
+                    .expect("ancestor is a prefix of absolute");
+                return Ok(canonical_ancestor.join(tail));
+            }
+            Err(_) => {
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    deno_core::anyhow::anyhow!(
+                        "Refusing to reset {}: no existing ancestor resolves it.",
+                        app_data_path.display()
+                    )
+                })?;
+            }
+        }
+    }
+}
+
 /// Canonical locations a reset must never empty, reached through symlinks or
 /// `..` components alike: the filesystem root, the system temp dir, and the
 /// well-known parent directories (home, config, data, documents…) a mistaken
@@ -190,6 +239,8 @@ fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), A
 ///
 /// Refusals run before anything is written, so a refused folder keeps no
 /// `executor.lock` either:
+/// - the target does not exist yet and its spelling holds a `..` component
+///   ([`canonical_reset_target`]);
 /// - the canonical target is the filesystem root or a well-known parent
 ///   directory ([`dangerous_reset_target`]);
 /// - another executor holds the folder's lock ([`ExitReason::DataFolderBusy`]);
@@ -200,29 +251,45 @@ fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), A
 ///
 /// A missing or empty folder is not an error — there is nothing to reset.
 pub fn reset_data_folder(app_data_path: &Path) -> Result<DataFolderLock, AnyError> {
-    if app_data_path.exists() {
-        let canonical = app_data_path.canonicalize()?;
-        if dangerous_reset_target(&canonical) {
-            bail!(
-                "Refusing to reset {}: it resolves to {}, a location a reset \
-                 must never empty — check --data-path.",
-                app_data_path.display(),
-                canonical.display()
-            );
-        }
-        let entries = fs::read_dir(app_data_path)?.collect::<Result<Vec<fs::DirEntry>, _>>()?;
+    // The canonical target first: every check and the wipe itself run on it, so
+    // a `..` or symlink in the spelling cannot make the locked folder differ
+    // from the checked one.
+    let canonical = canonical_reset_target(app_data_path)?;
+    if dangerous_reset_target(&canonical) {
+        bail!(
+            "Refusing to reset {}: it resolves to {}, a location a reset \
+             must never empty — check --data-path.",
+            app_data_path.display(),
+            canonical.display()
+        );
+    }
+    if canonical.exists() {
+        let entries = fs::read_dir(&canonical)?.collect::<Result<Vec<fs::DirEntry>, _>>()?;
         if entries
             .iter()
             .any(|entry| entry.file_name() != DataFolderLock::FILE_NAME)
         {
-            check_executor_state(app_data_path, &entries)?;
+            check_executor_state(&canonical, &entries)?;
         }
     }
-    let lock = DataFolderLock::take(app_data_path)?;
+    let lock = DataFolderLock::take(&canonical)?;
+    // The locked folder must still be the checked target: a component swapped
+    // for a symlink between the check and `create_dir_all` would resolve the
+    // same canonical spelling elsewhere now — refuse before any removal.
+    let locked = canonical.canonicalize()?;
+    if locked != canonical || dangerous_reset_target(&locked) {
+        bail!(
+            "Refusing to reset {}: it resolves to {} under the lock, not to the \
+             checked target {} — nothing was removed.",
+            app_data_path.display(),
+            locked.display(),
+            canonical.display()
+        );
+    }
     // The listing the wipe deletes from is read under the lock: entries created
     // between the evidence check and here are removed too, and an executor that
     // started meanwhile was already refused by `take`.
-    for entry in fs::read_dir(app_data_path)? {
+    for entry in fs::read_dir(&canonical)? {
         let entry = entry?;
         if entry.file_name() == DataFolderLock::FILE_NAME {
             continue;
@@ -523,6 +590,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         reset_data_folder(dir.path()).unwrap();
         reset_data_folder(&dir.path().join("not-there")).unwrap();
+        // A missing tail of several components: the nearest existing ancestor
+        // resolves the target, and the wipe creates and locks exactly it.
+        let nested = dir.path().join("a").join("b");
+        reset_data_folder(&nested).unwrap();
+        assert!(nested.join(DataFolderLock::FILE_NAME).exists());
         // Only `executor.lock` (e.g. an already wiped folder): the guard still
         // comes back, so `init` runs under it.
         let wiped = tempfile::tempdir().unwrap();
@@ -533,5 +605,45 @@ mod tests {
             .expect("a competing take must be refused while the guard is held");
         assert_eq!(exit_code_of(&err), ExitReason::DataFolderBusy.code());
         drop(guard);
+    }
+
+    /// A `..` in a spelling that does not exist yet is refused before
+    /// `create_dir_all` could change what it resolves to: `<dir>/missing/..`
+    /// is missing today, but once `missing` is made it names `<dir>` itself —
+    /// the existing parent's contents must survive untouched, with no
+    /// `executor.lock` dropped anywhere. An `existing` path keeps working
+    /// through `..`: it already resolves to its canonical target.
+    #[test]
+    fn reset_refuses_a_missing_target_with_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("keep.txt"), "mine").unwrap();
+
+        let target = dir.path().join("missing").join("..");
+        let err = reset_data_folder(&target).err().unwrap().to_string();
+        assert!(err.contains("`..`"), "{err}");
+        assert!(dir.path().join("keep.txt").exists());
+        assert!(!dir.path().join("missing").exists(), "nothing was created");
+        assert!(!dir.path().join(DataFolderLock::FILE_NAME).exists());
+
+        // Deeper traversals refuse the same way.
+        let target = dir
+            .path()
+            .join("missing")
+            .join("deeper")
+            .join("..")
+            .join("..");
+        assert!(reset_data_folder(&target).is_err());
+        assert!(dir.path().join("keep.txt").exists());
+
+        // An existing folder named through `..` resolves now: allowed, and the
+        // wipe runs on the canonical target.
+        let used = dir.path().join("used");
+        fs::create_dir(&used).unwrap();
+        fs::write(used.join("ad4m_db.sqlite"), "db").unwrap();
+        fs::write(used.join("extra.txt"), "x").unwrap();
+        reset_data_folder(&dir.path().join("used").join("..").join("used")).unwrap();
+        assert!(!used.join("ad4m_db.sqlite").exists());
+        assert!(!used.join("extra.txt").exists());
+        assert!(used.join(DataFolderLock::FILE_NAME).exists());
     }
 }
