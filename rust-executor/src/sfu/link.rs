@@ -33,7 +33,7 @@
 //! `listed: false`, and rebuilds or ends the call.
 //!
 //! The link takes requests again only when the service has the executor's
-//! state: a leave that no stream carried is made there, and a join that has
+//! state: a leave that got no answer is made there, and a join that has
 //! its reply is placed and then resumed. A stream whose resume pass fails is
 //! retired: it is closed, and no event of it is published after that.
 //!
@@ -458,6 +458,8 @@ pub struct SfuLink {
     /// A stream ends and this changes under the one lock, so no end of a
     /// stream falls between that task and the next.
     reopening: StdMutex<bool>,
+    /// Notified when `reopening` is cleared ([`Self::reopened`]).
+    reopened: Notify,
     closed: AtomicBool,
     rosters: StdMutex<Rosters>,
     next_id: AtomicU64,
@@ -487,6 +489,7 @@ impl SfuLink {
             pause: StdMutex::new(backoff.first),
             current: tokio::sync::Mutex::new(None),
             reopening: StdMutex::new(false),
+            reopened: Notify::new(),
             closed: AtomicBool::new(false),
             rosters: StdMutex::new(Rosters::default()),
             next_id: AtomicU64::new(1),
@@ -509,9 +512,9 @@ impl SfuLink {
         self.opened.load(Ordering::SeqCst)
     }
 
-    /// Leave `session` on the service. A leave that no stream carries is
-    /// kept ([`SfuSessions::depart`]), and the link makes it before it takes
-    /// requests again. `signer` resumes a session that is not placed.
+    /// Leave `session` on the service. A leave that gets no answer is kept
+    /// ([`SfuSessions::depart`]), and the link makes it on its next stream
+    /// before it takes requests there. `signer` resumes a session that is not placed.
     pub(crate) async fn leave(
         self: &Arc<Self>,
         session: SfuSessionRef,
@@ -524,13 +527,20 @@ impl SfuLink {
         let Some(result) = open.answer(id, leave, &self.service).await else {
             return Err(ended(&self.service));
         };
-        self.sessions.departed(&self.service, &session);
+        // A timeout does not say that the leave was ever written.
+        if !matches!(result, Err(SfuError::Timeout(_))) {
+            self.sessions.departed(&self.service, &session);
+        }
         result
     }
 
     /// Send `request` and wait for its reply, opening the link first when
-    /// it is not open.
+    /// it is not open. An ICE candidate waits for a link that opens again: its
+    /// caller sends it once, also right after a join whose stream ended.
     pub async fn request(self: &Arc<Self>, request: SfuRequest) -> SfuResult {
+        if matches!(request, SfuRequest::AddIceCandidate(_)) {
+            self.reopened().await;
+        }
         let open = self.connect().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut reply = open.request(id, request, &self.service).await?;
@@ -577,6 +587,17 @@ impl SfuLink {
 
     pub(crate) fn is_reopening(&self) -> bool {
         *self.reopening.lock().expect("reopening poisoned")
+    }
+
+    /// Returns once the link does not open again: at once for a link that was
+    /// not lost, and at the latest after [`REQUEST_TIMEOUT`].
+    async fn reopened(&self) {
+        let reopened = self.reopened.notified();
+        tokio::pin!(reopened);
+        reopened.as_mut().enable();
+        if self.is_reopening() {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, reopened).await;
+        }
     }
 
     /// Open a stream and read it until it ends.
@@ -715,6 +736,7 @@ impl SfuLink {
                 let mut reopening = this.reopening.lock().expect("reopening poisoned");
                 if this.sessions.is_idle(&this.service) {
                     *reopening = false;
+                    this.reopened.notify_waiters();
                     return;
                 }
             }
@@ -746,7 +768,7 @@ impl SfuLink {
 
     /// Bring the service behind `open` to the executor's state, then take
     /// requests again: resume every session the executor holds on this
-    /// service, and make every leave that no stream carried. A session whose
+    /// service, and make every leave that got no answer. A session whose
     /// resume the service refuses is lost ([`Self::lose`]). A join or resume
     /// that has its reply and is not placed yet is waited for. False when the
     /// link failed on the way, so the caller tries again.
@@ -809,6 +831,7 @@ impl SfuLink {
                 }
                 if self.sessions.is_reconciled(&self.service, &resumed) {
                     *reopening = false;
+                    self.reopened.notify_waiters();
                     return true;
                 }
             }

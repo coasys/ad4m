@@ -1265,7 +1265,8 @@ impl SfuService {
     }
 
     /// Whether the session `participant_id` that `join` made is still in its
-    /// room. A later join from the same device replaced it:
+    /// room. A later join from the same device replaced it (its key is
+    /// superseded, or the device has a session in the call):
     /// [`SfuError::Replaced`]. Anything else ended it (a stop, a leave):
     /// [`SfuError::Failed`].
     pub(crate) async fn check_joined(
@@ -1281,7 +1282,11 @@ impl SfuService {
             join.room.neighbourhood_url.as_str(),
             join.room.room_name.as_str(),
         );
-        if rooms.is_superseded(call, &join.agent_did, &join.device_id, &join.session_key) {
+        // The device's later session tells it even when the replaced key has
+        // left the bounded record.
+        if rooms.is_superseded(call, &join.agent_did, &join.device_id, &join.session_key)
+            || rooms.holds_device(call, &join.agent_did, &join.device_id)
+        {
             return Err(RoomError::Replaced.into());
         }
         Err(SfuError::Failed(
@@ -3969,7 +3974,8 @@ mod tests {
     }
 
     /// A join whose session ended before its reply settled says why: a later
-    /// join from the same device is 409 Replaced, a leave is a failure.
+    /// join from the same device is 409 Replaced, however many came, and a
+    /// leave is a failure.
     #[tokio::test]
     async fn a_join_checked_after_its_session_ended_says_why() {
         let svc = test_service().await;
@@ -3982,6 +3988,20 @@ mod tests {
         let second = join_request(url, "did:a", "laptop", "k2");
         let again = svc.call_join(second.clone(), held()).await.unwrap();
         let replaced = svc.check_joined(&first, &pid).await;
+        assert!(
+            matches!(replaced, Err(SfuError::Replaced(_))),
+            "{replaced:?}"
+        );
+
+        // More later joins than the room keeps replaced keys for.
+        let b0 = join_request(url, "did:b", "phone", "b");
+        let b0_pid = svc.call_join(b0.clone(), held()).await.unwrap();
+        let b0_pid = b0_pid.session.participant_id;
+        for n in 0..=crate::sfu::room::MAX_SUPERSEDED_KEYS {
+            let later = join_request(url, "did:b", "phone", &format!("b{n}"));
+            svc.call_join(later, held()).await.unwrap();
+        }
+        let replaced = svc.check_joined(&b0, &b0_pid).await;
         assert!(
             matches!(replaced, Err(SfuError::Replaced(_))),
             "{replaced:?}"

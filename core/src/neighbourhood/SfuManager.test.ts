@@ -1875,13 +1875,17 @@ test("data that arrives before the join reply is delivered once the join settles
 
     for (const [outcome, expected] of [["joins", ["early", "late"]], ["fails", []]] as const) {
         const join = deferred<CallSessionInfo>()
-        api.sfuCallJoin.mockImplementationOnce(() => join.promise)
+        const asked = deferred<void>()
+        api.sfuCallJoin.mockImplementationOnce(() => {
+            asked.resolve()
+            return join.promise
+        })
         const manager = new SfuManager(api, ROOM, ME, URL)
         const received: string[] = []
         manager.subscribeDataChannel((m) => received.push(m.data))
-        const calls = api.sfuCallJoin.mock.calls.length
         const joining = manager.join(fakeStream())
-        while (api.sfuCallJoin.mock.calls.length === calls) await flush()
+        // A join that settles before the RPC is out fails the test with its error.
+        await Promise.race([asked.promise, joining])
 
         deliver(message("P8", INSTANCE, "early"))
         deliver(message("P8", "other", "the other room"))
@@ -1900,6 +1904,44 @@ test("data that arrives before the join reply is delivered once the join settles
         await flush()
         expect(received).toEqual(expected)
     }
+})
+
+// Nothing above a listener that was held for the join catches its throw.
+test("a data listener that throws on a held message is logged, and the next one is delivered", async () => {
+    const api = fakeApi()
+    let deliver!: (message: SfuDataMessage) => void
+    api.subscribeSfuDataChannel.mockImplementation(((handler: (message: SfuDataMessage) => void) => {
+        deliver = handler
+        return () => {}
+    }) as any)
+    const join = deferred<CallSessionInfo>()
+    const asked = deferred<void>()
+    api.sfuCallJoin.mockImplementationOnce(() => {
+        asked.resolve()
+        return join.promise
+    })
+    const logged = jest.spyOn(console, "error").mockImplementation(() => {})
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    const received: string[] = []
+    const thrown = new Error("listener")
+    manager.subscribeDataChannel((m) => {
+        received.push(m.data)
+        if (m.data === "first") throw thrown
+    })
+    const joining = manager.join(fakeStream())
+    await Promise.race([asked.promise, joining])
+    const message = (data: string): SfuDataMessage => ({
+        senderDid: ALICE, senderParticipantId: "P8", neighbourhoodUrl: URL, roomName: ROOM, roomInstance: INSTANCE, channelLabel: "chat", binary: false, data,
+    })
+    deliver(message("first"))
+    deliver(message("second"))
+    join.resolve(session())
+    await joining
+    await flush()
+
+    expect(received).toEqual(["first", "second"])
+    expect(logged).toHaveBeenCalledWith("SFU: data listener failed:", thrown)
+    logged.mockRestore()
 })
 
 // ── Device id ─────────────────────────────────────────────────────

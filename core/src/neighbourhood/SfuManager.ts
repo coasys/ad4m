@@ -26,6 +26,7 @@
  */
 
 import { RpcError } from "../apiClient"
+import { callSafely } from "../notifyListeners"
 import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
 import type {
     CallSessionInfo,
@@ -1855,7 +1856,8 @@ export class SfuManager {
                 if (!subscribed || this.state.peerConnection !== pc) return
                 if (message.senderParticipantId && message.senderParticipantId === this.state.participantId) return
                 if (message.roomInstance !== this.roomInstance) return
-                callback(message)
+                // A delivery that waited for the join has no caller to catch a throw.
+                callSafely(callback, "SFU: data listener failed:", message)
             }
             if (this.joining) void this.joining.then(deliver)
             else deliver()

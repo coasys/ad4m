@@ -467,6 +467,22 @@ impl RoomManager {
         })
     }
 
+    /// Whether the device `device_id` of `agent_did` holds a session in the
+    /// call `(neighbourhood URL, room name)`. A device holds one session per
+    /// call, so any other session of it there replaced the earlier ones.
+    pub fn holds_device(
+        &self,
+        (neighbourhood_url, room_name): (&str, &str),
+        agent_did: &str,
+        device_id: &str,
+    ) -> bool {
+        self.instances(neighbourhood_url, room_name).any(|room| {
+            room.participants
+                .values()
+                .any(|p| p.agent_did == agent_did && p.device_id == device_id)
+        })
+    }
+
     /// Get a room by ID.
     pub fn get_room(&self, id: &RoomId) -> Option<&SfuRoom> {
         self.rooms.get(id)

@@ -131,7 +131,7 @@ struct Placed {
 
 /// The sessions of this executor's agents on every service, with the
 /// signer that resumes each, the joins and resumes in flight, and the leaves
-/// that no stream has carried. The least
+/// that no service has answered. The least
 /// recently used session goes first. A link publishes an event of its
 /// service only to the agents that this map admits on that service
 /// ([`SfuSessions::admitted`]).
@@ -146,13 +146,16 @@ pub(crate) struct SfuSessions {
     /// Run once, after the next placement and before its held events go out.
     #[cfg(test)]
     after_placement: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Told once, by the next caller of [`Self::publishing`] that has to wait.
+    #[cfg(test)]
+    on_wait_to_publish: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 struct Placements {
     sessions: LruCache<SfuSessionRef, Placed>,
     /// The joins and resumes that wait for their reply, by agent and room.
     pending: HashMap<Claim, Attempts>,
-    /// The leaves that no stream has carried yet, by service and session,
+    /// The leaves that no service has answered yet, by service and session,
     /// with the signer that resumes the session on a new stream, which a
     /// leave needs. A link makes them when it opens again. Only a session that was placed
     /// or just joined gets one, and no join starts while a link is down, so
@@ -258,10 +261,10 @@ struct Attempts {
     /// How many resumes of each participant id are in flight.
     resumes: HashMap<String, usize>,
     /// Events that wait for a placement, at most [`HELD_EVENTS`], oldest
-    /// first: those about a session that is not placed yet, and, while a
-    /// resume is in flight, those that name a room instance, which only its
-    /// reply tells. [`SfuSessions::place`] gives back those that may be of
-    /// the placed session; the rest go with the claim.
+    /// first: those about a session that is not placed yet, and those that
+    /// name a room instance, which only the reply of a join or resume tells.
+    /// [`SfuSessions::place`] gives back those that may be of the placed
+    /// session; the rest go with the claim.
     held: Vec<Held>,
     /// The newest roster of each instance of the room that came meanwhile, at
     /// most [`HELD_EVENTS`] instances: a session that it leaves out has ended
@@ -346,8 +349,15 @@ impl Attempts {
     }
 
     fn hold(&mut self, event: SfuEvent, origin: &EventOrigin) {
+        let is_data = |event: &SfuEvent| matches!(event, SfuEvent::Data { .. });
         if self.held.len() >= HELD_EVENTS {
-            self.held.remove(0);
+            // Data goes first: it can come in any number, and an offer or a
+            // notice comes once.
+            match self.held.iter().position(|held| is_data(&held.event)) {
+                Some(oldest) => drop(self.held.remove(oldest)),
+                None if is_data(&event) => return,
+                None => drop(self.held.remove(0)),
+            }
         }
         self.held.push(Held {
             event,
@@ -356,7 +366,8 @@ impl Attempts {
     }
 }
 
-/// The most events that wait for a placement per claim. The oldest go first.
+/// The most events that wait for a placement per claim. The oldest data goes
+/// first, then the oldest of the rest.
 const HELD_EVENTS: usize = 16;
 
 /// The most ended sessions a claim in flight records: a stop names at most the
@@ -408,6 +419,8 @@ impl SfuSessions {
             settled: Notify::new(),
             #[cfg(test)]
             after_placement: StdMutex::new(None),
+            #[cfg(test)]
+            on_wait_to_publish: StdMutex::new(None),
         })
     }
 
@@ -490,11 +503,25 @@ impl SfuSessions {
 
     /// The turn to publish an event of a link. Events go out one at a time.
     pub(crate) fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        if matches!(
+            self.publishing.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            let waits = self
+                .on_wait_to_publish
+                .lock()
+                .expect("hook poisoned")
+                .take();
+            if let Some(waits) = waits {
+                waits.send(()).ok();
+            }
+        }
         self.publishing.lock().expect("publishing poisoned")
     }
 
-    /// A leave of `session` is on its way to `service`. It is kept until a
-    /// stream carried it ([`Self::departed`]), with the signer of the
+    /// A leave of `session` is on its way to `service`. It is kept until the
+    /// service answered it ([`Self::departed`]), with the signer of the
     /// session's place, or else `signer`. A session that is not placed and
     /// has no signer cannot be resumed to be left: nothing is kept.
     pub(crate) fn depart(&self, service: &str, session: &SfuSessionRef, signer: Option<SfuSigner>) {
@@ -512,7 +539,7 @@ impl SfuSessions {
             .insert((service.to_string(), session.clone()), signer);
     }
 
-    /// The leave of `session` reached `service`, or there is nothing left
+    /// `service` answered the leave of `session`, or there is nothing left
     /// for it to do.
     pub(crate) fn departed(&self, service: &str, session: &SfuSessionRef) {
         let key = (service.to_string(), session.clone());
@@ -671,8 +698,9 @@ impl SfuSessions {
     /// An event about a room goes to the agents with a session on `service`
     /// in that room, in the instance that the event names. A roster also goes
     /// to an agent with a join in flight: the service sends it before the
-    /// join's reply. While a resume of a session that is not placed is in
-    /// flight, the event waits for its reply, which names the instance.
+    /// join's reply. While a join, or a resume of a session that is not placed,
+    /// is in flight, any other such event waits for the reply, which names the
+    /// instance.
     ///
     /// `None` when no recipient is left. The event ends the places it says
     /// have ended ([`Placements::note`]), also when it reaches nobody.
@@ -725,10 +753,11 @@ impl SfuSessions {
                     if matches!(event, SfuEvent::Roster { .. }) && attempts.joins > 0 {
                         return true;
                     }
-                    attempts
-                        .resumes
-                        .keys()
-                        .any(|pid| sessions.peek(&session(pid)).is_none())
+                    attempts.joins > 0
+                        || attempts
+                            .resumes
+                            .keys()
+                            .any(|pid| sessions.peek(&session(pid)).is_none())
                 }
                 Some(participant_id) => {
                     if let Some(placed) = sessions.peek(&session(participant_id)) {
@@ -2861,17 +2890,7 @@ pub(crate) mod tests {
     /// out after those.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_later_event_does_not_overtake_the_held_ones() {
-        let (events_out, mut events) = mpsc::unbounded_channel();
-        let (later_out, later_published) = std::sync::mpsc::channel();
-        let sink: SfuEventSink = Arc::new(move |event| {
-            if matches!(&event, SfuEvent::Data { message, .. } if message.data == "later") {
-                later_out.send(()).ok();
-            }
-            events_out.send(event).ok();
-        });
-        let sessions = SfuSessions::new();
-        let (link, mut a) = played_link(A, sink.clone(), sessions.clone());
-        let client = SfuClient::for_link_tests(link, sink);
+        let (client, mut a, sessions, mut events) = played_client();
         let alice = Arc::new(TestSigner::generate());
         let one = room("one");
         let held = events_naming(&one, "PA", &alice).remove(1);
@@ -2886,17 +2905,23 @@ pub(crate) mod tests {
             async {
                 let (id, _) = a.next().await;
                 a.event(held.clone());
-                let (placed, next) = (sessions.clone(), later.clone());
+                let placed = sessions.clone();
                 let out = a.out.clone();
-                let next = FromService::Event { event: next };
-                *placed.after_placement.lock().unwrap() = Some(Box::new(move || {
+                let next = FromService::Event {
+                    event: later.clone(),
+                };
+                *sessions.after_placement.lock().unwrap() = Some(Box::new(move || {
+                    let (waits, reader_waits) = std::sync::mpsc::channel();
+                    *placed.on_wait_to_publish.lock().unwrap() = Some(waits);
                     // Sent off the runtime: the reader must not wait for
                     // this thread to be scheduled.
                     std::thread::spawn(move || out.send(next).unwrap())
                         .join()
                         .unwrap();
-                    // It does not come while the held event is not out.
-                    let _ = later_published.recv_timeout(std::time::Duration::from_millis(500));
+                    // The reader has `later` and waits for its turn.
+                    reader_waits
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("the reader waits for the held events to be out");
                 }));
                 a.reply(id, listed_reply(Some("i1")));
             }
@@ -2980,6 +3005,126 @@ pub(crate) mod tests {
             };
             assert_eq!(published(&mut events), expected, "retired: {retire}");
         }
+    }
+
+    /// A peer can send data once the join's session is in the media loop, so
+    /// before the reply. It waits for the reply, which names the room instance.
+    #[tokio::test]
+    async fn data_before_a_joins_reply_waits_for_its_room_instance() {
+        let (client, mut a, _sessions, mut events) = played_client();
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("one");
+        let data = events_naming(&one, "PA", &alice).remove(1);
+        let caller = caller_of(&alice);
+
+        let (joined, ()) = tokio::join!(
+            client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
+            async {
+                let (id, _) = a.next().await;
+                a.event(with_instance(data.clone(), "other"));
+                a.event(data.clone());
+                a.reply(id, joined_reply(&one, "PA", "i1"));
+            }
+        );
+        joined.unwrap();
+        assert_eq!(published(&mut events), as_published(A, &[data]));
+    }
+
+    /// Data that waits for a join's reply does not push out the offer that
+    /// waits for it too.
+    #[tokio::test]
+    async fn held_data_does_not_push_out_a_held_offer() {
+        let (client, mut a, _sessions, mut events) = played_client();
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("one");
+        let data = events_naming(&one, "PA", &alice).remove(1);
+        let offer = events_naming(&one, "PA", &alice).remove(2);
+        let caller = caller_of(&alice);
+
+        let (joined, ()) = tokio::join!(
+            client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
+            async {
+                let (id, _) = a.next().await;
+                a.event(offer.clone());
+                for _ in 0..HELD_EVENTS {
+                    a.event(data.clone());
+                }
+                a.reply(id, joined_reply(&one, "PA", "i1"));
+            }
+        );
+        joined.unwrap();
+        let mut expected = vec![offer];
+        expected.resize(HELD_EVENTS, data);
+        assert_eq!(published(&mut events), as_published(A, &expected));
+    }
+
+    /// The stream can end right after a join's reply. The candidates that the
+    /// caller then trickles wait for the link to have resumed the session.
+    #[tokio::test]
+    async fn a_candidate_sent_while_the_link_resumes_its_session_arrives() {
+        let (sink, _events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("one");
+        let session = session_in(&one, &alice, "PA");
+        sessions.place(session.clone(), A, "i1", Some(signer_of(&alice)));
+        let (first, first_service) = played_stream();
+        let (second, mut service) = played_stream();
+        let pause = std::time::Duration::from_millis(5);
+        let link = link_over(A, sink.clone(), sessions, vec![first, second], pause);
+        let client = SfuClient::for_link_tests(link.clone(), sink);
+        link.open_now().await.unwrap();
+        drop(first_service);
+        let (resume, _) = service.next().await;
+
+        let candidate = SfuRequest::AddIceCandidate(crate::sfu::contract::SfuIceCandidate {
+            session,
+            candidate: "candidate:1 1 udp 1 10.0.0.1 9 typ host".into(),
+        });
+        let mut sent = std::pin::pin!(client.request_to(A, candidate.clone(), None));
+        let early = futures::poll!(sent.as_mut());
+        assert!(early.is_pending(), "{early:?}");
+
+        service.reply(resume, listed_reply(Some("i1")));
+        let (sent, ()) = tokio::join!(sent, async {
+            let (id, request) = service.next().await;
+            assert_eq!(request, candidate);
+            service.reply(id, Ok(SfuReply::Done(true)));
+        });
+        assert!(matches!(sent, Ok(SfuReply::Done(true))), "{sent:?}");
+    }
+
+    /// A leave whose reply did not come may never have left this executor. It
+    /// is kept, and the next stream makes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_that_times_out_is_made_again_on_the_next_stream() {
+        let (sink, _events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let alice = Arc::new(TestSigner::generate());
+        let session = session_in(&room("one"), &alice, "PA");
+        sessions.place(session.clone(), A, "i1", Some(signer_of(&alice)));
+        let (first, mut first_service) = played_stream();
+        let (second, mut service) = played_stream();
+        let pause = std::time::Duration::from_millis(5);
+        let link = link_over(A, sink.clone(), sessions, vec![first, second], pause);
+        let client = SfuClient::for_link_tests(link, sink);
+
+        let (left, _) = tokio::join!(
+            client.request_to(A, SfuRequest::Leave(session.clone()), None),
+            first_service.next()
+        );
+        assert!(matches!(left, Err(SfuError::Timeout(_))), "{left:?}");
+        drop(first_service);
+
+        let wait = std::time::Duration::from_secs(10);
+        let (resume, request) = tokio::time::timeout(wait, service.next())
+            .await
+            .expect("the link opens again for the leave");
+        assert!(matches!(request, SfuRequest::Resume(_)), "{request:?}");
+        service.reply(resume, listed_reply(Some("i1")));
+        let (id, request) = service.next().await;
+        assert_eq!(request, SfuRequest::Leave(session));
+        service.reply(id, Ok(SfuReply::Done(true)));
     }
 
     /// A resume is listed for its caller only when the session is placed on
