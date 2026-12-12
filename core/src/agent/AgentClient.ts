@@ -280,7 +280,9 @@ export class AgentClient {
   async #signLinks(links: LinkInput[]): Promise<LinkExpression[]> {
     const { uuid } = await this.#apiClient.call('perspective.create', { name: 'Agent Perspective Proxy' });
     try {
-      return (await this.#apiClient.call('perspective.addLinks', { uuid, links, status: 'SHARED' })).map(LinkExpression.fromWire);
+      const ops = links.map(link => ({ op: 'addLink' as const, link, status: 'SHARED' as const }));
+      const { links: signed } = await this.#apiClient.call('perspective.mutate', { uuid, ops });
+      return signed!.map(link => LinkExpression.fromWire(link!));
     } finally {
       await this.#apiClient.call('perspective.remove', { uuid });
     }

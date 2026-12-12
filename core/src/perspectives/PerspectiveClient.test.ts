@@ -155,19 +155,18 @@ describe('PerspectiveClient RPC operations', () => {
         expect(release).toHaveBeenCalledTimes(1)
     })
 
-    it('addLink calls perspective.addLink with correct params', async () => {
+    it('addLink sends one addLink op through perspective.mutate', async () => {
         const linkExpr = { author: 'did:test', timestamp: '2026-01-01', data: { source: 'a', target: 'b', predicate: 'c' }, proof: {} }
-        mockCall.mockResolvedValue(linkExpr)
+        mockCall.mockResolvedValue({ ids: ['a'], links: [linkExpr] })
 
         const client = new PerspectiveClient('http://localhost:12000', 'token')
         const result = await client.addLink('uuid-l', { source: 'a', target: 'b', predicate: 'c' })
 
         expect(result).toEqual(linkExpr)
-        expect(mockCall).toHaveBeenCalledWith('perspective.addLink', {
+        expect(mockCall).toHaveBeenCalledWith('perspective.mutate', {
             uuid: 'uuid-l',
-            link: { source: 'a', target: 'b', predicate: 'c' },
-            status: 'shared',
-            batchId: undefined,
+            ops: [{ op: 'addLink', link: { source: 'a', target: 'b', predicate: 'c' }, status: 'SHARED' }],
+            batch: undefined,
         })
     })
 
@@ -353,9 +352,7 @@ describe('PerspectiveProxy.querySparql shares in-flight calls', () => {
             rows = [{ s: 'old' }, { s: 'new' }]
             const added = { author: 'did:test', timestamp: '2026-01-01T00:00:00Z', data: { source: 'a', target: 'new' }, proof: { key: 'k', signature: 's' } }
             const replies: Record<string, unknown> = {
-                'perspective.addLinks': [added],
-                'perspective.removeLinks': [added],
-                'perspective.linkMutations': { additions: [added], removals: [] },
+                'perspective.mutate': { ids: ['a'], links: [added] },
                 'perspective.commitBatch': { additions: [added], removals: [] },
                 'perspective.registerShapes': { unchanged: [], written: ['test://C'], generation: 1 },
                 'perspective.rejectFlowProposal': { retractedLinks: 1 },
@@ -468,7 +465,7 @@ describe('PerspectiveProxy.querySparql shares in-flight calls', () => {
                 return new Promise(resolve => pendingQueries.push(() => resolve(answer)))
             }
             return new Promise(resolve => {
-                settleWrite = () => { rows = [{ s: 'old' }, { s: 'new' }]; resolve([added]) }
+                settleWrite = () => { rows = [{ s: 'old' }, { s: 'new' }]; resolve({ ids: ['a'], links: [added] }) }
             })
         })
         const client = new PerspectiveClient('http://localhost:12000', 'token')
@@ -582,36 +579,32 @@ describe('PerspectiveClient builds SDK classes from wire data', () => {
         expect(meta.get(new LinkQuery({ source: 'a' }))).toHaveLength(1)
     })
 
-    it('linkMutations sends wire removals and returns LinkExpressionMutations', async () => {
-        mockCall.mockResolvedValue({ additions: [wireLink], removals: [], updates: [] })
+    it('linkMutations sends removals then additions in one mutate call', async () => {
+        const added = { ...wireLink, data: { source: 'a', target: 'c' } }
+        mockCall.mockResolvedValue({ ids: ['a', 'a'], links: [wireLink, added] })
         const client = new PerspectiveClient('http://localhost:12000', 'token')
         const removal = { ...wireLink, data: { source: 'a', target: 'b' }, hash: () => 0 }
-        const result = await client.linkMutations('uuid-m', { additions: [], removals: [removal] }, 'local')
+        const result = await client.linkMutations('uuid-m', { additions: [added.data], removals: [removal] }, 'local')
 
-        expect(typeof result.additions[0].hash()).toBe('number')
-        expect(mockCall).toHaveBeenCalledWith('perspective.linkMutations', {
+        expect(result.additions.map(l => l.data.target)).toEqual(['c'])
+        expect(typeof result.removals[0].hash()).toBe('number')
+        expect(mockCall).toHaveBeenCalledTimes(1)
+        expect(mockCall).toHaveBeenCalledWith('perspective.mutate', {
             uuid: 'uuid-m',
-            mutations: {
-                additions: [],
-                removals: [{
-                    author: 'did:test', timestamp: '2026-01-01T00:00:00Z',
-                    data: { source: 'a', target: 'b', predicate: undefined },
-                    proof: { key: 'k', signature: 's', valid: true, invalid: false },
-                    status: 'SHARED',
-                }],
-            },
-            status: 'local',
+            ops: [
+                {
+                    op: 'removeLink',
+                    link: {
+                        author: 'did:test', timestamp: '2026-01-01T00:00:00Z',
+                        data: { source: 'a', target: 'b', predicate: undefined },
+                        proof: { key: 'k', signature: 's', valid: true, invalid: false },
+                        status: 'SHARED',
+                    },
+                },
+                { op: 'addLink', link: { source: 'a', target: 'c' }, status: 'LOCAL' },
+            ],
+            batch: undefined,
         })
-    })
-
-    it('removeLink sends the link without status and leaves the argument intact', async () => {
-        mockCall.mockResolvedValue(true)
-        const client = new PerspectiveClient('http://localhost:12000', 'token')
-        const link = { ...wireLink, data: { source: 'a', target: 'b' }, hash: () => 0 }
-        await client.removeLink('uuid-r', link)
-
-        expect(mockCall.mock.calls[0][1].link).not.toHaveProperty('status')
-        expect(link.status).toBe('SHARED')
     })
 
     it('interpretationOverlays narrows kind to create | update', async () => {

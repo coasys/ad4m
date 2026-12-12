@@ -59,8 +59,8 @@ pub(crate) async fn replace_link(
 /// optional field never becomes a literal-encoded `null`.
 ///
 /// Unknown/extra keys survive: the class's SDNA is the authority on what gets
-/// written, and `create_subject` only acts on properties that declare an
-/// `ad4m://setter`, so a hallucinated field can never become a link.
+/// written, and `create_subject` only acts on properties the shape declares
+/// writable, so a hallucinated field can never become a link.
 pub(crate) fn scalar_values(
     shape: &ModelShape,
     inst: &ProposedInstance,
@@ -818,10 +818,9 @@ mod tests {
         let sdna = r#"{
       "target_class":"ns://Task",
       "interpretation_hint":"A task.",
-      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
       "properties":[
         {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
-        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal"},
         {"path":"ns://parent","name":"parent","relation_kind":"hasOne","target_class_name":"Task","class":"ns://TaskShape","interpretation_hint":"The parent task."}
       ]
     }"#;
@@ -977,10 +976,9 @@ mod tests {
         let sdna = r#"{
       "target_class":"ns://Task",
       "interpretation_hint":"A task.",
-      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
       "properties":[
         {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
-        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal"},
         {"path":"ns://parent","name":"parent","relation_kind":"hasOne","target_class_name":"Task","class":"ns://TaskShape","interpretation_hint":"The parent task."}
       ]
     }"#;

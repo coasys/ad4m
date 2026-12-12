@@ -326,7 +326,7 @@ pub(crate) async fn create_with(
     let props = params.properties.unwrap_or_default();
     let validated = validate_properties(&shape, &props, WriteMode::Create, pending.json_objects)
         .map_err(|errors| invalid(&class_name, errors))?;
-    let setter_errors = check_setters(perspective, &shape, &validated.scalars).await;
+    let setter_errors = check_setters(&shape, &validated.scalars);
     if !setter_errors.is_empty() {
         return Err(invalid(&class_name, setter_errors));
     }
@@ -595,7 +595,7 @@ pub(crate) async fn update_with(
         values.insert(name.clone(), Value::Array(items.clone()));
     }
     if !is_abstract {
-        let setter_errors = check_setters(perspective, &shape, &values).await;
+        let setter_errors = check_setters(&shape, &values);
         if !setter_errors.is_empty() {
             return Err(invalid(&class_name, setter_errors));
         }

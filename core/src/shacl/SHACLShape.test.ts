@@ -334,8 +334,8 @@ describe('SHACLShape', () => {
         }
         const value = string === undefined
           ? target.startsWith('literal:') ? target.slice('literal:'.length).replace(/\^\^.*$/, '') : target
-          // Only sh:hasValue is URL-encoded in its link, as the executor stores it.
-          : predicate === 'http://www.w3.org/ns/shacl#hasValue' ? decodeURIComponent(string) : string;
+          // sh:hasValue and sh:defaultValue are URL-encoded in their links, as the executor stores them.
+          : /#(hasValue|defaultValue)$/.test(predicate) ? decodeURIComponent(string) : string;
         return [`${source} ${predicate} ${value}`];
       })];
     };

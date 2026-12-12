@@ -7,6 +7,8 @@
 use super::side_effects::generated_verb_writes;
 use super::Ad4mMcpHandler;
 use crate::mcp::shacl::{self, ShaclProperty};
+use crate::perspectives::instances::run_model_query_stopped;
+use crate::perspectives::model_query::{ContainedScope, ModelQueryInput, Scope};
 use crate::perspectives::{all_perspectives, get_perspective};
 use crate::types::Link;
 use crate::types::{LinkQuery, LinkStatus};
@@ -596,94 +598,34 @@ impl Ad4mMcpHandler {
     }
 
     async fn handle_dynamic_query(&self, perspective_id: &str, class_name: &str) -> String {
-        let perspective = match self.get_readable_perspective(perspective_id).await {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-
-        // Strategy 1: Find instances via SHACL constructor "type marker" link pattern.
-        // The constructor's first addLink action typically defines the type marker
-        // (e.g., flux://entry_type → flux://has_message for Message class).
-        if let Some(shape_uri) = Self::class_shape_uri(&perspective, class_name) {
-            // Get constructor actions
-            let constructor_links = perspective
-                .get_links(&LinkQuery {
-                    source: Some(shape_uri.clone()),
-                    predicate: Some("ad4m://constructor".to_string()),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_or_default();
-
-            if let Some(constructor_link) = constructor_links.first() {
-                let actions_str = Self::resolve_literal_value(&constructor_link.data.target);
-                if let Ok(actions) = serde_json::from_str::<Vec<serde_json::Value>>(&actions_str) {
-                    // Find the type marker action (first addLink with source="this")
-                    if let Some(type_action) = actions.iter().find(|a| {
-                        a.get("action").and_then(|v| v.as_str()) == Some("addLink")
-                            && a.get("source").and_then(|v| v.as_str()) == Some("this")
-                    }) {
-                        let predicate = type_action
-                            .get("predicate")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let target = type_action
-                            .get("target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-
-                        if !predicate.is_empty() && !target.is_empty() {
-                            // Query for all links matching this type marker pattern
-                            let instance_links = match perspective
-                                .get_links(&LinkQuery {
-                                    predicate: Some(predicate.to_string()),
-                                    target: Some(target.to_string()),
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(links) => links,
-                                Err(e) => return format!("Error: {}", e),
-                            };
-
-                            let instances: Vec<String> = instance_links
-                                .iter()
-                                .map(|l| l.data.source.clone())
-                                .collect();
-                            return serde_json::to_string_pretty(&instances)
-                                .unwrap_or_else(|e| format!("Error: {}", e));
-                        }
-                    }
-                }
+        match self.instance_ids(perspective_id, class_name, None).await {
+            Ok(ids) => {
+                serde_json::to_string_pretty(&ids).unwrap_or_else(|e| format!("Error: {}", e))
             }
+            Err(e) => e,
         }
+    }
 
-        // Strategy 2: http://www.w3.org/1999/02/22-rdf-syntax-ns#type matching on the resolved class's IRI (for
-        // classes that use standard RDF typing). The class was resolved from
-        // the shape registry already; its shape names the IRI instances type
-        // against.
-        let target_class = match perspective.get_shape(class_name) {
-            Ok(shape) => shape.target_class.clone(),
-            Err(_) => return format!("Subject class '{}' not found", class_name),
+    /// The instances of `class_name`, under `parent` when given, as the model query finds them.
+    async fn instance_ids(
+        &self,
+        perspective_id: &str,
+        class_name: &str,
+        parent: Option<String>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let (perspective, gate) = self.gated_readable_perspective(perspective_id).await?;
+        let query = ModelQueryInput {
+            parent: parent.map(|id| Scope::Contained(ContainedScope { id })),
+            ..Default::default()
         };
-
-        let instance_links = match perspective
-            .get_links(&LinkQuery {
-                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
-                target: Some(target_class),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) => links,
-            Err(e) => return format!("Error: {}", e),
-        };
-
-        let instances: Vec<String> = instance_links
-            .iter()
-            .map(|l| l.data.source.clone())
-            .collect();
-        serde_json::to_string_pretty(&instances).unwrap_or_else(|e| format!("Error: {}", e))
+        let (instances, _) =
+            run_model_query_stopped(&gate.stop(), &perspective, class_name, &query)
+                .await
+                .map_err(|e| format!("Error querying {class_name} instances: {e}"))?;
+        Ok(instances
+            .into_iter()
+            .map(|mut instance| instance["id"].take())
+            .collect())
     }
 
     async fn handle_dynamic_list(
@@ -706,7 +648,7 @@ impl Ad4mMcpHandler {
         let parent_encoded = Self::wrap_bare_as_literal(&parent);
         let child_links = match perspective
             .get_links(&LinkQuery {
-                source: Some(parent_encoded),
+                source: Some(parent_encoded.clone()),
                 predicate: Some("ad4m://has_child".to_string()),
                 ..Default::default()
             })
@@ -716,67 +658,17 @@ impl Ad4mMcpHandler {
             Err(e) => return format!("Error getting children: {}", e),
         };
 
-        // Filter to only those children that are instances of the given class
-        // We need to find the type marker for the class
-        // Track which child addresses matched the SHACL type
-        let mut matched_addrs: Vec<String> = Vec::new();
-
-        if let Some(shape_uri) = Self::class_shape_uri(&perspective, class_name) {
-            let constructor_links = perspective
-                .get_links(&LinkQuery {
-                    source: Some(shape_uri.clone()),
-                    predicate: Some("ad4m://constructor".to_string()),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_or_default();
-
-            if let Some(constructor_link) = constructor_links.first() {
-                let actions_str = Self::resolve_literal_value(&constructor_link.data.target);
-                if let Ok(actions) = serde_json::from_str::<Vec<serde_json::Value>>(&actions_str) {
-                    if let Some(type_action) = actions.iter().find(|a| {
-                        a.get("action").and_then(|v| v.as_str()) == Some("addLink")
-                            && a.get("source").and_then(|v| v.as_str()) == Some("this")
-                    }) {
-                        let predicate = type_action
-                            .get("predicate")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let target = type_action
-                            .get("target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-
-                        if !predicate.is_empty() && !target.is_empty() {
-                            // For each child, check if it has a link with this type marker
-                            for child_link in &child_links {
-                                let child_addr = &child_link.data.target;
-                                let type_links = perspective
-                                    .get_links(&LinkQuery {
-                                        source: Some(child_addr.clone()),
-                                        predicate: Some(predicate.to_string()),
-                                        target: Some(target.to_string()),
-                                        ..Default::default()
-                                    })
-                                    .await
-                                    .unwrap_or_default();
-
-                                if !type_links.is_empty() {
-                                    matched_addrs.push(child_addr.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Build rich instances from child_links, filtered by matched addresses
-        // If no SHACL match, include all children (fallback)
-        let use_all = matched_addrs.is_empty();
+        // Only the children that are instances of the class.
+        let members = match self
+            .instance_ids(perspective_id, class_name, Some(parent_encoded))
+            .await
+        {
+            Ok(ids) => ids,
+            Err(e) => return e,
+        };
         let mut instances: Vec<serde_json::Value> = child_links
             .iter()
-            .filter(|l| use_all || matched_addrs.contains(&l.data.target))
+            .filter(|l| members.iter().any(|id| id == l.data.target.as_str()))
             .map(|l| {
                 json!({
                     "address": l.data.target,
@@ -1058,7 +950,7 @@ impl Ad4mMcpHandler {
                 target,
             };
 
-            // Written directly, not through the property's setter action, so
+            // Written directly, not through the shape's derived write, so
             // `ad4m://local` has to be resolved from the shape here.
             let status =
                 crate::mcp::shacl::resolve_property_link_status(&perspective, class_name, key)

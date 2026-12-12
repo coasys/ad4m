@@ -68,6 +68,7 @@ use super::accept::{accept_flow_proposal_locked, load_outputs};
 use super::atom::{
     check_outputs_commitment, normalised_outputs, outputs_hash, OutputRef, TransitionAtom,
 };
+use super::fold::Contention;
 use super::pass::{
     catch_up_before_own_vote, run_flow_consensus_pass, run_flow_pass_for_co_owners, FireOutcome,
 };
@@ -83,6 +84,7 @@ use crate::perspectives::flow_evaluator::{
     find_live_proposals, recompute_evidence_seal, write_proposal, EvidenceSeal, SatisfiedTransition,
 };
 use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::shacl_parser::{FlowState, SHACLFlow};
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::LinkQuery;
 
@@ -118,6 +120,32 @@ pub struct ProposeOutcome {
     /// "awaiting votes". A contested instance is refused up front, so this
     /// can only be contention that arrived *during* the call.
     pub contested: bool,
+}
+
+/// The state a move to `to_state` enters, for an instance standing in `from`.
+/// Refuses a contested instance and a state no transition leads to from there.
+/// `propose_flow_transition` and `flow_actions` both ask this, so the list a
+/// caller gets and the move the executor takes cannot differ.
+pub(super) fn check_edge<'a>(
+    flow: &'a SHACLFlow,
+    instance_uri: &str,
+    from: &str,
+    contested: Option<&Contention>,
+    to_state: &str,
+) -> Result<&'a FlowState, FlowRefusal> {
+    if let Some(contention) = contested {
+        return Err(FlowRefusal::Contested {
+            instance: instance_uri.to_string(),
+            from: contention.from_state.clone(),
+        });
+    }
+    reachable_next_states(flow, from)
+        .into_iter()
+        .find(|s| s.name == to_state)
+        .ok_or_else(|| FlowRefusal::NotReachable {
+            from: from.to_string(),
+            to: to_state.to_string(),
+        })
 }
 
 /// Mint — or co-sign — a manual flow-transition proposal for the acting agent.
@@ -167,23 +195,14 @@ pub async fn propose_flow_transition(
 
     let instance = FlowInstance::from_record(record, flow);
     let derived = instance.derive_state(perspective).await?;
-    if let Some(contention) = &derived.contested {
-        return Err(FlowRefusal::Contested {
-            instance: instance_uri.to_string(),
-            from: contention.from_state.clone(),
-        }
-        .into());
-    }
+    let target_state = check_edge(
+        flow,
+        instance_uri,
+        &derived.state,
+        derived.contested.as_ref(),
+        to_state,
+    )?;
     let acting_did = crate::agent::did_for_context(context)?;
-
-    let reachable = reachable_next_states(flow, &derived.state);
-    let target_state = reachable
-        .iter()
-        .find(|s| s.name == to_state)
-        .ok_or_else(|| FlowRefusal::NotReachable {
-            from: derived.state.clone(),
-            to: to_state.to_string(),
-        })?;
 
     // The outputs commitment (#1104): only a run that ends here produces
     // anything, and the proposer's own vote passes the same instance check a

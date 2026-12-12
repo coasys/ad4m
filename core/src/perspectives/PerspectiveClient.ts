@@ -4,7 +4,7 @@ import { ExpressionRendered } from "../expression/Expression";
 import { ExpressionClient } from "../expression/ExpressionClient";
 import {
     Link, LinkExpressionInput, LinkExpression, LinkMutations, LinkExpressionMutations,
-    linkExpressionInputToWire, linkExpressionToWire, linkMutationsToWire,
+    linkExpressionInputToWire, linkExpressionToWire,
 } from "../links/Links";
 import { NeighbourhoodClient } from "../neighbourhood/NeighbourhoodClient";
 import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
@@ -22,6 +22,7 @@ import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
+import type { LinkStatus as WireLinkStatus } from "../generated/api/LinkStatus";
 import type {
     MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
@@ -60,6 +61,18 @@ function mintSubscriptionId(): string {
     b[8] = (b[8] & 0x3f) | 0x80
     const hex = Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function wireStatus(status: LinkStatus): WireLinkStatus {
+    return status.toUpperCase() as WireLinkStatus
+}
+
+function addLinkOp(link: Link, status: LinkStatus): MutateOp {
+    return { op: 'addLink', link, status: wireStatus(status) }
+}
+
+function removeLinkOp(link: LinkExpressionInput): MutateOp {
+    return { op: 'removeLink', link: linkExpressionInputToWire(link) }
 }
 
 export class PerspectiveClient {
@@ -319,32 +332,36 @@ export class PerspectiveClient {
         return { perspectiveRemove: result }
     }
 
+    /**
+     * Link writes as one `mutate` call (or staged in `batch`): all or none. Answers the link
+     * each op wrote, in order.
+     */
+    async #writeLinks(uuid: string, ops: MutateOp[], batch?: string): Promise<LinkExpression[]> {
+        const { links } = await this.mutate(uuid, ops, { batch })
+        return (links ?? []).map(link => LinkExpression.fromWire(link!))
+    }
+
     async addLink(uuid: string, link: Link, status: LinkStatus = 'shared', batchId?: string): Promise<LinkExpression> {
-        const added = await this.#wrote(uuid, this.#apiClient.call(
-            'perspective.addLink', { uuid, link, status, batchId }
-        ))
-        return LinkExpression.fromWire(added)
+        const [added] = await this.#writeLinks(uuid, [addLinkOp(link, status)], batchId)
+        return added
     }
 
     async addLinks(uuid: string, links: Link[], status: LinkStatus = 'shared', batchId?: string): Promise<LinkExpression[]> {
-        const added = await this.#wrote(uuid, this.#apiClient.call(
-            'perspective.addLinks', { uuid, links, status, batchId }
-        ))
-        return added.map(LinkExpression.fromWire)
+        return this.#writeLinks(uuid, links.map(link => addLinkOp(link, status)), batchId)
     }
 
+    /** Rejects, removing none, when one of `links` is not in the perspective. */
     async removeLinks(uuid: string, links: LinkExpressionInput[], batchId?: string): Promise<LinkExpression[]> {
-        const removed = await this.#wrote(uuid, this.#apiClient.call(
-            'perspective.removeLinks', { uuid, links: links.map(linkExpressionInputToWire), batchId }
-        ))
-        return removed.map(LinkExpression.fromWire)
+        return this.#writeLinks(uuid, links.map(removeLinkOp), batchId)
     }
 
-    async linkMutations(uuid: string, mutations: LinkMutations, status?: LinkStatus): Promise<LinkExpressionMutations> {
-        const diff = await this.#wrote(uuid, this.#apiClient.call(
-            'perspective.linkMutations', { uuid, mutations: linkMutationsToWire(mutations), status }
-        ))
-        return LinkExpressionMutations.fromWire(diff)
+    async linkMutations(uuid: string, mutations: LinkMutations, status: LinkStatus = 'shared'): Promise<LinkExpressionMutations> {
+        const links = await this.#writeLinks(uuid, [
+            ...mutations.removals.map(removeLinkOp),
+            ...mutations.additions.map(link => addLinkOp(link, status)),
+        ])
+        const removed = mutations.removals.length
+        return new LinkExpressionMutations(links.slice(removed), links.slice(0, removed))
     }
 
     /**
@@ -589,25 +606,24 @@ export class PerspectiveClient {
         ))
     }
 
+    /** Store a link signed elsewhere, under its own author and proof. */
     async addLinkExpression(uuid: string, link: LinkExpression, status: LinkStatus = 'shared', batchId?: string): Promise<LinkExpression> {
-        const added = await this.#wrote(uuid, this.#apiClient.call(
-            'perspective.addLinkExpression', { uuid, link: linkExpressionToWire(link), status, batchId }
-        ))
-        return LinkExpression.fromWire(added)
+        const [added] = await this.#writeLinks(uuid, [
+            { op: 'addLinkExpression', link: linkExpressionToWire(link), status: wireStatus(status) },
+        ], batchId)
+        return added
     }
 
     async updateLink(uuid: string, oldLink: LinkExpressionInput, newLink: Link, batchId?: string): Promise<LinkExpression> {
-        const updated = await this.#wrote(uuid, this.#apiClient.call(
-            'perspective.updateLink', { uuid, oldLink: linkExpressionInputToWire(oldLink), newLink, batchId }
-        ))
-        return LinkExpression.fromWire(updated)
+        const [updated] = await this.#writeLinks(uuid, [
+            { op: 'updateLink', oldLink: linkExpressionInputToWire(oldLink), newLink },
+        ], batchId)
+        return updated
     }
 
     async removeLink(uuid: string, link: LinkExpressionInput, batchId?: string): Promise<boolean> {
-        const { status, ...wire } = linkExpressionInputToWire(link)
-        return this.#wrote(uuid, this.#apiClient.call(
-            'perspective.removeLink', { uuid, link: wire, batchId }
-        ))
+        await this.#writeLinks(uuid, [removeLinkOp(link)], batchId)
+        return true
     }
 
     /**

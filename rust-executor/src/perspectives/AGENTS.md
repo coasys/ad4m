@@ -68,12 +68,13 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   only (what it built from them is stored; see "Built-from fingerprint" below). A start-up that keeps the stored data calls it itself (`initialize_from_db`), after the
   sweep and the migrations and before the perspective is registered.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
-- An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
-  `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
-  array of `Command` (`perspective_instance.rs`, read by `parse_actions_from_literal`):
-  `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`), `source`,
-  `predicate`, `target`, optional `local`. `execute_commands` puts the instance address in
-  place of `this` and each parameter's value in place of its name (`value`).
+- A shape holds no write program: the executor derives the links from its declarations
+  (`perspective_instance/derived_writes.rs`). A create writes each flag (`sh:hasValue` with
+  `sh:minCount` 1) and each default (`sh:defaultValue`; left out when the caller gives that
+  writable property a value), a set replaces a property's link or a collection's members, and a
+  delete removes the links on every declared predicate that is not a reverse relation. The only
+  action a shape may hold is `call` (a mounted Language's write); registration refuses any
+  other (`refuse_write_programs`).
 - `register_shapes` compares the own links a shape gives with the own links stored, as
   triples. Equal sets write nothing (`unchanged`); otherwise one Shared diff adds what is
   missing and removes every copy of each stale own link. Copies of an expected triple stay

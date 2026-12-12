@@ -1,14 +1,13 @@
 /**
  * SHACL shape generation for AD4M model classes.
  *
- * Builds a W3C SHACL `SHACLShape` (with AD4M-specific action extensions)
+ * Builds a W3C SHACL `SHACLShape` (with AD4M-specific extensions)
  * from a model's property and relation metadata.  The heavy lifting used
  * to live inside the `@Model` decorator closure — it is extracted here so
  * decorators.ts stays focused on decorator registration logic.
  */
 import { SHACLShape } from "../shacl/SHACLShape";
 import type { SHACLPropertyShape, ConformanceCondition, AD4MAction } from "../shacl/SHACLShape";
-import { propertyNameToSetterName } from "./util";
 import type { PropertyMetadataEntry, RelationMetadataEntry, Ad4mModelLike, CallActionOptions } from "./decorators";
 
 /** Signature for the conformance-filter builder injected by the caller. */
@@ -119,8 +118,8 @@ export function buildSHACL(
     /**
      * `@Model` emission settings (`mount`, `targetClass`,
      * `constructorActions`, `destructorActions`). A mounted class emits
-     * only what the mount contract reads — no datatype inference,
-     * `writable` only when true, and no link actions.
+     * only what the mount contract reads — no datatype inference, no
+     * default values, and `writable` only when true.
      */
     modelSpec?: ModelShapeSpec,
 ): { shape: SHACLShape; name: string } {
@@ -167,44 +166,17 @@ export function buildSHACL(
         }
     }
 
-    // ── Constructor / Destructor actions ────────────────────────────────
-    // `subjectConstructor` is a hand-written link-action list. It must not
-    // share a constructor list with declared `call` actions (the executor
-    // refuses a mixed list), and a mounted class emits no link actions.
-    let constructorActions: any[] = [];
-    if (obj.subjectConstructor && obj.subjectConstructor.length) {
-        if (mount) {
-            throw new Error(
-                `${subjectName} is a mounted class and sets subjectConstructor — ` +
-                `a mounted constructor list holds declared calls or stays empty, and must not emit link actions`
-            );
-        }
-        if (modelSpec?.constructorActions) {
-            throw new Error(
-                `${subjectName} sets both subjectConstructor and constructorActions — ` +
-                `a constructor list must not mix link actions with declared call actions`
-            );
-        }
-        constructorActions = constructorActions.concat(obj.subjectConstructor);
-    }
-
-    let destructorActions: any[] = [];
-
-    // Declared call actions replace the per-property addLink/removeLink
-    // actions below: the executor refuses an action list that mixes `call`
-    // and link writes. Mount mode suppresses the link actions outright —
-    // a mounted class's lifecycle belongs to the language, so its
-    // constructor/destructor lists hold declared calls or stay empty.
-    const autoLinkConstructor = !mount && !modelSpec?.constructorActions;
-    const autoLinkDestructor = !mount && !modelSpec?.destructorActions;
+    // ── Language calls ──────────────────────────────────────────────────
+    // A shape holds no link write programs: the executor derives them. What
+    // it can declare is a create or remove the class's language makes itself.
     if (modelSpec?.constructorActions) {
-        constructorActions.push(
-            ...toCallActions(modelSpec.constructorActions, "", `${subjectName}.constructor`),
+        shape.setConstructorActions(
+            toCallActions(modelSpec.constructorActions, "", `${subjectName}.constructor`),
         );
     }
     if (modelSpec?.destructorActions) {
-        destructorActions.push(
-            ...toCallActions(modelSpec.destructorActions, "this", `${subjectName}.destructor`),
+        shape.setDestructorActions(
+            toCallActions(modelSpec.destructorActions, "this", `${subjectName}.destructor`),
         );
     }
 
@@ -346,48 +318,17 @@ export function buildSHACL(
             propShape.alias = propMeta.alias;
         }
 
-        // ── Setter actions ──────────────────────────────────────────────
+        // Declared language-call setter — the mount form of a write.
         if (propMeta.setter) {
-            // Declared language-call setter — the mount form of a write.
             propShape.setter = toCallActions(propMeta.setter, "this", `${subjectName}.${propName}`);
-        } else if (mount) {
-            // A mounted class never writes links: no generated setter.
-        } else if (propMeta.writable && propMeta.through) {
-            let setter = obj[propertyNameToSetterName(propName)];
-            if (typeof setter === "function") {
-                propShape.setter = [{
-                    action: "setSingleTarget",
-                    source: "this",
-                    predicate: propMeta.through,
-                    target: "value",
-                    ...(propMeta.local && { local: true })
-                }];
-            }
         }
 
-        // ── Constructor / Destructor entries ────────────────────────────
-        const effectiveInitial = propMeta.initial
-            ?? (propMeta.required && propMeta.writable && !propMeta.flag && propMeta.through
-                ? "literal:string:" : undefined);
-
-        if (effectiveInitial) {
-            if (autoLinkConstructor) {
-                constructorActions.push({
-                    action: "addLink",
-                    source: "this",
-                    predicate: propMeta.through,
-                    target: effectiveInitial,
-                });
-            }
-
-            if (autoLinkDestructor) {
-                destructorActions.push({
-                    action: "removeLink",
-                    source: "this",
-                    predicate: propMeta.through,
-                    target: "*",
-                });
-            }
+        // The value a new instance gets when the create names none. A flag's
+        // is its `hasValue`.
+        const defaultValue = propMeta.initial
+            ?? (propMeta.required && propMeta.writable ? "literal:string:" : undefined);
+        if (defaultValue && !propMeta.flag && !mount) {
+            propShape.defaultValue = defaultValue;
         }
 
         shape.addProperty(propShape);
@@ -467,37 +408,17 @@ export function buildSHACL(
             relShape.alias = relMeta.alias;
         }
 
-        // Adder / Remover actions — only meaningful for relations backed
-        // by a real link predicate.  Getter-only relations are read-only,
-        // and so is one declared `readOnly`, which keeps its predicate as
-        // the shape's path but must offer no way to write it.
-        // A declared call adder/remover replaces the link actions — the
-        // mount form of a write. Mount mode never emits link actions.
-        if (relMeta.readOnly) {
-            if (!mount) relShape.writable = false;
-        } else if (relMeta.adder || relMeta.remover) {
-            if (relMeta.adder) {
-                relShape.adder = toCallActions(relMeta.adder, "this", `${subjectName}.${relName}`);
-            }
-            if (relMeta.remover) {
-                relShape.remover = toCallActions(relMeta.remover, "this", `${subjectName}.${relName}`);
-            }
-        } else if (!mount && relMeta.predicate) {
-            relShape.adder = [{
-                action: "addLink",
-                source: "this",
-                predicate: relMeta.predicate,
-                target: "value",
-                ...(relMeta.local && { local: true })
-            }];
-
-            relShape.remover = [{
-                action: "removeLink",
-                source: "this",
-                predicate: relMeta.predicate,
-                target: "value",
-                ...(relMeta.local && { local: true })
-            }];
+        // A relation is written through its link predicate, or by a declared
+        // call. A getter-only one has no predicate to write, and a `readOnly`
+        // one keeps its predicate as the shape's path but offers no write.
+        if (relMeta.adder) {
+            relShape.adder = toCallActions(relMeta.adder, "this", `${subjectName}.${relName}`);
+        }
+        if (relMeta.remover) {
+            relShape.remover = toCallActions(relMeta.remover, "this", `${subjectName}.${relName}`);
+        }
+        if ((relMeta.readOnly || !relMeta.predicate) && !mount) {
+            relShape.writable = false;
         }
 
         // ── Build Getter (conformance filter) ───────────────────────────
@@ -642,13 +563,9 @@ export function buildSHACL(
             name: '_collectionOrder',
             path: 'ad4m://collection_order',
             nodeKind: 'IRI',
+            writable: false,
         });
     }
-
-    // Empty lists are valid: the executor stores them as `literal:string:[]`,
-    // so a `create` op works for all-optional models without a @Flag.
-    shape.setConstructorActions(constructorActions);
-    shape.setDestructorActions(destructorActions);
 
     return {
         shape,

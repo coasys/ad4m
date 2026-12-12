@@ -125,72 +125,43 @@ Registering a class this way is unaffected by the static-tools change — `add_m
 ```json
 {
   "target_class": "message://Message",
-  "constructor_actions": [
-    {
-      "action": "addLink",
-      "source": "this",
-      "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-      "target": "message://Message"
-    }
-  ],
-  "destructor_actions": [
-    {
-      "action": "removeLink",
-      "source": "this",
-      "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-      "target": "message://Message"
-    }
-  ],
   "properties": [
+    {
+      "path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+      "name": "type",
+      "has_value": "message://Message",
+      "min_count": 1,
+      "max_count": 1
+    },
     {
       "path": "message://body",
       "name": "body",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "min_count": 1,
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "message://body",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "message://reactions",
       "name": "reactions",
       "node_kind": "IRI",
-      "collection": true,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "message://reactions",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "message://reactions",
-          "target": "value"
-        }
-      ]
+      "collection": true
     }
   ]
 }
 ```
+
+A shape holds no write programs. The executor derives the links a create, set,
+add, remove or delete writes from these fields, and `add_model` refuses an
+`addLink`, `removeLink` or `setSingleTarget` action.
 
 ### Top-Level Fields
 
 | Field                 | Type            | Description                                                                                                     |
 | --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------- |
 | `target_class`        | string (URI)    | Fully qualified class URI. The scheme becomes the namespace (e.g. `message://Message` → namespace `message://`) |
-| `constructor_actions` | AD4MAction[]    | Link operations executed when creating an instance                                                              |
-| `destructor_actions`  | AD4MAction[]    | Link operations executed when deleting an instance                                                              |
+| `constructor_actions` | AD4MAction[]    | Language calls that create an instance, for a class mounted from a Language                                     |
+| `destructor_actions`  | AD4MAction[]    | Language calls that delete an instance, for a class mounted from a Language                                     |
 | `properties`          | PropertyShape[] | Property definitions (see below)                                                                                |
 
 ### PropertyShape Fields
@@ -202,16 +173,18 @@ Registering a class this way is unaffected by the static-tools change — `add_m
 | `datatype`         | string?      | Value type constraint, e.g. `http://www.w3.org/2001/XMLSchema#string`, `http://www.w3.org/2001/XMLSchema#dateTime`           |
 | `min_count`        | number?      | Minimum cardinality. `1` = required on creation                        |
 | `max_count`        | number?      | Maximum cardinality, stored as `http://www.w3.org/ns/shacl#maxCount`. On a relation, `1` makes it hydrate as a single value. On an ordinary property it does **not** make the property multi-valued — that is `collection` below |
-| `writable`         | bool?        | Whether the property can be updated after creation                     |
+| `writable`         | bool?        | `false` refuses every write. A class marker and the reverse side of a relation are never writable |
+| `has_value`        | string?      | With `min_count: 1`, the class marker: create writes it and membership requires it |
+| `default_value`    | string?      | The link target create writes when the call gives no value             |
 | `collection`       | bool?        | Marks an ordinary property multi-valued. This flag alone is what `describe_perspective` reads back as a collection; `max_count` is not a substitute |
 | `node_kind`        | string?      | `"IRI"` if the value is a URI rather than a literal. **Does not by itself make the property a relation** — see below |
 | `relation_kind`    | string?      | Makes the property a typed relation: `"hasOne"`, `"hasMany"`, `"belongsToOne"`, `"belongsToMany"` (camelCase values, snake_case field) |
 | `target_class_name`| string?      | Bare local name of the class on the other end, e.g. `"Author"` (not the URI)                                        |
 | `local`            | bool?        | If true, links are stored locally (not shared in neighbourhood)        |
 | `resolve_language` | string?      | Language to use when resolving expression URIs (e.g. `"literal"`)      |
-| `setter`           | AD4MAction[] | Actions for setting a scalar property value                            |
-| `adder`            | AD4MAction[] | Actions for adding to a collection                                     |
-| `remover`          | AD4MAction[] | Actions for removing from a collection                                 |
+| `setter`           | AD4MAction[] | Language calls that set the value, for a mounted class                 |
+| `adder`            | AD4MAction[] | Language calls that add to a collection, for a mounted class           |
+| `remover`          | AD4MAction[] | Language calls that remove from a collection, for a mounted class      |
 
 ### Declaring a relation (not just an IRI)
 
@@ -226,27 +199,15 @@ alone produces a **plain string property**: `describe_perspective` then reports
   "name": "author",
   "relation_kind": "hasOne",
   "target_class_name": "Author",
-  "max_count": 1,
-  "setter": [
-    {
-      "action": "setSingleTarget",
-      "source": "this",
-      "predicate": "book://author",
-      "target": "value"
-    }
-  ]
+  "max_count": 1
 }
 ```
 
 Verify with `describe_perspective` after registering: a correct relation reports
 `"type": "reference"` with `relation_kind` and `target_class`.
 
-Two traps around relations and setters:
+One trap around registration:
 
-- **A `hasOne` relation without a `setter` is dead on write.** `instance_create`
-  rejects it with a clear error, but `describe_perspective` shows it identically
-  to a working relation — no read-only flag, no hint. `hasMany` needs no setter
-  (the `adder` covers it), which makes the asymmetry easy to miss.
 - **`class_name` must be the local name of `target_class`** (`"Task"`, never
   `"board://Task"`). The two ways to get this wrong fail differently:
   - *Unrelated name* (`class_name: "Mismatch"`, `target_class: "board://Task"`):
@@ -254,7 +215,7 @@ Two traps around relations and setters:
     You notice immediately, because querying `Mismatch` fails.
   - *URI form* (`class_name: "board://Task"` matching `target_class`): far nastier.
     The class registers, `describe_perspective` lists it looking completely normal,
-    and **every property is silently read-only** — setters get stored under the SDNA
+    and **every property is silently read-only**: the shape is stored under the SDNA
     name while the schema is read via `target_class`. Nothing tells you until the
     first write is rejected.
 
@@ -265,24 +226,14 @@ Two traps around relations and setters:
 
 | Field       | Type   | Description                                                    |
 | ----------- | ------ | -------------------------------------------------------------- |
-| `action`    | string | Operation: `"addLink"`, `"removeLink"`, or `"setSingleTarget"` |
-| `source`    | string | `"this"` (instance URI) or a literal URI                       |
-| `predicate` | string | Predicate URI for the link                                     |
-| `target`    | string | `"value"` (substituted at runtime) or a literal URI            |
-| `local`     | bool?  | If true, this action writes a `LinkStatus::Local` link — kept in this executor's store, never gossiped to the neighbourhood |
+| `action`    | string | `"call"`, the only action a shape may declare                  |
+| `source`    | string | The Language, and on a constructor what the call is made on    |
+| `predicate` | string | The interaction to call                                        |
+| `target`    | string | `"value"` (substituted at runtime) or a literal                |
 
-`local` exists in two positions, and the **property shape is the one to use**:
-
-| Position                        | Scope                                                        |
-| ------------------------------- | ------------------------------------------------------------ |
-| `"local": true` on the property shape | Every action of that property (`setter`/`adder`/`remover`) plus the `constructor_actions`/`destructor_actions` entries on its predicate. `add_model` propagates it at registration time. |
-| `"local": true` on one action   | That action only. Wins over the propagated property-level flag, so it can also be used to opt a single action out. |
-
-Declaring it per-action is what makes a property end up stored inconsistently:
-the constructor entry for an `initial` or `required` value is easy to forget,
-and then the first value written is shared while every later one is local. The
-property-level flag covers both. `describe_perspective` surfaces it as
-`"local": true` on the property.
+`"local": true` on a property shape stores every link of that property as
+`LinkStatus::Local`: kept in this executor's store, never gossiped to the
+neighbourhood. `describe_perspective` surfaces it as `"local": true`.
 
 Local means *executor*-private, not *user*-private: on a multi-user executor
 every user of that executor shares the same local links (issue #1024).

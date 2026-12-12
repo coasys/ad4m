@@ -268,7 +268,7 @@ impl Ad4mMcpHandler {
         for (name, items) in &validated.collections {
             values.insert(name.clone(), Value::Array(items.clone()));
         }
-        let missing = check_setters(&perspective, &shape, &values).await;
+        let missing = check_setters(&shape, &values);
         if !missing.is_empty() {
             return Err(refused(missing).into());
         }

@@ -11,9 +11,9 @@
 //!
 //! Write rules, the same for every caller: `null` or `""` clears a property (on a create it
 //! writes nothing); an array on a relation sets its members; an undeclared property is refused;
-//! a relation write keeps the relation's ordering entries; a delete runs the class's
-//! destructor, else removes the declared predicates, then every link that points at the
-//! instance.
+//! a relation write keeps the relation's ordering entries; a delete removes the
+//! declared predicates (or runs the class's Language call), then every link that points at
+//! the instance.
 //!
 //! The functions here return typed results and a typed [`InstanceError`]; the callers write the
 //! text (MCP its tool strings, the RPC its error message and data).
@@ -34,6 +34,8 @@ pub mod mutate;
 pub mod validate;
 pub mod write;
 
+#[cfg(test)]
+mod derived_write_tests;
 #[cfg(test)]
 mod tests;
 
@@ -617,28 +619,21 @@ impl Pending {
     }
 }
 
-/// Whether the SDNA declares a way to set `prop` on `class_uri`: a setter, or, for a relation or
-/// collection, an adder that only appends links (what the relation decorators declare).
-/// `create_subject_raw` / `update_subject_raw` silently skip properties without one (they only
-/// log), so the check has to happen here for the write to be honest about what it did.
-async fn has_setter(perspective: &PerspectiveInstance, class_uri: &str, prop: &str) -> bool {
-    perspective
-        .get_property_setter_actions(class_uri, prop)
-        .await
-        .map(|actions| actions.is_some())
-        .unwrap_or(false)
-}
-
-/// Reject scalar writes to properties the SDNA can't actually set.
-pub(crate) async fn check_setters(
-    perspective: &PerspectiveInstance,
+/// Reject writes to properties the shape does not let a write name. `create_subject_raw` /
+/// `update_subject_raw` leave those out (they only log), so the check has to happen here for
+/// the write to be honest about what it did.
+pub(crate) fn check_setters(
     shape: &ModelShape,
     scalars: &serde_json::Map<String, Value>,
 ) -> Vec<ValidationError> {
     let infos = class_properties(shape);
     let mut errors = Vec::new();
     for name in scalars.keys() {
-        if !has_setter(perspective, &shape.target_class, name).await {
+        if !shape
+            .properties
+            .iter()
+            .any(|p| p.name == *name && p.writable)
+        {
             let info = infos.iter().find(|i| i.name() == name);
             errors.push(ValidationError {
                 property: name.clone(),
@@ -837,7 +832,7 @@ pub(crate) struct CascadeFailure {
 }
 
 /// Remove every link that targets `uri`, in `batch_id` when given: what still points at a
-/// deleted instance. The links the instance holds are the class's destructor's to remove.
+/// deleted instance. The links the instance holds are the derived delete's to remove.
 ///
 /// Enumerates the batch's effective graph (`get_links_effective`): a link the batch has
 /// already staged for removal is not staged again, and one that exists only inside the batch

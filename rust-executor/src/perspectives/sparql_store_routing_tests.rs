@@ -146,7 +146,7 @@ fn a_diff_is_split_by_status() {
         .apply_diff(
             &[old_local.clone(), old_shared],
             &[new_local.clone(), new_shared],
-            true,
+            &|_| true,
         )
         .unwrap();
 
@@ -179,9 +179,9 @@ fn a_local_link_belongs_to_the_agent_that_stores_it() {
 
     let replacement = link(&signer, "replacement", LinkStatus::Local);
     alices
-        .apply_diff(&[], std::slice::from_ref(&signed), false)
+        .apply_diff(&[], std::slice::from_ref(&signed), &|_| false)
         .unwrap();
-    alices.apply_diff(&[signed], &[replacement], false).unwrap();
+    alices.apply_diff(&[signed], &[replacement], &|_| false).unwrap();
     assert_eq!(targets(&alices), ["replacement"]);
     assert_eq!(store.private_agents(), vec![alice.did]);
 }

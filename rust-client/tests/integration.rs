@@ -10,8 +10,13 @@
 mod common;
 
 use ad4m_client::flow::{FlowApi, FlowInstance, FlowState, FlowTransition, ShaclFlow};
+use ad4m_client::instances::MutateOp;
 use ad4m_client::model::{CreateOptions, Model, ModelQuery};
 use ad4m_client::perspective_proxy::PerspectiveProxy;
+use ad4m_client::seed;
+use ad4m_client::subject_proxy::SubjectProxy;
+use ad4m_client::types::LinkInput;
+use ad4m_client::ws_rpc::RpcCallError;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,12 +99,9 @@ async fn wait_until(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
 /// `flow_instance.json`.
 const NOTE_SDNA: &str = r#"{
   "target_class": "ad4m://IntegrationNote",
-  "constructor_actions": [
-    {"action": "addLink", "source": "this", "predicate": "ad4m://note/title", "target": "placeholder"}
-  ],
   "properties": [
-    {"path": "ad4m://note/title", "name": "title", "identity": true, "min_count": 1, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://note/title", "target": "value"}]},
-    {"path": "ad4m://note/done", "name": "done", "datatype": "http://www.w3.org/2001/XMLSchema#boolean", "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://note/done", "target": "value"}]},
+    {"path": "ad4m://note/title", "name": "title", "identity": true, "min_count": 1, "max_count": 1, "default_value": "placeholder"},
+    {"path": "ad4m://note/done", "name": "done", "datatype": "http://www.w3.org/2001/XMLSchema#boolean", "min_count": 0, "max_count": 1},
     {"path": "ad4m://note/tag", "name": "tags", "node_kind": "IRI", "relation_kind": "hasMany", "collection": true}
   ]
 }"#;
@@ -530,6 +532,116 @@ async fn model_batch_subscription_reconnect_and_flow() {
     drop(executor);
 }
 
+/// On the embedder seed: the executor offers one move, and a move it did not
+/// offer is refused and writes nothing.
+#[tokio::test]
+async fn a_move_the_executor_did_not_offer_changes_nothing() {
+    let Some(executor) = start_executor() else {
+        return; // require_binary() printed the skip
+    };
+    let client = connect(&executor.url, "").await;
+    client
+        .agent
+        .generate("passphrase".to_string())
+        .await
+        .unwrap();
+    let seeded = seed::seed(&client).await.unwrap();
+    let flows = FlowApi::new(client.ws(), seeded.uuid.clone());
+    let perspective = PerspectiveProxy::new(client.ws().clone(), seeded.uuid.clone());
+
+    // The shape and the flow are readable as RDF.
+    let graph = perspective.get_shacl().await.unwrap();
+    let named = |value: &str| {
+        graph
+            .iter()
+            .any(|t| t["subject"]["value"] == value || t["object"]["value"] == value)
+    };
+    assert!(named(seed::TASK_CLASS), "{graph:?}");
+    assert!(named("test://seed/SeedTaskFlow"), "{graph:?}");
+
+    let offered = flows.flow_actions(Some(&seeded.tasks[0])).await.unwrap();
+    let moves: Vec<_> = offered
+        .iter()
+        .map(|a| (a.action.as_str(), a.to_state.as_str(), a.refusal.is_none()))
+        .collect();
+    assert_eq!(moves, [("start", "Doing", true)]);
+    assert!(flows
+        .flow_actions(Some(&seeded.tasks[1]))
+        .await
+        .unwrap()
+        .is_empty());
+
+    let links = || async {
+        let links = perspective
+            .get(None, None, None, None, None, None)
+            .await
+            .unwrap();
+        let mut links: Vec<String> = links
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect();
+        links.sort();
+        links
+    };
+    let before = links().await;
+    let refused = flows
+        .propose_flow_transition(&seeded.flow_instance, "Done", None, None)
+        .await
+        .unwrap_err();
+    let refused = refused.downcast_ref::<RpcCallError>().expect("a refusal");
+    assert_eq!(refused.code, 409, "{refused:?}");
+    assert_eq!(
+        refused.data.as_ref().unwrap()["kind"],
+        "not-reachable",
+        "{refused:?}"
+    );
+    assert_eq!(links().await, before);
+
+    // The offered move is accepted.
+    let moved = flows
+        .propose_flow_transition(&seeded.flow_instance, &offered[0].to_state, None, None)
+        .await
+        .unwrap();
+    assert_eq!(moved.derived_state, "Doing");
+    client.ws().close().await;
+}
+
+/// `create_subject` and `SubjectProxy` write what the class's shape declares.
+#[tokio::test]
+async fn a_subject_is_created_and_written_by_its_shape() {
+    let Some(executor) = start_executor() else {
+        return; // require_binary() printed the skip
+    };
+    let client = connect(&executor.url, "").await;
+    client
+        .agent
+        .generate("passphrase".to_string())
+        .await
+        .unwrap();
+    let seeded = seed::seed(&client).await.unwrap();
+    let perspective = PerspectiveProxy::new(client.ws().clone(), seeded.uuid.clone());
+    let base = "test://seed/task-3";
+    let title = || async {
+        perspective
+            .get_single_target(base.into(), "test://seed/title".into())
+            .await
+            .unwrap()
+    };
+
+    perspective
+        .create_subject(seed::TASK_CLASS, base)
+        .await
+        .unwrap();
+    assert_eq!(title().await, "literal:string:");
+
+    SubjectProxy::new(&perspective, seed::TASK_CLASS.into(), base.into())
+        .set_property("title", "Filed")
+        .await
+        .unwrap();
+    assert_eq!(title().await, "literal:string:Filed");
+    client.ws().close().await;
+}
+
 /// The next result of a live query that `want` accepts, under one deadline.
 async fn next_where(
     sub: &mut ad4m_client::query_subscription::QuerySubscription,
@@ -589,39 +701,41 @@ async fn a_second_agents_write_reaches_a_live_construct() {
         json!([])
     );
 
-    let signed: Value = other
+    let link = |source: String, predicate: &str, target: &str| LinkInput {
+        source,
+        predicate: Some(predicate.into()),
+        target: target.into(),
+    };
+    let signed = other
+        .perspectives
+        .add_link(
+            their_uuid,
+            link("test://note".into(), "test://title", "test://hello"),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        Some(signed.author.clone()),
+        me.agent.status().await.unwrap().did
+    );
+    let import = MutateOp::AddLinkExpression {
+        link: signed,
+        status: None,
+    };
+    // The verdict is the executor's judgement of the proof, which the typed link does not carry.
+    let committed: Value = me
         .ws()
         .call(
-            "perspective.addLink",
-            json!({
-                "uuid": their_uuid,
-                "link": { "source": "test://note", "predicate": "test://title", "target": "test://hello" },
-            }),
+            "perspective.mutate",
+            json!({ "uuid": uuid, "ops": [import] }),
         )
         .await
         .unwrap();
-    let author = signed["author"].as_str().unwrap().to_string();
-    assert_ne!(Some(author), me.agent.status().await.unwrap().did);
-    let committed = me
-        .ws()
-        .call::<Value>(
-            "perspective.addLinkExpression",
-            json!({
-                "uuid": uuid,
-                "link": {
-                    "author": signed["author"],
-                    "timestamp": signed["timestamp"],
-                    "data": signed["data"],
-                    "proof": {
-                        "key": signed["proof"]["key"],
-                        "signature": signed["proof"]["signature"],
-                    },
-                },
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(committed["verdict"]["kind"], json!("valid"), "{committed}");
+    assert_eq!(
+        committed["links"][0]["verdict"]["kind"],
+        json!("valid"),
+        "{committed}"
+    );
 
     let iri = |value: &str| json!({ "type": "uri", "value": value });
     let hello = json!({
@@ -654,14 +768,14 @@ async fn a_second_agents_write_reaches_a_live_construct() {
     assert_eq!(got[0]["object"], iri("test://bye"));
 
     // More triples than one part holds.
-    let additions: Vec<Value> = (0..5_100)
-        .map(|i| json!({ "source": format!("test://n{i}"), "predicate": "test://many", "target": "test://x" }))
+    let additions = (0..5_100)
+        .map(|i| MutateOp::AddLink {
+            link: link(format!("test://n{i}"), "test://many", "test://x"),
+            status: None,
+        })
         .collect();
-    me.ws()
-        .call::<Value>(
-            "perspective.addLinks",
-            json!({ "uuid": uuid, "links": additions }),
-        )
+    me.perspectives
+        .mutate(&uuid, additions, None, None)
         .await
         .unwrap();
     let mut many = perspective

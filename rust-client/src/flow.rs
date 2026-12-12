@@ -5,7 +5,7 @@
 //!
 //! A [`ShaclFlow`] is the flow definition — states, transitions, consensus
 //! rules — stored on the perspective as links and registered with
-//! [`FlowApi::add_flow`] (a `perspective.linkMutations` diff). A
+//! [`FlowApi::add_flow`] (a `perspective.mutate` diff). A
 //! [`FlowInstance`] wraps a `FlowInstance` graph record plus its parsed
 //! definition: `start` mints or reuses the record, `find_all` reads them,
 //! and `propose_transition` / `accept_proposal` / `reject_proposal` are the
@@ -22,9 +22,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use crate::instances::{self, MutateOp};
 use crate::literal::{Literal, LiteralValue};
 use crate::model::{Model, ModelQuery};
-use crate::types::{Link, LinkExpression, LinkExpressionInput};
+use crate::types::{Link, LinkExpression, LinkInput};
 use crate::ws_rpc::WsRpcClient;
 
 // ── Flow definition types (mirror the executor's `SHACLFlow` serde) ────────
@@ -595,6 +596,29 @@ pub struct FlowOutputRef {
     pub id: String,
 }
 
+/// One transition out of the state a flow instance stands in
+/// (`perspective.flowActions`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowAction {
+    /// `instance_uri` of [`FlowApi::propose_flow_transition`].
+    pub instance: String,
+    /// The flow's URI.
+    pub flow: String,
+    /// The expression the instance runs about.
+    pub subject: String,
+    /// The transition's name.
+    pub action: String,
+    pub from_state: String,
+    /// `to_state` of [`FlowApi::propose_flow_transition`].
+    pub to_state: String,
+    /// The run ends in `to_state`.
+    pub terminal: bool,
+    /// Why the executor would refuse the move now (`kind` and its facts), `None` when it
+    /// would take it.
+    pub refusal: Option<Value>,
+}
+
 /// One `perspective.flowStates` row: the state this agent's replica last
 /// derived (`None` = minted here, not derived yet — it stands at its flow's
 /// first state).
@@ -721,7 +745,7 @@ impl FlowApi {
     /// wanted — read back off the flow URI, each state/transition URI
     /// (definition predicates only: those URIs carry foreign links too)
     /// and the name's registrations — go with the additions in one
-    /// `perspective.linkMutations`. An unchanged re-add writes nothing.
+    /// `perspective.mutate`. An unchanged re-add writes nothing.
     ///
     /// The runtime classes (`FlowInstance`, `FlowTransitionProposal`) are
     /// not registered here or anywhere in the client: the executor
@@ -825,22 +849,19 @@ impl FlowApi {
         if additions.is_empty() && removals.is_empty() {
             return Ok(());
         }
-        self.ws
-            .call::<Value>(
-                "perspective.linkMutations",
-                json!({
-                    "uuid": self.uuid,
-                    "mutations": {
-                        "additions": additions,
-                        "removals": removals
-                            .iter()
-                            .map(|l| LinkExpressionInput::from((*l).clone()))
-                            .collect::<Vec<_>>(),
-                    },
-                    "status": "shared",
-                }),
-            )
-            .await?;
+        let removed = removals.into_iter().map(|l| MutateOp::RemoveLink {
+            link: l.clone().into(),
+        });
+        let added = additions.into_iter().map(|l| MutateOp::AddLink {
+            link: LinkInput {
+                source: l.source.clone(),
+                predicate: l.predicate.clone(),
+                target: l.target.clone(),
+            },
+            status: None,
+        });
+        let ops = removed.chain(added).collect();
+        instances::mutate(&self.ws, &self.uuid, ops, None, None).await?;
         Ok(())
     }
 
@@ -932,6 +953,20 @@ impl FlowApi {
             .call(
                 "perspective.flowStates",
                 json!({ "uuid": self.uuid, "instances": instances }),
+            )
+            .await
+    }
+
+    /// `perspective.flowActions` — the transitions out of the current state of
+    /// every flow instance about `base` (of every instance when `None`), each
+    /// judged for this agent. A move with a `refusal`, or one not listed, is
+    /// refused by [`propose_flow_transition`](Self::propose_flow_transition)
+    /// and changes nothing.
+    pub async fn flow_actions(&self, base: Option<&str>) -> Result<Vec<FlowAction>> {
+        self.ws
+            .call(
+                "perspective.flowActions",
+                json!({ "uuid": self.uuid, "base": base }),
             )
             .await
     }
@@ -1415,6 +1450,7 @@ mod tests {
                 target: literal.to_string(),
             },
             proof: crate::types::ExpressionProof {
+                anchor: None,
                 invalid: None,
                 key: None,
                 signature: None,
@@ -1530,7 +1566,7 @@ mod tests {
 
     /// TS `addFlow` replaces a re-registered flow: the stored links that
     /// are not in the new definition go — through one
-    /// `perspective.linkMutations` — including a stale `flow_uri` mapping
+    /// `perspective.mutate` — including a stale `flow_uri` mapping
     /// left by an earlier namespace and a retired `stateCheck`, while
     /// non-definition links on the same URIs (an app's label, a legacy
     /// `ad4m://sdna` link) stay.
@@ -1598,7 +1634,7 @@ mod tests {
             tokio::select! {
                 req = server.next_request() => {
                     match req["type"].as_str() {
-                        Some("perspective.linkMutations") => saw_mutations += 1,
+                        Some("perspective.mutate") => saw_mutations += 1,
                         Some("perspective.registerShapes") => saw_register_shapes = true,
                         _ => {}
                     }
@@ -1613,7 +1649,7 @@ mod tests {
 
         assert_eq!(
             saw_mutations, 1,
-            "re-registering must write the diff through perspective.linkMutations"
+            "re-registering must write the diff through perspective.mutate"
         );
         assert!(
             !saw_register_shapes,
@@ -1711,7 +1747,7 @@ mod tests {
             loop {
                 tokio::select! {
                     req = server.next_request() => {
-                        if req["type"] == "perspective.linkMutations" {
+                        if req["type"] == "perspective.mutate" {
                             mutations += 1;
                         }
                         match store.handle(&req) {
@@ -1762,7 +1798,7 @@ mod tests {
             loop {
                 tokio::select! {
                     req = server.next_request() => {
-                        if req["type"] == "perspective.linkMutations" {
+                        if req["type"] == "perspective.mutate" {
                             mutations += 1;
                         }
                         let result = store.handle(&req).unwrap_or(Value::Bool(true));

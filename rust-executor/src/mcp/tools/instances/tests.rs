@@ -23,24 +23,16 @@ fn admin_context(dynamic_class_tools: bool) -> McpContext {
 const CHANNEL_SDNA: &str = r#"{
   "target_class": "flux://Channel",
   "interpretation_hint": "A chat room that groups messages by topic.",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_channel"},
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Channel"}
-  ],
   "properties": [
+    {"path":"flux://entry_type","name":"entryType","default_value":"flux://has_channel","max_count":1,"writable":false},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"flux://Channel","max_count":1,"writable":false},
     {"path":"flux://channel_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "interpretation_hint":"Short room name.",
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://channel_name","target":"value"}]},
-    {"path":"flux://channel_description","name":"description","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://channel_description","target":"value"}]},
-    {"path":"flux://channel_is_pinned","name":"isPinned","datatype":"xsd:boolean","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://channel_is_pinned","target":"value"}]},
-    {"path":"flux://channel_rank","name":"rank","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://channel_rank","target":"value"}]},
+     "interpretation_hint":"Short room name."},
+    {"path":"flux://channel_description","name":"description","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true},
+    {"path":"flux://channel_is_pinned","name":"isPinned","datatype":"xsd:boolean","min_count":0,"max_count":1,"writable":true},
+    {"path":"flux://channel_rank","name":"rank","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true},
     {"path":"ad4m://has_child","name":"messages","collection":true,"writable":true,
-     "interpretation_hint":"The messages posted in this room.",
-     "adder":[{"action":"addLink","source":"this","predicate":"ad4m://has_child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ad4m://has_child","target":"value"}]}
+     "interpretation_hint":"The messages posted in this room."}
   ]
 }"#;
 
@@ -49,14 +41,11 @@ const CHANNEL_SDNA: &str = r#"{
 const MESSAGE_SDNA: &str = r#"{
   "target_class": "flux://Message",
   "interpretation_hint": "One chat message.",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_message"},
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Message"}
-  ],
   "properties": [
+    {"path":"flux://entry_type","name":"entryType","default_value":"flux://has_message","max_count":1,"writable":false},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"flux://Message","max_count":1,"writable":false},
     {"path":"flux://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "resolve_language":"literal","interpretation_hint":"The message text.",
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://body","target":"value"}]}
+     "resolve_language":"literal","interpretation_hint":"The message text."}
   ]
 }"#;
 
@@ -69,41 +58,29 @@ const MESSAGE_SDNA: &str = r#"{
 /// Comment --belongsToOne--> Post (reverse, read-only on this side).
 const USER_SDNA: &str = r#"{
   "target_class": "ns://User",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://User"}
-  ],
   "properties": [
-    {"path":"ns://user_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://user_name","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://User","max_count":1,"writable":false},
+    {"path":"ns://user_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
 const POST_SDNA: &str = r#"{
   "target_class": "ns://Post",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Post"}
-  ],
   "properties": [
-    {"path":"ns://post_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://post_title","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Post","max_count":1,"writable":false},
+    {"path":"ns://post_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
     {"path":"ns://post_author","name":"writer","node_kind":"IRI","relation_kind":"hasOne","max_count":1,
-     "target_class_name":"User","writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://post_author","target":"value"}]},
+     "target_class_name":"User","writable":true},
     {"path":"ns://post_reviewer","name":"reviewers","node_kind":"IRI","relation_kind":"hasMany",
-     "target_class_name":"User","writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://post_reviewer","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://post_reviewer","target":"value"}]}
+     "target_class_name":"User","writable":true}
   ]
 }"#;
 
 const COMMENT_SDNA: &str = r#"{
   "target_class": "ns://Comment",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Comment"}
-  ],
   "properties": [
-    {"path":"ns://comment_text","name":"text","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://comment_text","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Comment","max_count":1,"writable":false},
+    {"path":"ns://comment_text","name":"text","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
     {"path":"ns://post_comments","name":"post","node_kind":"IRI","relation_kind":"belongsToOne",
      "target_class_name":"Post"}
   ]
@@ -285,17 +262,11 @@ async fn sparql_query_reads_typed_terms_and_refuses_updates() {
 /// carries the flag.
 const LOCAL_CACHE_SDNA: &str = r#"{
   "target_class": "cache://Cache",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"cache://Cache"}
-  ],
   "properties": [
-    {"path":"cache://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"cache://title","target":"value"}]},
-    {"path":"cache://state","name":"state","datatype":"xsd:string","max_count":1,"writable":true,"local":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"cache://state","target":"value"}]},
-    {"path":"cache://mark","name":"marks","collection":true,"writable":true,"local":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"cache://mark","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"cache://mark","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"cache://Cache","max_count":1,"writable":false},
+    {"path":"cache://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"cache://state","name":"state","datatype":"xsd:string","max_count":1,"writable":true,"local":true},
+    {"path":"cache://mark","name":"marks","collection":true,"writable":true,"local":true}
   ]
 }"#;
 
@@ -584,12 +555,9 @@ fn task_sdna(ns: &str) -> String {
     format!(
         r#"{{
   "target_class": "{ns}://Task",
-  "constructor_actions": [
-    {{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}
-  ],
   "properties": [
-    {{"path":"{ns}://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{{"action":"setSingleTarget","source":"this","predicate":"{ns}://title","target":"value"}}]}}
+    {{"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"{ns}://Task","max_count":1,"writable":false}},
+    {{"path":"{ns}://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}}
   ]
 }}"#
     )
@@ -2265,16 +2233,11 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
 /// the caller passed.
 const ALBUM_SDNA: &str = r#"{
   "target_class": "flux://Album",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Album"}
-  ],
   "properties": [
-    {"path":"flux://album_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://album_title","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"flux://Album","max_count":1,"writable":false},
+    {"path":"flux://album_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
     {"path":"flux://album_photo","name":"photos","collection":true,"writable":true,
-     "resolve_language":"QmPhotoLanguageAddress",
-     "adder":[{"action":"addLink","source":"this","predicate":"flux://album_photo","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"flux://album_photo","target":"value"}]}
+     "resolve_language":"QmPhotoLanguageAddress"}
   ]
 }"#;
 
@@ -2453,7 +2416,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
 /// failing outright, and a collection-link failing after the subject is
 /// already staged (create.rs). This hits the second one: Channel's
 /// create_subject issues exactly three `add_link_expression` calls for this
-/// input — the two constructor actions (`flux://entry_type`, `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`)
+/// input — the two flags (`flux://entry_type`, `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`)
 /// plus one `SetSingleTarget` for `name` — so letting three through and
 /// failing the fourth fails the first collection-link add, after the subject
 /// itself has already landed in the batch's diff.
@@ -2613,28 +2576,18 @@ const READABLE_SDNA: &str = r#"{
   "target_class": "flux://Readable",
   "abstract": true,
   "properties": [
-    {"path":"flux://text","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://text","target":"value"}]},
-    {"path":"flux://reply","name":"replies","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"flux://reply","target":"value"}]}
+    {"path":"flux://text","name":"body","datatype":"xsd:string","max_count":1,"writable":true},
+    {"path":"flux://reply","name":"replies","collection":true,"writable":true}
   ]
 }"#;
 
 /// Concrete, conforms to Readable with predicates of its own.
 const THREAD_SDNA: &str = r#"{
   "target_class": "flux://Thread",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
-  ],
-  "destructor_actions": [
-    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
-  ],
   "properties": [
     {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
-    {"path":"flux://thread_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://thread_body","target":"value"}]},
-    {"path":"flux://thread_reply","name":"replies","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"flux://thread_reply","target":"value"}]}
+    {"path":"flux://thread_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true},
+    {"path":"flux://thread_reply","name":"replies","collection":true,"writable":true}
   ]
 }"#;
 
@@ -2774,16 +2727,11 @@ async fn writes_through_an_abstract_class() {
 /// and has an identity property that is not the text.
 const ALIASED_NOTE_SDNA: &str = r#"{
   "target_class": "app://Note",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"app://kind","target":"app://note"}
-  ],
   "properties": [
     {"path":"app://kind","name":"kind","has_value":"app://note","min_count":1,"max_count":1},
-    {"path":"app://title","name":"title","datatype":"xsd:string","max_count":1,"identity":true,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"app://title","target":"value"}]},
+    {"path":"app://title","name":"title","datatype":"xsd:string","max_count":1,"identity":true,"writable":true},
     {"path":"app://content","name":"content","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "resolve_language":"literal","alias":{"TextContent":"text"},
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"app://content","target":"value"}]}
+     "resolve_language":"literal","alias":{"TextContent":"text"}}
   ]
 }"#;
 
@@ -2791,15 +2739,10 @@ const ALIASED_NOTE_SDNA: &str = r#"{
 /// not the text.
 const BLOCK_SDNA: &str = r#"{
   "target_class": "we://Block",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"we://kind","target":"we://block"}
-  ],
   "properties": [
     {"path":"we://kind","name":"kind","has_value":"we://block","min_count":1,"max_count":1},
-    {"path":"we://title","name":"title","datatype":"xsd:string","max_count":1,"identity":true,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://title","target":"value"}]},
-    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://text","target":"value"}]}
+    {"path":"we://title","name":"title","datatype":"xsd:string","max_count":1,"identity":true,"writable":true},
+    {"path":"we://text","name":"text","datatype":"xsd:string","max_count":1,"writable":true}
   ]
 }"#;
 
@@ -3986,17 +3929,12 @@ async fn a_we_calls_blocks_are_its_children() {
 /// a language (a file, in WE) and the version moves with it.
 const TEMPLATE_SDNA: &str = r#"{
   "target_class": "we://Template",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"we://Template"}
-  ],
   "properties": [
-    {"path":"we://name","name":"name","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://name","target":"value"}]},
-    {"path":"we://template_schema","name":"schema","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "resolve_language":"QmzSYwdTestFileLanguage",
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://template_schema","target":"value"}]},
-    {"path":"we://version","name":"version","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"we://version","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"we://Template","max_count":1,"writable":false},
+    {"path":"we://name","name":"name","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true},
+    {"path":"we://template_schema","name":"schema","datatype":"xsd:string","min_count":0,"max_count":1,
+     "resolve_language":"QmzSYwdTestFileLanguage","writable":true},
+    {"path":"we://version","name":"version","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -4244,12 +4182,9 @@ async fn template_update_writes_nothing_the_class_schema_refuses() {
 /// A class the perspective defines that WE's reference does not know.
 const SIGHTING_SDNA: &str = r#"{
   "target_class": "ns://Sighting",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Sighting"}
-  ],
   "properties": [
-    {"path":"ns://species","name":"species","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://species","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Sighting","max_count":1,"writable":false},
+    {"path":"ns://species","name":"species","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -4840,15 +4775,11 @@ async fn the_template_documentation_is_served_to_anyone() {
 /// file — whatever the declared datatype says.
 const ATTACHMENT_SDNA: &str = r#"{
   "target_class": "ns://Attachment",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Attachment"}
-  ],
   "properties": [
-    {"path":"ns://attachment_title","name":"title","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://attachment_title","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Attachment","max_count":1,"writable":false},
+    {"path":"ns://attachment_title","name":"title","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true},
     {"path":"ns://attachment_file","name":"file","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "resolve_language":"QmzSYwdTestFileLanguage",
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://attachment_file","target":"value"}]}
+     "resolve_language":"QmzSYwdTestFileLanguage"}
   ]
 }"#;
 
@@ -4900,15 +4831,10 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
 /// to corrupt.
 const VERDICT_CHANNEL_SDNA: &str = r#"{
   "target_class": "flux://VerdictedChannel",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://VerdictedChannel"}
-  ],
   "properties": [
-    {"path":"flux://vc_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://vc_name","target":"value"}]},
-    {"path":"ad4m://has_child","name":"messages","collection":true,"writable":true,"local":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ad4m://has_child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ad4m://has_child","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"flux://VerdictedChannel","max_count":1,"writable":false},
+    {"path":"flux://vc_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ad4m://has_child","name":"messages","collection":true,"writable":true,"local":true}
   ]
 }"#;
 
@@ -5315,25 +5241,17 @@ async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_coun
 /// nothing), and `tags` (scalar collection of bare strings).
 const TASK_SDNA: &str = r#"{
   "target_class": "ns://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
-  ],
   "properties": [
-    {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_title","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Task","max_count":1,"writable":false},
+    {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
     {"path":"ns://task_status","name":"status","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "in":[{"value":"todo"},{"value":"doing","label":"Doing"}],
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_status","target":"value"}]},
+     "in":[{"value":"todo"},{"value":"doing","label":"Doing"}]},
     {"path":"ns://task_priority","name":"priority","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true,
-     "in":[1,2],
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_priority","target":"value"}]},
+     "in":[1,2]},
     {"path":"ns://task_locked","name":"locked","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "in":[],
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_locked","target":"value"}]},
+     "in":[]},
     {"path":"ns://task_tag","name":"tags","collection":true,"datatype":"xsd:string","writable":true,
-     "in":["a","b"],
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://task_tag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://task_tag","target":"value"}]}
+     "in":["a","b"]}
   ]
 }"#;
 
@@ -5597,18 +5515,11 @@ async fn describe_perspective_lists_allowed_values() {
 /// literals (no `resolveLanguage`).
 const TAGGED_SDNA: &str = r#"{
   "target_class": "ns://Tagged",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Tagged"}
-  ],
   "properties": [
-    {"path":"ns://tagged_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://tagged_title","target":"value"}]},
-    {"path":"ns://tag","name":"tags","datatype":"xsd:string","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://tag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://tag","target":"value"}]},
-    {"path":"ns://flag","name":"flags","datatype":"xsd:boolean","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://flag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://flag","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Tagged","max_count":1,"writable":false},
+    {"path":"ns://tagged_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ns://tag","name":"tags","datatype":"xsd:string","collection":true,"writable":true},
+    {"path":"ns://flag","name":"flags","datatype":"xsd:boolean","collection":true,"writable":true}
   ]
 }"#;
 
@@ -5895,23 +5806,17 @@ fn an_ambiguous_class_error_names_the_candidate_iris() {
 /// `a://Task` and `b://Task` share the name `Task`.
 const TASK_A_SDNA: &str = r#"{
   "target_class": "a://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"a://Task"}
-  ],
   "properties": [
-    {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"a://task_title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"a://Task","max_count":1,"writable":false},
+    {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
 const TASK_B_SDNA: &str = r#"{
   "target_class": "b://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"b://Task"}
-  ],
   "properties": [
-    {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"b://task_title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"b://Task","max_count":1,"writable":false},
+    {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -6007,6 +5912,66 @@ async fn a_generated_write_on_a_shared_name_is_refused_naming_both_iris() {
             "{predicate} → {target:?} written by a refused tool: {links:?}"
         );
     }
+}
+
+/// The per-class query and list tools find the instances of a class by its shape: a flag on
+/// a predicate of its own is enough, and a child of another kind is not listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_query_and_list_find_the_instances_of_a_flag_class() {
+    const ENTRY: &str = r#"{
+      "target_class": "flag://Entry",
+      "properties": [
+        {"path":"flag://entry_type","name":"type","has_value":"flag://has_entry","min_count":1,"max_count":1,"writable":false},
+        {"path":"flag://title","name":"title","datatype":"xsd:string","max_count":1,"writable":true}
+      ]
+    }"#;
+    let (handler, uuid, _guard) = setup_with(&[("Entry", ENTRY)], true).await;
+    let call = |tool: &'static str, args: Map<String, Value>| {
+        let handler = handler.clone();
+        async move {
+            let result = handler
+                .handle_dynamic_tool(tool, Some(args))
+                .await
+                .expect("the tool answers");
+            parse(&tool_text(&result))
+        }
+    };
+    let parent = "ad4m://obj/parent";
+    let created = call(
+        "entry_create",
+        props(&[
+            ("perspective_id", json!(uuid)),
+            ("title", json!("t")),
+            ("parent", json!(parent)),
+        ]),
+    )
+    .await;
+    let address = created["expression_address"].clone();
+    let perspective = crate::perspectives::get_perspective(&uuid).expect("perspective");
+    perspective
+        .clone()
+        .add_link(
+            crate::types::Link {
+                source: parent.into(),
+                predicate: Some("ad4m://has_child".into()),
+                target: "ad4m://obj/not_an_entry".into(),
+            },
+            crate::types::LinkStatus::Shared,
+            None,
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .expect("add_link");
+
+    let found = call("entry_query", props(&[("perspective_id", json!(uuid))])).await;
+    assert_eq!(found, json!([address]), "{created}");
+    let listed = call(
+        "entry_list",
+        props(&[("perspective_id", json!(uuid)), ("parent", json!(parent))]),
+    )
+    .await;
+    assert_eq!(listed["count"], 1, "{listed}");
+    assert_eq!(listed["instances"][0]["address"], address, "{listed}");
 }
 
 /// With one class of the name the generated write resolves it and creates.

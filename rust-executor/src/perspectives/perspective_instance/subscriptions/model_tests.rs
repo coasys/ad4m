@@ -34,8 +34,7 @@ pub(super) fn sdna(name: &str, props: &[(&str, &str)], relations: &[(&str, &str,
     for (prop, predicate) in props {
         properties.push(json!({
             "path": predicate, "name": prop, "datatype": "xsd:string",
-            "min_count": 0, "max_count": 1, "writable": true,
-            "setter": [{"action": "setSingleTarget", "source": "this", "predicate": predicate, "target": "value"}]
+            "min_count": 0, "max_count": 1, "writable": true
         }));
     }
     for (rel, predicate, target) in relations {
@@ -53,7 +52,6 @@ pub(super) fn sdna(name: &str, props: &[(&str, &str)], relations: &[(&str, &str,
     }
     json!({
         "target_class": format!("ns://{name}"),
-        "constructor_actions": [{"action": "addLink", "source": "this", "predicate": FLAG, "target": flag_value}],
         "properties": properties,
     })
     .to_string()

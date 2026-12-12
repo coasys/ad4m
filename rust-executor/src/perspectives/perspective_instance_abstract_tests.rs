@@ -13,21 +13,20 @@ use crate::pubsub::get_global_pubsub;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-/// Anything with `text`. Its setter writes `ns://text`, which no concrete
+/// Anything with `text`. It would write `ns://text`, which no concrete
 /// class reads: a write through it that is not dispatched lands there.
 const TEXT_CONTENT_SDNA: &str = r#"{
   "target_class":"ns://TextContent",
   "abstract":true,
-  "properties":[{"path":"ns://text","name":"text","max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://text","target":"value"}]}]
+  "properties":[{"path":"ns://text","name":"text","max_count":1}]
 }"#;
 
 /// A chat message: `text` through `ns://message`.
 const CHAT_SDNA: &str = r#"{
   "target_class":"ns://Chat",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://chat"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://chat","min_count":1,"max_count":1},
-    {"path":"ns://message","name":"text","min_count":0,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://message","target":"value"}]}
+    {"path":"ns://message","name":"text","min_count":0,"max_count":1,"resolve_language":"literal"}
   ]
 }"#;
 
@@ -35,19 +34,16 @@ const CHAT_SDNA: &str = r#"{
 /// so a trigger built before it was installed cannot match its writes.
 const MESSAGE_SDNA: &str = r#"{
   "target_class":"ns://Message",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://entry_type","target":"ns://message"}],
-  "destructor_actions":[{"action":"removeLink","source":"this","predicate":"ns://entry_type","target":"*"},{"action":"removeLink","source":"this","predicate":"ns://tag","target":"*"}],
   "properties":[
     {"path":"ns://entry_type","name":"type","has_value":"ns://message","min_count":1,"max_count":1},
-    {"path":"ns://body","name":"body","min_count":0,"max_count":1,"resolve_language":"literal","alias":{"TextContent":"text"},"setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://body","target":"value"}]},
-    {"path":"ns://tag","name":"tags","resolve_language":"literal","setter":[{"action":"addLink","source":"this","predicate":"ns://tag","target":"value"}]}
+    {"path":"ns://body","name":"body","min_count":0,"max_count":1,"resolve_language":"literal","alias":{"TextContent":"text"}},
+    {"path":"ns://tag","name":"tags","resolve_language":"literal"}
   ]
 }"#;
 
 /// Message with its alias moved from `body` to `content`.
 const MESSAGE_MOVED_SDNA: &str = r#"{
   "target_class":"ns://Message",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://entry_type","target":"ns://message"}],
   "properties":[
     {"path":"ns://entry_type","name":"type","has_value":"ns://message","min_count":1,"max_count":1},
     {"path":"ns://body","name":"body","min_count":0,"max_count":1},
@@ -59,12 +55,10 @@ const MESSAGE_MOVED_SDNA: &str = r#"{
 /// each write mints a new link, so a second append would show.
 const POLL_SDNA: &str = r#"{
   "target_class":"ns://Poll",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://poll","target":"ns://open"}],
-  "destructor_actions":[{"action":"removeLink","source":"this","predicate":"ns://poll","target":"*"},{"action":"removeLink","source":"this","predicate":"ns://tag","target":"*"}],
   "properties":[
     {"path":"ns://poll","name":"state","has_value":"ns://open","min_count":1,"max_count":1},
-    {"path":"ns://question","name":"question","max_count":1,"alias":{"TextContent":"text"},"setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://question","target":"value"}]},
-    {"path":"ns://tag","name":"tags","resolve_language":"literal","setter":[{"action":"addLink","source":"this","predicate":"ns://tag","target":"value"}]}
+    {"path":"ns://question","name":"question","max_count":1,"alias":{"TextContent":"text"}},
+    {"path":"ns://tag","name":"tags","resolve_language":"literal"}
   ]
 }"#;
 
@@ -72,7 +66,7 @@ const POLL_SDNA: &str = r#"{
 const TAGGED_SDNA: &str = r#"{
   "target_class":"ns://Tagged",
   "abstract":true,
-  "properties":[{"path":"ns://tags","name":"tags","setter":[{"action":"addLink","source":"this","predicate":"ns://tags","target":"value"}]}]
+  "properties":[{"path":"ns://tags","name":"tags"}]
 }"#;
 
 /// `(id, __subjectClass, text)` per row, sorted.
@@ -336,33 +330,24 @@ async fn a_class_reached_only_through_links_that_do_not_count_is_not_a_write_tar
 const FOLDERISH_SDNA: &str = r#"{
   "target_class":"ns://Folderish",
   "abstract":true,
-  "properties":[{"path":"ns://children","name":"children","relation_kind":"hasMany",
-    "adder":[{"action":"addLink","source":"this","predicate":"ns://children","target":"value"}],
-    "remover":[{"action":"removeLink","source":"this","predicate":"ns://children","target":"value"}]}]
+  "properties":[{"path":"ns://children","name":"children","relation_kind":"hasMany"}]
 }"#;
 
 /// `children` with an explicit `collectionSetter`.
 const FOLDER_SDNA: &str = r#"{
   "target_class":"ns://Folder",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://folder","target":"ns://open"}],
   "properties":[
     {"path":"ns://folder","name":"state","has_value":"ns://open","min_count":1,"max_count":1},
-    {"path":"ns://folder_child","name":"children","relation_kind":"hasMany",
-     "setter":[{"action":"collectionSetter","source":"this","predicate":"ns://folder_child","target":"value"}],
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://folder_child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://folder_child","target":"value"}]}
+    {"path":"ns://folder_child","name":"children","relation_kind":"hasMany"}
   ]
 }"#;
 
 /// `children` as the SDK writes a relation: an adder and a remover, no setter.
 const BOX_SDNA: &str = r#"{
   "target_class":"ns://Box",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://box","target":"ns://open"}],
   "properties":[
     {"path":"ns://box","name":"state","has_value":"ns://open","min_count":1,"max_count":1},
-    {"path":"ns://box_child","name":"children","relation_kind":"hasMany",
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://box_child","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://box_child","target":"value"}]}
+    {"path":"ns://box_child","name":"children","relation_kind":"hasMany"}
   ]
 }"#;
 
@@ -826,10 +811,8 @@ const NOTE_SDNA: &str = r#"{
   "target_class":"ns://Note",
   "abstract":true,
   "properties":[
-    {"path":"ns://title","name":"title","max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-    {"path":"ns://children","name":"children","relation_kind":"hasMany",
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://children","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://children","target":"value"}]}
+    {"path":"ns://title","name":"title","max_count":1},
+    {"path":"ns://children","name":"children","relation_kind":"hasMany"}
   ]
 }"#;
 
@@ -843,13 +826,10 @@ fn task_sdna(ns: &str, title: &str) -> String {
     format!(
         r#"{{
   "target_class":"{ns}://Task",
-  "constructor_actions":[{{"action":"addLink","source":"this","predicate":"{ns}://kind","target":"{ns}://task"}}],
   "properties":[
     {{"path":"{ns}://kind","name":"kind","has_value":"{ns}://task","min_count":1,"max_count":1}},
-    {{"path":"{ns}://{title}","name":"{title}","max_count":1{alias},"setter":[{{"action":"setSingleTarget","source":"this","predicate":"{ns}://{title}","target":"value"}}]}},
-    {{"path":"{ns}://child","name":"children","relation_kind":"hasMany",
-     "adder":[{{"action":"addLink","source":"this","predicate":"{ns}://child","target":"value"}}],
-     "remover":[{{"action":"removeLink","source":"this","predicate":"{ns}://child","target":"value"}}]}}
+    {{"path":"{ns}://{title}","name":"{title}","max_count":1{alias}}},
+    {{"path":"{ns}://child","name":"children","relation_kind":"hasMany"}}
   ]
 }}"#
     )
@@ -960,13 +940,12 @@ async fn text_content_reads_two_classes_of_one_name_apart() {
     use crate::perspectives::model_query::builtin_classes::TEXT_CONTENT_URI;
     let property = |ns: &str, name: &str, alias: &str| {
         format!(
-            r#"{{"path":"{ns}://{name}","name":"{name}","max_count":1,"resolve_language":"literal"{alias},"setter":[{{"action":"setSingleTarget","source":"this","predicate":"{ns}://{name}","target":"value"}}]}}"#
+            r#"{{"path":"{ns}://{name}","name":"{name}","max_count":1,"resolve_language":"literal"{alias}}}"#
         )
     };
     let task = |ns: &str, properties: &[String]| {
         format!(
             r#"{{"target_class":"{ns}://Task",
-  "constructor_actions":[{{"action":"addLink","source":"this","predicate":"{ns}://kind","target":"{ns}://task"}}],
   "properties":[{{"path":"{ns}://kind","name":"kind","has_value":"{ns}://task","min_count":1,"max_count":1}},{}]}}"#,
             properties.join(",")
         )
@@ -1012,19 +991,11 @@ async fn read_title(p: &PerspectiveInstance, ns: &str, base: &str) -> Value {
 fn task_of(ns: &str) -> String {
     json!({
         "target_class": format!("{ns}Task"),
-        "constructor_actions": [{"action": "addLink", "source": "this",
-            "predicate": format!("{ns}kind"), "target": format!("{ns}task")}],
         "properties": [
             {"path": format!("{ns}kind"), "name": "kind", "has_value": format!("{ns}task"),
              "min_count": 1, "max_count": 1},
-            {"path": format!("{ns}text"), "name": "text", "max_count": 1,
-             "setter": [{"action": "setSingleTarget", "source": "this",
-                         "predicate": format!("{ns}text"), "target": "value"}]},
-            {"path": format!("{ns}child"), "name": "children", "relation_kind": "hasMany",
-             "adder": [{"action": "addLink", "source": "this",
-                        "predicate": format!("{ns}child"), "target": "value"}],
-             "remover": [{"action": "removeLink", "source": "this",
-                          "predicate": format!("{ns}child"), "target": "value"}]}
+            {"path": format!("{ns}text"), "name": "text", "max_count": 1},
+            {"path": format!("{ns}child"), "name": "children", "relation_kind": "hasMany"}
         ]
     })
     .to_string()

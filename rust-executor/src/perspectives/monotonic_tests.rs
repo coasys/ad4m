@@ -674,7 +674,7 @@ async fn t3_a_shared_tombstone_in_the_same_diff_does_not_cover_a_local_addition(
             ],
             removals: vec![],
         },
-        false,
+        &|_| false,
     )
     .await
     .expect("persist");

@@ -96,7 +96,7 @@ makes it valid, and that its version moves with it — where a raw property writ
 | `get_children(perspective_id, parent, limit?)` | Children of any node, whatever their class and however the node holds them, with timestamp and author, oldest first |
 | `sparql_query(perspective_id, query)` | One read-only SPARQL query, for what `instance_query` cannot ask: joins across classes, paths, aggregates. `SELECT` rows give each binding as `{type, value, datatype?, "xml:lang"?}`; the `prefixes` of `describe_perspective` are declared; updates are refused |
 | `add_link` / `query_links` | Raw triples — rarely needed, see "classes, not links" below |
-| `execute_commands` | Run raw SDNA actions on an instance (escape hatch) *(direct MCP only)* |
+| `execute_commands` | Run raw link commands on an instance, with no shape check (escape hatch) *(direct MCP only)* |
 
 ### Schema, sharing, identity, flows
 
@@ -108,7 +108,7 @@ makes it valid, and that its version moves with it — where a raw property writ
 | `neighbourhood_join_from_url(url)` | Join a neighbourhood; creates a local perspective that syncs with it |
 | `get_my_did()` / `set_agent_profile` | Your identity and public profile |
 | `get_agent_profile` / `set_agent_profile_picture` | Read the profile back / set a picture *(direct MCP only)* |
-| `add_flow` / `get_flows` / `flow_state` / `flow_actions` | Flows (state machines) declared on classes *(direct MCP only)* |
+| `add_flow` / `get_flows` / `flow_state` / `flow_actions` / `flow_propose` | Flows (state machines) declared on classes. `flow_actions` lists the moves you may make now; `flow_propose` makes one and refuses any other *(direct MCP only)* |
 | `generate_waker_query` / `get_mention_waker_config` | Build wake subscriptions by hand *(direct MCP only — hosts wrap these, see "Reacting to changes")* |
 | `language_meta(address)` | Metadata of a language *(direct MCP only)* |
 | `auth_status` / `login_email` / `signup` / `verify_email_code` | Authentication (see "Authentication" below) |

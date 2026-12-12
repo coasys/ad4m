@@ -351,20 +351,9 @@ pub async fn write_processor(
             .await
             .map_err(|e| anyhow::anyhow!("write_processor: create_subject failed: {e:#}"))?;
         /*
-           The classes are written as links, not through the values map.
-
-           `create_subject` and `update_subject` resolve a property by looking up its
-           `ad4m://setter` actions, and a *collection* has none — it carries `ad4m://adder`
-           instead. So every value handed to them for `interpretationClasses` was silently
-           discarded, and the instance came back without the one property `load_processors`
-           requires first. Every scalar landed, so the write reported success and the failure
-           surfaced only as the reader calling the instance malformed, once per watch tick,
-           forever.
-
-           Adding the links directly is what the collection's own `addLink` action would do,
-           and it needs no shape lookup to get there. Same batch as the instance, so the classes
-           and the config it belongs to still commit atomically — a half-written processor is
-           precisely the state that produced this bug.
+           The classes are written as links, not through the values map: one link each, with no
+           shape lookup. `load_processors` requires them first, so they go in the same batch as
+           the instance and commit with it.
 
            `Shared`, matching every other link this class writes: the processor set is neighbourhood
            state, and a local-only class list would make one peer's view of what to extract differ
@@ -1232,7 +1221,7 @@ mod tests {
     async fn interpretation_classes_are_stored_by_iri() {
         let task = |ns: &str| {
             format!(
-                r#"{{"target_class":"{ns}://Task","constructor_actions":[{{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}],"properties":[]}}"#
+                r#"{{"target_class":"{ns}://Task","properties":[{{"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"{ns}://Task","max_count":1,"writable":false}}]}}"#
             )
         };
         let (b, c) = (task("b"), task("c"));

@@ -15,7 +15,7 @@ The [web executor](README.md) starts in memory and serves RPC frames in process.
 5. `on_event` calls its callback with each event its listener receives, unfiltered by session, as the socket's event frame (`{type, ...payload}`) in a JSON string the caller parses. It is not every published event: a listener that lags behind the broadcast channel loses events, which are logged, not delivered.
 6. `load_core_system_languages` returns `Ok(())`. There is no system language to load. A later request for a language still answers that the language runtime is not available. `agent.generate` and `agent.unlock` call this after the keys are made.
 7. The SPARQL eval watchdog is a task ([eval_watchdog.rs](../../../../rust-executor/src/web/eval_watchdog.rs)), not a thread. `spawn_blocking` runs the eval on the caller's stack before that task is polled, so the watchdog does not stop an eval that is already running. It marks the stop on the deadline or on cancel, and an eval that starts after that mark sees the stop.
-8. The smoke test calls `agent.generate`, `agent.status`, `perspective.create`, `perspective.addLink`, `perspective.queryLinks` and `perspective.querySparql`.
+8. The smoke test calls `agent.generate`, `agent.status`, `perspective.create`, `perspective.mutate` (an `addLink` op), `perspective.queryLinks` and `perspective.querySparql`.
 
 </details>
 

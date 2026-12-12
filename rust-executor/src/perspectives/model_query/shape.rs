@@ -15,7 +15,7 @@
 //! without going through the SHACL writer.
 
 use super::types::{ModelShape, ShapeProperty, ShapeRelation, WhereCondition};
-use super::utils::{escape_sparql_string, validate_iri};
+use super::utils::validate_iri;
 use crate::perspectives::shacl_parser::{
     class_name_of, current_shape_uri, SHAPE_PREDICATE, SUBJECT_CLASS,
 };
@@ -194,7 +194,6 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         let resolve_language = first["resolveLanguage"]
             .as_str()
             .map(decode_literal_string_target);
-        let writable = parse_bool_literal_target(first["writable"].as_str());
         // `local` is read from EVERY row: `property_rows` yields one
         // row per shown declaration, and a shown `false` beside a shown
         // `true` must not make the property shared whichever arrives first.
@@ -300,16 +299,19 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         // (canonical SHACL representation, written by shacl-gen for @Flag).
         let is_flag = has_value.is_some() && min_count.unwrap_or(0) >= 1;
         let initial_value = if is_flag {
-            has_value.clone()
+            first["hasValueTarget"].as_str().map(str::to_string)
         } else {
-            initial_value_from_constructor(store, &shape_uri, &path)
+            first["defaultValue"]
+                .as_str()
+                .map(decode_literal_string_target)
         };
+        let writable = parse_bool_literal_target(first["writable"].as_str()) != Some(false)
+            && !is_flag
+            && direction.as_deref() != Some("reverse")
+            && !["setter", "adder", "remover"]
+                .iter()
+                .any(|field| first[*field].as_str().is_some_and(declares_call));
 
-        // Suppress writable-derived metadata: when explicitly false the
-        // executor should treat the property as read-only.  Currently
-        // expressed through the absence of a setter action; just keep
-        // the flag available on ShapeProperty for downstream consumers.
-        let _ = writable;
         let _ = filter_enabled;
 
         // `ad4m://local` marks a property whose links are written with
@@ -328,6 +330,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                 is_flag: false,
                 is_required: min_count.unwrap_or(0) >= 1,
                 initial_value: None,
+                writable,
                 resolve_language: resolve_language.clone(),
                 datatype: datatype.clone(),
                 direction: direction.clone(),
@@ -380,6 +383,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
                 is_flag,
                 is_required: min_count.unwrap_or(0) >= 1,
                 initial_value,
+                writable,
                 resolve_language,
                 datatype,
                 direction: None,
@@ -440,6 +444,11 @@ const PROPERTY_FIELDS: &[(&str, &str)] = &[
     ("http://www.w3.org/ns/shacl#maxCount", "maxCount"),
     ("ad4m://resolveLanguage", "resolveLanguage"),
     ("ad4m://writable", "writable"),
+    ("http://www.w3.org/ns/shacl#defaultValue", "defaultValue"),
+    // `call` declarations only: what a language writes, no link write covers.
+    ("ad4m://setter", "setter"),
+    ("ad4m://adder", "adder"),
+    ("ad4m://remover", "remover"),
     ("ad4m://getter", "getter"),
     ("ad4m://ordering", "ordering"),
     ("http://www.w3.org/ns/shacl#hasValue", "hasValue"),
@@ -469,7 +478,7 @@ fn props_sparql(shape_uri: &str) -> String {
     let shape = format!("<{shape_uri}>");
     format!(
         r#"
-        SELECT DISTINCT ?propUri ?p ?o WHERE {{
+        SELECT DISTINCT ?propUri ?p ?o (?o AS ?target) WHERE {{
             {shape} <http://www.w3.org/ns/shacl#property> ?propUri .
             ?propUri ?p ?o .
         }}
@@ -538,7 +547,17 @@ pub(super) fn property_rows(store: &SparqlStore, shape_uri: &str) -> Result<Vec<
             continue;
         };
         if let Some((_, field)) = PROPERTY_FIELDS.iter().find(|(p, _)| *p == predicate) {
-            push(prop, field, object);
+            // `?o` is a literal's value; `?target` is the term as a link target, which is what
+            // a create writes back for a default or a flag.
+            let target = row["target"].as_str().unwrap_or(object);
+            match *field {
+                "defaultValue" => push(prop, field, target),
+                "hasValue" => {
+                    push(prop, field, object);
+                    push(prop, "hasValueTarget", target);
+                }
+                _ => push(prop, field, object),
+            }
         }
     }
     for row in &locals {
@@ -588,43 +607,11 @@ pub(super) fn property_rows(store: &SparqlStore, shape_uri: &str) -> Result<Vec<
     Ok(rows)
 }
 
-/// Recover an initial value for a non-flag property by inspecting the
-/// constructor actions encoded as `ad4m://constructor` literal JSON on
-/// the shape.  Returns the `target` of any `addLink` action whose
-/// `predicate` matches `predicate`.
-fn initial_value_from_constructor(
-    store: &SparqlStore,
-    shape_uri: &str,
-    predicate: &str,
-) -> Option<String> {
-    // The constructor link is anchored to the shape the class reads
-    // (`find_class`), not the target class.
-    let safe_shape = escape_sparql_string(shape_uri);
-    let ctor_query = format!(
-        r#"
-        SELECT ?ctor WHERE {{
-            <{safe_shape}> <ad4m://constructor> ?ctor .
-        }}
-        LIMIT 1
-        "#
-    );
-    let ctor_result_json = store.query(&EvalStop::none(), &ctor_query).ok()?;
-    let ctor_rows: Vec<Value> = serde_json::from_str(&ctor_result_json).ok()?;
-    let ctor_literal = ctor_rows.first()?["ctor"].as_str()?.to_string();
-
-    let ctor_json = decode_literal_string_target(&ctor_literal);
-    let actions: Value = serde_json::from_str(&ctor_json).ok()?;
-    let arr = actions.as_array()?;
-    for action in arr {
-        let action_name = action["action"].as_str().unwrap_or("");
-        let pred = action["predicate"].as_str().unwrap_or("");
-        if action_name == "addLink" && pred == predicate {
-            if let Some(target) = action["target"].as_str() {
-                return Some(target.to_string());
-            }
-        }
-    }
-    None
+/// Whether a stored action list (`literal:string:` JSON) declares a `call`: a write a
+/// language makes, which the executor derives no link write for.
+pub(crate) fn declares_call(target: &str) -> bool {
+    serde_json::from_str::<Vec<Value>>(&decode_literal_string_target(target))
+        .is_ok_and(|actions| actions.iter().any(|a| a["action"] == "call"))
 }
 
 /// Decode `literal:5^^xsd:integer` or `literal:number:5` into a `u32`.
@@ -885,6 +872,7 @@ pub(crate) fn parse_shape_from_json(json: &str, class_name: &str) -> Result<Mode
                 predicate,
                 is_collection: false,
                 is_flag,
+                writable: !is_flag,
                 is_required,
                 initial_value: initial,
                 resolve_language,
@@ -938,6 +926,7 @@ pub(crate) fn parse_shape_from_json(json: &str, class_name: &str) -> Result<Mode
                 predicate: predicate.clone(),
                 is_collection: !is_scalar_relation,
                 is_flag: false,
+                writable: direction.as_deref() != Some("reverse"),
                 is_required: false,
                 initial_value: None,
                 resolve_language: None,

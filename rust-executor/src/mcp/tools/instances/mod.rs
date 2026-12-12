@@ -113,7 +113,7 @@ pub(crate) fn read_only_text(reason: ReadOnlyReason) -> &'static str {
         ReadOnlyReason::ClassMarker => "class marker set automatically on create",
         ReadOnlyReason::ReverseRelation => "reverse relation — stored on the target instance",
         ReadOnlyReason::Computed => "computed by a getter expression",
-        ReadOnlyReason::NoSetter => "the class declares no setter for this property",
+        ReadOnlyReason::NoSetter => "the class declares this property read-only",
     }
 }
 
@@ -274,14 +274,12 @@ pub(super) fn not_found(class_name: &str, base_uri: &str) -> String {
     ))
 }
 
-/// Reject scalar writes to properties the SDNA can't actually set ([`shared::check_setters`]).
-pub(super) async fn check_setters(
-    perspective: &PerspectiveInstance,
+/// Reject writes to properties the shape does not let a write name ([`shared::check_setters`]).
+pub(super) fn check_setters(
     shape: &ModelShape,
     scalars: &Map<String, Value>,
 ) -> Vec<ValidationError> {
-    shared::check_setters(perspective, shape, scalars)
-        .await
+    shared::check_setters(shape, scalars)
         .iter()
         .map(ValidationError::from)
         .collect()

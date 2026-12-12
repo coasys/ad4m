@@ -10,14 +10,14 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 
 | Path | Status used |
 |---|---|
-| `perspective.addLink`, `addLinks`, `linkMutations` additions | the `status` parameter (`parse_link_status`): missing means `Shared`; `"shared"` or `"local"` in any casing means that status; any other value is refused (400) |
-| `perspective.removeLinks`, `linkMutations` removals, `perspective.updateLink` | the status the link was stored with, not the call's |
+| `perspective.mutate` `addLink`, `addLinkExpression` | the op's `status`: missing means `Shared`; `SHARED`/`shared` or `LOCAL`/`local`; any other value is refused (400) |
+| `perspective.mutate` `removeLink`, `updateLink` | the status the link was stored with |
 | Model property declared `local: true`, SHACL action with `local` | `Local` (`execute_commands`) |
 | Links that arrive from the link language | always `Shared` (`diff_from_link_language`); a diff does not add a link its author stores as `Local`, and relabels or removes no `Local` link (`persist_remote_diff`) |
 | SDNA and SHACL links (`register_shapes`) | always `Shared` |
 | Built-in `InterpretationRun.debugPrompt` / `debugResponse` | `Local` ([LinkStatus](../../../rust-executor/src/types/domain.rs)); the setters carry `local` ([hardwired_sdna/interpretation_run.json](../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_run.json)) |
 
-1. A shared link is written to the perspective's shared store; a local link to the private store of the agent that stores it (`SparqlStore::write_link`, `apply_diff`), which opens on that agent's first local write. That agent is the caller, not the signer, so a link signed elsewhere (`addLinkExpression`) stays with the agent that added it. A write for no caller (a store rebuild, a migration, a file import) files the link under its signer when that is an agent of this executor, else under the main agent (`SparqlStore::local_owner`). A removal or update acts in the shared store and the caller's private store. The status is also stored as the literal `"Local"` or `"Shared"` on the link's reifier (`ad4m://ontology/status`).
+1. A shared link is written to the perspective's shared store; a local link to the private store of the agent that stores it (`SparqlStore::write_link`, `apply_diff`), which opens on that agent's first local write. That agent is the caller, not the signer, so a link signed elsewhere (an `addLinkExpression` op) stays with the agent that added it. A write for no caller (a store rebuild, a migration, a file import) files the link under its signer when that is an agent of this executor, else under the main agent (`SparqlStore::local_owner`). A removal or update acts in the shared store and the caller's private store. The status is also stored as the literal `"Local"` or `"Shared"` on the link's reifier (`ad4m://ontology/status`).
 2. After the store write, only shared links go to `spawn_commit_and_handle_error`, which commits them to the link language ([Neighbourhood sync](../neighbourhoods/sync.md)). A perspective without a neighbourhood commits nothing.
 3. A read made for a caller (model query, `querySparql`, `queryLinks`, snapshot, subscription, link event, MCP tool) is one dataset: the shared store plus the caller's private store. A background reader (auto-processor, flow fold, the link language) reads the shared store only, and so does [interpretation](../social-dna/interpretation/README.md), including the MCP tools its LLM calls. The query's options pick the dataset, not a filter on each pattern: `linkStatus: shared` reads the shared store only, `linkStatus: local` the caller's private store only (`SparqlStore::for_query`). A model property declared `local: true` is read through `GRAPH <ad4m://graph/local>`, the caller's private store, so a shared link on its predicate never gives it a value.
 
@@ -26,7 +26,7 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 <details><summary>Where in the code</summary>
 
 - [types/domain.rs](../../../rust-executor/src/types/domain.rs): `LinkStatus`.
-- [api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): `parse_link_status`, `add_link`, `remove_links_bulk`.
+- [perspectives/instances/mutate.rs](../../../rust-executor/src/perspectives/instances/mutate.rs): the link ops of `perspective.mutate`.
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `add_link_expression` (the `Shared` check), `link_mutations` (a removal keeps the stored status), `commit_batch`.
 - [perspectives/perspective_instance/expected_links.rs](../../../rust-executor/src/perspectives/perspective_instance/expected_links.rs): `commit_batch_if` (splits a batch into shared and local).
 - [perspectives/sparql_store/private.rs](../../../rust-executor/src/perspectives/sparql_store/private.rs) and [overlay.rs](../../../rust-executor/src/perspectives/sparql_store/overlay.rs): the private stores and the read over shared plus private.

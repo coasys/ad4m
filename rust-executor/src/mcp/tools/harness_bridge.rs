@@ -142,6 +142,7 @@ impl Ad4mMcpHandler {
             "get_flows" => dispatch_static_tool!(get_flows),
             "flow_state" => dispatch_static_tool!(flow_state),
             "flow_actions" => dispatch_static_tool!(flow_actions),
+            "flow_propose" => dispatch_static_tool!(flow_propose),
             "flow_proposal_accept" => dispatch_static_tool!(flow_proposal_accept),
             "flow_proposal_reject" => dispatch_static_tool!(flow_proposal_reject),
             "flow_valid_outputs" => dispatch_static_tool!(flow_valid_outputs),

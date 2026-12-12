@@ -554,32 +554,6 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("perspective.verifyFlowReceipt", || json!({ "receipt": {} })),
     ("perspective.flowValidOutputs", || json!({ "flow": "f" })),
     ("perspective.update", || json!({ "name": "n" })),
-    ("perspective.addLink", || json!({ "link": link() })),
-    ("perspective.addLinkExpression", || {
-        json!({ "link": {
-            "author": "did:key:a",
-            "timestamp": "2026-01-01T00:00:00Z",
-            "data": link(),
-            "proof": { "key": "k", "signature": "s" },
-        } })
-    }),
-    ("perspective.addLinks", || json!({ "links": [link()] })),
-    (
-        "perspective.updateLink",
-        || json!({ "oldLink": link_expression(), "newLink": link() }),
-    ),
-    (
-        "perspective.removeLink",
-        || json!({ "link": link_expression() }),
-    ),
-    (
-        "perspective.removeLinks",
-        || json!({ "links": [link_expression()] }),
-    ),
-    (
-        "perspective.linkMutations",
-        || json!({ "mutations": { "additions": [link()], "removals": [] } }),
-    ),
     ("perspective.registerShapes", || json!({ "shapes": [] })),
     (
         "perspective.mutate",
@@ -782,19 +756,6 @@ fn sfu_neighbourhood() -> Value {
 
 fn sfu_room() -> Value {
     json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r" })
-}
-
-fn link() -> Value {
-    json!({ "source": "s", "target": "t" })
-}
-
-fn link_expression() -> Value {
-    json!({
-        "author": "did:key:a",
-        "data": link(),
-        "proof": {},
-        "timestamp": "2026-01-01T00:00:00Z",
-    })
 }
 
 fn ai_task() -> Value {

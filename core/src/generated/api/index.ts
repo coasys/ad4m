@@ -6,9 +6,6 @@
 // here to avoid conflicts with the hand-written domain classes in the SDK.
 // Only request/response types are exported.
 
-export type { AddLinkExpressionRequest } from "./AddLinkExpressionRequest";
-export type { AddLinkRequest } from "./AddLinkRequest";
-export type { AddLinksBulkRequest } from "./AddLinksBulkRequest";
 export type { AgentMessage } from "./AgentMessage";
 export type { AgentReply } from "./AgentReply";
 export type { AgentsByDidsRequest } from "./AgentsByDidsRequest";
@@ -59,8 +56,6 @@ export type { PromptRequest } from "./PromptRequest";
 export type { PublishLanguageRequest } from "./PublishLanguageRequest";
 export type { PublishNeighbourhoodRequest } from "./PublishNeighbourhoodRequest";
 export type { QueryRequest } from "./QueryRequest";
-export type { RemoveLinkRequest } from "./RemoveLinkRequest";
-export type { RemoveLinksBulkRequest } from "./RemoveLinksBulkRequest";
 export type { RunAgentRequest } from "./RunAgentRequest";
 export type { RunInterpretationRequest } from "./RunInterpretationRequest";
 export type { SetDefaultModelRequest } from "./SetDefaultModelRequest";
@@ -74,7 +69,6 @@ export type { TranscriptTurn } from "./TranscriptTurn";
 export type { TrustedAgentsRequest } from "./TrustedAgentsRequest";
 export type { UnlockAgentRequest } from "./UnlockAgentRequest";
 export type { UnytVersionInfo } from "./UnytVersionInfo";
-export type { UpdateLinkRequest } from "./UpdateLinkRequest";
 export type { UpdatePerspectiveRequest } from "./UpdatePerspectiveRequest";
 export type { VerifySignatureRequest } from "./VerifySignatureRequest";
 export type { WriteSettingsRequest } from "./WriteSettingsRequest";
@@ -125,6 +119,7 @@ export type { DidResolutionMetadata } from "./DidResolutionMetadata";
 export type { DidResolutionResult } from "./DidResolutionResult";
 export type { DidVerificationMethod } from "./DidVerificationMethod";
 export type { ForkRecord } from "./ForkRecord";
+export type { FlowAction } from "./FlowAction";
 export type { FlowRefusal } from "./FlowRefusal";
 export type { IdentityForkEvent } from "./IdentityForkEvent";
 export type { IdentityLog } from "./IdentityLog";

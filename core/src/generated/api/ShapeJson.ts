@@ -19,11 +19,11 @@ node_shape_uri?: string, target_class: string, properties: Array<PropertyShapeJs
  */
 interpretation_hint?: string, 
 /**
- * Constructor actions for creating instances
+ * The `call` a mounted class's language makes to create an instance.
  */
 constructor_actions?: Array<ShapeAction>, 
 /**
- * Destructor actions for removing instances
+ * The `call` a mounted class's language makes to remove an instance.
  */
 destructor_actions?: Array<ShapeAction>, 
 /**

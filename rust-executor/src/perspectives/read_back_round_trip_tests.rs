@@ -204,8 +204,8 @@ async fn registered_shape_links_verify_after_a_read_back() {
             .get_all_links(&crate::perspectives::sparql_store::EvalStop::none(),)
             .unwrap()
             .iter()
-            .any(|l| l.data.predicate.as_deref() == Some("ad4m://setter")),
-        "setup: registration wrote setter links"
+            .any(|l| l.data.predicate.as_deref() == Some("ad4m://interpretation_hint")),
+        "setup: registration wrote hint links"
     );
     assert_eq!(not_verified_after_read_back(store), Vec::<String>::new());
 }

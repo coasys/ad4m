@@ -22,7 +22,7 @@ function setup() {
         if (type === 'perspective.disposeQuery') return true
         if (type === 'perspective.modelQuery') return JSON.stringify({ instances: [{ id: 'one-shot' }], totalCount: 1 })
         if (type === 'perspective.querySparql') return JSON.stringify([{ s: 'one-shot' }])
-        if (type === 'perspective.addLinks') return []
+        if (type === 'perspective.mutate') return { ids: [], links: [] }
         if (type === 'perspective.mutate') return { results: [] }
         throw new Error(`unexpected ${type}`)
     })

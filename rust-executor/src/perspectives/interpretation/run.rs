@@ -513,8 +513,7 @@ pub async fn apply_interpretation_ops(
 /// shapes' hints + transcript, call `AIService::prompt` on the registered
 /// interpretation task, retry parsing up to 5×, plan the writes, then apply them
 /// through `create_subject` / `update_subject` / `add_links` — the same pipeline
-/// app code uses, reading each class's `ad4m://constructor` + per-property
-/// `ad4m://setter` actions from the SDNA. Returns the base URIs of the affected
+/// app code uses, deriving the links from each class's registered shape. Returns the base URIs of the affected
 /// instances (created, updated, or given new relations); the links are owned by
 /// `create_subject` / `update_subject`, not this function.
 ///
@@ -536,9 +535,8 @@ pub async fn apply_interpretation_ops(
 ///
 /// Link status is no longer a caller choice: it now derives from the SDNA's
 /// `local` flags via `create_subject`, exactly like app code. The classes must
-/// be registered as real subject classes in the perspective (constructor +
-/// setter actions) or `create_subject` errors with "No SHACL constructor
-/// found".
+/// be registered as subject classes in the perspective, or `create_subject`
+/// refuses them.
 pub async fn run_interpretation(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -1675,34 +1673,25 @@ mod pass_session_tests {
 
     const NOTE_SDNA: &str = r#"{
       "target_class": "pass://Note",
-      "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Note"}
-      ],
       "properties": [
-        {"path":"pass://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-         "setter":[{"action":"setSingleTarget","source":"this","predicate":"pass://note_title","target":"value"}]}
+        {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"pass://Note","max_count":1,"writable":false},
+        {"path":"pass://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
       ]
     }"#;
 
     const DIARY_SDNA: &str = r#"{
       "target_class": "pass://Diary",
-      "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Diary"}
-      ],
       "properties": [
-        {"path":"pass://diary_entry","name":"entry","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-         "setter":[{"action":"setSingleTarget","source":"this","predicate":"pass://diary_entry","target":"value"}]}
+        {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"pass://Diary","max_count":1,"writable":false},
+        {"path":"pass://diary_entry","name":"entry","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
       ]
     }"#;
 
     const LEDGER_SDNA: &str = r#"{
       "target_class": "pass://Ledger",
-      "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Ledger"}
-      ],
       "properties": [
-        {"path":"pass://ledger_sum","name":"sum","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-         "setter":[{"action":"setSingleTarget","source":"this","predicate":"pass://ledger_sum","target":"value"}]}
+        {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"pass://Ledger","max_count":1,"writable":false},
+        {"path":"pass://ledger_sum","name":"sum","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
       ]
     }"#;
 
@@ -3560,21 +3549,19 @@ mod local_class_tests {
     /// `owner` is a Local property.
     const LOCAL_OWNER_SDNA: &str = r#"{
       "target_class":"ns://Task",
-      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
       "properties":[
         {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
-        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-        {"path":"ns://owner","name":"owner","local":true,"min_count":0,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal"},
+        {"path":"ns://owner","name":"owner","local":true,"min_count":0,"max_count":1,"resolve_language":"literal"}
       ]
     }"#;
 
     /// `blocks` is a Local collection.
     const LOCAL_BLOCKS_SDNA: &str = r#"{
       "target_class":"ns://Task",
-      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
       "properties":[
         {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
-        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal"},
         {"path":"ns://blocks","name":"blocks","local":true,"relation_kind":"hasMany","target_class_name":"Task","class":"ns://TaskShape"}
       ]
     }"#;

@@ -360,8 +360,7 @@ export interface PropertyOptions {
     /**
      * Language-call setter: writes to this property invoke the given
      * language interaction(s) instead of writing a link. Emitted as the
-     * property's `ad4m://setter` action list in place of the generated
-     * `setSingleTarget` link write. `source` defaults to `"this"`.
+     * property's `ad4m://setter` action list. `source` defaults to `"this"`.
      *
      * This is the form mounted classes use (a language owns the record,
      * so a write must reach the language, not the link graph). Example:
@@ -492,11 +491,6 @@ function applyPropertyMetadata(opts: PropertyOptions) {
         const ctor = (target as any).constructor;
         if (!propertyRegistry.has(ctor)) propertyRegistry.set(ctor, {});
         propertyRegistry.get(ctor)![key as string] = { ...opts, writable } as any;
-
-        if (writable) {
-            const value = key as string
-            target[`set${capitalize(value)}`] = () => {}
-        }
 
         Object.defineProperty(target, key, {configurable: true, writable: true});
     };
@@ -679,8 +673,7 @@ export interface ModelConfig {
      * contract reads:
      *  - no `sh:datatype` inference (an explicit `datatype` still emits),
      *  - `ad4m://writable` only when the property is actually writable,
-     *  - no link actions anywhere — constructor/destructor/setter/adder/
-     *    remover emit only their declared `call` actions.
+     *  - no `sh:defaultValue`: the language makes its own records.
      */
     mount?: boolean;
 
@@ -701,16 +694,12 @@ export interface ModelConfig {
      * URL, e.g. `"{language}://class/MountThing"` (the `{language}`
      * placeholder resolves at `mountShapes()` time).
      *
-     * Declaring a call constructor replaces the per-property `addLink`
-     * actions `initial` values would otherwise emit: the executor refuses
-     * action lists that mix `call` and link writes.
+     * The executor writes no links to create an instance of such a class.
      */
     constructorActions?: CallActionOptions | CallActionOptions[];
 
     /**
      * Language-call destructor actions (`source` defaults to `"this"`).
-     * Same replacement rule as `constructorActions` for the auto
-     * `removeLink` actions.
      */
     destructorActions?: CallActionOptions | CallActionOptions[];
 }
@@ -1036,14 +1025,14 @@ export interface RelationOptions {
     /**
      * Language-call adder: adding a member invokes the given language
      * interaction(s) instead of writing a link — emitted as the relation's
-     * `ad4m://adder` action list in place of the generated `addLink`.
+     * `ad4m://adder` action list.
      * `source` defaults to `"this"`; the executor hands the call
      * `{ <relation>: [members] }` merged over `params`.
      * Mutually exclusive with `readOnly` and with `getter`.
      *
-     * Declaring either a call `adder` or a call `remover` drops BOTH
-     * generated link lists — the relation has no link-write path at all,
-     * not just the side that was declared. Call writers run only through
+     * Declaring either a call `adder` or a call `remover` leaves the
+     * relation with no link-write path at all, not just on the side that
+     * was declared. Call writers run only through
      * the executor's shape actions: the SDK's own save path refuses to
      * write such a relation as links (`save()`/`add*`/`remove*`/`set*`
      * throw rather than bypass the language).
@@ -1051,9 +1040,9 @@ export interface RelationOptions {
     adder?: CallActionOptions | CallActionOptions[];
     /**
      * Language-call remover: removing a member invokes the given language
-     * interaction(s) — emitted as `ad4m://remover` in place of `removeLink`.
+     * interaction(s) — emitted as `ad4m://remover`.
      * Mutually exclusive with `readOnly` and with `getter`. See
-     * `RelationOptions.adder`: declaring either drops both link lists.
+     * `RelationOptions.adder`: declaring either ends link writes on both sides.
      */
     remover?: CallActionOptions | CallActionOptions[];
     /** Whether the link is stored locally (not shared on the network) */

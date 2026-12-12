@@ -10,7 +10,7 @@ Where the three documents divide:
   `describe_perspective` and the `instance_*` tools.
 - `get_documentation(topic="architecture")` — the **field reference** for the
   SHACL JSON wire format: every top-level field, every `PropertyShape` field,
-  every `AD4MAction` field, in tables. Keep it open next to this document; the
+  and the `AD4MAction` fields of a Language call, in tables. Keep it open next to this document; the
   field-by-field meanings are not repeated here.
 - this document — how to *think about* a class, then how to write one that is
   writable, findable, and not a near-duplicate of someone else's.
@@ -61,8 +61,7 @@ whatever matches, belongs. In order of preference it uses
 
 - every property with `min_count: 1` — the instance must have a link for each
   of those predicates;
-- failing that, a property whose constructor action writes a fixed value
-  (a class marker, see below);
+- failing that, the predicate of a property with a `default_value`;
 - failing both, a fallback that matches *any* node carrying *any* of the
   class's predicates.
 
@@ -72,12 +71,9 @@ use the same predicate URIs. **Give every class at least one required
 property or one class marker.**
 
 A class marker is a property with a fixed value (`has_value`) and
-`min_count: 1`, plus a constructor action that writes it:
+`min_count: 1`. Creating an instance writes it:
 
 ```json
-"constructor_actions": [
-  {"action":"addLink","source":"this","predicate":"note://entry_type","target":"note://has_note"}
-],
 "properties": [
   {"path":"note://entry_type","name":"entryType","has_value":"note://has_note","min_count":1}
 ]
@@ -85,7 +81,7 @@ A class marker is a property with a fixed value (`has_value`) and
 
 `describe_perspective` then reports that property as
 `read_only: true, read_only_reason: "class marker set automatically on
-create"` — clients never pass it, the constructor does.
+create"` — clients never pass it, the executor writes it.
 
 ### 2. One value or many
 
@@ -104,23 +100,21 @@ parses has no ordering field, so if order matters you have to carry it
 yourself in a property (this is why Flux keeps task order in a stringified
 JSON array — see `get_documentation(topic="flux")`).
 
-### 3. Whether a property can be written
+### 3. What gets written, and whether a property can be
 
-A scalar property is writable only if it declares a `setter`. Without one,
-`instance_create` and `instance_update` reject the write with *"read-only: the
-class declares no setter for this property"* — a class that registers cleanly
-can still be unwritable, and nothing warns you at registration time.
+A shape holds no write programs: the executor derives every link write from it,
+and `add_model` refuses a shape that declares an `addLink`, `removeLink` or
+`setSingleTarget` action.
 
-The `writable` field is accepted and stored, but the static `instance_*` tools
-do not consult it: presence of a `setter` is what actually decides. Do not
-rely on `writable: false` to protect a property that has a setter.
+- **Create** writes each class marker (`has_value`) and each `default_value`
+  the call gave no value for, then the values given.
+- **Set** replaces the links of a single-valued property or relation, and the
+  members of a collection. **Add** and **remove** write one member link.
+- **Delete** removes the instance's links on every predicate the class
+  declares, and the links that point at it.
 
-Collections behave differently again: `instance_create` (array value) and
-`instance_add_to_collection` / `instance_remove_from_collection` resolve the
-property's `path` predicate and write the link themselves. They never run your
-`adder` / `remover` actions. Declare them anyway — the Prolog surface and the
-optional per-class tools do use them — but their absence will not stop the
-static tools.
+A property is writable unless it says `"writable": false`, is a class marker, or
+is the reverse side of a relation (`belongsToOne`, `belongsToMany`).
 
 ### 4. Whether a property is shared or local
 
@@ -139,27 +133,13 @@ agents never see it, and it is not recoverable from the network:
     "datatype": "http://www.w3.org/2001/XMLSchema#string",
     "max_count": 1,
     "writable": true,
-    "local": true,
-    "setter": [
-      {"action":"setSingleTarget","source":"this","predicate":"flow://current_state","target":"value"}
-    ]
+    "local": true
   }
 ]
 ```
 
-That is the whole declaration. **Put `local` on the property shape, not on the
-individual actions.** `add_model` propagates a property-level `local: true`
-into every action of that property (`setter`, `adder`, `remover`) and into the
-`constructor_actions` / `destructor_actions` entries that touch its predicate,
-so initial values, setter writes and collection adds all agree.
-
-`local` is also accepted *on an individual action*, where it applies to that
-one action only. That form is what decorator-generated SHACL used to rely on,
-and it is still honoured (an explicit action-level flag wins over the
-propagated property-level one), but it is easy to get wrong: a property whose
-setter says `local: true` while its constructor entry does not ends up with its
-creation-time value shared and its later values local — the same property
-stored two different ways. Declare it once on the property shape instead.
+That is the whole declaration: initial values, sets and collection adds of the
+property all follow it.
 
 `describe_perspective` reports a local property with `"local": true` and a
 `local_note` explaining the reach, so a client can tell before writing that the
@@ -179,15 +159,12 @@ problems. `User` first, since `Post` points at it.
 add_model(perspective_id, class_name="User", shacl_json='{
   "target_class": "ns://User",
   "interpretation_hint": "A person or agent who writes posts.",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://User"}
-  ],
   "properties": [
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type",
+     "has_value":"ns://User","min_count":1,"max_count":1},
     {"path":"ns://user_name","name":"name","datatype":"http://www.w3.org/2001/XMLSchema#string",
      "min_count":1,"max_count":1,"identity":true,
-     "interpretation_hint":"The name this person is known by.",
-     "setter":[{"action":"setSingleTarget","source":"this",
-                "predicate":"ns://user_name","target":"value"}]}
+     "interpretation_hint":"The name this person is known by."}
   ]
 }')
 ```
@@ -196,26 +173,15 @@ add_model(perspective_id, class_name="User", shacl_json='{
 add_model(perspective_id, class_name="Post", shacl_json='{
   "target_class": "ns://Post",
   "interpretation_hint": "One published article in this space.",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Post"}
-  ],
   "properties": [
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type",
+     "has_value":"ns://Post","min_count":1,"max_count":1},
     {"path":"ns://post_title","name":"title","datatype":"http://www.w3.org/2001/XMLSchema#string",
-     "min_count":1,"max_count":1,"identity":true,
-     "setter":[{"action":"setSingleTarget","source":"this",
-                "predicate":"ns://post_title","target":"value"}]},
-    {"path":"ns://post_body","name":"body","datatype":"http://www.w3.org/2001/XMLSchema#string","max_count":1,
-     "setter":[{"action":"setSingleTarget","source":"this",
-                "predicate":"ns://post_body","target":"value"}]},
+     "min_count":1,"max_count":1,"identity":true},
+    {"path":"ns://post_body","name":"body","datatype":"http://www.w3.org/2001/XMLSchema#string","max_count":1},
     {"path":"ns://post_author","name":"writer","node_kind":"IRI",
-     "relation_kind":"hasOne","target_class_name":"User","max_count":1,
-     "setter":[{"action":"setSingleTarget","source":"this",
-                "predicate":"ns://post_author","target":"value"}]},
-    {"path":"ns://post_tag","name":"tags","datatype":"http://www.w3.org/2001/XMLSchema#string","collection":true,
-     "adder":[{"action":"addLink","source":"this",
-               "predicate":"ns://post_tag","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this",
-                 "predicate":"ns://post_tag","target":"value"}]}
+     "relation_kind":"hasOne","target_class_name":"User","max_count":1},
+    {"path":"ns://post_tag","name":"tags","datatype":"http://www.w3.org/2001/XMLSchema#string","collection":true}
   ]
 }')
 ```
@@ -226,17 +192,15 @@ Line by line, the parts that are easy to get wrong:
   `"ns://Post"`. `add_model` rejects the mismatch, because registering under
   the URI form used to produce a class whose every property was silently
   read-only.
-- `constructor_actions` is what mints the instance's links. It may be empty
-  (or omitted) for a class whose properties are all optional, but then
+- `type` is the class marker. Without one, and with no required property,
   nothing but the supplied property values marks an instance as a `Post`.
 - `title` and `name` carry `min_count: 1`, so they are the conformance
   predicates as well as the required fields. That is not a coincidence — make
   the property that every instance genuinely has the required one.
 - `writer` is a relation because it has `relation_kind` and
   `target_class_name`, not because of `node_kind: "IRI"`. `target_class_name`
-  is the bare `"User"`, never a URI. A `hasOne` relation still needs a
-  `setter`; a `hasMany` does not (see architecture's relation section for the
-  full rules and the two ways this fails).
+  is the bare `"User"`, never a URI (see architecture's relation section for
+  the full rules).
 - `tags` is a collection because of `"collection": true`, and it holds
   literals (`datatype`), not references, so no `target_class_name`.
 - Register `User` too. `add_model` accepts a `target_class_name` naming a class
@@ -265,12 +229,12 @@ Then verify, in this order — registration success proves almost nothing:
        not your create.
 5. instance_update(perspective_id, class_name="Post", base_uri=<id>,
                    properties={"body": "…"})
-     → proves the setter actually works. Do this for every property you
+     → proves the property is writable. Do this for every property you
        expect to be writable.
 ```
 
 Expect two or three rounds. `add_model` validates that a schema is
-well-formed, not that it is usable; a missing setter or a missing constructor
+well-formed, not that it is usable; a wrong `writable` or a missing marker
 only surfaces at step 3 or 5, one property at a time.
 
 ## Teaching the class to its readers
@@ -330,9 +294,8 @@ and nobody rewrites them. So:
   on every existing instance; the old links stay behind, unreferenced.
   Renaming the `name` while keeping `path` is safe — `name` is only the label.
 - **Removing a property** leaves its links in the graph, unread by anything.
-- **Changing `constructor_actions`** affects new instances only, and if the
-  class relies on a marker written by the constructor, old instances keep the
-  old marker.
+- **Changing a marker or a `default_value`** affects new instances only, and
+  old instances keep the old links.
 
 In a neighbourhood, remember the change has to gossip to every peer, and other
 agents may be mid-write against the old shape. Prefer additive changes;
@@ -341,14 +304,12 @@ announce breaking ones.
 ## Checklist before you call it done
 
 - [ ] `class_name` is the bare local name of `target_class`.
-- [ ] `constructor_actions` writes the class marker or the required values.
 - [ ] At least one property is `min_count: 1`, or there is a class marker.
-- [ ] Every scalar you expect to write has a `setter`.
+- [ ] No property you expect to write says `writable: false`.
 - [ ] Every non-relation collection has `"collection": true` (not just a
       `max_count`); relations never need the flag — `relation_kind` alone
       decides one-or-many there.
-- [ ] Every relation has `relation_kind` and a bare `target_class_name`;
-      `hasOne` also has a `setter`.
+- [ ] Every relation has `relation_kind` and a bare `target_class_name`.
 - [ ] Every class named by a `target_class_name` is registered in the same
       perspective (`describe_perspective` shows no `target_class_registered:
       false`).

@@ -6,9 +6,9 @@
 //! replies, connection epochs and socket drops go through channels, so a
 //! test orchestrates the wire exactly, with no sleeps that could race.
 //!
-//! A miniature link store ([`LinkStore`]) backs `perspective.queryLinks`,
-//! `perspective.addLink` and `perspective.linkMutations` for tests that need
-//! to assert what a call wrote rather than that it was sent.
+//! A miniature link store ([`LinkStore`]) backs `perspective.queryLinks` and
+//! the link ops of `perspective.mutate` for tests that need to assert what a
+//! call wrote rather than that it was sent.
 
 #![cfg(test)]
 
@@ -258,8 +258,8 @@ async fn serve_conn(
 }
 
 /// A scratch perspective store: the triples a test's scripted executor
-/// holds. `handle` answers `perspective.queryLinks`, `perspective.addLink`
-/// and `perspective.linkMutations` the way the real perspective does —
+/// holds. `handle` answers `perspective.queryLinks` and the `addLink` and
+/// `removeLink` ops of `perspective.mutate` the way the real perspective does —
 /// removals match on author+timestamp — returning the reply, or `None` for
 /// a call the test answers (or fails) itself.
 #[derive(Default)]
@@ -315,43 +315,41 @@ impl LinkStore {
                     .collect();
                 Some(serde_json::to_value(out).unwrap())
             }
-            Some("perspective.addLink") => {
-                let link = &request["params"]["link"];
-                let expr = self.expr(
-                    link["source"].as_str().unwrap_or_default(),
-                    link["predicate"].as_str().map(str::to_string),
-                    link["target"].as_str().unwrap_or_default(),
-                );
-                self.links.push(expr);
-                Some(Value::Bool(true))
-            }
-            Some("perspective.linkMutations") => {
-                let mutations = &request["params"]["mutations"];
-                let removals: Vec<LinkExpressionInput> =
-                    serde_json::from_value(mutations["removals"].clone()).unwrap_or_default();
-                for removal in &removals {
-                    self.links.retain(|l| {
-                        !(l.data.source == removal.data.source
-                            && l.data.predicate == removal.data.predicate
-                            && l.data.target == removal.data.target
-                            && l.author == removal.author
-                            && l.timestamp == removal.timestamp)
-                    });
+            Some("perspective.mutate") => {
+                let ops = request["params"]["ops"].as_array()?;
+                let mut ids = Vec::new();
+                let mut links = Vec::new();
+                for op in ops {
+                    let link = match op["op"].as_str() {
+                        Some("addLink") => {
+                            let link: LinkInput =
+                                serde_json::from_value(op["link"].clone()).unwrap();
+                            let expr =
+                                self.expr(&link.source, link.predicate.clone(), &link.target);
+                            // A stored triple dedupes — the graph is a set.
+                            if !self.links.iter().any(|l| l.data == expr.data) {
+                                self.links.push(expr.clone());
+                            }
+                            expr
+                        }
+                        Some("removeLink") => {
+                            let removal: LinkExpressionInput =
+                                serde_json::from_value(op["link"].clone()).unwrap();
+                            let at = self.links.iter().position(|l| {
+                                l.data.source == removal.data.source
+                                    && l.data.predicate == removal.data.predicate
+                                    && l.data.target == removal.data.target
+                                    && l.author == removal.author
+                                    && l.timestamp == removal.timestamp
+                            })?;
+                            self.links.remove(at)
+                        }
+                        _ => return None,
+                    };
+                    ids.push(link.data.source.clone());
+                    links.push(link);
                 }
-                let additions: Vec<LinkInput> =
-                    serde_json::from_value(mutations["additions"].clone()).unwrap_or_default();
-                for link in &additions {
-                    // A stored triple dedupes — the graph is a set.
-                    if !self.links.iter().any(|l| {
-                        l.data.source == link.source
-                            && l.data.predicate == link.predicate
-                            && l.data.target == link.target
-                    }) {
-                        let expr = self.expr(&link.source, link.predicate.clone(), &link.target);
-                        self.links.push(expr);
-                    }
-                }
-                Some(json!({"additions": [], "removals": []}))
+                Some(json!({ "ids": ids, "links": links }))
             }
             _ => None,
         }
@@ -367,6 +365,7 @@ impl LinkStore {
                 target: target.to_string(),
             },
             proof: crate::types::ExpressionProof {
+                anchor: None,
                 invalid: None,
                 key: Some("k".to_string()),
                 signature: Some(format!("sig{}", self.seq)),

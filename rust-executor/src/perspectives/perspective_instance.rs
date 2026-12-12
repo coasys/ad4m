@@ -78,6 +78,7 @@ use uuid::Uuid;
 
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
+mod derived_writes;
 pub(crate) use abstract_classes::Staged;
 mod containment;
 // Class registration and the registry of shapes.
@@ -198,7 +199,7 @@ fn notification_pool_name(uuid: &str) -> String {
 /// The match is the whole own-link vocabulary, the same one the
 /// registry's cached triple sets hold. Only the SHACL writers
 /// (`SHACLShape.toLinks`, the MCP model tools) put `ad4m://constructor`,
-/// `setter`, `resolveLanguage` etc. on shape and property nodes, so
+/// `resolveLanguage` etc. on shape and property nodes, so
 /// application writes do not clear the cache. A link outside a shape that
 /// still uses one of those predicates only costs a refill. An own-link
 /// change the scan misses would leave `register_shapes` answering a
@@ -518,6 +519,9 @@ struct TimestampedBatch {
     /// `diff`, so batch-aware reads see it; `commit_batch` publishes a pair
     /// whose halves are both still there as one update.
     updates: Vec<(LinkExpression, LinkExpression)>,
+    /// The staged additions that arrived already signed: the commit stores them
+    /// as they are, and the store judges them as a peer's links.
+    supplied: Vec<LinkExpression>,
     /// What the replacing commands of this batch (a single-valued setter, a collection setter,
     /// a clear) read from the store, as they read it: [`Self::commit_batch_if`] can expect it
     /// still to stand, an empty read included.
@@ -2066,7 +2070,7 @@ impl PerspectiveInstance {
                     DecoratedPerspectiveDiff::from_removals(vec![decorated_link_result.clone()]);
 
                 // Remove from SPARQL store (primary storage)
-                self.persist_link_diff(&diff, false).await?;
+                self.persist_link_diff(&diff, &|_| false).await?;
 
                 // Queue the Prolog fact update and the notification + live-query checks
                 self.update_prolog_engines(decorated_diff.clone()).await;
@@ -2155,7 +2159,7 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Write a link expression whose proof arrived with it — `perspective.addLinkExpression`,
+    /// Write a link expression whose proof arrived with it — a `mutate` `addLinkExpression` op,
     /// the SDK's snapshot import. The proof is the caller's, not one this executor created
     /// now, so the store judges the link as a peer's is (`own == false`), whichever key
     /// signed it. [`Self::add_link`] and the other signing paths go through
@@ -2206,11 +2210,12 @@ impl PerspectiveInstance {
             let batch = batches
                 .get_mut(&batch_id)
                 .ok_or(anyhow!("Batch not found"))?;
-            let diff = &mut batch.diff;
-
             let mut link_expr = link_expression.clone();
             link_expr.status = Some(status.clone());
-            diff.additions.push(link_expr.clone());
+            batch.diff.additions.push(link_expr.clone());
+            if !own {
+                batch.supplied.push(link_expr.clone());
+            }
 
             return Ok(DecoratedLinkExpression::from((
                 link_expr.clone(),
@@ -2228,7 +2233,7 @@ impl PerspectiveInstance {
             DecoratedPerspectiveDiff::from_additions(vec![decorated_link_expression.clone()]);
 
         // Write to SPARQL store (primary storage for links)
-        self.persist_link_diff(&diff, own)
+        self.persist_link_diff(&diff, &|_| own)
             .await?
             .fold_into(&mut decorated_perspective_diff);
 
@@ -2316,7 +2321,7 @@ impl PerspectiveInstance {
                 DecoratedPerspectiveDiff::from_additions(decorated_link_expressions.clone());
 
             // Write to SPARQL store (primary storage for links)
-            self.persist_link_diff(&perspective_diff, true)
+            self.persist_link_diff(&perspective_diff, &|_| true)
                 .await?
                 .fold_into(&mut decorated_perspective_diff);
 
@@ -2442,7 +2447,7 @@ impl PerspectiveInstance {
         };
 
         // Write to SPARQL store (primary storage for links)
-        self.persist_link_diff(&store_diff, true)
+        self.persist_link_diff(&store_diff, &|_| true)
             .await?
             .fold_into(&mut decorated_diff);
 
@@ -2571,7 +2576,7 @@ impl PerspectiveInstance {
             );
 
             // Write to SPARQL store (primary storage for links)
-            self.persist_link_diff(&diff, true)
+            self.persist_link_diff(&diff, &|_| true)
                 .await?
                 .fold_into(&mut decorated_diff);
 
@@ -2679,7 +2684,7 @@ impl PerspectiveInstance {
             let decorated_diff = DecoratedPerspectiveDiff::from_removals(decorated_links.clone());
 
             // Remove from SPARQL store (primary storage)
-            self.persist_link_diff(&persist_diff, false).await?;
+            self.persist_link_diff(&persist_diff, &|_| false).await?;
 
             // Queue the Prolog fact update and the notification + live-query checks
             self.update_prolog_engines(decorated_diff.clone()).await;
@@ -4212,15 +4217,15 @@ impl PerspectiveInstance {
     /// Returns what `ad4m://retracted` tombstones did on the way in
     /// (`monotonic::RetractionEffects`); callers that publish the diff fold
     /// it in so subscribers see what the store holds.
-    /// `own`: every addition of `diff` was signed by this executor during the
-    /// call that writes it, so the store writes them as its own
-    /// ([`crate::identity::check_signed_own`]). `false` for a diff whose
-    /// additions arrived already signed (a caller-supplied proof, an import):
-    /// they are judged as a peer's links are, whichever key signed them.
+    /// `own`: whether an addition of `diff` was signed by this executor during
+    /// the call that writes it, so the store writes it as its own
+    /// ([`crate::identity::check_signed_own`]). `false` for an addition that
+    /// arrived already signed (a caller-supplied proof, an import): it is
+    /// judged as a peer's links are, whichever key signed it.
     pub(crate) async fn persist_link_diff(
         &self,
         diff: &PerspectiveDiff,
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<super::monotonic::RetractionEffects, AnyError> {
         // The store judges each link from the key map without I/O: fill it for the
         // signers first (the key index and their logs, through the agent language).
@@ -4238,7 +4243,7 @@ impl PerspectiveInstance {
     fn write_link_diff(
         &self,
         diff: &PerspectiveDiff,
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<super::monotonic::RetractionEffects, AnyError> {
         // IMPORTANT: Process removals BEFORE additions!
         // The remove_link function matches by source/predicate/target (not unique ID).
@@ -5526,37 +5531,6 @@ impl PerspectiveInstance {
         })
     }
 
-    /// Parse actions JSON from a literal target (format: "literal:string:{json}" or legacy "literal://string:{json}")
-    fn parse_actions_from_literal(target: &str) -> Result<Vec<Command>, AnyError> {
-        let json_str = if let Some(rest) = target.strip_prefix("literal://string:") {
-            rest
-        } else if let Some(rest) = target.strip_prefix("literal:string:") {
-            rest
-        } else {
-            return Err(anyhow!("Invalid literal format: {}", target));
-        };
-        // Decode URL-encoded characters if present
-        let decoded = urlencoding::decode(json_str)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| json_str.to_string());
-        serde_json::from_str(&decoded)
-            .map_err(|e| anyhow!("Failed to parse actions JSON: {} - input: {}", e, decoded))
-    }
-
-    /// Get actions from SHACL links for a shape-level predicate (constructor/destructor)
-    async fn get_shape_actions_from_shacl(
-        &self,
-        class_name: &str,
-        predicate: &str,
-    ) -> Result<Option<Vec<Command>>, AnyError> {
-        let Some(class) = find_class(&self.sparql_store, class_name)? else {
-            return Ok(None);
-        };
-        self.first_target(&class.shape_uri, predicate)?
-            .map(|target| Self::parse_actions_from_literal(&target))
-            .transpose()
-    }
-
     /// The least target of `source`'s links with `predicate`: one answer
     /// whatever order the store yields them in.
     fn first_target(&self, source: &str, predicate: &str) -> Result<Option<String>, AnyError> {
@@ -5605,21 +5579,6 @@ impl PerspectiveInstance {
             .min())
     }
 
-    /// Get actions from SHACL links for a property-level predicate (setter/adder/remover)
-    async fn get_property_actions_from_shacl(
-        &self,
-        class_name: &str,
-        property: &str,
-        predicate: &str,
-    ) -> Result<Option<Vec<Command>>, AnyError> {
-        let Some(node) = self.property_node(class_name, property)? else {
-            return Ok(None);
-        };
-        self.first_target(&node, predicate)?
-            .map(|target| Self::parse_actions_from_literal(&target))
-            .transpose()
-    }
-
     /// Get the resolve language address (`ad4m://resolveLanguage`) for a property.
     ///
     /// This is the sole selector of storage mode:
@@ -5636,8 +5595,7 @@ impl PerspectiveInstance {
         class_name: &str,
         property: &str,
     ) -> Result<Option<String>, AnyError> {
-        // Property metadata counts only when its link does — `first_target`
-        // and `property_node` make the same cut as the action readers above.
+        // Property metadata counts only when its link does.
         let Some(node) = self.property_node(class_name, property)? else {
             return Ok(None);
         };
@@ -5656,28 +5614,6 @@ impl PerspectiveInstance {
         }
 
         Ok(None)
-    }
-
-    async fn get_constructor_actions(&self, class_name: &str) -> Result<Vec<Command>, AnyError> {
-        self.get_shape_actions_from_shacl(class_name, "ad4m://constructor")
-            .await?
-            .ok_or(anyhow!(
-                "No SHACL constructor found for class: {}. Ensure the class has SHACL definitions.",
-                class_name
-            ))
-    }
-
-    /// The actions that set `property`: its `ad4m://setter`, else, for a relation or
-    /// collection whose adder only appends links, a `collectionSetter` on each predicate the
-    /// adder appends to (the SDK's relation decorators declare an adder and a remover, never a
-    /// setter). A property that is neither has none.
-    pub(crate) async fn get_property_setter_actions(
-        &self,
-        class_name: &str,
-        property: &str,
-    ) -> Result<Option<Vec<Command>>, AnyError> {
-        self.actions_for(class_name, property, abstract_classes::Op::Set, true)
-            .await
     }
 
     pub async fn resolve_property_value(
@@ -5781,21 +5717,20 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Mint a new instance of a subject class at `expression_address`: runs
-    /// the class's `ad4m://constructor` actions merged with the
-    /// `ad4m://setter` actions for every property in `initial_values`.
+    /// Mint a new instance of a subject class at `expression_address`: writes
+    /// the shape's flags and defaults, and the value of every property in
+    /// `initial_values` (see [`derived_writes`]).
     ///
     /// Value encoding per property:
     ///   - scalars (string / number / bool) become deterministic typed
     ///     literals, unless the property opts into a `resolveLanguage`
     ///     (see [`Self::resolve_property_value`]);
-    ///   - a JSON **array on a collection property** — one whose setter
-    ///     actions are all `addLink` — is expanded into one setter run per
-    ///     element, landing as N links in the same batch;
+    ///   - a JSON **array on a collection property** sets its members, one
+    ///     link per element in the same batch;
     ///   - any other array or object is stored as a single `literal:json:`
     ///     value (a scalar property may legitimately hold a JSON blob).
     ///
-    /// Properties with no declared setter are skipped with a warning.
+    /// Properties that are not writable are skipped with a warning.
     ///
     /// The class-side half of a create, behind `instances::create`: it runs after that
     /// function has validated the values. Call [`Self::create_subject`] instead.
@@ -5821,140 +5756,45 @@ impl PerspectiveInstance {
         // executor's to register: the first instance written registers it.
         super::hardwired_class::ensure_before_write(self, &class_name, context).await?;
 
-        //let constructor_start = std::time::Instant::now();
-        let mut commands = self.get_constructor_actions(&class_name).await?;
-        //log::info!("🎯 CREATE SUBJECT: Got {} constructor actions in {:?}",
-        //    commands.len(), constructor_start.elapsed());
-        // Each `collectionSetter`, run after the merged commands with the
+        self.refuse_language_write(&class_name, "ad4m://constructor")?;
+        let shape = self.get_shape(&class_name)?;
+        let given = match initial_values {
+            Some(serde_json::Value::Object(values)) => values,
+            _ => Default::default(),
+        };
+        let mut commands = derived_writes::constructor_commands(&shape, &given);
+        // Each `collectionSetter`, run after the other commands with the
         // members as its parameters (as in `update_subject`).
         let mut collection_runs = Vec::new();
 
-        // Handle initial values if provided
-        if let Some(obj) = initial_values {
-            //log::info!("🎯 CREATE SUBJECT: Processing initial values...");
-
-            if let serde_json::Value::Object(obj) = obj {
-                for (prop, value) in obj.iter() {
-                    //let prop_start = std::time::Instant::now();
-                    if let Some(setter_commands) =
-                        self.get_property_setter_actions(&class_name, prop).await?
-                    {
-                        let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
-                            .into_iter()
-                            .partition(|c| c.action == Action::CollectionSetter);
-                        if !collection.is_empty() {
-                            collection_runs.extend(
-                                self.collection_setter_runs(
-                                    &class_name,
-                                    prop,
-                                    collection,
-                                    value,
-                                    context,
-                                )
-                                .await?,
-                            );
-                        }
-                        if setter_commands.is_empty() {
-                            continue;
-                        }
-                        // An array value on a collection whose setter actions are all
-                        // `addLink` is a collection write: one setter execution per
-                        // element, accumulating N links. Everywhere else an array
-                        // stays a single `literal:json:` value (a scalar property may
-                        // legitimately hold a JSON blob): expanding over a
-                        // `setSingleTarget` setter would run last-element-wins and
-                        // silently drop the rest, and over an `addLink` setter of a
-                        // single-valued property it would write more than one value.
-                        let expand_collection = matches!(value, serde_json::Value::Array(_))
-                            && self
-                                .get_shape(&class_name)?
-                                .properties
-                                .iter()
-                                .any(|p| p.name == *prop && p.is_collection)
-                            && setter_commands.iter().all(|c| c.action == Action::AddLink);
-                        let elements: Vec<serde_json::Value> = match (expand_collection, value) {
-                            (true, serde_json::Value::Array(items)) => items.clone(),
-                            _ => vec![value.clone()],
-                        };
-
-                        for (idx, element) in elements.iter().enumerate() {
-                            let target_value = self
-                                .resolve_property_value(&class_name, prop, element, context)
-                                .await?;
-
-                            //log::info!("🎯 CREATE SUBJECT: Property '{}' setter resolved in {:?}",
-                            //    prop, prop_start.elapsed());
-
-                            // Compare predicates between setter and constructor commands.
-                            // Only the first element may overwrite a constructor
-                            // placeholder; every further collection element must append,
-                            // or they would all collapse onto the same command.
-                            for setter_cmd in setter_commands.iter() {
-                                let mut overwritten = false;
-                                if idx == 0 {
-                                    if let Some(setter_pred) = &setter_cmd.predicate {
-                                        for cmd in commands.iter_mut() {
-                                            if let Some(pred) = &cmd.predicate {
-                                                if pred == setter_pred {
-                                                    cmd.target = Some(target_value.clone());
-                                                    // The constructor command survives this
-                                                    // merge, only its target is replaced — so
-                                                    // without carrying the setter's `local`
-                                                    // across, a property whose setter writes
-                                                    // Local links would be written Shared at
-                                                    // creation and Local on every later
-                                                    // update: the same property with two
-                                                    // different statuses depending on when it
-                                                    // was written. The setter is the
-                                                    // authority for how its own predicate is
-                                                    // stored.
-                                                    if setter_cmd.local.is_some() {
-                                                        cmd.local = setter_cmd.local;
-                                                    }
-                                                    overwritten = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if !overwritten {
-                                    commands.push(Command {
-                                        target: Some(target_value.clone()),
-                                        ..setter_cmd.clone()
-                                    });
-                                }
-                            }
-                        }
-                    } else {
-                        /*
-                           A value was supplied for a property with no `ad4m://setter`, and until now
-                           that was silently dropped.
-
-                           Silent is the wrong default here: from the caller's side the write
-                           succeeds — the instance is minted, every other property lands, no error is
-                           returned — and the omission only surfaces much later as whatever reads the
-                           instance back deciding it is malformed. Tracing one of those means working
-                           backwards from a reader to a writer that never complained.
-
-                           Warn rather than fail, because dropping an unknown key is legitimate: a
-                           caller may pass a superset of what a class declares. What is not
-                           legitimate is doing it without saying so.
-                        */
-                        log::warn!(
-                            "create_subject: class `{}` declares no setter for property `{}` — \
-                             the supplied value was NOT written",
-                            class_name,
-                            prop
-                        );
-                    }
-                }
+        for (prop, value) in given.iter() {
+            let Some(setter) =
+                derived_writes::write_command(&shape, prop, abstract_classes::Op::Set)
+            else {
+                // The write succeeds without this value, so say which one was left out: a
+                // caller may pass a superset of what a class declares.
+                log::warn!(
+                    "create_subject: class `{class_name}` has no writable property `{prop}` — \
+                     the supplied value was NOT written"
+                );
+                continue;
+            };
+            if setter.action == Action::CollectionSetter {
+                collection_runs.extend(
+                    self.collection_setter_runs(&class_name, prop, vec![setter], value, context)
+                        .await?,
+                );
+                continue;
             }
+            let target = self
+                .resolve_property_value(&class_name, prop, value, context)
+                .await?;
+            commands.push(Command {
+                target: Some(target),
+                ..setter
+            });
         }
 
-        //let execute_start = std::time::Instant::now();
-        //log::info!("🎯 CREATE SUBJECT: Executing {} commands...", commands.len());
-        // Execute the merged commands, then each collection setter
         let mut runs = vec![abstract_classes::Run {
             commands,
             parameters: vec![],
@@ -5969,19 +5809,16 @@ impl PerspectiveInstance {
         Ok(())
     }
 
-    /// Patch property values on an instance that already exists: runs the
-    /// class's `ad4m://setter` actions for the given properties **without** the
-    /// constructor.
+    /// Patch property values on an instance that already exists.
     ///
-    /// This is [`Self::create_subject`] minus the class-minting half. Per
-    /// property the write is byte-for-byte what `create_subject` would do —
-    /// same setter commands, same `resolve_property_value` encoding, so a
-    /// `setSingleTarget` setter still replaces that predicate's current target
-    /// — but the constructor's type-flag link is left untouched, since the
-    /// instance is already of that class. Use it to refine an existing node
-    /// (rename, fill a missing field) rather than mint a duplicate.
+    /// This is [`Self::create_subject`] minus the class-minting half: each
+    /// property is written as a create would write it (same command, same
+    /// `resolve_property_value` encoding, so a single-valued property is
+    /// replaced), and flags and defaults are left alone. Use it to refine an
+    /// existing node (rename, fill a missing field) rather than mint a
+    /// duplicate.
     ///
-    /// Properties with no declared setter are skipped, exactly as in
+    /// Properties that are not writable are skipped, exactly as in
     /// `create_subject_raw`. An empty/absent value set is a no-op.
     ///
     /// The class-side half of an update, behind `instances::update`: it runs after that
@@ -6021,7 +5858,7 @@ impl PerspectiveInstance {
             .subject_class_option_to_class_name(subject_class, context)
             .await?;
         // Through an abstract class (#1435): each of the record's classes it
-        // reads writes the value with its own setter.
+        // reads writes the value to its own property.
         if self.is_abstract_class(&class_name)? {
             let runs = self
                 .update_through_abstract(&class_name, &expression_address, &values, staged, context)
@@ -6031,39 +5868,39 @@ impl PerspectiveInstance {
                 .await;
         }
 
+        let shape = self.get_shape(&class_name)?;
         let mut commands: Vec<Command> = Vec::new();
         let mut runs = Vec::new();
         if let serde_json::Value::Object(obj) = values {
             for (prop, value) in obj.iter() {
-                let Some(setter_commands) =
-                    self.get_property_setter_actions(&class_name, prop).await?
+                let Some(setter) =
+                    derived_writes::write_command(&shape, prop, abstract_classes::Op::Set)
                 else {
-                    // Same silent drop as `create_subject`, same reason for saying so out loud —
-                    // see the comment there. A class whose collection has no setter loses every
-                    // supplied member here without a word.
                     log::warn!(
-                        "update_subject: class `{}` declares no setter for property `{}` — \
-                         the supplied value was NOT written",
-                        class_name,
-                        prop
+                        "update_subject: class `{class_name}` has no writable property `{prop}` — \
+                         the supplied value was NOT written"
                     );
                     continue;
                 };
                 // A `collectionSetter` sets the members as its parameters, in
                 // a run of its own: with none it would set `[]`.
-                let (collection, setter): (Vec<_>, Vec<_>) = setter_commands
-                    .into_iter()
-                    .partition(|c| c.action == Action::CollectionSetter);
-                commands.extend(
-                    self.setter_commands(&class_name, prop, &setter, value, context)
+                if setter.action == Action::CollectionSetter {
+                    runs.extend(
+                        self.collection_setter_runs(
+                            &class_name,
+                            prop,
+                            vec![setter],
+                            value,
+                            context,
+                        )
+                        .await?,
+                    );
+                    continue;
+                }
+                commands.push(
+                    self.setter_command(&class_name, prop, setter, value, context)
                         .await?,
                 );
-                if !collection.is_empty() {
-                    runs.extend(
-                        self.collection_setter_runs(&class_name, prop, collection, value, context)
-                            .await?,
-                    );
-                }
             }
         }
 
@@ -6083,24 +5920,20 @@ impl PerspectiveInstance {
             .await
     }
 
-    /// The commands `setter` runs to write `value` to `prop` of `class_name`.
-    /// An array on an all-`addLink` setter of a collection replaces the
-    /// members, removing those stored (and staged) and appending one link per
-    /// element; any other array stays a single `literal:json:` value, which
-    /// an all-`addLink` setter of a single-valued property replaces the same way.
+    /// `setter` with the value it writes to `prop` of `class_name`.
     ///
     /// `null` and `""` clear the property instead: a `removeLink` with target
-    /// `*` per predicate the setter writes, which removes every stored link
-    /// there and prunes what the batch staged for it. A required property
+    /// `*`, which removes every stored link there and prunes what the batch
+    /// staged for it. A required property
     /// (`http://www.w3.org/ns/shacl#minCount` >= 1) refuses.
-    async fn setter_commands(
+    async fn setter_command(
         &self,
         class_name: &str,
         prop: &str,
-        setter: &[Command],
+        setter: Command,
         value: &serde_json::Value,
         context: &AgentContext,
-    ) -> Result<Vec<Command>, AnyError> {
+    ) -> Result<Command, AnyError> {
         if value.is_null() || value.as_str() == Some("") {
             let required = self
                 .get_shape(class_name)?
@@ -6112,68 +5945,20 @@ impl PerspectiveInstance {
                     "Property `{prop}` of class `{class_name}` is required and cannot be cleared"
                 ));
             }
-            let mut cleared: Vec<Command> = Vec::new();
-            for setter_cmd in setter {
-                if !cleared
-                    .iter()
-                    .any(|c| c.predicate == setter_cmd.predicate && c.source == setter_cmd.source)
-                {
-                    cleared.push(Command {
-                        target: Some("*".to_string()),
-                        local: None,
-                        action: Action::RemoveLink,
-                        ..setter_cmd.clone()
-                    });
-                }
-            }
-            return Ok(cleared);
+            return Ok(Command {
+                target: Some("*".to_string()),
+                local: None,
+                action: Action::RemoveLink,
+                ..setter
+            });
         }
-        // An array is the members of a collection; on a single-valued property it is one value.
-        let is_collection = self
-            .get_shape(class_name)?
-            .properties
-            .iter()
-            .any(|p| p.name == prop && p.is_collection);
-        let expand_collection = is_collection
-            && matches!(value, serde_json::Value::Array(_))
-            && setter.iter().all(|c| c.action == Action::AddLink);
-        let elements: Vec<serde_json::Value> = match (expand_collection, value) {
-            (true, serde_json::Value::Array(items)) => items.clone(),
-            _ => vec![value.clone()],
-        };
-        let mut commands = Vec::new();
-        // Setting replaces: what an appending setter writes to is emptied first (in the
-        // batch's effective graph), then the new members go in, in the order given. A
-        // single-valued property replaces its one value the same way, so `maxCount: 1` holds
-        // even when the setter only adds a link.
-        if expand_collection
-            || (!is_collection && setter.iter().all(|c| c.action == Action::AddLink))
-        {
-            for setter_cmd in setter {
-                if !commands.iter().any(|c: &Command| {
-                    c.predicate == setter_cmd.predicate && c.source == setter_cmd.source
-                }) {
-                    commands.push(Command {
-                        target: Some("*".to_string()),
-                        local: None,
-                        action: Action::RemoveLink,
-                        ..setter_cmd.clone()
-                    });
-                }
-            }
-        }
-        for element in &elements {
-            let target_value = self
-                .resolve_property_value(class_name, prop, element, context)
-                .await?;
-            for setter_cmd in setter {
-                commands.push(Command {
-                    target: Some(target_value.clone()),
-                    ..setter_cmd.clone()
-                });
-            }
-        }
-        Ok(commands)
+        let target = self
+            .resolve_property_value(class_name, prop, value, context)
+            .await?;
+        Ok(Command {
+            target: Some(target),
+            ..setter
+        })
     }
 
     pub async fn get_subject_data(
@@ -6901,6 +6686,7 @@ impl PerspectiveInstance {
                     removals: Vec::new(),
                 },
                 updates: Vec::new(),
+                supplied: Vec::new(),
                 reads: Vec::new(),
                 created_at: now,
             },
@@ -6923,7 +6709,7 @@ impl PerspectiveInstance {
         batch_uuid: String,
         context: &AgentContext,
     ) -> Result<DecoratedPerspectiveDiff, AnyError> {
-        self.commit_batch_if(batch_uuid, context, &[]).await
+        Ok(self.commit_batch_if(batch_uuid, context, &[]).await?.0)
     }
 }
 
@@ -7308,8 +7094,8 @@ mod tests {
     }
 
     /// A removal through `link_mutations` keeps the stored link's status, whatever
-    /// status the call names. WS `perspective.removeLinks` (no batch) calls it
-    /// with `Shared`, so removing a Local link sent that link to the link language.
+    /// status the call names, so removing a Local link does not send it to the link
+    /// language.
     #[tokio::test]
     async fn link_mutations_removal_commits_only_shared_links() {
         let mut perspective = setup().await;
@@ -8940,7 +8726,7 @@ mod tests {
         assert!(targets(&stranger.did).is_empty());
     }
 
-    /// `perspective.addLinkExpression` takes a proof the caller supplied, so what it writes is
+    /// An `addLinkExpression` op takes a proof the caller supplied, so what it writes is
     /// judged as a peer's link: the fresh-head exemption belongs to a proof this executor
     /// creates during the call, not to a key it holds. A link signed elsewhere by this
     /// executor's own device key (copied off the machine), handed in through
@@ -9433,18 +9219,13 @@ mod tests {
         );
     }
 
-    /// A minimal class for the verdict tests: a constructor and one scalar
-    /// property (`title`) declared `local: true` with a setter — so every
-    /// kind of definition link exists to corrupt: `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://shape`,
-    /// `http://www.w3.org/ns/shacl#path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
+    /// A minimal class for the verdict tests: one scalar property (`title`)
+    /// declared `local: true`, so each kind of definition link a read needs
+    /// exists to corrupt: `rdf:type`, `ad4m://shape`, `sh:path`, `ad4m://local`.
     const VERDICT_SDNA: &str = r#"{
       "target_class": "ns://Verdicted",
-      "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Verdicted"}
-      ],
       "properties": [
-        {"path":"ns://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true,
-         "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+        {"path":"ns://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true}
       ]
     }"#;
 
@@ -9621,91 +9402,6 @@ mod tests {
             .find(|p| p.name == "title")
             .expect("control property");
         assert!(title.local, "the counting control reads local: {title:?}");
-    }
-
-    /// A property whose only `ad4m://setter` does not count is read as
-    /// having no setter — a write skips it exactly as it skips an
-    /// undeclared property; a definition link that does not count must not
-    /// run an action.
-    #[tokio::test]
-    async fn a_property_whose_only_setter_does_not_count_has_no_setter() {
-        let perspective = setup().await;
-        let signer = TestSigner::generate();
-        store_shacl_links(
-            &perspective,
-            "Setterless",
-            VERDICT_SDNA,
-            &[("Setterless.title", "ad4m://setter")],
-            &signer,
-        );
-        store_shacl_links(&perspective, "Counted", VERDICT_SDNA, &[], &signer);
-
-        assert!(
-            perspective
-                .get_property_setter_actions("Setterless", "title")
-                .await
-                .unwrap()
-                .is_none(),
-            "a setter whose only link does not count is no setter"
-        );
-        assert!(
-            perspective
-                .get_property_setter_actions("Counted", "title")
-                .await
-                .unwrap()
-                .is_some(),
-            "the counting control has its setter"
-        );
-    }
-
-    /// The class-level partner of the setter test: an `ad4m://constructor`
-    /// that does not count reads as absent, so `create_subject` fails with
-    /// the same "No SHACL constructor" error an unregistered class gets.
-    #[tokio::test]
-    async fn a_constructor_that_does_not_count_is_no_constructor() {
-        let mut perspective = setup().await;
-        let signer = TestSigner::generate();
-        store_shacl_links(
-            &perspective,
-            "Ctorless",
-            VERDICT_SDNA,
-            &[("CtorlessShape", "ad4m://constructor")],
-            &signer,
-        );
-        store_shacl_links(&perspective, "Counted", VERDICT_SDNA, &[], &signer);
-
-        let err = perspective
-            .get_constructor_actions("Ctorless")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("No SHACL constructor"), "{err}");
-        let err = perspective
-            .create_subject_raw(
-                SubjectClassOption {
-                    class_name: Some("Ctorless".to_string()),
-                    query: None,
-                },
-                "ns://i/ctorless".to_string(),
-                None,
-                None,
-                &AgentContext::main_agent(),
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("No SHACL constructor"), "{err}");
-        perspective
-            .create_subject_raw(
-                SubjectClassOption {
-                    class_name: Some("Counted".to_string()),
-                    query: None,
-                },
-                "ns://i/counted".to_string(),
-                None,
-                None,
-                &AgentContext::main_agent(),
-            )
-            .await
-            .expect("the counting control's constructor runs");
     }
 
     /// A definition link that comes to count is picked up: SHACL that
@@ -10921,11 +10617,8 @@ mod tests {
             "properties": [{
                 "path": "t://body",
                 "name": "body",
-                "max_count": 1,
-                "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://body", "target": "value"}]
-            }],
-            "constructor_actions": [],
-            "destructor_actions": []
+                "max_count": 1
+            }]
         }"#;
         let ctx = AgentContext::main_agent();
         perspective
@@ -10977,19 +10670,15 @@ mod tests {
                     "collection": true,
                     "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 0,
-                    "writable": true,
-                    "setter": [{"action": "addLink", "source": "this", "predicate": "t://tag", "target": "value"}]
+                    "writable": true
                 },
                 {
                     "path": "t://meta",
                     "name": "meta",
                     "max_count": 1,
-                    "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://meta", "target": "value"}]
+                    "writable": true
                 }
-            ],
-            "constructor_actions": [{"action": "addLink", "source": "this", "predicate": "t://type", "target": "t://Item"}],
-            "destructor_actions": []
+            ]
         }"#;
         perspective
             .register_shape_json(shacl, &AgentContext::main_agent())
@@ -11075,42 +10764,30 @@ mod tests {
         );
     }
 
-    /// Hand-written `add_model` SHACL that declares `"local": true` on the
-    /// property shape and NOWHERE else — no action carries the flag. This is
-    /// what an agent authoring a class over MCP writes, and before the
-    /// property-level flag was propagated at parse time it produced Shared
-    /// links everywhere: the declaration was pure decoration.
-    ///
-    /// All three write paths are checked, because they reach
-    /// `execute_commands` through different command sources: the constructor
-    /// entry (initial value), the setter merged over that entry
-    /// (`create_subject` with a value), a setter on an existing instance
-    /// (`update_subject`), and the collection expansion that runs a setter
-    /// once per array element.
+    /// A property that declares `"local": true` gets local links from every
+    /// derived write: its default at create, a value given at create, an
+    /// update, and each element of a collection.
     #[tokio::test]
     async fn declarative_local_property_writes_local_links() {
         let mut perspective = setup().await;
         let shacl = r#"{
             "target_class": "t://Cache",
-            "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Cache"},
-                {"action": "addLink", "source": "this", "predicate": "t://state", "target": "literal:string:init"}
-            ],
-            "destructor_actions": [],
             "properties": [
+                {
+                    "path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "name": "rdfType",
+                    "default_value": "t://Cache", "max_count": 1, "writable": false
+                },
                 {
                     "path": "t://state", "name": "state", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true, "local": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://state", "target": "value"}]
+                    "default_value": "literal:string:init"
                 },
                 {
-                    "path": "t://mark", "name": "marks", "collection": true, "writable": true, "local": true,
-                    "setter": [{"action": "addLink", "source": "this", "predicate": "t://mark", "target": "value"}]
+                    "path": "t://mark", "name": "marks", "collection": true, "writable": true, "local": true
                 },
                 {
                     "path": "t://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string",
-                    "max_count": 1, "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://title", "target": "value"}]
+                    "max_count": 1, "writable": true
                 }
             ]
         }"#;
@@ -11138,8 +10815,7 @@ mod tests {
                 .collect()
         }
 
-        // 1. Initial value only: the `t://state` link comes from the
-        //    constructor action, which the SHACL never marked local.
+        // 1. The default only: the `t://state` link comes from `default_value`.
         perspective
             .create_subject_raw(
                 SubjectClassOption {
@@ -11157,7 +10833,7 @@ mod tests {
         assert_eq!(
             status_of(&perspective, "t://cache/1", "t://state").await,
             vec![LinkStatus::Local],
-            "the constructor's initial value for a `local: true` property must be local",
+            "the default of a `local: true` property must be local",
         );
         assert_eq!(
             status_of(&perspective, "t://cache/1", "t://title").await,
@@ -11175,10 +10851,8 @@ mod tests {
             "a class marker on no local property's predicate must stay shared",
         );
 
-        // 2. Setter value supplied at creation: `create_subject` merges the
-        //    setter's target INTO the constructor command, keeping that
-        //    command. Same property, same instance — must be local as well,
-        //    or one property ends up with two statuses depending on the call.
+        // 2. A value given at creation replaces the default — same status, or
+        //    one property ends up with two statuses depending on the call.
         perspective
             .create_subject_raw(
                 SubjectClassOption {
@@ -11196,7 +10870,7 @@ mod tests {
         assert_eq!(
             status_of(&perspective, "t://cache/2", "t://state").await,
             vec![LinkStatus::Local],
-            "a setter value merged over the constructor entry must stay local",
+            "a value given at create must be local",
         );
         let mark_statuses = status_of(&perspective, "t://cache/2", "t://mark").await;
         assert_eq!(mark_statuses.len(), 2, "both collection elements written");
@@ -11205,7 +10879,7 @@ mod tests {
             "every element added to a local collection must be local, got {mark_statuses:?}",
         );
 
-        // 3. A later setter write on an existing instance.
+        // 3. A later update of an existing instance.
         perspective
             .update_subject_raw(
                 SubjectClassOption {
@@ -11223,74 +10897,11 @@ mod tests {
         let state_statuses = status_of(&perspective, "t://cache/1", "t://state").await;
         assert!(
             state_statuses.iter().all(|s| *s == LinkStatus::Local),
-            "setter writes on a local property must be local, got {state_statuses:?}",
+            "updates of a local property must be local, got {state_statuses:?}",
         );
         assert_eq!(
             status_of(&perspective, "t://cache/1", "t://mark").await,
             vec![LinkStatus::Local],
-        );
-    }
-
-    /// The decorator path: `shacl-gen.ts` copies `local` into the
-    /// setter/adder/remover actions but NOT into the constructor entries it
-    /// emits for an `initial` value or a required writable property. The
-    /// constructor command survives `create_subject`'s merge (only its target
-    /// is replaced), so without carrying the setter's `local` across, the
-    /// creation-time value lands Shared while every later write lands Local.
-    ///
-    /// Declared here without a property-level `local` on purpose: it isolates
-    /// the merge, so this still fails if parse-time propagation is removed.
-    #[tokio::test]
-    async fn action_level_local_survives_the_constructor_merge() {
-        let mut perspective = setup().await;
-        let shacl = r#"{
-            "target_class": "t://Flow",
-            "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Flow"},
-                {"action": "addLink", "source": "this", "predicate": "t://current_state", "target": "literal:string:init"}
-            ],
-            "destructor_actions": [],
-            "properties": [
-                {
-                    "path": "t://current_state", "name": "currentState", "datatype": "http://www.w3.org/2001/XMLSchema#string",
-                    "min_count": 1, "max_count": 1, "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://current_state", "target": "value", "local": true}]
-                }
-            ]
-        }"#;
-        let ctx = AgentContext::main_agent();
-        perspective
-            .register_shape_json(shacl, &ctx)
-            .await
-            .expect("register the shape");
-
-        perspective
-            .create_subject_raw(
-                SubjectClassOption {
-                    class_name: Some("Flow".to_string()),
-                    query: None,
-                },
-                "t://flow/1".to_string(),
-                Some(serde_json::json!({ "currentState": "started" })),
-                None,
-                &ctx,
-            )
-            .await
-            .expect("create_subject");
-
-        let links = perspective
-            .get_links(&LinkQuery {
-                source: Some("t://flow/1".to_string()),
-                predicate: Some("t://current_state".to_string()),
-                ..Default::default()
-            })
-            .await
-            .expect("get_links");
-        assert_eq!(links.len(), 1);
-        assert_eq!(
-            links[0].status.clone().unwrap_or(LinkStatus::Shared),
-            LinkStatus::Local,
-            "the setter's `local` must survive being merged into the constructor command",
         );
     }
 
@@ -11986,15 +11597,13 @@ mod tests {
                     "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "writable": true,
-                    "resolve_language": "literal",
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "blog://title", "target": "value"}]
+                    "resolve_language": "literal"
                 },
                 {
                     "path": "blog://parent",
                     "name": "parentPost",
                     "max_count": 1,
                     "writable": true,
-                    "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "blog://parent", "target": "value"}],
                     "getter": "SELECT ?target WHERE { <Base> <blog://reply_to> ?target . } LIMIT 1"
                 },
                 {
@@ -12004,9 +11613,7 @@ mod tests {
                     "getter": "SELECT ?target WHERE { <Base> <blog://tagged_with> ?target . }",
                     "relation_kind": "hasMany"
                 }
-            ],
-            "constructor_actions": [],
-            "destructor_actions": []
+            ]
         }"#;
         perspective
             .register_shape_json(shacl, &AgentContext::main_agent())
