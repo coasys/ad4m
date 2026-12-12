@@ -528,20 +528,6 @@ impl PerspectiveInstance {
         self.overlay_revision_lock.lock().await
     }
 
-    /// Move through the ordinary one-owner path. Rekeying multiple retired main
-    /// DIDs takes [`Self::lock_overlay_revision`] once and calls the `_locked`
-    /// form for each, holding it through the subsequent handle update so no
-    /// delivery can be filtered against the retired owner list in between.
-    pub(crate) async fn move_overlay_owner(
-        &self,
-        old_owner_did: &str,
-        new_owner_did: &str,
-    ) -> Result<(), AnyError> {
-        let _revision = self.lock_overlay_revision().await;
-        self.move_overlay_owner_locked(old_owner_did, new_owner_did)
-            .await
-    }
-
     pub(crate) async fn move_overlay_owner_locked(
         &self,
         old_owner_did: &str,

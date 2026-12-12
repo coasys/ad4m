@@ -13,7 +13,7 @@
 //! | apps on the main agent | their grants are revoked: their tokens were signed with the old key |
 //! | apps of managed agents | with the local wallet (signing key `main`), revoked too: the old key signed their tokens |
 //! | perspective owners | each retired main DID is replaced by the new one (`update_perspective_with`); again at start-up |
-//! | perspective overlay stores | checkpointed to the new DID before its handle owner moves (`PerspectiveInstance::move_overlay_owner`); again at start-up |
+//! | perspective overlay stores | checkpointed to the new DID before its handle owner moves (`PerspectiveInstance::move_overlay_owner_locked`); again at start-up |
 //! | notification owners | from each retired main DID (`DbBackend::move_notification_owner`); again at start-up |
 //! | flow bookkeeping (`flow_replica_state`, `flow_fired_mark`) | from each retired main DID (`DbBackend::move_flow_rows`); again at start-up |
 //! | the claims the old key made (`identity.joinStatus`) | forgotten (`DbBackend::clear_joins`) |
