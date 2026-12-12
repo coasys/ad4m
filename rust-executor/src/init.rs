@@ -85,6 +85,17 @@ fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn E
     })
 }
 
+/// The network checks `init` makes before it touches the data folder, without touching it: the
+/// seed (the file at `network_bootstrap_seed`, else this build's) and the folder are this build's
+/// network. For a caller that writes into the folder before `init` runs.
+pub fn check_network(
+    app_data_path: &Path,
+    network_bootstrap_seed: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let seed = read_seed(network_bootstrap_seed.map(str::to_string))?;
+    check_seed_network(&seed, app_data_path)
+}
+
 /// A data folder belongs to one network. Refuses a seed of another network than this build's, and
 /// a seed over a data folder whose seed file is another network's (a folder without the field is
 /// staging's): the folder holds that network's agents and store.
