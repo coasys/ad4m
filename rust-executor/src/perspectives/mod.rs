@@ -49,6 +49,7 @@ pub mod migration;
 pub mod model_query;
 pub(crate) mod monotonic;
 pub mod ordering;
+pub(crate) mod union_dataset;
 pub mod perspective_instance;
 #[cfg(test)]
 mod read_back_round_trip_tests;
@@ -491,6 +492,7 @@ pub async fn update_perspective_with(
         instance.link_language_changed();
     }
     let handle = result?;
+    instance.reconcile_overlay_owners(&handle);
 
     publish_list_event(
         Topic::PerspectiveUpdated,
@@ -519,6 +521,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     // write after the delete, leaving rows for a perspective that is gone.
     if let Some(ref instance) = removed_instance {
         instance.teardown_background_tasks().await;
+        instance.remove_overlays().await;
     }
 
     if let Err(e) = crate::db_backend::db_backend().remove_perspective(uuid) {
