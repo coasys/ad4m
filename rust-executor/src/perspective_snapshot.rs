@@ -212,8 +212,9 @@ fn download(url: &str) -> Result<Vec<u8>, AnyError> {
 
 // ── Public API ─────────────────────────────────────────────────────────────────
 
-/// Checkpoint each store into `staging/perspectives/{uuid}/sparql_store`, the
-/// layout `create_snapshot` archives and `restore_snapshot` restores. Returns
+/// Checkpoint each base store into `staging/perspectives/{uuid}/sparql_store`
+/// and each overlay into `staging/perspectives/{uuid}/overlays/{owner-hash}/sparql_store`,
+/// the layout `create_snapshot` archives and `restore_snapshot` restores. Returns
 /// the `staging/perspectives` directory.
 pub fn checkpoint_stores(
     stores: &[(String, std::sync::Arc<SparqlStore>)],
@@ -261,7 +262,10 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
 
     let stores: Vec<_> = crate::perspectives::all_perspectives()
         .into_iter()
-        .map(|p| (p.uuid.clone(), p.sparql_store.clone()))
+        .flat_map(|p| {
+            std::iter::once((p.uuid.clone(), p.sparql_store.clone()))
+                .chain(p.overlay_checkpoint_stores())
+        })
         .collect();
     // Start-up opens each stored perspective in its own task. An archive taken
     // before all are open would replace the last full snapshot with a partial
@@ -437,6 +441,17 @@ mod tests {
             stores.push((uuid.to_string(), store));
         }
 
+        let overlay_dir = live
+            .path()
+            .join("perspectives")
+            .join("uuid-a")
+            .join("overlays")
+            .join("owner-hash");
+        let overlay =
+            Arc::new(SparqlStore::new_overlay(Some(overlay_dir.to_str().unwrap())).unwrap());
+        overlay.add_link(&link(99)).unwrap();
+        stores.push(("uuid-a/overlays/owner-hash".to_string(), overlay));
+
         let staging = live.path().join(".snapshot-test");
         let persp_dir = checkpoint_stores(&stores, &staging).unwrap();
         let data = create_snapshot(&persp_dir).unwrap();
@@ -455,6 +470,21 @@ mod tests {
                 "{uuid}"
             );
         }
+        let restored_overlay_dir = restored
+            .path()
+            .join("perspectives")
+            .join("uuid-a")
+            .join("overlays")
+            .join("owner-hash");
+        let restored_overlay =
+            SparqlStore::new_overlay(Some(restored_overlay_dir.to_str().unwrap())).unwrap();
+        assert_eq!(
+            restored_overlay
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// A stored perspective whose store is not open yet blocks the backup.
