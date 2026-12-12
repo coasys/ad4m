@@ -785,6 +785,28 @@ mod tests {
         ));
     }
 
+    /// A room's record of replaced keys goes with the room. K2 in a sibling
+    /// instance replaces K1, and the instance K1 left closes: a rebuild
+    /// with K1 is no longer refused, and it replaces K2.
+    #[test]
+    fn a_replaced_key_is_refused_only_while_the_room_it_left_is_open() {
+        let (mut rooms, first) = one_room(Some(8));
+        let mut sibling = first.clone();
+        sibling.instance = Some("i".into());
+        rooms.create_room(sibling.clone(), Some(8)).unwrap();
+        join_keyed(&mut rooms, &first, "did:a", "phone", "K1").unwrap();
+        let (k2, replaced) = join_keyed(&mut rooms, &sibling, "did:a", "phone", "K2").unwrap();
+        assert!(replaced.is_some());
+        assert!(
+            rooms.get_room(&first).is_none(),
+            "the first instance closed"
+        );
+
+        rooms.create_room(first.clone(), Some(8)).unwrap();
+        let (_, replaced) = join_keyed(&mut rooms, &first, "did:a", "phone", "K1").unwrap();
+        assert_eq!(replaced, Some(k2));
+    }
+
     #[test]
     fn test_room_lifecycle() {
         let (mut mgr, room_id) = one_room(Some(4));

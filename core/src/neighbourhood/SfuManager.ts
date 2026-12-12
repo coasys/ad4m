@@ -16,8 +16,9 @@
  * a later join from this device — another tab — replaces this session, and
  * the manager stops (`replaced`) rather than taking the call back. Each
  * user join sends a random session key that the rebuilds of that call send
- * again; the executor refuses (409) a key another tab's join replaced, so a
- * tab that missed its `sfu-session-replaced` notice stops all the same.
+ * again; while the room the session left is open, the executor refuses (409)
+ * a key another tab's join replaced, so a tab that missed its
+ * `sfu-session-replaced` notice stops all the same.
  *
  * Applications (Flux, WE, or any other) wrap this class with their
  * own reactive store and UI layer.  The manager itself only touches
@@ -408,8 +409,9 @@ export class SfuManager {
      *  name, and their rosters and data are not this call's. */
     private roomInstance: string | undefined
     /** This call session's key: a rebuild joins with it again, a user's join
-     *  makes a new one. The executor refuses a key a later join from this
-     *  device replaced, so a tab that missed its notice cannot take the call back. */
+     *  makes a new one. While the room the session left is open, the executor
+     *  refuses a key a later join from this device replaced, so a tab that
+     *  missed its notice cannot take the call back. */
     private sessionKey: string = randomId()
     private state: SfuCallState
     private callbacks: Map<SfuEvent, SfuEventCallback[]> = new Map()
