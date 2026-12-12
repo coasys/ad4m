@@ -270,9 +270,12 @@ Beside it, `custody-notes.json` holds the identity client's custody notes: per i
 key, that device's account of its own custody decisions (a key kept here whose record mark is owed,
 a release). The notes do not replace `owed-marks.json`. The client reads the note to know that a
 take or promote here still owes its mark, so `publicState` runs `refresh_master` for it, and while
-it stays owed `publicState` answers `recordOwed` (not `masterWaiting`: no master key waits in the
-inbox), so that `take-master` makes the mark from the note, after asking a sealed item's
-passphrase. The Devices page then shows its own card ("Finish setting up this computer"), and a
+it stays owed `publicState` answers `recordOwed`, apart from `masterWaiting`, so that `take-master`
+makes the mark from the note, after asking a sealed item's passphrase. A take that kept the key and
+failed its record write leaves the inbox message too, so both can be true; which card the app shows
+then is item 11 of `mental-models/agents/identity/person-identity/README.md` (the waiting key, whose
+take makes the mark). With only `recordOwed`, the Devices page shows "Finish setting up this
+computer", and a
 make whose record write failed ends on `identity-ready` with a `note` that says so. The notes are not secret, and a notes file that was
 written and is gone is an error, never "no note".
 
