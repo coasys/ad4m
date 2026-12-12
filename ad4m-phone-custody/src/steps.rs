@@ -650,8 +650,26 @@ fn after_publish(e: ClientError) -> String {
         ClientError::ForkedLog { .. } => {
             "Your key log doesn't match the one this phone saw before.".into()
         }
+        // The store's answers (a store behind or a fork included) say nothing was signed or
+        // changed, which is the state before a publish.
+        ClientError::Rpc(e) => match phone_error(ClientError::Rpc(e)) {
+            PhoneKeyError::Refused { reason }
+            | PhoneKeyError::Unavailable { reason }
+            | PhoneKeyError::Ended { reason } => without_denial(&reason),
+            other => without_denial(&other.to_string()),
+        },
         e => phone_error(e).to_string(),
     }
+}
+
+/// `text` without the sentences that say nothing was signed, sent or changed: they hold before a
+/// publish only.
+fn without_denial(text: &str) -> String {
+    text.split_inclusive(". ")
+        .filter(|part| !part.trim_start().starts_with("Nothing "))
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// Whether the same request may be answered another time: the store did not answer, was busy, or
@@ -1472,6 +1490,42 @@ mod tests {
             assert!(reason.contains("key log"), "{said}: {reason}");
             assert!(!reason.contains("Nothing"), "{said}: {reason}");
         }
+    }
+
+    // The store's refusals, each of which says nothing was signed or changed before a publish,
+    // say neither after one, and still say what happened and what to do.
+    #[test]
+    fn a_store_refusal_after_a_publish_never_denies_the_publish() {
+        use ad4m_identity_client::RpcError;
+        for (code, message) in [
+            (409, "store-behind: the store's head is older"),
+            (409, "fork: the log forks at seq 2"),
+            (409, "conflict: the store's head is seq 3 (h)"),
+            (400, "invalid: malformed"),
+            (404, "not-found"),
+            (502, "bad-head-signature: x"),
+            (503, "unavailable: the store did not answer"),
+            (503, "no-store-keys: none"),
+            (403, "forbidden: x"),
+        ] {
+            let reason = after_publish(ClientError::Rpc(RpcError {
+                code,
+                message: message.into(),
+            }));
+            for claim in ["Nothing", "nothing"] {
+                assert!(!reason.contains(claim), "{code} {message}: {reason}");
+            }
+            assert!(
+                reason.ends_with('.') && !reason.contains("  ") && reason.len() > 20,
+                "{code} {message}: {reason}"
+            );
+        }
+        let behind = after_publish(ClientError::Rpc(RpcError {
+            code: 409,
+            message: "store-behind: x".into(),
+        }));
+        assert!(behind.contains("old copy of your key log"), "{behind}");
+        assert!(behind.contains("Try again"), "{behind}");
     }
 
     #[test]

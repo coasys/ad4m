@@ -5877,7 +5877,8 @@ async fn run_remove_master(
 
 /// Forgets this computer's copy of the master key, once the record no longer lists it as
 /// holding one. Refused, with the key left where it is, while no other computer or phone of the
-/// identity keeps a copy. No unlock: forgetting a key needs none.
+/// identity keeps a copy, and while the store is out of date or untrusted ([`store_block`]): the
+/// removal writes the record and acknowledges the inbox. No unlock: forgetting a key needs none.
 async fn remove_master_on<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &Arc<DesktopVault>,
@@ -5885,9 +5886,27 @@ async fn remove_master_on<R: ExecutorRpc>(
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    let did = match identity_of(executor).await {
-        Ok(did) => did,
-        Err(screen) => return answer(reply, Ok(screen)),
+    let status = match executor.status().await {
+        Ok(status) => status,
+        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+    };
+    // The removal acknowledges a master key waiting in the inbox and may change the record, and
+    // the client forgets the kept key only after those writes: no store, no step.
+    if let Some(message) = store_block(&status) {
+        return answer(
+            reply,
+            Ok(Screen::Failed {
+                message: message.into(),
+            }),
+        );
+    }
+    let Some(did) = status.did else {
+        return answer(
+            reply,
+            Ok(Screen::Failed {
+                message: "This computer isn't linked yet.".into(),
+            }),
+        );
     };
     let Some(scid) = ad4m_identity_core::scid_of(&did) else {
         return answer(reply, Ok(failed(&ClientError::Vault(VaultError::NotFound))));
@@ -7617,6 +7636,29 @@ mod tests {
             }
         );
         assert!(writes_to_store(executor.rpc()).is_empty());
+    }
+
+    /// Removing the master key writes the record and acknowledges the inbox before it forgets the
+    /// kept key: nothing is sent to a store that is out of date, and the key stays.
+    #[tokio::test]
+    async fn removing_the_master_key_is_refused_by_an_outdated_store() {
+        let (events, _) = crate::keylog::tests::log_with_d2(true);
+        let scid = events[0].scid.clone();
+        let executor = executor_of(&events);
+        *executor.rpc().rpc().store.borrow_mut() = outdated_store();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        keep_master(&vault, &scid, 0);
+        let (address, mut rx, mut reply, window, first) = opened();
+        drop(window);
+        remove_master_on(&executor, &vault, &address, &mut rx, &mut reply).await;
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            Screen::Failed {
+                message: OUTDATED_STORE.into()
+            }
+        );
+        assert!(vault.holds(&scid).unwrap());
+        assert!(writes_to_store(executor.rpc().rpc()).is_empty());
     }
 
     /// Taking the master key writes the record and acknowledges the message, and repairing the

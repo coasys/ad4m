@@ -261,7 +261,9 @@ pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
                     reason: rpc_sentence(&e),
                 }
             } else if e.code == 410 {
-                ended(e.message)
+                PhoneKeyError::Ended {
+                    reason: rpc_sentence(&e),
+                }
             } else {
                 PhoneKeyError::Refused {
                     reason: rpc_sentence(&e),
@@ -1028,6 +1030,7 @@ mod tests {
             ),
             (403, "forbidden: \"signer\""),
             (409, "conflict: the store's head is seq 3 (h)"),
+            (410, "gone: the offer is expired"),
             (429, "rate-limited: Ip, retry after 30 s"),
             (502, "bad-head-signature: the store's head is not signed"),
             (503, "unavailable: the store did not answer"),
@@ -1037,7 +1040,9 @@ mod tests {
                 message: message.into(),
             };
             let shown = match phone_error(ClientError::Rpc(e.clone())) {
-                PhoneKeyError::Refused { reason } | PhoneKeyError::Unavailable { reason } => reason,
+                PhoneKeyError::Refused { reason }
+                | PhoneKeyError::Unavailable { reason }
+                | PhoneKeyError::Ended { reason } => reason,
                 other => panic!("{code}: {other:?}"),
             };
             assert_eq!(shown, rpc_sentence(&e));

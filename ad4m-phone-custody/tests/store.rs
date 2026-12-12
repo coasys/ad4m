@@ -2989,9 +2989,13 @@ fn a_restore_waiting_to_enrol_again_does_not_hold_the_publish_gate() {
             name: Some("Pixel".into()),
         })
         .unwrap();
+    // The rotation and the revoke stand: the screen never denies them.
+    let PhoneScreen::RestoreNotLinked { reason, .. } = &stopped else {
+        panic!("expected the restore not linked, got {stopped:?}");
+    };
     assert!(
-        matches!(stopped, PhoneScreen::RestoreNotLinked { .. }),
-        "{stopped:?}"
+        !reason.contains("Nothing") && !reason.is_empty(),
+        "{reason}"
     );
     assert!(!steps.ended(), "the flow waits for the next try");
 
