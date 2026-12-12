@@ -4040,7 +4040,10 @@ mod tests {
             .call_join(join("did:a", "device-0", "k0"), held())
             .await
             .unwrap();
-        let second_key = second.room_key.clone().expect("a join names its room's key");
+        let second_key = second
+            .room_key
+            .clone()
+            .expect("a join names its room's key");
         for device in 1..crate::sfu::room::MAX_DEVICES_PER_DID {
             svc.call_join(
                 with_key(
