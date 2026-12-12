@@ -157,6 +157,23 @@ pub(crate) struct Placements {
 }
 
 impl Placements {
+    /// Whether a session is placed on `service` in `room`, or a join or
+    /// resume of `room` on `service` is in flight.
+    pub(crate) fn holds_room(&self, service: &str, room: &SfuRoomRef) -> bool {
+        self.sessions
+            .iter()
+            .any(|(session, placed)| placed.service == service && session.room == *room)
+            || self
+                .pending
+                .keys()
+                .any(|claim| claim.service == service && claim.room == *room)
+    }
+
+    /// [`SfuSessions::unplace`] for a caller that holds the state.
+    pub(crate) fn unplace(&mut self, service: &str, session: &SfuSessionRef) {
+        self.end(service, session, Ending::Left);
+    }
+
     /// `session` of `service` ended: forget its place, and record the end for
     /// the joins and resumes in flight that may name it.
     fn end(&mut self, service: &str, session: &SfuSessionRef, ending: Ending) {
@@ -611,23 +628,6 @@ impl SfuSessions {
         self.lock().departing.remove(&key);
     }
 
-    /// Whether a session other than `except` is placed on `service` in
-    /// `room`, or a join or resume of `room` on `service` is in flight.
-    pub(crate) fn holds_room(
-        &self,
-        service: &str,
-        room: &SfuRoomRef,
-        except: &SfuSessionRef,
-    ) -> bool {
-        let state = self.lock();
-        state.sessions.iter().any(|(session, placed)| {
-            placed.service == service && session.room == *room && session != except
-        }) || state
-            .pending
-            .keys()
-            .any(|claim| claim.service == service && claim.room == *room)
-    }
-
     pub(crate) fn is_departing(&self, service: &str, session: &SfuSessionRef) -> bool {
         let key = (service.to_string(), session.clone());
         self.lock().departing.contains_key(&key)
@@ -692,7 +692,7 @@ impl SfuSessions {
 
     /// `session` of `service` ended.
     pub(crate) fn unplace(&self, service: &str, session: &SfuSessionRef) {
-        self.lock().end(service, session, Ending::Left);
+        self.lock().unplace(service, session);
     }
 
     /// What `event` of `service` says about the life of sessions, for a service

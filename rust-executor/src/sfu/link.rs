@@ -410,11 +410,6 @@ impl Rosters {
         }
     }
 
-    /// Drop every cached roster of `room`.
-    fn forget(&mut self, room: &SfuRoomRef) {
-        self.rooms.retain(|(cached, _), _| cached != room);
-    }
-
     /// The roster of `session`'s room without it, newer than every roster
     /// carried, for its agent. `None` when no carried roster lists it.
     fn without(&mut self, session: &SfuSessionRef) -> Option<SfuEvent> {
@@ -547,7 +542,9 @@ impl SfuLink {
         if !matches!(result, Err(SfuError::Timeout(_))) {
             self.sessions.departed(&self.service, &session);
         }
-        self.forget_rosters(&session);
+        // The roster that the leave caused came before the reply, and ended
+        // the session's place.
+        self.prune();
         result
     }
 
@@ -698,9 +695,19 @@ impl SfuLink {
                     }
                     SfuEvent::Renegotiation(_) | SfuEvent::SessionReplaced(_) => {}
                 }
+                // A roster that leaves a session out and a replacement notice
+                // end the session's place, which can leave a room's rosters
+                // with no session here.
+                let ends = matches!(
+                    event,
+                    SfuEvent::Roster { .. } | SfuEvent::SessionReplaced(_)
+                );
                 // The origin drops the event of a stream that was retired
                 // after the reader took it.
                 open.origin.publish(&self.sessions, &self.service, event);
+                if ends {
+                    self.prune();
+                }
             }
             FromService::Started { .. } => {
                 warn!("SFU: the service {} started again; ignored", self.service)
@@ -906,32 +913,40 @@ impl SfuLink {
             "SFU: session {} is no longer on the SFU service {}",
             session.participant_id, self.service
         );
-        self.sessions.unplace(&self.service, session);
-        let roster = self
-            .rosters
-            .lock()
-            .expect("rosters poisoned")
-            .without(session);
+        // One step, so no prune between the end and the roster drops the
+        // roster that the notice needs.
+        let roster = {
+            let mut state = self.sessions.lock();
+            state.unplace(&self.service, session);
+            let roster = self
+                .rosters
+                .lock()
+                .expect("rosters poisoned")
+                .without(session);
+            self.prune_locked(&state);
+            roster
+        };
         if let Some(roster) = roster {
             (self.events)(roster);
         }
-        self.forget_rosters(session);
     }
 
-    /// Drop the cached rosters of `session`'s room when this executor has no
-    /// other session there and no join in flight: no later roster of that
-    /// room may reach this link to clear them. The service has sent the
-    /// roster that its leave caused before it answered the leave.
-    fn forget_rosters(&self, session: &SfuSessionRef) {
-        if !self
-            .sessions
-            .holds_room(&self.service, &session.room, session)
-        {
-            self.rosters
-                .lock()
-                .expect("rosters poisoned")
-                .forget(&session.room);
-        }
+    /// Drop the cached rosters of each room where this executor has no
+    /// session on this service and no join or resume in flight: no later
+    /// roster of that room may reach this link to clear them.
+    fn prune(&self) {
+        self.prune_locked(&self.sessions.lock());
+    }
+
+    /// [`Self::prune`] under the sessions' state, the lock under which every
+    /// roster is noted: a join that begins meanwhile either holds its room
+    /// at the check or notes its roster after the drop.
+    fn prune_locked(&self, state: &Placements) {
+        self.rosters
+            .lock()
+            .expect("rosters poisoned")
+            .rooms
+            .retain(|(room, _), _| state.holds_room(&self.service, room));
     }
 
     /// Close the stream and open no other. The child of a process stops when
@@ -1113,12 +1128,79 @@ mod tests {
             "carol is still here"
         );
 
+        // A join in flight in the room keeps its rosters: the roster it
+        // brings is noted under the same lock as the check and the drop.
         sessions.unplace("ws://service", &alice);
         sessions.unplace("ws://service", &carol);
-        link.leave(carol, None).await.unwrap();
+        let joining = sessions.pend_join("ws://service", &carol.room, "did:dave");
+        link.leave(carol.clone(), None).await.unwrap();
+        assert_eq!(
+            link.rosters.lock().unwrap().rooms.len(),
+            1,
+            "a join is in flight there"
+        );
+
+        drop(joining);
+        link.prune();
         assert!(
             link.rosters.lock().unwrap().rooms.is_empty(),
             "the roster of a room with no local session stayed"
+        );
+    }
+
+    /// A replacement notice that ends the last session here drops the room's
+    /// rosters, and a lost session's agent still gets the roster without it
+    /// before its room's rosters go.
+    #[tokio::test]
+    async fn the_end_of_the_last_session_here_by_replacement_or_loss_drops_its_rosters() {
+        let (sink, mut events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let link = answering_link(sink, sessions.clone());
+        let stream = link.start_stream().await.unwrap();
+
+        let alice = leak_session("alice");
+        sessions.place(alice.clone(), "ws://service", "i1", None);
+        link.rosters
+            .lock()
+            .unwrap()
+            .note(&cached_roster(&alice, &["alice", "bob"]));
+        let replaced = FromService::Event {
+            event: SfuEvent::SessionReplaced(crate::sfu::types::SfuSessionReplaced {
+                target_did: alice.agent_did.clone(),
+                neighbourhood_url: alice.room.neighbourhood_url.clone(),
+                room_name: alice.room.room_name.clone(),
+                participant_id: alice.participant_id.clone(),
+            }),
+        };
+        link.receive(&stream, replaced);
+        assert!(sessions.service_of(&alice).is_none(), "the notice ended it");
+        assert!(
+            link.rosters.lock().unwrap().rooms.is_empty(),
+            "a replacement left the rosters of a room with no session here"
+        );
+        while events.try_recv().is_ok() {}
+
+        let carol = leak_session("carol");
+        sessions.place(carol.clone(), "ws://service", "i1", None);
+        link.rosters
+            .lock()
+            .unwrap()
+            .note(&cached_roster(&carol, &["carol", "bob"]));
+        link.lose(&carol);
+        match events.try_recv() {
+            Ok(SfuEvent::Roster { roster, .. }) => {
+                let ids: Vec<_> = roster
+                    .participants
+                    .iter()
+                    .map(|p| p.participant_id.as_str())
+                    .collect();
+                assert_eq!(ids, ["bob"], "the roster without the lost session");
+            }
+            other => panic!("the lost session's agent got no roster: {other:?}"),
+        }
+        assert!(
+            link.rosters.lock().unwrap().rooms.is_empty(),
+            "a loss left the rosters of a room with no session here"
         );
     }
 
