@@ -797,6 +797,13 @@ async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
     Ok(Value::String(key))
 }
 
+/// Destructive Unyt-only reset; never resets the AD4M agent.
+async fn unyt_reset(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let key = crate::unyt_service::reset().await.map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
 /// Takes the hosting index's provision (`request-membrane-proof` answer), authenticates it,
 /// stores config and proof as one value, and installs or re-installs the alliance DNA with it.
 async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -823,7 +830,13 @@ async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 /// Network seed, DNA hash, peers and own ledger of the Unyt alliance cell.
 async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let settings = crate::db_backend::db_backend();
-    let setting = |k: &str| settings.get_setting(k).ok().flatten();
+    let setting = |k: &str| {
+        settings
+            .get_setting(k)
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+    };
     let provision = crate::unyt_join::stored_provision();
     let config = crate::unyt_service::joining_config();
     let cell = crate::unyt_service::live_alliance_cell().await;
@@ -1136,6 +1149,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // A1: moving funds and removing the wallet cell stay on this machine, and need the admin
     // credential (the handlers refuse the tokenless operator).
     map.method::<UnytJoinParams, crate::unyt_join::UnytJoinResult>("runtime.unytJoin", unyt_join)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, String>("runtime.unytReset", unyt_reset)
         .long()
         .local_only()
         .guard(Guard::Operator);

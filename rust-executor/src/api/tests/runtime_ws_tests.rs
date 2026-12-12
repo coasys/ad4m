@@ -108,6 +108,7 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
             "runtime.importData",
             json!({ "type": "perspective", "filePath": "/nonexistent/export.json", "perspectiveUuid": "p1" }),
         ),
+        ("runtime.unytReset", json!({})),
         ("runtime.unytAgentKey", json!({})),
         (
             "runtime.unytSendHot",
@@ -134,6 +135,7 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
 async fn unyt_wallet_methods_answer_409_without_a_conductor() {
     let running = crate::holochain_service::interface::take_holochain_service().await;
     for (method, params) in [
+        ("runtime.unytReset", json!({})),
         ("runtime.unytAgentKey", json!({})),
         ("runtime.unytWalletBalance", json!({})),
         ("runtime.unytWalletHistory", json!({})),
@@ -212,6 +214,7 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
                 "runtime.unytSendHot",
                 json!({ "recipient": recipient, "amount": "1" }),
             ),
+            ("runtime.unytReset", json!({})),
             ("runtime.unytReinstallDna", json!({})),
             ("runtime.unytJoin", json!({ "provision": {} })),
             // A second install path: same guard as the join (review P2-5).

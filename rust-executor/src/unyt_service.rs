@@ -356,10 +356,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
     // (DB has version marker) — if so, the app may be in a disabled/broken state.
     // Try to enable it rather than reinstalling, to preserve the source chain
     // (which holds transaction history and balances).
-    let previously_installed = crate::db_backend::db_backend()
-        .get_setting("unyt_dna_version")
-        .unwrap_or(None)
-        .is_some();
+    let previously_installed = non_empty_setting("unyt_dna_version").is_some();
 
     if previously_installed {
         info!("Unyt DNA was previously installed but not found by conductor — attempting to enable existing app");
@@ -622,9 +619,7 @@ pub async fn apply_joining_network_config(expected_dna: &str) -> Result<(), AnyE
 
 /// Get installed vs bundled version info.
 pub fn version_info() -> (Option<String>, String) {
-    let installed = crate::db_backend::db_backend()
-        .get_setting("unyt_dna_version")
-        .unwrap_or(None);
+    let installed = non_empty_setting("unyt_dna_version");
     (installed, ALLIANCE_DNA_VERSION.to_string())
 }
 
@@ -654,6 +649,7 @@ pub fn get_membrane_proof() -> Option<String> {
     crate::db_backend::db_backend()
         .get_setting("unyt_membrane_proof")
         .unwrap_or(None)
+        .filter(|proof| !proof.is_empty())
 }
 
 /// Pre-generate a Holochain agent key for the Unyt DNA and store it.
@@ -676,6 +672,53 @@ pub async fn get_or_create_agent_key() -> Result<String, AnyError> {
             Ok(agent_key.to_string())
         },
     )
+    .await
+}
+
+/// Only Unyt settings are reset; the AD4M identity, operator and application DB rows stay.
+const RESET_SETTINGS: &[&str] = &[
+    crate::unyt_join::PROVISION_SETTING,
+    "unyt_membrane_proof",
+    AUTH_MATERIAL_KEY,
+    AUTH_APPLIED_KEY,
+    "unyt_dna_hash",
+    "unyt_dna_version",
+];
+
+fn reset_settings_with(
+    set: impl Fn(&str, &str) -> Result<(), AnyError>,
+    key: &str,
+) -> Result<(), AnyError> {
+    for setting in RESET_SETTINGS {
+        set(setting, "")?;
+    }
+    set("unyt_agent_key", key)
+}
+
+/// Remove only the alliance app before renewing its independent lair signing key.
+/// Hold the same join/install/key locks as normal installation. Without a saved proof,
+/// startup cannot reinstall the old wallet or backfill its old key over the new key.
+/// The service owns the operation so disconnecting the CLI cannot interrupt it.
+pub async fn reset() -> Result<String, AnyError> {
+    service_owned(async {
+        let _join = crate::unyt_join::JOIN_LOCK.lock().await;
+        let mut installed = INSTALL_ONCE.lock().await;
+        let _key = AGENT_KEY_INIT_LOCK.lock().await;
+        let hc = running_holochain_service().await?;
+        // Generate first: a lair failure must not destroy the wallet.
+        let key = hc.new_sign_keypair_random().await?.to_string();
+        if hc.get_app_info(UNYT_APP_ID.to_string()).await?.is_some() {
+            hc.remove_app(UNYT_APP_ID.to_string()).await?;
+        }
+        *installed = false;
+        *ALLIANCE_DNA_HASH.write().await = None;
+        reset_settings_with(
+            |name, value| crate::db_backend::db_backend().set_setting(name, value),
+            &key,
+        )?;
+        clear_install_error();
+        Ok(key)
+    })
     .await
 }
 
@@ -718,6 +761,48 @@ mod agent_key_init_tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn reset_changes_only_unyt_settings_and_renews_its_key() {
+        use std::collections::HashMap;
+        let keep = [
+            "agent",
+            "operator",
+            "perspectives",
+            "database",
+            "host_rates",
+        ];
+        let settings = StdMutex::new(HashMap::<String, String>::new());
+        for name in keep
+            .into_iter()
+            .chain(RESET_SETTINGS.iter().copied())
+            .chain(["unyt_agent_key"])
+        {
+            settings.lock().unwrap().insert(name.into(), "old".into());
+        }
+        reset_settings_with(
+            |name, value| {
+                settings.lock().unwrap().insert(name.into(), value.into());
+                Ok(())
+            },
+            "fresh independent lair key",
+        )
+        .unwrap();
+        let settings = settings.lock().unwrap();
+        for name in keep {
+            assert_eq!(settings[name], "old");
+        }
+        for name in RESET_SETTINGS {
+            assert_eq!(settings[*name], "");
+        }
+        assert_eq!(settings["unyt_agent_key"], "fresh independent lair key");
+        // Reset removes the wallet immediately: the next join is a fresh install,
+        // including a provision for the SAME DNA (no --replace needed).
+        assert_eq!(
+            crate::unyt_join::plan_install(false, None, "same-dna", false).unwrap(),
+            crate::unyt_join::InstallPlan::Install
+        );
+    }
 
     /// Lal P2 (#2075): N concurrent first calls on a fresh store return one key, and
     /// exactly one key is generated and persisted.
@@ -3422,6 +3507,114 @@ mod tests {
         let was_installed = std::mem::replace(&mut *INSTALL_ONCE.lock().await, true);
         crate::holochain_service::interface::set_holochain_service(service).await;
         (receiver, running, was_installed)
+    }
+
+    #[tokio::test]
+    async fn reset_removes_only_the_wallet_and_keeps_ad4m_state() {
+        use holochain::conductor::api::AppInfo;
+        use holochain::prelude::{AgentPubKey, AppManifest, AppManifestV0Builder, AppStatus};
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        // Missing wallet, installed wallet, key-generation failure, removal failure.
+        for scenario in 0..4 {
+            let db = crate::db_backend::db_backend();
+            for name in RESET_SETTINGS.iter().copied().chain(["unyt_agent_key"]) {
+                db.set_setting(name, "old").unwrap();
+            }
+            for name in ["agent", "operator", "perspectives", "host_rates"] {
+                db.set_setting(name, "kept").unwrap();
+            }
+            let routed_before = ALLIANCE_DNA_HASH.write().await.replace("old-wallet".into());
+            let (mut receiver, running, was_installed) = install_mock_conductor().await;
+            let new_key = AgentPubKey::from_raw_32(vec![42; 32]);
+            let expected_key = new_key.to_string();
+            let actor = tokio::spawn(async move {
+                let mut removed = Vec::new();
+                while let Some(envelope) = receiver.recv().await {
+                    match envelope.request {
+                        HolochainServiceRequest::NewSignKeypair(response) => {
+                            let result = if scenario == 2 {
+                                Err(anyhow!("lair unavailable"))
+                            } else {
+                                Ok(new_key.clone())
+                            };
+                            let _ = response.send(HolochainServiceResponse::NewSignKeypair(result));
+                        }
+                        HolochainServiceRequest::GetAppInfo(app_id, response) => {
+                            assert_eq!(app_id, UNYT_APP_ID);
+                            let info = (scenario != 0).then(|| AppInfo {
+                                installed_app_id: app_id.clone(),
+                                cell_info: Default::default(),
+                                status: AppStatus::Enabled,
+                                agent_pub_key: AgentPubKey::from_raw_32(vec![1; 32]),
+                                manifest: AppManifest::V0(
+                                    AppManifestV0Builder::default()
+                                        .name(app_id)
+                                        .description(None)
+                                        .roles(vec![])
+                                        .build()
+                                        .unwrap(),
+                                ),
+                                installed_at: holochain_timestamp::Timestamp::ZERO,
+                            });
+                            let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(info)));
+                        }
+                        HolochainServiceRequest::RemoveApp(app_id, response) => {
+                            removed.push(app_id);
+                            let result = if scenario == 3 {
+                                Err(anyhow!("uninstall failed"))
+                            } else {
+                                Ok(())
+                            };
+                            let _ = response.send(HolochainServiceResponse::RemoveApp(result));
+                        }
+                        request => panic!("unexpected reset request {}", request.name()),
+                    }
+                }
+                removed
+            });
+            let result = reset().await;
+            let still_installed = *INSTALL_ONCE.lock().await;
+            let routed_after = ALLIANCE_DNA_HASH.read().await.clone();
+            *ALLIANCE_DNA_HASH.write().await = routed_before;
+            restore_conductor(running, was_installed).await;
+            let removed = actor.await.unwrap();
+            assert_eq!(
+                removed,
+                if scenario == 1 || scenario == 3 {
+                    vec![UNYT_APP_ID]
+                } else {
+                    vec![]
+                }
+            );
+            for name in ["agent", "operator", "perspectives", "host_rates"] {
+                assert_eq!(db.get_setting(name).unwrap().as_deref(), Some("kept"));
+            }
+            if scenario >= 2 {
+                assert!(result.is_err());
+                assert!(still_installed);
+                assert_eq!(
+                    db.get_setting("unyt_agent_key").unwrap().as_deref(),
+                    Some("old")
+                );
+                assert_eq!(get_membrane_proof().as_deref(), Some("old"));
+            } else {
+                assert_eq!(result.unwrap(), expected_key);
+                assert!(!still_installed);
+                assert_eq!(routed_after, None);
+                assert_eq!(get_membrane_proof(), None);
+                assert_eq!(crate::unyt_join::stored_provision(), None);
+                assert_eq!(version_info().0, None);
+                assert_eq!(
+                    db.get_setting("unyt_agent_key").unwrap().as_deref(),
+                    Some(expected_key.as_str())
+                );
+                for name in RESET_SETTINGS {
+                    assert_eq!(db.get_setting(name).unwrap().as_deref(), Some(""));
+                }
+            }
+        }
     }
 
     /// Puts the real conductor back after a mock-conductor test.

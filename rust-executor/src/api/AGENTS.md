@@ -425,6 +425,7 @@ the guard checked:
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
 | `runtime.unytJoin` | `Operator`, local only |
+| `runtime.unytReset` | `Operator` with admin credential, local only; removes only the alliance wallet and renews its Unyt key |
 | `runtime.unytReinstallDna` | `Operator`, local only |
 | `runtime.unytSendHot` | `Operator`, local only |
 | `runtime.unytStatus` | `Operator` |
