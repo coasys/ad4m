@@ -84,7 +84,7 @@ lazy_static! {
 }
 
 #[cfg(test)]
-type RoutingCacheWriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+pub(crate) type RoutingCacheWriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -93,6 +93,9 @@ tokio::task_local! {
     /// change at exactly that point. Set per task, so only the task under test
     /// runs it.
     static BEFORE_ROUTING_CACHE_WRITE: RoutingCacheWriteHook;
+    /// Test seam: owner removal runs immediately after this point in the same
+    /// serialized handle update, so a competing remove/re-add order is provable.
+    pub(crate) static BEFORE_OVERLAY_RECONCILE: RoutingCacheWriteHook;
 }
 
 /// Test seam: [`sweep_link_metadata`] fails for the perspectives named here,
@@ -483,6 +486,12 @@ pub async fn update_perspective_with(
                     persisted.clone(),
                 );
             }
+            // Reconcile before releasing the handle writer. A later update that
+            // re-adds an owner can then never be followed by this update's stale
+            // owner list deleting the re-added owner's live overlay.
+            #[cfg(test)]
+            let _ = BEFORE_OVERLAY_RECONCILE.try_with(|hook| hook());
+            instance.reconcile_overlay_owners(persisted);
             Ok::<_, String>(persisted.clone())
         })
         .await;
@@ -492,7 +501,6 @@ pub async fn update_perspective_with(
         instance.link_language_changed();
     }
     let handle = result?;
-    instance.reconcile_overlay_owners(&handle);
 
     publish_list_event(
         Topic::PerspectiveUpdated,

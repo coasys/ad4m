@@ -782,6 +782,10 @@ pub struct PerspectiveInstance {
     /// Overlay changes accumulated per owner. Base changes stay in
     /// `changed_predicates`; a subscription reads base plus only its own entry.
     overlay_changed_predicates: Arc<Mutex<HashMap<String, ChangedPredicates>>>,
+    /// Serializes an overlay write's finalization, a rekey's store/change move,
+    /// and a subscription pass's drain/evaluation. Unlike `persist_lock`, this
+    /// async mutex is deliberately held across model/SPARQL re-evaluations.
+    overlay_revision_lock: Arc<Mutex<()>>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
     /// [`Self::commit_batch_if`] from checking what it expects through its write, so no other
     /// write lands in between; and by `queue_still_shared` from its store check through its
@@ -816,6 +820,9 @@ pub struct PerspectiveInstance {
     /// Resource counters of this perspective (`GET /metrics`). They go with the instance:
     /// a removed perspective leaves the output.
     pub metrics: Arc<crate::metrics::PerspectiveCounters>,
+    /// Only a scoped view: its own overlay's counters, added to the base counters
+    /// by `perspective.status`. Base and other-owner activity never enters them.
+    pub(crate) overlay_metrics: Option<Arc<crate::metrics::PerspectiveCounters>>,
     /// The last sync, commit and inbound diff (`perspective.status`). A std mutex: held
     /// for a field write, never across an await.
     status_records: Arc<std::sync::Mutex<status::StatusRecords>>,
@@ -976,6 +983,7 @@ impl PerspectiveInstance {
             ),
             overlays,
             overlay_changed_predicates: Arc::new(Mutex::new(HashMap::new())),
+            overlay_revision_lock: Arc::new(Mutex::new(())),
             persist_lock: Arc::new(std::sync::Mutex::new(())),
             shape_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             receipt_verdict_memo: Arc::new(Default::default()),
@@ -983,6 +991,7 @@ impl PerspectiveInstance {
             flow_pass_queue: Arc::new(std::sync::Mutex::new(Default::default())),
             flow_pass_lock: Arc::new(Mutex::new(())),
             metrics: Arc::new(Default::default()),
+            overlay_metrics: None,
             status_records: Arc::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             language_storage: Arc::new(Default::default()),
@@ -6746,8 +6755,24 @@ impl PerspectiveInstance {
         changed_predicates: ChangedPredicates,
         overlay_changes: HashMap<String, ChangedPredicates>,
     ) {
-        // First, so the queries collected below carry the new class lists.
-        let reresolved = self.refresh_abstract_subscriptions().await;
+        // Re-resolve in each reader's store before collecting the queries below:
+        // an overlay can supply an abstract class, view or containment edge that
+        // the base cannot. Base-only readers still share the evaluations below.
+        let subscriber_scopes = {
+            let queries = self.subscribed_queries.lock().await;
+            queries
+                .values()
+                .map(|query| query.subscriber.clone())
+                .collect::<HashSet<_>>()
+        };
+        let mut reresolved = HashSet::new();
+        for subscriber in subscriber_scopes {
+            reresolved.extend(
+                self.scoped_view(subscriber.as_deref())
+                    .refresh_abstract_subscriptions(subscriber.as_deref())
+                    .await,
+            );
+        }
 
         // SPARQL subscriptions' re-checks, run on the re-check slots here, and
         // the model subscriptions', whose runs take a slot themselves.
@@ -6787,11 +6812,14 @@ impl PerspectiveInstance {
 
         // Create futures for each query check
         for (id, query_string, sub_predicates, model_params, subscriber) in queries {
+            let scoped = self.scoped_view(subscriber.as_deref());
             let changed_predicates = merge_changed_predicates(
                 &changed_predicates,
-                subscriber.as_ref().and_then(|did| overlay_changes.get(did)),
+                scoped
+                    .sparql_store
+                    .overlay_owner()
+                    .and_then(|did| overlay_changes.get(did)),
             );
-            let scoped = self.scoped_view(subscriber.as_deref());
             if reresolved.contains(&id) {
                 // A subscription over an abstract class resolved again this
                 // pass: what it reads moved, so it runs whatever was written.

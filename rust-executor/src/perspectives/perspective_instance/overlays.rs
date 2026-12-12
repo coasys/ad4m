@@ -23,6 +23,9 @@ use std::sync::{Arc, RwLock};
 #[derive(Clone, Default)]
 pub(super) struct OverlayStores {
     stores: Arc<RwLock<HashMap<String, Arc<SparqlStore>>>>,
+    /// Runtime counters stay per owner too: a scoped status never includes
+    /// another owner's writes, while executor metrics can sum the whole map.
+    metrics: Arc<RwLock<HashMap<String, Arc<crate::metrics::PerspectiveCounters>>>>,
 }
 
 fn owner_digest(owner_did: &str) -> String {
@@ -110,6 +113,16 @@ impl OverlayStores {
     /// overlay registry yet; a store a record cannot open is fatal, like the
     /// base store, so the record cannot silently expose base-only reads.
     pub(super) fn load(perspective_uuid: &str) -> Self {
+        if let Some(data_path) = crate::perspectives::get_app_data_path() {
+            let perspectives_dir = PathBuf::from(data_path).join("perspectives");
+            crate::perspective_snapshot::restore_overlay_records(
+                &perspectives_dir,
+                perspective_uuid,
+            )
+            .unwrap_or_else(|error| {
+                panic!("Failed to restore the overlay registry of {perspective_uuid}: {error}")
+            });
+        }
         let records = crate::db_backend::db_backend()
             .get_perspective_overlays(perspective_uuid)
             .unwrap_or_else(|error| {
@@ -130,14 +143,71 @@ impl OverlayStores {
                     });
                 (record.owner_did, Arc::new(store))
             })
+            .collect::<HashMap<_, _>>();
+        let metrics = stores
+            .keys()
+            .map(|owner| (owner.clone(), Arc::new(Default::default())))
             .collect();
         Self {
             stores: Arc::new(RwLock::new(stores)),
+            metrics: Arc::new(RwLock::new(metrics)),
         }
     }
 
     fn get(&self, owner_did: &str) -> Option<Arc<SparqlStore>> {
         self.stores.read().unwrap().get(owner_did).cloned()
+    }
+
+    fn get_with_metrics(
+        &self,
+        owner_did: &str,
+    ) -> Option<(Arc<SparqlStore>, Arc<crate::metrics::PerspectiveCounters>)> {
+        let stores = self.stores.read().unwrap();
+        let store = stores.get(owner_did)?.clone();
+        // Removal takes the registry lock before the counters lock, so holding
+        // the read side here keeps the pair present together.
+        let metrics = self.metrics.read().unwrap().get(owner_did)?.clone();
+        Some((store, metrics))
+    }
+
+    fn write_metrics(&self, owner_did: &str) -> Arc<crate::metrics::PerspectiveCounters> {
+        self.metrics
+            .read()
+            .unwrap()
+            .get(owner_did)
+            .cloned()
+            .expect("every open overlay has its own counters")
+    }
+
+    fn link_write_totals(&self) -> (u64, u64) {
+        self.metrics
+            .read()
+            .unwrap()
+            .values()
+            .fold((0, 0), |(added, removed), counters| {
+                (
+                    added + counters.links_added.load(Ordering::Relaxed),
+                    removed + counters.links_removed.load(Ordering::Relaxed),
+                )
+            })
+    }
+
+    /// Revalidate a store chosen before signer I/O under the persistence lock.
+    /// A rekey or owner departure in between must not write the detached store.
+    fn current_for_write(
+        &self,
+        owner_did: &str,
+        prepared: &Arc<SparqlStore>,
+    ) -> Result<Arc<SparqlStore>, AnyError> {
+        let current = self.get(owner_did).ok_or_else(|| {
+            anyhow!("Overlay of {owner_did} was removed while the write was prepared")
+        })?;
+        if !Arc::ptr_eq(&current, prepared) {
+            return Err(anyhow!(
+                "Overlay of {owner_did} moved while the write was prepared; retry as its current owner"
+            ));
+        }
+        Ok(current)
     }
 
     fn ensure(
@@ -178,6 +248,11 @@ impl OverlayStores {
             perspective_uuid: perspective_uuid.to_string(),
             owner_did: owner_did.to_string(),
         })?;
+        self.metrics
+            .write()
+            .map_err(|_| anyhow!("Overlay counters lock poisoned"))?
+            .entry(owner_did.to_string())
+            .or_default();
         stores.insert(owner_did.to_string(), store.clone());
         Ok(store)
     }
@@ -192,6 +267,10 @@ impl OverlayStores {
             .write()
             .map_err(|_| anyhow!("Overlay registry lock poisoned"))?;
         drop(stores.remove(owner_did));
+        self.metrics
+            .write()
+            .map_err(|_| anyhow!("Overlay counters lock poisoned"))?
+            .remove(owner_did);
         crate::db_backend::db_backend().remove_perspective_overlay(perspective_uuid, owner_did)?;
         if let Some(path) = owner_path(perspective_uuid, owner_did) {
             if path.exists() {
@@ -285,6 +364,13 @@ impl OverlayStores {
             new_owner_did,
         )?;
         drop(stores.remove(old_owner_did));
+        let mut all_metrics = self
+            .metrics
+            .write()
+            .map_err(|_| anyhow!("Overlay counters lock poisoned"))?;
+        let metrics = all_metrics.remove(old_owner_did).unwrap_or_default();
+        all_metrics.insert(new_owner_did.to_string(), metrics);
+        drop(all_metrics);
         stores.insert(new_owner_did.to_string(), new_store);
         drop(old_store);
 
@@ -307,11 +393,9 @@ impl OverlayStores {
         Ok(())
     }
 
-    fn checkpoint_stores(&self, base_uuid: &str) -> Vec<(String, Arc<SparqlStore>)> {
-        let mut stores: Vec<_> = self
-            .stores
-            .read()
-            .unwrap()
+    fn checkpoint_stores(&self, base_uuid: &str) -> (Vec<(String, Arc<SparqlStore>)>, Vec<String>) {
+        let stores = self.stores.read().unwrap();
+        let mut checkpoints: Vec<_> = stores
             .iter()
             .map(|(owner, store)| {
                 (
@@ -320,8 +404,10 @@ impl OverlayStores {
                 )
             })
             .collect();
-        stores.sort_by(|(left, _), (right, _)| left.cmp(right));
-        stores
+        checkpoints.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let mut owners = stores.keys().cloned().collect::<Vec<_>>();
+        owners.sort();
+        (checkpoints, owners)
     }
 
     fn owners(&self) -> Vec<String> {
@@ -330,6 +416,7 @@ impl OverlayStores {
 
     fn clear(&self) {
         self.stores.write().unwrap().clear();
+        self.metrics.write().unwrap().clear();
     }
 }
 
@@ -349,11 +436,12 @@ impl PerspectiveInstance {
 
     /// Re-key this owner's independent store before changing the perspective
     /// handle, so reconciliation cannot mistake the retired owner for removal.
-    pub(crate) fn move_overlay_owner(
+    pub(crate) async fn move_overlay_owner(
         &self,
         old_owner_did: &str,
         new_owner_did: &str,
     ) -> Result<(), AnyError> {
+        let _revision = self.overlay_revision_lock.lock().await;
         if self.is_teardown.load(Ordering::Acquire) {
             return Err(anyhow!(
                 "Perspective {} is being removed; cannot move an overlay",
@@ -368,7 +456,21 @@ impl PerspectiveInstance {
             .lock()
             .map_err(|_| anyhow!("Perspective persist lock poisoned"))?;
         self.overlays
-            .move_owner(&self.uuid, old_owner_did, new_owner_did)
+            .move_owner(&self.uuid, old_owner_did, new_owner_did)?;
+        drop(_persist);
+
+        // A diff written just before the checkpoint still owes its subscriber
+        // update after the owner move. Carry it to the DID whose scoped view
+        // now includes that store, merging with any destination changes.
+        let mut pending = self.overlay_changed_predicates.lock().await;
+        if let Some(old) = pending.remove(old_owner_did) {
+            let changes = match pending.remove(new_owner_did) {
+                Some(new) => super::merge_changed_predicates(&new, Some(&old)),
+                None => old,
+            };
+            pending.insert(new_owner_did.to_string(), changes);
+        }
+        Ok(())
     }
 
     /// The base store plus `owner`'s overlay, or base alone when none exists.
@@ -380,11 +482,12 @@ impl PerspectiveInstance {
         else {
             return self.clone();
         };
-        let Some(overlay) = self.overlays.get(&owner_did) else {
+        let Some((overlay, overlay_metrics)) = self.overlays.get_with_metrics(&owner_did) else {
             return self.clone();
         };
         let mut scoped = self.clone();
         scoped.sparql_store = Arc::new(self.sparql_store.with_overlay(overlay, &owner_did));
+        scoped.overlay_metrics = Some(overlay_metrics);
         // Shape resolution and verdict memos can contain facts from an
         // overlay. Never share those caches with the base or another owner.
         scoped.shape_cache = Arc::new(std::sync::RwLock::new(HashMap::new()));
@@ -397,10 +500,16 @@ impl PerspectiveInstance {
         self.overlays.get(owner_did).is_some()
     }
 
+    pub(crate) fn overlay_link_write_totals(&self) -> (u64, u64) {
+        self.overlays.link_write_totals()
+    }
+
     /// Open overlays for a snapshot, keyed by their path relative to the
     /// archive's `perspectives/` directory. Empty or missing maps stay empty:
     /// taking a snapshot never creates an overlay or opens one that is closed.
-    pub(crate) fn overlay_checkpoint_stores(&self) -> Vec<(String, Arc<SparqlStore>)> {
+    pub(crate) fn overlay_checkpoint_stores(
+        &self,
+    ) -> (Vec<(String, Arc<SparqlStore>)>, Vec<String>) {
         self.overlays.checkpoint_stores(&self.uuid)
     }
 
@@ -433,6 +542,7 @@ impl PerspectiveInstance {
         };
         let overlay = self.ensure_overlay(owner_did)?;
         let signers = crate::identity::prepare_link_signers(&diff.additions).await;
+        let _revision = self.overlay_revision_lock.lock().await;
         {
             // Overlay stores use the same signer preparation and write barrier
             // as the base store. Neither this lock nor the signer hold crosses
@@ -441,7 +551,13 @@ impl PerspectiveInstance {
                 .persist_lock
                 .lock()
                 .map_err(|_| anyhow!("Perspective persist lock poisoned"))?;
-            overlay.apply_diff(&diff.removals, &diff.additions, own)?;
+            let overlay = self.overlays.current_for_write(owner_did, &overlay)?;
+            let (added, removed) = overlay.apply_diff(&diff.removals, &diff.additions, own)?;
+            crate::metrics::record_link_writes(
+                &self.overlays.write_metrics(owner_did),
+                added,
+                removed,
+            );
             // Read only the overlay, not the base-plus-overlay union: a base
             // link with the same identity must not supply this write's verdict.
             let mut overlay_reader = self.clone();
@@ -515,6 +631,12 @@ impl PerspectiveInstance {
     /// Remove the overlay of an owner no longer in `handle`, on every handle
     /// update (including a future owner-leave path).
     pub(crate) fn reconcile_overlay_owners(&self, handle: &PerspectiveHandle) {
+        // Same barrier as a direct overlay write: once revalidation succeeds,
+        // departure cannot detach its store before the transaction returns.
+        let _persist = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let main_did = did_for_context(&AgentContext::main_agent()).ok();
         for owner in self.overlays.owners() {
             if !owner_may_access_overlay(&owner, main_did.as_deref(), handle) {
@@ -531,6 +653,10 @@ impl PerspectiveInstance {
     /// Remove every attached store's record and files. Base removal already
     /// deletes the whole perspective directory; this drops open handles first.
     pub(crate) async fn remove_overlays(&self) {
+        let _persist = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for owner in self.overlays.owners() {
             if let Err(error) = self.overlays.remove(&self.uuid, &owner) {
                 log::warn!(
@@ -544,6 +670,9 @@ impl PerspectiveInstance {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use tests::TestDataPath;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::agent::signatures::TestSigner;
@@ -551,13 +680,13 @@ mod tests {
     use crate::perspectives::sparql_store::EvalStop;
     use crate::types::{Link, LinkStatus};
 
-    struct TestDataPath {
+    pub(crate) struct TestDataPath {
         _dir: tempfile::TempDir,
         previous: Option<String>,
     }
 
     impl TestDataPath {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let previous = crate::perspectives::get_app_data_path();
             crate::perspectives::set_app_data_path(dir.path().to_string_lossy().into_owned());
@@ -566,6 +695,10 @@ mod tests {
                 _dir: dir,
                 previous,
             }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            self._dir.path()
         }
     }
 
@@ -635,7 +768,7 @@ mod tests {
     fn checkpoint_ids_name_open_overlays_without_creating_one() {
         let _data = TestDataPath::new();
         let stores = OverlayStores::default();
-        assert!(stores.checkpoint_stores("base").is_empty());
+        assert!(stores.checkpoint_stores("base").0.is_empty());
         assert!(crate::db_backend::db_backend()
             .get_perspective_overlays("base")
             .unwrap()
@@ -644,13 +777,50 @@ mod tests {
         let store = stores
             .ensure("base", "did:key:snapshot", &AtomicBool::new(false))
             .unwrap();
-        let attached = stores.checkpoint_stores("base");
+        let (attached, owners) = stores.checkpoint_stores("base");
         assert_eq!(attached.len(), 1);
+        assert_eq!(owners, vec!["did:key:snapshot".to_string()]);
         assert_eq!(
             attached[0].0,
             format!("base/overlays/{}", owner_digest("did:key:snapshot"))
         );
         assert!(Arc::ptr_eq(&store, &attached[0].1));
+    }
+
+    #[test]
+    fn a_snapshot_registry_restores_records_before_the_store_opens() {
+        let _data = TestDataPath::new();
+        let owner = "did:key:restored";
+        let path = owner_path("base", owner).unwrap();
+        let store = SparqlStore::new_overlay(Some(path.to_str().unwrap())).unwrap();
+        store.add_link(&link("ad4m://source/restored")).unwrap();
+        drop(store);
+
+        let perspectives_dir = crate::perspectives::get_app_data_path()
+            .map(PathBuf::from)
+            .unwrap()
+            .join("perspectives");
+        crate::perspective_snapshot::write_overlay_registry(
+            &perspectives_dir,
+            "base",
+            &[owner.to_string()],
+        )
+        .unwrap();
+        assert!(crate::db_backend::db_backend()
+            .get_perspective_overlays("base")
+            .unwrap()
+            .is_empty());
+
+        let restored = OverlayStores::load("base");
+        assert_eq!(
+            sources(&restored.get(owner).unwrap()),
+            vec!["ad4m://source/restored".to_string()]
+        );
+        assert!(!perspectives_dir
+            .join("base/overlays/registry.json")
+            .exists());
+        restored.remove("base", owner).unwrap();
+        assert!(OverlayStores::load("base").get(owner).is_none());
     }
 
     #[test]
@@ -741,6 +911,38 @@ mod tests {
         let moved = reopened.get(new).unwrap();
         assert!(reopened.get(old).is_none());
         assert_eq!(sources(&moved), vec!["ad4m://source/kept".to_string()]);
+    }
+
+    #[test]
+    fn a_prepared_write_cannot_commit_to_a_moved_store() {
+        let _data = TestDataPath::new();
+        let stores = OverlayStores::default();
+        let torn_down = AtomicBool::new(false);
+        let prepared = stores.ensure("base", "did:key:old", &torn_down).unwrap();
+        stores
+            .move_owner("base", "did:key:old", "did:key:new")
+            .unwrap();
+
+        let error = stores
+            .current_for_write("did:key:old", &prepared)
+            .err()
+            .expect("a removed overlay must reject its prepared write");
+        assert!(error.to_string().contains("was removed"), "{error}");
+        let moved = stores.get("did:key:new").unwrap();
+        let current = Arc::new(SparqlStore::new_overlay(None).unwrap());
+        drop(
+            stores
+                .stores
+                .write()
+                .unwrap()
+                .insert("did:key:new".to_string(), current.clone()),
+        );
+        let error = stores
+            .current_for_write("did:key:new", &moved)
+            .err()
+            .expect("a replaced overlay must reject its stale write");
+        assert!(error.to_string().contains("retry"), "{error}");
+        assert!(stores.current_for_write("did:key:new", &current).is_ok());
     }
 
     #[test]

@@ -196,7 +196,7 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
 
         let mut failed_owners = std::collections::HashSet::new();
         for old in moving {
-            if let Err(e) = instance.move_overlay_owner(&old, new) {
+            if let Err(e) = instance.move_overlay_owner(&old, new).await {
                 failed_owners.insert(old.clone());
                 failed.push(format!(
                     "the overlay of {old} on perspective {}: {e}",

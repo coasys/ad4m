@@ -3,8 +3,9 @@
 //! What a hosted executor needs to see per tenant: which perspective, which user and which
 //! language uses the queries, the writes and the language calls.
 //!
-//! - Per perspective: [`PerspectiveCounters`], one per [`PerspectiveInstance`], on the
-//!   instance. A removed perspective leaves the registry, so it leaves the output too.
+//! - Per perspective: base [`PerspectiveCounters`] on the [`PerspectiveInstance`], plus one
+//!   per open owner overlay. A scoped status reads only its own pair; the executor metrics
+//!   sum all of a base's overlays. Removed perspectives and overlays leave their counters.
 //! - Per language: [`LanguageCallStats`], one per language runtime handle. An unloaded
 //!   language leaves the runtimes map, so it leaves the output too.
 //! - Per user (the DID a session acts as): [`UserCounters`] in one map. An entry is made
@@ -361,14 +362,15 @@ pub async fn snapshot() -> Snapshot {
             }
         }
         let c = &p.metrics;
+        let (overlay_added, overlay_removed) = p.overlay_link_write_totals();
         perspectives.push(PerspectiveRow {
             uuid: p.uuid.clone(),
             queries: c.queries.load(Ordering::Relaxed),
             query_micros: c.query_micros.load(Ordering::Relaxed),
             subscriptions: subscribers.len() as u64,
             subscription_rechecks: c.subscription_rechecks.load(Ordering::Relaxed),
-            links_added: c.links_added.load(Ordering::Relaxed),
-            links_removed: c.links_removed.load(Ordering::Relaxed),
+            links_added: c.links_added.load(Ordering::Relaxed) + overlay_added,
+            links_removed: c.links_removed.load(Ordering::Relaxed) + overlay_removed,
             store_bytes: None,
         });
     }

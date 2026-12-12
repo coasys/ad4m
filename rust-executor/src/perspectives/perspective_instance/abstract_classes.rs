@@ -969,19 +969,25 @@ impl PerspectiveInstance {
         }))
     }
 
-    /// Resolve again every subscription over an abstract class, or reading
+    /// Resolve again one reader's subscriptions over an abstract class, or reading
     /// containment, resolved before the installed shapes last changed, and
     /// rebuild its trigger: a change can move its classes, only a view (an
     /// alias moved), or the containment edge set. Returns
     /// their ids, which re-run this pass whatever was written. One still
     /// unresolved waits for the next pass.
-    pub(super) async fn refresh_abstract_subscriptions(&self) -> HashSet<String> {
+    pub(super) async fn refresh_abstract_subscriptions(
+        &self,
+        subscriber: Option<&str>,
+    ) -> HashSet<String> {
         let generation = self.shapes_generation();
         let stale: Vec<(String, QueryClasses, String)> = {
             let queries = self.subscribed_queries.lock().await;
             queries
                 .iter()
                 .filter_map(|(id, q)| {
+                    if q.subscriber.as_deref() != subscriber {
+                        return None;
+                    }
                     let params = q.model_query_params.as_ref()?;
                     match &params.abstract_read {
                         Some(at) if *at != generation => Some((
