@@ -24,3 +24,5 @@ wasm-bindgen-test = "0.3"
 futures = "0.3"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 serde_json = "1"
+# To open a scope index on a store of its own: same source and features as rust-executor's.
+oxigraph = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", default-features = false, features = ["rdf-12", "js", "aux-kv"] }
