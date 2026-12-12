@@ -20932,6 +20932,7 @@ dependencies = [
  "ad4m-executor",
  "futures",
  "jsonwebtoken 10.4.0",
+ "oxigraph",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-test",

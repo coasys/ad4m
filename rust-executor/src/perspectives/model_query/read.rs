@@ -440,7 +440,26 @@ fn late_reads(roots: &[Arc<ModelShape>], input: &ModelQueryInput) -> Result<Opti
         .iter()
         .flatten()
         .any(|(key, _)| key.split_once('.').is_some_and(|(first, _)| held(first)));
-    Ok((filter.is_some() || sort).then_some(Late { filter, sort }))
+    if !(filter.is_some() || sort) {
+        return Ok(None);
+    }
+    // A per-anchor bound chooses each anchor's instances in the store, before a language value
+    // is read: it would choose by values the late filter and order never saw.
+    if let Some(Scope::Traverse {
+        limit_per_anchor,
+        levels,
+        ..
+    }) = &input.parent
+    {
+        if limit_per_anchor.is_some() || levels.is_some() {
+            return Err(Error::msg(
+                "Traverse scope: `limitPerAnchor` and `levels` choose each anchor's instances \
+                 before a value that a Language resolves is read, so `where` and `order` \
+                 cannot name such a property with them.",
+            ));
+        }
+    }
+    Ok(Some(Late { filter, sort }))
 }
 
 /// The instances of a read that has late reads. The store gives the candidates that agree with
@@ -795,8 +814,25 @@ impl Reader<'_> {
             Some(ids) => reached.into_iter().filter(|r| ids.contains(r)).collect(),
             None => reached,
         };
+        // A limit per anchor chooses what is read, not how many the walk matches; a limit of 0
+        // reads nothing and still counts them.
+        let whole_total = if query.count && walk.levels.is_none() && walk.limit_per_anchor.is_some()
+        {
+            Some(self.total(&ReadQuery {
+                walk: Some(Walk {
+                    limit_per_anchor: None,
+                    ..walk.clone()
+                }),
+                ..query.clone()
+            })?)
+        } else {
+            None
+        };
         if among.is_empty() {
-            return Ok(Self::nothing(&query));
+            return Ok(Instances {
+                instances: Vec::new(),
+                total: whole_total.or(query.count.then_some(0)),
+            });
         }
         let mut chosen = ReadQuery {
             walk: None,
@@ -807,16 +843,8 @@ impl Reader<'_> {
         // come nearest first.
         if !query.sort.is_empty() && walk.levels.is_none() {
             let mut found = self.run(&chosen)?;
-            if walk.limit_per_anchor.is_some() && query.count {
-                // A limit per anchor chooses what is read, not how many the walk matches.
-                let whole = Walk {
-                    limit_per_anchor: None,
-                    ..walk.clone()
-                };
-                found.total = Some(self.total(&ReadQuery {
-                    walk: Some(whole),
-                    ..query.clone()
-                })?);
+            if whole_total.is_some() {
+                found.total = whole_total;
             }
             return Ok(found);
         }
@@ -832,20 +860,7 @@ impl Reader<'_> {
             .collect();
         let all: Vec<Value> = among.iter().filter_map(|id| by_id.remove(id)).collect();
         let from = query.offset.unwrap_or(0);
-        let total = if !query.count {
-            None
-        } else if walk.levels.is_none() && walk.limit_per_anchor.is_some() {
-            // A limit per anchor chooses what is read, not how many the walk matches.
-            Some(self.total(&ReadQuery {
-                walk: Some(Walk {
-                    limit_per_anchor: None,
-                    ..walk.clone()
-                }),
-                ..query.clone()
-            })?)
-        } else {
-            Some(all.len())
-        };
+        let total = whole_total.or(query.count.then_some(all.len()));
         let page = all
             .into_iter()
             .skip(from)
