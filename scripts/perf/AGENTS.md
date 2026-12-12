@@ -34,10 +34,13 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   is above `factor` × the median or above `ceiling`, or a higher-is-better value
   is below the median ÷ `factor` or below `floor`; the factor rule also needs the
   value at least `min_delta` worse than the median. `factor`
-  (default 1.5), `min_delta` (default 0), `ceiling` and `floor` are per job and
+  (default 1.5), `min_delta` (default 0), `ceiling`, `floor` and `max_cv` are per job and
   metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
-  reports. Values with different `params` (such as another LLM
+  reports. A rule may set `max_cv`: when the coefficient of variation of those baseline
+  runs (sample standard deviation over the mean) is above it, a factor hit is printed
+  (`REPORT ... so this does not fail`) and does not fail the job. Only the agent-scale
+  growth ratios (`agent_scale.*.growth_*`) set it, at 0.5. Values with different `params` (such as another LLM
   model) never compare. A regressed run stays out of later baselines.
   `scripts/perf/check --job J --accept <run_id>` takes it as the new normal: it
   resets the baseline, so later runs compare only with it and the runs after it.
