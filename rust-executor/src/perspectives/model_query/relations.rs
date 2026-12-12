@@ -129,6 +129,19 @@ pub fn resolve_reverse_relations(
 /// or [`resolve_reverse_include`].  Sub-queries within `IncludeValue::SubQuery`
 /// are passed through to the recursive call.
 ///
+/// A sub-query inherits `parent` when it left both knobs at the default.
+/// An explicit policy stays, including `SignedOnly` under a wider parent.
+/// A signed-only parent forces every include: evidence that must be signed
+/// does not become signed-or-mounted one level down.
+fn inherit_verification(parent: VerificationPolicy, sub: &mut ModelQueryInput) {
+    if parent == VerificationPolicy::SignedOnly
+        || (sub.include_unverified.is_none()
+            && sub.verification_policy == VerificationPolicy::SignedOrMounted)
+    {
+        sub.verification_policy = parent;
+    }
+}
+
 /// `link_status` and `verification` are the parent query's. A sub-query
 /// that does not set its own inherits each of them, so a Shared-only read stays
 /// Shared-only on the included instances, and a caller that asked to see
@@ -166,10 +179,7 @@ pub(super) async fn resolve_includes_recursive(
         if sub_query.link_status.is_none() {
             sub_query.link_status = link_status.cloned();
         }
-        if verification == VerificationPolicy::SignedOnly || sub_query.include_unverified.is_none()
-        {
-            sub_query.verification_policy = verification;
-        }
+        inherit_verification(verification, &mut sub_query);
 
         // A relation's declared `polymorphic` (carried in its shape as
         // `ad4m://polymorphic`) is the default for its include, at every depth,
@@ -1265,5 +1275,48 @@ mod candidates_tests {
             assert_eq!(got.first(), choose(&matched, &preferred), "{preferred:?}");
         }
         assert!(candidates(&[], &s(&["Post"])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod verification_inherit_tests {
+    use super::*;
+
+    #[test]
+    fn child_keeps_signed_only_when_the_parent_is_the_default() {
+        let mut child = ModelQueryInput {
+            verification_policy: VerificationPolicy::SignedOnly,
+            ..Default::default()
+        };
+        inherit_verification(VerificationPolicy::SignedOrMounted, &mut child);
+        assert_eq!(child.verification(), VerificationPolicy::SignedOnly);
+    }
+
+    #[test]
+    fn signed_only_parent_forces_the_child() {
+        let mut child = ModelQueryInput {
+            include_unverified: Some(true),
+            verification_policy: VerificationPolicy::Any,
+            ..Default::default()
+        };
+        inherit_verification(VerificationPolicy::SignedOnly, &mut child);
+        assert_eq!(child.verification(), VerificationPolicy::SignedOnly);
+    }
+
+    #[test]
+    fn an_unset_child_inherits_a_wider_parent() {
+        let mut child = ModelQueryInput::default();
+        inherit_verification(VerificationPolicy::Any, &mut child);
+        assert_eq!(child.verification(), VerificationPolicy::Any);
+    }
+
+    #[test]
+    fn an_explicit_any_child_keeps_any_under_the_default_parent() {
+        let mut child = ModelQueryInput {
+            verification_policy: VerificationPolicy::Any,
+            ..Default::default()
+        };
+        inherit_verification(VerificationPolicy::SignedOrMounted, &mut child);
+        assert_eq!(child.verification_policy, VerificationPolicy::Any);
     }
 }
