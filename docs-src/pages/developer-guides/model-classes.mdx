@@ -1773,3 +1773,31 @@ try {
   // Handle error appropriately
 }
 ```
+
+### Shape actions that interact with a language
+
+A shape may use `interact` commands for its constructor, setters, collection adders and
+removers, and destructor. `perspective.mutate` runs these interactions as the
+writing agent and requires `expression:update` in addition to the perspective
+write capability. Setters sharing an expression and interaction run as one interaction;
+collection interactions receive the complete member array, including through abstract
+classes.
+
+An interaction constructor has exactly one action, receives the initial values and returns
+a nonempty expression address. `mutate` returns that URL in `ids` and uses it for `rows`; `Ad4mModel.save()`
+adopts it for subsequent writes. Within the same mutate, that URL replaces the
+nonblank provisional id in later update/delete targets, parent references, and relation or
+collection values. Empty relation values still clear the relation. Scalar text is unchanged. Row reads reflect the current mirrored links.
+
+Each op validates before its interactions and stages graph work first where the interactions'
+results are not needed. A constructor must run before its minted id can be used.
+Language effects cannot be rolled back with links. A later failure returns
+`partialEffects`, including `mintedIds` where known and the underlying `cause`;
+the mutate is not safe to repeat. A WebSocket cancellation before the first
+interaction attempt stops the mutation; after that attempt, the mutation finishes
+and returns its result or partial-effects error. Required collection removals count
+an interact setter's replacement and additions in the same update, and refuse when
+authoritative membership is unavailable. A collection prepared as a language interaction
+is refused if a concurrent shape change removes its interaction commands before dispatch.
+Do not use a caller-owned batch or `Ad4mModel.transaction` for these writes: the
+executor refuses the write before invoking the language.

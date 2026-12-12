@@ -650,13 +650,15 @@ export class PerspectiveClient {
     /**
      * Validated writes (`perspective.mutate`): an ordered list of create, update and delete
      * ops. The executor checks each against the class's SHACL shape (each property's type,
-     * which are required, which take a single value, `sh:in`) and applies all of them or
+     * which are required, which take a single value, `sh:in`) and applies all graph writes or
      * none. A later op sees what an earlier op of the same call wrote. A refused call rejects
      * with an `RpcError` whose `data` is an `InstanceError` plus the `opIndex` of the failing
      * op, and stages nothing; a shape violation is status 422 with `data.kind === 'validation'`.
      *
      * With `batch` the ops are staged into that open batch and land on its commit; a refused
      * call leaves the batch as it was.
+     * Interaction commands run as the writer and also require `expression:update`. Their language
+     * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      */
     async mutate(
         uuid: string,
