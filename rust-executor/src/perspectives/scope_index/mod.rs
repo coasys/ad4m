@@ -489,8 +489,8 @@ pub struct ScopeIndex {
     /// Classes whose members with a non-canonical flag time were logged.
     noncanonical_logged: std::sync::Mutex<HashSet<ClassId>>,
     pub(crate) compactor: Arc<Compactor>,
-    /// False when the store has another layout version: then nothing reads or
-    /// writes the auxiliary space.
+    /// False in the web executor, and when the store has another layout
+    /// version: then nothing reads or writes the index.
     enabled: bool,
 }
 
@@ -507,8 +507,12 @@ impl ScopeIndex {
     /// Open the index of `store`: write the layout version into a new store,
     /// and load the rule table and readiness from the build marks. A store
     /// with another layout version gets the index off and loses its build
-    /// marks.
+    /// marks. On wasm32 the index is off and the store is not touched: builds
+    /// and compactions run on threads, which the web executor does not have.
     pub fn open(store: &Store) -> Result<Self, Error> {
+        if cfg!(target_arch = "wasm32") {
+            return Ok(Self::off());
+        }
         match store.aux_get(&VERSION_KEY)? {
             None => {
                 let mut tx = store.start_transaction()?;
@@ -537,13 +541,7 @@ impl ScopeIndex {
                     }
                     tx.commit()?;
                 }
-                return Ok(ScopeIndex {
-                    state: RwLock::new(IndexState::default()),
-                    builds: Default::default(),
-                    noncanonical_logged: Default::default(),
-                    compactor: Arc::new(Compactor::default()),
-                    enabled: false,
-                });
+                return Ok(Self::off());
             }
         }
         let marks = build::load_marks(store)?;
@@ -555,17 +553,29 @@ impl ScopeIndex {
             }
             rules.push(mark.rule);
         }
-        Ok(ScopeIndex {
-            state: RwLock::new(IndexState {
+        Ok(Self::with_state(
+            IndexState {
                 rules: Arc::new(RuleTable::new(rules)),
                 ready,
                 epoch: 0,
-            }),
+            },
+            true,
+        ))
+    }
+
+    /// An index that is off: no class is in it and nothing is built.
+    fn off() -> Self {
+        Self::with_state(IndexState::default(), false)
+    }
+
+    fn with_state(state: IndexState, enabled: bool) -> Self {
+        ScopeIndex {
+            state: RwLock::new(state),
             builds: Default::default(),
             noncanonical_logged: Default::default(),
             compactor: Arc::new(Compactor::default()),
-            enabled: true,
-        })
+            enabled,
+        }
     }
 
     pub fn enabled(&self) -> bool {
