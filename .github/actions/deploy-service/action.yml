@@ -1,0 +1,66 @@
+# Deploys one service image to one environment's host over SSH, then checks the public health URL.
+# The key can run only the host's forced command (deploy/services/ssh-command.sh), which calls
+# deploy.sh there; the host's health gate and rollback run before this step sees the result.
+
+name: Deploy a service over SSH
+description: Runs `deploy <service> <image>` on the environment's host with its deploy key, then polls the public health URL.
+
+inputs:
+  service:
+    description: identity-store or link-server.
+    required: true
+  image:
+    description: The image by digest, ghcr.io/coasys/<service>@sha256:...
+    required: true
+  ssh-key:
+    description: The environment's deploy key (private, OpenSSH format).
+    required: true
+  ssh-target:
+    description: The deploy user and host, user@host.
+    required: true
+  known-hosts:
+    description: The host's public key lines, as ssh-keyscan prints them.
+    required: true
+  health-url:
+    description: The public URL that must answer 2xx after the deploy.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Deploy on the host
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        IMAGE: ${{ inputs.image }}
+        SSH_KEY: ${{ inputs.ssh-key }}
+        TARGET: ${{ inputs.ssh-target }}
+        KNOWN_HOSTS: ${{ inputs.known-hosts }}
+      run: |
+        set -euo pipefail
+        for name in SSH_KEY TARGET KNOWN_HOSTS; do
+          if [ -z "${!name}" ]; then
+            echo "::error::the environment lacks DEPLOY_SSH_KEY (secret), DEPLOY_SSH_TARGET or DEPLOY_SSH_KNOWN_HOSTS (variables); deploy/services/README.md, step 7"
+            exit 1
+          fi
+        done
+        dir=$(mktemp -d)
+        trap 'rm -rf "$dir"' EXIT
+        printf '%s\n' "$SSH_KEY" >"$dir/key"
+        chmod 600 "$dir/key"
+        printf '%s\n' "$KNOWN_HOSTS" >"$dir/known_hosts"
+        ssh -i "$dir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          -o UserKnownHostsFile="$dir/known_hosts" -o ConnectTimeout=20 \
+          "$TARGET" deploy "$SERVICE" "$IMAGE"
+    - name: Public health check
+      shell: bash
+      env:
+        URL: ${{ inputs.health-url }}
+      run: |
+        for attempt in $(seq 1 12); do
+          if curl -fsS --max-time 10 "$URL"; then echo; exit 0; fi
+          echo "attempt $attempt: no answer from $URL"
+          sleep 5
+        done
+        echo "::error::$URL does not answer"
+        exit 1

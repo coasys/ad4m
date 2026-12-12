@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploys a service image, named by digest, to this host: the identity store or the link
-# server, in one environment (staging or production). Run by the deploy-services workflow
-# on the environment's self-hosted runner; setup, files and rollback by hand:
+# server, in one environment (staging or production). The deploy-services workflow reaches it
+# over SSH through the deploy key's forced command (ssh-command.sh); setup, files and rollback
+# by hand:
 # deploy/services/README.md.
 #
 #   deploy.sh <service> <environment> <image@sha256:digest>   deploy that image

@@ -9,14 +9,14 @@
 #
 # Needs docker, curl, jq, flock. Builds the two images from this checkout unless
 # DEPLOY_TEST_STORE_IMAGE / DEPLOY_TEST_LINK_IMAGE name built ones. Every container, volume
-# and the registry it makes is named hex-deploytest-* (DEPLOY_TEST_PREFIX) and removed on exit.
+# and the registry it makes is named coasys-deploytest-* (DEPLOY_TEST_PREFIX) and removed on exit.
 # Usage: deploy.test.sh
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 DEPLOY=$HERE/../deploy.sh
-P=${DEPLOY_TEST_PREFIX:-hex-deploytest}
+P=${DEPLOY_TEST_PREFIX:-coasys-deploytest}
 PORT_BASE=${DEPLOY_TEST_PORT_BASE:-28480}
 T=$(mktemp -d)
 

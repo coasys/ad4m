@@ -2,21 +2,23 @@ name: Deploy services
 
 # Deploys the identity store or the link server image that Publish images pushed for a tag,
 # by digest: staging first, then production once a reviewer of the `production` environment
-# approves. Setup of the hosts and the runners: deploy/services/README.md.
+# approves. Setup of the hosts and the environments: deploy/services/README.md.
 #
 #   identity-store-v<version> / link-server-v<version> tag
 #     -> Publish images succeeds
 #     -> plan:       the digest from the tag's release (a moving tag is never deployed)
-#     -> staging:    deploy.sh on the staging runner, then a smoke test of the public URL
+#     -> staging:    `deploy <service> <image>` over SSH to the staging host, then the public health URL
 #     -> production: the same, once the `production` environment's reviewers approve
 #
 # By hand (Run workflow): a service, a version (its release must hold the digest) and the
 # environments. Going back to an older version is a deploy of that version.
 #
-# No SSH key and no host secret is in GitHub: the jobs that touch a host run on a self-hosted
-# runner on that host (labels below) and call deploy/services/deploy.sh there, which reads the
-# host's own env file. The only credential a deploy job holds is this run's GITHUB_TOKEN, to
-# pull the image; it is dropped from the host when the job ends.
+# Each environment holds its own deploy key (secret DEPLOY_SSH_KEY). GitHub gives an
+# environment's secrets only to a job of that environment, on an allowed branch (dev), after its
+# reviewers approve (production). On the host the key can run only
+# deploy/services/ssh-command.sh, which allows deploy, rollback and status of the two services
+# for that one environment; the host's own copy of deploy.sh pulls the image by digest, gates
+# on its health URL and rolls back. No job runs on the host, and no GitHub code runs there.
 
 on:
   workflow_run:
@@ -141,91 +143,52 @@ jobs:
   staging:
     needs: plan
     if: needs.plan.outputs.staging == 'true'
-    runs-on: [self-hosted, coasys-deploy, staging]
+    runs-on: ubuntu-latest
+    # The environment's secrets and variables: the deploy key, the host and its key.
     environment: staging
     # One deploy per service and environment; a running deploy is never cancelled. A third
     # request replaces the one waiting (GitHub keeps one pending run per group).
     concurrency:
       group: deploy-${{ needs.plan.outputs.service }}-staging
       cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read # pulls the image
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          # The script of the workflow's own commit (the default branch for a tag run), not
-          # the tag's: the tag holds the service, not the thing that deploys it.
-          sparse-checkout: deploy/services
+          sparse-checkout: .github/actions/deploy-service
           persist-credentials: false
-      - name: Deploy
-        env:
-          SERVICE: ${{ needs.plan.outputs.service }}
-          IMAGE: ${{ needs.plan.outputs.image }}
-          REGISTRY_USER: ${{ github.actor }}
-          REGISTRY_TOKEN: ${{ github.token }}
-        run: deploy/services/with-registry-login.sh deploy/services/deploy.sh "$SERVICE" staging "$IMAGE"
-
-  smoke-staging:
-    needs: [plan, staging]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Public health check
-        env:
-          URL: ${{ needs.plan.outputs.staging_url }}${{ needs.plan.outputs.health_path }}
-        run: |
-          for attempt in $(seq 1 12); do
-            if curl -fsS --max-time 10 "$URL"; then echo; exit 0; fi
-            echo "attempt $attempt: no answer from $URL"
-            sleep 5
-          done
-          echo "::error::$URL does not answer"
-          exit 1
+      - uses: ./.github/actions/deploy-service
+        with:
+          service: ${{ needs.plan.outputs.service }}
+          image: ${{ needs.plan.outputs.image }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          ssh-target: ${{ vars.DEPLOY_SSH_TARGET }}
+          known-hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          health-url: ${{ needs.plan.outputs.staging_url }}${{ needs.plan.outputs.health_path }}
 
   production:
-    needs: [plan, staging, smoke-staging]
+    needs: [plan, staging]
     # Staging is skipped when only production was asked for; it must not have failed.
     if: >-
-      !cancelled() && needs.plan.outputs.production == 'true' &&
-      needs.staging.result != 'failure' && needs.smoke-staging.result != 'failure'
-    runs-on: [self-hosted, coasys-deploy, production]
-    # The environment's required reviewers hold this job until one approves.
+      !cancelled() && needs.plan.outputs.production == 'true' && needs.staging.result != 'failure'
+    runs-on: ubuntu-latest
+    # The environment's required reviewers hold this job until one approves; only then does it
+    # get the production deploy key.
     environment: production
     concurrency:
       group: deploy-${{ needs.plan.outputs.service }}-production
       cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: deploy/services
+          sparse-checkout: .github/actions/deploy-service
           persist-credentials: false
-      - name: Deploy
-        env:
-          SERVICE: ${{ needs.plan.outputs.service }}
-          IMAGE: ${{ needs.plan.outputs.image }}
-          REGISTRY_USER: ${{ github.actor }}
-          REGISTRY_TOKEN: ${{ github.token }}
-        run: deploy/services/with-registry-login.sh deploy/services/deploy.sh "$SERVICE" production "$IMAGE"
-
-  smoke-production:
-    needs: [plan, production]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Public health check
-        env:
-          URL: ${{ needs.plan.outputs.production_url }}${{ needs.plan.outputs.health_path }}
-        run: |
-          for attempt in $(seq 1 12); do
-            if curl -fsS --max-time 10 "$URL"; then echo; exit 0; fi
-            echo "attempt $attempt: no answer from $URL"
-            sleep 5
-          done
-          echo "::error::$URL does not answer"
-          exit 1
+      - uses: ./.github/actions/deploy-service
+        with:
+          service: ${{ needs.plan.outputs.service }}
+          image: ${{ needs.plan.outputs.image }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          ssh-target: ${{ vars.DEPLOY_SSH_TARGET }}
+          known-hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          health-url: ${{ needs.plan.outputs.production_url }}${{ needs.plan.outputs.health_path }}

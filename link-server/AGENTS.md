@@ -18,7 +18,7 @@ If `npm install` reports "N packages have install scripts not yet covered by all
 Releases: pushing the tag `link-server-v<version>` (the version in `package.json`) makes `.github/workflows/publish-images.yml` run `npm ci`, the build and the tests on Node 22, push `ghcr.io/coasys/link-server:<version>` and write the image's digest into the tag's GitHub release. Deploy by that digest.
 
 Deploys: `.github/workflows/deploy-services.yml` runs after that workflow and calls
-`deploy/services/deploy.sh` on a self-hosted runner of each environment (staging at once,
+`deploy/services/deploy.sh` on each environment's host over SSH (staging at once,
 production after the `production` environment's reviewers approve); the host's env file sets
 `PORT`, `AUTO_ADMIT`, the operator variables; `/health` is the gate. Host setup and rollback by
 hand: `deploy/services/README.md`. `docker-compose.yml` stays for a community's own host.
