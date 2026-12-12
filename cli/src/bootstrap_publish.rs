@@ -154,6 +154,7 @@ pub async fn start_publishing(
         perspective_language: String::from(""),
         neighbourhood_language: String::from(""),
         identity_store: None,
+        network: Default::default(),
     };
 
     //Publish the core bootstrap languages

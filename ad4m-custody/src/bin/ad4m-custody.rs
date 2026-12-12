@@ -1,6 +1,6 @@
 //! The custody service as a sidecar process: see `ad4m_custody::sidecar`.
 //!
-//! `ad4m-custody --executor-port <port> [--custody-dir <dir>]`, with the executor's custody credential
+//! `ad4m-custody --executor-port <port> --network <staging|production> [--custody-dir <dir>]`, with the executor's custody credential
 //! as the first line of stdin and the requests after it. Exits 0 when stdin closes, 2 on a bad
 //! configuration: an unknown argument, no credential line, or a custody credential in the
 //! environment.

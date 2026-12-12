@@ -137,8 +137,13 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
   to Netlify (`--prod` for `main`, the `staging` alias for `staging`).
 
 The APK and the iOS app are built with the identity store (`identityStore`: URL and keys) of
-`rust-executor/src/mainnet_seed.json`, the seed the executor of both channels compiles in.
-`build-we.sh` fails on an empty store, and when the built app does not hold it.
+`rust-executor/src/mainnet_seed.json`, the seed the executor compiles in. Each job belongs to one
+network: the committed seed is staging's, and a production release (`publish.yml`) first runs
+`.github/actions/seal-network`, which writes the production store and `"network": "production"`
+into the seed from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
+`PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
+executor jobs run `scripts/network-seed.cjs check` on the built binary. `build-we.sh` fails on an
+empty store, and when the built app does not hold it.
 
 The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same two
 workflows with `.github/actions/build-docs` and attached to the release as

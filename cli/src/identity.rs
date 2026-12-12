@@ -38,7 +38,8 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// first, and without `--network-bootstrap-seed` it stops there: the folder keeps its seed
 /// and everything else, and a refused operator changes nothing. A folder with the database but
 /// no seed has the operator checked (or recorded) before `init` writes the seed. On a new folder
-/// `init` makes it, then the operator is recorded.
+/// `init` makes it, then the operator is recorded. A folder whose seed is another network's is
+/// refused before the operator is checked or recorded, and so is a supplied seed of another network.
 pub fn init_with_operator(
     data_path: Option<String>,
     seed: Option<String>,
@@ -54,6 +55,12 @@ pub fn init_with_operator(
     // writes the seed, so a refused operator changes nothing there either.
     let check_first = existing || db.exists();
     if let (Some(operator), true) = (operator, check_first) {
+        // Another network's folder or seed is refused before the database is opened or recorded
+        // into: `init` would refuse the seed only after the operator is recorded.
+        if let Some(folder) = db.parent() {
+            rust_executor::init::check_network(folder, seed.as_deref())
+                .map_err(|e| anyhow!("{e}"))?;
+        }
         record_operator(&db, operator)?;
         if existing && seed.is_none() {
             return Ok(());
@@ -754,6 +761,57 @@ mod tests {
         );
     }
 
+    /// A seed file of the network named `network`.
+    fn seed_of(network: &str) -> String {
+        let mut seed = serde_json::to_value(rust_executor::runtime_service::BootstrapSeed {
+            trusted_agents: vec![],
+            known_link_languages: vec![],
+            direct_message_language: String::new(),
+            agent_language: String::new(),
+            perspective_language: String::new(),
+            neighbourhood_language: String::new(),
+            language_language_bundle: String::new(),
+            identity_store: None,
+            network: Default::default(),
+        })
+        .unwrap();
+        seed["network"] = network.into();
+        seed.to_string()
+    }
+
+    fn own_network() -> &'static str {
+        rust_executor::runtime_service::built_for().as_str()
+    }
+
+    fn other_network() -> &'static str {
+        match own_network() {
+            "staging" => "production",
+            _ => "staging",
+        }
+    }
+
+    /// `--operator` on a folder of another network is refused with its database untouched, on
+    /// the branch that runs no `init` and the one that does.
+    #[test]
+    fn init_with_an_operator_refuses_a_folder_of_another_network() {
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(other_network())).unwrap();
+        let path = Some(dir.to_str().unwrap().to_string());
+        let init = |_: Option<String>, _: Option<String>| panic!("init must not run");
+
+        let refused = init_with_operator(path.clone(), None, Some(A), init);
+        assert!(refused.unwrap_err().to_string().contains("data folder"));
+        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(A), init);
+        assert!(refused.is_err());
+        assert!(
+            !database_path(path.as_deref()).exists(),
+            "no operator was recorded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// On an existing data folder `--operator` records or refuses before init runs, and init
     /// (which rewrites the seed) runs only with a new seed; on a new folder init runs first.
     #[test]
@@ -761,7 +819,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ad4m-cli-init-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("mainnet_seed.seed"), "{}").unwrap();
+        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(own_network())).unwrap();
         let path = Some(dir.to_str().unwrap().to_string());
         let ran = std::cell::Cell::new(0);
         let init = |_: Option<String>, _: Option<String>| {
@@ -769,14 +827,29 @@ mod tests {
             Ok(())
         };
 
+        let supplied = dir.join("supplied.json");
+        std::fs::write(&supplied, seed_of(own_network())).unwrap();
+        let supplied = Some(supplied.to_str().unwrap().to_string());
+        let foreign = dir.join("foreign.json");
+        std::fs::write(&foreign, seed_of(other_network())).unwrap();
+        let foreign = Some(foreign.to_str().unwrap().to_string());
+
+        // A supplied seed of another network is refused before the operator is recorded, so the
+        // operator can still be recorded afterwards.
+        let refused = init_with_operator(path.clone(), foreign, Some(B), init);
+        assert!(refused.is_err());
+        assert!(
+            !database_path(path.as_deref()).exists(),
+            "no operator was recorded"
+        );
         init_with_operator(path.clone(), None, Some(A), init).unwrap();
         assert_eq!(ran.get(), 0, "an existing folder keeps its seed");
         let refused = init_with_operator(path.clone(), None, Some(B), init);
         assert!(refused.is_err());
-        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(B), init);
+        let refused = init_with_operator(path.clone(), supplied.clone(), Some(B), init);
         assert!(refused.is_err());
         assert_eq!(ran.get(), 0, "a refused operator runs no init");
-        init_with_operator(path.clone(), Some("seed".into()), Some(A), init).unwrap();
+        init_with_operator(path.clone(), supplied.clone(), Some(A), init).unwrap();
         assert_eq!(ran.get(), 1, "a new seed is written");
         init_with_operator(path, None, None, init).unwrap();
         assert_eq!(ran.get(), 2, "init without --operator runs as before");
@@ -786,7 +859,7 @@ mod tests {
         let fresh_path = Some(fresh.to_str().unwrap().to_string());
         init_with_operator(fresh_path.clone(), None, Some(A), |_, _| {
             std::fs::create_dir_all(&fresh)?;
-            std::fs::write(fresh.join("mainnet_seed.seed"), "{}")?;
+            std::fs::write(fresh.join("mainnet_seed.seed"), seed_of(own_network()))?;
             Ok(())
         })
         .unwrap();
@@ -805,14 +878,14 @@ mod tests {
         record_operator(&database_path(path.as_deref()), A).unwrap();
         let seed = dir.join("mainnet_seed.seed");
         let init = |_: Option<String>, _: Option<String>| {
-            std::fs::write(&seed, "{}")?;
+            std::fs::write(&seed, seed_of(own_network()))?;
             Ok(())
         };
 
-        let refused = init_with_operator(path.clone(), Some("seed".into()), Some(B), init);
+        let refused = init_with_operator(path.clone(), None, Some(B), init);
         assert!(refused.is_err());
         assert!(!seed.exists(), "a refused operator writes no seed");
-        init_with_operator(path, Some("seed".into()), Some(A), init).unwrap();
+        init_with_operator(path, None, Some(A), init).unwrap();
         assert!(seed.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

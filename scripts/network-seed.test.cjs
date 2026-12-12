@@ -1,0 +1,128 @@
+// node --test scripts/network-seed.test.cjs
+const test = require('node:test')
+const assert = require('node:assert')
+const fs = require('node:fs')
+const { execFileSync, spawnSync } = require('node:child_process')
+const os = require('node:os')
+const path = require('node:path')
+const { SEED_FILES, STAGING_STORE_URL, networkOf, sealSeed, seedText, checkBuilt } = require('./network-seed.cjs')
+const { storeConfig } = require('./we-store-config.cjs')
+
+const committed = JSON.parse(fs.readFileSync(SEED_FILES[0], 'utf8'))
+const production = { PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.id', PRODUCTION_IDENTITY_STORE_KEYS: ' zProdKey , zNext ' }
+
+test('the committed seeds are staging, with the staging store, and are the same file twice', () => {
+  assert.strictEqual(networkOf(committed), 'staging')
+  assert.strictEqual(committed.identityStore.url, STAGING_STORE_URL)
+  assert.strictEqual(fs.readFileSync(SEED_FILES[0], 'utf8'), fs.readFileSync(SEED_FILES[1], 'utf8'))
+  assert.strictEqual(seedText(committed), fs.readFileSync(SEED_FILES[0], 'utf8'), 'the file is written the way seedText writes it')
+})
+
+test('a staging seal changes nothing and ignores the production variables', () => {
+  assert.deepStrictEqual(sealSeed(committed, 'staging', production), committed)
+})
+
+test('a production seal swaps the store and names the network, and nothing else', () => {
+  const sealed = sealSeed(committed, 'production', production)
+  assert.deepStrictEqual(sealed.identityStore, { url: 'https://store.coasys.id', keys: ['zProdKey', 'zNext'] })
+  assert.strictEqual(sealed.network, 'production')
+  const { identityStore: _a, network: _b, ...rest } = sealed
+  const { identityStore: _c, ...original } = committed
+  assert.deepStrictEqual(rest, original)
+})
+
+test('a production seal fails, naming the variables, when the store is not given', () => {
+  for (const env of [{}, { PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.id' }, { PRODUCTION_IDENTITY_STORE_KEYS: 'zProdKey' }, { ...production, PRODUCTION_IDENTITY_STORE_KEYS: ' , ' }]) {
+    assert.throws(() => sealSeed(committed, 'production', env), /PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS/)
+  }
+})
+
+test('a production seal refuses the staging store, its keys and a plain-http store', () => {
+  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: `${STAGING_STORE_URL}/` }), /is the staging store/)
+  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_KEYS: committed.identityStore.keys[0] }), /staging key/)
+  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'http://store.coasys.id' }), /not an https URL/)
+})
+
+test('a production seal refuses the staging store in any spelling of its origin', () => {
+  for (const spelling of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443', 'https://Store.Ad4m.Dev:443/', 'https://store.ad4m.dev/some/path']) {
+    assert.throws(
+      () => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: spelling }),
+      /is the staging store/,
+      spelling,
+    )
+  }
+  // Another port is another origin, and another host is another store.
+  sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev:8443' })
+  sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev.example' })
+})
+
+test('a production seed is never turned into a staging one', () => {
+  assert.throws(() => sealSeed(sealSeed(committed, 'production', production), 'staging', {}), /production seed/)
+  assert.throws(() => sealSeed(committed, 'testnet', {}), /staging or production/)
+  assert.throws(() => networkOf({ network: 'testnet' }), /staging or production/)
+})
+
+test('an environment store override works on a staging seed and is refused on a production one', () => {
+  const env = { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787', AD4M_IDENTITY_STORE_KEYS: 'zLocal' }
+  assert.deepStrictEqual(storeConfig(committed, env), { url: 'http://localhost:8787', keys: 'zLocal' })
+  const sealed = sealSeed(committed, 'production', production)
+  assert.throws(() => storeConfig(sealed, env), /production seed/)
+  assert.throws(() => storeConfig(sealed, { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787' }), /production seed/)
+  assert.deepStrictEqual(storeConfig(sealed, {}), { url: 'https://store.coasys.id', keys: 'zProdKey,zNext' })
+})
+
+test('a built file is checked against the network it must belong to', () => {
+  const staging = Buffer.from(`xx ${seedText(committed)} yy`)
+  checkBuilt(staging, committed, 'staging')
+  assert.throws(() => checkBuilt(staging, committed, 'production'), /seed is staging, not production/)
+
+  const sealed = sealSeed(committed, 'production', production)
+  const prod = Buffer.from(`xx ${seedText(sealed)} yy`)
+  checkBuilt(prod, sealed, 'production')
+  assert.throws(() => checkBuilt(prod, sealed, 'staging'), /seed is production, not staging/)
+  // A production build that still holds the staging store, or lacks its own, is not one.
+  assert.throws(() => checkBuilt(Buffer.concat([prod, Buffer.from(STAGING_STORE_URL)]), sealed, 'production'), /staging store/)
+  for (const spelling of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443']) {
+    assert.throws(() => checkBuilt(Buffer.concat([prod, Buffer.from(spelling)]), sealed, 'production'), /staging store/, spelling)
+  }
+  assert.throws(() => checkBuilt(staging, sealed, 'production'), /store.coasys.id/)
+})
+
+test('sealing and the built check agree on which stores are staging', () => {
+  const built = (url) => {
+    const sealed = sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: url })
+    return () => checkBuilt(Buffer.from(`xx ${seedText(sealed)} yy`), sealed, 'production')
+  }
+  // Another port or another host is a production store: it seals, and its build passes.
+  for (const url of ['https://store.ad4m.dev:8443', 'https://store.ad4m.dev.example']) built(url)()
+  // The staging origin in any spelling is refused when sealing, so no build can carry it as its store.
+  for (const url of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443/', STAGING_STORE_URL]) {
+    assert.throws(() => built(url), /is the staging store/, url)
+  }
+})
+
+test('the command seals a copy of the seed files for production and fails without the variables', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-'))
+  fs.mkdirSync(path.join(root, 'scripts'))
+  fs.mkdirSync(path.join(root, 'rust-executor', 'src'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'cli'))
+  fs.copyFileSync(path.join(__dirname, 'network-seed.cjs'), path.join(root, 'scripts', 'network-seed.cjs'))
+  for (const file of SEED_FILES) fs.copyFileSync(file, path.join(root, path.relative(path.join(__dirname, '..'), file)))
+  const run = (env) =>
+    spawnSync(process.execPath, [path.join(root, 'scripts', 'network-seed.cjs'), 'production'], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
+
+  const failed = run({})
+  assert.strictEqual(failed.status, 1)
+  assert.match(failed.stderr, /PRODUCTION_IDENTITY_STORE_URL/)
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(root, 'cli', 'mainnet_seed.json'), 'utf8')).network, undefined, 'nothing written on failure')
+
+  const ok = run(production)
+  assert.strictEqual(ok.status, 0, ok.stderr)
+  for (const file of ['cli/mainnet_seed.json', 'rust-executor/src/mainnet_seed.json']) {
+    const seed = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'))
+    assert.strictEqual(seed.network, 'production')
+    assert.strictEqual(seed.identityStore.url, 'https://store.coasys.id')
+  }
+  // The run twice: a sealed seed is sealed again to the same store.
+  assert.strictEqual(run(production).status, 0)
+})

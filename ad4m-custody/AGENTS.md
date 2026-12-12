@@ -6,14 +6,15 @@ here: the Tauri app links this crate into its main process, and the Electron app
 the flows, reading the identity store from the executor — for both shells.
 
 `DesktopVault` keeps master keys over the macOS keychain, or sealed under a passphrase (Argon2id,
-XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin`
+XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-staging/custody` for a staging app)
 (mode 0600) — on Linux where there is no Secret Service (`$XDG_DATA_HOME`), and on macOS where the
 build lacks the `keychain-access-groups` entitlement (`~/Library/Application Support`), which the
 data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev build is (the app
 writes and deletes a test item once at start: only a write shows the missing entitlement, a read
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
-account and both desktop apps on the computer, so each key is used wherever it already rests — a
+account and every desktop app of the same network on the computer (a staging app has its own folder,
+and its names in the keychain and the Secret Service start with `staging:`, `host::secret_namespace`; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that
@@ -75,7 +76,9 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> [--custody-dir <dir>]`. It reaches the executor with the
+`ad4m-custody --executor-port <port> --network <staging|production> [--custody-dir <dir>]`. The
+network is required (exit 2 without it): a staging app keeps its master keys, pending incepts and
+Secret Service / keychain item names apart from production's (see below). It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any
 request. Never an argument (`ps` shows arguments to every user) and never the environment (a process's
@@ -167,8 +170,9 @@ The copies made before the sidecar have no such guarantee, and cannot be given o
 **The network names its identity store, not the app.** The executor's bootstrap seed carries
 `identityStore: { url, keys }` — the store's URL and the keys that sign its heads — and the
 executor uses that store unless it is given another. An app holds no store URL or key of its own; the
-mainnet seed names `https://store.ad4m.dev` and its key, so an ordinary build makes, links and
-revokes identities with no configuration. An account set up before seeds carried `identityStore`
+mainnet seed names its store and key (`https://store.coasys.id` in a production release,
+`https://store.ad4m.dev` in every other build, fixed when it is built), so an ordinary build
+makes, links and revokes identities with no configuration. An account set up before seeds carried `identityStore`
 keeps its old `mainnet_seed.seed` (both apps run `init` only when there is none); the executor
 reads a seed without the field as its compiled-in network's store, so that account needs nothing
 either.

@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use ad4m_identity_client::{StageToken, VaultError};
 use zeroize::Zeroizing;
 
+use crate::host::{secret_namespace, Network};
+
 /// What an item kept as it is ([`StoreKind::unlocks_itself`]) carries beside its bytes as public
 /// attributes, written in the same store operation as the bytes: its master index, and for a
 /// staged key the token of the flow that staged it. Neither is secret; both are read with no
@@ -2161,13 +2163,72 @@ impl SecretStore for Reconnecting {
     }
 }
 
+/// `inner` with `prefix` in front of every name: two networks' apps over one platform store keep
+/// their items apart (an empty `prefix` changes nothing).
+pub struct Namespaced {
+    prefix: &'static str,
+    inner: Box<dyn SecretStore>,
+}
+
+impl Namespaced {
+    pub fn new(prefix: &'static str, inner: Box<dyn SecretStore>) -> Self {
+        Namespaced { prefix, inner }
+    }
+
+    fn name(&self, name: &str) -> String {
+        format!("{}{name}", self.prefix)
+    }
+}
+
+impl SecretStore for Namespaced {
+    fn kind(&self) -> StoreKind {
+        self.inner.kind()
+    }
+    fn kind_of(&self, name: &str) -> Result<StoreKind, VaultError> {
+        self.inner.kind_of(&self.name(name))
+    }
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), VaultError> {
+        self.inner.put(&self.name(name), bytes)
+    }
+    fn claim_public(&self, name: &str, bytes: &[u8]) -> Result<bool, VaultError> {
+        self.inner.claim_public(&self.name(name), bytes)
+    }
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, VaultError> {
+        self.inner.get(&self.name(name))
+    }
+    fn get_unprompted(&self, name: &str) -> Result<Option<Vec<u8>>, VaultError> {
+        self.inner.get_unprompted(&self.name(name))
+    }
+    fn contains(&self, name: &str) -> Result<bool, VaultError> {
+        self.inner.contains(&self.name(name))
+    }
+    fn delete(&self, name: &str) -> Result<(), VaultError> {
+        self.inner.delete(&self.name(name))
+    }
+    fn claim_secret(&self, name: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        self.inner.claim_secret(&self.name(name), bytes)
+    }
+    fn reachable(&self) -> bool {
+        self.inner.reachable()
+    }
+    fn put_tagged(&self, name: &str, bytes: &[u8], tag: &ItemTag) -> Result<(), VaultError> {
+        self.inner.put_tagged(&self.name(name), bytes, tag)
+    }
+    fn tag_of(&self, name: &str) -> Result<Option<ItemTag>, VaultError> {
+        self.inner.tag_of(&self.name(name))
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), VaultError> {
+        self.inner.rename(&self.name(from), &self.name(to))
+    }
+}
+
 /// The store this computer offers: a [`PlacedStore`] over the sealed files in `fallback_dir` and
 /// the platform's store. An item already kept on one side stays there. A new item goes, on macOS,
 /// to the keychain, unless this build lacks the keychain entitlement (an unsigned or
 /// ad-hoc-signed build), then to that file, sealed under a passphrase; on Linux, to the Secret
 /// Service, else to that file.
-pub fn system_store(fallback_dir: PathBuf) -> Box<dyn SecretStore> {
-    let platform = platform_store(&fallback_dir);
+pub fn system_store(fallback_dir: PathBuf, network: Network) -> Box<dyn SecretStore> {
+    let platform = platform_store(&fallback_dir, secret_namespace(network));
     let claim_lock = fallback_dir.join(PLACEMENT_LOCK);
     Box::new(PlacedStore::new(
         Box::new(FileStore::new(fallback_dir)),
@@ -2176,14 +2237,37 @@ pub fn system_store(fallback_dir: PathBuf) -> Box<dyn SecretStore> {
     ))
 }
 
+/// A [`Reconnecting`] store over the connection `connect` makes, whose item names start with
+/// `namespace`. The prefix goes beneath the markers, so they are named from the plain item names
+/// (`stem` knows only those) and a kept and a staged item never share one.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn namespaced_reconnecting(
+    kind: StoreKind,
+    markers: PathBuf,
+    namespace: &'static str,
+    connect: Connect,
+) -> Reconnecting {
+    Reconnecting::new(
+        kind,
+        markers,
+        Box::new(move || {
+            connect()
+                .map(|store| Box::new(Namespaced::new(namespace, store)) as Box<dyn SecretStore>)
+        }),
+    )
+}
+
 /// The keychain, when this build can use it; the Secret Service, reached whenever it answers
 /// ([`Reconnecting`], its markers beside the sealed files in `dir`).
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn platform_store(dir: &std::path::Path) -> Option<Box<dyn SecretStore>> {
+fn platform_store(dir: &std::path::Path, namespace: &'static str) -> Option<Box<dyn SecretStore>> {
     #[cfg(target_os = "macos")]
     {
         if keychain_usable(keychain_store::write_status(PROBE_NAME)) {
-            return Some(Box::new(KeychainStore));
+            return Some(Box::new(Namespaced::new(
+                namespace,
+                Box::new(KeychainStore),
+            )));
         }
         log::warn!(
             "custody: the data-protection keychain needs an entitlement this build lacks; keeping \
@@ -2198,9 +2282,10 @@ fn platform_store(dir: &std::path::Path) -> Option<Box<dyn SecretStore>> {
                  answers"
             );
         }
-        return Some(Box::new(Reconnecting::new(
+        return Some(Box::new(namespaced_reconnecting(
             StoreKind::SecretService,
             dir.to_path_buf(),
+            namespace,
             Box::new({
                 let dir = dir.to_path_buf();
                 move || {
@@ -2217,6 +2302,60 @@ fn platform_store(dir: &std::path::Path) -> Option<Box<dyn SecretStore>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One platform store (a keychain) both networks' apps on a computer reach.
+    struct Shared(Arc<MemoryStore>);
+
+    impl SecretStore for Shared {
+        fn kind(&self) -> StoreKind {
+            self.0.kind()
+        }
+        fn kind_of(&self, name: &str) -> Result<StoreKind, VaultError> {
+            self.0.kind_of(name)
+        }
+        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), VaultError> {
+            self.0.put(name, bytes)
+        }
+        fn claim_public(&self, name: &str, bytes: &[u8]) -> Result<bool, VaultError> {
+            self.0.claim_public(name, bytes)
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, VaultError> {
+            self.0.get(name)
+        }
+        fn contains(&self, name: &str) -> Result<bool, VaultError> {
+            self.0.contains(name)
+        }
+        fn delete(&self, name: &str) -> Result<(), VaultError> {
+            self.0.delete(name)
+        }
+        fn claim_secret(&self, name: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+            self.0.claim_secret(name, bytes)
+        }
+    }
+
+    #[test]
+    fn two_networks_keep_their_items_apart_in_one_platform_store() {
+        let platform = Arc::new(MemoryStore::new());
+        let on = |network: Network| {
+            Namespaced::new(
+                secret_namespace(network),
+                Box::new(Shared(platform.clone())),
+            )
+        };
+        let (production, staging) = (on(Network::Production), on(Network::Staging));
+        let name = item_name("QmScid");
+
+        production.put(&name, b"production key").unwrap();
+        assert!(!staging.contains(&name).unwrap());
+        assert_eq!(staging.get(&name).unwrap(), None);
+        staging.put(&name, b"staging key").unwrap();
+        assert_eq!(production.get(&name).unwrap().unwrap(), b"production key");
+        assert_eq!(staging.get(&name).unwrap().unwrap(), b"staging key");
+        staging.delete(&name).unwrap();
+        assert_eq!(production.get(&name).unwrap().unwrap(), b"production key");
+        // Production keeps the names it always had.
+        assert!(platform.contains(&name).unwrap());
+    }
 
     #[test]
     fn a_device_key_that_is_not_base58_names_no_item() {
@@ -3020,6 +3159,50 @@ mod tests {
         assert!(keyring.items.contains(&name).unwrap());
         assert!(!FileStore::new(dir.path()).contains(&name).unwrap());
         assert_eq!(placed.get(&name).unwrap().as_deref(), Some(&b"sealed"[..]));
+    }
+
+    #[test]
+    fn a_promoted_staging_key_is_refused_not_absent_when_the_service_is_down_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Keyring::new(true);
+        let composed = |keyring: &Keyring| {
+            let (items, up) = (keyring.items.clone(), keyring.up.clone());
+            PlacedStore::new(
+                Box::new(FileStore::new(dir.path())),
+                Some(Box::new(namespaced_reconnecting(
+                    StoreKind::SecretService,
+                    dir.path().to_path_buf(),
+                    secret_namespace(Network::Staging),
+                    Box::new(move || {
+                        if up.load(std::sync::atomic::Ordering::SeqCst) {
+                            Ok(Box::new(Session(items.clone())) as Box<dyn SecretStore>)
+                        } else {
+                            Err(VaultError::Unavailable("no Secret Service".into()))
+                        }
+                    }),
+                ))),
+                dir.path().join(PLACEMENT_LOCK),
+            )
+        };
+        let (kept, staged) = (item_name("QmScid"), staged_name("QmScid"));
+        let store = composed(&keyring);
+        store.put(&staged, b"sealed").unwrap();
+        store.rename(&staged, &kept).unwrap();
+        assert!(keyring
+            .items
+            .contains("staging:coasys.identity/QmScid")
+            .unwrap());
+
+        keyring.set_up(false);
+        let restarted = composed(&keyring);
+        assert!(matches!(
+            restarted.contains(&kept),
+            Err(VaultError::Unavailable(_))
+        ));
+        assert!(matches!(
+            restarted.get(&kept),
+            Err(VaultError::Unavailable(_))
+        ));
     }
 
     #[test]
