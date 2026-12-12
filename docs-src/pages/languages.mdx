@@ -355,8 +355,8 @@ A mountable Language exports both of these, or neither:
 
 | Export | Returns | Purpose |
 |---|---|---|
-| `mountShapes()` | `{ version, shapes: [{ name, shape }] }` | The SHACL shape of each class the Language mounts. When `version` changes, the executor installs the shapes again. |
-| `mountSnapshot()` | `{ entries: [{ class, address, data }] }` | Every record to show now. `class` is a name from `mountShapes()`. `address` is the expression address without the `<language>://` prefix. `data` is a JSON object of property values, keyed by property name. |
+| `mountShapes()` | `{ version, shapes: [{ name, shape }] }` | The SHACL shape of each class. A member adopts a changed version by mounting again; resync reports `shapesBehind` until then. |
+| `mountSnapshot()` | `{ entries: [{ class, address, data, author?, timestamp? }] }` | Every record to show now. `class` is a name from `mountShapes()`. `address` is the expression address without the `<language>://` prefix. `data` is a JSON object of property values, keyed by property name. |
 
 The WIT form is `interface mount` in
 [`ad4m-lang.wit`](https://github.com/coasys/ad4m/blob/dev/docs-src/ad4m-lang.wit).
@@ -459,7 +459,7 @@ An app or agent mounts a Language into a perspective it owns:
 
 ```typescript
 await perspective.mount(languageAddress);      // install shapes, copy records
-await perspective.mounts();                    // addresses of mounted Languages
+await perspective.mounts();                    // purposes, languages, phases, shapesBehind
 await perspective.syncMount(languageAddress);  // re-read now: { added, removed }
 await perspective.unmount(languageAddress);    // remove the copy
 ```
@@ -468,20 +468,21 @@ The RPC methods are `perspective.mount`, `perspective.unmount`,
 `perspective.syncMount` and `perspective.mounts`. When you mount, the
 executor:
 
-1. Refuses a Language that does not export both mount functions.
-2. Refuses a class whose name, class IRI or SHACL node already belongs to
-   another mount, or to a subject class that no mount installed. One
-   class has one owner. The claim stays with the Language in that
-   perspective, also after an unmount, so only the same Language address
-   can install that class there again.
-3. Installs the shapes from `mountShapes()`.
-4. Reads `mountSnapshot()` and writes each record as links.
-5. Writes the mount link `ad4m://self -[ad4m://mount]-> <language>://project`.
-   This is the last step. If the mount returns an error before this step,
-   it is rolled back: there is no mount link and there are no records.
+1. Checks that the caller owns the perspective and reads the Language's shapes and snapshot.
+2. Refuses a class held by another purpose or registered outside a mount.
+3. Writes the shapes and a signed Shared entry in one diff:
+   `ad4m://dna -[ad4m://mount]-> literal:json:{v,purpose,language,shapesVersion,classes}`.
+   The purpose defaults to the Language's name.
+4. Reconciles the local mirror with the entry in force. Peers receiving that entry
+   activate the same Language through the existing language trust checks.
 
-`unmount` removes every link the mount wrote and the mount link. The
-installed classes stay.
+`unmount` writes a new entry with `language: null` and removes the purpose's
+shapes. The caller must own the perspective, including when retrying cleanup after
+the entry is gone. Each executor deactivates the mount and removes its mirror. Class claims
+belong to the purpose while its entry holds them, so another build can replace it.
+`perspective.mounts` reports each purpose's language, classes, entry author and time,
+phase, and `shapesBehind`. The last field compares the observed Language version
+with the entry's `shapesVersion`; resync never changes the shared shapes.
 
 ### How a record becomes links
 
@@ -496,11 +497,13 @@ shape:
   that is an absolute IRI writes that IRI. Every other value is stored as
   a `literal:` IRI.
 
-All links of a mount, the mount link included, are `Local`. They are
-never committed to the perspective's link Language, so a mount belongs
-to the agent that made it and does not sync to the other members of a
-neighbourhood. Each member who wants the records mounts the Language in
-their own perspective.
+Mirror links are unsigned and `Local`; the Shared entry and shapes sync through
+the neighbourhood's link Language. Records arrive through the mounted Language.
+Every mirror link carries the record's author and timestamp. An absent or empty
+author falls back to the Language address; an absent timestamp gets a stable
+local observation time. An author- or time-only update rewrites the record's links.
+Ordinary model queries show marked mirror records, but flow `requires` evidence
+uses signed links only.
 
 The executor marks each link that a mount writes. A sync or an unmount
 changes only marked links, so a link that a user or app adds under
@@ -517,9 +520,14 @@ mark.
 - **Resync:** pushed changes are best effort. Every 15 seconds the
   executor reads `mountSnapshot()` again and applies the difference. A
   record that the snapshot no longer lists is removed. A new
-  `mountShapes()` version installs the shapes first. A change that
-  arrives while a mount is still in progress waits for the next resync.
-- **On demand:** `syncMount` runs the same resync at once.
+  `mountShapes()` version sets `shapesBehind` until a member adopts it.
+  Changes received while activation is in progress are queued and applied in sequence
+  order after its snapshot. A change whose queue lock is reached after activation
+  applies immediately. The queue holds 256 changes; overflow triggers a fresh snapshot.
+  Activation rechecks the entry revision before and after writing.
+- **On demand:** `syncMount` runs the same resync at once. A read waits at most
+  75 seconds. Timeout or caller cancellation leaves its single-flight slot held
+  until the Language call settles; another read is refused and logged meanwhile.
 - **Order:** each change and each snapshot gets a sequence number when
   the executor receives it. An older change never overwrites a newer one,
   and a snapshot read before a change does not remove that change's
@@ -559,10 +567,14 @@ a resync. A `create` must return the `address` of the new record, and
 the write, and
 that agent needs the `expression:update` capability. On a multi-user
 executor, a managed user's interaction runs as that user. A mount reads
-`mountSnapshot()` as the perspective's owner, and only the owner can mount.
-A perspective with more than one owner can't mount a Language, and an agent
-can't join a neighbourhood whose perspective has a mount unless it already
-owns that perspective.
+`mountSnapshot()` as the perspective's single owner. A second local owner cannot
+join a perspective while a mount binding is in force, local mount work remains,
+or the store still holds marked mirror data. A perspective with several owners
+cannot mount a Language. Interaction interactions run as their caller.
+
+Template parameters are public language metadata. Put per-user secrets, such as
+a GitHub token or a project passphrase, in local language settings, never in a
+mount entry or template data. A local template is not a secret store.
 
 **Rules:**
 

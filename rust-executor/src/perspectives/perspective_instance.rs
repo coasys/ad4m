@@ -1,5 +1,4 @@
 use super::hosted_status;
-use super::model_query::is_safe_iri_target;
 use super::model_query::load_shape_from_store;
 use super::model_query::shape::find_class;
 use super::model_query::types::{ModelShape, ShapeResolver};
@@ -35,6 +34,7 @@ use crate::types::{
     PerspectiveExpression, PerspectiveHandle, PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent,
     PerspectiveState, PerspectiveStateFilter,
 };
+#[cfg(test)]
 use ad4m_literal::Literal;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
@@ -70,10 +70,27 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
-// `interact` commands: shape actions that invoke a language interaction (design §3).
+// `call` actions: shape actions that call into a language (design §3).
 mod interaction_commands;
+// Mounted languages: the language's records mirrored as Local links
+// (design §1, §2).
+mod mounts;
+pub(crate) use mounts::owner_context_of;
+// Each mount's lifecycle phase, generation and apply lock.
+mod mount_lifecycle;
+// Which mount owns which class.
+mod mount_classes;
+// Unsigned Local mirror links and their provenance.
+mod mount_links;
+// The shared mount entry and the log rule: which mounts are in force.
+pub(crate) mod mount_entry;
+// Who may change mounts (H1) and which entries count (H2).
+mod mount_authority;
 pub(crate) use abstract_classes::Staged;
+pub(crate) use mount_lifecycle::next_mount_seq;
 mod containment;
+// Test seam: deterministic pause points in the mount engine's runs.
+pub(crate) mod mount_gates;
 // Class registration and the registry of shapes.
 mod shapes;
 #[cfg(test)]
@@ -132,6 +149,22 @@ mod abstract_tests;
 #[cfg(test)]
 #[path = "perspective_instance/interaction_commands_tests.rs"]
 mod interaction_commands_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mounts_tests.rs"]
+mod mounts_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_lifecycle_tests.rs"]
+mod mount_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_ownership_tests.rs"]
+mod mount_ownership_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_shared_tests.rs"]
+mod mount_shared_tests;
 
 #[cfg(test)]
 #[path = "perspective_instance_join_tests.rs"]
@@ -786,6 +819,9 @@ pub struct PerspectiveInstance {
     /// Resource counters of this perspective (`GET /metrics`). They go with the instance:
     /// a removed perspective leaves the output.
     pub metrics: Arc<crate::metrics::PerspectiveCounters>,
+    /// Each mounted language's lifecycle phase, generation and apply lock
+    /// (`mount_lifecycle`).
+    mount_lifecycles: Arc<mount_lifecycle::MountLifecycles>,
     /// The last sync, commit and inbound diff (`perspective.status`). A std mutex: held
     /// for a field write, never across an await.
     status_records: Arc<std::sync::Mutex<status::StatusRecords>>,
@@ -950,6 +986,7 @@ impl PerspectiveInstance {
             flow_pass_queue: Arc::new(std::sync::Mutex::new(Default::default())),
             flow_pass_lock: Arc::new(Mutex::new(())),
             metrics: Arc::new(Default::default()),
+            mount_lifecycles: Arc::new(Default::default()),
             status_records: Arc::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             language_storage: Arc::new(Default::default()),
@@ -1076,6 +1113,10 @@ impl PerspectiveInstance {
     }
 
     pub async fn start_background_tasks(self) {
+        // `restore_mounts` needs `&mut self` (it writes links), which cannot
+        // share this borrow with the `&self` loops — a clone is the same
+        // instance.
+        let mut mount_restore = self.clone();
         let _ = join!(
             self.ensure_link_language(),
             self.notification_check_loop(),
@@ -1085,6 +1126,8 @@ impl PerspectiveInstance {
             self.fallback_sync_loop(),
             self.auto_processor_supervisor(),
             self.flow_pass_at_load(),
+            mount_restore.restore_mounts(),
+            self.mount_resync_loop(),
         );
     }
 
@@ -5916,52 +5959,9 @@ impl PerspectiveInstance {
                 }
             }
         } else {
-            let uri = match value {
-                serde_json::Value::String(s) => {
-                    // If the value is already a well-formed absolute IRI, store it as a
-                    // raw NamedNode target. Otherwise wrap it in a `literal:string:*`
-                    // URI so link targets are always valid IRIs and stay round-trippable
-                    // through the query side. The predicate is shared with
-                    // `model_query::utils::looks_like_absolute_iri` — see
-                    // `is_safe_iri_target` for why they MUST agree.
-                    if is_safe_iri_target(s) {
-                        s.clone()
-                    } else {
-                        Literal::from_string(s.clone())
-                            .to_url()
-                            .map_err(|e| anyhow!("Failed to encode string as literal URI: {}", e))?
-                    }
-                }
-                serde_json::Value::Number(n) => {
-                    if let Some(f) = n.as_f64() {
-                        Literal::from_number(f)
-                            .to_url()
-                            .map_err(|e| anyhow!("Failed to encode number as literal URI: {}", e))?
-                    } else {
-                        Literal::from_string(value.to_string())
-                            .to_url()
-                            .map_err(|e| anyhow!("Failed to encode number as literal URI: {}", e))?
-                    }
-                }
-                // Booleans become deterministic `literal:boolean:` IRIs, matching
-                // the TS `valueToLiteralIri` / `Literal` encoding. The storage
-                // layer turns these into typed `xsd:boolean` terms for indexed
-                // WHERE matching, and the read path decodes them back to a JSON
-                // bool. The Rust `Literal` helper has no boolean variant, so we
-                // format the wire form directly.
-                serde_json::Value::Bool(b) => format!("literal:boolean:{b}"),
-                // Objects / arrays become deterministic `literal:json:` IRIs so
-                // they round-trip back to JSON values rather than being stored
-                // as raw `value.to_string()` targets (which the storage layer
-                // would keep as opaque NamedNode IRIs and read back as strings).
-                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                    Literal::from_json(value.clone())
-                        .to_url()
-                        .map_err(|e| anyhow!("Failed to encode JSON as literal URI: {}", e))?
-                }
-                serde_json::Value::Null => value.to_string(),
-            };
-            Ok(uri)
+            // Deterministic `literal:` storage — shared with the mount
+            // engine, which expands records through the same encoding.
+            super::model_query::utils::literal_target(value)
         }
     }
 

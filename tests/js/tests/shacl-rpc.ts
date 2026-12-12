@@ -89,6 +89,9 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await interact("project", "reset");
                 await withPerspective("interaction-commands", async p => {
                     const command = (source: string, predicate: string) => [{ action: "interact", source, predicate, target: "{}" }];
+                    // An interaction goes only to a language a purpose in force holds for the class:
+                    // mount it, then pin the shape this test writes through.
+                    await p.mount(lang);
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "mounttest://MountThing",
                         constructor_actions: command(`${lang}://class/MountThing`, "create"),

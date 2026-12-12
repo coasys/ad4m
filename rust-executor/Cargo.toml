@@ -311,6 +311,7 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 
 # Native tests. Several of these crates do not build for wasm32 (mockito, tokio-tungstenite).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1.25.0", features = ["test-util"] }
 tempfile = "3"
 # Already in the lockfile as a transitive dependency; test-only certificate
 # fixtures for the MCP TLS end-to-end test.

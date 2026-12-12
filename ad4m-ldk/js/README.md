@@ -235,8 +235,10 @@ every 15 seconds, so a missed signal is corrected then.
 - An interaction runs as the agent who made the write. On a multi-user executor
   that can be a managed user, so use the host imports (`agentDid()` and
   the rest) instead of a cached identity.
-- `mountSnapshot()` runs as the owner of the mounting perspective. A perspective
-  with more than one owner can't mount a Language.
+- `mountSnapshot()` runs as the mounting perspective's single owner.
+  A second local owner cannot join while a mount binding is in force, local mount
+  work remains, or the store still holds marked mirror data. A perspective with
+  several owners cannot mount a Language.
 
 ## Optional extensions
 

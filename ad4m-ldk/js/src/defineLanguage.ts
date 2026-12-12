@@ -139,8 +139,8 @@ export interface MountClassesSpec {
     /** The classes this language mounts. */
     classes: MountClass[];
     /**
-     * The `mountShapes()` format version — the mount engine re-installs
-     * when it changes. A thunk when the version moves at runtime.
+     * The `mountShapes()` format version. A mismatch reports `shapesBehind`;
+     * an owner adopts it by mounting again. A thunk when it moves at runtime.
      */
     version: string | (() => string | Promise<string>);
     /** The records to show in the mounted perspective. */

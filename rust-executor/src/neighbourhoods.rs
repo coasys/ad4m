@@ -158,6 +158,22 @@ pub async fn install_neighbourhood_with_context(
                 context,
                 url
             );
+            // Keep the check and both owner mutations atomic with reserving a first mount.
+            let _membership = p.mount_membership_lock().await;
+            // Mount storage is shared by the perspective: a second owner would read the
+            // mirror of the first owner's mount. Refuse a new owner while a binding is in
+            // force, local work has not retired, or marked mirror data remains.
+            let joiner = crate::perspectives::perspective_instance::owner_context_of(Some(
+                crate::agent::did_for_context(context)?,
+            ));
+            if !p.is_owned_as(&joiner).await
+                && (p.has_local_mount_presence().await? || !p.mounts().await?.is_empty())
+            {
+                return Err(anyhow!(
+                    "neighbourhood {url} has a mount binding, local mount work, or mirror data for its owner on this executor; \
+                     another local agent cannot join it because a mount requires a single owner"
+                ));
+            }
             if let Some(user_did) = context.managed_did().map(str::to_string) {
                 // Update database
                 crate::db_backend::db_backend().add_owner_to_neighbourhood(&url, &user_did)?;

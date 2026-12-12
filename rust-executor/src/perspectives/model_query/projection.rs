@@ -14,6 +14,7 @@
 //! Projections can also filter by target properties (via `where`) and by
 //! reifier metadata (author/timestamp).
 
+use super::types::VerificationPolicy;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -54,7 +55,7 @@ use crate::types::LinkStatus;
 /// When `proj.target_shape` is set, raw target IRIs are replaced with fully
 /// hydrated model instances via a recursive `execute_model_query_inner` call
 /// (one batch per projection key, eliminating TS-side round-trips). That call
-/// inherits the parent query's `link_status` and `include_unverified`.
+/// inherits the parent query's `link_status` and `verification`.
 pub(super) async fn resolve_projections(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -64,8 +65,9 @@ pub(super) async fn resolve_projections(
     resolver: &dyn ShapeResolver,
     depth: u8,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), anyhow::Error> {
+    let verification = verification.into();
     if instances.is_empty() || projections.is_empty() {
         return Ok(());
     }
@@ -83,7 +85,7 @@ pub(super) async fn resolve_projections(
     let parent_constraint = values_or_str_filter("parent", &parent_ids);
     let guard = LinkGuard {
         status: link_status,
-        include_unverified,
+        verification,
     };
 
     for (key, proj) in projections {
@@ -331,7 +333,7 @@ pub(super) async fn resolve_projections(
                                 where_clause: Some(sub_where),
                                 deep_query: Some(true),
                                 link_status: link_status.cloned(),
-                                include_unverified,
+                                verification_policy: verification,
                                 ..ModelQueryInput::default()
                             };
 

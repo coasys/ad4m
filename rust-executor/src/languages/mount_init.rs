@@ -1,0 +1,438 @@
+//! Bound mount reads before any mirror writes (initial mount, sync and restore).
+use std::{future::Future, time::Duration};
+
+use anyhow::Result;
+use serde::Serialize;
+
+use super::error::LanguageError;
+
+/// The language API does not expose a cell id. Name the language, not a guessed cell.
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum MountError {
+    #[error("CellError(InitTimeout): language {language_address} did not initialize after {after_ms} ms ({attempts} attempts)")]
+    CellInitTimeout {
+        language_address: String,
+        after_ms: u64,
+        attempts: usize,
+    },
+    #[error("MountReadTimeout: language {language_address} timed out reading the mount after {after_ms} ms")]
+    ReadTimeout {
+        language_address: String,
+        after_ms: u64,
+    },
+    /// Review finding 6: a read that timed out has not settled yet; no
+    /// second read starts beside it.
+    #[error("MountReadStillRunning: language {language_address} is still answering a mount read started {since_ms} ms ago")]
+    ReadStillRunning {
+        language_address: String,
+        since_ms: u64,
+    },
+}
+
+/// The languages with a mount read in flight, and when it started (review
+/// finding 6: single flight per language). A read that times out keeps its
+/// entry until the underlying call settles: the timeout does not cancel a
+/// language or Holochain call, so the next tick must not start another one
+/// beside it. The read task owns the entry even when its caller is cancelled.
+static READS_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Clears a language's in-flight entry when dropped.
+struct InFlight(String);
+
+impl InFlight {
+    fn begin(language: &str) -> Result<Self> {
+        let mut reads = READS_IN_FLIGHT.lock().unwrap();
+        if let Some(started) = reads.get(language) {
+            log::warn!(
+                "mount read for {language} is still running after {} ms; no second read started",
+                started.elapsed().as_millis()
+            );
+            return Err(MountError::ReadStillRunning {
+                language_address: language.to_owned(),
+                since_ms: started.elapsed().as_millis() as u64,
+            }
+            .into());
+        }
+        reads.insert(language.to_owned(), std::time::Instant::now());
+        Ok(InFlight(language.to_owned()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        READS_IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
+
+// One end-to-end budget for shapes plus snapshot, on every mount read path.
+const MOUNT_READ_TIMEOUT: Duration = Duration::from_secs(75);
+
+pub(crate) async fn read_mount<T, F, Fut>(language: &str, read: F) -> Result<T>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, LanguageError>> + Send + 'static,
+    T: Send + 'static,
+{
+    read_single_flight(language, read, MOUNT_READ_TIMEOUT, Duration::from_secs(1)).await
+}
+
+/// [`read_mount`] with its budget: one read per language at a time. The
+/// read runs in a task with no deadline of its own. That task holds the
+/// in-flight entry until it settles, even if the caller is cancelled or its
+/// budget ends first. The budget limits the caller's wait (`ReadTimeout`).
+async fn read_single_flight<T, F, Fut>(
+    language: &str,
+    read: F,
+    budget: Duration,
+    backoff: Duration,
+) -> Result<T>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, LanguageError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let in_flight = InFlight::begin(language)?;
+    let saw_init_timeout = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let running_read = read_retrying(
+        language.to_owned(),
+        read,
+        backoff,
+        saw_init_timeout.clone(),
+        attempts.clone(),
+    );
+    let mut running = tokio::spawn(async move {
+        let _in_flight = in_flight;
+        running_read.await
+    });
+    match tokio::time::timeout(budget, &mut running).await {
+        Ok(result) => result?,
+        Err(_) => {
+            // Dropping a JoinHandle detaches the read; only its completion releases admission.
+            log::warn!("mount read for {language} exceeded its wait budget; keeping it in flight");
+            let after_ms = budget.as_millis() as u64;
+            let attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
+            Err(
+                if saw_init_timeout.load(std::sync::atomic::Ordering::SeqCst) {
+                    MountError::CellInitTimeout {
+                        language_address: language.to_owned(),
+                        after_ms,
+                        attempts,
+                    }
+                } else {
+                    MountError::ReadTimeout {
+                        language_address: language.to_owned(),
+                        after_ms,
+                    }
+                }
+                .into(),
+            )
+        }
+    }
+}
+
+/// The retry loop of a mount read, with no deadline (`read_single_flight`
+/// sets it): a `CellError(InitTimeout)` is retried up to three times.
+async fn read_retrying<T, F, Fut>(
+    language: String,
+    mut read: F,
+    backoff: Duration,
+    saw_init_timeout: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, LanguageError>>,
+{
+    use std::sync::atomic::Ordering;
+    let start = tokio::time::Instant::now();
+    loop {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        match read().await {
+            Ok(value) => return Ok(value),
+            Err(LanguageError::RuntimeError { message, .. })
+                if message.contains("CellError(InitTimeout)") =>
+            {
+                saw_init_timeout.store(true, Ordering::SeqCst);
+                if attempt == 3 {
+                    return Err(MountError::CellInitTimeout {
+                        language_address: language,
+                        after_ms: start.elapsed().as_millis() as u64,
+                        attempts: attempt,
+                    }
+                    .into());
+                }
+                tokio::time::sleep(backoff * attempt as u32).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// The retry and deadline policy of [`read_single_flight`] without the
+/// single-flight entry, for the policy tests: on the deadline the read is
+/// dropped.
+#[cfg(test)]
+async fn read_with_policy<T, F, Fut>(
+    language: &str,
+    read: F,
+    budget: Duration,
+    backoff: Duration,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, LanguageError>>,
+{
+    let saw_init_timeout = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let running = read_retrying(
+        language.to_owned(),
+        read,
+        backoff,
+        saw_init_timeout.clone(),
+        attempts.clone(),
+    );
+    match tokio::time::timeout(budget, running).await {
+        Ok(result) => result,
+        Err(_) => {
+            let after_ms = budget.as_millis() as u64;
+            Err(
+                if saw_init_timeout.load(std::sync::atomic::Ordering::SeqCst) {
+                    MountError::CellInitTimeout {
+                        language_address: language.to_owned(),
+                        after_ms,
+                        attempts: attempts.load(std::sync::atomic::Ordering::SeqCst),
+                    }
+                } else {
+                    MountError::ReadTimeout {
+                        language_address: language.to_owned(),
+                        after_ms,
+                    }
+                }
+                .into(),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending};
+    use tokio::time::{sleep, timeout, Instant};
+
+    fn init_error() -> LanguageError {
+        LanguageError::RuntimeError {
+            address: "acorn".into(),
+            message: "Conductor API error: CellError(InitTimeout)".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_cell_read_returns_typed_deadline() {
+        let calls = Cell::new(0);
+        let result = timeout(
+            Duration::from_secs(2),
+            read_with_policy(
+                "acorn",
+                || {
+                    calls.set(calls.get() + 1);
+                    pending::<Result<(), LanguageError>>()
+                },
+                Duration::from_secs(1),
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("mount read must settle before the outer watchdog");
+        assert_eq!(calls.get(), 1, "an unsettled call must never be retried");
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<MountError>(),
+            Some(MountError::ReadTimeout { after_ms: 1000, .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_init_timeout_retries_then_succeeds() {
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        let result = read_with_policy(
+            "acorn",
+            || {
+                calls.set(calls.get() + 1);
+                std::future::ready(if calls.get() < 3 {
+                    Err(init_error())
+                } else {
+                    Ok(42)
+                })
+            },
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!(calls.get(), 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_timeout_exhaustion_is_typed_and_capped() {
+        let calls = Cell::new(0);
+        let error = read_with_policy::<(), _, _>(
+            "acorn",
+            || {
+                calls.set(calls.get() + 1);
+                std::future::ready(Err(init_error()))
+            },
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 3);
+        let typed = error.downcast_ref::<MountError>().unwrap();
+        assert_eq!(
+            serde_json::to_value(typed).unwrap(),
+            serde_json::json!({
+                "kind": "cellInitTimeout", "languageAddress": "acorn", "afterMs": 3000, "attempts": 3
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_is_shared_by_attempts_and_backoff() {
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        let error = read_with_policy::<(), _, _>(
+            "acorn",
+            || {
+                calls.set(calls.get() + 1);
+                async {
+                    sleep(Duration::from_secs(2)).await;
+                    Err(init_error())
+                }
+            },
+            Duration::from_secs(4),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<MountError>(),
+            Some(MountError::CellInitTimeout {
+                after_ms: 4000,
+                attempts: 2,
+                ..
+            })
+        ));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_failures_are_not_retried_or_reclassified() {
+        let calls = Cell::new(0);
+        let error = read_with_policy::<(), _, _>(
+            "acorn",
+            || {
+                calls.set(calls.get() + 1);
+                std::future::ready(Err(LanguageError::SerializationError {
+                    message: "invalid snapshot".into(),
+                }))
+            },
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(
+            error.downcast_ref::<LanguageError>(),
+            Some(LanguageError::SerializationError { .. })
+        ));
+    }
+
+    /// Review finding 6: a read that never returns blocks no tick, and no
+    /// later read starts beside it until it settles.
+    #[tokio::test]
+    async fn a_stuck_read_starts_no_second_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let language = format!("stuck-{}", uuid::Uuid::new_v4());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = Arc::new(tokio::sync::Mutex::new(Some(released)));
+        let read = {
+            let calls = calls.clone();
+            let released = released.clone();
+            move || {
+                let calls = calls.clone();
+                let released = released.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rx) = released.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Ok::<u32, LanguageError>(1)
+                }
+            }
+        };
+        let first = read_single_flight(
+            &language,
+            read.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            first.downcast_ref::<MountError>(),
+            Some(MountError::ReadTimeout { .. })
+        ));
+        for _ in 0..3 {
+            let next = read_single_flight(
+                &language,
+                read.clone(),
+                Duration::from_millis(50),
+                Duration::from_millis(1),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    next.downcast_ref::<MountError>(),
+                    Some(MountError::ReadStillRunning { .. })
+                ),
+                "{next}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a second read started");
+
+        // Once the stuck call settles, the next read runs.
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            if !READS_IN_FLIGHT.lock().unwrap().contains_key(&language) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let value = read_single_flight(
+            &language,
+            read,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
