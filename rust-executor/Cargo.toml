@@ -351,5 +351,3 @@ aws-lc-sys = { version = "0.35", features = ["prebuilt-nasm"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { version = "2.0.0-rc.4", features = ["load-dynamic"] }
 
-[patch.crates-io]
-rusqlite = { version = "0.40.0" }
