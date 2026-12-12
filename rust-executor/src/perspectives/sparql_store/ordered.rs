@@ -48,6 +48,7 @@ use super::type_index::{TypeRules, ALL_GRAPH, RDF_TYPE};
 use super::{EvalStop, SparqlStore, ONT_TIMESTAMP, RDF_REIFIES};
 use crate::types::prefixes;
 use anyhow::Error;
+use oxigraph::model::vocab::xsd;
 use oxigraph::model::NamedNode;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, Function, GraphPattern, OrderExpression,
@@ -349,6 +350,8 @@ struct Required<'a> {
 struct Parts<'a> {
     required: Vec<Required<'a>>,
     filters: Vec<&'a Expression>,
+    /// The `BIND`s: each variable with the expression it is bound to.
+    extends: Vec<(&'a Variable, &'a Expression)>,
     /// The `UNION`s, not read into.
     unions: Vec<&'a GraphPattern>,
     /// Whether an `OPTIONAL` is among the joins.
@@ -382,7 +385,14 @@ fn collect<'a>(
             conjuncts(expr, &mut parts.filters);
             collect(inner, graph, parts)
         }
-        GraphPattern::Extend { inner, .. } => collect(inner, graph, parts),
+        GraphPattern::Extend {
+            inner,
+            variable,
+            expression,
+        } => {
+            parts.extends.push((variable, expression));
+            collect(inner, graph, parts)
+        }
         GraphPattern::LeftJoin { left, .. } => {
             parts.optional = true;
             collect(left, graph, parts)
@@ -601,7 +611,8 @@ fn is_class_triple(r: &Required, member: &Variable) -> bool {
 }
 
 /// The text `STR(?variable) = "text"` compares `variable` with: how a class name that is not an
-/// IRI is matched.
+/// IRI is matched. Only a plain string (no language tag, datatype `xsd:string`) can equal the
+/// result of `STR`.
 fn string_of(expr: &Expression, variable: &Variable) -> Option<String> {
     let Expression::Equal(left, right) = expr else {
         return None;
@@ -611,6 +622,9 @@ fn string_of(expr: &Expression, variable: &Variable) -> Option<String> {
         | (Expression::Literal(l), call @ Expression::FunctionCall(..)) => (call, l),
         _ => return None,
     };
+    if literal.language().is_some() || literal.datatype() != xsd::STRING {
+        return None;
+    }
     match call {
         Expression::FunctionCall(Function::Str, args) if matches!(args.as_slice(), [Expression::Variable(v)] if v == variable) => {
             Some(literal.value().to_string())
@@ -620,7 +634,8 @@ fn string_of(expr: &Expression, variable: &Variable) -> Option<String> {
 }
 
 /// The classes `member` is required to be an instance of, and how many class patterns state
-/// them: a class pattern whose class the query does not name is left out of the first.
+/// them. A class pattern whose class the query does not name is left out of the first, and so is
+/// one whose `STR` filters name two different classes (no row matches it then).
 fn classes_of(parts: &Parts, member: &Variable) -> (Vec<String>, usize) {
     let triples: Vec<&Required> = parts
         .required
@@ -631,7 +646,11 @@ fn classes_of(parts: &Parts, member: &Variable) -> (Vec<String>, usize) {
         .iter()
         .filter_map(|r| match &r.triple.object {
             TermPattern::NamedNode(class) => Some(class.as_str().to_string()),
-            TermPattern::Variable(v) => parts.filters.iter().find_map(|f| string_of(f, v)),
+            TermPattern::Variable(v) => {
+                let mut names = parts.filters.iter().filter_map(|f| string_of(f, v));
+                let first = names.next()?;
+                names.all(|name| name == first).then_some(first)
+            }
             _ => None,
         })
         .collect();
@@ -709,8 +728,20 @@ fn members(
         })?;
     // No other pattern restricts the probe's reifiers or times: the earliest of them would not
     // be the member's time in the index then. A `VALUES` of the members selects from the list.
-    let own = [reifier.as_str(), time.as_str()];
+    // A `BIND` from the reifier or the time is the same restriction under another name.
     let selected = [member.as_str(), reifier.as_str(), time.as_str()];
+    let mut own = vec![reifier.as_str(), time.as_str()];
+    let extends: Vec<&(&Variable, &Expression)> = parts
+        .extends
+        .iter()
+        .chain(branch_parts.iter().flat_map(|b| b.extends.iter()))
+        .collect();
+    while let Some((alias, _)) = extends
+        .iter()
+        .find(|(alias, expr)| !own.contains(&alias.as_str()) && filter_mentions(expr, &own))
+    {
+        own.push(alias.as_str());
+    }
     let restricted = parts
         .required
         .iter()
@@ -826,9 +857,11 @@ fn links_count(parts: &Parts) -> Option<Vec<Target>> {
         return None;
     };
     let (reifier, triple) = reifies(only.triple)?;
-    // Any target: a variable of its own, that no `VALUES` binds.
+    // Any target: a variable of its own (not the source's, not the reifier's), that no `VALUES`
+    // binds.
     let plain_object = variable(&triple.object).is_some_and(|object| {
         variable(&triple.subject) != Some(object)
+            && object != reifier
             && !parts.binds(&[object.as_str(), reifier.as_str()])
     });
     let clean = only.graph.is_none()
