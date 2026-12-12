@@ -32,7 +32,6 @@ pub mod language_runtime_handle {
 }
 
 use crate::agent::AgentContext;
-use crate::types::InteractionCall;
 use anyhow::Error as AnyError;
 use error::LanguageError;
 use language::Language;
@@ -160,17 +159,6 @@ impl LanguageController {
             proof.insert("valid".to_string(), JsonValue::Bool(valid));
             proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
         }
-    }
-
-    /// A language interaction (an `interact` command's call): no language runtime
-    /// runs here.
-    pub async fn expression_interact(
-        &self,
-        url: &str,
-        _call: &InteractionCall,
-        _agent: &AgentContext,
-    ) -> Result<Option<String>, LanguageError> {
-        Err(unavailable(url))
     }
 
     /// `literal` signs and encodes without a language runtime — the same shared
