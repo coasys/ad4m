@@ -114,7 +114,7 @@ enum Domain {
     Log,
     /// Join the HoloFuel (Unyt) network through the AD4M hosting index
     #[command(
-        long_about = "Join HoloFuel through the AD4M hosting index. Typical flow: host-signup -> verify-email -> join -> status. Existing account: login -> join. request-proof is an advanced/debug step.\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status"
+        long_about = "Join HoloFuel through the AD4M hosting index.\n\nNew account:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456        # code from the signup email; --resend sends a new one\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nExisting account:\n  ad4m unyt login --email you@example.org\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine. request-proof is an advanced/debug step."
     )]
     Unyt {
         #[command(subcommand)]

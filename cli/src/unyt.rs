@@ -1128,6 +1128,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unyt_help_shows_the_new_and_existing_account_flows() {
+        use clap::Parser;
+        let help = crate::ClapApp::try_parse_from(["ad4m", "unyt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "New account",
+            "host-signup --email",
+            "verify-email --code",
+            "Existing account",
+            "login --email",
+            "unyt join",
+            "unyt status",
+        ] {
+            assert!(help.contains(needle), "{needle}\n{help}");
+        }
+    }
+
     #[tokio::test]
     async fn request_proof_posts_the_agent_key_with_the_token() {
         let mut server = mockito::Server::new_async().await;
