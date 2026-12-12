@@ -129,9 +129,9 @@ G=(git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false -c ini
 "${G[@]}" init -q --object-format=sha1 --bare "$TMP/origin.git"
 "${G[@]}" clone -q "$TMP/origin.git" "$TMP/repo" 2>/dev/null
 cd "$TMP/repo" || exit 1
-mkdir -p rust-executor/src/sfu docs
+mkdir -p rust-executor/src/sfu docs-src
 echo 'mod room;' > rust-executor/src/sfu/mod.rs
-echo 'page' > docs/index.md
+echo 'page' > docs-src/index.md
 "${G[@]}" add -A
 "${G[@]}" commit -qm "feat: first"
 "${G[@]}" push -q origin dev 2>/dev/null
@@ -224,13 +224,13 @@ pr run brand-new-dir/thing.rs
 pr run tests/js/new-helper.ts
 pr run tests/js/sdna/subject.pl
 # Several skipped files together still skip; one other file among them runs.
-pr skip README.md docs/index.md ui/src/App.tsx tests/js/tests/mcp-http.test.ts .github/workflows/x.yml
-pr run README.md docs/index.md tests/js/tests/mcp-http.test.ts rust-executor/src/pubsub.rs
-# A file moved from SFU code into docs/: the deletion counts (no rename detection).
+pr skip README.md docs-src/index.md ui/src/App.tsx tests/js/tests/mcp-http.test.ts .github/workflows/x.yml
+pr run README.md docs-src/index.md tests/js/tests/mcp-http.test.ts rust-executor/src/pubsub.rs
+# A file moved from SFU code into docs-src/: the deletion counts (no rename detection).
 "${G[@]}" checkout -q -B case dev
-"${G[@]}" mv rust-executor/src/sfu/mod.rs docs/sfu-mod.rs
+"${G[@]}" mv rust-executor/src/sfu/mod.rs docs-src/sfu-mod.rs
 "${G[@]}" commit -qm "move"
-check "a move out of SFU code into docs/ runs" 0 '^run: .*rust-executor/src/sfu/mod.rs' CIRCLE_BRANCH=case
+check "a move out of SFU code into docs-src/ runs" 0 '^run: .*rust-executor/src/sfu/mod.rs' CIRCLE_BRANCH=case
 
 # The full-ci label, decided once by heavy_gate: a labelled PR that touches only
 # skipped paths runs. heavy_gate (should-run-heavy.sh) writes its decision to
@@ -242,7 +242,7 @@ printf '%s' "$FAKE_BODY"
 EOF
 chmod +x "$TMP/bin/curl"
 "${G[@]}" checkout -q -B labelled dev
-change docs/index.md "label" "docs: labelled"
+change docs-src/index.md "label" "docs: labelled"
 : > "$TMP/bash_env"
 for label in "" full-ci; do
   : > "$TMP/bash_env"
@@ -267,7 +267,7 @@ done
 # Only the PR's own changes count: dev moves on (SFU change on dev), the PR merges
 # dev in, and the PR itself touches only skipped paths.
 "${G[@]}" checkout -q -B feat/y dev
-change docs/index.md "y" "docs: y"
+change docs-src/index.md "y" "docs: y"
 "${G[@]}" checkout -q dev
 change rust-executor/src/sfu/mod.rs "mod cascade;" "feat: sfu cascade on dev"
 "${G[@]}" push -q origin dev 2>/dev/null
@@ -283,9 +283,9 @@ check "no changes of its own skips" 10 '^skip: no changes' CIRCLE_BRANCH=empty
 # The script fetches dev itself: a stale local origin/dev must not count dev's
 # own changes as the PR's.
 "${G[@]}" checkout -q dev
-change docs/index.md "z" "docs: z"
+change docs-src/index.md "z" "docs: z"
 "${G[@]}" checkout -q -b feat/z
-change docs/index.md "z2" "docs: z2"
+change docs-src/index.md "z2" "docs: z2"
 "${G[@]}" checkout -q dev
 change rust-executor/src/sfu/mod.rs "mod pipe;" "feat: sfu pipe on dev"
 "${G[@]}" push -q origin dev 2>/dev/null

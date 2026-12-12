@@ -7,3 +7,7 @@
 [submodule "tests/test_helper/bats-assert"]
 	path = tests/test_helper/bats-assert
 	url = https://github.com/bats-core/bats-assert.git
+[submodule "we"]
+	path = we
+	url = https://github.com/coasys/we.git
+	branch = dev

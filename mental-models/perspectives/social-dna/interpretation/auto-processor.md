@@ -22,6 +22,6 @@ An **auto-processor** is an `AutoProcessor` instance in a perspective that makes
 - [perspectives/auto_processor/](../../../../rust-executor/src/perspectives/auto_processor): [config.rs](../../../../rust-executor/src/perspectives/auto_processor/config.rs) (`AutoProcessorConfig`, `load_processors`), [watcher.rs](../../../../rust-executor/src/perspectives/auto_processor/watcher.rs) (`WatcherState`, `elect_author`, `select_online_managed_users`), [cursor.rs](../../../../rust-executor/src/perspectives/auto_processor/cursor.rs), [claim.rs](../../../../rust-executor/src/perspectives/auto_processor/claim.rs) (`ProcessingClaim`, `try_claim`, `settle_claim`, `confirm_claim`, `batch_key`), [events.rs](../../../../rust-executor/src/perspectives/auto_processor/events.rs).
 - [perspectives/perspective_instance.rs](../../../../rust-executor/src/perspectives/perspective_instance.rs): `auto_processor_supervisor`, `managed_user_auto_processor_supervisor`, `auto_processor_watch_loop`, `run_auto_processor_tick`.
 - [hardwired_sdna/auto_processor.json](../../../../rust-executor/src/perspectives/hardwired_sdna/auto_processor.json); SDK [core/src/perspectives/AutoProcessor.ts](../../../../core/src/perspectives/AutoProcessor.ts).
-- Design: [docs/auto-processor-batch-cursor.md](../../../../docs/auto-processor-batch-cursor.md).
+- Design: [planning/auto-processor-batch-cursor-2026-08-13.md](../../../../planning/auto-processor-batch-cursor-2026-08-13.md).
 
 </details>

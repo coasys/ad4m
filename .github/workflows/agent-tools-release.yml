@@ -1,0 +1,84 @@
+# Publishes the single-file build of WE's agent tools (@we/agent-tools, from the `we` submodule) as
+# a release of this repository. The executor compiles it in: rust-executor/build.rs downloads a
+# release by version and checks the files against the hashes it pins.
+#
+# Runs when an `agent-tools-v<version>` tag is pushed, <version> being
+# we/packages/agent-tools/package.json's. The release holds agent-tools.bundle.js, agent-tools.json
+# and SHA256SUMS.
+name: Agent tools release
+
+on:
+  push:
+    tags: ['agent-tools-v*']
+
+# Two pushes of one tag must not race to create the same release.
+concurrency:
+  group: agent-tools-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history, so the next step can tell whether the tagged commit is on dev.
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-build-we
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      # An executor pins a release by its hashes, so one built from a commit that never merged
+      # would be hard to take back.
+      - name: Check the tagged commit is on dev
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/dev; then
+            echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on dev. Merge the change first, then tag the merge."
+            exit 1
+          fi
+
+      - name: Check the tag matches the version
+        run: |
+          version="$(node -p "require('./we/packages/agent-tools/package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "agent-tools-v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match @we/agent-tools version $version. Set the version in WE, move the we submodule to it and tag agent-tools-v<version>."
+            exit 1
+          fi
+
+      - name: Build
+        run: scripts/build-we.sh agent-tools
+
+      # Files that differ from the ones build.rs already pins for this version would fail every
+      # executor build once published.
+      - name: Check the build against a pin of the same version
+        run: |
+          if grep -q "WE_AGENT_TOOLS_VERSION: &str = \"${GITHUB_REF_NAME#agent-tools-v}\"" rust-executor/build.rs; then
+            while read -r hash name; do
+              grep -q "\"$hash\"" rust-executor/build.rs || {
+                echo "::error::build.rs already pins version ${GITHUB_REF_NAME#agent-tools-v}, and the $name built here is a different file. Raise the version of @we/agent-tools."
+                exit 1
+              }
+            done < target/we/agent-tools/SHA256SUMS
+          fi
+
+      # A prerelease, so that it never becomes the repository's "Latest".
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "@we/agent-tools ${GITHUB_REF_NAME#agent-tools-v}, built from coasys/we@$(git -C we rev-parse HEAD)."
+            echo
+            echo '```'
+            cat target/we/agent-tools/SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" target/we/agent-tools/* \
+            --prerelease \
+            --title "Agent tools ${GITHUB_REF_NAME#agent-tools-v}" \
+            --notes-file notes.md

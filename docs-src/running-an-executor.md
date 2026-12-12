@@ -22,12 +22,10 @@ sudo mv ad4m-executor ad4m /usr/local/bin/
 
 > **Always use the latest release.** Check the [releases page](https://github.com/coasys/ad4m/releases) for the most recent version. Pre-release versions (e.g., `-rc1`) may also be available.
 
-Available assets per release:
-- `ad4m-cli-executor-linux-*-x64` — Executor binary (Linux)
-- `ad4m-cli-client-linux-*-x64` — CLI client (Linux)
-- `ADAM.Launcher_*_amd64.AppImage` — Desktop launcher (Linux)
-- `ADAM.Launcher_*_amd64.deb` — Desktop launcher (Debian/Ubuntu)
-- `ADAM_Launcher_*_aarch64.dmg` — Desktop launcher (macOS)
+Available assets per release, each with a `.sha256` file beside it:
+- `ad4m-cli-executor-linux-*-x64`, `ad4m-cli-executor-macos-*-aarch64` — Executor binary
+- `ad4m-cli-client-linux-*-x64`, `ad4m-cli-client-macos-*-aarch64` — CLI client
+- `Coasys-*-linux-x64.AppImage`, `Coasys-*-macos-aarch64.dmg`, `Coasys-*-android.apk` — the Coasys app
 
 Check the [releases page](https://github.com/coasys/ad4m/releases) for the latest version.
 

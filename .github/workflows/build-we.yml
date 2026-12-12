@@ -1,0 +1,37 @@
+# A pull request that moves WE or changes how it is built builds every target as a release
+# would, unsigned, and uploads nothing.
+name: Build WE
+
+on:
+  # bump-we.yml starts this on its branch: a PR opened with GITHUB_TOKEN starts nothing.
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - we
+      - .gitmodules
+      - scripts/build-we.sh
+      - scripts/link-we.cjs
+      - scripts/we-build-info.cjs
+      - scripts/we-version-code.cjs
+      - scripts/we-store-config.cjs
+      - .github/actions/require-secrets/**
+      - .github/actions/setup-build-we/**
+      - .github/actions/upload-release-file/**
+      - .github/workflows/agent-tools-release.yml
+      - .github/workflows/build-apps.yml
+      - .github/workflows/build-we.yml
+      - .github/workflows/publish.yml
+      - .github/workflows/publish_staging.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-we-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-apps.yml
+    with:
+      publish: false

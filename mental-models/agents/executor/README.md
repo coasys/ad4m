@@ -1,8 +1,10 @@
 # Executor
 
-The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`). It hosts the agents, runs the perspectives, the language runtimes and the executor services, and serves the APIs. The operator starts it with `ad4m-executor run`, or the **launcher** embeds it. The same crate builds for wasm32 as the [web executor](web/README.md): on that target the crate root is `lib_wasm.rs`, and the `web-executor` crate exposes in-memory boot and RPC dispatch through wasm-bindgen, with nothing stored on disk ([Web executor boot](web/boot.md)).
+The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`). It hosts the agents, runs the perspectives, the language runtimes and the executor services, and serves the APIs. The operator starts it with `ad4m-executor run`, or an app embeds it: the **launcher** (`ui/`) does, and no release ships it. The same crate builds for wasm32 as the [web executor](web/README.md): on that target the crate root is `lib_wasm.rs`, and the `web-executor` crate exposes in-memory boot and RPC dispatch through wasm-bindgen, with nothing stored on disk ([Web executor boot](web/boot.md)).
 
 **Why:** One process holds everything an agent needs, so an agent's data stays on the machine that runs it. Multi-user mode runs many agents on the same code paths, so a host can serve users who run no executor. Who may act on the executor is on [Access](../access/README.md).
+
+**Releases** ship the executor and CLI as binaries, and four apps built from the pinned `we/` submodule against the same commit: the Coasys Electron app (executor and `ad4m-custody` inside), the Android and iOS apps, and the web app. The docs site is released with them. The phone apps run no executor, and are built with the identity store of the executor's [bootstrap seed](../../languages/runtime/bootstrap-languages.md).
 
 **Parent:** [Agents](../README.md)
 
@@ -45,6 +47,7 @@ Every service is a global singleton (`lazy_static`, `OnceLock` or `OnceCell`): t
 - [rust-executor/src/config.rs](../../../rust-executor/src/config.rs): `Ad4mConfig`.
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs): the `ad4m-executor` binary.
 - [ui/src-tauri/src/lib.rs](../../../ui/src-tauri/src/lib.rs): the launcher, which embeds the executor, holds the admin credential and shows the operator's UI.
+- [.github/workflows/build-apps.yml](../../../.github/workflows/build-apps.yml) and [scripts/build-we.sh](../../../scripts/build-we.sh): what a release builds, called by `publish.yml` (production) and `publish_staging.yml` (staging).
 - [scripts/fmt.sh](../../../scripts/fmt.sh): formats the workspace, then runs rustfmt on `lib_native.rs` and `lib_wasm.rs`. `cargo fmt` does not follow the `include!` in [lib.rs](../../../rust-executor/src/lib.rs).
 
 </details>

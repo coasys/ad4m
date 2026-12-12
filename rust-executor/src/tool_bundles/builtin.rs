@@ -2,7 +2,7 @@
 //!
 //! WE's rules for its templates (what a valid one is, how a patch applies, the reference an agent
 //! reads) are JavaScript, and change with every WE release. Rather than a copy in Rust, the
-//! executor carries WE's own build of them, from a WE release: `build.rs` downloads the release's
+//! executor carries WE's own build of them, from an ad4m release: `build.rs` downloads the release's
 //! `agent-tools.bundle.js` and `agent-tools.json` (each toolset's tools as the bundle declares
 //! them, and the WE commit they came from), checks both against the hashes it pins, and this file
 //! compiles them in. Reading the tools from the manifest keeps the tool list static, so it is

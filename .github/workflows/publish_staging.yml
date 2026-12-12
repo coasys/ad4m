@@ -8,7 +8,7 @@ on:
 jobs:
   # A staging merge publishes the version that is in package.json, and that version is set by hand.
   # A version can be published once: npm refuses to overwrite one, and the launcher release is
-  # tagged `v<version>`. So a merge that did not bump the version would ship launcher binaries
+  # tagged `v<version>`. So a merge that did not bump the version would ship binaries
   # under a tag that already names other code, while npm kept the old packages. This job refuses
   # that before anything is tagged or published. A re-run of the same commit passes: the tag and
   # the packages' `gitHead` name this commit.
@@ -115,536 +115,89 @@ jobs:
       - name: Create Tags From
         id: create_tag
         uses: jaywcjlove/create-tag-action@v1.3.14
-      - name: create release ad4m launcher
+      - name: create release
         id: create-release
         uses: actions/create-release@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # This token is provided by Actions, you do not need to create your own token
         with:
           tag_name: ${{ steps.create_tag.outputs.version }}
-          release_name: ADAM (Launcher & CLI binaries) ${{ steps.create_tag.outputs.version }} Prerelease
-          body: See the assets to download this version and install.
-          draft: true
+          release_name: ADAM ${{ steps.create_tag.outputs.version }} Prerelease
+          body: |
+            See the assets to download this version and install: the Coasys app for Linux (`.AppImage`), macOS (`.dmg`) and Android (`.apk`), the headless executor and the CLI client. The iOS build goes to TestFlight. Each file has a `.sha256` beside it.
+
+            The headless executor for servers is `ad4m-cli-executor-linux-<version>-x64` (Linux x86_64) or `ad4m-cli-executor-macos-<version>-aarch64` (macOS, Apple silicon). Each has a `.sha256` file beside it. Download both into one folder and check the binary before you run it:
+
+            ```
+            sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256          # Linux
+            shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256  # macOS
+            ```
+
+            Both print `OK` for an intact download. See `docs-src/headless-executor.md` for running it.
+          draft: false
           prerelease: true
 
   # ============================================================================
-  # Generate V8 Deno Snapshot — runs on Linux, artifact shared to Windows
-  # Windows cannot build generate_snapshot.exe due to irreconcilable CRT
-  # mismatch (surrealdb-librocksdb-sys mt_static /MT vs V8/deno /MD).
-  # The snapshot is architecture-specific (x86_64) but OS-independent.
+  # The executor, the CLI client, the Coasys app (desktop, Android, iOS) and we-web, all from
+  # this commit. The release workflows share the jobs: .github/workflows/build-apps.yml.
   # ============================================================================
-  generate-deno-snapshot:
+  build:
+    needs:
+      - create-release
+    uses: ./.github/workflows/build-apps.yml
+    with:
+      publish: true
+      channel: staging
+      upload_url: ${{ needs.create-release.outputs.upload_url }}
+    secrets: inherit
+
+  # ============================================================================
+  # The docs site, built from this commit: attached to the prerelease and deployed to Netlify
+  # (docs-staging.ad4m.dev). A repository has one Pages site, and production has it.
+  # ============================================================================
+  docs:
+    needs:
+      - create-release
     runs-on: ubuntu-latest
-    container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
-
-    needs:
-      - create-release
-
+    permissions:
+      contents: write
     steps:
-    - name: Fetch source code
-      uses: actions/checkout@v3
-
-    - name: Use Node.js 24.x
-      uses: actions/setup-node@v3
-      with:
-        node-version: 24.x
-
-    - uses: pnpm/action-setup@v4
-
-    - name: pnpm Install
-      run: pnpm install --no-frozen-lockfile
-
-    - name: Create placeholder dapp/dist (include_dir! panics if dir missing)
-      # rust-executor/src/dapp_server.rs embeds include_dir!("dapp/dist");
-      # rust-executor/dapp is a symlink to the root dapp/ package.
-      run: mkdir -p dapp/dist
-
-    - name: Generate deno snapshot
-      env:
-        CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-        # A release always makes its snapshot from source, never from a stamp.
-        FORCE_DENO_SNAPSHOT: "1"
-      run: |
-        cd rust-executor && pnpm run build-deno-snapshot && cd ..
-
-    - name: Upload snapshot artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: deno-snapshot
-        # The snapshot and the two residual sources `residual_lazy.rs` includes.
-        path: |
-          rust-executor/CUSTOM_DENO_SNAPSHOT.bin
-          rust-executor/CUSTOM_DENO_SNAPSHOT.residual_esm.rs
-          rust-executor/CUSTOM_DENO_SNAPSHOT.residual_js.rs
-        if-no-files-found: error
-        retention-days: 1
-
-  # Linux Binary Build - Uses Docker container (all deps pre-installed)
-  # ============================================================================
-  build-launcher-binary-linux:
-    runs-on: ubuntu-latest
-    container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
-
-    needs:
-      - create-release
-
-    steps:
-    - name: Fetch source code
-      uses: actions/checkout@v3
-
-    - name: Extract version
-      id: extract_version
-      uses: Saionaro/extract-package-version@v1.1.1
-      with:
-        path: ui
-
-    # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
-    # The toml file specifies stable channel with wasm32-unknown-unknown target
-    - name: Verify Rust toolchain
-      run: rustc --version && cargo --version && rustup target list --installed | grep wasm
-
-    - name: pnpm Install
-      run: pnpm install --no-frozen-lockfile
-
-    - name: Build AD4M-CLI
-      env:
-        RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
-      run: pnpm build-libs
-
-    - name: Build Launcher binary
-      run: pnpm run package-ad4m
-      env:
-        # GitHub Actions container jobs don't always inherit the full system
-        # PKG_CONFIG_PATH. Set it explicitly so soup3-sys/webkit can find .pc files.
-        PKG_CONFIG_PATH: /usr/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig
-
-    - name: Upload Release Deb Asset
-      id: upload-release-deb-asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: target/release/bundle/deb/ADAM Launcher_${{ steps.extract_version.outputs.version }}_amd64.deb
-        asset_name: ADAM Launcher_${{ steps.extract_version.outputs.version }}_amd64.deb
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release AppImage Asset
-      id: upload-release-appimage-asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: target/release/bundle/appimage/ADAM Launcher_${{ steps.extract_version.outputs.version }}_amd64.AppImage
-        asset_name: ADAM Launcher_${{ steps.extract_version.outputs.version }}_amd64.AppImage
-        asset_content_type: application/octet-stream
-
-    #- name: Upload Release AppImage Update Asset
-    #  id: upload-release-appimage-asset-update
-    #  uses: actions/upload-release-asset@v1
-    #  env:
-    #    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    #  with:
-    #    upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-    #    asset_path: target/release/bundle/appimage/adam-launcher_${{ steps.extract_version.outputs.version }}_amd64.AppImage.tar.gz
-    #    asset_name: ADAM-Launcher_${{ steps.extract_version.outputs.version }}_amd64.deb.tar.gz
-    #    asset_content_type: application/octet-stream
-
-    #- name: Upload Release AppImage update sig Asset
-    #  id: upload-release-appimage-asset-update-sig
-    #  uses: actions/upload-release-asset@v1
-    #  env:
-    #    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    #  with:
-    #    upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-    #    asset_path: target/release/bundle/appimage/adam-launcher_${{ steps.extract_version.outputs.version }}_amd64.AppImage.tar.gz.sig
-    #    asset_name: ADAM-Launcher_${{ steps.extract_version.outputs.version }}_amd64.deb.tar.gz.sig
-    #    asset_content_type: application/octet-stream
-
-    - name: Upload Release AD4M CLI client Linux Binary
-      id: upload-release-linux-ad4m-cli-client-binary
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: target/release/ad4m
-        asset_name: ad4m-cli-client-linux-${{ steps.extract_version.outputs.version }}-x64
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release AD4M CLI executor Linux Binary
-      id: upload-release-linux-ad4m-cli-executor-binary
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: target/release/ad4m-executor
-        asset_name: ad4m-cli-executor-linux-${{ steps.extract_version.outputs.version }}-x64
-        asset_content_type: application/octet-stream
-
-  # ============================================================================
-  # macOS Binary Build - Uses aggressive caching (Docker not available on macOS)
-  # ============================================================================
-  build-launcher-binary-macos:
-    runs-on: macos-15
-
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      # ARM64 B/BL range fix: -ld_classic is set in .cargo/config.toml
-      # via [target.aarch64-apple-darwin] rustflags to ensure it reaches
-      # cargo through turbo. ld_classic generates branch island stubs.
-
-    needs:
-      - create-release
-
-    steps:
-    - name: Fetch source code
-      uses: actions/checkout@v3
-
-    # .cargo/config.toml links aarch64-apple-darwin with the Command Line Tools' ld-classic (the
-    # executor is past the B/BL range of ld-prime's output). The runner image's default Xcode is
-    # kept; the step fails early when the image no longer ships that linker.
-    - name: Check ld-classic (branch islands)
-      run: |
-        xcodebuild -version
-        ls -la /Library/Developer/CommandLineTools/usr/bin/ld-classic
-
-    # Rust toolchain configured via rust-toolchain.toml
-
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: x86_64-apple-darwin,aarch64-apple-darwin
-
-    # Aggressive Rust caching - biggest time saver for macOS
-    # shared-key includes package.json version so cache busts on version changes
-    # (env!("CARGO_PKG_VERSION") is baked in at compile time and won't update from stale cache)
-    - name: Cache Rust dependencies
-      uses: Swatinem/rust-cache@v2
-      with:
-        workspaces: |
-          rust-executor
-          ui/src-tauri
-        cache-targets: true
-        cache-all-crates: true
-        shared-key: "staging-v12-${{ hashFiles('rust-executor/Cargo.toml', 'cli/Cargo.toml') }}"
-
-    - name: Install GO
-      uses: actions/setup-go@v4
-      with:
-        go-version: '1.24.6'
-        cache: true
-
-    - name: Install Deno
-      uses: denoland/setup-deno@v1
-      with:
-        deno-version: v2.x
-
-    - name: Use Python 3.11
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.11'
-
-    - uses: pnpm/action-setup@v4
-
-    - name: Use Node.js 24.x
-      uses: actions/setup-node@v3
-      with:
-        node-version: 24.x
-        cache: 'pnpm'
-
-    # Cache Homebrew packages
-    - name: Cache Homebrew
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/Library/Caches/Homebrew
-          /usr/local/Cellar
-          /opt/homebrew/Cellar
-        key: ${{ runner.os }}-brew-${{ hashFiles('.github/workflows/publish_staging.yml') }}
-        restore-keys: |
-          ${{ runner.os }}-brew-
-
-    - name: Install dependencies (macOS)
-      run: brew install protobuf cmake
-
-    - name: Install/update node-gyp
-      run: npm install -g node-gyp
-
-    - name: Extract version
-      id: extract_version
-      uses: Saionaro/extract-package-version@v1.1.1
-      with:
-        path: ui
-
-    - name: pnpm Install
-      run: pnpm install --no-frozen-lockfile
-
-    #- name: Decrypt and install certificates
-    #  env:
-    #    APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-    #    APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-    #  run: |
-    #    echo $APPLE_CERTIFICATE | base64 --decode > certificate.p12
-    #    security create-keychain -p "actions" build.keychain
-    #    security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-    #    security list-keychain -d user -s build.keychain
-    #    security unlock-keychain -p "actions" build.keychain
-    #    mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-    #    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "actions" build.keychain
-
-    - name: Build AD4M-CLI
-      env:
-        RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
-        # Use system git instead of libgit2 so cargo does NOT auto-fetch git submodules.
-        # coasys/deno.git has heavy chromium submodules (wpt, buildtools, abseil-cpp)
-        # that cause SecureTransport/network errors on macOS runners.
-        CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      run: pnpm build-libs
-
-    - name: Build Launcher binary
-      #env:
-        #TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-        #TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
-        #APPLE_ID: ${{ secrets.APPLE_ID }}
-        #APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-        #APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-        #APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        #APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        #APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      run: pnpm run package-ad4m
-
-    - name: Upload Release macOS DMG Asset
-      id: upload-release-macos-asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: "/Users/runner/work/ad4m/ad4m/target/release/bundle/dmg/ADAM Launcher_${{ steps.extract_version.outputs.version }}_aarch64.dmg"
-        asset_name: ADAM Launcher_${{ steps.extract_version.outputs.version }}_aarch64.dmg
-        asset_content_type: application/octet-stream
-
-    #- name: Upload Release Macos update Asset
-    #  id: upload-release-macos-asset-update
-    #  uses: actions/upload-release-asset@v1
-    #  env:
-    #    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    #  with:
-    #    upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-    #    asset_path:  "/Users/runner/work/ad4m/ad4m/target/release/bundle/macos/ADAM Launcher.app.tar.gz"
-    #    asset_name: ADAM\ Launcher_${{ steps.extract_version.outputs.version }}_aarch64.app.tar.gz
-    #    asset_content_type: application/octet-stream
-
-    #- name: Upload Release Macos update sig Asset
-    #  id: upload-release-macos-asset-update-sig
-    #  uses: actions/upload-release-asset@v1
-    #  env:
-    #    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    #  with:
-    #    upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-    #    asset_path:  "/Users/runner/work/ad4m/ad4m/target/release/bundle/macos/ADAM Launcher.app.tar.gz.sig"
-    #    asset_name: ADAM\ Launcher_${{ steps.extract_version.outputs.version }}_aarch64.app.tar.gz.sig
-    #    asset_content_type: application/octet-stream
-
-    - name: Upload Release AD4M CLI client macOS Binary
-      id: upload-release-macos-ad4m-cli-client-binary
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: /Users/runner/work/ad4m/ad4m/target/release/ad4m
-        asset_name: ad4m-cli-client-macos-${{ steps.extract_version.outputs.version }}-aarch64
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release AD4M CLI executor macOS Binary
-      id: upload-release-macos-ad4m-cli-executor-binary
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-        asset_path: /Users/runner/work/ad4m/ad4m/target/release/ad4m-executor
-        asset_name: ad4m-cli-executor-macos-${{ steps.extract_version.outputs.version }}-aarch64
-        asset_content_type: application/octet-stream
-
-  # ============================================================================
-  # Windows Binary Build - Re-enabled now that V8 uses pre-built binaries
-  # ============================================================================
-  build-launcher-binary-windows:
-    # windows-2022, not windows-latest: windows-latest became Windows Server
-    # 2025 with Visual Studio 18, which the node-gyp bundled in pnpm 9.15
-    # (10.2) cannot detect ("unknown version"), so `pnpm install` failed
-    # building better-sqlite3 / bigint-buffer. Revisit with a newer pnpm.
-    runs-on: windows-2022
-
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-
-    needs:
-      - create-release
-      - generate-deno-snapshot
-
-    steps:
-    - name: Fetch source code
-      uses: actions/checkout@v3
-
-    - name: Enable long paths (Windows MAX_PATH workaround for deno git dep)
-      shell: powershell
-      run: |
-        git config --global core.longpaths true
-        reg add "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 1 /f
-
-    # NOTE: Do NOT install NASM here! aws-lc-sys 0.35.0 detects NASM via
-    # test_nasm_command() and tries to use it through cmake, which fails.
-    # Without NASM, it falls back to prebuilt .obj files (controlled by
-    # AWS_LC_SYS_PREBUILT_NASM=1 in .cargo/config.toml).
-
-    # Rust toolchain configured via rust-toolchain.toml
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: x86_64-pc-windows-msvc
-
-    # Cache Rust deps - biggest time saver
-    # shared-key includes Cargo.toml hash so cache busts on version changes
-    - name: Cache Rust dependencies
-      uses: Swatinem/rust-cache@v2
-      with:
-        workspaces: |
-          rust-executor
-          ui/src-tauri
-        cache-targets: true
-        cache-all-crates: true
-        shared-key: "staging-windows-v11-${{ hashFiles('rust-executor/Cargo.toml', 'cli/Cargo.toml') }}"
-
-    - name: Install GO
-      uses: actions/setup-go@v4
-      with:
-        go-version: '1.24.6'
-        cache: true
-
-    - name: Install Deno
-      uses: denoland/setup-deno@v1
-      with:
-        deno-version: v2.x
-
-    - name: Use Python 3.11
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.11'
-
-    - uses: pnpm/action-setup@v4
-
-    - name: Use Node.js 24.x
-      uses: actions/setup-node@v3
-      with:
-        node-version: 24.x
-        cache: 'pnpm'
-
-    - name: Install protobuf compiler
-      run: choco install protoc -y
-
-    - name: Extract version
-      id: extract_version
-      uses: Saionaro/extract-package-version@v1.1.1
-      with:
-        path: ui
-
-    - name: pnpm Install
-      run: pnpm install --no-frozen-lockfile
-
-    - name: Hide ALL NASM executables (force aws-lc-sys prebuilt-nasm)
-      run: |
-        # aws-lc-sys runs "nasm -version" to detect NASM. If found, it skips
-        # prebuilt-nasm and relies on cmake to use NASM — which fails silently.
-        # Hide ALL nasm.exe to force the prebuilt .obj mechanism.
-        $nasms = @(Get-Command nasm -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
-        foreach ($n in $nasms) {
-          Write-Host "Hiding: $n"
-          Rename-Item $n "$n.hidden" -ErrorAction SilentlyContinue
-        }
-        @("C:\Strawberry\c\bin\nasm.exe", "C:\Program Files\NASM\nasm.exe") | ForEach-Object {
-          if (Test-Path $_) { Rename-Item $_ "$_.hidden"; Write-Host "Hid: $_" }
-        }
-        $check = Get-Command nasm -ErrorAction SilentlyContinue
-        if ($check) { Write-Host "WARNING: nasm still found at $($check.Source)!" }
-        else { Write-Host "OK: nasm not found on PATH" }
-
-    - name: Build JS dependencies
-      run: |
-        # Build JS deps in turbo dependency order (turbo itself breaks
-        # aws-lc-sys prebuilt-nasm, so we bypass it for cargo).
-        cd core && pnpm run build && cd ..
-        cd connect && pnpm run build && cd ..
-        cd dapp && pnpm run build && cd ..
-
-    - name: Download deno snapshot from Linux build
-      uses: actions/download-artifact@v4
-      with:
-        name: deno-snapshot
-        path: rust-executor/
-
-    - name: Build AD4M-CLI
-      env:
-        RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
-        RUSTFLAGS: -C target-feature=+crt-static
-        CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      run: cargo build --release
-
-    - name: Build Launcher binary
-      run: pnpm run package-ad4m
-
-    - name: Upload Release MSI Asset
-      id: upload-release-msi-asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: 'target\release\bundle\msi\ADAM Launcher_${{ steps.extract_version.outputs.version }}_x64_en-US.msi'
-        asset_name: ADAM Launcher_${{ steps.extract_version.outputs.version }}_x64_en-US.msi
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release NSIS Asset
-      id: upload-release-nsis-asset
-      uses: actions/upload-release-asset@v1
-      continue-on-error: true  # NSIS might not be produced depending on tauri config
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: 'target\release\bundle\nsis\ADAM Launcher_${{ steps.extract_version.outputs.version }}_x64-setup.exe'
-        asset_name: ADAM Launcher_${{ steps.extract_version.outputs.version }}_x64-setup.exe
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release AD4M CLI client Windows Binary
-      id: upload-release-windows-ad4m-cli-client-binary
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: target\release\ad4m.exe
-        asset_name: ad4m-cli-client-windows-${{ steps.extract_version.outputs.version }}-x64.exe
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release AD4M CLI executor Windows Binary
-      id: upload-release-windows-ad4m-cli-executor-binary
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: target\release\ad4m-executor.exe
-        asset_name: ad4m-cli-executor-windows-${{ steps.extract_version.outputs.version }}-x64.exe
-        asset_content_type: application/octet-stream
+      - uses: actions/checkout@v4
+
+      - name: Require the Netlify secrets
+        uses: ./.github/actions/require-secrets
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
+        with:
+          names: NETLIFY_AUTH_TOKEN NETLIFY_DOCS_STAGING_SITE_ID
+
+      - uses: ./.github/actions/build-docs
+
+      - name: Pack the site
+        run: |
+          tar -czf "$RUNNER_TEMP/ad4m-docs.tar.gz" -C docs-src/out .
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Release the site
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: ${{ runner.temp }}/ad4m-docs.tar.gz
+          name: ad4m-docs-${{ env.VERSION }}.tar.gz
+          upload_url: ${{ needs.create-release.outputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Deployed from a folder of its own: inside the workspace the Netlify CLI asks which
+      # package is meant.
+      - name: Deploy to Netlify
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
+        run: |
+          deploy="$(mktemp -d)"
+          cp -R docs-src/out "$deploy/out"
+          cd "$deploy"
+          npx --yes netlify-cli@27.25.0 deploy --prod --no-build --dir=out --site "$NETLIFY_DOCS_STAGING_SITE_ID"
 
   # ============================================================================
   # NPM Publish - Plain ubuntu runner (no Docker needed, just TS build + publish)
