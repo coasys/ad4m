@@ -7,6 +7,7 @@ A **perspective** is a graph of signed **links** that the executor stores for on
 **Parent:** [ADAM](../README.md)
 
 ## Parts
+- [Perspective overlays](overlays.md): per-owner stores attached to a base perspective and read with it as one owner-scoped graph.
 - [Links and store](links/README.md): the link types, local and shared status, the Oxigraph store and the write sequence.
 - [Querying](querying/README.md): the four ways to read a perspective: link queries, SPARQL, model queries and live queries.
 - [Social DNA](social-dna/README.md): subject classes, flows and interpretation, all defined as links in the perspective.
@@ -19,7 +20,7 @@ caller (SDK / MCP / CLI)                      other executors
    │  perspective.* / neighbourhood.* RPC            ▲
    ▼                                                  │ link language
 PerspectiveInstance (one per uuid, in PERSPECTIVES)   │ (see Languages)
-   ├─ SparqlStore (Oxigraph, RocksDB)  ◀── links ─────┤
+   ├─ base SparqlStore + overlays    ◀── links ──────┤
    ├─ shape cache  ◀── SHACL links                    │
    ├─ live-query subscriptions                         │
    ├─ background loops: link language, sync, commit queue, fallback sync,
