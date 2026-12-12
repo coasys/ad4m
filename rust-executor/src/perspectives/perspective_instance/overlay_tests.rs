@@ -972,3 +972,24 @@ for l in page{let key=reifier_of(&l);assert!(after.as_ref().is_none_or(|a|a<&key
 }
 eprintln!("20 pages x 5: {:?}",start.elapsed());
 }
+
+#[tokio::test]
+async fn clean_snapshot_restore_is_owner_scoped(){
+use crate::perspective_snapshot::*;
+let live=super::overlays::TestDataPath::new();
+let p=empty_perspective().await;
+let handle=p.persisted.snapshot();
+let l=signed(&TestSigner::generate(),"overlay-test://private","overlay-test://title","literal://string:secret",LinkStatus::Local);
+p.ensure_overlay(ALICE).unwrap().add_link(&l).unwrap();
+let (mut stores,owners)=p.overlay_checkpoint_stores();
+stores.push((p.uuid.clone(),p.sparql_store.clone()));
+let dir=checkpoint_stores(&stores,&live.path().join("stage")).unwrap();
+write_overlay_registry(&dir,&p.uuid,&owners).unwrap();
+let data=create_snapshot(&dir).unwrap();
+let clean=super::overlays::TestDataPath::new();
+restore_snapshot(clean.path(),&data).unwrap();
+let restored=PerspectiveInstance::new(handle,None);
+for (owner,count) in [(ALICE,1),(BOB,0)]{
+assert_eq!(restored.scoped_view(Some(owner)).sparql_store.get_links_by_source(&EvalStop::none(),"overlay-test://private").unwrap().len(),count);
+}
+}

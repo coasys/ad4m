@@ -515,31 +515,13 @@ mod tests {
             stores.push((uuid.to_string(), store));
         }
 
-        let overlay_dir = live
-            .path()
-            .join("perspectives")
-            .join("uuid-a")
-            .join("overlays")
-            .join("owner-hash");
-        let overlay =
-            Arc::new(SparqlStore::new_overlay(Some(overlay_dir.to_str().unwrap())).unwrap());
-        overlay.add_link(&link(99)).unwrap();
-        stores.push(("uuid-a/overlays/owner-hash".to_string(), overlay));
 
         let staging = live.path().join(".snapshot-test");
         let persp_dir = checkpoint_stores(&stores, &staging).unwrap();
-        write_overlay_registry(&persp_dir, "uuid-a", &["did:key:owner".into()]).unwrap();
         let data = create_snapshot(&persp_dir).unwrap();
 
         let restored = TempDir::new().unwrap();
         restore_snapshot(restored.path(), &data).unwrap();
-        let registry = restored
-            .path()
-            .join("perspectives/uuid-a/overlays/registry.json");
-        assert_eq!(
-            serde_json::from_slice::<Vec<String>>(&fs::read(registry).unwrap()).unwrap(),
-            vec!["did:key:owner".to_string()]
-        );
         for (uuid, count) in [("uuid-a", 3), ("uuid-b", 5)] {
             let dir = restored.path().join("perspectives").join(uuid);
             let store = SparqlStore::new(Some(dir.to_str().unwrap())).unwrap();
@@ -552,21 +534,6 @@ mod tests {
                 "{uuid}"
             );
         }
-        let restored_overlay_dir = restored
-            .path()
-            .join("perspectives")
-            .join("uuid-a")
-            .join("overlays")
-            .join("owner-hash");
-        let restored_overlay =
-            SparqlStore::new_overlay(Some(restored_overlay_dir.to_str().unwrap())).unwrap();
-        assert_eq!(
-            restored_overlay
-                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     /// A stored perspective whose store is not open yet blocks the backup.
