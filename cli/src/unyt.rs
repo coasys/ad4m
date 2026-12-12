@@ -676,7 +676,16 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let terms = index.terms().await?;
             accept_beta_terms(&terms, accept_terms)?;
             let password = read_password()?;
-            let s = index.register(&email, &password, &terms).await?;
+            let s = index.register(&email, &password, &terms).await.map_err(|e| {
+                // The index answers 409 {"error": "Email already registered"}.
+                if e.downcast_ref::<IndexError>().is_some_and(|i| {
+                    i.status == 409 || i.message.contains("already registered")
+                }) {
+                    anyhow!("this email already has a host account: use `ad4m unyt login --email {email}`")
+                } else {
+                    e
+                }
+            })?;
             save_session(&path, &s)?;
             println!(
                 "Registered host {} on {}. A 6-digit code was sent to {}: run `ad4m unyt verify-email --code <code>`.",
@@ -1073,6 +1082,49 @@ mod tests {
         assert!(
             err.contains("503") && err.contains("upstream unavailable"),
             "{err}"
+        );
+    }
+
+    /// The index answers 409 {"error": "Email already registered"}.
+    #[tokio::test]
+    async fn signup_on_a_registered_email_points_to_login() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_body(r#"{"version":"beta-v1","text":"Test beta terms"}"#)
+            .create_async()
+            .await;
+        let register = server
+            .mock("POST", "/hosts/register")
+            .with_status(409)
+            .with_body(r#"{"error":"Email already registered"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("session.json");
+        std::env::set_var(SESSION_ENV, &session_file);
+        std::env::set_var(PASSWORD_ENV, "longpassword");
+        let err = run(
+            None,
+            UnytFunctions::HostSignup {
+                email: "a@b.c".into(),
+                index: server.url(),
+                accept_terms: true,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        register.assert_async().await;
+        assert!(
+            err.contains("already has a host account") && err.contains("unyt login --email a@b.c"),
+            "{err}"
+        );
+        assert!(
+            !session_file.exists(),
+            "no session is saved on a failed signup"
         );
     }
 
