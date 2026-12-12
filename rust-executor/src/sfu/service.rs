@@ -4030,26 +4030,28 @@ mod tests {
         let svc = test_service().await;
         let url = "neighbourhood://started-key";
         let join = |did: &str, device: &str, key: &str| join_request(url, did, device, key);
-        // Two rooms of the name; alice's session "old" in the second is
-        // superseded there, and the first goes with its last session.
+        // Two rooms of the name; alice's devices fill her limit in the
+        // second, and the first goes with its last session.
         let first = svc
             .call_join(join("did:b", "laptop", "kb"), held())
             .await
             .unwrap();
-        let old = svc
-            .call_join(join("did:a", "laptop", "old"), held())
+        let second = svc
+            .call_join(join("did:a", "device-0", "k0"), held())
             .await
             .unwrap();
-        let second_key = old.room_key.clone().expect("a join names its room's key");
-        svc.call_join(
-            with_key(join("did:a", "laptop", "new"), &second_key),
-            held(),
-        )
-        .await
-        .unwrap();
-        svc.call_join(with_key(join("did:c", "laptop", "kc"), &second_key), held())
+        let second_key = second.room_key.clone().expect("a join names its room's key");
+        for device in 1..crate::sfu::room::MAX_DEVICES_PER_DID {
+            svc.call_join(
+                with_key(
+                    join("did:a", &format!("device-{device}"), &format!("k{device}")),
+                    &second_key,
+                ),
+                held(),
+            )
             .await
             .unwrap();
+        }
         svc.call_leave(url, "r", "did:b", &first.session.participant_id)
             .await
             .unwrap();
@@ -4060,11 +4062,11 @@ mod tests {
         let refused_key = crate::sfu::SfuRoomKey::from("0".repeat(64));
         let refused = svc
             .call_join(
-                with_key(join("did:a", "laptop", "old"), &refused_key),
+                with_key(join("did:a", "one-more", "k"), &refused_key),
                 held(),
             )
             .await;
-        assert!(refused.is_err(), "a superseded session key is refused");
+        assert!(refused.is_err(), "a device over the limit is refused");
 
         let next = svc
             .call_join(join("did:d", "laptop", "kd"), held())
