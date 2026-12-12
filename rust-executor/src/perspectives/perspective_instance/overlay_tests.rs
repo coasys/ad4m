@@ -950,3 +950,25 @@ Ad4mDb::init_global_instance(path).unwrap();
 let restored=Ad4mDb::global_instance().lock().unwrap().as_ref().unwrap()._get_perspective(&handle.uuid).unwrap().unwrap();
 assert!(!PerspectiveInstance::new(restored,None).has_overlay(ALICE));
 }
+
+#[tokio::test]
+async fn repeated_small_overlay_pages(){
+let p=empty_perspective().await;
+let overlay=p.ensure_overlay(ALICE).unwrap();
+let signer=TestSigner::generate();
+let mut author=String::new();
+for i in 0..100{
+let l=signed(&signer,&format!("overlay-test://item/{i}"),"overlay-test://title","literal://string:test",LinkStatus::Shared);
+author=l.author.clone();
+if i%2==0{overlay.add_link(&l).unwrap();}else{p.sparql_store.add_link(&l).unwrap();}
+}
+let view=p.scoped_view(Some(ALICE));
+let start=std::time::Instant::now();
+let mut after:Option<String>=None;
+for _ in 0..20{
+let page=view.sparql_store.links_by_authors(std::slice::from_ref(&author),after.as_deref(),5).unwrap();
+assert_eq!(page.len(),5);
+for l in page{let key=reifier_of(&l);assert!(after.as_ref().is_none_or(|a|a<&key));after=Some(key);}
+}
+eprintln!("20 pages x 5: {:?}",start.elapsed());
+}

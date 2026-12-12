@@ -3078,13 +3078,10 @@ impl SparqlStore {
                 .strip_prefix("link-overlay:")
                 .map_or_else(|| after.to_string(), |digest| format!("link:{digest}"))
         });
-        let mut links = self.query_decorated_links(&EvalStop::none(), &query)?;
-        links.sort_by_key(reifier_of);
-        if let Some(cursor) = cursor {
-            links.retain(|link| reifier_of(link).as_str() > cursor.as_str());
-        }
-        links.truncate(limit);
-        Ok(links)
+        let key=r#"CONCAT("link:", STRAFTER(STR(?reifier), ":"))"#;
+ let filter=cursor.map(|c|format!("FILTER({key} > {})",sparql_string(&c))).unwrap_or_default();
+ let body=query.trim_end().strip_suffix('}').expect("decorated query ends with a group");
+ self.query_decorated_links(&EvalStop::none(),&format!("{body} {filter} }} ORDER BY {key} LIMIT {limit}"))
     }
 
     /// The links signed by any of `authors` (`did:key` DIDs): a page of at most `limit`, in

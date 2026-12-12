@@ -45,23 +45,8 @@ impl UnionDataset {
                 .collect()
         }
 
-        let mut superseded_base_reifiers = HashSet::new();
-        if let [base, overlay] = &stores[..] {
-            let overlay_digests: HashSet<String> = reifiers(overlay)?
-                .into_iter()
-                .filter_map(|reifier| {
-                    reifier
-                        .as_str()
-                        .strip_prefix("link-overlay:")
-                        .map(str::to_string)
-                })
-                .collect();
-            superseded_base_reifiers = reifiers(base)?
-                .into_iter()
-                .filter(|base_reifier| {
-                    overlay_digests.contains(base_reifier.as_str().trim_start_matches("link:"))
-                })
-                .collect();
+        if let [_, overlay] = &stores[..] {
+ superseded_base_reifiers=reifiers(overlay)?.into_iter().filter_map(|r| r.as_str().strip_prefix("link-overlay:").map(|digest| oxigraph::model::NamedNode::new_unchecked(format!("link:{digest}")))).collect();
         }
         Ok(Self {
             stores,
