@@ -38,8 +38,9 @@ queries and writes. Split plan: spec items 3, 7, 8.
 - Handle reads use `persisted.load()` (shared immutable value) or `persisted.snapshot()`
   (owned clone), never the writer mutex. Keep related fields on one snapshot. Handle writes
   use `persisted.update(...)`: its synchronous closure serializes mutations and ordered DB/cache
-  writes. Lock order: `batch_store` → handle writer. `prolog_update_mutex` write is held across
-  `PrologService` awaits on purpose.
+  writes. Lock order: `batch_store` → handle writer. Owner-overlay reconciliation runs inside
+  that handle write, so a stale remove cannot delete an owner a later update re-added.
+  `prolog_update_mutex` write is held across `PrologService` awaits on purpose.
 - Every base link write goes: persist to the base `SparqlStore` → Prolog facts (no-op when disabled) →
   typed event (`Topic::LinkAdded/LinkRemoved/LinkUpdated`, one event to all owners via
   `publish_to_owners`, the main agent if unowned) → commit to
