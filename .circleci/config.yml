@@ -47,6 +47,9 @@ references:
 # values: the Rust ones on .config/timing-tests.txt in rust-tests-timing, the sfu-e2e
 # scenarios of the `timing` set in integration-tests-sfu-e2e-timing. A red run of either
 # opens its "dev red: <job>" issue too.
+# On a PR branch a failed job cancels the workflow's other queued and running jobs (the last
+# step of each job, fail_fast); a new push cancels the branch's older pipelines (the project
+# setting "Auto-cancel redundant workflows"). dev, staging, main and the nightly run every job.
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy,
 # rust-crate-tests, fmt, js-unit-tests, plugin-ad4m-tests, deploy-scripts,
@@ -295,6 +298,23 @@ commands:
           name: Close the "dev red" issue on a green run on dev
           when: on_success
           command: bash .circleci/scripts/dev-red.sh green "$CIRCLE_JOB" "<< parameters.workflow >>"
+
+  fail_fast:
+    description: >-
+      Last step of each job of build-and-test: on a PR branch, a failed job cancels
+      the other queued and running jobs of its workflow (.circleci/scripts/fail-fast.sh).
+      dev, staging, main, tags and the nightly run every job to its end.
+    steps:
+      - run:
+          # CIRCLECI_API_TOKEN (a CircleCI API token that can cancel jobs) is a project
+          # environment variable, not a context, for the same reason as DEV_RED_GITHUB_TOKEN.
+          # Without it the step cancels nothing. Keep it the last step of the job: an
+          # on_fail step sees the steps before it only.
+          name: Fail fast (cancel the other jobs of this workflow)
+          when: on_fail
+          environment:
+            FAIL_FAST_NIGHTLY: << pipeline.parameters.run-nightly-llm >>
+          command: bash .circleci/scripts/fail-fast.sh
 
   draft_gate:
     description: "Halt a light job (green) on a draft PR or a branch with no PR"
@@ -838,10 +858,11 @@ jobs:
           command: bash .circleci/scripts/should-run-heavy.test.sh
       - run:
           # Scratch git repos and a fake curl, no network; about 5 seconds.
-          name: Test paths-changed.sh and dev-red.sh (sfu-e2e path gate, dev red issue)
+          name: Test paths-changed.sh, dev-red.sh and fail-fast.sh (sfu-e2e path gate, dev red issue, fail fast)
           command: |
             bash .circleci/scripts/paths-changed.test.sh
             bash .circleci/scripts/dev-red.test.sh
+            bash .circleci/scripts/fail-fast.test.sh
       - run:
           # Fake curl for the GitHub and CircleCI APIs, no network; about 15 seconds. The
           # ci/heavy-suites status: CircleCI reads, the new pipeline, every pending (heavy-suites.yml).
@@ -952,6 +973,7 @@ jobs:
               .hc-toolchain/.installed_kitsune_version
             mv "$dst.tmp" "$dst"
             ls -l "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/"
+      - fail_fast
 
   # The executor for this commit, for use outside this host: the binary `build` stashed,
   # written on the runner's magnetic disk and served at
@@ -1030,6 +1052,7 @@ jobs:
             find "$root" -mindepth 1 -maxdepth 1 \( -name '.staging.*' -o -name '.old.*' \) -mmin +60 -exec rm -rf {} + || true
             echo "published https://executor.ad4m.dev/$CIRCLE_SHA1/manifest.json"
             ls -l "$dest" && cat "$dest/manifest.json"
+      - fail_fast
 
   # Lint only, in parallel with `build`. It does not restore build's artifacts.
   # The files the compile embeds are produced here: the dapp directory when this
@@ -1055,6 +1078,7 @@ jobs:
           name: cargo clippy
           no_output_timeout: 30m
           command: cargo clippy --all --exclude ad4m-launcher
+      - fail_fast
 
   # Release tests of the crates outside rust-executor's nextest run: the cli,
   # the identity crates, ad4m-literal (and its wasm32 check) and ad4m-ldk.
@@ -1205,6 +1229,7 @@ jobs:
           when: always
           command: bash .circleci/scripts/with-release-root.sh bash -c 'cd ad4m-ldk/rust && cargo test'
           no_output_timeout: 30m
+      - fail_fast
 
   fmt:
     # rustfmt only parses the sources, so it needs no build and no warm target/.
@@ -1227,6 +1252,7 @@ jobs:
               echo "Formatting differs. Run scripts/fmt.sh from the repo root and commit the result."
               exit 1
             }
+      - fail_fast
 
   # rust-executor's tests under cargo-nextest: one process per test, in parallel
   # (.config/nextest.toml, profile `ci`). nextest runs no doc-tests; the crate's are all
@@ -1259,6 +1285,7 @@ jobs:
           no_output_timeout: 30m
       - store_test_results:
           path: target/nextest/ci/junit.xml
+      - fail_fast
 
   # The rust-executor tests that depend on wall-clock time (.config/timing-tests.txt: ratios
   # of elapsed times, time budgets, counts over a fixed window, holds past a production
@@ -1313,6 +1340,7 @@ jobs:
           name: ad4m-client tests (unit + real-executor integration)
           command: AD4M_REQUIRE_EXECUTOR=1 cargo test -p ad4m-client --features vendored
           no_output_timeout: 30m
+      - fail_fast
 
   js-unit-tests:
     machine: true
@@ -1356,6 +1384,7 @@ jobs:
           # join helper (tests/js/helpers/sfu/renegotiation.ts).
           name: Perf history unit tests
           command: cd ./tests/js && pnpm run test-perf-unit
+      - fail_fast
 
   # The regular JS integration suite: local bootstrap languages only, no
   # Holochain conductor. Two-executor suites share languages, neighbourhoods
@@ -1389,6 +1418,7 @@ jobs:
           when: always
           path: test-artifacts
           destination: test-logs
+      - fail_fast
 
   # SFU and mesh calls end to end through the SDK: managed users on one
   # executor, local languages (no Holochain). `set` picks the scenarios
@@ -1438,6 +1468,7 @@ jobs:
           destination: test-logs
       - dev_red_report:
           workflow: << parameters.workflow >>
+      - fail_fast
 
   # SFU and mesh calls in real Chromium, Firefox and WebKit, mixed, through the
   # SDK's browser build (tests/js/tests/sfu-browsers.test.ts). One executor,
@@ -1559,6 +1590,7 @@ jobs:
           when: always
           path: test-artifacts
           destination: test-logs
+      - fail_fast
 
   # Identity end to end: a real identity-store and three executors (create, link,
   # first-link refusal, revoke, a store restored behind the cache, cache after restart).
@@ -1596,6 +1628,7 @@ jobs:
           when: always
           path: test-artifacts
           destination: test-logs
+      - fail_fast
 
   # Multi-node suites that need Holochain: links syncing between executors
   # through p-diff-sync (tests/js/tests/integration.test.ts).
@@ -1628,6 +1661,7 @@ jobs:
           when: always
           path: test-artifacts
           destination: test-logs
+      - fail_fast
 
   integration-tests-multi-user-simple:
     machine: true
@@ -1638,6 +1672,7 @@ jobs:
           name: Run multi-user-simple integration tests
           command: cd ./tests/js && ./test-multi-user-with-setup.sh
           no_output_timeout: 30m
+      - fail_fast
 
   # On dev pushes only (the workflow's branch filter).
   integration-tests-email-verification:
@@ -1681,6 +1716,7 @@ jobs:
           name: Run flow integration tests
           command: cd ./tests/js && pnpm run test-flow
           no_output_timeout: 30m
+      - fail_fast
 
   # Runs everything gated by #[ignore = "llm-e2e"] (Rust) or LLM_E2E=1 (JS).
   # The suites prompt staging's llama-server (llama-qwen27b.service on
@@ -2299,6 +2335,7 @@ jobs:
           name: Run tests
           working_directory: plugins/ad4m
           command: npm test
+      - fail_fast
 
   deploy-scripts:
     # Checks the shell scripts in deploy/staging on every pipeline (about
@@ -2360,6 +2397,7 @@ jobs:
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register
           # the endpoints, models and defaults they name, once.
           command: bash docker/ai-env.test.sh
+      - fail_fast
 
 workflows:
   version: 2
