@@ -304,6 +304,19 @@ impl EventOrigin {
     }
 }
 
+/// Removes the waiter of a request from its stream when [`Open::answer`]
+/// ends, also when the caller drops the future first.
+struct WaiterGuard<'a> {
+    open: &'a Open,
+    id: u64,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.open.take_waiter(self.id);
+    }
+}
+
 impl Open {
     fn is_open(&self) -> bool {
         self.waiting.lock().expect("waiting poisoned").is_some()
@@ -324,7 +337,8 @@ impl Open {
     }
 
     /// What the service answered to `request`, a timeout included. `None`
-    /// when the stream ended before the request was sent or answered.
+    /// when the stream ended before the request was sent or answered. The
+    /// waiter goes when this future ends or is dropped.
     async fn answer(&self, id: u64, request: SfuRequest, service: &str) -> Option<SfuResult> {
         let (tx, rx) = oneshot::channel();
         self.waiting
@@ -332,6 +346,7 @@ impl Open {
             .expect("waiting poisoned")
             .as_mut()?
             .insert(id, tx);
+        let _waiter = WaiterGuard { open: self, id };
         let sent = self
             .to_service
             .lock()
@@ -339,17 +354,13 @@ impl Open {
             .as_ref()
             .is_some_and(|out| out.send(ToService::Request { id, request }).is_ok());
         if !sent {
-            self.take_waiter(id);
             return None;
         }
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Ok(reply) => reply.ok(),
-            Err(_) => {
-                self.take_waiter(id);
-                Some(Err(SfuError::Timeout(format!(
-                    "The SFU service {service} did not answer in time"
-                ))))
-            }
+            Err(_) => Some(Err(SfuError::Timeout(format!(
+                "The SFU service {service} did not answer in time"
+            )))),
         }
     }
 
@@ -397,6 +408,11 @@ impl Rosters {
         } else {
             self.rooms.insert(key, roster.participants.clone());
         }
+    }
+
+    /// Drop every cached roster of `room`.
+    fn forget(&mut self, room: &SfuRoomRef) {
+        self.rooms.retain(|(cached, _), _| cached != room);
     }
 
     /// The roster of `session`'s room without it, newer than every roster
@@ -531,6 +547,7 @@ impl SfuLink {
         if !matches!(result, Err(SfuError::Timeout(_))) {
             self.sessions.departed(&self.service, &session);
         }
+        self.forget_rosters(&session);
         result
     }
 
@@ -898,6 +915,23 @@ impl SfuLink {
         if let Some(roster) = roster {
             (self.events)(roster);
         }
+        self.forget_rosters(session);
+    }
+
+    /// Drop the cached rosters of `session`'s room when this executor has no
+    /// other session there and no join in flight: no later roster of that
+    /// room may reach this link to clear them. The service has sent the
+    /// roster that its leave caused before it answered the leave.
+    fn forget_rosters(&self, session: &SfuSessionRef) {
+        if !self
+            .sessions
+            .holds_room(&self.service, &session.room, session)
+        {
+            self.rosters
+                .lock()
+                .expect("rosters poisoned")
+                .forget(&session.room);
+        }
     }
 
     /// Close the stream and open no other. The child of a process stops when
@@ -1000,6 +1034,140 @@ mod tests {
             ),
         }
         hub.service().shutdown().await;
+    }
+
+    /// A link to a service that answers every request with `Done(true)`.
+    fn answering_link(sink: SfuEventSink, sessions: Arc<SfuSessions>) -> Arc<SfuLink> {
+        let open: Opener = Arc::new(|| {
+            Box::pin(async {
+                let (to_service, mut requests) = mpsc::unbounded_channel();
+                let (replies, from_service) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    while let Some(message) = requests.recv().await {
+                        if let ToService::Request { id, .. } = message {
+                            let result = Ok(SfuReply::Done(true));
+                            let _ = replies.send(FromService::Reply { id, result });
+                        }
+                    }
+                });
+                Ok(SfuStream {
+                    to_service,
+                    from_service,
+                })
+            })
+        });
+        let backoff = Backoff {
+            first: Duration::from_secs(60),
+            max: Duration::from_secs(60),
+        };
+        SfuLink::new("ws://service", open, sink, sessions, false, backoff)
+    }
+
+    fn leak_session(participant_id: &str) -> SfuSessionRef {
+        SfuSessionRef {
+            room: SfuRoomRef {
+                neighbourhood_url: "neighbourhood://link".into(),
+                room_name: "leak".into(),
+            },
+            agent_did: "did:agent".into(),
+            participant_id: participant_id.into(),
+        }
+    }
+
+    fn cached_roster(session: &SfuSessionRef, ids: &[&str]) -> SfuRoomRoster {
+        SfuRoomRoster {
+            neighbourhood_url: session.room.neighbourhood_url.clone(),
+            room_name: session.room.room_name.clone(),
+            room_instance: "i1".into(),
+            revision: 1,
+            participants: ids
+                .iter()
+                .map(|id| SfuRosterParticipant {
+                    agent_did: "did:agent".into(),
+                    participant_id: (*id).into(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The last local session leaves while another executor's participant
+    /// stays: no later roster reaches this link, so its cache must not keep
+    /// the room.
+    #[tokio::test]
+    async fn the_last_local_leave_drops_the_cached_rosters_of_its_room() {
+        let (sink, _events) = channel_sink();
+        let sessions = SfuSessions::new();
+        let (alice, carol) = (leak_session("alice"), leak_session("carol"));
+        sessions.place(alice.clone(), "ws://service", "i1", None);
+        sessions.place(carol.clone(), "ws://service", "i1", None);
+        let link = answering_link(sink, sessions.clone());
+        link.rosters
+            .lock()
+            .unwrap()
+            .note(&cached_roster(&alice, &["alice", "carol", "bob"]));
+
+        link.leave(alice.clone(), None).await.unwrap();
+        assert_eq!(
+            link.rosters.lock().unwrap().rooms.len(),
+            1,
+            "carol is still here"
+        );
+
+        sessions.unplace("ws://service", &alice);
+        sessions.unplace("ws://service", &carol);
+        link.leave(carol, None).await.unwrap();
+        assert!(
+            link.rosters.lock().unwrap().rooms.is_empty(),
+            "the roster of a room with no local session stayed"
+        );
+    }
+
+    /// A caller that drops `answer` (the RPC dispatcher drops the request of
+    /// a closed socket) leaves no waiter behind.
+    #[tokio::test]
+    async fn a_cancelled_request_leaves_no_waiter() {
+        use futures::FutureExt;
+
+        let open: Opener = Arc::new(|| {
+            Box::pin(async {
+                // Never answers.
+                let (to_service, requests) = mpsc::unbounded_channel();
+                let (replies, from_service) = mpsc::unbounded_channel();
+                std::mem::forget((requests, replies));
+                Ok(SfuStream {
+                    to_service,
+                    from_service,
+                })
+            })
+        });
+        let backoff = Backoff {
+            first: Duration::from_secs(60),
+            max: Duration::from_secs(60),
+        };
+        let (sink, _events) = channel_sink();
+        let link = SfuLink::new(
+            "ws://service",
+            open,
+            sink,
+            SfuSessions::new(),
+            false,
+            backoff,
+        );
+        let stream = link.start_stream().await.unwrap();
+
+        let mut answer = Box::pin(stream.answer(1, SfuRequest::ListRooms, "ws://service"));
+        assert!(answer.as_mut().now_or_never().is_none(), "no reply yet");
+        assert_eq!(
+            stream.waiting.lock().unwrap().as_ref().unwrap().len(),
+            1,
+            "the request waits"
+        );
+        drop(answer);
+
+        assert!(
+            stream.waiting.lock().unwrap().as_ref().unwrap().is_empty(),
+            "the dropped request left its waiter"
+        );
     }
 
     /// The reader may take an event just before the link gives its stream up

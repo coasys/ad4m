@@ -1279,7 +1279,10 @@ export class SfuManager {
             // Which room of the name is ours is known once the join returns.
             void joined.then(() => {
                 if (this.state.peerConnection !== pc || roster.roomInstance !== this.roomInstance) return
-                if (roster.revision <= this.rosterRevision) return
+                // An equal revision applies: the executor numbers its notice of a lost session after
+                // the last roster it carried, which the service's next roster can share. A roster
+                // applies the same way twice.
+                if (roster.revision < this.rosterRevision) return
                 this.rosterRevision = roster.revision
                 this.applyRoster(roster.participants, true)
                 this.noticeRoster(pc, roster.participants, roster.revision)

@@ -873,6 +873,23 @@ test("a roster older than one already applied is dropped", async () => {
     expect(left).toEqual([ALICE])
 })
 
+// The executor's link sends the roster without a lost session at its own next revision, which the
+// service can also give its next real roster: the real one still applies.
+test("a roster of the revision already applied applies again", async () => {
+    const api = fakeApi()
+    const { manager, joined, participants } = recordedManager(api)
+    await manager.join(fakeStream())
+    const notice = roster([ALICE])
+    api.emitRoster(notice)
+    await flush()
+    expect(participants()).toEqual([ALICE])
+
+    api.emitRoster(roster([ALICE, BOB], { revision: notice.revision }))
+    await flush()
+    expect(joined).toEqual([ALICE, BOB])
+    expect(participants()).toEqual([ALICE, BOB])
+})
+
 test("a resume's roster older than an applied roster event is dropped, its offer still applies", async () => {
     const api = fakeApi()
     const { manager, left, participants } = recordedManager(api)

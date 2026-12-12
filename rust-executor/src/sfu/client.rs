@@ -611,6 +611,23 @@ impl SfuSessions {
         self.lock().departing.remove(&key);
     }
 
+    /// Whether a session other than `except` is placed on `service` in
+    /// `room`, or a join or resume of `room` on `service` is in flight.
+    pub(crate) fn holds_room(
+        &self,
+        service: &str,
+        room: &SfuRoomRef,
+        except: &SfuSessionRef,
+    ) -> bool {
+        let state = self.lock();
+        state.sessions.iter().any(|(session, placed)| {
+            placed.service == service && session.room == *room && session != except
+        }) || state
+            .pending
+            .keys()
+            .any(|claim| claim.service == service && claim.room == *room)
+    }
+
     pub(crate) fn is_departing(&self, service: &str, session: &SfuSessionRef) -> bool {
         let key = (service.to_string(), session.clone());
         self.lock().departing.contains_key(&key)

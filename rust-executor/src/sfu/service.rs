@@ -1489,13 +1489,6 @@ impl SfuService {
                     (left, old, count, instance)
                 })
                 .collect();
-            // The join that takes an empty room gives it its key, once the
-            // room admitted it: a refused join leaves the key as it was.
-            if let (true, Some(given), Some(room)) =
-                (takes_empty, &room_key, rooms.get_room_mut(&room_id))
-            {
-                room.key = given.clone();
-            }
             let instance = rooms
                 .get_room(&room_id)
                 .map(|room| room.public_instance.clone())
@@ -1549,6 +1542,14 @@ impl SfuService {
                     "Failed to add peer to SFU: {}",
                     e
                 )));
+            }
+            // The join that takes an empty room gives it its key, once the
+            // room admitted it and the peer is queued: a failed join leaves
+            // the key as it was.
+            if let (true, Some(given), Some(room)) =
+                (takes_empty, &room_key, rooms.get_room_mut(&room_id))
+            {
+                room.key = given.clone();
             }
             let key = rooms.get_room(&room_id).map(|room| room.key.clone());
             (room_id, replaced, key, instance)
@@ -2894,6 +2895,31 @@ mod tests {
         .await;
         assert_eq!(replaced.len(), 1, "{replaced:?}");
         assert_eq!(replaced[0]["participantId"], p1.as_str());
+    }
+
+    /// A join into a started room whose peer cannot be queued leaves the
+    /// key of the room as it was.
+    #[tokio::test]
+    async fn a_join_whose_peer_cannot_be_queued_leaves_the_key_of_a_started_room() {
+        let mut svc = test_service().await;
+        let url = "neighbourhood://failed-add-peer-key";
+        svc.start_room(url, "r", MAX_ROOM_CAPACITY).await.unwrap();
+        let started = room_key(&svc, url).await.expect("the started room");
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        Arc::get_mut(&mut svc).unwrap().server.command_tx = tx;
+        let given = crate::sfu::SfuRoomKey::random();
+        let result = svc
+            .call_join(
+                with_key(join_request(url, "did:a", "laptop", "k"), &given),
+                held(),
+            )
+            .await;
+
+        assert!(matches!(result, Err(SfuError::Failed(_))), "{result:?}");
+        let after = room_key(&svc, url).await.expect("the started room stays");
+        assert!(after.matches(&started), "the failed join left its key");
     }
 
     /// The caller's token is revoked while its join waits for the room: the
