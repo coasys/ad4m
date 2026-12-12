@@ -72,7 +72,7 @@ async fn import_waits_for_persist_lock() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let importing = perspective.clone();
     let path = file.path().to_path_buf();
-    let mut task = tokio::spawn(async move { importing.import_links_file(&path).await });
+    let mut task = tokio::spawn(async move { importing.import_links_file(&path, None).await });
     // Nothing signals "still waiting": the bound is how long the import gets to
     // show it did not wait.
     assert!(
@@ -105,7 +105,7 @@ async fn a_cancelled_import_still_queues_its_checks() {
     {
         // One poll starts the import; dropping the future then is what a cancelled
         // RPC does. The held lock keeps the load from finishing before the drop.
-        let mut call = Box::pin(perspective.import_links_file(file.path()));
+        let mut call = Box::pin(perspective.import_links_file(file.path(), None));
         assert!(futures::poll!(&mut call).is_pending());
     }
     assert!(!perspective
@@ -173,7 +173,7 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
     )
         .into()]);
     perspective
-        .import_links_file(file.path())
+        .import_links_file(file.path(), None)
         .await
         .expect("the import succeeds");
 
@@ -230,9 +230,12 @@ async fn an_imported_local_instance_is_classified_for_its_owner() {
         local("ns://type", "ns://task"),
         local("ns://title", "literal:string:t"),
     ]);
-    perspective.import_links_file(file.path()).await.unwrap();
-
     let owner = crate::agent::did_for_context(&main).unwrap();
+    perspective
+        .import_links_file(file.path(), Some(&owner))
+        .await
+        .unwrap();
+
     let owners = perspective.sparql_store.view_for(&owner);
     assert!(types_of(&owners, ALL_GRAPH, "ad4m://task").contains(&"ns://Task".to_string()));
     assert!(types_of(&perspective.sparql_store, ALL_GRAPH, "ad4m://task").is_empty());
@@ -321,7 +324,7 @@ mod verdicts {
     ) {
         let file = export_file(links);
         let stats = perspective
-            .import_links_file(file.path())
+            .import_links_file(file.path(), None)
             .await
             .expect("the import succeeds");
         assert_eq!(stats.imported, 1);
@@ -441,7 +444,7 @@ mod verdicts {
 
         let stats = crate::identity::with_test_resolver(
             resolver,
-            perspective.import_links_file(file.path()),
+            perspective.import_links_file(file.path(), None),
         )
         .await
         .expect("the import succeeds");
