@@ -80,5 +80,13 @@
     "typescript": "^4.6.2",
     "ws": "8.13.0"
   },
+  "patchedDependencies": {},
+  "pnpm": {
+    "patchedDependencies": {},
+    "overrides": {
+      "@types/node": "18.11.10",
+      "pako": "2.1.0"
+    }
+  },
   "version": "0.13.1-staging.28"
 }
