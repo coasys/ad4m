@@ -568,8 +568,9 @@ export class SfuManager {
      * Another tab's join can still replace the old session before the leave
      * lands: that notice stops the rebuild wherever it is, and a session its
      * join already got is left. A tab that missed the notice learns it from
-     * the rejoin: the executor refuses the replaced session key (409), and
-     * the manager stops as the notice would have stopped it, without retrying.
+     * the rejoin while the room its session left is open: the executor
+     * refuses the replaced session key (409), and the manager stops as the
+     * notice would have stopped it, without retrying.
      *
      * Two budgets. At most `MAX_REBUILDS` rebuilds start within
      * `REBUILD_WINDOW_MS`; one more ends the call: `error`, then
@@ -1004,9 +1005,10 @@ export class SfuManager {
      * landed that arrives after it costs one ask, not a rebuild. A manager
      * with no session (between leave and join, or stopped because a later
      * tab replaced it) asks nothing. A replaced session whose reply lands
-     * before its `sfu-session-replaced` notice tries one rejoin: the executor
-     * refuses its session key (409), so it ends `replaced` and never takes
-     * the call back from the newer tab.
+     * before its `sfu-session-replaced` notice tries one rejoin: while the
+     * room its session left is open, the executor refuses its session key
+     * (409), so it ends `replaced` and does not take the call back from the
+     * newer tab.
      */
     private noticeRoster(pc: RTCPeerConnection, sessions: SfuRosterParticipant[], revision: number): void {
         const participantId = this.state.participantId
