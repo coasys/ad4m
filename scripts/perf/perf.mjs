@@ -52,7 +52,7 @@
 // ---- check -----------------------------------------------------------------------------------
 //
 //   scripts/perf/check --job JOB [--run-id ID]
-//   scripts/perf/check --job JOB --accept RUN_ID
+//   scripts/perf/check --job JOB --accept RUN_ID [--metric PREFIX]
 //
 //   Fetches the history and judges every record of the run (default: the run id record would
 //   use, else the newest run) against the median of the same job + metric + params over the
@@ -69,6 +69,9 @@
 //   regressed is left out of later baselines. `--accept RUN_ID` takes its numbers as the new
 //   normal: it resets the baseline, so later runs compare only with RUN_ID and the passing runs
 //   after it (report-only until there are 3). A lasting step change needs one accept.
+//   With `--metric PREFIX` the accept covers only the metrics of RUN_ID whose name starts with
+//   PREFIX (e.g. `sfu.t6.`): only their baselines reset; the other metrics, and the verdict of the
+//   run, stay as they are. The run must have a metric with that prefix.
 //   Exit: 0 no serious regression, 1 a serious regression, 2 usage or input error.
 //
 // ---- report ----------------------------------------------------------------------------------
@@ -205,7 +208,7 @@ export function cmdRecord(argv, env = process.env) {
 // ---- check -----------------------------------------------------------------------------------
 
 export function cmdCheck(argv, env = process.env) {
-  const a = parseArgs(argv, ["job", "run-id", "accept"]);
+  const a = parseArgs(argv, ["job", "run-id", "accept", "metric"]);
   const job = checkJob(a.one("job"));
   const store = openStore(job, env);
   try {
@@ -223,11 +226,15 @@ function checkWith(store, job, a, env) {
   const verdict = (run_id, v, regressions) => store.append(`${job}.checks.jsonl`, [{ job, run_id, verdict: v, regressions, checked_at: new Date().toISOString() }], `perf(${job}): check ${run_id} ${v}`);
 
   const accept = a.one("accept");
+  const prefix = a.one("metric");
+  if (prefix !== undefined && accept === undefined) throw new UsageError("--metric needs --accept RUN_ID");
   if (accept !== undefined) {
     if (!history.some((r) => r.run_id === accept)) throw new UsageError(`no records of run '${accept}' in the ${job} history`);
-    const w = verdict(accept, "accepted", []);
+    if (prefix !== undefined && !history.some((r) => r.run_id === accept && r.metric.startsWith(prefix))) throw new UsageError(`run '${accept}' has no metric starting with '${prefix}'`);
+    const line = prefix === undefined ? { job, run_id: accept, verdict: "accepted", regressions: [], checked_at: new Date().toISOString() } : { job, run_id: accept, verdict: "accepted", metric: prefix, regressions: [], checked_at: new Date().toISOString() };
+    const w = store.append(`${job}.checks.jsonl`, [line], `perf(${job}): check ${accept} accepted${prefix === undefined ? "" : ` ${prefix}*`}`);
     if (!w.ok) throw new UsageError(`verdict not written: ${w.reason}`);
-    console.log(`perf check ${job}: run ${accept} accepted; later baselines start at it`);
+    console.log(prefix === undefined ? `perf check ${job}: run ${accept} accepted; later baselines start at it` : `perf check ${job}: run ${accept} accepted for metrics starting '${prefix}'; their later baselines start at it`);
     return 0;
   }
 

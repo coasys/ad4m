@@ -41,6 +41,9 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   model) never compare. A regressed run stays out of later baselines.
   `scripts/perf/check --job J --accept <run_id>` takes it as the new normal: it
   resets the baseline, so later runs compare only with it and the runs after it.
+  `--accept RUN_ID --metric PREFIX` does that for the metrics whose name starts with PREFIX only
+  (`--metric sfu.t6.`): other series keep their baseline, and the run's own verdict is unchanged.
+  Use it when one scenario changed (a step in its numbers) and the rest did not.
 - **What each job measures.**
   - `integration-tests-sfu`: every scenario writes `$PERF_RESULTS_DIR/sfu-<id>.json`
     (`tests/js/helpers/sfu/perf.ts`), and the step adds `sfu.suite.duration_ms`.
