@@ -609,11 +609,50 @@ pub(super) fn verified_on(reifier: &str, verification: impl Into<VerificationPol
     if verification == VerificationPolicy::SignedOnly {
         return annotation_is(reifier, "proofValid", "true");
     }
+    // Disjoint arms: a reifier that is both signed and mount-marked matches
+    // only the first, so one stored link is one solution. A mounted-only
+    // link still matches the second.
+    let signed = annotation_is(reifier, "proofValid", "true");
     format!(
-        " {{ {} }} UNION \
-         {{ {reifier} <ad4m://ontology/mountedBy> [] . }}",
-        annotation_is(reifier, "proofValid", "true")
+        " {{ {signed} }} UNION \
+         {{ {reifier} <ad4m://ontology/mountedBy> [] . FILTER NOT EXISTS {{ {signed} }} }}"
     )
+}
+
+#[cfg(test)]
+mod verified_on_tests {
+    use super::*;
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+    use crate::types::{Link, LinkExpression, LinkStatus};
+    use chrono::{TimeZone, Utc};
+
+    /// A reifier that is both signed and mount-marked is one solution.
+    #[test]
+    fn a_signed_and_mounted_reifier_matches_once() {
+        let store = SparqlStore::new(None).unwrap();
+        let signer = TestSigner::generate();
+        let mut link = LinkExpression::from(signer.sign_at(
+            Link {
+                source: "ex://thing".into(),
+                predicate: Some("ex://title".into()),
+                target: "literal:string:hello".into(),
+            },
+            Utc.with_ymd_and_hms(2026, 11, 20, 10, 0, 0).unwrap(),
+        ));
+        link.status = Some(LinkStatus::Shared);
+        store.add_link(&link).unwrap();
+        store
+            .mark_reifier_mounted_for_test(&link, "lang://test")
+            .unwrap();
+        let query = format!(
+            "SELECT ?reifier WHERE {{ {} }}",
+            verified_on("?reifier", VerificationPolicy::SignedOrMounted)
+        );
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&store.query(&EvalStop::none(), &query).unwrap()).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
 }
 
 /// One annotation of a link's reifier, required to hold `value`: the reifier's
