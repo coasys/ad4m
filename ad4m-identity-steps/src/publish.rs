@@ -91,7 +91,10 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
             })
         }
         ClientError::Rpc(e) if e.code == 400 || e.code == 403 => Some(Refused {
-            message: format!("The identity store refused {did}: {}", e.message),
+            message: format!(
+                "The identity store refused {did}. {}",
+                crate::rpc_sentence(e)
+            ),
             key_taken: false,
         }),
         ClientError::Fold(why) => Some(Refused {

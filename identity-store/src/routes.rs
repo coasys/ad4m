@@ -158,7 +158,11 @@ fn ok(value: impl serde::Serialize) -> Answer {
 }
 
 async fn health() -> Answer {
-    ok(json!({ "ok": true }))
+    ok(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": ad4m_ldk::identity::STORE_PROTOCOL,
+    }))
 }
 
 async fn pow_params(State(store): Shared) -> Answer {

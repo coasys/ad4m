@@ -75,7 +75,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
-| `GET /health` | `200` |
+| `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
 ### The public did:scid host profile
 

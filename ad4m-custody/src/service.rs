@@ -195,11 +195,14 @@ pub enum Screen {
     SetPassphrase { error: Option<String> },
     /// The passphrase, to unlock the master key for this step (Linux).
     EnterPassphrase { error: Option<String> },
-    /// The identity exists, and this computer is its first device.
+    /// The identity exists, and this computer is its first device. `note`: the device list could
+    /// not be written, and the mark is owed ([`MAKE_NOT_LISTED`]).
     IdentityReady {
         did: String,
         #[serde(rename = "keyId")]
         key_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// The offer link to give the new device, and its QR code as SVG. `bot`, here and on the two
     /// screens after it: the offer adds a bot.
@@ -640,8 +643,13 @@ pub struct CustodyPublic {
     pub ended_holders: Vec<String>,
     /// The requests of other devices waiting in the identity's box.
     pub requests: Vec<RequestView>,
-    /// A master key waits in this computer's inbox ("Accept master key").
+    /// A master key waits in this computer's inbox ("Accept master key"). Never set by an owed
+    /// record mark ([`CustodyPublic::record_owed`]): nothing was sent to this computer then.
     pub master_waiting: bool,
+    /// This computer keeps the master key but the private record does not say so yet: the mark
+    /// is owed ([`receipt_owed`]), as when a make's record write failed. [`IdentityStep::TakeMaster`]
+    /// makes it ([`repair_mark_on`]).
+    pub record_owed: bool,
     /// Another device provably holds the current master key ([`crate::keylog::another_copy`]):
     /// its record entry, its own holder fact and the key log all say so. What the unlink confirm
     /// warns by: the record's `holdsMaster` alone is any linked device's to write. False when the
@@ -885,6 +893,24 @@ fn enc_key_unkept(e: &VaultError) -> String {
     format!("This computer could not keep the key that opens your master key: {e}")
 }
 
+/// What a step says when the store serves an older interface than this build needs
+/// (`StoreInfo::outdated`), before the step starts.
+pub const OUTDATED_STORE: &str =
+    "The identity service is out of date, so this computer can't make \
+     or change an identity yet. Ask whoever runs it to update it, then try again. Nothing was \
+     changed.";
+
+/// Why no step can run with the store `status` reports: it is out of date, or the executor trusts
+/// no key for it ([`NO_STORE`]); `None` when it is usable. Out of date comes first: its answers
+/// would be refused mid-way.
+fn store_block(status: &IdentityStatus) -> Option<&'static str> {
+    match &status.store {
+        Some(store) if store.outdated => Some(OUTDATED_STORE),
+        Some(store) if store.trusted => None,
+        _ => Some(NO_STORE),
+    }
+}
+
 /// What a step says when the executor has no identity store it can use — its network names none,
 /// or it was given a store URL without that store's key — before the step starts and whenever the
 /// executor refuses for that reason (`no-store-keys`).
@@ -898,12 +924,12 @@ pub const NO_STORE: &str =
 /// trusted key the executor accepts no head from the store, and every publish is refused.
 async fn trusted_store<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<String, Screen> {
     match executor.status().await {
-        Ok(IdentityStatus {
-            store: Some(store), ..
-        }) if store.trusted => Ok(store.url),
-        Ok(_) => Err(Screen::Failed {
-            message: NO_STORE.into(),
-        }),
+        Ok(status) => match store_block(&status) {
+            Some(message) => Err(Screen::Failed {
+                message: message.into(),
+            }),
+            None => Ok(status.store.map(|store| store.url).unwrap_or_default()),
+        },
         Err(e) => Err(failed(&ClientError::Rpc(e))),
     }
 }
@@ -1030,10 +1056,7 @@ fn failed(e: &ClientError) -> Screen {
         ClientError::SignedMeanwhile { .. } => {
             "Another change to your identity finished first. Nothing was sent. Try again.".into()
         }
-        ClientError::Rpc(e) => format!(
-            "The identity service on this computer answered: {}",
-            e.message
-        ),
+        ClientError::Rpc(e) => ad4m_identity_steps::rpc_sentence(e),
         other => other.to_string(),
     };
     Screen::Failed {
@@ -1387,6 +1410,7 @@ async fn public_state_reached<R: ExecutorRpc>(
         Ok(Some(enc)) => public_state_on(Some(&behind(rpc, enc)), vault).await,
         Ok(None) => CustodyPublic {
             master_waiting: false,
+            record_owed: false,
             ..public_state_on(Some(&ViaExecutor::new(rpc)), vault).await
         },
         Err(e) => {
@@ -1411,10 +1435,9 @@ async fn public_state_on<R: ExecutorRpc>(
     };
     let did = status.as_ref().and_then(|s| s.did.clone());
     let own_key = status.as_ref().and_then(|s| s.key_id.clone());
-    let blocked = status
-        .as_ref()
-        .and_then(|s| (!s.store.as_ref().is_some_and(|s| s.trusted)).then(|| NO_STORE.into()));
+    let blocked = status.as_ref().and_then(store_block).map(str::to_string);
     let mut master_waiting = false;
+    let mut record_owed = false;
     let mut another_copy = false;
     let mut devices = Vec::new();
     let mut requests = Vec::new();
@@ -1438,12 +1461,10 @@ async fn public_state_on<R: ExecutorRpc>(
         )
         .await;
         // A mark still owed after that refresh (a sealed item, whose passphrase only the person
-        // gives; or a record write that failed again) is offered as "Take the master key", which
-        // makes it ([`repair_mark_on`]).
-        if !master_waiting {
-            if let Some(scid) = ad4m_identity_core::scid_of(did) {
-                master_waiting = receipt_owed_off(vault, scid, own_key.as_deref()).await;
-            }
+        // gives; or a record write that failed again) is offered on its own, apart from a master
+        // key sent by another device: the person makes it ([`repair_mark_on`]).
+        if let Some(scid) = ad4m_identity_core::scid_of(did) {
+            record_owed = receipt_owed_off(vault, scid, own_key.as_deref()).await;
         }
         let record = match record::read(executor, &vault.unlocking(None), did).await {
             Ok(opened) => opened.map(|o| o.record),
@@ -1537,6 +1558,7 @@ async fn public_state_on<R: ExecutorRpc>(
         ended_holders,
         requests,
         master_waiting,
+        record_owed,
         another_copy,
         enc_mismatch,
     }
@@ -1927,7 +1949,7 @@ fn unfinished(e: &ClientError) -> Screen {
     Screen::Failed {
         message: format!(
             "Your identity was made on this computer but is not published yet. {message} \
-             Try again in a moment: the same identity will be finished."
+             Trying again finishes the same identity."
         ),
     }
 }
@@ -1972,6 +1994,7 @@ async fn create_on<R: ExecutorRpc>(
                 Ok(Screen::IdentityReady {
                     did: created.did,
                     key_id: created.device_key_id,
+                    note: None,
                 }),
             )
         }
@@ -2073,12 +2096,17 @@ async fn create_on<R: ExecutorRpc>(
         .await
     {
         Ok(created) => {
-            if let Some(Err(e)) = &created.record {
-                log::warn!("custody: the record does not list this computer yet: {e}");
-            }
+            let note = match &created.record {
+                Some(Err(e)) => {
+                    log::warn!("custody: the record does not list this computer yet: {e}");
+                    Some(MAKE_NOT_LISTED.to_string())
+                }
+                _ => None,
+            };
             Screen::IdentityReady {
                 did: created.did,
                 key_id: created.device_key_id,
+                note,
             }
         }
         // Custody came first, so a publish that failed left an identity to finish, not a loss —
@@ -3790,6 +3818,11 @@ const NO_MASTER_WAITING: &str = "No master key was sent to this computer. Ask fo
 /// in the inbox, and taking it again writes the record.
 const TAKEN_NOT_LISTED: &str = "Your device list doesn't show this yet. Accept the master key \
      again later to update it.";
+
+/// Said when a make kept the master key here and the record write that lists this computer
+/// failed: the mark is owed ([`CustodyPublic::record_owed`]), and the Devices page offers it.
+const MAKE_NOT_LISTED: &str = "Your device list wasn't saved. Open Settings > Devices and choose \
+     Finish setting up this computer.";
 
 /// Logs what a take left to do: the vault keeps the key either way, and the message stays in the
 /// inbox until the record says this computer keeps it ([`Taken::record`]) and the acknowledgement
@@ -7018,6 +7051,17 @@ mod tests {
         ))
         .unwrap()
         .contains("before this device was added"));
+        // As the executor words it for the agent language's refusal: code, then the store's detail.
+        assert!(since_refusal(&refused(
+            "invalid: since: since is later than the store's time of the revoke"
+        ))
+        .unwrap()
+        .contains("future"));
+        assert!(since_refusal(&refused(
+            "invalid: since: since is before the store appended the add of d2"
+        ))
+        .unwrap()
+        .contains("before this device was added"));
         assert_eq!(since_refusal(&refused("the keystore is locked")), None);
         assert_eq!(
             since_refusal(&ClientError::Vault(VaultError::Cancelled)),
@@ -7106,6 +7150,7 @@ mod tests {
                 expires: 9,
             }],
             master_waiting: true,
+            record_owed: true,
             another_copy: true,
             enc_mismatch: true,
             pending: Some("did:scid:coasys:1:Qm".into()),
@@ -7481,6 +7526,32 @@ mod tests {
         }
     }
 
+    /// A store older than this build is said as such, by the state read and by a step, before any
+    /// words are made: not as odd refusals mid-flow.
+    #[tokio::test]
+    async fn an_outdated_store_is_said_before_a_step_starts() {
+        let store = json!({
+            "url": "https://store.example", "trusted": true, "protocol": 0, "outdated": true
+        });
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        *executor.rpc().store.borrow_mut() = store;
+        let vault = Arc::new(DesktopVault::new(
+            Box::new(crate::store::MemoryStore::new()),
+            PendingIncepts::memory(),
+        ));
+        let public = public_state_on(Some(&executor), &vault).await;
+        assert_eq!(public.blocked.as_deref(), Some(OUTDATED_STORE));
+        assert!(OUTDATED_STORE.contains("out of date"));
+        let screens = run_create_on(&executor, &vault, |_, first| async move { vec![first] }).await;
+        assert_eq!(
+            screens,
+            vec![Screen::Failed {
+                message: OUTDATED_STORE.into()
+            }]
+        );
+        assert_eq!(executor.rpc().publishes.get(), 0);
+    }
+
     #[test]
     fn the_executors_no_store_refusal_reads_as_the_same_sentence() {
         let refusal = ClientError::Rpc(RpcError {
@@ -7729,6 +7800,31 @@ mod tests {
             life: KeyLife::Standing,
         };
         incept_human(&master, next, vec![device]).unwrap()
+    }
+
+    /// A make whose record write fails still makes the identity, says the device list was not
+    /// saved, and leaves the mark owed apart from "Accept master key".
+    #[tokio::test]
+    async fn a_make_whose_record_write_failed_says_so_and_owes_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        let vault = open_vault(dir.path());
+        executor
+            .rpc()
+            .refuse("identity.recordPut", 503, "the store is not answering");
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            vec![write_down(&window, first).await]
+        })
+        .await;
+        let Screen::IdentityReady { note, .. } = &screens[0] else {
+            panic!("{screens:?}");
+        };
+        assert_eq!(note.as_deref(), Some(MAKE_NOT_LISTED));
+        let wire = serde_json::to_value(&screens[0]).unwrap();
+        assert_eq!(wire["note"], MAKE_NOT_LISTED);
+        let public = public_state_on(Some(&executor), &vault).await;
+        assert!(public.record_owed, "the mark is owed");
+        assert!(!public.master_waiting, "no master key was sent");
     }
 
     #[tokio::test]
@@ -9856,7 +9952,10 @@ mod tests {
 
         fake.refusals.borrow_mut().remove("identity.recordPut");
         let public = public_state_on(Some(&executor), &vault).await;
-        assert!(public.master_waiting);
+        assert!(
+            public.record_owed,
+            "the mark is owed, apart from an inbox key"
+        );
         assert_eq!(fake.called("identity.recordPut").len(), tried);
         assert!(vault.mark_owed(&scid).unwrap());
 
@@ -11722,16 +11821,21 @@ mod tests {
         let Screen::Failed { message } = unfinished(&answer) else {
             unreachable!()
         };
+        // The executor's words stay in the log: the screen says what to do, in sentences.
         assert!(
-            message.contains("does not serve identity-append. Try again in a moment"),
+            message.contains("isn't answering. Try again in a moment. Trying again finishes"),
             "{message}"
         );
+        assert!(!message.contains("identity-append"), "{message}");
         let Screen::Failed { message } = failed(&answer) else {
             unreachable!()
         };
-        assert!(message.ends_with("identity-append."), "{message}");
+        assert_eq!(
+            message,
+            "The identity service isn't answering. Try again in a moment."
+        );
 
-        // An answer that ends its own sentence keeps the one stop it has.
+        // A message that ends its own sentence still shows none of its words.
         let stopped = ClientError::Rpc(RpcError {
             code: 500,
             message: "The log is full!".into(),
@@ -11739,7 +11843,7 @@ mod tests {
         let Screen::Failed { message } = failed(&stopped) else {
             unreachable!()
         };
-        assert!(message.ends_with("answered: The log is full!"), "{message}");
+        assert!(!message.contains("log is full"), "{message}");
     }
 
     #[test]
@@ -14869,7 +14973,11 @@ mod tests {
         let public = public_state_on(Some(&executor), &vault).await;
         // The device key alone cannot write it (the recovery key waits for m1), and the
         // refresh as the app starts cannot open a sealed item.
-        assert!(public.master_waiting, "the owed mark is offered");
+        assert!(public.record_owed, "the owed mark is offered");
+        assert!(
+            !public.master_waiting,
+            "an owed mark is not a master key sent by another device"
+        );
         assert!(receipt_owed(&vault, &scid, Some("d1")));
 
         let (address, mut rx, mut reply, window, first) = opened();
@@ -14922,7 +15030,10 @@ mod tests {
             Some(vault.vault_id(&scid).unwrap())
         );
         let public = public_state_on(Some(&executor), &vault).await;
-        assert!(!public.master_waiting, "nothing is owed now");
+        assert!(
+            !public.master_waiting && !public.record_owed,
+            "nothing is owed now"
+        );
     }
 
     #[tokio::test]
