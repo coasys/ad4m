@@ -6083,7 +6083,7 @@ impl PerspectiveInstance {
                     }
                 }
                 if !interaction_groups.is_empty() {
-                    Self::check_language_interaction_admission(batch_id.as_deref(), context)?;
+                    Self::check_language_interaction_admission(batch_id.as_deref())?;
                 }
                 for (prop, setter_commands, value) in link_setters {
                     let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands

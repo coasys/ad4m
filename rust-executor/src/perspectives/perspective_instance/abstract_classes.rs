@@ -523,7 +523,7 @@ impl PerspectiveInstance {
             }
         }
         if !interaction_groups.is_empty() {
-            Self::check_language_interaction_admission(batch_id, context)?;
+            Self::check_language_interaction_admission(batch_id)?;
         }
         for (class, own, op, actions, value) in link_plans {
             if op != Op::Set {

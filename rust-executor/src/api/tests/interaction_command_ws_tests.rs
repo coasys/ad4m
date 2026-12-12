@@ -375,7 +375,7 @@ async fn the_shared_validated_create_returns_the_interaction_minted_id() {
     let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
     let created = crate::perspectives::instances::create(
         &mut perspective,
-        &crate::agent::AgentContext::main_agent().with_interact_grant(true),
+        &crate::agent::AgentContext::main_agent(),
         crate::perspectives::instances::InstanceCreate {
             class_name: "MountThing".into(),
             properties: Some(json!({"title":"a"}).as_object().unwrap().clone()),

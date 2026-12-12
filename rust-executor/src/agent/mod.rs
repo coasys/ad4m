@@ -32,102 +32,50 @@ fn validate_user_email_for_path(email: &str) -> Result<(), AnyError> {
     Ok(())
 }
 
-/// One of the executor's agents, together with what the caller behind it may do: the main
-/// agent (agent #0, owned by the operator), or the managed agent of a user. An agent is its
-/// DID: a managed agent is named by nothing else. An email is only the login name of the
-/// user account that owns a managed agent; it resolves to the DID where a caller names an
-/// address (login, signup, an RPC parameter).
-#[derive(Debug, Clone)]
-pub struct AgentContext {
-    /// Which agent the context acts as.
-    agent: AgentKind,
-    /// Whether the caller behind the context holds `expression:update` — what a write that
-    /// runs a language interaction needs (`check_interaction_caller` in
-    /// `perspectives::perspective_instance::interaction_commands`). `Session::acts_as` sets
-    /// it from the session's capabilities; [`main_agent`](Self::main_agent) and
-    /// [`managed`](Self::managed) set none, so an executor-internal write carries no grant
-    /// and refuses. The grant is the caller's, not the agent's: `PartialEq` and `Hash` see
-    /// `agent` only.
-    may_interact: bool,
-}
-
-/// Which of the executor's agents an [`AgentContext`] acts as.
+/// One of the executor's agents: the main agent (agent #0, owned by the operator), or the
+/// managed agent of a user. An agent is its DID: a managed agent is named by nothing else.
+/// An email is only the login name of the user account that owns a managed agent; it
+/// resolves to the DID where a caller names an address (login, signup, an RPC parameter).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum AgentKind {
+pub enum AgentContext {
     /// The main agent (agent #0). Its DID is read from `AgentService` once it exists.
     Main,
     /// A managed agent, by its DID.
     Managed { did: String },
 }
 
-/// Two contexts are the same agent whatever grants they carry (`may_interact` is the
-/// caller's, see its doc): anything that keys state by agent — `HostState`, key-login
-/// lookups — would split by the caller, not the agent, if the grant compared.
-impl PartialEq for AgentContext {
-    fn eq(&self, other: &Self) -> bool {
-        self.agent == other.agent
-    }
-}
-impl Eq for AgentContext {}
-impl std::hash::Hash for AgentContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.agent.hash(state);
-    }
-}
-
 impl AgentContext {
     /// Whether this is the main agent.
     pub fn is_main_agent(&self) -> bool {
-        matches!(self.agent, AgentKind::Main)
+        matches!(self, AgentContext::Main)
     }
 
     /// The DID of a managed agent; `None` for the main agent.
     pub fn managed_did(&self) -> Option<&str> {
-        match &self.agent {
-            AgentKind::Main => None,
-            AgentKind::Managed { did } => Some(did),
+        match self {
+            AgentContext::Main => None,
+            AgentContext::Managed { did } => Some(did),
         }
     }
 
     /// The main agent.
     pub fn main_agent() -> Self {
-        AgentContext {
-            agent: AgentKind::Main,
-            may_interact: false,
-        }
+        AgentContext::Main
     }
 
     /// The managed agent whose DID is `did`. Checks nothing: callers that start from a name a
     /// caller supplied resolve it through `AgentService::managed_agent_for_email` or
     /// `AgentService::managed_agent_for_subject`, which check the agent exists.
     pub fn managed(did: String) -> Self {
-        AgentContext {
-            agent: AgentKind::Managed { did },
-            may_interact: false,
-        }
-    }
-
-    /// Whether the caller behind the context may run a language interaction — set by
-    /// [`with_interact_grant`](Self::with_interact_grant).
-    pub fn may_interact(&self) -> bool {
-        self.may_interact
-    }
-
-    /// The context with the `expression:update` grant set or cleared. `Session::acts_as`
-    /// stamps it from the session's capabilities; executor-internal code leaves it unset.
-    pub fn with_interact_grant(self, granted: bool) -> Self {
-        AgentContext {
-            may_interact: granted,
-            ..self
-        }
+        AgentContext::Managed { did }
     }
 
     /// The name of this agent's key in the wallet: `KEY_NAME_MAIN` for the main agent, the
     /// DID for a managed agent (see [`AgentService::wallet_key_for_did`]).
     pub fn wallet_key_name(&self) -> Result<String, AnyError> {
-        match &self.agent {
-            AgentKind::Main => Ok(crate::wallet::KEY_NAME_MAIN.to_string()),
-            AgentKind::Managed { did } => AgentService::wallet_key_for_did(did),
+        match self {
+            AgentContext::Main => Ok(crate::wallet::KEY_NAME_MAIN.to_string()),
+            AgentContext::Managed { did } => AgentService::wallet_key_for_did(did),
         }
     }
 }
@@ -374,10 +322,10 @@ pub fn signing_key_id_for_context(context: &AgentContext) -> Result<String, AnyE
 }
 
 pub fn did_for_context(context: &AgentContext) -> Result<String, AnyError> {
-    match &context.agent {
+    match context {
         // An error, not a panic, before the AgentService exists: callers such as
         // `Session::acts_as_did` (on every RPC since metrics) treat it as "no DID yet".
-        AgentKind::Main => {
+        AgentContext::Main => {
             let service = AgentService::global_instance();
             let service = service
                 .lock()
@@ -389,7 +337,7 @@ pub fn did_for_context(context: &AgentContext) -> Result<String, AnyError> {
                 .clone()
                 .ok_or(anyhow!("DID requested but not yet set in AgentService"))
         }
-        AgentKind::Managed { did } => Ok(did.clone()),
+        AgentContext::Managed { did } => Ok(did.clone()),
     }
 }
 
@@ -1082,10 +1030,10 @@ impl AgentService {
 
     /// Get the Agent data for a given context (main agent or managed user).
     pub fn get_agent_for_context(context: &AgentContext) -> Result<Agent, AnyError> {
-        match &context.agent {
-            AgentKind::Managed { did } => Self::load_managed_agent_profile(did)?
+        match context {
+            AgentContext::Managed { did } => Self::load_managed_agent_profile(did)?
                 .ok_or_else(|| anyhow!("User profile not found for {}", did)),
-            AgentKind::Main => AgentService::with_mutable_global_instance(|svc| {
+            AgentContext::Main => AgentService::with_mutable_global_instance(|svc| {
                 svc.ensure_main_agent_loaded();
                 svc.agent
                     .clone()

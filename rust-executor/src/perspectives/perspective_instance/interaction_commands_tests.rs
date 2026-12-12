@@ -34,9 +34,8 @@ async fn thing_shape(lang: &str) -> String {
 /// A private perspective with `shape` registered through `registerShapes`.
 /// The class name is the last segment of the target class IRI, so
 /// `class_name` must be it (`mounttest://MountThing` → `MountThing`). The
-/// context returned plays a caller holding `expression:update`, so a write
-/// that runs a language interaction is admitted; a test of the refusal
-/// passes a context made bare (`AgentContext::main_agent()`).
+/// context returned acts as the main agent; whether a caller may run a
+/// language interaction is decided at the API boundary, not here.
 async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, AgentContext) {
     let (mut p, _, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
@@ -49,7 +48,7 @@ async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, Agent
         "{class_name} is not the target class name"
     );
     p.register_shape_json(&shape, &ctx).await.unwrap();
-    (p, ctx.with_interact_grant(true))
+    (p, ctx)
 }
 
 /// Every interaction the language has served, in order: `{address, name, params}`.
@@ -264,7 +263,7 @@ async fn a_managed_users_interactions_run_as_that_user() {
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
     let alice_did = "did:key:z6MkAliceInteractionCommandUser";
-    let alice = AgentContext::managed(alice_did.to_string()).with_interact_grant(true);
+    let alice = AgentContext::managed(alice_did.to_string());
 
     // The constructor, a setter and the destructor each run as Alice (#1775).
     let url = p
@@ -327,13 +326,13 @@ async fn a_managed_users_interactions_run_as_that_user() {
 }
 
 #[tokio::test]
-async fn a_request_without_expression_update_may_not_make_an_interaction() {
+async fn an_executor_internal_write_runs_the_interaction() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
 
-    // A context that carries no grant is refused: a request without
-    // `expression:update`, and executor-internal work alike, holds none.
-    let err = p
+    // The capability check lives at the API boundary, so executor-internal
+    // writes — flows, interpretation, the auto-processor — are never refused.
+    let url = p
         .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
@@ -342,9 +341,9 @@ async fn a_request_without_expression_update_may_not_make_an_interaction() {
             &AgentContext::main_agent(),
         )
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("expression:update"), "{err}");
-    assert!(interactions(&lang).await.is_empty());
+        .unwrap();
+    assert_eq!(url, Some(format!("{lang}://t1")));
+    assert_eq!(interactions(&lang).await.len(), 1);
 
     let url = p
         .create_subject_raw(
@@ -356,7 +355,7 @@ async fn a_request_without_expression_update_may_not_make_an_interaction() {
         )
         .await
         .unwrap();
-    assert_eq!(url, Some(format!("{lang}://t1")));
+    assert_eq!(url, Some(format!("{lang}://t2")));
 }
 
 /// A link-constructor create mints no id: reusing a provisional id an
@@ -733,24 +732,6 @@ async fn an_abstract_interaction_adder_never_runs_the_link_resolver() {
     };
     let children = json!({"children": {"action": "adder", "value": [format!("{lang}://k1")]}});
 
-    // Denied: a caller without expression:update may not make the interaction.
-    let err = p
-        .update_subject_raw(
-            class("ad4m://Container"),
-            base.clone(),
-            children.clone(),
-            None,
-            &AgentContext::main_agent(),
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("expression:update"), "{err}");
-    assert_eq!(
-        resolved().await,
-        json!(0),
-        "a denied interaction ran the resolver"
-    );
-
     // Batched: the interaction is refused inside a caller batch.
     let batch = p.create_batch().await;
     let err = p
@@ -797,11 +778,22 @@ async fn an_abstract_interaction_adder_never_runs_the_link_resolver() {
     );
 }
 
-/// A create whose collection adder interacts with a language is refused before the
-/// subject exists when the caller may not make that interaction.
+/// A create whose collection adder interacts with a language runs for an
+/// executor-internal writer: the `expression:update` requirement lives at the
+/// API boundary, so nothing in the write core refuses it.
 #[tokio::test]
-async fn a_refused_interaction_adder_on_create_leaves_no_subject() {
+async fn an_interaction_adder_on_create_runs_for_an_internal_writer() {
     let lang = load_mount_test_language().await;
+    // A record the adder's static source can update: `source: "this"` cannot
+    // resolve on a create whose constructor is no interaction, so the adder
+    // interacts on `t1`, created in the language directly.
+    interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title": "pre"}),
+    )
+    .await
+    .unwrap();
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
     shape["constructor_actions"] = json!([{
         "action": "addLink",
@@ -809,16 +801,19 @@ async fn a_refused_interaction_adder_on_create_leaves_no_subject() {
         "predicate": "rdf://type",
         "target": "mounttest://MountThing"
     }]);
-    let update = shape["properties"][1]["setter"].clone();
-    shape["properties"][4]["adder"] = update;
+    shape["properties"][4]["adder"] = json!([{
+        "action": "interact",
+        "source": format!("{lang}://t1"),
+        "predicate": "update",
+        "target": "{}"
+    }]);
     let child_name = shape["properties"][4]["name"].as_str().unwrap().to_string();
     let (mut p, _ctx) = mounted("MountThing", shape.to_string()).await;
-    let before = link_count(&p).await;
-    let before_interactions = interactions(&lang).await.len();
+    // Only the collection: the setters interact on `this`, which a create
+    // with a plain-link constructor cannot give a language address.
     let mut properties = Map::new();
-    properties.insert("title".to_string(), json!("a"));
     properties.insert(child_name, json!([format!("{lang}://k1")]));
-    let err = crate::perspectives::instances::create(
+    crate::perspectives::instances::create(
         &mut p,
         &AgentContext::main_agent(),
         crate::perspectives::instances::InstanceCreate {
@@ -828,21 +823,18 @@ async fn a_refused_interaction_adder_on_create_leaves_no_subject() {
         },
     )
     .await
-    .unwrap_err();
-    let text = format!("{err:?}");
-    assert!(
-        text.contains("expression:update"),
-        "the refusal is the interaction admission, not a later error: {text}"
+    .unwrap();
+    let log = interactions(&lang).await;
+    let updates: Vec<&Value> = log.iter().filter(|c| c["name"] == "update").collect();
+    assert_eq!(
+        updates.len(),
+        1,
+        "the adder did not make one update: {log:?}"
     );
     assert_eq!(
-        link_count(&p).await,
-        before,
-        "the refused create minted a subject"
-    );
-    assert_eq!(
-        interactions(&lang).await.len(),
-        before_interactions,
-        "the refused create interacted with the language"
+        updates[0]["params"]["children"],
+        json!([format!("{lang}://k1")]),
+        "the adder's children are the member urls: {log:?}"
     );
 }
 
