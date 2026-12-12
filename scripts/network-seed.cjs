@@ -108,9 +108,10 @@ function checkBuilt(bytes, seed, network) {
   for (const key of store.keys) if (!has(key)) missing.push(`the store key ${key}`)
   if (network === 'production') {
     if (!has('"network": "production"')) missing.push('"network": "production"')
-    // Any spelling of the staging store's origin: the host is case-insensitive, and a port may follow.
-    const text = bytes.toString('latin1').toLowerCase()
-    if (text.includes(`://${new URL(STAGING_STORE_URL).host}`)) missing.push(`no mention of the staging store ${STAGING_STORE_URL}, which it has`)
+    // Every URL in the build, judged by the rule sealing uses: the staging origin in any spelling,
+    // and not another port or a longer host name.
+    const urls = bytes.toString('latin1').match(/https?:\/\/[a-z0-9.-]+(?::\d+)?/gi) ?? []
+    if (urls.some(isStagingStore)) missing.push(`no mention of the staging store ${STAGING_STORE_URL}, which it has`)
   } else if (has('"network": "production"')) {
     missing.push('no production seed, which it has')
   }

@@ -88,6 +88,19 @@ test('a built file is checked against the network it must belong to', () => {
   assert.throws(() => checkBuilt(staging, sealed, 'production'), /store.coasys.id/)
 })
 
+test('sealing and the built check agree on which stores are staging', () => {
+  const built = (url) => {
+    const sealed = sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: url })
+    return () => checkBuilt(Buffer.from(`xx ${seedText(sealed)} yy`), sealed, 'production')
+  }
+  // Another port or another host is a production store: it seals, and its build passes.
+  for (const url of ['https://store.ad4m.dev:8443', 'https://store.ad4m.dev.example']) built(url)()
+  // The staging origin in any spelling is refused when sealing, so no build can carry it as its store.
+  for (const url of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443/', STAGING_STORE_URL]) {
+    assert.throws(() => built(url), /is the staging store/, url)
+  }
+})
+
 test('the command seals a copy of the seed files for production and fails without the variables', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-'))
   fs.mkdirSync(path.join(root, 'scripts'))
