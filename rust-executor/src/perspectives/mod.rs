@@ -489,13 +489,17 @@ pub async fn update_perspective_with(
             // Reconcile before releasing the handle writer. A later update that
             // re-adds an owner can then never be followed by this update's stale
             // owner list deleting the re-added owner's live overlay.
-            let barrier = instance.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let barrier = instance
+                .persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             instance.reconcile_overlay_owners(persisted);
             #[cfg(test)]
             let _ = AFTER_OVERLAY_RECONCILE.try_with(|hook| hook());
             Ok::<_, String>((persisted.clone(), barrier))
         })
-        .await.map(|(handle, _barrier)| handle);
+        .await
+        .map(|(handle, _barrier)| handle);
     // Wake only after the new snapshot is visible, including on a DB error:
     // historically the in-memory change survives a failed DB write.
     if language_changed {

@@ -515,7 +515,6 @@ mod tests {
             stores.push((uuid.to_string(), store));
         }
 
-
         let staging = live.path().join(".snapshot-test");
         let persp_dir = checkpoint_stores(&stores, &staging).unwrap();
         let data = create_snapshot(&persp_dir).unwrap();

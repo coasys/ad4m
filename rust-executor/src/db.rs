@@ -4791,7 +4791,10 @@ mod tests {
         let languages = import_db.get_all_known_link_languages().unwrap();
         assert_eq!(languages, vec!["test-lang-1", "test-lang-2"]);
 
-        assert!(import_db.get_perspective_overlays(&perspective1.uuid).unwrap().is_empty());
+        assert!(import_db
+            .get_perspective_overlays(&perspective1.uuid)
+            .unwrap()
+            .is_empty());
 
         // Verify notifications
         let notifications = import_db.get_notifications().unwrap();

@@ -932,64 +932,112 @@ async fn duplicate_links_use_overlay_status_once_and_cursor_pages_do_not_shorten
 }
 
 #[tokio::test]
-async fn metadata_import_restarts_without_checkpoint_records(){
-use crate::db::Ad4mDb;
-let _data=super::overlays::TestDataPath::new();
-let handle=empty_perspective().await.persisted.snapshot();
-let source=Ad4mDb::new(":memory:").unwrap();
-source.add_perspective(&handle).unwrap();
-source.put_perspective_overlay(&crate::db::PerspectiveOverlay{perspective_uuid:handle.uuid.clone(),owner_did:ALICE.into()}).unwrap();
-let mut json=source.export_all_to_json().unwrap();
-assert!(json.get("perspective_overlays").is_none());
-json["perspective_overlays"]=serde_json::json!([{"perspective_uuid":handle.uuid,"owner_did":ALICE}]);
-let fresh=super::overlays::TestDataPath::new();
-let path=fresh.path().join("db.sqlite");
-let path=path.to_str().unwrap();
-Ad4mDb::new(path).unwrap().import_from_json(json,None).unwrap();
-Ad4mDb::init_global_instance(path).unwrap();
-let restored=Ad4mDb::global_instance().lock().unwrap().as_ref().unwrap()._get_perspective(&handle.uuid).unwrap().unwrap();
-assert!(!PerspectiveInstance::new(restored,None).has_overlay(ALICE));
+async fn metadata_import_restarts_without_checkpoint_records() {
+    use crate::db::Ad4mDb;
+    let _data = super::overlays::TestDataPath::new();
+    let handle = empty_perspective().await.persisted.snapshot();
+    let source = Ad4mDb::new(":memory:").unwrap();
+    source.add_perspective(&handle).unwrap();
+    source
+        .put_perspective_overlay(&crate::db::PerspectiveOverlay {
+            perspective_uuid: handle.uuid.clone(),
+            owner_did: ALICE.into(),
+        })
+        .unwrap();
+    let mut json = source.export_all_to_json().unwrap();
+    assert!(json.get("perspective_overlays").is_none());
+    json["perspective_overlays"] =
+        serde_json::json!([{"perspective_uuid":handle.uuid,"owner_did":ALICE}]);
+    let fresh = super::overlays::TestDataPath::new();
+    let path = fresh.path().join("db.sqlite");
+    let path = path.to_str().unwrap();
+    Ad4mDb::new(path)
+        .unwrap()
+        .import_from_json(json, None)
+        .unwrap();
+    Ad4mDb::init_global_instance(path).unwrap();
+    let restored = Ad4mDb::global_instance()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        ._get_perspective(&handle.uuid)
+        .unwrap()
+        .unwrap();
+    assert!(!PerspectiveInstance::new(restored, None).has_overlay(ALICE));
+    Ad4mDb::init_global_instance(":memory:").unwrap();
 }
 
 #[tokio::test]
-async fn repeated_small_overlay_pages(){
-let p=empty_perspective().await;
-let overlay=p.ensure_overlay(ALICE).unwrap();
-let signer=TestSigner::generate();
-let mut author=String::new();
-for i in 0..100{
-let l=signed(&signer,&format!("overlay-test://item/{i}"),"overlay-test://title","literal://string:test",LinkStatus::Shared);
-author=l.author.clone();
-if i%2==0{overlay.add_link(&l).unwrap();}else{p.sparql_store.add_link(&l).unwrap();}
-}
-let view=p.scoped_view(Some(ALICE));
-let start=std::time::Instant::now();
-let mut after:Option<String>=None;
-for _ in 0..20{
-let page=view.sparql_store.links_by_authors(std::slice::from_ref(&author),after.as_deref(),5).unwrap();
-assert_eq!(page.len(),5);
-for l in page{let key=reifier_of(&l);assert!(after.as_ref().is_none_or(|a|a<&key));after=Some(key);}
-}
-eprintln!("20 pages x 5: {:?}",start.elapsed());
+async fn repeated_small_overlay_pages() {
+    let p = empty_perspective().await;
+    let overlay = p.ensure_overlay(ALICE).unwrap();
+    let signer = TestSigner::generate();
+    let mut author = String::new();
+    for i in 0..100 {
+        let l = signed(
+            &signer,
+            &format!("overlay-test://item/{i}"),
+            "overlay-test://title",
+            "literal://string:test",
+            LinkStatus::Shared,
+        );
+        author = l.author.clone();
+        if i % 2 == 0 {
+            overlay.add_link(&l).unwrap();
+        } else {
+            p.sparql_store.add_link(&l).unwrap();
+        }
+    }
+    let view = p.scoped_view(Some(ALICE));
+    let start = std::time::Instant::now();
+    let mut after: Option<String> = None;
+    for _ in 0..20 {
+        let page = view
+            .sparql_store
+            .links_by_authors(std::slice::from_ref(&author), after.as_deref(), 5)
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        for l in page {
+            let key = reifier_of(&l);
+            assert!(after.as_ref().is_none_or(|a| a < &key));
+            after = Some(key);
+        }
+    }
+    eprintln!("20 pages x 5: {:?}", start.elapsed());
 }
 
 #[tokio::test]
-async fn clean_snapshot_restore_is_owner_scoped(){
-use crate::perspective_snapshot::*;
-let live=super::overlays::TestDataPath::new();
-let p=empty_perspective().await;
-let handle=p.persisted.snapshot();
-let l=signed(&TestSigner::generate(),"overlay-test://private","overlay-test://title","literal://string:secret",LinkStatus::Local);
-p.ensure_overlay(ALICE).unwrap().add_link(&l).unwrap();
-let (mut stores,owners)=p.overlay_checkpoint_stores();
-stores.push((p.uuid.clone(),p.sparql_store.clone()));
-let dir=checkpoint_stores(&stores,&live.path().join("stage")).unwrap();
-write_overlay_registry(&dir,&p.uuid,&owners).unwrap();
-let data=create_snapshot(&dir).unwrap();
-let clean=super::overlays::TestDataPath::new();
-restore_snapshot(clean.path(),&data).unwrap();
-let restored=PerspectiveInstance::new(handle,None);
-for (owner,count) in [(ALICE,1),(BOB,0)]{
-assert_eq!(restored.scoped_view(Some(owner)).sparql_store.get_links_by_source(&EvalStop::none(),"overlay-test://private").unwrap().len(),count);
-}
+async fn clean_snapshot_restore_is_owner_scoped() {
+    use crate::perspective_snapshot::*;
+    let live = super::overlays::TestDataPath::new();
+    let p = empty_perspective().await;
+    let handle = p.persisted.snapshot();
+    let l = signed(
+        &TestSigner::generate(),
+        "overlay-test://private",
+        "overlay-test://title",
+        "literal://string:secret",
+        LinkStatus::Local,
+    );
+    p.ensure_overlay(ALICE).unwrap().add_link(&l).unwrap();
+    let (mut stores, owners) = p.overlay_checkpoint_stores();
+    stores.push((p.uuid.clone(), p.sparql_store.clone()));
+    let dir = checkpoint_stores(&stores, &live.path().join("stage")).unwrap();
+    write_overlay_registry(&dir, &p.uuid, &owners).unwrap();
+    let data = create_snapshot(&dir).unwrap();
+    let clean = super::overlays::TestDataPath::new();
+    restore_snapshot(clean.path(), &data).unwrap();
+    let restored = PerspectiveInstance::new(handle, None);
+    for (owner, count) in [(ALICE, 1), (BOB, 0)] {
+        assert_eq!(
+            restored
+                .scoped_view(Some(owner))
+                .sparql_store
+                .get_links_by_source(&EvalStop::none(), "overlay-test://private")
+                .unwrap()
+                .len(),
+            count
+        );
+    }
 }
