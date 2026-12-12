@@ -7,7 +7,7 @@
 # keeps a master key too, behind a second, biometric-gated Keystore key, and runs
 # `ad4m-identity-client`'s flows against the identity store directly through `ViaStore` (the phone
 # has no executor of its own): see `AGENTS.md`. With no
-# computer at all, it makes an identity from new words, restores one from its 12 words and replaces
+# computer at all, it makes an identity from new words, restores one from its 12 words and rotates
 # the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares with the
 # desktop). It sends no proof of work: the store requires none, and when it gets a brake the proof
 # goes into ad4m's `ViaStore` and the executor together.

@@ -13,7 +13,7 @@ depend on `ad4m-custody` (which keeps master keys on a computer) or on the execu
   runs `ad4m-identity-client`'s flows against the identity store through `ViaStore`, over the ports
   this crate supplies (`src/ports.rs`).
 - **Without a computer.** It makes an identity from new words, restores one from its 12 words and
-  replaces the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares
+  rotates the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares
   with the desktop). It sends no proof of work: the store requires none.
 
 | Path | What it holds |

@@ -1,4 +1,4 @@
-//! Make, restore and replace the master key on the phone, with no computer: the step machines the
+//! Make, restore and rotate the master key on the phone, with no computer: the step machines the
 //! phone's identity screens run, over `ViaStore` (the identity store's HTTPS) and the phone's
 //! vault. The steps themselves are `ad4m-identity-steps`, the crate the desktop's custody service
 //! runs too, so both say the same things and take the same decisions.
@@ -10,8 +10,8 @@
 //!   [`PhoneInput::TwelveWords`] → [`PhoneScreen::RestoreDevices`] → [`PhoneInput::LockOut`] →
 //!   [`PhoneScreen::Restored`]. A revoke the store refuses after the rotation is published shows
 //!   [`PhoneScreen::RotatedNotRevoked`]; [`PhoneInput::TryAgain`] publishes it again.
-//! - **Replace the master key** ([`PhoneIdentity::start_rotate`]): [`PhoneScreen::EnterWords`] →
-//!   [`PhoneInput::TwelveWords`] → [`PhoneScreen::MasterReplaced`].
+//! - **Rotate the master key** ([`PhoneIdentity::start_rotate`]): [`PhoneScreen::EnterWords`] →
+//!   [`PhoneInput::TwelveWords`] → [`PhoneScreen::MasterRotated`].
 //!
 //! A flow runs on a thread of its own (a restore's `RestoreFlow` borrows its executor and vault
 //! for the whole conversation), and the app talks to it through [`IdentitySteps`]: [`IdentitySteps::next`]
@@ -123,7 +123,7 @@ pub enum PhoneScreen {
     },
     /// The words are confirmed and wiped: the person names this phone (empty for "Phone").
     NameDevice,
-    /// Type the 12 words. `purpose`: `restore` or `replace`. `error` says why the last ones were
+    /// Type the 12 words. `purpose`: `restore` or `rotate`. `error` says why the last ones were
     /// refused, naming a word only by its place (`position`, counted from 1).
     EnterWords {
         purpose: String,
@@ -181,14 +181,14 @@ pub enum PhoneScreen {
         names: Vec<Option<String>>,
         reason: String,
     },
-    /// The master key is replaced; this phone keeps master `index`.
-    MasterReplaced {
+    /// The master key is rotated; this phone keeps master `index`.
+    MasterRotated {
         index: u32,
         revoked: Vec<String>,
         note: Option<String>,
     },
     /// Master `index` is current and this phone could not keep it: `reason`. The rotation stands.
-    /// [`PhoneInput::TryAgain`] asks for the words again, to replace it once more and keep that.
+    /// [`PhoneInput::TryAgain`] asks for the words again, to rotate it once more and keep that.
     MasterNotKept {
         index: u32,
         revoked: Vec<String>,
@@ -279,12 +279,12 @@ impl std::fmt::Debug for PhoneScreen {
                 .field("names", names)
                 .field("reason", reason)
                 .finish(),
-            PhoneScreen::MasterReplaced {
+            PhoneScreen::MasterRotated {
                 index,
                 revoked,
                 note,
             } => f
-                .debug_struct("MasterReplaced")
+                .debug_struct("MasterRotated")
                 .field("index", index)
                 .field("revoked", revoked)
                 .field("note", note)
@@ -1188,7 +1188,7 @@ fn restore(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) 
             Err(e) => {
                 return Err(PhoneKeyError::Refused {
                     reason: format!(
-                        "Your master key was replaced, but the devices are not revoked: {} \
+                        "Your master key was rotated, but the devices are not revoked: {} \
                          Restore with your recovery phrase again to revoke them.",
                         sentence(after_publish(e))
                     ),
@@ -1245,16 +1245,16 @@ fn restore(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) 
     }
 }
 
-// ─── replace the master key ──────────────────────────────────────────────────────
+// ─── rotate the master key ───────────────────────────────────────────────────────
 
 /// The last screen of a rotation that was published.
-fn replaced(rotated: Rotated) -> PhoneScreen {
-    // Replacing with the words revokes nothing; the keys the rotation unlinked (none are asked
+fn rotation_done(rotated: Rotated) -> PhoneScreen {
+    // Rotating with the words revokes nothing; the keys the rotation unlinked (none are asked
     // for) are the only ones it could name.
     let revoked = key_ids(&rotated.unlinked);
     let note = joined(None, handed_over(&rotated.pushes, &rotated.record, AGAIN));
     match rotated.kept {
-        Ok(index) => PhoneScreen::MasterReplaced {
+        Ok(index) => PhoneScreen::MasterRotated {
             index,
             revoked,
             note,
@@ -1278,7 +1278,7 @@ fn rotate(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) -
     let (_, did) = parts.member(vault)?;
     let mut refused = None;
     loop {
-        let (words, typed) = typed_words(talk, "replace", refused.take())?;
+        let (words, typed) = typed_words(talk, "rotate", refused.take())?;
         drop(typed);
         talk.check()?;
         let rotated = block_on(rotate_with_words(
@@ -1292,7 +1292,7 @@ fn rotate(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) -
         ));
         drop(words);
         match rotated {
-            Ok(rotated) => match replaced(rotated) {
+            Ok(rotated) => match rotation_done(rotated) {
                 screen @ PhoneScreen::MasterNotKept { .. } => {
                     talk.show(screen);
                     talk.try_again()?;
@@ -1369,9 +1369,9 @@ impl PhoneIdentity {
         self.steps(Kind::Restore, allow_weak_protection)
     }
 
-    /// Replaces the identity's master key with the next one its 12 words make, kept on this
+    /// Rotates the identity's master key to the next one its 12 words make, kept on this
     /// phone; the other apps that keep the master key are sent the new one. The first screen is
-    /// [`PhoneScreen::EnterWords`] with purpose `replace`. `NoIdentity` when this phone is in
+    /// [`PhoneScreen::EnterWords`] with purpose `rotate`. `NoIdentity` when this phone is in
     /// none; `WeakProtection` as for [`Self::start_make`].
     pub fn start_rotate(
         &self,
@@ -1403,7 +1403,7 @@ impl PhoneIdentity {
         Ok(finish_pending(&parts, &vault, &exec)?.map(|created| created.did))
     }
 
-    /// Sends the new master key again to the apps a replace or a restore did not reach (one
+    /// Sends the new master key again to the apps a rotation or a restore did not reach (one
     /// biometric prompt when any is left). What is still left, as a note; `None` when every app
     /// has it.
     pub fn retry_master_pushes(&self) -> Result<Option<String>, PhoneKeyError> {
