@@ -126,7 +126,7 @@ ad4m perspectives watch <perspective-UUID>
 ad4m perspectives add <name>
 
 # Add links to a perspective
-ad4m perspectives add-link <perspective-UUID> <source> <predicate> <target>
+ad4m perspectives add-link <perspective-UUID> <source> <target> <predicate>
 ```
 
 ### Languages
