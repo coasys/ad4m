@@ -231,7 +231,7 @@ $drift"
     desktop_name="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).productName' "$we")"
     # The configuration electron-builder used, read as it reads it. electron-builder writes its
     # builder-effective-config.yaml only outside CI on a terminal, so that file proves nothing here.
-    config="$(node --input-type=module -e 'const c = (await import(process.argv[1])).default; console.log(`${c.appId}\n${c.productName}`)' "$we/apps/we-electron/electron-builder.config.js")" ||
+    config="$(node --input-type=module -e 'const c = (await import(process.argv[1])).default; console.log(c.appId + "\n" + c.productName)' "$we/apps/we-electron/electron-builder.config.js")" ||
       fail "apps/we-electron/electron-builder.config.js cannot be read"
     [ "$config" = "$desktop_app_id.electron"$'\n'"$desktop_name" ] ||
       fail "electron-builder.config.js is not the app $desktop_app_id.electron named $desktop_name of the $WE_NETWORK network"
