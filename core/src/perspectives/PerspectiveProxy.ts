@@ -1106,11 +1106,13 @@ export class PerspectiveProxy {
     /**
      * Writes instances of subject classes with an ordered list of create, update and delete
      * ops, validated by the executor against each class's SHACL shape: the same check as the
-     * MCP `instance_*` tools. All ops apply or none do, and a later op sees what an earlier
+     * MCP `instance_*` tools. All graph writes apply or none do, and a later op sees what an earlier
      * op of the call wrote. A refused call rejects with an `RpcError` whose `data` is an
      * `InstanceError` (status 422 and `kind: 'validation'` for a shape violation, with one
      * `ValidationError` per property) plus the `opIndex` of the failing op, and stages nothing.
      * With `batch` the ops land on that batch's commit.
+     * Interaction commands run as the writer and also require `expression:update`. Their language
+     * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      *
      * @example
      * const { ids } = await perspective.mutate([

@@ -2929,6 +2929,97 @@ async fn instance_update_returns_the_store_error_of_the_abstract_check() {
     assert_eq!(got["body"], "hello", "{got}");
 }
 
+/// A class whose `body` setter invokes a language interaction: any write
+/// that touches it can make an interaction.
+const INTERACT_NOTE_SDNA: &str = r#"{
+  "target_class": "flux://InteractNote",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://InteractNote"}
+  ],
+  "properties": [
+    {"path":"rdf://type","name":"type","has_value":"flux://InteractNote","min_count":1,"max_count":1},
+    {"path":"flux://note_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"interact","source":"this","predicate":"update","target":"{}"}]}
+  ]
+}"#;
+
+/// An `instance_*` write whose class can invoke a language interaction needs
+/// the caller's `expression:update` capability — the rule the `perspective.mutate`
+/// RPC applies — asked of the session the MCP session holds, before anything
+/// is written. A class without one writes under `perspective:UPDATE` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_write_needs_expression_update_when_the_class_interacts() {
+    use crate::agent::capabilities::{
+        perspective_update_capability, Capability, EXPRESSION_UPDATE_CAPABILITY, WILD_CARD,
+    };
+    use crate::agent::session::{Principal, Session};
+    let (_admin, uuid, _guard) = setup_with(&[("InteractNote", INTERACT_NOTE_SDNA)], true).await;
+    let caller = |caps: Vec<Capability>| {
+        handler_holding(
+            Session::for_test(Principal::Agent(crate::agent::AgentContext::main_agent()))
+                .with_caps(caps),
+        )
+    };
+    let update = |perspective_id: String| {
+        Parameters(InstanceUpdateParams {
+            perspective_id,
+            class_name: "InteractNote".into(),
+            base_uri: "flux://note-1".into(),
+            properties: props(&[("body", json!("edited"))]),
+        })
+    };
+    let create = |perspective_id: String| {
+        Parameters(InstanceCreateParams {
+            perspective_id,
+            class_name: "InteractNote".into(),
+            properties: Some(props(&[("body", json!("new"))])),
+            base_uri: None,
+            parent: None,
+        })
+    };
+
+    // `perspective:UPDATE` alone is not enough.
+    let write_only = caller(vec![perspective_update_capability(vec![WILD_CARD.into()])]);
+    let refused_update = parse(&write_only.instance_update(update(uuid.clone())).await);
+    assert_eq!(refused_update["status"], 403, "{refused_update}");
+    assert!(
+        refused_update["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{refused_update}"
+    );
+    let refused_create = parse(&write_only.instance_create(create(uuid.clone())).await);
+    assert_eq!(refused_create["status"], 403, "{refused_create}");
+    assert!(
+        refused_create["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{refused_create}"
+    );
+
+    // With the capability the call is admitted; the refusal to go on is the
+    // missing record, not the capability.
+    let admitted = caller(vec![
+        perspective_update_capability(vec![WILD_CARD.into()]),
+        EXPRESSION_UPDATE_CAPABILITY.clone(),
+    ]);
+    let answer = parse(&admitted.instance_update(update(uuid.clone())).await);
+    assert_ne!(
+        answer["status"].as_i64().unwrap_or_default(),
+        403,
+        "{answer}"
+    );
+    assert!(
+        !answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{answer}"
+    );
+}
+
 /// A WE-like text block whose text property and `we://mention` relation
 /// carry other names, aliased to TextContent's `text` and Mentioning's
 /// `mentions`. (WE's own `TextBlock`, [`WE_TEXT_BLOCK_SDNA`], names them

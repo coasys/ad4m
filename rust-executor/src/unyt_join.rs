@@ -78,10 +78,6 @@ fn nonempty(value: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn nonempty_env(key: &str) -> Option<String> {
-    nonempty(std::env::var(key).ok())
-}
-
 /// MainNet bootstrap, relay and auth URLs. `lookup` reads one variable; production
 /// passes `|k| std::env::var(k).ok()`. A missing or blank value keeps the pinned URL.
 pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String, String, String) {
@@ -93,19 +89,23 @@ pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String,
     )
 }
 
-/// The fallback network URLs for proofs of `signer`: MainNet's pinned URLs for the MainNet
-/// signer (each one replaced when the matching `AD4M_UNYT_MAINNET_*` variable is set), the
-/// operator's for a test signer. They fill only a URL the provision leaves out (the
-/// provision's `network_config` comes first). `None` when a test signer has no URLs set.
-pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
+/// The fallback network URLs for proofs of `signer`. `lookup` reads one variable;
+/// production passes `|k| std::env::var(k).ok()`. The MainNet signer gets
+/// [`mainnet_network_urls`] (pinned, unless that variable is set and non-blank). A test
+/// signer gets the operator's three URLs, or `None` when any is missing or blank. These
+/// fill only a URL the provision leaves out (its `network_config` comes first).
+pub fn network_urls_for_signer(
+    signer: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<(String, String, String)> {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
-        return Some(mainnet_network_urls(|k| std::env::var(k).ok()));
+        return Some(mainnet_network_urls(lookup));
     }
     Some((
-        nonempty_env(TEST_BOOTSTRAP_URL_ENV)?,
-        nonempty_env(TEST_RELAY_URL_ENV)?,
-        nonempty_env(TEST_AUTH_URL_ENV)?,
+        nonempty(lookup(TEST_BOOTSTRAP_URL_ENV))?,
+        nonempty(lookup(TEST_RELAY_URL_ENV))?,
+        nonempty(lookup(TEST_AUTH_URL_ENV))?,
     ))
 }
 
@@ -561,7 +561,7 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
         response,
         &agent_key,
         &trusted_signers(),
-        network_urls_for_signer,
+        |signer| network_urls_for_signer(signer, |k| std::env::var(k).ok()),
         |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
     )
     .await?;
@@ -761,15 +761,60 @@ mod tests {
         assert!(err.to_string().contains("relay_url"), "{err}");
     }
 
-    /// MainNet's signer gets MainNet's pinned URLs; a test signer only the operator's.
+    /// MainNet's signer gets the pinned URLs when the lookup is empty, and the operator's
+    /// overrides when it returns them. A blank override keeps the pinned URL. A test signer
+    /// gets URLs only when the lookup has all three. The lookup stands in for the
+    /// environment, so this test does not mutate it.
     #[test]
     fn mainnet_urls_are_pinned_and_a_test_signer_needs_operator_urls() {
         let m = JoiningConfig::mainnet();
+        let unset = |_: &str| None;
         assert_eq!(
-            network_urls_for_signer(&m.joining_server_signer),
-            Some((m.bootstrap_url.clone(), m.relay_url, m.auth_server_url))
+            network_urls_for_signer(&m.joining_server_signer, unset),
+            Some((
+                m.bootstrap_url.clone(),
+                m.relay_url.clone(),
+                m.auth_server_url.clone(),
+            ))
         );
-        assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner"), None);
+        assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner", unset), None);
+
+        let urls = network_urls_for_signer(&m.joining_server_signer, |key| match key {
+            MAINNET_RELAY_URL_ENV => Some("  https://relay.override  ".to_string()),
+            MAINNET_AUTH_URL_ENV => Some("   ".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            urls,
+            Some((
+                m.bootstrap_url.clone(),
+                "https://relay.override".to_string(),
+                m.auth_server_url,
+            ))
+        );
+
+        // One missing operator URL is the same as none: the provision cannot be half-filled.
+        assert_eq!(
+            network_urls_for_signer("uhCAkSomeTestSigner", |key| match key {
+                TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+                TEST_RELAY_URL_ENV => Some("https://relay.test".to_string()),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            network_urls_for_signer("uhCAkSomeTestSigner", |key| match key {
+                TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+                TEST_RELAY_URL_ENV => Some(" https://relay.test ".to_string()),
+                TEST_AUTH_URL_ENV => Some("https://auth.test".to_string()),
+                _ => None,
+            }),
+            Some((
+                "https://bs.test".to_string(),
+                "https://relay.test".to_string(),
+                "https://auth.test".to_string(),
+            ))
+        );
     }
 
     /// Each MainNet URL can be replaced. A blank value keeps the pinned one.
