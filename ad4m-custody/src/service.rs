@@ -1992,14 +1992,22 @@ async fn create_on<R: ExecutorRpc>(
     // its master key is already kept, and its words are the ones the person wrote down.
     match finish_pending(executor, vault).await {
         Ok(Some(created)) => {
+            // The resumed publish writes no record: the receipt the create kept says whether the
+            // device list is still owed.
+            let owed = match ad4m_identity_core::scid_of(&created.did) {
+                Some(scid) => {
+                    receipt_owed_off(vault, &scid, Some(created.device_key_id.as_str())).await
+                }
+                None => false,
+            };
             return answer(
                 reply,
                 Ok(Screen::IdentityReady {
                     did: created.did,
                     key_id: created.device_key_id,
-                    note: None,
+                    note: owed.then(|| MAKE_NOT_LISTED.to_string()),
                 }),
-            )
+            );
         }
         Ok(None) => {}
         Err(e) => {
@@ -7950,6 +7958,52 @@ mod tests {
             life: KeyLife::Standing,
         };
         incept_human(&master, next, vec![device]).unwrap()
+    }
+
+    /// A create retried after its first publish failed finishes the kept incept. It writes no
+    /// record, so the screen says the device list is owed while the receipt stays, and says
+    /// nothing once the receipt is gone.
+    #[tokio::test]
+    async fn a_resumed_create_says_the_device_list_is_owed_only_while_it_is() {
+        for (entropy, owed) in [(35u8, true), (36u8, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let executor = ViaExecutor::new(FakeExecutor::new());
+            let vault = open_vault(dir.path());
+            executor.rpc().refuse_publish.set(true);
+            let _ = confirmed(entropy)
+                .finish(
+                    &executor,
+                    &vault.unlocking(pass()),
+                    this_computer(None, true, Some((0, VaultId([1; 16])))),
+                    &CLOCK,
+                    &RANDOM,
+                )
+                .await;
+            let incept = vault.pending_incepts().unwrap().remove(0);
+            let Op::Incept { add, .. } = &incept.op else {
+                panic!("not an incept");
+            };
+            let key_id = add[0].id.clone();
+            if !owed {
+                let kept = vault
+                    .unprompted()
+                    .custody_note(&incept.scid, &key_id)
+                    .unwrap()
+                    .expect("the create kept a receipt");
+                assert!(vault
+                    .unprompted()
+                    .swap_custody_note(&incept.scid, &key_id, Some(&kept), None)
+                    .unwrap());
+            }
+
+            let screens =
+                run_create_on(&executor, &vault, |_, first| async move { vec![first] }).await;
+            let Screen::IdentityReady { note, .. } = &screens[0] else {
+                panic!("{screens:?}");
+            };
+            let expected = owed.then(|| MAKE_NOT_LISTED.to_string());
+            assert_eq!(*note, expected, "owed: {owed}");
+        }
     }
 
     /// A make whose record write fails still makes the identity, says the device list was not

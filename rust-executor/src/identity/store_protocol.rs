@@ -8,6 +8,8 @@
 //!
 //! A current answer is kept for the run of the executor. No answer, or an outdated one, is asked
 //! again after [`RETRY_AFTER`], so a store updated under the same URL is seen without a restart.
+//! A slower probe that started before an upgrade never replaces a current answer with an older
+//! one.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -37,11 +39,25 @@ pub async fn protocol_of(base: &str) -> Option<u32> {
         }
     }
     let answer = fetch(base).await;
-    seen()
-        .lock()
-        .unwrap()
-        .insert(base.to_string(), (Instant::now(), answer));
-    answer
+    let mut seen = seen().lock().unwrap();
+    let entry = settle(seen.get(base).copied(), (Instant::now(), answer));
+    seen.insert(base.to_string(), entry);
+    entry.1
+}
+
+/// What the cache holds once `fresh` has been asked, given what it held (`cached`). Two probes
+/// that miss together across a store upgrade can finish in either order: a current answer is
+/// never replaced by a lower or missing one that arrives after it.
+fn settle(
+    cached: Option<(Instant, Option<u32>)>,
+    fresh: (Instant, Option<u32>),
+) -> (Instant, Option<u32>) {
+    match cached {
+        Some((at, Some(held))) if !outdated(Some(held)) && fresh.1.is_none_or(|n| n < held) => {
+            (at, Some(held))
+        }
+        _ => fresh,
+    }
 }
 
 async fn fetch(base: &str) -> Option<u32> {
@@ -93,6 +109,24 @@ mod tests {
     async fn protocol_from(answer: &'static [u8], status: &'static str) -> Option<u32> {
         let host = TestHost::start(move |_| response(status, &[], answer)).await;
         protocol_of(&format!("http://127.0.0.1:{}", host.port)).await
+    }
+
+    #[test]
+    fn a_late_old_answer_does_not_replace_a_current_one() {
+        let (then, now) = (Instant::now(), Instant::now());
+        let current = (then, Some(STORE_PROTOCOL));
+        // An old or missing answer arriving after a current one changes nothing.
+        assert_eq!(settle(Some(current), (now, Some(0))), current);
+        assert_eq!(settle(Some(current), (now, None)), current);
+        // A higher one replaces it; an old cached answer is replaced by any.
+        let higher = (now, Some(STORE_PROTOCOL + 1));
+        assert_eq!(settle(Some(current), higher), higher);
+        let old = (then, Some(0));
+        assert_eq!(
+            settle(Some(old), (now, Some(STORE_PROTOCOL))).1,
+            Some(STORE_PROTOCOL)
+        );
+        assert_eq!(settle(None, (now, Some(0))), (now, Some(0)));
     }
 
     #[tokio::test]

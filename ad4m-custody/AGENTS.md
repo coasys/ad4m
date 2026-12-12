@@ -535,7 +535,10 @@ it with `take-master`. Where the store unlocks itself (the macOS keychain) it as
 the key is then behind the OS unlock like any other, and the device marks itself a holder in the
 private record (a mark that fails is owed, see Marks above). An error from the identity service
 reaches a screen only as a sentence (`ad4m-identity-steps` `rpc_sentence`); the raw code and
-message go to the log. A sealed store (a passphrase file, the
+message go to the log. A refusal of the identity itself (publish refused for good) is said by
+`refusal_sentence`, which points at Discard and never says to try again. A create retried after
+its publish failed finishes the kept incept; its screen carries the "device list wasn't saved"
+note while the custody receipt is still owed. A sealed store (a passphrase file, the
 Linux Secret Service) asks for the passphrase, or for a new one when this computer keeps no master
 key yet.
 

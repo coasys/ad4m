@@ -21,7 +21,8 @@ pub fn rpc_sentence(e: &RpcError) -> String {
             "Coasys doesn't know which identity service to trust. Nothing was changed."
         }
         (502, _) => {
-            "The identity service sent an answer this computer can't trust. Nothing was changed."
+            "The identity service sent an answer this computer can't trust, so it could not \
+             confirm the change. Check your identity before you try again."
         }
         (401 | 403, "forbidden") => "This device isn't allowed to do that. Nothing was changed.",
         (401 | 403, _) => {
@@ -40,6 +41,16 @@ pub fn rpc_sentence(e: &RpcError) -> String {
         _ => "Something went wrong with the identity service. Try again in a moment.",
     }
     .to_string()
+}
+
+/// The sentence for a refusal that will not change on a second try (the identity service refuses
+/// the identity itself): it never says "try again", and points at Discard, the action the screen
+/// offers.
+pub fn refusal_sentence(e: &RpcError) -> String {
+    log::warn!("custody: the identity service refused for good: {e}");
+    "The identity service won't accept this identity, and trying again won't change that. Choose \
+     Discard to start over."
+        .to_string()
 }
 
 #[cfg(test)]
@@ -98,6 +109,27 @@ mod tests {
                     "{code} {message} shows {raw}: {sentence}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_untrusted_store_head_does_not_claim_nothing_changed() {
+        let sentence = rpc_sentence(&rpc(502, "bad-head-signature: x"));
+        assert!(!sentence.contains("Nothing was changed"), "{sentence}");
+        assert!(
+            sentence.contains("can't trust") && sentence.contains("could not confirm"),
+            "{sentence}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_for_good_does_not_say_try_again() {
+        for (code, message) in [(400, "invalid: malformed"), (403, "forbidden: x")] {
+            let sentence = refusal_sentence(&rpc(code, message));
+            assert!(
+                !sentence.to_lowercase().contains("try again") && sentence.contains("Discard"),
+                "{sentence}"
+            );
         }
     }
 

@@ -176,7 +176,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   logs `missing_store_keys_warning` at start: "this executor has no identity store" without a
   URL (only when no seed is loaded, or the compiled-in seed names none), else the store's URL
   and where its keys were missing (`identity.storeKeys` or the seed's `identityStore.keys`).
-  `identity.status.store` (`StoreInfo { url, trusted, protocol, outdated }`, `null` without a store; `protocol` and `outdated` come from `store_protocol.rs`, one `GET /v1/health` probe per store URL, filled by the RPC handler only; a 404 or a decoded answer without `protocol` is `0` (outdated), a probe that fails, or a 200 whose body does not arrive or decode, is no answer and is not called outdated; typed in
+  `identity.status.store` (`StoreInfo { url, trusted, protocol, outdated }`, `null` without a store; `protocol` and `outdated` come from `store_protocol.rs`, one `GET /v1/health` probe per store URL, filled by the RPC handler only; a 404 or a decoded answer without `protocol` is `0` (outdated), a probe that fails, or a 200 whose body does not arrive or decode, is no answer and is not called outdated; a late older or missing answer never replaces a current one; typed in
   `ad4m-identity-client` as `IdentityStatus::store`) tells apps which store this executor uses and
   whether it trusts a key for it. Without a store the agent language answers every identity
   call `invalid` (`store-url`), which reaches callers as an error, never a panic.
