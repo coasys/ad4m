@@ -934,7 +934,7 @@ impl SfuLink {
     /// Drop the cached rosters of each room where this executor has no
     /// session on this service and no join or resume in flight: no later
     /// roster of that room may reach this link to clear them.
-    fn prune(&self) {
+    pub(crate) fn prune(&self) {
         self.prune_locked(&self.sessions.lock());
     }
 
@@ -1132,7 +1132,8 @@ mod tests {
         // brings is noted under the same lock as the check and the drop.
         sessions.unplace("ws://service", &alice);
         sessions.unplace("ws://service", &carol);
-        let joining = sessions.pend_join("ws://service", &carol.room, "did:dave");
+        let transport = crate::sfu::client::SfuTransport::Link(link.clone());
+        let joining = sessions.pend_join(&transport, "ws://service", &carol.room, "did:dave");
         link.leave(carol.clone(), None).await.unwrap();
         assert_eq!(
             link.rosters.lock().unwrap().rooms.len(),
@@ -1140,12 +1141,28 @@ mod tests {
             "a join is in flight there"
         );
 
+        // The join fails: its claim goes, and the rosters with it.
         drop(joining);
-        link.prune();
         assert!(
             link.rosters.lock().unwrap().rooms.is_empty(),
             "the roster of a room with no local session stayed"
         );
+
+        // The other order: a join that claims the room after a prune notes
+        // its roster after it, and keeps it.
+        link.prune();
+        let joining = sessions.pend_join(&transport, "ws://service", &carol.room, "did:dave");
+        link.rosters
+            .lock()
+            .unwrap()
+            .note(&cached_roster(&carol, &["dave", "bob"]));
+        link.prune();
+        assert_eq!(
+            link.rosters.lock().unwrap().rooms.len(),
+            1,
+            "a join that began after a prune lost its roster"
+        );
+        drop(joining);
     }
 
     /// A replacement notice that ends the last session here drops the room's

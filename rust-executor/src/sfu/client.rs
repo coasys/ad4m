@@ -87,6 +87,13 @@ pub enum SfuTransport {
 }
 
 impl SfuTransport {
+    /// [`SfuLink::prune`]: the in-process service has no rosters cached.
+    fn prune(&self) {
+        if let SfuTransport::Link(link) = self {
+            link.prune();
+        }
+    }
+
     /// Send `request` as it is. Only the in-process service can ask `gate`
     /// under its room lock.
     async fn raw(&self, request: SfuRequest, gate: SfuJoinGate) -> SfuResult {
@@ -495,6 +502,9 @@ pub(crate) struct Pending {
     claim: Claim,
     /// The participant id of a resume; `None` for a join.
     resume: Option<String>,
+    /// Pruned when the claim goes ([`SfuTransport::prune`]): a join or
+    /// resume that placed no session leaves no rosters that only it needed.
+    transport: SfuTransport,
 }
 
 impl Drop for Pending {
@@ -518,6 +528,7 @@ impl Drop for Pending {
             state.pending.remove(&self.claim);
         }
         drop(state);
+        self.transport.prune();
         self.sessions.settled.notify_waiters();
     }
 }
@@ -702,10 +713,11 @@ impl SfuSessions {
         self.lock().note(service, event);
     }
 
-    /// Record a join of `agent_did` in `room` that goes to `service`, until
-    /// the returned value drops. Place the session before.
+    /// Record a join of `agent_did` in `room` that goes to `service` over
+    /// `transport`, until the returned value drops. Place the session before.
     pub(crate) fn pend_join(
         self: &Arc<Self>,
+        transport: &SfuTransport,
         service: &str,
         room: &SfuRoomRef,
         agent_did: &str,
@@ -720,12 +732,18 @@ impl SfuSessions {
             sessions: self.clone(),
             claim,
             resume: None,
+            transport: transport.clone(),
         }
     }
 
-    /// Record a resume of `session` that goes to `service`, until the
-    /// returned value drops. Place the session before.
-    pub(crate) fn pend_resume(self: &Arc<Self>, service: &str, session: &SfuSessionRef) -> Pending {
+    /// Record a resume of `session` that goes to `service` over
+    /// `transport`, until the returned value drops. Place the session before.
+    pub(crate) fn pend_resume(
+        self: &Arc<Self>,
+        transport: &SfuTransport,
+        service: &str,
+        session: &SfuSessionRef,
+    ) -> Pending {
         let claim = Claim::of(service, session);
         let pid = session.participant_id.clone();
         let mut state = self.lock();
@@ -736,6 +754,7 @@ impl SfuSessions {
             sessions: self.clone(),
             claim,
             resume: Some(pid),
+            transport: transport.clone(),
         }
     }
 }
@@ -1112,7 +1131,7 @@ impl SfuClient {
                 let sessions = self.sessions.clone();
                 let service = service.to_string();
                 // The service sends the join's events before its reply.
-                let pending = sessions.pend_join(&service, &join.room, &join.agent_did);
+                let pending = sessions.pend_join(&transport, &service, &join.room, &join.agent_did);
                 // The join and the leave that may follow it run on a task of
                 // their own, so a caller that goes away cannot leave a
                 // session of a revoked caller in the room.
@@ -1165,7 +1184,7 @@ impl SfuClient {
                 let session = resume.session.clone();
                 // The service sends the roster and the pending offer before
                 // its reply: what names a room instance waits for the reply.
-                let pending = self.sessions.pend_resume(service, &session);
+                let pending = self.sessions.pend_resume(&transport, service, &session);
                 match transport.raw(SfuRequest::Resume(resume), gate).await {
                     Ok(SfuReply::Resume(reply)) if reply.listed => {
                         let Some(instance) = reply.room_instance.as_deref() else {
