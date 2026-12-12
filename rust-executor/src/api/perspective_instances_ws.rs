@@ -42,7 +42,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use ts_rs::TS;
 
-use crate::agent::capabilities::{perspective_query_capability, perspective_update_capability};
+use crate::agent::capabilities::{
+    perspective_query_capability, perspective_update_capability, EXPRESSION_UPDATE_CAPABILITY,
+};
 use crate::perspectives::instances::{
     self, fetch_instance, InstanceError, MutateError, MutateOp, PerspectiveMutateResult, Returns,
     ValidationProblem,
@@ -252,6 +254,21 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
         ));
     }
     let mut perspective = guarded_perspective(&params).await?;
+    // A write that runs a language interaction needs `expression:update`, the
+    // capability `expression.interact` checks: the interaction runs as the
+    // caller's agent. Whether one can run depends on the shapes the ops reach,
+    // so it cannot be the method's static guard — `write_runs_interactions`
+    // decides before anything is written.
+    let targets = instances::interaction_targets(&perspective, &body.ops).map_err(mutate_error)?;
+    if perspective
+        .write_runs_interactions(&targets)
+        .map_err(|e| WsRpcError::internal(format!("{e:#}")))?
+        && !ctx.session.may(&EXPRESSION_UPDATE_CAPABILITY)
+    {
+        return Err(WsRpcError::forbidden(
+            "a write that runs a language interaction needs the expression:update capability",
+        ));
+    }
     let done = instances::mutate(&mut perspective, &ctx.acts_as(), body.ops, body.batch)
         .await
         .map_err(mutate_error)?;

@@ -1,7 +1,7 @@
 //! `instance_update` + `instance_remove` — mutate or delete an existing
 //! instance of any subject class.
 
-use super::{common_error, error_json, pretty, Ad4mMcpHandler};
+use super::{common_error, error_json, link_target, pretty, Ad4mMcpHandler};
 use crate::perspectives::instances::{self as shared, CascadeStep, InstanceError, WriteStep};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
@@ -45,6 +45,10 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        let targets = [(p.class_name.clone(), Some(link_target(p.base_uri.trim())))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match shared::update(
             &mut perspective,
             &agent_context,
@@ -78,6 +82,10 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        let targets = [(p.class_name.clone(), Some(link_target(p.base_uri.trim())))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match shared::remove(
             &mut perspective,
             &agent_context,

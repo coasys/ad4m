@@ -411,11 +411,8 @@ pub(crate) async fn create_with(
     // discarding the batch does not remove the expression. Link-only creates
     // (no interaction adder) stay batchable.
     if !interaction_adders.is_empty() {
-        PerspectiveInstance::check_language_interaction_admission(
-            params.batch_id.as_deref(),
-            agent,
-        )
-        .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
+        PerspectiveInstance::check_language_interaction_admission(params.batch_id.as_deref())
+            .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
     }
     let batch = params.batch_id;
     check_batch(perspective, batch.as_deref()).await?;

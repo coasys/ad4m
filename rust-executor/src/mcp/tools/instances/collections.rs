@@ -1,7 +1,7 @@
 //! `instance_add_to_collection` + `instance_remove_from_collection` —
 //! collection membership on any subject class.
 
-use super::{common_error, error_json, pretty, Ad4mMcpHandler};
+use super::{common_error, error_json, link_target, pretty, Ad4mMcpHandler};
 use crate::perspectives::instances::{self as shared, InstanceError, WriteStep};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
@@ -104,6 +104,10 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        let targets = [(p.class_name.clone(), Some(link_target(p.base_uri.trim())))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match shared::add_to_collection(
             &mut perspective,
             &agent_context,
@@ -149,6 +153,10 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        let targets = [(p.class_name.clone(), Some(link_target(p.base_uri.trim())))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match shared::remove_from_collection(
             &mut perspective,
             &agent_context,

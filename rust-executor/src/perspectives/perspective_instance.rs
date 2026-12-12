@@ -95,7 +95,6 @@ pub(crate) mod mount_gates;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
-pub use interaction_commands::with_interact_grant;
 pub(crate) use interaction_commands::{
     complete_started_interaction_commands, defer_interaction_commands,
     language_interaction_attempted, track_language_interaction_effects,
@@ -6084,7 +6083,7 @@ impl PerspectiveInstance {
                     }
                 }
                 if !interaction_groups.is_empty() {
-                    Self::check_language_interaction_admission(batch_id.as_deref(), context)?;
+                    Self::check_language_interaction_admission(batch_id.as_deref())?;
                 }
                 for (prop, setter_commands, value) in link_setters {
                     let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
@@ -7661,7 +7660,7 @@ mod tests {
                 now - MANAGED_USER_ONLINE_WINDOW_S - 5,
             ),
         ];
-        let rows: Vec<serde_json::Value> = users
+        let mut rows: Vec<serde_json::Value> = users
             .iter()
             .map(|(email, did, last_seen)| {
                 serde_json::json!({
@@ -7669,7 +7668,16 @@ mod tests {
                 })
             })
             .collect();
+        // A billing import replaces the whole history and refuses a snapshot
+        // that names no existing user: carry each user the shared database
+        // holds (another test may have seeded one).
         Ad4mDb::with_global_instance(|db| {
+            rows.extend(db.list_users().unwrap().iter().map(|u| {
+                serde_json::json!({
+                    "username": u.username, "did": u.did,
+                    "last_seen": u.last_seen.map(|t| t as i64),
+                })
+            }));
             db.import_from_json(
                 serde_json::json!({ "users": rows, "unyt_settlements": [] }),
                 None,

@@ -245,7 +245,7 @@ fn debug_output_never_shows_a_master_secret() {
 }
 
 #[test]
-fn a_replaced_master_is_stale() {
+fn a_rotated_out_master_is_stale() {
     let mut log = devices_log();
     let old = master_payload(&log, 1, 0);
     log.rotate(&[], false);
