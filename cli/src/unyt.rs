@@ -202,13 +202,21 @@ fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
-    let bytes = std::fs::read(path).with_context(|| {
-        format!(
-            "no host session at {} — run `ad4m unyt host-signup` or `ad4m unyt login` first",
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "not logged in (no host session at {}): run `ad4m unyt login --email \
+             <email>` (existing account) or `ad4m unyt host-signup --email \
+             <email>` (new)",
             path.display()
-        )
-    })?;
-    let session: HostSession = serde_json::from_slice(&bytes)?;
+        ),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read the host session at {}", path.display()))
+        }
+    };
+    let session: HostSession = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid host session at {}", path.display()))?;
     validate_index_url(&session.index)?;
     Ok(session)
 }
@@ -715,8 +723,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             println!("Installing in the background: run `ad4m --admin-credential <credential> unyt status`.");
         }
         UnytFunctions::Status => {
-            if let Ok(s) = load_session(&path) {
-                match IndexClient::new(&s.index)?.me(&s).await {
+            match load_session(&path) {
+                Ok(s) => match IndexClient::new(&s.index)?.me(&s).await {
                     Ok(me) => println!(
                         "host: {} on {} (email verified: {})",
                         s.host_id,
@@ -724,9 +732,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                         me.get("emailVerified").unwrap_or(&Value::Null)
                     ),
                     Err(e) => println!("host: {} on {} ({e})", s.host_id, s.index),
-                }
-            } else {
-                println!("host: not logged in");
+                },
+                Err(e) => println!("host: {e:#}"),
             }
             let status = need_client()?
                 .ws()
@@ -1044,6 +1051,32 @@ mod tests {
             err.contains("host-signup") && err.contains("login"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_missing_session_says_to_log_in_or_sign_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_session(&dir.path().join("missing.json"))
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "not logged in",
+            "unyt login --email",
+            "existing account",
+            "unyt host-signup --email",
+        ] {
+            assert!(err.contains(needle), "{needle}\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_or_parsed_is_not_a_login_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let err = load_session(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid host session"), "{err}");
+        assert!(!err.contains("not logged in"), "{err}");
     }
 
     #[tokio::test]
