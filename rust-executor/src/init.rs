@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::utils::ad4m_data_directory;
 use crate::globals::{AD4M_VERSION, MAINNET_JSON, OLDEST_VERSION};
-use crate::runtime_service::{BootstrapSeed, Network};
+use crate::runtime_service::{built_for, check_seed, BootstrapSeed};
+use ad4m_ldk::network::Network;
 
 /// Sets up the ad4m data directory and config files ready for the executor to consume
 pub fn init(
@@ -90,7 +91,7 @@ fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn E
 fn check_seed_network(seed: &str, app_data_path: &Path) -> Result<(), Box<dyn Error>> {
     let new = serde_json::from_str::<BootstrapSeed>(seed)
         .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
-    Network::check_seed(&new, "the bootstrap seed")?;
+    check_seed(&new, "the bootstrap seed")?;
     check_data_folder_network(app_data_path)
 }
 
@@ -112,7 +113,7 @@ pub fn check_data_folder_network(app_data_path: &Path) -> Result<(), Box<dyn Err
     let existing = serde_json::from_str::<BootstrapSeed>(&text).map_err(|e| {
         format!("The data folder's {SEED_FILE} does not parse ({e}): its network is unknown")
     })?;
-    Network::check_seed(&existing, "the data folder's mainnet_seed.seed")?;
+    check_seed(&existing, "the data folder's mainnet_seed.seed")?;
     Ok(())
 }
 
@@ -202,7 +203,7 @@ mod tests {
     }
 
     fn other_network() -> &'static str {
-        match Network::built_for() {
+        match built_for() {
             Network::Staging => "production",
             Network::Production => "staging",
         }

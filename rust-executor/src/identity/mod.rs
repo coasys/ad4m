@@ -180,15 +180,15 @@ impl IdentitySettings {
     /// The store keys and URL as the executor can use them ([`check_store_keys`],
     /// [`check_store_url`]), the error naming where each came from. Checked at start.
     pub fn check(&self) -> Result<(), String> {
-        self.check_for(crate::runtime_service::Network::built_for())
+        self.check_for(crate::runtime_service::built_for())
     }
 
     /// [`IdentitySettings::check`] for a build of `network`. A production build takes its store
     /// from its seed only: a store URL or keys from the config, the command line or the
     /// environment would point it at another network's store, so it refuses to start with one.
     /// A staging build keeps them for tests and local stores.
-    pub fn check_for(&self, network: crate::runtime_service::Network) -> Result<(), String> {
-        if network == crate::runtime_service::Network::Production {
+    pub fn check_for(&self, network: ad4m_ldk::network::Network) -> Result<(), String> {
+        if network == ad4m_ldk::network::Network::Production {
             let set = [
                 (self.store_url.is_some() && self.store_url_source == StoreSource::Config)
                     .then_some("storeUrl (AD4M_IDENTITY_STORE_URL)"),
@@ -1220,7 +1220,7 @@ mod tests {
     /// A production build takes its store from its seed only; a staging build keeps the settings.
     #[test]
     fn a_production_build_refuses_a_configured_store_and_a_staging_build_keeps_it() {
-        use crate::runtime_service::Network;
+        use ad4m_ldk::network::Network;
         let seed = crate::runtime_service::IdentityStoreSeed {
             url: "https://seed.store".into(),
             keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],

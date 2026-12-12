@@ -10,31 +10,16 @@ use std::path::{Path, PathBuf};
 
 /// The network an app was built for: its custody service keeps its own folder, and its own names
 /// in the computer's secret store, so a staging and a production app on one computer share no
-/// master key, no pending incept and no keychain item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Network {
-    Staging,
-    Production,
-}
+/// master key, no pending incept and no keychain item. Hosts name it here
+/// (`ad4m_custody::host::Network`).
+pub use ad4m_ldk::network::Network;
 
-impl Network {
-    pub fn parse(name: &str) -> Result<Network, String> {
-        match name {
-            "staging" => Ok(Network::Staging),
-            "production" => Ok(Network::Production),
-            other => Err(format!(
-                "unknown network `{other}`: it is `staging` or `production`"
-            )),
-        }
-    }
-
-    /// What a name in the secret store starts with: nothing for production, which keeps the names
-    /// its apps already use.
-    pub fn secret_namespace(self) -> &'static str {
-        match self {
-            Network::Production => "",
-            Network::Staging => "staging:",
-        }
+/// What a name in the secret store starts with: nothing for production, which keeps the names
+/// its apps already use.
+pub fn secret_namespace(network: Network) -> &'static str {
+    match network {
+        Network::Production => "",
+        Network::Staging => "staging:",
     }
 }
 
@@ -66,10 +51,8 @@ mod tests {
     }
 
     #[test]
-    fn the_network_is_named_or_refused() {
-        assert_eq!(Network::parse("staging"), Ok(Network::Staging));
-        assert_eq!(Network::parse("production"), Ok(Network::Production));
-        assert!(Network::parse("").is_err());
-        assert!(Network::parse("testnet").is_err());
+    fn staging_names_in_the_secret_store_are_prefixed() {
+        assert_eq!(secret_namespace(Network::Production), "");
+        assert_eq!(secret_namespace(Network::Staging), "staging:");
     }
 }

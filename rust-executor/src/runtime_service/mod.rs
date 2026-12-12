@@ -36,7 +36,7 @@ pub struct BootstrapSeed {
     /// seed written before the field existed. A production release writes `production` into
     /// the seed it compiles in, and the executor then refuses any other network's seed and any
     /// identity store setting ([`Network`]).
-    #[serde(default, skip_serializing_if = "Network::is_staging")]
+    #[serde(default, skip_serializing_if = "is_staging")]
     pub network: Network,
 }
 
@@ -44,47 +44,30 @@ pub struct BootstrapSeed {
 /// in. There is no setting that changes it. A staging artifact never talks to the production
 /// identity store, and a production artifact never to staging's, because the store comes from
 /// the seed and a production build refuses any other source of one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Network {
-    #[default]
-    Staging,
-    Production,
+use ad4m_ldk::network::Network;
+
+fn is_staging(network: &Network) -> bool {
+    *network == Network::Staging
 }
 
-impl Network {
-    pub fn is_staging(&self) -> bool {
-        *self == Network::Staging
-    }
+/// The network this executor was built for.
+pub fn built_for() -> Network {
+    *BUILT_FOR
+}
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Network::Staging => "staging",
-            Network::Production => "production",
-        }
+/// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
+/// folder that another network's build wrote is such a seed.
+pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
+    let built_for = built_for();
+    if seed.network == built_for {
+        return Ok(());
     }
-
-    /// The network this executor was built for.
-    pub fn built_for() -> Network {
-        *BUILT_FOR
-    }
-
-    /// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
-    /// folder that another network's build wrote is such a seed.
-    pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
-        let built_for = Network::built_for();
-        if seed.network == built_for {
-            return Ok(());
-        }
-        Err(format!(
-            "{source} is a {} network seed, and this executor is a {} build: a build belongs to \
-             one network and cannot run another's. Use the {} build for this data folder, or a \
-             data folder of this network.",
-            seed.network.as_str(),
-            built_for.as_str(),
-            seed.network.as_str(),
-        ))
-    }
+    Err(format!(
+        "{source} is a {} network seed, and this executor is a {} build: a build belongs to \
+         one network and cannot run another's. Use the {} build for this data folder, or a \
+         data folder of this network.",
+        seed.network, built_for, seed.network,
+    ))
 }
 
 /// A seed's `identityStore`: the store's base URL and the keys (bare Ed25519 multikeys, `z6Mk…`)
@@ -187,7 +170,7 @@ impl RuntimeService {
     /// compiled-in store, whatever the loaded seed names. `None` only when neither names one.
     pub fn identity_store(&self) -> Option<IdentityStoreSeed> {
         store_for(
-            Network::built_for(),
+            built_for(),
             self.seed.identity_store.as_ref(),
             EMBEDDED_IDENTITY_STORE.as_ref(),
         )
@@ -370,14 +353,14 @@ mod tests {
 
     #[test]
     fn a_seed_of_another_network_than_the_build_is_refused() {
-        let built_for = Network::built_for();
+        let built_for = built_for();
         let mut seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
-        assert_eq!(Network::check_seed(&seed, "seed"), Ok(()));
+        assert_eq!(check_seed(&seed, "seed"), Ok(()));
         seed.network = match built_for {
             Network::Staging => Network::Production,
             Network::Production => Network::Staging,
         };
-        let err = Network::check_seed(&seed, "seed").unwrap_err();
+        let err = check_seed(&seed, "seed").unwrap_err();
         assert!(
             err.contains(seed.network.as_str()) && err.contains(built_for.as_str()),
             "{err}"

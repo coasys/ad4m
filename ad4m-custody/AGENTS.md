@@ -14,7 +14,7 @@ writes and deletes a test item once at start: only a write shows the missing ent
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
 account and every desktop app of the same network on the computer (a staging app has its own folder,
-and its names in the keychain and the Secret Service start with `staging:`, `host::Network`), so each key is used wherever it already rests — a
+and its names in the keychain and the Secret Service start with `staging:`, `host::secret_namespace`; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that

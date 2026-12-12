@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use ad4m_identity_client::{StageToken, VaultError};
 use zeroize::Zeroizing;
 
-use crate::host::Network;
+use crate::host::{secret_namespace, Network};
 
 /// What an item kept as it is ([`StoreKind::unlocks_itself`]) carries beside its bytes as public
 /// attributes, written in the same store operation as the bytes: its master index, and for a
@@ -2229,7 +2229,7 @@ impl SecretStore for Namespaced {
 /// Service, else to that file.
 pub fn system_store(fallback_dir: PathBuf, network: Network) -> Box<dyn SecretStore> {
     let platform = platform_store(&fallback_dir).map(|platform| {
-        Box::new(Namespaced::new(network.secret_namespace(), platform)) as Box<dyn SecretStore>
+        Box::new(Namespaced::new(secret_namespace(network), platform)) as Box<dyn SecretStore>
     });
     let claim_lock = fallback_dir.join(PLACEMENT_LOCK);
     Box::new(PlacedStore::new(
@@ -2316,7 +2316,7 @@ mod tests {
         let platform = Arc::new(MemoryStore::new());
         let on = |network: Network| {
             Namespaced::new(
-                network.secret_namespace(),
+                secret_namespace(network),
                 Box::new(Shared(platform.clone())),
             )
         };

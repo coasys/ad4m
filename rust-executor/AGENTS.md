@@ -254,7 +254,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `https://store.ad4m.dev` and no `network`, which is staging; a production release seals it
   with `scripts/network-seed.cjs production` to `store.coasys.id` and `"network": "production"`,
   and that executor refuses a store from config and a seed of the other network
-  (`runtime_service::Network`); a seed file without one, as an older
+  (`ad4m_ldk::network::Network`, checked by `runtime_service::check_seed`); a seed file without one, as an older
   `init` wrote, gets the compiled-in seed's), and without one there is no store; a
   `storeUrl` without `storeKeys` has no key; without a key the executor warns at start: no
   `did:scid` record verifies). A different event at a held seq that holds on the prefix

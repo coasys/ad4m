@@ -27,6 +27,7 @@ pub mod identity;
 pub mod imports;
 pub mod macros;
 pub mod model;
+pub mod network;
 pub mod state;
 pub mod token;
 pub mod traits;
