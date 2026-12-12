@@ -29,6 +29,7 @@ const SEED_FILES = [
 const NETWORKS = ['staging', 'production']
 /** The staging identity store, which a production seed must never name. */
 const STAGING_STORE_URL = 'https://store.ad4m.dev'
+const STAGING_STORE_ORIGIN = new URL(STAGING_STORE_URL).origin
 const PRODUCTION_VARIABLES = 'PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS'
 
 /** The network a seed belongs to: its `network`, staging when it has none. */
@@ -38,6 +39,15 @@ function networkOf(seed) {
     throw new Error(`the seed's network is ${JSON.stringify(network)}: it is staging or production`)
   }
   return network
+}
+
+/** Whether `url` names the staging store, in any spelling of its scheme, host case or default port. */
+function isStagingStore(url) {
+  try {
+    return new URL(url).origin === STAGING_STORE_ORIGIN
+  } catch {
+    return false
+  }
 }
 
 /** `{ url, keys }` of the production store from the environment; throws naming what is missing. */
@@ -54,7 +64,7 @@ function productionStore(env, stagingKeys) {
     )
   }
   if (!/^https:\/\/[^/\s]+/.test(url)) throw new Error(`the production identity store URL ${url} is not an https URL`)
-  if (url.replace(/\/+$/, '') === STAGING_STORE_URL) {
+  if (isStagingStore(url)) {
     throw new Error('the production identity store URL is the staging store: a production build cannot use it')
   }
   const shared = keys.filter((key) => stagingKeys.includes(key))
@@ -98,7 +108,9 @@ function checkBuilt(bytes, seed, network) {
   for (const key of store.keys) if (!has(key)) missing.push(`the store key ${key}`)
   if (network === 'production') {
     if (!has('"network": "production"')) missing.push('"network": "production"')
-    if (has(STAGING_STORE_URL)) missing.push(`no mention of the staging store ${STAGING_STORE_URL}, which it has`)
+    // Any spelling of the staging store's origin: the host is case-insensitive, and a port may follow.
+    const text = bytes.toString('latin1').toLowerCase()
+    if (text.includes(`://${new URL(STAGING_STORE_URL).host}`)) missing.push(`no mention of the staging store ${STAGING_STORE_URL}, which it has`)
   } else if (has('"network": "production"')) {
     missing.push('no production seed, which it has')
   }

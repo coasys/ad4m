@@ -158,8 +158,8 @@ case "$target" in
 esac
 # What the phone app of this network is called and installed as (scripts/seed.cjs of WE reads
 # WE_NETWORK): the application id on Android, the bundle id on iOS.
-mobile_app_id="$(node -p "const s = require('$we/scripts/seed.cjs'); s.mobileOf(s.readSeed()).appId")"
-mobile_app_name="$(node -p "const s = require('$we/scripts/seed.cjs'); s.mobileOf(s.readSeed()).productName")"
+mobile_app_id="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.mobileOf(s.readSeed()).appId' "$we")"
+mobile_app_name="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.mobileOf(s.readSeed()).productName' "$we")"
 
 build_we() {
   NODE_OPTIONS='--max-old-space-size=8192' pnpm "$@"
@@ -227,8 +227,8 @@ $drift"
     rm -rf apps/we-electron/dist-electron
     build_we --filter @we/app-electron electron:build "${builder_args[@]}"
     # What was packaged is the network's: its name and id, and the executor inside it.
-    desktop_app_id="$(node -p "const s = require('$we/scripts/seed.cjs'); s.desktopOf(s.readSeed()).appId")"
-    desktop_name="$(node -p "const s = require('$we/scripts/seed.cjs'); s.desktopOf(s.readSeed()).productName")"
+    desktop_app_id="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).appId' "$we")"
+    desktop_name="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).productName' "$we")"
     effective=apps/we-electron/dist-electron/builder-effective-config.yaml
     [ -f "$effective" ] || fail "electron-builder wrote no $effective"
     grep -qxF "appId: $desktop_app_id.electron" "$effective" || fail "$effective is not the app $desktop_app_id.electron of the $WE_NETWORK network"

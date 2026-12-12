@@ -117,6 +117,9 @@ pub struct IdentitySettings {
     pub store_url_source: StoreSource,
     /// Where `store_keys` came from (`Config` when they are unset).
     pub store_keys_source: StoreSource,
+    /// Whether the config set `identity.storeKeys`, even to an empty list. A production build
+    /// refuses it ([`IdentitySettings::check_for`]): an empty list would replace the seed's keys.
+    pub store_keys_set: bool,
     /// `identity.allowPrivateSrc`: let a DID URL's `src` reach loopback and private addresses.
     /// Off by default; for tests and local development only.
     pub allow_private_src: bool,
@@ -170,6 +173,7 @@ impl IdentitySettings {
             store_keys,
             store_url_source,
             store_keys_source,
+            store_keys_set: config.identity_store_keys.is_some(),
             allow_private_src: config.identity_allow_private_src.unwrap_or(false),
             public_origins: config.public_origins.clone().unwrap_or_default(),
             api_port: config.port,
@@ -192,7 +196,9 @@ impl IdentitySettings {
             let set = [
                 (self.store_url.is_some() && self.store_url_source == StoreSource::Config)
                     .then_some("storeUrl (AD4M_IDENTITY_STORE_URL)"),
-                (!self.store_keys.is_empty() && self.store_keys_source == StoreSource::Config)
+                (self.store_keys_set
+                    || (!self.store_keys.is_empty()
+                        && self.store_keys_source == StoreSource::Config))
                     .then_some("storeKeys (AD4M_IDENTITY_STORE_KEYS)"),
             ];
             if let Some(setting) = set.into_iter().flatten().next() {
@@ -1247,6 +1253,17 @@ mod tests {
         );
         let err = keys.check_for(Network::Production).unwrap_err();
         assert!(err.contains("storeKeys"), "{err}");
+
+        // An explicit empty list would replace the seed's keys with none: refused too, while a
+        // staging build keeps it.
+        let empty = IdentitySettings::from_config(&config(None, Some(&[])), Some(&seed));
+        assert!(empty.store_keys.is_empty() && empty.store_keys_set);
+        let err = empty.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+        assert_eq!(empty.check_for(Network::Staging), Ok(()));
+        // Absent, the seed's keys stay.
+        assert!(!seeded.store_keys_set);
+        assert_eq!(seeded.store_keys, seed.keys);
     }
 
     fn config(url: Option<&str>, keys: Option<&[&str]>) -> crate::config::Ad4mConfig {

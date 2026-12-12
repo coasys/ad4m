@@ -296,7 +296,10 @@ jobs:
       - name: Check the signature and the notarisation
         if: inputs.publish
         run: |
-          app="we/apps/we-electron/dist-electron/mac-arm64/Coasys.app"
+          # The app is named for the network ("Coasys Staging.app"): the one electron-builder made.
+          apps=(we/apps/we-electron/dist-electron/mac-arm64/*.app)
+          [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || { echo "::error::expected one app in dist-electron/mac-arm64, found: ${apps[*]}"; exit 1; }
+          app="${apps[0]}"
           codesign --verify --deep --strict --verbose=2 "$app"
           xcrun stapler validate "$app"
 

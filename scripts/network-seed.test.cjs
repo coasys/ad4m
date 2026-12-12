@@ -43,6 +43,19 @@ test('a production seal refuses the staging store, its keys and a plain-http sto
   assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'http://store.coasys.id' }), /not an https URL/)
 })
 
+test('a production seal refuses the staging store in any spelling of its origin', () => {
+  for (const spelling of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443', 'https://Store.Ad4m.Dev:443/', 'https://store.ad4m.dev/some/path']) {
+    assert.throws(
+      () => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: spelling }),
+      /is the staging store/,
+      spelling,
+    )
+  }
+  // Another port is another origin, and another host is another store.
+  sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev:8443' })
+  sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev.example' })
+})
+
 test('a production seed is never turned into a staging one', () => {
   assert.throws(() => sealSeed(sealSeed(committed, 'production', production), 'staging', {}), /production seed/)
   assert.throws(() => sealSeed(committed, 'testnet', {}), /staging or production/)
@@ -69,6 +82,9 @@ test('a built file is checked against the network it must belong to', () => {
   assert.throws(() => checkBuilt(prod, sealed, 'staging'), /seed is production, not staging/)
   // A production build that still holds the staging store, or lacks its own, is not one.
   assert.throws(() => checkBuilt(Buffer.concat([prod, Buffer.from(STAGING_STORE_URL)]), sealed, 'production'), /staging store/)
+  for (const spelling of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443']) {
+    assert.throws(() => checkBuilt(Buffer.concat([prod, Buffer.from(spelling)]), sealed, 'production'), /staging store/, spelling)
+  }
   assert.throws(() => checkBuilt(staging, sealed, 'production'), /store.coasys.id/)
 })
 

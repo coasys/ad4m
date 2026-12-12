@@ -2228,9 +2228,7 @@ impl SecretStore for Namespaced {
 /// ad-hoc-signed build), then to that file, sealed under a passphrase; on Linux, to the Secret
 /// Service, else to that file.
 pub fn system_store(fallback_dir: PathBuf, network: Network) -> Box<dyn SecretStore> {
-    let platform = platform_store(&fallback_dir).map(|platform| {
-        Box::new(Namespaced::new(secret_namespace(network), platform)) as Box<dyn SecretStore>
-    });
+    let platform = platform_store(&fallback_dir, secret_namespace(network));
     let claim_lock = fallback_dir.join(PLACEMENT_LOCK);
     Box::new(PlacedStore::new(
         Box::new(FileStore::new(fallback_dir)),
@@ -2239,14 +2237,37 @@ pub fn system_store(fallback_dir: PathBuf, network: Network) -> Box<dyn SecretSt
     ))
 }
 
+/// A [`Reconnecting`] store over the connection `connect` makes, whose item names start with
+/// `namespace`. The prefix goes beneath the markers, so they are named from the plain item names
+/// (`stem` knows only those) and a kept and a staged item never share one.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn namespaced_reconnecting(
+    kind: StoreKind,
+    markers: PathBuf,
+    namespace: &'static str,
+    connect: Connect,
+) -> Reconnecting {
+    Reconnecting::new(
+        kind,
+        markers,
+        Box::new(move || {
+            connect()
+                .map(|store| Box::new(Namespaced::new(namespace, store)) as Box<dyn SecretStore>)
+        }),
+    )
+}
+
 /// The keychain, when this build can use it; the Secret Service, reached whenever it answers
 /// ([`Reconnecting`], its markers beside the sealed files in `dir`).
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn platform_store(dir: &std::path::Path) -> Option<Box<dyn SecretStore>> {
+fn platform_store(dir: &std::path::Path, namespace: &'static str) -> Option<Box<dyn SecretStore>> {
     #[cfg(target_os = "macos")]
     {
         if keychain_usable(keychain_store::write_status(PROBE_NAME)) {
-            return Some(Box::new(KeychainStore));
+            return Some(Box::new(Namespaced::new(
+                namespace,
+                Box::new(KeychainStore),
+            )));
         }
         log::warn!(
             "custody: the data-protection keychain needs an entitlement this build lacks; keeping \
@@ -2261,9 +2282,10 @@ fn platform_store(dir: &std::path::Path) -> Option<Box<dyn SecretStore>> {
                  answers"
             );
         }
-        return Some(Box::new(Reconnecting::new(
+        return Some(Box::new(namespaced_reconnecting(
             StoreKind::SecretService,
             dir.to_path_buf(),
+            namespace,
             Box::new({
                 let dir = dir.to_path_buf();
                 move || {
@@ -3137,6 +3159,50 @@ mod tests {
         assert!(keyring.items.contains(&name).unwrap());
         assert!(!FileStore::new(dir.path()).contains(&name).unwrap());
         assert_eq!(placed.get(&name).unwrap().as_deref(), Some(&b"sealed"[..]));
+    }
+
+    #[test]
+    fn a_promoted_staging_key_is_refused_not_absent_when_the_service_is_down_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Keyring::new(true);
+        let composed = |keyring: &Keyring| {
+            let (items, up) = (keyring.items.clone(), keyring.up.clone());
+            PlacedStore::new(
+                Box::new(FileStore::new(dir.path())),
+                Some(Box::new(namespaced_reconnecting(
+                    StoreKind::SecretService,
+                    dir.path().to_path_buf(),
+                    secret_namespace(Network::Staging),
+                    Box::new(move || {
+                        if up.load(std::sync::atomic::Ordering::SeqCst) {
+                            Ok(Box::new(Session(items.clone())) as Box<dyn SecretStore>)
+                        } else {
+                            Err(VaultError::Unavailable("no Secret Service".into()))
+                        }
+                    }),
+                ))),
+                dir.path().join(PLACEMENT_LOCK),
+            )
+        };
+        let (kept, staged) = (item_name("QmScid"), staged_name("QmScid"));
+        let store = composed(&keyring);
+        store.put(&staged, b"sealed").unwrap();
+        store.rename(&staged, &kept).unwrap();
+        assert!(keyring
+            .items
+            .contains("staging:coasys.identity/QmScid")
+            .unwrap());
+
+        keyring.set_up(false);
+        let restarted = composed(&keyring);
+        assert!(matches!(
+            restarted.contains(&kept),
+            Err(VaultError::Unavailable(_))
+        ));
+        assert!(matches!(
+            restarted.get(&kept),
+            Err(VaultError::Unavailable(_))
+        ));
     }
 
     #[test]
