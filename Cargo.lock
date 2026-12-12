@@ -190,6 +190,7 @@ dependencies = [
  "rust-embed",
  "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
+ "same-file",
  "schemars 1.2.2",
  "scryer-prolog",
  "semver",
