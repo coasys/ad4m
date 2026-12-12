@@ -159,6 +159,7 @@ import type { PerspectiveMintFlowReceiptResult } from "./PerspectiveMintFlowRece
 import type { PerspectiveModelQueryParams } from "./PerspectiveModelQueryParams";
 import type { PerspectiveMutateParams } from "./PerspectiveMutateParams";
 import type { PerspectiveMutateResult } from "./PerspectiveMutateResult";
+import type { PerspectiveOverlayInfo } from "./PerspectiveOverlayInfo";
 import type { PerspectiveProposeFlowTransitionParams } from "./PerspectiveProposeFlowTransitionParams";
 import type { PerspectiveQueryLinksParams } from "./PerspectiveQueryLinksParams";
 import type { PerspectiveQueryParams } from "./PerspectiveQueryParams";
@@ -416,6 +417,7 @@ export interface RpcMethods {
   "perspective.createBatch": { params: PerspectiveUuidParams; result: string };
   "perspective.discardBatch": { params: PerspectiveDiscardBatchParams; result: boolean };
   "perspective.disposeQuery": { params: PerspectiveSubscriptionParams; result: boolean };
+  "perspective.ensureOverlay": { params: PerspectiveUuidParams; result: PerspectiveOverlayInfo };
   "perspective.evaluateGetters": { params: PerspectiveEvaluateGettersParams; result: string };
   "perspective.flowFired": { params: PerspectiveFlowFiredParams; result: Array<FlowFiredEntry> };
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
@@ -428,6 +430,7 @@ export interface RpcMethods {
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
   "perspective.mutate": { params: PerspectiveMutateParams; result: PerspectiveMutateResult };
+  "perspective.overlayLinkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.proposeFlowTransition": { params: PerspectiveProposeFlowTransitionParams; result: ProposeOutcome };
   "perspective.publishSnapshot": { params: PerspectiveUuidParams; result: string };
   "perspective.queryLinks": { params: PerspectiveQueryLinksParams; result: Array<DecoratedLinkExpression> };
