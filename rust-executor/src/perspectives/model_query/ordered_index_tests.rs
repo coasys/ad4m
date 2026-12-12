@@ -1199,6 +1199,68 @@ fn a_construct_with_a_page_sub_select_equals_the_plain_path() {
     }
 }
 
+/// Shapes the index cannot prove equal to its answer go to SPARQL: a filter on a `BIND` alias of
+/// the time, `STR` filters that name two classes or a class with a language tag, and a link
+/// target that must be its own reifier.
+#[test]
+fn raw_queries_the_index_cannot_prove_fall_back_to_sparql() {
+    let world = World::empty();
+    let (a, b) = (TestSigner::generate(), TestSigner::generate());
+    // Member A has the times 1 and 100, member B the time 50.
+    world.add(&flag_link(&a, "si://m/a", T0 + 1));
+    world.add(&flag_link(&b, "si://m/a", T0 + 100));
+    world.add(&flag_link(&a, "si://m/b", T0 + 50));
+    world.add(&signed(&a, &world.channels[0], HAS_CHILD, "si://m/a", T0));
+    world.index();
+    let after = Utc
+        .timestamp_millis_opt((T0 + 10) as i64)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let class = format!(
+        "?m <{TYPE}> <{MESSAGE}> . ?r <{REIFIES}> <<( ?m <{TYPE}> <{MESSAGE}> )>> . \
+         ?r <{TS}> ?t . GRAPH <{ALL}> {{ ?m a ?c }}"
+    );
+    let first_after = format!(
+        "SELECT ?m (MIN(?t) AS ?first) WHERE {{ {class} FILTER(STR(?c) = \"Message\") \
+         BIND(?t AS ?u) FILTER(?u > \"{after}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }} \
+         GROUP BY ?m ORDER BY ASC(?first) ASC(?m) LIMIT 1"
+    );
+    let count = |filter: &str| {
+        format!(
+            "SELECT (COUNT(DISTINCT ?m) AS ?n) WHERE {{ GRAPH <{ALL}> {{ ?m a ?c }} {filter} \
+             FILTER(isIRI(?m)) }}"
+        )
+    };
+    let ch = &world.channels[0];
+    let cases = [
+        (first_after, "si://m/b"),
+        (
+            count("FILTER(STR(?c) = \"Message\") FILTER(STR(?c) = \"Other\")"),
+            "0",
+        ),
+        (count("FILTER(STR(?c) = \"Message\"@en)"), "0"),
+        (
+            format!(
+                "SELECT (COUNT(*) AS ?n) WHERE {{ ?r <{REIFIES}> <<( <{ch}> <{HAS_CHILD}> ?r )>> }}"
+            ),
+            "0",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (sparql, expected) in cases {
+        let (plain, _) = raw(&world.indexed, &sparql, true);
+        let (fast, used) = raw(&world.indexed, &sparql, false);
+        match expected {
+            "0" => assert_eq!(counted_rows(&plain), 0, "{sparql}"),
+            id => assert!(plain.contains(id) && !plain.contains("si://m/a"), "{sparql}: {plain}"),
+        }
+        if used || fast != plain {
+            wrong.push(format!("{sparql}\n  index: {fast}\n  plain: {plain}"));
+        }
+    }
+    assert!(wrong.is_empty(), "the index answered:\n{}", wrong.join("\n"));
+}
+
 /// The number a one-row `COUNT` answer holds.
 fn counted_rows(rows: &str) -> u64 {
     let rows: Vec<Value> = serde_json::from_str(rows).unwrap();
