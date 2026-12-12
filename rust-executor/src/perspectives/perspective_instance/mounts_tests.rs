@@ -1726,7 +1726,27 @@ async fn an_empty_address_mark_is_swept_after_removal() {
     )
     .await
     .unwrap();
-    p.sync_mount(&lang).await.unwrap();
+    // The snapshot still lists the empty address. A skip must not protect
+    // the stored mark.
+    interact(
+        &format!("{lang}://project"),
+        "setSnapshotFault",
+        json!({
+            "extra": [{
+                "class": "MountThing",
+                "address": "",
+                "data": {"title": "ghost"}
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+    let report = p.sync_mount(&lang).await.unwrap();
+    assert!(
+        report.skipped.iter().any(|s| s.address.is_empty()),
+        "the empty address was not reported: {:?}",
+        report.skipped
+    );
     let links = lang_links(&p, &lang).await;
     let left = marked_at(&p, &links, &source);
     assert!(
