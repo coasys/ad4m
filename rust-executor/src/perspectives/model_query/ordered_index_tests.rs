@@ -663,11 +663,11 @@ fn bench_world(dir: &std::path::Path, members: u64, anchors: u64) -> (World, Vec
             t,
         ));
         if batch.len() >= 5_000 {
-            world.indexed.apply_diff(&[], &batch, true).unwrap();
+            world.indexed.apply_diff(&[], &batch, &|_| true).unwrap();
             batch.clear();
         }
     }
-    world.indexed.apply_diff(&[], &batch, true).unwrap();
+    world.indexed.apply_diff(&[], &batch, &|_| true).unwrap();
     eprintln!("wrote {} links in {:?}", members * 6, start.elapsed());
     (world, channels)
 }

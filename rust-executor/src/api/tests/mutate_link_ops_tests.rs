@@ -7,6 +7,7 @@ use super::protocol_tests::{admin_ctx, call, registered_perspective};
 use crate::agent::signatures::TestSigner;
 use crate::agent::AgentService;
 use crate::billing::test_seam;
+use crate::pubsub::get_global_pubsub;
 use crate::perspectives::instances::{self, MutateOp};
 use crate::types::Link;
 
@@ -195,6 +196,125 @@ async fn concurrent_removals_of_different_links_all_succeed() {
         removal.await.expect("task").expect("removeLink");
     }
     assert_eq!(stored(&p.0).await, vec![]);
+}
+
+/// A call that adds a link it signs and one signed elsewhere writes both in one store
+/// transaction: when the store refuses one, nothing of the call is stored or published.
+#[tokio::test]
+async fn a_refused_supplied_link_leaves_nothing_of_the_call() {
+    let p = registered_perspective(&[]).await;
+    let reserved = TestSigner::generate().sign(Link {
+        source: "test://s".into(),
+        predicate: Some("ad4m://ontology/status".into()),
+        target: "test://x".into(),
+    });
+    let mut events = get_global_pubsub().await.subscribe_events();
+    call(
+        "perspective.mutate",
+        json!({ "uuid": p.0, "ops": [
+            { "op": "addLink", "link": link("test://s", "test://own") },
+            { "op": "addLinkExpression", "link": reserved },
+        ] }),
+        admin_ctx(),
+    )
+    .await
+    .expect_err("the store refuses a link in its metadata vocabulary");
+    assert_eq!(stored(&p.0).await, vec![]);
+
+    // The events of this perspective up to a later write: none for the refused call.
+    mutate(
+        &p.0,
+        json!([{ "op": "addLink", "link": link("test://s", "test://sentinel") }]),
+    )
+    .await;
+    let wait = async {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("the event channel closed: {e}"),
+            };
+            if event.perspective.as_deref() != Some(p.0.as_str()) {
+                continue;
+            }
+            let payload = event.payload.to_string();
+            assert!(!payload.contains("test://own"), "{payload}");
+            if payload.contains("test://sentinel") {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .expect("the later write is published");
+}
+
+/// Each link result is the link its op wrote: a removal reports the link it removed, and an
+/// addition of the same triple in the same call reports the link the commit stored.
+#[tokio::test]
+async fn a_removal_and_an_addition_of_one_triple_report_their_own_links() {
+    let p = registered_perspective(&[]).await;
+    let first = mutate(
+        &p.0,
+        json!([{ "op": "addLink", "link": link("test://s", "test://a") }]),
+    )
+    .await;
+    let old = first["links"][0].clone();
+    let reply = mutate(
+        &p.0,
+        json!([
+            { "op": "removeLink", "link": old },
+            { "op": "addLink", "link": link("test://s", "test://a") },
+        ]),
+    )
+    .await;
+    let (removed, added) = (&reply["links"][0], &reply["links"][1]);
+    assert_eq!(identity(removed), identity(&old));
+    assert_eq!(removed["proof"]["signature"], old["proof"]["signature"]);
+    assert_eq!(stored(&p.0).await, vec![identity(added)]);
+    assert_ne!(added["proof"]["signature"], old["proof"]["signature"]);
+}
+
+/// One link is replaced once: two replacements of it fail in one call, and only one of two
+/// calls at once succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_link_is_replaced_once() {
+    let p = registered_perspective(&[]).await;
+    let added = mutate(
+        &p.0,
+        json!([{ "op": "addLink", "link": link("test://s", "test://a") }]),
+    )
+    .await;
+    let old = added["links"][0].clone();
+    let update = |target: &str| {
+        json!({ "op": "updateLink", "oldLink": old, "newLink": link("test://s", target) })
+    };
+    call(
+        "perspective.mutate",
+        json!({ "uuid": p.0, "ops": [update("test://b"), update("test://c")] }),
+        admin_ctx(),
+    )
+    .await
+    .expect_err("the second replacement finds nothing to replace");
+    assert_eq!(stored(&p.0).await, vec![identity(&old)]);
+
+    let calls = ["test://d", "test://e"].map(|target| {
+        let (uuid, ops) = (p.0.clone(), json!([update(target)]));
+        tokio::spawn(async move {
+            call(
+                "perspective.mutate",
+                json!({ "uuid": uuid, "ops": ops }),
+                admin_ctx(),
+            )
+            .await
+        })
+    });
+    let mut succeeded = 0;
+    for call in calls {
+        succeeded += usize::from(call.await.expect("task").is_ok());
+    }
+    assert_eq!(succeeded, 1);
+    assert_eq!(stored(&p.0).await.len(), 1);
 }
 
 #[test]

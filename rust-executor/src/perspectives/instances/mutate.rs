@@ -17,7 +17,10 @@
 //!   of its own.
 //! - An update op writes its `set` properties, then its `remove` items, then its `add` items.
 //! - `removeLink` and `updateLink` name a link the store holds, not one an earlier op of the
-//!   call adds.
+//!   call adds. The commit checks that the store still holds it, and that no link is replaced
+//!   twice.
+//! - The links a call signs and the ones it was given signed are one store write. Each link
+//!   result is the link its op wrote.
 
 use super::write::{
     add_to_collection_with, create_with, remove_from_collection_with, remove_with,
@@ -37,7 +40,7 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use ts_rs::TS;
 
 /// One write of a `mutate` call.
@@ -270,7 +273,8 @@ pub(crate) async fn mutate(
                     // included), or two calls setting one single-valued property would both
                     // commit and leave two values: the commit checks it under the store's
                     // write lock. Link ops replace nothing they read, so a call of them alone
-                    // expects nothing: writers of different links never refuse each other.
+                    // expects nothing: writers of different links never refuse each other. The
+                    // commit still checks that each link they remove is stored.
                     let expected = if done.iter().all(|m| m.link.is_some()) {
                         Ok(Some(Vec::new()))
                     } else {
@@ -299,7 +303,8 @@ pub(crate) async fn mutate(
                             error,
                         })
                     })?;
-                    as_committed(&mut done, committed.additions);
+                    let (committed, signed_again) = committed;
+                    as_committed(&mut done, committed.additions, signed_again);
                     Ok(done)
                 }
                 Err(error) => {
@@ -362,24 +367,25 @@ async fn add_all(
     Ok(added.into_iter().map(Mutated::link).collect())
 }
 
-/// The commit signs each link the call added: report each as it was stored.
-fn as_committed(done: &mut [Mutated], added: Vec<DecoratedLinkExpression>) {
-    let key = |link: &Link| {
-        (
-            link.source.clone(),
-            link.predicate.clone(),
-            link.target.clone(),
-        )
-    };
-    let mut stored: HashMap<_, VecDeque<_>> = HashMap::new();
-    for link in added {
-        stored.entry(key(&link.data)).or_default().push_back(link);
-    }
+/// Report each link an op added as the commit stored it, with the judgement the store wrote.
+/// The commit signs again the links the ops signed (`signed_again`: the staged signature, then
+/// the stored one); a supplied link and an update's new half keep their signature. A result is
+/// found by its signature alone, so a removed link is never taken for an added one.
+fn as_committed(
+    done: &mut [Mutated],
+    added: Vec<DecoratedLinkExpression>,
+    signed_again: Vec<(String, String)>,
+) {
+    let signed_again: HashMap<String, String> = signed_again.into_iter().collect();
+    let mut stored: HashMap<String, DecoratedLinkExpression> = added
+        .into_iter()
+        .map(|link| (link.proof.signature.clone(), link))
+        .collect();
     for link in done.iter_mut().filter_map(|m| m.link.as_mut()) {
-        if let Some(committed) = stored
-            .get_mut(&key(&link.data))
-            .and_then(VecDeque::pop_front)
-        {
+        let signature = signed_again
+            .get(&link.proof.signature)
+            .unwrap_or(&link.proof.signature);
+        if let Some(committed) = stored.remove(signature) {
             *link = committed;
         }
     }

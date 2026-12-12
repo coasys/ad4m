@@ -271,7 +271,7 @@ fn removing_all_links_of_a_row_in_one_write_wakes_its_query() {
         }
         let set = reads(&query);
         assert!(!is_open(&set), "{set:?}");
-        f.store.apply_diff(&row, &[], true).unwrap();
+        f.store.apply_diff(&row, &[], &|_| true).unwrap();
         let view = f.store.view_for(&f.signer.did);
         assert!(
             row.iter()

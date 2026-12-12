@@ -170,15 +170,19 @@ impl PerspectiveInstance {
     }
 
     /// [`Self::commit_batch`], if the store still holds each of `expected` when the batch is
-    /// written: checked and written under `persist_lock`, so no write lands in between. If one
-    /// changed, the batch is dropped unwritten, nothing is sent to the link language, and the
-    /// error is [`LinksChanged`].
+    /// written, each link it removes or replaces is still stored, and no link is replaced twice:
+    /// checked and written under `persist_lock`, so no write lands in between. If one changed, the
+    /// batch is dropped unwritten, nothing is sent to the link language, and the error is
+    /// [`LinksChanged`].
+    ///
+    /// Besides the diff, it answers each addition it signed again: the signature the link was
+    /// staged with, and the one it is stored with.
     pub async fn commit_batch_if(
         &mut self,
         batch_uuid: String,
         context: &AgentContext,
         expected: &[ExpectedLinks],
-    ) -> Result<DecoratedPerspectiveDiff, AnyError> {
+    ) -> Result<(DecoratedPerspectiveDiff, Vec<(String, String)>), AnyError> {
         //let commit_start = std::time::Instant::now();
         //log::info!("🔄 BATCH COMMIT: Starting batch commit for batch_uuid: {}", batch_uuid);
         //let batch_retrieval_start = std::time::Instant::now();
@@ -224,6 +228,14 @@ impl PerspectiveInstance {
                 Some((old, new))
             })
             .collect();
+        // Two replacements of one link would leave two links.
+        if updates
+            .iter()
+            .enumerate()
+            .any(|(at, (old, _))| updates[..at].iter().any(|(earlier, _)| earlier == old))
+        {
+            return Err(LinksChanged.into());
+        }
 
         let mut persist_diff = PerspectiveDiff::empty();
         // Only Shared links reach the link language.
@@ -235,25 +247,32 @@ impl PerspectiveInstance {
         };
 
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        // The additions that keep the proof they arrived with.
-        let mut supplied_diff = PerspectiveDiff::empty();
+        // The additions that keep the proof they arrived with: one write with the others,
+        // judged as a peer's links are.
+        let mut kept_proofs = Vec::new();
+        // The signature each signed addition was staged with, and the one it is stored with.
+        let mut signed_again = Vec::new();
         for link in diff.additions {
             let status = link.status.clone().unwrap_or(LinkStatus::Shared);
             let as_supplied = supplied.iter().position(|s| *s == link);
             let mut stored = match as_supplied {
                 Some(at) => supplied.remove(at),
-                None => LinkExpression::from(create_signed_expression_anchored(
-                    link.data.normalize(),
-                    context,
-                    anchor,
-                )?),
+                None => {
+                    let staged = link.proof.signature.clone();
+                    let stored = LinkExpression::from(create_signed_expression_anchored(
+                        link.data.normalize(),
+                        context,
+                        anchor,
+                    )?);
+                    signed_again.push((staged, stored.proof.signature.clone()));
+                    stored
+                }
             };
             stored.status = Some(status.clone());
             if as_supplied.is_some() {
-                supplied_diff.additions.push(stored.clone());
-            } else {
-                persist_diff.additions.push(stored.clone());
+                kept_proofs.push(stored.clone());
             }
+            persist_diff.additions.push(stored.clone());
             if status == LinkStatus::Shared {
                 shared_diff.additions.push(stored.clone());
             }
@@ -302,13 +321,7 @@ impl PerspectiveInstance {
         let changed = !combined_diff.additions.is_empty() || !combined_diff.removals.is_empty();
         // The store judges each link from the key map without I/O: fill it for the
         // signers first, before taking `persist_lock`.
-        let signed: Vec<LinkExpression> = persist_diff
-            .additions
-            .iter()
-            .chain(&supplied_diff.additions)
-            .cloned()
-            .collect();
-        let _signers = crate::identity::prepare_link_signers(&signed).await;
+        let _signers = crate::identity::prepare_link_signers(&persist_diff.additions).await;
 
         {
             let _persisting = self
@@ -320,17 +333,28 @@ impl PerspectiveInstance {
                     return Err(LinksChanged.into());
                 }
             }
+            // Each link the batch removes or replaces is still stored: another write may
+            // have removed it since the batch read it.
+            for link in &persist_diff.removals {
+                let held = self.sparql_store.get_link(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    &link.data.source,
+                    link.data.predicate.as_deref(),
+                    &link.data.target,
+                    &link.author,
+                    &link.timestamp,
+                )?;
+                if held.is_none() {
+                    return Err(LinksChanged.into());
+                }
+            }
             // The SPARQL store must be updated first so any subscription re-checks
             // triggered by update_prolog_engines() see the committed batch state.
             if changed {
-                let effects = self.write_link_diff(&persist_diff, true)?;
+                let own = |link: &LinkExpression| !kept_proofs.contains(link);
+                let effects = self.write_link_diff(&persist_diff, &own)?;
                 effects.fold_into(&mut combined_diff);
                 effects.fold_into(&mut published);
-                if !supplied_diff.additions.is_empty() {
-                    let effects = self.write_link_diff(&supplied_diff, false)?;
-                    effects.fold_into(&mut combined_diff);
-                    effects.fold_into(&mut published);
-                }
                 // The reply and the link-added event carry the judgement the
                 // store wrote; `prepare_link_signers` ran above.
                 combined_diff.additions =
@@ -367,7 +391,6 @@ impl PerspectiveInstance {
 
         //log::info!("🔄 BATCH COMMIT: Total batch commit took {:?}", commit_start.elapsed());
 
-        // Return combined diff
-        Ok(combined_diff)
+        Ok((combined_diff, signed_again))
     }
 }

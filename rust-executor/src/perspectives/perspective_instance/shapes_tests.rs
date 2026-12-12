@@ -913,7 +913,7 @@ async fn a_persisted_own_link_drops_the_cache_before_the_write_returns() {
                 predicate: Some("ad4m://interpretation_hint".into()),
                 target: extra.into(),
             })]),
-            false,
+            &|_| false,
         )
         .await
         .unwrap();

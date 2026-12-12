@@ -919,7 +919,7 @@ pub async fn import_perspective(
                 additions,
                 removals: vec![],
             },
-            false,
+            &|_| false,
         )
         .await
         .map_err(|e| format!("Failed to persist link diff to SPARQL store: {}", e))?;

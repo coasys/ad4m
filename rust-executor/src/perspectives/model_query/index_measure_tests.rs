@@ -95,7 +95,7 @@ fn seeded(instances: usize) -> (SparqlStore, String) {
             batch.push(link(author, &id, predicate, &target, ms));
         }
         if batch.len() >= 4000 || i + 1 == instances {
-            store.apply_diff(&[], &batch, false).unwrap();
+            store.apply_diff(&[], &batch, &|_| false).unwrap();
             batch.clear();
         }
     }

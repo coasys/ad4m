@@ -2070,7 +2070,7 @@ impl PerspectiveInstance {
                     DecoratedPerspectiveDiff::from_removals(vec![decorated_link_result.clone()]);
 
                 // Remove from SPARQL store (primary storage)
-                self.persist_link_diff(&diff, false).await?;
+                self.persist_link_diff(&diff, &|_| false).await?;
 
                 // Queue the Prolog fact update and the notification + live-query checks
                 self.update_prolog_engines(decorated_diff.clone()).await;
@@ -2233,7 +2233,7 @@ impl PerspectiveInstance {
             DecoratedPerspectiveDiff::from_additions(vec![decorated_link_expression.clone()]);
 
         // Write to SPARQL store (primary storage for links)
-        self.persist_link_diff(&diff, own)
+        self.persist_link_diff(&diff, &|_| own)
             .await?
             .fold_into(&mut decorated_perspective_diff);
 
@@ -2321,7 +2321,7 @@ impl PerspectiveInstance {
                 DecoratedPerspectiveDiff::from_additions(decorated_link_expressions.clone());
 
             // Write to SPARQL store (primary storage for links)
-            self.persist_link_diff(&perspective_diff, true)
+            self.persist_link_diff(&perspective_diff, &|_| true)
                 .await?
                 .fold_into(&mut decorated_perspective_diff);
 
@@ -2447,7 +2447,7 @@ impl PerspectiveInstance {
         };
 
         // Write to SPARQL store (primary storage for links)
-        self.persist_link_diff(&store_diff, true)
+        self.persist_link_diff(&store_diff, &|_| true)
             .await?
             .fold_into(&mut decorated_diff);
 
@@ -2576,7 +2576,7 @@ impl PerspectiveInstance {
             );
 
             // Write to SPARQL store (primary storage for links)
-            self.persist_link_diff(&diff, true)
+            self.persist_link_diff(&diff, &|_| true)
                 .await?
                 .fold_into(&mut decorated_diff);
 
@@ -2684,7 +2684,7 @@ impl PerspectiveInstance {
             let decorated_diff = DecoratedPerspectiveDiff::from_removals(decorated_links.clone());
 
             // Remove from SPARQL store (primary storage)
-            self.persist_link_diff(&persist_diff, false).await?;
+            self.persist_link_diff(&persist_diff, &|_| false).await?;
 
             // Queue the Prolog fact update and the notification + live-query checks
             self.update_prolog_engines(decorated_diff.clone()).await;
@@ -4217,15 +4217,15 @@ impl PerspectiveInstance {
     /// Returns what `ad4m://retracted` tombstones did on the way in
     /// (`monotonic::RetractionEffects`); callers that publish the diff fold
     /// it in so subscribers see what the store holds.
-    /// `own`: every addition of `diff` was signed by this executor during the
-    /// call that writes it, so the store writes them as its own
-    /// ([`crate::identity::check_signed_own`]). `false` for a diff whose
-    /// additions arrived already signed (a caller-supplied proof, an import):
-    /// they are judged as a peer's links are, whichever key signed them.
+    /// `own`: whether an addition of `diff` was signed by this executor during
+    /// the call that writes it, so the store writes it as its own
+    /// ([`crate::identity::check_signed_own`]). `false` for an addition that
+    /// arrived already signed (a caller-supplied proof, an import): it is
+    /// judged as a peer's links are, whichever key signed it.
     pub(crate) async fn persist_link_diff(
         &self,
         diff: &PerspectiveDiff,
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<super::monotonic::RetractionEffects, AnyError> {
         // The store judges each link from the key map without I/O: fill it for the
         // signers first (the key index and their logs, through the agent language).
@@ -4243,7 +4243,7 @@ impl PerspectiveInstance {
     fn write_link_diff(
         &self,
         diff: &PerspectiveDiff,
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<super::monotonic::RetractionEffects, AnyError> {
         // IMPORTANT: Process removals BEFORE additions!
         // The remove_link function matches by source/predicate/target (not unique ID).
@@ -6709,7 +6709,7 @@ impl PerspectiveInstance {
         batch_uuid: String,
         context: &AgentContext,
     ) -> Result<DecoratedPerspectiveDiff, AnyError> {
-        self.commit_batch_if(batch_uuid, context, &[]).await
+        Ok(self.commit_batch_if(batch_uuid, context, &[]).await?.0)
     }
 }
 

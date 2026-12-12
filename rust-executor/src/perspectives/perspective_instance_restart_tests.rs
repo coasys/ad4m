@@ -287,7 +287,7 @@ async fn start_up_cost_of_a_large_perspective() {
             batch.push(expression);
         }
         if batch.len() >= 4_000 || i + 1 == TASKS {
-            first.sparql_store.apply_diff(&[], &batch, true).unwrap();
+            first.sparql_store.apply_diff(&[], &batch, &|_| true).unwrap();
             batch.clear();
         }
     }

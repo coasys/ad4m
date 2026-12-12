@@ -3465,13 +3465,14 @@ impl SparqlStore {
     /// is skipped, as `add_link` refuses it; a link in the store's metadata
     /// vocabulary fails the whole diff, as `add_link` and `remove_link` refuse it.
     ///
-    /// `own`: as [`write_link_quads`] takes it — true only for proofs this executor
-    /// created during the call that writes the diff (`add_link` vs `add_link_supplied`).
+    /// `own`: for each addition, as [`write_link_quads`] takes it — true only for proofs this
+    /// executor created during the call that writes the diff (`add_link` vs
+    /// `add_link_supplied`). One diff may hold both kinds.
     pub fn apply_diff(
         &self,
         removals: &[LinkExpression],
         additions: &[LinkExpression],
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<(), Error> {
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
@@ -3521,7 +3522,7 @@ impl SparqlStore {
         &self,
         removals: &[LinkExpression],
         additions: &[LinkExpression],
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<(), Error> {
         let _writer = self
             .writer
@@ -3551,7 +3552,7 @@ impl SparqlStore {
                 );
                 continue;
             };
-            write_link_quads(&mut tx, link, status, own)?;
+            write_link_quads(&mut tx, link, status, own(link))?;
         }
         let links: Vec<LinkExpression> = removals.iter().chain(additions).cloned().collect();
         self.commit_indexed(tx, &links)?;
@@ -5254,7 +5255,7 @@ mod tests {
         svc.apply_diff(
             &[kept.clone(), old],
             &[kept_again, new, kept.clone(), no_status],
-            false,
+            &|_| false,
         )
         .unwrap();
 
@@ -6342,7 +6343,7 @@ mod tests {
                 assert!(svc.add_remote_link(&link).unwrap());
             } else {
                 let one = std::slice::from_ref(&link);
-                svc.apply_diff(one, one, false).unwrap();
+                svc.apply_diff(one, one, &|_| false).unwrap();
             }
             assert_eq!(
                 svc.received_at(&link).unwrap(),
