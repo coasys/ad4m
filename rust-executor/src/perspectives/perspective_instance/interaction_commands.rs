@@ -21,19 +21,12 @@ use anyhow::anyhow;
 use anyhow::Error as AnyError;
 use serde_json::{Map, Value};
 
-use super::{Action, Command, PerspectiveInstance};
+use super::{Action, Command, PerspectiveInstance, Staged};
 use crate::agent::AgentContext;
 use crate::languages::mount_types::MountDelta;
 use crate::languages::LanguageController;
+use crate::perspectives::shacl_parser::SHACLShape;
 use crate::types::InteractionCall;
-
-tokio::task_local! {
-    /// Whether the caller of the request in flight holds `expression:update`.
-    /// Set per RPC call and MCP tool call (`with_interact_grant`). Unset in
-    /// executor code that is not a request (tests, flows): the agent check
-    /// in `run_interaction_commands` still applies there.
-    static CALLER_MAY_INTERACT: bool;
-}
 
 tokio::task_local! {
     // Only the write core's own batch permits language interactions. A
@@ -150,24 +143,20 @@ impl DeferredLanguageInteractions {
     }
 }
 
-/// Runs `request` with `granted` as whether its caller holds
-/// `expression:update`, the capability `expression.interact` needs. An
-/// interaction command runs a language interaction, so it needs the same.
-pub async fn with_interact_grant<F: std::future::Future>(granted: bool, request: F) -> F::Output {
-    CALLER_MAY_INTERACT.scope(granted, request).await
-}
-
-/// `Ok` if a write by `context` may run language interactions. The interaction
-/// runs as the writer: whatever the language signs or writes during it is
-/// the writer's, a managed user's own Holochain cell included. A request
-/// also needs `expression:update`, as `expression.interact` does.
-pub(crate) fn check_interaction_caller(_context: &AgentContext) -> Result<(), AnyError> {
-    if matches!(CALLER_MAY_INTERACT.try_with(|granted| *granted), Ok(false)) {
-        return Err(anyhow!(
-            "a write that runs a language interaction needs the expression:update capability"
-        ));
-    }
-    Ok(())
+/// Whether `shape` declares an `interact` command on its constructor, its
+/// destructor, or a member's setter, adder or remover.
+fn shape_runs_interactions(shape: &SHACLShape) -> bool {
+    shape
+        .constructor_actions
+        .iter()
+        .chain(&shape.destructor_actions)
+        .chain(
+            shape
+                .properties
+                .iter()
+                .flat_map(|p| p.setter.iter().chain(&p.adder).chain(&p.remover)),
+        )
+        .any(|a| a.action == "interact")
 }
 
 /// One language interaction a write makes: the interaction `name` on the
@@ -531,11 +520,11 @@ impl PerspectiveInstance {
 
     /// Refuse an interaction-bearing write before resolving any link values: custom
     /// resolvers create expressions and cannot undo them when admission fails.
+    /// Whether the caller may invoke a language interaction at all is decided at
+    /// the API boundary (`write_runs_interactions`), not here.
     pub(crate) fn check_language_interaction_admission(
         batch_id: Option<&str>,
-        context: &AgentContext,
     ) -> Result<(), AnyError> {
-        check_interaction_caller(context)?;
         if batch_id.is_some_and(|id| {
             !OWNED_LANGUAGE_INTERACTION_BATCH
                 .try_with(|owned| owned == id)
@@ -544,6 +533,50 @@ impl PerspectiveInstance {
             return Err(anyhow!("interaction commands cannot run inside a batch"));
         }
         Ok(())
+    }
+
+    /// Whether a write reaching `targets` can invoke a language interaction:
+    /// one of the classes whose actions it runs declares an `interact`
+    /// command. Each target is a `(class, base)` pair — the class the write
+    /// names and the record it writes, `base` `None` for a create
+    /// (`instances::interaction_targets` computes them for a mutate call).
+    ///
+    /// For an abstract class the write reaches the record's classes
+    /// (`write_targets`), or every class the abstract class reads when `base`
+    /// is `None` or names no record the store shows — an earlier op of the
+    /// same call may mint it.
+    ///
+    /// The API boundary (`perspective.mutate`, the MCP write tools) asks this
+    /// to require `expression:update` of the caller's session before anything
+    /// runs, as `expression.interact` does: the interaction runs as the
+    /// writer, so whatever the language signs or writes during it is the
+    /// writer's. Executor-internal writes are never refused — nothing in the
+    /// write core asks.
+    pub(crate) fn write_runs_interactions(
+        &self,
+        targets: &[(String, Option<String>)],
+    ) -> Result<bool, AnyError> {
+        for (class, base) in targets {
+            let classes = if self.is_abstract_class(class)? {
+                match base
+                    .as_ref()
+                    .and_then(|b| self.write_targets(class, b, &Staged::none()).ok())
+                {
+                    Some(classes) => classes,
+                    None => self.resolve_abstract(class)?.classes.clone(),
+                }
+            } else {
+                vec![class.clone()]
+            };
+            if self
+                .shapes(Some(classes))?
+                .iter()
+                .any(|s| shape_runs_interactions(&s.shape))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Run `interactions` in order and hand each returned `MountDelta` to
@@ -559,7 +592,7 @@ impl PerspectiveInstance {
         if interactions.is_empty() {
             return Ok(Vec::new());
         }
-        Self::check_language_interaction_admission(batch_id, context)?;
+        Self::check_language_interaction_admission(batch_id)?;
         self.authorise_language_interaction_sources(interactions)
             .await?;
         if interactions.iter().all(|run| !run.constructor)

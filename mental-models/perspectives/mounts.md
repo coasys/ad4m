@@ -4,6 +4,8 @@ A **mount entry** is a signed Shared link that binds a **purpose** to any langua
 
 **Why:** The neighbourhood shares the language choice and shapes through its link language. The mounted language carries its own records, so the mirror does not duplicate that sync path.
 
+**Interim:** the local mirror is an interim design ([#2208](https://github.com/coasys/ad4m/issues/2208)). A perspective is meant to be fully synced, but the mirror gives each member its own view, and members whose executor cannot run the language see none of it. Revisit with the semantic-trees redesign; do not build on the local mirror as the final model.
+
 **Parent:** [Perspectives](README.md)
 
 <details><summary>How it works</summary>

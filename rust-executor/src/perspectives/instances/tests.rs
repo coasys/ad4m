@@ -128,6 +128,42 @@ async fn collection_items_are_found_by_their_coerced_value() {
     assert!(stored_targets(&p, &base, "ns://count").await.is_empty());
 }
 
+/// `already_member` of a multi-item `add` is any item's, not the last one's: an
+/// already-member item listed before a new one still sets the flag.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_aggregates_already_member_across_items() {
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[("Counted", COUNTED_SDNA)]).await;
+    run(
+        &mut p,
+        &ctx,
+        json!([
+            {"op":"create","class":"Counted","id":"ns://c1","values":{"title":"t","flags":["true"]}}
+        ]),
+    )
+    .await
+    .expect("create");
+
+    let done = run(
+        &mut p,
+        &ctx,
+        json!([
+            {"op":"update","class":"Counted","id":"ns://c1","add":{"flags":["TRUE","false"]}}
+        ]),
+    )
+    .await
+    .expect("update");
+
+    assert_eq!(done[0].details.links_added, 1);
+    assert!(
+        done[0].details.already_member,
+        "an already-member item before a new one is lost"
+    );
+    assert_eq!(
+        stored_targets(&p, "ns://c1", "ns://flag").await,
+        vec!["literal:boolean:false", "literal:boolean:true"]
+    );
+}
+
 /// A hard-wired class is the executor's to register: the first `create` of
 /// one on a perspective that has never stored it registers it and writes.
 #[tokio::test(flavor = "multi_thread")]

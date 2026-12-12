@@ -530,7 +530,7 @@ impl PerspectiveInstance {
             .map(LanguageInteractionGroup::into_run)
             .collect();
         if !interactions.is_empty() {
-            Self::check_language_interaction_admission(batch_id, context)?;
+            Self::check_language_interaction_admission(batch_id)?;
             self.authorise_language_interaction_sources(&interactions)
                 .await?;
         }

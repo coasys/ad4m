@@ -20,7 +20,9 @@
 //! The two tools' descriptions and arguments are the bundle's own ([`from_bundle`]), so they
 //! follow WE when `build.rs` is pinned to a newer WE release.
 
-use super::{check_setters, class_properties, error_json, fetch_instance, instance_uri};
+use super::{
+    check_setters, class_properties, error_json, fetch_instance, instance_uri, link_target,
+};
 use super::{resolve_class, subject_class, validate_properties, Ad4mMcpHandler, WriteMode};
 use crate::agent::did_for_context;
 use crate::perspectives::perspective_instance::{ExpectedLinks, LinksChanged, PerspectiveInstance};
@@ -245,6 +247,13 @@ impl Ad4mMcpHandler {
         let (mut perspective, agent_context) =
             self.get_writable_perspective(perspective_id).await?;
         let (class_name, shape) = resolve_class(&perspective, class_name).await?;
+        // A setter can invoke a language interaction: the same admission
+        // `instance_update` asks.
+        self.admit_interaction_write(
+            &perspective,
+            &[(class_name.clone(), Some(link_target(base_uri)))],
+        )
+        .await?;
         // The same checks instance_update makes: the class schema, then the setters, on the
         // values the schema check coerced. A setter does not check a value's type or cardinality.
         let refused = |problems: Vec<super::ValidationError>| {

@@ -402,7 +402,7 @@ impl Session {
     /// A user session's grant: what `user.revokeAllSessions` reads.
     pub fn user_grant(&self) -> Option<&Arc<LiveGrant>> {
         match &self.principal {
-            Principal::Agent(AgentContext::Managed { .. }) => self.grant.as_ref(),
+            Principal::Agent(agent) if agent.managed_did().is_some() => self.grant.as_ref(),
             _ => None,
         }
     }

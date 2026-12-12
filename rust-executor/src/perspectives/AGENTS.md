@@ -62,8 +62,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`, `interact`), `source`,
   `predicate`, `target`, optional `local`. `execute_commands` puts the instance address in
   place of `this` and each parameter's value in place of its name (`value`).
-  `interact` commands run through `interaction_commands.rs` as the writer, with `expression:update`;
-  constructor interactions return the new instance URL. Caller-owned batches refuse them.
+  `interact` commands run through `interaction_commands.rs` as the writer; a write that can
+  invoke one needs the caller's `expression:update` capability, required at the API boundary
+  (`perspective.mutate`, the MCP write tools) when `write_runs_interactions` says the write
+  reaches an `interact` command — executor-internal writes are never refused. Constructor
+  interactions return the new instance URL. Caller-owned batches refuse them.
 - `register_shapes` compares the own links a shape gives with the own links stored, as
   triples. Equal sets write nothing (`unchanged`); otherwise one Shared diff adds what is
   missing and removes every copy of each stale own link. Copies of an expected triple stay

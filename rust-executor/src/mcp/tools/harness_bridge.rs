@@ -72,20 +72,13 @@ impl Ad4mMcpHandler {
     /// A static tool without an arm answers `Unknown tool`. The tools that open
     /// or widen a session have none on purpose.
     pub(crate) async fn call_tool_by_name(&self, name: &str, args: Value) -> Result<String> {
-        // The same scopes `call_tool` puts a tool call under: the link writes the
-        // tool makes count for the caller's agent (`GET /metrics`), and an
-        // interaction command needs `expression:update`.
+        // The same scope `call_tool` puts a tool call under: the link writes the
+        // tool makes count for the caller's agent (`GET /metrics`). An
+        // interaction command needs `expression:update`, which the write tools
+        // ask of the session (`admit_interaction_write`) before writing.
         let session = self.session().await.ok();
         let did = session.as_ref().and_then(|s| s.acts_as_did());
-        let may_interact = session.is_some_and(|s| {
-            s.require(&crate::agent::capabilities::defs::EXPRESSION_UPDATE_CAPABILITY)
-                .is_ok()
-        });
-        let work = crate::perspectives::perspective_instance::with_interact_grant(
-            may_interact,
-            self.dispatch_by_name(name, args),
-        );
-        crate::metrics::as_caller(did.as_deref(), work).await
+        crate::metrics::as_caller(did.as_deref(), self.dispatch_by_name(name, args)).await
     }
 
     /// [`Self::call_tool_by_name`]'s dispatch, unscoped.

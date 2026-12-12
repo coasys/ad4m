@@ -1,5 +1,5 @@
 //! The identity steps the desktop and the phone share: make an identity from new words, restore
-//! one from its 12 words, and replace its master key with them.
+//! one from its 12 words, and rotate its master key with them.
 //!
 //! Each surface keeps its own conversation with the person — the desktop's identity window
 //! (`ad4m-custody`'s `service.rs`), the phone's step machine (`ad4m-phone-custody`'s
@@ -9,7 +9,7 @@
 //!   seed with this device's key in its incept ([`make::MakeWords`]).
 //! - [`words`]: why typed words were refused, in the sentences a person reads.
 //! - [`epoch`]: the words-gated way back from a lost custody epoch, before a rotation.
-//! - [`rotate`]: replace the master key with the words.
+//! - [`rotate`]: rotate the master key with the words.
 //! - [`restore`]: the lock-out list, its check, and the restore's rotation and enrolment.
 //! - [`notes`]: what a hand-over of a new master key left undone.
 //! - [`publish`]: finishing an identity that was made and not seen published, one publish at a

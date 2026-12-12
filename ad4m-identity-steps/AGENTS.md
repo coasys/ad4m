@@ -1,7 +1,7 @@
 # ad4m-identity-steps
 
 The identity steps the desktop and the phone share: make an identity from new words, restore one
-from its 12 words, and replace its master key with them. A library only — nothing runs it on its
+from its 12 words, and rotate its master key with them. A library only — nothing runs it on its
 own.
 
 Two crates use it, by path:
@@ -11,7 +11,7 @@ Two crates use it, by path:
   HTTPS (`ViaStore`), with no executor on the phone.
 
 Each keeps its own conversation with the person and its own vault. What both must do alike lives
-here, so a make, a restore or a replace means the same thing on either.
+here, so a make, a restore or a rotation means the same thing on either.
 
 ## Modules
 
@@ -20,7 +20,7 @@ here, so a make, a restore or a replace means the same thing on either.
 | `make`    | `MakeWords`: the 12 words made (`Zeroizing`), two positions asked back, and the identity made from the seed with this device's key in its incept                                                                                                                   |
 | `words`   | Why typed words were refused, in the sentences a person reads                                                                                                                                                                                                      |
 | `epoch`   | `EpochRecovery`, `recover_lost_epoch`, `words_make_current_master`: the words-gated way back from a lost custody epoch, before a rotation                                                                                                                          |
-| `rotate`  | Replace the master key with the words                                                                                                                                                                                                                              |
+| `rotate`  | Rotate the master key with the words                                                                                                                                                                                                                               |
 | `restore` | The lock-out list, its check, the restore's rotation and enrolment, and `revoke_again` for a rotation whose revoke was refused                                                                                                                                     |
 | `notes`   | What a hand-over of a new master key left undone                                                                                                                                                                                                                   |
 | `publish` | `PublishGate`: publishing a kept incept one at a time per vault, with a store's refusal for good remembered so it is not retried until the incept is discarded; a step holds the gate (`hold`) while it publishes something no kept incept may be published beside |

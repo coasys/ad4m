@@ -41,7 +41,7 @@ pub mod write;
 mod tests;
 
 pub use error::{CascadeStep, InstanceError, WriteStep};
-pub(crate) use mutate::mutate;
+pub(crate) use mutate::{interaction_targets, mutate};
 pub use mutate::{MutateError, MutateOp, ParentRef, PerspectiveMutateResult, Returns};
 pub use single::{add_to_collection, create, remove, remove_from_collection, update};
 pub(crate) use validate::coerce_scalar;
