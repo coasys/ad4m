@@ -104,6 +104,11 @@ pub(crate) struct MountSlot {
     /// Addresses that have marked links but no digest that matches them.
     /// The incremental sweep still removes them when they leave the snapshot.
     pub(crate) partial: HashSet<String>,
+    /// Whether this generation has swept the ledger. A fresh slot, and a
+    /// generation `enter` starts, has not. Set only after that sweep's
+    /// removal commits, so a failed sweep is retried even after this
+    /// snapshot has stored a digest.
+    pub(crate) ledger_swept: bool,
     /// First observed time for records that omit a timestamp; stable across resyncs.
     pub(crate) fallback_times: HashMap<String, String>,
 }
@@ -263,6 +268,7 @@ impl MountLifecycles {
                     queue_overflowed: false,
                     digests: HashMap::new(),
                     partial: HashSet::new(),
+                    ledger_swept: false,
                     fallback_times: HashMap::new(),
                 }))
             })
@@ -312,6 +318,7 @@ impl MountLifecycles {
         slot.queue_overflowed = false;
         slot.digests.clear();
         slot.partial.clear();
+        slot.ledger_swept = false;
         slot.fallback_times.clear();
         slot.last_snapshot = 0;
         slot.seen.clear();

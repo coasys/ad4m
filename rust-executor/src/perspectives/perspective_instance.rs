@@ -4430,7 +4430,8 @@ impl PerspectiveInstance {
             return None;
         }
         let (lang, address) = link.data.source.split_once("://")?;
-        if lang.is_empty() || address.is_empty() {
+        // `lang://` is a stored source, so an empty address still counts.
+        if lang.is_empty() {
             return None;
         }
         Some((lang.to_string(), address.to_string()))

@@ -1639,3 +1639,175 @@ async fn a_partial_mirror_is_swept_when_the_record_leaves() {
     );
     assert_eq!(things(&p).await.len(), 1);
 }
+
+fn marked_at<'a>(
+    p: &'a PerspectiveInstance,
+    links: &'a [DecoratedLinkExpression],
+    source: &str,
+) -> Vec<&'a DecoratedLinkExpression> {
+    links
+        .iter()
+        .filter(|l| l.data.source == source && p.sparql_store.is_mount_link(l).unwrap_or(false))
+        .collect()
+}
+
+/// A snapshot entry with an empty address is not written as `lang://`.
+#[tokio::test]
+async fn an_empty_address_is_not_mirrored() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    interact(
+        &format!("{lang}://project"),
+        "setSnapshotFault",
+        json!({
+            "extra": [{
+                "class": "MountThing",
+                "address": "",
+                "data": {"title": "ghost"}
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let links = lang_links(&p, &lang).await;
+    let ghost = marked_at(&p, &links, &format!("{lang}://"));
+    assert!(ghost.is_empty(), "an empty address was mirrored: {ghost:?}");
+    let report = p.sync_mount(&lang).await.unwrap();
+    assert!(
+        report.skipped.iter().any(|s| s.address.is_empty()),
+        "the empty address was not reported: {:?}",
+        report.skipped
+    );
+    assert_eq!(things(&p).await.len(), 1);
+}
+
+/// A marked `lang://` link already in the store is swept once one of its
+/// links is removed, even while another record still has a digest.
+#[tokio::test]
+async fn an_empty_address_mark_is_swept_after_removal() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let source = format!("{lang}://");
+    let planted = p
+        .add_mount_links(
+            &lang,
+            vec![
+                Link {
+                    source: source.clone(),
+                    predicate: Some("rdf://type".into()),
+                    target: "mounttest://MountThing".into(),
+                },
+                Link {
+                    source: source.clone(),
+                    predicate: Some("mounttest://done".into()),
+                    target: "literal:boolean:true".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let done = planted
+        .into_iter()
+        .find(|l| l.data.predicate.as_deref() == Some("mounttest://done"))
+        .expect("planted done link");
+    let decorated = DecoratedLinkExpression::from((done, LinkStatus::Local));
+    p.link_mutations(
+        crate::types::LinkMutations {
+            additions: vec![],
+            removals: vec![removal_input(&decorated)],
+        },
+        LinkStatus::Local,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    let links = lang_links(&p, &lang).await;
+    let left = marked_at(&p, &links, &source);
+    assert!(
+        left.is_empty(),
+        "the empty-address mark was not swept: {left:?}"
+    );
+    assert_eq!(things(&p).await.len(), 2);
+}
+
+/// Removing one marked link of a record, then deleting that record in the
+/// language, still sweeps the links that remain while another record's
+/// digest is current.
+#[tokio::test]
+async fn a_dropped_digest_is_swept_while_another_record_remains() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let title = lang_links(&p, &lang)
+        .await
+        .into_iter()
+        .find(|l| {
+            l.data.source == format!("{lang}://t1")
+                && l.data.predicate.as_deref() == Some("mounttest://title")
+                && p.sparql_store.is_mount_link(l).unwrap_or(false)
+        })
+        .expect("marked title");
+    p.remove_link(LinkExpression::from(title), None)
+        .await
+        .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t1", "emit": false}),
+    )
+    .await
+    .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    let links = lang_links(&p, &lang).await;
+    let left = marked_at(&p, &links, &format!("{lang}://t1"));
+    assert!(
+        left.is_empty(),
+        "the dropped record was not swept: {left:?}"
+    );
+    assert_eq!(things(&p).await.len(), 1);
+}
+
+/// A slot that has not swept this generation still reads the ledger after a
+/// snapshot stores a digest. A sweep whose removal fails is retried.
+#[tokio::test]
+async fn a_failed_ledger_sweep_is_retried() {
+    use super::mount_gates::gates;
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    {
+        let slot = p.mount_lifecycles.existing(&lang).expect("slot");
+        let mut guard = slot.lock_owned().await;
+        guard.digests.clear();
+        guard.partial.clear();
+        guard.ledger_swept = false;
+    }
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t1", "emit": false}),
+    )
+    .await
+    .unwrap();
+    gates::fail_next_removal();
+    let err = p.sync_mount(&lang).await.unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    p.sync_mount(&lang).await.unwrap();
+    let links = lang_links(&p, &lang).await;
+    let left = marked_at(&p, &links, &format!("{lang}://t1"));
+    assert!(
+        left.is_empty(),
+        "the retried sweep left the record: {left:?}"
+    );
+    assert_eq!(things(&p).await.len(), 1);
+}

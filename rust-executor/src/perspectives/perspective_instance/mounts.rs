@@ -755,6 +755,10 @@ impl PerspectiveInstance {
                 class: entry.r#class.clone(),
                 reason,
             };
+            if entry.address.is_empty() {
+                skipped.push(skip("record address is empty".to_string()));
+                continue;
+            }
             if own.is_ambiguous(&entry.r#class) {
                 skipped.push(skip(format!(
                     "class {} matches more than one class; name it by its IRI",
@@ -797,10 +801,11 @@ impl PerspectiveInstance {
     /// last wrote is left alone with no store read; the others share one
     /// batched link read (non-IRI source IDs use individual index reads)
     /// and are diffed in snapshot order (`write_record`).
-    /// An address that left the snapshot is swept: on the
-    /// first snapshot of a slot every marked link not in the snapshot (read
-    /// through the ledger mark), afterwards only the addresses the slot knows
-    /// (review finding 1). A snapshot older than the last one applied writes
+    /// An address that left the snapshot is swept. The first successful sweep
+    /// of a generation reads every marked link; a failed removal is retried
+    /// on the next snapshot, even if this one stored a digest. Later snapshots
+    /// sweep only the addresses the slot knows (review finding 1). A snapshot
+    /// older than the last one applied writes
     /// nothing, and a record a delta newer than this snapshot wrote keeps the
     /// delta's state: the snapshot may have been read before the change.
     #[cfg(not(target_arch = "wasm32"))]
@@ -817,13 +822,22 @@ impl PerspectiveInstance {
         }
         let mut report = MountSyncReport::default();
         // A skipped record keeps its last mirrored version: the sweep below
-        // leaves it alone.
-        let mut wanted: HashSet<String> = skipped.iter().map(|s| s.address.clone()).collect();
+        // leaves it alone. An empty address is not a record to keep.
+        let mut wanted: HashSet<String> = skipped
+            .iter()
+            .filter(|record| !record.address.is_empty())
+            .map(|record| record.address.clone())
+            .collect();
         report.skipped = skipped;
+        // Captured before this snapshot stores a digest. Judging the sweep
+        // from the map afterwards would skip records the language deleted
+        // while this slot had not yet swept.
+        let sweep_ledger = !slot.ledger_swept;
         // The ledger is read at most once per snapshot, and only when a
         // record changed; `write_record` adds what it writes.
         for address in self.mount_lifecycles.take_digest_drops(lang_address) {
             slot.digests.remove(&address);
+            slot.partial.insert(address);
         }
         let mut written: Option<MountWritten> = None;
         let mut changed = Vec::new();
@@ -877,7 +891,7 @@ impl PerspectiveInstance {
         // Addresses whose marked links were removed. Their digests go only
         // after that removal commits, so a failed removal is retried.
         let mut swept = Vec::new();
-        let doomed: Vec<LinkExpression> = if slot.digests.is_empty() && slot.partial.is_empty() {
+        let doomed: Vec<LinkExpression> = if sweep_ledger {
             self.owned_links(lang_address)
                 .await?
                 .into_iter()
@@ -928,6 +942,9 @@ impl PerspectiveInstance {
         for address in swept {
             slot.forget_record(&address);
         }
+        // A failed `remove_links` returned above, so the next snapshot
+        // sweeps the ledger again.
+        slot.ledger_swept = true;
         slot.snapshot_applied(seq);
         Ok(report)
     }
@@ -1054,6 +1071,7 @@ impl PerspectiveInstance {
         let mut report = MountSyncReport::default();
         for address in self.mount_lifecycles.take_digest_drops(lang_address) {
             slot.digests.remove(&address);
+            slot.partial.insert(address);
         }
         let own = self.mount_own_classes(lang_address).await?;
         let mut written = self.mount_written(lang_address)?;
@@ -1379,7 +1397,8 @@ impl PerspectiveInstance {
         let Some((lang, address)) = source.split_once("://") else {
             return;
         };
-        if lang.is_empty() || address.is_empty() || self.mount_lifecycles.existing(lang).is_none() {
+        // `lang://` is a stored source, so an empty address still counts.
+        if lang.is_empty() || self.mount_lifecycles.existing(lang).is_none() {
             return;
         }
         self.mount_lifecycles.note_digest_drop(lang, address);
