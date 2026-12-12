@@ -119,4 +119,72 @@ impl PerspectiveInstance {
         self.pubsub_publish_diff(&decorated).await;
         Ok(expressions)
     }
+
+    /// Remove `removals` and write `links` in one store transaction
+    /// ([`SparqlStore::replace_mount_links`]), then the same Prolog facts
+    /// and link events each half would publish on its own. Returns the
+    /// links actually stored and the links actually removed. An addition
+    /// whose reifier already belongs to someone else is not in the stored
+    /// list.
+    pub(super) async fn replace_mount_record(
+        &mut self,
+        lang: &str,
+        removals: Vec<LinkExpression>,
+        links: Vec<Link>,
+        author: Option<&str>,
+        timestamp: Option<&str>,
+    ) -> Result<(Vec<LinkExpression>, Vec<LinkExpression>), AnyError> {
+        let author = author
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| lang.to_string());
+        let timestamp = timestamp
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            });
+        let mut expressions = Vec::with_capacity(links.len());
+        for link in links {
+            link.validate()?;
+            expressions.push(LinkExpression {
+                author: author.clone(),
+                timestamp: timestamp.clone(),
+                data: link.normalize(),
+                proof: ExpressionProof::default(),
+                status: Some(LinkStatus::Local),
+            });
+        }
+        let (written, removed) = {
+            let _persisting = self
+                .persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.sparql_store
+                .replace_mount_links(&removals, &expressions, lang)?
+        };
+        if !removed.is_empty() {
+            let decorated = DecoratedPerspectiveDiff::from_removals(
+                removed
+                    .iter()
+                    .cloned()
+                    .map(|l| DecoratedLinkExpression::from((l, LinkStatus::Local)))
+                    .collect(),
+            );
+            self.update_prolog_engines(decorated.clone()).await;
+            self.pubsub_publish_diff(&decorated).await;
+        }
+        if !written.is_empty() {
+            let decorated = DecoratedPerspectiveDiff::from_additions(
+                written
+                    .iter()
+                    .cloned()
+                    .map(|l| DecoratedLinkExpression::from((l, LinkStatus::Local)))
+                    .collect(),
+            );
+            self.record_write(decorated.clone(), None);
+            self.pubsub_publish_diff(&decorated).await;
+        }
+        Ok((written, removed))
+    }
 }

@@ -25,6 +25,13 @@ pub(crate) enum MountPoint {
     /// The shape install, after the class ownership check and before the
     /// claim and the install.
     OwnershipChecked,
+    /// Shape install, before the install lock, so a test can change the
+    /// entry the install is about to claim.
+    #[cfg(test)]
+    BeforeShapeInstall,
+    /// Unmount, after the same-millisecond wait and before the shape write.
+    #[cfg(test)]
+    UnmountWriting,
 }
 
 /// Stop here if a test armed a gate for `(lang, point)`.
@@ -63,6 +70,17 @@ pub(crate) mod gates {
     static ARMED: Mutex<Vec<(String, MountPoint, Arc<Gate>)>> = Mutex::new(Vec::new());
 
     static FAIL_CLEANUP: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    static REMOVAL_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The next non-batch `remove_links` fails once, before it writes.
+    pub(crate) fn fail_next_removal() {
+        REMOVAL_FAILS.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn removal_fails() -> bool {
+        REMOVAL_FAILS.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
 
     pub(crate) fn fail_next_cleanup(lang: &str) {
         FAIL_CLEANUP.lock().unwrap().push(lang.to_string());

@@ -26,11 +26,12 @@
 //! (remote diffs never touch `Local` links).
 
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
 
+use super::mount_classes::ClaimedClasses;
 use super::mount_entry::{
     languages_in_force, mounts_in_force, EntryLink, PurposeInForce, MOUNT_ENTRY_PREDICATE,
     MOUNT_ENTRY_SOURCE,
@@ -44,7 +45,7 @@ use crate::languages::mount_types::{
     MountDelta, MountEntry, MountInfo, MountState, MountSyncReport, SkippedRecord,
 };
 use crate::perspectives::model_query::utils::literal_target;
-use crate::perspectives::sparql_store::SparqlStore;
+use crate::perspectives::sparql_store::{is_link_metadata, SparqlStore};
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery};
 
 // The mount engine's drive side — language reads, mirror activation, the
@@ -319,6 +320,20 @@ impl PerspectiveInstance {
     #[cfg(not(target_arch = "wasm32"))]
     async fn adopt_shapes(&mut self, lang_address: &str, purpose: &str) -> Result<(), AnyError> {
         let owner = self.mount_owner().await?;
+        // The entry this adoption is about, taken before the language read.
+        // A replacement or an unmount that lands during the read must not
+        // be written over.
+        let revision = self
+            .purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.entry.as_ref())
+            .map(|e| e.hash.clone());
+        let Some(revision) = revision else {
+            return Err(anyhow!(
+                "{lang_address} is no longer mounted in purpose {purpose}"
+            ));
+        };
         let shapes = {
             let (l, o) = (lang_address.to_string(), owner.clone());
             crate::languages::mount_init::read_mount(lang_address, move || {
@@ -333,14 +348,17 @@ impl PerspectiveInstance {
         };
         self.note_shapes_behind(lang_address, &shapes.version).await;
         let in_force = self.purposes_in_force().await?;
-        let current = in_force
-            .get(purpose)
-            .and_then(|p| p.entry.as_ref())
-            .and_then(|e| e.entry.shapes_version.clone());
-        if current.as_deref() == Some(shapes.version.as_str()) {
+        let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
+        if current.map(|e| e.hash.as_str()) != Some(revision.as_str()) {
+            return Err(anyhow!(
+                "cannot adopt shapes for {lang_address}: the mount entry changed"
+            ));
+        }
+        if current.and_then(|e| e.entry.shapes_version.as_deref()) == Some(shapes.version.as_str())
+        {
             return Ok(());
         }
-        self.install_mount_shapes(lang_address, purpose, &shapes, &owner)
+        self.install_mount_shapes(lang_address, purpose, &shapes, &owner, Some(&revision))
             .await
             .map(|_| ())
     }
@@ -368,7 +386,7 @@ impl PerspectiveInstance {
         slot.observed_shapes_version = Some(shapes.version.clone());
         // From here the mount is in force: the entry is written.
         let entry = self
-            .install_mount_shapes(lang_address, purpose, &shapes, &owner)
+            .install_mount_shapes(lang_address, purpose, &shapes, &owner, None)
             .await?;
         slot.entry_revision = Some(entry.hash.clone());
         match self
@@ -489,14 +507,25 @@ impl PerspectiveInstance {
         lang_address: &str,
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
-        let Some(purpose) = self.purpose_of(lang_address).await? else {
+        let in_force = self.purposes_in_force().await?;
+        let Some(held) = in_force
+            .values()
+            .find(|p| p.language() == Some(lang_address))
+        else {
             // Cleanup can still remove private mirror data after intent is gone.
             self.authorise_mount_change(caller, &SharedMount::empty(lang_address))
                 .await?;
             self.deactivate(lang_address).await?;
             return Ok(());
         };
-        self.unmount_purpose_by(&purpose, caller).await
+        let purpose = held.purpose.clone();
+        let hash = held
+            .entry
+            .as_ref()
+            .map(|e| e.hash.clone())
+            .ok_or_else(|| anyhow!("{lang_address} has no mount entry"))?;
+        self.unmount_purpose_if(&purpose, caller, Some(hash.as_str()))
+            .await
     }
 
     /// Empty `purpose` (design §4.3): one diff with an entry `{purpose,
@@ -511,6 +540,19 @@ impl PerspectiveInstance {
         &mut self,
         purpose: &str,
         caller: &AgentContext,
+    ) -> Result<(), AnyError> {
+        self.unmount_purpose_if(purpose, caller, None).await
+    }
+
+    /// [`Self::unmount_purpose_by`]. `expected`, when set, is the entry hash
+    /// `unmount` of a language resolved: if that entry no longer owns the
+    /// purpose, nothing is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn unmount_purpose_if(
+        &mut self,
+        purpose: &str,
+        caller: &AgentContext,
+        expected: Option<&str>,
     ) -> Result<(), AnyError> {
         let entry = SharedMount::empty(purpose);
         self.authorise_mount_change(caller, &entry).await?;
@@ -529,10 +571,32 @@ impl PerspectiveInstance {
             }
             // Entries are signed in whole milliseconds, and a tie goes to
             // the greater hash: wait until the empty entry is dated after
-            // an entry signed in this same millisecond.
+            // an entry signed in this same millisecond. Not while holding
+            // the shape lock.
             let after = dated + chrono::Duration::milliseconds(1);
             if let Ok(wait) = (after - chrono::Utc::now()).to_std() {
                 tokio::time::sleep(wait).await;
+            }
+        }
+        #[cfg(test)]
+        pause(purpose, MountPoint::UnmountWriting).await;
+        let sdna = self.sdna_change_mutex.clone();
+        let sdna_changing = sdna.lock().await;
+        let in_force = self.purposes_in_force().await?;
+        let held = in_force.get(purpose);
+        if let Some(expected) = expected {
+            if held.and_then(|p| p.entry.as_ref()).map(|e| e.hash.as_str()) != Some(expected) {
+                return Err(anyhow!(
+                    "cannot unmount {purpose}: the entry that was in force no longer owns it"
+                ));
+            }
+        }
+        if let Some(dated) = held.and_then(|p| p.entry.as_ref()).map(|e| e.timestamp) {
+            if dated > chrono::Utc::now() {
+                return Err(anyhow!(
+                    "cannot unmount purpose {purpose}: the entry in force is dated in the future \
+                     ({dated}); retry after {dated}"
+                ));
             }
         }
         let language = held.and_then(|p| p.language().map(str::to_string));
@@ -541,8 +605,9 @@ impl PerspectiveInstance {
             additions: vec![entry.to_link()?.into()],
             removals: Vec::new(),
         };
-        self.register_shapes_with(Vec::new(), extra, &classes, caller)
+        self.register_shapes_holding_sdna_lock(Vec::new(), extra, &classes, caller)
             .await?;
+        drop(sdna_changing);
         // Check that the empty entry won: an entry dated up to
         // `future_slack` ahead can arrive between the read above and the
         // write. Then the shapes are already gone; the error says so.
@@ -584,7 +649,6 @@ impl PerspectiveInstance {
         let owner = self.mount_owner().await?;
         let (shapes, snapshot) = read_language(lang_address, &owner).await?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
-        self.note_shapes_behind(lang_address, &shapes.version).await;
 
         let Some(mut slot) = self
             .mount_lifecycles
@@ -598,6 +662,10 @@ impl PerspectiveInstance {
         if slot.snapshot_is_stale(seq) {
             return Ok(MountSyncReport::default());
         }
+        // A sync that does not apply leaves the observed version alone, so
+        // a stale pass cannot clear `shapesBehind` a newer sync recorded.
+        slot.observed_shapes_version = Some(shapes.version.clone());
+        self.log_shapes_behind(lang_address, &shapes.version).await;
         let own = self.mount_own_classes(lang_address).await?;
         let (records, skipped) = self.stage_records(lang_address, &own, &snapshot.entries);
         self.write_snapshot(lang_address, &mut slot, records, skipped, seq)
@@ -613,6 +681,13 @@ impl PerspectiveInstance {
             .lock(lang_address)
             .await
             .observed_shapes_version = Some(version.to_string());
+        self.log_shapes_behind(lang_address, version).await;
+    }
+
+    /// Log when `version` is not the one the entry in force names. Does not
+    /// take the apply lock: `sync_mount` already holds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn log_shapes_behind(&self, lang_address: &str, version: &str) {
         let in_force = match self.purposes_in_force().await {
             Ok(in_force) => in_force,
             Err(_) => return,
@@ -644,7 +719,7 @@ impl PerspectiveInstance {
     fn stage_records(
         &self,
         lang_address: &str,
-        own: &HashMap<String, String>,
+        own: &ClaimedClasses,
         entries: &[MountEntry],
     ) -> (Vec<StagedRecord>, Vec<SkippedRecord>) {
         let mut staged = Vec::with_capacity(entries.len());
@@ -655,6 +730,13 @@ impl PerspectiveInstance {
                 class: entry.r#class.clone(),
                 reason,
             };
+            if own.is_ambiguous(&entry.r#class) {
+                skipped.push(skip(format!(
+                    "class {} matches more than one class; name it by its IRI",
+                    entry.r#class
+                )));
+                continue;
+            }
             let Some(class_iri) = own.get(&entry.r#class) else {
                 skipped.push(skip(format!(
                     "class {} is not a class {lang_address} installed",
@@ -754,10 +836,12 @@ impl PerspectiveInstance {
                 None => written.insert(self.mount_written(lang_address)?),
             };
             let current = current_by_source.entry(record.source.clone()).or_default();
-            let r = self
+            let (r, complete) = self
                 .write_record(lang_address, ledger, record, current)
                 .await?;
-            slot.digests.insert(address, digest);
+            if complete {
+                slot.digests.insert(address, digest);
+            }
             report.added += r.added;
             report.removed += r.removed;
         }
@@ -765,16 +849,14 @@ impl PerspectiveInstance {
         let prefix = format!("{lang_address}://");
         let keep =
             |address: &str| wanted.contains(address) || slot.newer_than_snapshot(address, seq);
+        // Addresses whose marked links were removed. Their digests go only
+        // after that removal commits, so a failed removal is retried.
+        let mut swept = Vec::new();
         let doomed: Vec<LinkExpression> = if first {
             self.owned_links(lang_address)
                 .await?
                 .into_iter()
-                .filter(|l| {
-                    !l.data
-                        .source
-                        .strip_prefix(&prefix)
-                        .is_some_and(|address| keep(address))
-                })
+                .filter(|l| !l.data.source.strip_prefix(&prefix).is_some_and(&keep))
                 .map(LinkExpression::from)
                 .collect()
         } else {
@@ -786,28 +868,37 @@ impl PerspectiveInstance {
                 .collect();
             let mut doomed = Vec::new();
             for address in &gone {
-                slot.digests.remove(address);
                 let ledger = match written.as_mut() {
                     Some(w) => w,
                     None => written.insert(self.mount_written(lang_address)?),
                 };
                 #[cfg(test)]
                 MIRROR_READS.fetch_add(1, Ordering::SeqCst);
-                doomed.extend(
-                    self.get_links(&LinkQuery {
+                let marked: Vec<LinkExpression> = self
+                    .get_links(&LinkQuery {
                         source: Some(format!("{prefix}{address}")),
                         ..Default::default()
                     })
                     .await?
                     .into_iter()
                     .filter(|l| ledger.contains(l))
-                    .map(LinkExpression::from),
-                );
+                    .map(LinkExpression::from)
+                    .collect();
+                // Nothing left to restore: the address can leave the slot.
+                if marked.is_empty() {
+                    slot.digests.remove(address);
+                    continue;
+                }
+                doomed.extend(marked);
+                swept.push(address.clone());
             }
             doomed
         };
         if !doomed.is_empty() {
             report.removed += self.remove_links(doomed, None).await?.len();
+        }
+        for address in swept {
+            slot.digests.remove(&address);
         }
         slot.snapshot_applied(seq);
         Ok(report)
@@ -945,11 +1036,13 @@ impl PerspectiveInstance {
                     ..Default::default()
                 })
                 .await?;
-            let r = self
+            let (r, complete) = self
                 .write_record(lang_address, &mut written, record, &mut current)
                 .await?;
             slot.delta_applied(&address, seq);
-            slot.digests.insert(address, digest);
+            if complete {
+                slot.digests.insert(address, digest);
+            }
             report.added += r.added;
             report.removed += r.removed;
         }
@@ -957,8 +1050,6 @@ impl PerspectiveInstance {
             if !slot.delta_applies(address, seq) {
                 continue;
             }
-            slot.delta_applied(address, seq);
-            slot.digests.remove(address);
             #[cfg(test)]
             MIRROR_READS.fetch_add(1, Ordering::SeqCst);
             let doomed: Vec<LinkExpression> = self
@@ -971,7 +1062,13 @@ impl PerspectiveInstance {
                 .filter(|l| written.contains(l))
                 .map(LinkExpression::from)
                 .collect();
-            report.removed += self.remove_links(doomed, None).await?.len();
+            if !doomed.is_empty() {
+                report.removed += self.remove_links(doomed, None).await?.len();
+            }
+            // A failed removal leaves the sequence unapplied and the digest
+            // in place, so the next sync removes the address again.
+            slot.delta_applied(address, seq);
+            slot.digests.remove(address);
         }
         Ok(report)
     }
@@ -1060,7 +1157,16 @@ impl PerspectiveInstance {
             generation
         };
         register_mount(lang_address, &self.uuid);
-        if let Err(state) = self.activate_as(lang_address, entry, generation).await {
+        // A dropped reconcile leaves the slot `Mounting` unless this runs.
+        // Disarm before the error path so Drop does not clean up twice.
+        let mut abandoned = AbandonedMount {
+            perspective: Some(self.clone()),
+            lang_address: lang_address.to_string(),
+            generation,
+        };
+        let outcome = self.activate_as(lang_address, entry, generation).await;
+        abandoned.perspective = None;
+        if let Err(state) = outcome {
             log::info!(
                 "perspective {}: mount of {lang_address} is not active: {state:?}",
                 self.uuid
@@ -1091,26 +1197,26 @@ impl PerspectiveInstance {
         let waiting = |reason: String| MountState::Waiting { reason };
         let controller = LanguageController::global_instance();
         if !controller.is_language_loaded(lang_address).await {
-            if crate::utils::languages_directory()
-                .join(lang_address)
-                .join("bundle.js")
-                .exists()
-            {
-                return Err(waiting("the language is still loading".to_string()));
-            }
             // The install path joining a neighbourhood uses: a trusted
             // author, or a template of a trusted source, installs with no
             // prompt; anything else publishes the "agent is untrusted"
-            // exception the UI turns into the install prompt.
-            if let Err(e) = controller.language_by_ref(lang_address).await {
-                let message = e.to_string();
-                return Err(match untrusted_author(&message) {
-                    Some(author) => MountState::PendingApproval {
-                        language: lang_address.to_string(),
-                        author,
-                    },
-                    None => waiting(format!("installing the language failed: {message}")),
-                });
+            // exception the UI turns into the install prompt. A bundle
+            // left on disk by a failed load is retried; a load that is
+            // still running is joined, not started again.
+            match crate::languages::mount_init::load_language_for_mount(lang_address).await {
+                Ok(()) => {}
+                Err(crate::languages::mount_init::MountInstallWait::StillLoading) => {
+                    return Err(waiting("the language is still loading".to_string()));
+                }
+                Err(crate::languages::mount_init::MountInstallWait::Failed(message)) => {
+                    return Err(match untrusted_author(&message) {
+                        Some(author) => MountState::PendingApproval {
+                            language: lang_address.to_string(),
+                            author,
+                        },
+                        None => waiting(format!("installing the language failed: {message}")),
+                    });
+                }
             }
         }
         let owner = self
@@ -1223,6 +1329,27 @@ impl PerspectiveInstance {
         self.mount_lifecycles.reconcile.notify_one();
     }
 
+    /// Drop the remembered digest of the record at `source` (`lang://address`)
+    /// when a removal outside the mount deleted one of its marked links.
+    /// A slot the mount currently holds is left alone: that removal is the
+    /// mount's own write, and the digest it stores afterwards is the one
+    /// that counts. No slot is created for a link that was never mounted.
+    pub(super) fn forget_mirror_digest(&self, source: &str) {
+        let Some((lang, address)) = source.split_once("://") else {
+            return;
+        };
+        if lang.is_empty() || address.is_empty() {
+            return;
+        }
+        let Some(slot) = self.mount_lifecycles.existing(lang) else {
+            return;
+        };
+        let Ok(mut guard) = slot.try_lock_owned() else {
+            return;
+        };
+        guard.digests.remove(address);
+    }
+
     /// The languages of every purpose in force, sorted, each once.
     pub async fn mounts(&self) -> Result<Vec<String>, AnyError> {
         Ok(languages_in_force(&self.purposes_in_force().await?)
@@ -1247,6 +1374,8 @@ impl PerspectiveInstance {
     /// effort, the timer catches what a signal missed), or sooner when a
     /// remote diff brought a mount entry: reconcile the mounts with the
     /// entries in force, then re-run the snapshot of every active mount.
+    /// A wake runs the reconcile and does not postpone a snapshot that is
+    /// already due.
     /// Joined into `start_background_tasks`; exits on `is_teardown` like the
     /// other perspective loops. A failed sync logs one warning and the loop
     /// continues.
@@ -1255,20 +1384,30 @@ impl PerspectiveInstance {
         let uuid = self.uuid.clone();
         log::debug!("Starting mount resync loop for perspective {}", uuid);
         let wake = self.mount_lifecycles.reconcile.clone();
+        // A wake reconciles at once and does not move this deadline.
+        let mut snapshot_due = tokio::time::Instant::now() + mount_resync_interval();
 
         while !self.is_teardown.load(Ordering::Acquire) {
             // Sleep in slices so teardown is observed promptly even at the
             // 15 s interval; a reconcile request ends the sleep early.
-            let mut remaining = mount_resync_interval();
             let mut woken = false;
-            while remaining > Duration::from_millis(0) && !woken {
+            loop {
                 if self.is_teardown.load(Ordering::Acquire) {
                     log::debug!("Mount resync loop ended for perspective {}", uuid);
                     return;
                 }
-                let step = std::cmp::min(Duration::from_secs(1), remaining);
-                woken = tokio::time::timeout(step, wake.notified()).await.is_ok();
-                remaining = remaining.saturating_sub(step);
+                let now = tokio::time::Instant::now();
+                if now >= snapshot_due {
+                    break;
+                }
+                let step = std::cmp::min(
+                    Duration::from_secs(1),
+                    snapshot_due.saturating_duration_since(now),
+                );
+                if tokio::time::timeout(step, wake.notified()).await.is_ok() {
+                    woken = true;
+                    break;
+                }
             }
             if self.is_teardown.load(Ordering::Acquire) {
                 break;
@@ -1276,9 +1415,11 @@ impl PerspectiveInstance {
 
             let mut p = self.clone();
             p.reconcile_mounts().await;
-            if woken {
+            let now = tokio::time::Instant::now();
+            if woken && now < snapshot_due {
                 continue;
             }
+            snapshot_due = now + mount_resync_interval();
             // In the order of the purposes in force: deterministic.
             let in_force = match self.mounts().await {
                 Ok(langs) => langs,
@@ -1325,6 +1466,7 @@ impl PerspectiveInstance {
         purpose: &str,
         shapes: &MountShapes,
         context: &AgentContext,
+        expected_revision: Option<&str>,
     ) -> Result<EntryLink, AnyError> {
         let parsed = parse_mount_shapes(lang_address, shapes)?;
         let classes: Vec<String> = parsed.iter().map(|s| s.target_class.clone()).collect();
@@ -1334,11 +1476,32 @@ impl PerspectiveInstance {
             Some(shapes.version.clone()),
             classes.clone(),
         );
+        #[cfg(test)]
+        pause(lang_address, MountPoint::BeforeShapeInstall).await;
         let lifecycles = self.mount_lifecycles.clone();
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
         let in_force = self.purposes_in_force().await?;
+        let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
+        // An entry dated inside `future_slack` is already in force. Writing
+        // shapes for a replacement that loses to it would remove the shapes
+        // the neighbourhood still uses.
+        if let Some(dated) = current.map(|e| e.timestamp) {
+            if dated > chrono::Utc::now() {
+                return Err(anyhow!(
+                    "cannot mount {lang_address} in purpose {purpose}: the entry in force is dated \
+                     in the future ({dated}); retry after {dated}"
+                ));
+            }
+        }
+        if let Some(expected) = expected_revision {
+            if current.map(|e| e.hash.as_str()) != Some(expected) {
+                return Err(anyhow!(
+                    "cannot install shapes for {lang_address}: the mount entry in purpose {purpose} changed"
+                ));
+            }
+        }
         self.check_class_ownership(lang_address, purpose, &parsed, &in_force)
             .await?;
         pause(lang_address, MountPoint::OwnershipChecked).await;
@@ -1402,7 +1565,7 @@ impl PerspectiveInstance {
         written: &mut MountWritten,
         record: StagedRecord,
         current: &mut Vec<DecoratedLinkExpression>,
-    ) -> Result<MountSyncReport, AnyError> {
+    ) -> Result<(MountSyncReport, bool), AnyError> {
         let StagedRecord {
             links: wanted,
             author,
@@ -1454,37 +1617,43 @@ impl PerspectiveInstance {
         }
 
         let mut report = MountSyncReport::default();
-        if !doomed.is_empty() {
-            report.removed += self.remove_links(doomed, None).await?.len();
-        }
+        let asked = additions.len();
+        let (added, removed) = if doomed.is_empty() && additions.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.replace_mount_record(
+                lang_address,
+                doomed,
+                additions,
+                author.as_deref(),
+                timestamp.as_deref(),
+            )
+            .await?
+        };
+        report.removed += removed.len();
+        report.added += added.len();
+        written.extend(&added);
+        let complete = added.len() == asked;
         *current = kept;
-        if !additions.is_empty() {
-            let added = self
-                .add_mount_links_by(
-                    lang_address,
-                    additions,
-                    author.as_deref(),
-                    timestamp.as_deref(),
-                )
-                .await?;
-            report.added += added.len();
-            written.extend(&added);
-            current.extend(
-                added
-                    .into_iter()
-                    .map(|l| DecoratedLinkExpression::from((l, crate::types::LinkStatus::Local))),
-            );
-        }
-        Ok(report)
+        current.extend(
+            added
+                .into_iter()
+                .map(|l| DecoratedLinkExpression::from((l, crate::types::LinkStatus::Local))),
+        );
+        // A link left in place because its reifier already belonged to
+        // someone else is not this record's digest: the next sync tries again.
+        Ok((report, complete))
     }
 
     /// Expand one snapshot/delta record into the links it wants under
     /// `source` (design §2.3): every shape flag property writes its
     /// `has_value` link (the `rdf://type` flag is what a model query calls
     /// an instance); every other property reads `data[name]` — missing or
-    /// null writes nothing, an array writes one link per element, a string
+    /// null writes nothing, a collection array writes one link per element,
+    /// and a scalar (an array or object included) is one literal. A string
     /// that is an absolute IRI writes that IRI, anything else lands at its
-    /// deterministic `literal:` IRI.
+    /// deterministic `literal:` IRI. A predicate in the store's metadata
+    /// vocabulary fails the record before any link is returned.
     /// `class_iri` is the IRI of the class the purpose claims; a bare
     /// name could match another app's class (final review P2-2).
     fn expand_entry(
@@ -1496,87 +1665,97 @@ impl PerspectiveInstance {
         let shape = self.get_shape(class_iri)?;
         let mut links = Vec::new();
         let mut resolve_logged = false;
-        for prop in &shape.properties {
-            if prop.is_flag {
-                if let Some(target) = &prop.initial_value {
-                    links.push(Link {
-                        source: source.to_string(),
-                        predicate: Some(prop.predicate.clone()),
-                        target: target.clone(),
-                    });
+        {
+            let mut push = |predicate: &str, target: String| -> Result<(), AnyError> {
+                if is_link_metadata(predicate) {
+                    return Err(anyhow!(
+                        "property uses the store's metadata predicate {predicate}"
+                    ));
                 }
-                continue;
-            }
-            // `resolve_language` mints provenance expressions for links an
-            // app writes; a mount mirrors the language's values and writes
-            // the deterministic literal — log once per expansion.
-            if prop.resolve_language.is_some() && !resolve_logged {
-                log::warn!(
-                    "mounted shape {} uses resolve_language on some properties; \
-                     mounts ignore it and store deterministic literals",
-                    entry.r#class
-                );
-                resolve_logged = true;
-            }
-            let Some(value) = entry.data.get(&prop.name) else {
-                continue;
-            };
-            let values: &[Value] = match value {
-                Value::Array(items) => items,
-                _ => std::slice::from_ref(value),
-            };
-            let mut targets = Vec::with_capacity(values.len());
-            for item in values {
-                if item.is_null() {
-                    continue;
-                }
-                let target = literal_target(item)?;
-                targets.push(target.clone());
                 links.push(Link {
                     source: source.to_string(),
-                    predicate: Some(prop.predicate.clone()),
+                    predicate: Some(predicate.to_string()),
                     target,
                 });
-            }
-            // An array is a sequence, but hydration restores only an order it
-            // can read back: a collection the shape declares ordered is
-            // reordered from `ad4m://collection_order` entries on the parent.
-            // The mount is the sole writer under this source, so it restates
-            // the whole linked list and lets the per-address diff drop the
-            // stale half (single-writer needs none of the additive-only care
-            // `apply_collection_ordering` takes for concurrent peers). The
-            // `now_ms` pids embed is fixed at 0 so an unchanged array
-            // expands to byte-identical entries and diffs to nothing.
-            if let (Value::Array(_), Some(strategy_name)) = (value, &prop.ordering) {
-                match crate::perspectives::ordering::create_strategy(strategy_name) {
-                    Ok(strategy) => {
-                        for ordering_entry in strategy.generate_full(
-                            &targets,
-                            &prop.predicate,
-                            entry.author.as_deref().unwrap_or(source),
-                            0,
-                        ) {
-                            match crate::perspectives::ordering::encode_ordering_entry(
-                                &ordering_entry,
+                Ok(())
+            };
+            for prop in &shape.properties {
+                if prop.is_flag {
+                    if let Some(target) = &prop.initial_value {
+                        push(&prop.predicate, target.clone())?;
+                    }
+                    continue;
+                }
+                // `resolve_language` mints provenance expressions for links an
+                // app writes; a mount mirrors the language's values and writes
+                // the deterministic literal — log once per expansion.
+                if prop.resolve_language.is_some() && !resolve_logged {
+                    log::warn!(
+                        "mounted shape {} uses resolve_language on some properties; \
+                     mounts ignore it and store deterministic literals",
+                        entry.r#class
+                    );
+                    resolve_logged = true;
+                }
+                let Some(value) = entry.data.get(&prop.name) else {
+                    continue;
+                };
+                if !prop.is_collection {
+                    if value.is_null() {
+                        continue;
+                    }
+                    push(&prop.predicate, literal_target(value)?)?;
+                    continue;
+                }
+                let values: &[Value] = match value {
+                    Value::Array(items) => items,
+                    _ => std::slice::from_ref(value),
+                };
+                let mut targets = Vec::with_capacity(values.len());
+                for item in values {
+                    if item.is_null() {
+                        continue;
+                    }
+                    let target = literal_target(item)?;
+                    targets.push(target.clone());
+                    push(&prop.predicate, target)?;
+                }
+                // An array is a sequence, but hydration restores only an order it
+                // can read back: a collection the shape declares ordered is
+                // reordered from `ad4m://collection_order` entries on the parent.
+                // The mount is the sole writer under this source, so it restates
+                // the whole linked list and lets the per-address diff drop the
+                // stale half (single-writer needs none of the additive-only care
+                // `apply_collection_ordering` takes for concurrent peers). The
+                // `now_ms` pids embed is fixed at 0 so an unchanged array
+                // expands to byte-identical entries and diffs to nothing.
+                if let (Value::Array(_), Some(strategy_name)) = (value, &prop.ordering) {
+                    match crate::perspectives::ordering::create_strategy(strategy_name) {
+                        Ok(strategy) => {
+                            for ordering_entry in strategy.generate_full(
+                                &targets,
+                                &prop.predicate,
+                                entry.author.as_deref().unwrap_or(source),
+                                0,
                             ) {
-                                Ok(target) => links.push(Link {
-                                    source: source.to_string(),
-                                    predicate: Some(
-                                        crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE
-                                            .to_string(),
-                                    ),
-                                    target,
-                                }),
-                                Err(e) => {
-                                    log::warn!("mount: could not encode ordering entry: {e}")
+                                match crate::perspectives::ordering::encode_ordering_entry(
+                                    &ordering_entry,
+                                ) {
+                                    Ok(target) => push(
+                                        crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE,
+                                        target,
+                                    )?,
+                                    Err(e) => {
+                                        log::warn!("mount: could not encode ordering entry: {e}")
+                                    }
                                 }
                             }
                         }
+                        Err(e) => log::warn!(
+                            "mounted shape {} declares ordering '{strategy_name}': {e}",
+                            entry.r#class
+                        ),
                     }
-                    Err(e) => log::warn!(
-                        "mounted shape {} declares ordering '{strategy_name}': {e}",
-                        entry.r#class
-                    ),
                 }
             }
         }

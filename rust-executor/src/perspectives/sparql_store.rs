@@ -1073,6 +1073,19 @@ fn holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
     .is_some()
 }
 
+/// Whether `reifier` already carries `lang`'s mount mark, as `tx` reads it.
+fn reifier_marked_by(tx: &Transaction<'_>, reifier: &NamedNode, lang: &str) -> bool {
+    let owner = Literal::new_simple_literal(lang);
+    tx.quads_for_pattern(
+        Some(reifier.as_ref().into()),
+        Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+        Some(owner.as_ref().into()),
+        Some(GraphNameRef::DefaultGraph),
+    )
+    .next()
+    .is_some()
+}
+
 /// Which proof annotations an insert may write on `reifier` (#1146), as `tx`
 /// reads the store.
 ///
@@ -2881,6 +2894,68 @@ impl SparqlStore {
         Ok(())
     }
 
+    /// Remove `removals` and store `additions` as the mount of `lang`, in
+    /// one transaction. An addition whose reifier is already stored, and is
+    /// not already marked for `lang`, is left as stored and omitted from the
+    /// result. A failure rolls the removals back with the additions.
+    pub(crate) fn replace_mount_links(
+        &self,
+        removals: &[LinkExpression],
+        additions: &[LinkExpression],
+        lang: &str,
+    ) -> Result<(Vec<LinkExpression>, Vec<LinkExpression>), Error> {
+        for link in additions {
+            refuse_link_metadata(link)?;
+        }
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        let mut removed = Vec::new();
+        for link in removals {
+            if remove_link_quads(&mut tx, link)? {
+                removed.push(link.clone());
+            }
+        }
+        let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
+        let owner = Literal::new_simple_literal(lang);
+        let mut to_write = Vec::new();
+        for link in additions {
+            let reifier = make_reifier_iri(link);
+            if holds_reifier(&tx, &reifier) && !reifier_marked_by(&tx, &reifier, lang) {
+                continue;
+            }
+            to_write.push(link.clone());
+        }
+        // Classify before the inserts: `added_delta` treats a reifier this
+        // transaction just wrote as already stored.
+        let delta = if !removals.is_empty() {
+            WriteDelta::Other
+        } else {
+            added_delta(&tx, &to_write)?
+        };
+        let mut written = Vec::with_capacity(to_write.len());
+        for link in to_write {
+            let status = link
+                .status
+                .as_ref()
+                .ok_or_else(|| anyhow!("Refusing to store a mount link without a status"))?;
+            let reifier = make_reifier_iri(&link);
+            write_link_quads(&mut tx, &link, status, false)?;
+            tx.insert(QuadRef::new(
+                reifier.as_ref(),
+                mounted_by,
+                owner.as_ref(),
+                GraphNameRef::DefaultGraph,
+            ));
+            written.push(link.clone());
+        }
+        tx.commit()?;
+        self.note_write(delta);
+        Ok((written, removed))
+    }
+
     /// The reifiers the mount of `lang` wrote ([`Self::add_mount_links`]),
     /// as [`Self::reifier_of`] names them.
     pub(crate) fn mount_written(&self, lang: &str) -> Result<HashSet<String>, Error> {
@@ -2944,6 +3019,30 @@ impl SparqlStore {
         langs.sort();
         langs.dedup();
         Ok(langs)
+    }
+
+    /// Mark `link`'s reifier as written by `lang`, without rewriting the link.
+    /// Tests use it to store a link that is both signed and mount-marked.
+    #[cfg(test)]
+    pub(crate) fn mark_reifier_mounted_for_test(
+        &self,
+        link: &LinkExpression,
+        lang: &str,
+    ) -> Result<(), Error> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        let owner = Literal::new_simple_literal(lang);
+        tx.insert(QuadRef::new(
+            make_reifier_iri(link).as_ref(),
+            NamedNodeRef::new_unchecked(ONT_MOUNTED_BY),
+            owner.as_ref(),
+            GraphNameRef::DefaultGraph,
+        ));
+        tx.commit()?;
+        Ok(())
     }
 
     /// The name of `link`'s reifier, as [`Self::mount_written`] lists it.

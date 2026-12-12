@@ -154,6 +154,12 @@ pub(crate) struct MountLifecycles {
 }
 
 impl MountLifecycles {
+    /// `lang`'s slot when one already exists. Does not create a slot: a
+    /// removal outside the mount must not invent lifecycle state.
+    pub(crate) fn existing(&self, lang: &str) -> Option<Arc<AsyncMutex<MountSlot>>> {
+        self.slots.lock().unwrap().get(lang).cloned()
+    }
+
     /// Take `lang`'s apply lock (a new slot starts `Inactive`).
     pub(crate) async fn lock(&self, lang: &str) -> OwnedMutexGuard<MountSlot> {
         let slot = self

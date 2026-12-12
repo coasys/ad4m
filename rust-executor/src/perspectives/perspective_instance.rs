@@ -2224,9 +2224,16 @@ impl PerspectiveInstance {
                     DecoratedLinkExpression::from((link_from_db, status.clone()));
                 let decorated_diff =
                     DecoratedPerspectiveDiff::from_removals(vec![decorated_link_result.clone()]);
+                let was_mount = self
+                    .sparql_store
+                    .is_mount_link(&decorated_link_result)
+                    .unwrap_or(false);
 
                 // Remove from SPARQL store (primary storage)
                 self.persist_link_diff(&diff, false).await?;
+                if was_mount {
+                    self.forget_mirror_digest(&decorated_link_result.data.source);
+                }
 
                 // Queue the Prolog fact update and the notification + live-query checks
                 self.update_prolog_engines(decorated_diff.clone()).await;
@@ -2821,9 +2828,22 @@ impl PerspectiveInstance {
                 .collect();
 
             let decorated_diff = DecoratedPerspectiveDiff::from_removals(decorated_links.clone());
+            let mount_sources: Vec<String> = decorated_links
+                .iter()
+                .filter(|link| self.sparql_store.is_mount_link(link).unwrap_or(false))
+                .map(|link| link.data.source.clone())
+                .collect();
+
+            #[cfg(test)]
+            if mount_gates::gates::removal_fails() {
+                return Err(anyhow!("injected mount link removal failure"));
+            }
 
             // Remove from SPARQL store (primary storage)
             self.persist_link_diff(&persist_diff, false).await?;
+            for source in mount_sources {
+                self.forget_mirror_digest(&source);
+            }
 
             // Queue the Prolog fact update and the notification + live-query checks
             self.update_prolog_engines(decorated_diff.clone()).await;

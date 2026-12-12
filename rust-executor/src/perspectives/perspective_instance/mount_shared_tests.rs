@@ -930,3 +930,45 @@ async fn m2d_cancelled_mount_sync_keeps_its_read_in_flight() {
     .await
     .expect("settled read must release admission");
 }
+
+/// Dropping reconcile while activation is past its language read must leave
+/// the slot inactive, so the next reconcile can mount it.
+#[tokio::test]
+async fn dropping_activation_leaves_the_mount_inactive() {
+    use super::mount_gates::{gates, MountPoint};
+    let lang = load_mount_test_language().await;
+    let (mut p, _) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    p.deactivate(&lang).await.unwrap();
+    assert!(p.active_mount_generation(&lang).await.is_none());
+
+    let gate = gates::arm(&lang, MountPoint::SnapshotFetched);
+    let mut activating = p.clone();
+    let run = tokio::spawn(async move { activating.reconcile_mounts().await });
+    gate.arrived().await;
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+            let mounting = listed.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["language"] == lang && row["phase"]["kind"] == "mounting")
+            });
+            if !mounting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a dropped activation stayed Mounting");
+
+    p.reconcile_mounts().await;
+    assert!(
+        p.active_mount_generation(&lang).await.is_some(),
+        "the next reconcile did not activate the mount"
+    );
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+}

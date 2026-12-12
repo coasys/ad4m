@@ -72,7 +72,88 @@ impl Drop for InFlight {
 }
 
 // One end-to-end budget for shapes plus snapshot, on every mount read path.
-const MOUNT_READ_TIMEOUT: Duration = Duration::from_secs(75);
+// Activation waits the same length for a language install.
+pub(crate) const MOUNT_READ_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Why [`load_language_for_mount`] did not finish.
+#[derive(Debug)]
+pub(crate) enum MountInstallWait {
+    /// The install is still running. The next call joins that same task.
+    StillLoading,
+    /// The install finished with `message`. The next call starts another.
+    Failed(String),
+}
+
+struct InstallFlight {
+    rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+}
+
+static INSTALLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, InstallFlight>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Install `address` if it is not loaded, waiting at most
+/// [`MOUNT_READ_TIMEOUT`]. A call that times out leaves the install in
+/// flight; the next call joins it instead of starting another. A finished
+/// error is dropped from the map so the next call retries.
+pub(crate) async fn load_language_for_mount(address: &str) -> Result<(), MountInstallWait> {
+    let address_owned = address.to_string();
+    join_language_install(address, MOUNT_READ_TIMEOUT, move || {
+        let address_owned = address_owned.clone();
+        async move {
+            super::LanguageController::global_instance()
+                .language_by_ref(&address_owned)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    })
+    .await
+}
+
+async fn join_language_install<F, Fut>(
+    address: &str,
+    budget: Duration,
+    start: F,
+) -> Result<(), MountInstallWait>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let mut rx = {
+        let mut installs = INSTALLS.lock().unwrap();
+        if let Some(flight) = installs.get(address) {
+            let rx = flight.rx.clone();
+            drop(start);
+            rx
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            tokio::spawn(async move {
+                let _ = tx.send(Some(start().await));
+            });
+            installs.insert(address.to_string(), InstallFlight { rx: rx.clone() });
+            rx
+        }
+    };
+    let sleep = tokio::time::sleep(budget);
+    tokio::pin!(sleep);
+    loop {
+        if let Some(result) = rx.borrow().clone() {
+            INSTALLS.lock().unwrap().remove(address);
+            return result.map_err(MountInstallWait::Failed);
+        }
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = &mut sleep => {
+                if let Some(result) = rx.borrow().clone() {
+                    INSTALLS.lock().unwrap().remove(address);
+                    return result.map_err(MountInstallWait::Failed);
+                }
+                return Err(MountInstallWait::StillLoading);
+            }
+        }
+    }
+}
 
 pub(crate) async fn read_mount<T, F, Fut>(language: &str, read: F) -> Result<T>
 where
@@ -434,5 +515,106 @@ mod tests {
         .unwrap();
         assert_eq!(value, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A caller that runs out of budget leaves the install running. The next
+    /// caller joins that task. Once the install finishes, the flight is
+    /// gone and a later call may start another attempt.
+    #[tokio::test]
+    async fn a_timed_out_install_stays_in_flight_until_it_finishes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let address = format!("install-{}", uuid::Uuid::new_v4());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = starts.clone();
+        let release = gate.clone();
+        let waiting = address.clone();
+        let first = tokio::spawn(async move {
+            super::join_language_install(&waiting, Duration::from_secs(2), move || {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    release.notified().await;
+                    Ok(())
+                }
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while starts.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the install task did not start");
+
+        let joined = address.clone();
+        let second = super::join_language_install(&joined, Duration::from_millis(40), || async {
+            Err("a second install started".into())
+        })
+        .await;
+        assert!(
+            matches!(second, Err(super::MountInstallWait::StillLoading)),
+            "a timed-out join started another install: {second:?}"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        gate.notify_one();
+        let finished = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("the first caller did not settle")
+            .unwrap();
+        assert!(finished.is_ok(), "{finished:?}");
+        // A finished install is not in flight: the map entry is gone, and
+        // the next call may start another attempt.
+        assert!(
+            !INSTALLS.lock().unwrap().contains_key(&address),
+            "a finished install stayed in the map"
+        );
+
+        let again = address.clone();
+        let restarted = Arc::new(AtomicUsize::new(0));
+        let counted = restarted.clone();
+        let next = super::join_language_install(&again, Duration::from_secs(1), move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await;
+        assert!(next.is_ok(), "{next:?}");
+        assert_eq!(restarted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_is_retried_by_the_next_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let address = format!("install-fail-{}", uuid::Uuid::new_v4());
+        let failed = super::join_language_install(&address, Duration::from_secs(1), || async {
+            Err("nope".into())
+        })
+        .await;
+        assert!(matches!(
+            failed,
+            Err(super::MountInstallWait::Failed(message)) if message == "nope"
+        ));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counted = starts.clone();
+        let retried = super::join_language_install(&address, Duration::from_secs(1), move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await;
+        assert!(retried.is_ok(), "{retried:?}");
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 }

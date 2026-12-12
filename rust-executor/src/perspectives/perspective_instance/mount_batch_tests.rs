@@ -454,7 +454,7 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
             current.reverse();
         }
         let mut written = p.mount_written(&lang).unwrap();
-        let report = p
+        let (report, complete) = p
             .write_record(
                 &lang,
                 &mut written,
@@ -469,6 +469,7 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
             )
             .await
             .unwrap();
+        assert!(complete);
         assert_eq!((report.added, report.removed), (0, 1));
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].author, copies[0].author);
@@ -725,4 +726,71 @@ fn mount_batch_store_read_accepts_unchecked_source_ids() {
         assert_eq!(expected.len(), 1);
         assert_eq!(canonical(batch[source].clone()), canonical(expected));
     }
+}
+
+/// A scalar array is one literal. A collection array is one link per element.
+/// A metadata predicate fails the record before any link is returned.
+#[tokio::test]
+async fn expand_entry_keeps_scalars_whole_and_rejects_metadata() {
+    use crate::perspectives::model_query::utils::literal_target;
+    use crate::perspectives::shacl_parser::SHACLShape;
+
+    let (mut perspective, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let shape: SHACLShape = serde_json::from_value(json!({
+        "target_class": "meta://Thing",
+        "properties": [
+            {"path": "meta://title", "name": "title", "max_count": 1},
+            {"path": "meta://tag", "name": "tags", "collection": true},
+            {"path": "ad4m://ontology/proofValid", "name": "verdict", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![shape], &ctx)
+        .await
+        .unwrap();
+
+    let scalar = MountEntry {
+        r#class: "meta://Thing".into(),
+        address: "t".into(),
+        data: json!({"title": ["a", "b"], "tags": ["x", "y"]}),
+        author: None,
+        timestamp: None,
+    };
+    let links = perspective
+        .expand_entry("meta://Thing", &scalar, "meta://t")
+        .unwrap();
+    let titles: Vec<_> = links
+        .iter()
+        .filter(|l| l.predicate.as_deref() == Some("meta://title"))
+        .map(|l| l.target.clone())
+        .collect();
+    assert_eq!(
+        titles,
+        vec![literal_target(&json!(["a", "b"])).unwrap()],
+        "a scalar array must be one literal: {links:?}"
+    );
+    let tags: Vec<_> = links
+        .iter()
+        .filter(|l| l.predicate.as_deref() == Some("meta://tag"))
+        .map(|l| l.target.clone())
+        .collect();
+    assert_eq!(
+        tags.len(),
+        2,
+        "a collection stays one link per element: {links:?}"
+    );
+
+    let metadata = MountEntry {
+        data: json!({"title": "a", "verdict": "true"}),
+        ..scalar
+    };
+    let err = perspective
+        .expand_entry("meta://Thing", &metadata, "meta://t")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("metadata"),
+        "a metadata predicate must fail the record: {err}"
+    );
 }
