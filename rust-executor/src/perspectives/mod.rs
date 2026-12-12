@@ -95,7 +95,7 @@ tokio::task_local! {
     static BEFORE_ROUTING_CACHE_WRITE: RoutingCacheWriteHook;
     /// Test seam: owner removal runs immediately after this point in the same
     /// serialized handle update, so a competing remove/re-add order is provable.
-    pub(crate) static BEFORE_OVERLAY_RECONCILE: RoutingCacheWriteHook;
+    pub(crate) static AFTER_OVERLAY_RECONCILE: RoutingCacheWriteHook;
 }
 
 /// Test seam: [`sweep_link_metadata`] fails for the perspectives named here,
@@ -489,12 +489,13 @@ pub async fn update_perspective_with(
             // Reconcile before releasing the handle writer. A later update that
             // re-adds an owner can then never be followed by this update's stale
             // owner list deleting the re-added owner's live overlay.
-            #[cfg(test)]
-            let _ = BEFORE_OVERLAY_RECONCILE.try_with(|hook| hook());
+            let barrier = instance.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             instance.reconcile_overlay_owners(persisted);
-            Ok::<_, String>(persisted.clone())
+            #[cfg(test)]
+            let _ = AFTER_OVERLAY_RECONCILE.try_with(|hook| hook());
+            Ok::<_, String>((persisted.clone(), barrier))
         })
-        .await;
+        .await.map(|(handle, _barrier)| handle);
     // Wake only after the new snapshot is visible, including on a DB error:
     // historically the in-memory change survives a failed DB write.
     if language_changed {

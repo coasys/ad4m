@@ -741,12 +741,7 @@ impl PerspectiveInstance {
     /// Remove the overlay of an owner no longer in `handle`, on every handle
     /// update (including a future owner-leave path).
     pub(crate) fn reconcile_overlay_owners(&self, handle: &PerspectiveHandle) {
-        // Same barrier as a direct overlay write: once revalidation succeeds,
-        // departure cannot detach its store before the transaction returns.
-        let _persist = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Caller holds persist_lock through atomic handle publication.
         let main_did = did_for_context(&AgentContext::main_agent()).ok();
         for owner in self.overlays.owners() {
             if !owner_may_access_overlay(&owner, main_did.as_deref(), handle) {

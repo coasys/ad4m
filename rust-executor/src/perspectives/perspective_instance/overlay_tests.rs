@@ -731,7 +731,7 @@ async fn a_stale_owner_update_cannot_delete_a_readded_overlay() {
         hook_barrier.wait();
     });
     let removing = p.clone();
-    let remove = tokio::spawn(crate::perspectives::BEFORE_OVERLAY_RECONCILE.scope(
+    let remove = tokio::spawn(crate::perspectives::AFTER_OVERLAY_RECONCILE.scope(
         hook,
         async move {
             crate::perspectives::update_perspective_with(&removing.uuid, |handle| {
@@ -743,6 +743,8 @@ async fn a_stale_owner_update_cannot_delete_a_readded_overlay() {
     ));
     reached_rx.await.unwrap();
 
+    let fenced = p.persist_lock.try_lock().is_err();
+    let removed = !p.has_overlay(ALICE);
     let readding = p.clone();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let readd = tokio::spawn(async move {
@@ -758,6 +760,7 @@ async fn a_stale_owner_update_cannot_delete_a_readded_overlay() {
     // The hook and this wait are the two barrier parties. In the serialized
     // order, reconciliation finishes before the re-add can enter the writer.
     barrier.wait();
+    assert!(fenced && removed);
     remove.await.unwrap();
     readd.await.unwrap();
 
