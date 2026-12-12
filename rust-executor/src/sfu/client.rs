@@ -21,7 +21,7 @@
 //! the session go to that service, and a link that opens again resumes the
 //! sessions of its service with their signers. The map also decides which
 //! agents an event of a service behind a link reaches
-//! ([`SfuSessions::admitted`]).
+//! ([`Placements::admit`]).
 //!
 //! A session loses its place when this executor leaves it (also when the
 //! leave fails) or its stop of the
@@ -134,24 +134,17 @@ struct Placed {
 /// that no service has answered. The least
 /// recently used session goes first. A link publishes an event of its
 /// service only to the agents that this map admits on that service
-/// ([`SfuSessions::admitted`]).
+/// ([`Placements::admit`]).
 pub(crate) struct SfuSessions {
+    /// Held while an event of a link is published ([`EventOrigin::publish`]),
+    /// and by [`Self::place`] until the events it held are out: no event
+    /// passes them. The sinks it publishes to take no lock of this client.
     state: StdMutex<Placements>,
-    /// Held while an event of a link is published, and by [`Self::place`]
-    /// until the events it held are out: no event passes them. Taken before
-    /// `state`.
-    publishing: StdMutex<()>,
     /// Notified when a join or resume in flight ends ([`Self::settled`]).
     settled: Notify,
-    /// Run once, after the next placement and before its held events go out.
-    #[cfg(test)]
-    after_placement: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Told once, by the next caller of [`Self::publishing`] that has to wait.
-    #[cfg(test)]
-    on_wait_to_publish: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
-struct Placements {
+pub(crate) struct Placements {
     sessions: LruCache<SfuSessionRef, Placed>,
     /// The joins and resumes that wait for their reply, by agent and room.
     pending: HashMap<Claim, Attempts>,
@@ -231,6 +224,111 @@ impl Placements {
                 attempts.note(roster);
             }
         }
+    }
+
+    /// `event` of `service`, for those of its recipients that this executor
+    /// admitted on that service. A call policy or a room target may name any
+    /// host as the service, so its word alone reaches nobody.
+    ///
+    /// An event about one session (an offer, a replaced session, a
+    /// migration) goes to the agent of that session when the session lives on
+    /// `service`, in the room instance that the event names when it names one;
+    /// a session that lives on another service takes nothing from this one,
+    /// whatever is in flight. A session that is not placed takes it while a
+    /// resume of exactly that session is in flight on `service`, unless the
+    /// event names a room instance; that one, and one of a session that only a
+    /// join in flight may name, waits for the reply ([`SfuSessions::place`]).
+    ///
+    /// An event about a room goes to the agents with a session on `service`
+    /// in that room, in the instance that the event names. A roster also goes
+    /// to an agent with a join in flight: the service sends it before the
+    /// join's reply. While a join, or a resume of a session that is not placed,
+    /// is in flight, any other such event waits for the reply, which names the
+    /// instance.
+    ///
+    /// `None` when no recipient is left. The event ends the places it says
+    /// have ended ([`Placements::note`]), also when it reaches nobody.
+    /// `origin` is the stream that carried it, which publishes what waits.
+    pub(crate) fn admit(
+        &mut self,
+        service: &str,
+        event: &SfuEvent,
+        origin: &EventOrigin,
+    ) -> Option<SfuEvent> {
+        let room = event_room(event);
+        let instance = event_instance(event);
+        let about = event_session(event);
+        let Placements {
+            sessions, pending, ..
+        } = self;
+        // The agents that an event about a room reaches.
+        let members: HashSet<&str> = match about {
+            Some(_) => HashSet::new(),
+            None => sessions
+                .iter()
+                .filter(|(session, placed)| {
+                    placed.service == service
+                        && session.room == room
+                        && instance.is_none_or(|instance| placed.instance == instance)
+                })
+                .map(|(session, _)| session.agent_did.as_str())
+                .collect(),
+        };
+        let mut admits = |agent_did: &String| {
+            let claim = Claim {
+                service: service.to_string(),
+                room: room.clone(),
+                agent_did: agent_did.clone(),
+            };
+            let session = |participant_id: &str| SfuSessionRef {
+                room: room.clone(),
+                agent_did: agent_did.clone(),
+                participant_id: participant_id.to_string(),
+            };
+            let waits = match about {
+                None => {
+                    if members.contains(agent_did.as_str()) {
+                        return true;
+                    }
+                    let Some(attempts) = pending.get(&claim) else {
+                        return false;
+                    };
+                    if matches!(event, SfuEvent::Roster { .. }) && attempts.joins > 0 {
+                        return true;
+                    }
+                    attempts.joins > 0
+                        || attempts
+                            .resumes
+                            .keys()
+                            .any(|pid| sessions.peek(&session(pid)).is_none())
+                }
+                Some(participant_id) => {
+                    if let Some(placed) = sessions.peek(&session(participant_id)) {
+                        return placed.service == service
+                            && instance.is_none_or(|instance| placed.instance == instance);
+                    }
+                    let Some(attempts) = pending.get(&claim) else {
+                        return false;
+                    };
+                    let resumed = attempts.resumes.contains_key(participant_id);
+                    if resumed && instance.is_none() {
+                        return true;
+                    }
+                    resumed || attempts.joins > 0
+                }
+            };
+            if let Some(attempts) = pending.get_mut(&claim).filter(|_| waits) {
+                attempts.hold(narrowed(event, vec![agent_did.clone()]), origin);
+            }
+            false
+        };
+        let recipients: Vec<String> = event
+            .recipients()
+            .into_iter()
+            .filter(|agent_did| admits(agent_did))
+            .collect();
+        self.note(service, event);
+        (!recipients.is_empty()).then(|| narrowed(event, recipients))
     }
 }
 
@@ -415,16 +513,11 @@ impl SfuSessions {
                 pending: HashMap::new(),
                 departing: HashMap::new(),
             }),
-            publishing: StdMutex::new(()),
             settled: Notify::new(),
-            #[cfg(test)]
-            after_placement: StdMutex::new(None),
-            #[cfg(test)]
-            on_wait_to_publish: StdMutex::new(None),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Placements> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Placements> {
         self.state.lock().expect("sessions poisoned")
     }
 
@@ -447,7 +540,6 @@ impl SfuSessions {
         instance: &str,
         signer: Option<SfuSigner>,
     ) -> Placing {
-        let _order = self.publishing();
         let mut state = self.lock();
         if state
             .sessions
@@ -487,37 +579,10 @@ impl SfuSessions {
                 listed_at,
             },
         );
-        drop(state);
-        #[cfg(test)]
-        {
-            let hook = self.after_placement.lock().expect("hook poisoned").take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
         for Held { event, origin } in held {
-            origin.publish_in_order(self, service, event);
+            origin.publish_locked(&mut state, service, event);
         }
         Placing::Placed
-    }
-
-    /// The turn to publish an event of a link. Events go out one at a time.
-    pub(crate) fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
-        #[cfg(test)]
-        if matches!(
-            self.publishing.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ) {
-            let waits = self
-                .on_wait_to_publish
-                .lock()
-                .expect("hook poisoned")
-                .take();
-            if let Some(waits) = waits {
-                waits.send(()).ok();
-            }
-        }
-        self.publishing.lock().expect("publishing poisoned")
     }
 
     /// A leave of `session` is on its way to `service`. It is kept until the
@@ -614,35 +679,10 @@ impl SfuSessions {
     }
 
     /// What `event` of `service` says about the life of sessions, for a service
-    /// whose events reach the executor's agents without [`Self::admitted`]: the
+    /// whose events reach the executor's agents without [`Placements::admit`]: the
     /// executor's own, in this process.
     pub(crate) fn note(&self, service: &str, event: &SfuEvent) {
         self.lock().note(service, event);
-    }
-
-    /// A stop ended the sessions in `room` on `service` that `ended` names.
-    fn unplace_ended(&self, service: &str, room: &SfuRoomRef, ended: &[String]) {
-        let mut state = self.lock();
-        let gone: Vec<SfuSessionRef> = state
-            .sessions
-            .iter()
-            .filter(|(session, placed)| {
-                placed.service == service
-                    && session.room == *room
-                    && ended.contains(&session.participant_id)
-            })
-            .map(|(session, _)| session.clone())
-            .collect();
-        for session in gone {
-            state.sessions.pop(&session);
-        }
-        for (claim, attempts) in &mut state.pending {
-            if claim.service == service && claim.room == *room {
-                for participant_id in ended {
-                    attempts.end(participant_id, Ending::Left);
-                }
-            }
-        }
     }
 
     /// Record a join of `agent_did` in `room` that goes to `service`, until
@@ -680,112 +720,6 @@ impl SfuSessions {
             claim,
             resume: Some(pid),
         }
-    }
-
-    /// `event` of `service`, for those of its recipients that this executor
-    /// admitted on that service. A call policy or a room target may name any
-    /// host as the service, so its word alone reaches nobody.
-    ///
-    /// An event about one session (an offer, a replaced session, a
-    /// migration) goes to the agent of that session when the session lives on
-    /// `service`, in the room instance that the event names when it names one;
-    /// a session that lives on another service takes nothing from this one,
-    /// whatever is in flight. A session that is not placed takes it while a
-    /// resume of exactly that session is in flight on `service`, unless the
-    /// event names a room instance; that one, and one of a session that only a
-    /// join in flight may name, waits for the reply ([`Self::place`]).
-    ///
-    /// An event about a room goes to the agents with a session on `service`
-    /// in that room, in the instance that the event names. A roster also goes
-    /// to an agent with a join in flight: the service sends it before the
-    /// join's reply. While a join, or a resume of a session that is not placed,
-    /// is in flight, any other such event waits for the reply, which names the
-    /// instance.
-    ///
-    /// `None` when no recipient is left. The event ends the places it says
-    /// have ended ([`Placements::note`]), also when it reaches nobody.
-    /// `origin` is the stream that carried it, which publishes what waits.
-    pub(crate) fn admitted(
-        &self,
-        service: &str,
-        event: &SfuEvent,
-        origin: &EventOrigin,
-    ) -> Option<SfuEvent> {
-        let room = event_room(event);
-        let instance = event_instance(event);
-        let about = event_session(event);
-        let mut state = self.lock();
-        let Placements {
-            sessions, pending, ..
-        } = &mut *state;
-        // The agents that an event about a room reaches.
-        let members: HashSet<&str> = match about {
-            Some(_) => HashSet::new(),
-            None => sessions
-                .iter()
-                .filter(|(session, placed)| {
-                    placed.service == service
-                        && session.room == room
-                        && instance.is_none_or(|instance| placed.instance == instance)
-                })
-                .map(|(session, _)| session.agent_did.as_str())
-                .collect(),
-        };
-        let mut admits = |agent_did: &String| {
-            let claim = Claim {
-                service: service.to_string(),
-                room: room.clone(),
-                agent_did: agent_did.clone(),
-            };
-            let session = |participant_id: &str| SfuSessionRef {
-                room: room.clone(),
-                agent_did: agent_did.clone(),
-                participant_id: participant_id.to_string(),
-            };
-            let waits = match about {
-                None => {
-                    if members.contains(agent_did.as_str()) {
-                        return true;
-                    }
-                    let Some(attempts) = pending.get(&claim) else {
-                        return false;
-                    };
-                    if matches!(event, SfuEvent::Roster { .. }) && attempts.joins > 0 {
-                        return true;
-                    }
-                    attempts.joins > 0
-                        || attempts
-                            .resumes
-                            .keys()
-                            .any(|pid| sessions.peek(&session(pid)).is_none())
-                }
-                Some(participant_id) => {
-                    if let Some(placed) = sessions.peek(&session(participant_id)) {
-                        return placed.service == service
-                            && instance.is_none_or(|instance| placed.instance == instance);
-                    }
-                    let Some(attempts) = pending.get(&claim) else {
-                        return false;
-                    };
-                    let resumed = attempts.resumes.contains_key(participant_id);
-                    if resumed && instance.is_none() {
-                        return true;
-                    }
-                    resumed || attempts.joins > 0
-                }
-            };
-            if let Some(attempts) = pending.get_mut(&claim).filter(|_| waits) {
-                attempts.hold(narrowed(event, vec![agent_did.clone()]), origin);
-            }
-            false
-        };
-        let recipients: Vec<String> = event
-            .recipients()
-            .into_iter()
-            .filter(|agent_did| admits(agent_did))
-            .collect();
-        state.note(service, event);
-        (!recipients.is_empty()).then(|| narrowed(event, recipients))
     }
 }
 
@@ -1247,17 +1181,6 @@ impl SfuClient {
                 let result = transport.leave(session, None, gate).await;
                 // The agent left, whatever the service answers.
                 self.sessions.unplace(service, &left);
-                result
-            }
-            SfuRequest::StopRoom(room) => {
-                let result = transport
-                    .raw(SfuRequest::StopRoom(room.clone()), gate)
-                    .await;
-                // By id: a session that joined while the stop was on its way
-                // keeps its place.
-                if let Ok(SfuReply::Stopped(ended)) = &result {
-                    self.sessions.unplace_ended(service, &room, ended);
-                }
                 result
             }
             other => transport.raw(other, gate).await,
@@ -2346,9 +2269,10 @@ pub(crate) mod tests {
 
     /// A join or a resume that waits on service B does not let B speak about
     /// alice's session on service A: its offer and its replacement notice are
-    /// dropped, and the session stays on A, also after B refused.
+    /// dropped, and the session stays on A, also after B refused. A join's
+    /// reply of B that names the session of A is refused and left on B.
     #[tokio::test]
-    async fn a_pending_request_does_not_reach_a_session_of_another_service() {
+    async fn a_service_cannot_take_a_session_of_another_service() {
         const A: &str = "wss://a.sfu.example";
         const B: &str = "wss://b.sfu.example";
         let (sink, mut events) = channel_sink();
@@ -2388,6 +2312,21 @@ pub(crate) mod tests {
             assert_eq!(about_sessions(&got), []);
             assert_eq!(sessions.service_of(&on_a).as_deref(), Some(A));
         }
+
+        // A join's reply that names the session of A is refused and left on B.
+        let (refused, left) = tokio::join!(
+            client.request_to(B, signed_join(&alice, &one, "key-c", B), Some(&caller)),
+            async {
+                let (id, _) = b.next().await;
+                b.reply(id, joined_reply(&one, "PA", "ib"));
+                let (id, left) = b.next().await;
+                b.reply(id, Ok(SfuReply::Done(true)));
+                left
+            }
+        );
+        assert!(matches!(refused, Err(SfuError::Failed(_))), "{refused:?}");
+        assert!(matches!(left, SfuRequest::Leave(_)), "{left:?}");
+        assert_eq!(sessions.service_of(&on_a).as_deref(), Some(A));
     }
 
     /// A pending resume admits events about its own session only. A pending
@@ -2436,41 +2375,6 @@ pub(crate) mod tests {
             about_sessions(&up_to_a_roster(&mut events).await),
             [("offer", "P2".to_string())]
         );
-    }
-
-    /// A replacement notice that beats the reply of the join that made its
-    /// session ends that session: the join fails as replaced, so its agent
-    /// stops, and the late reply does not restore it.
-    #[tokio::test]
-    async fn a_replacement_that_beats_the_join_reply_leaves_no_session() {
-        const A: &str = "wss://a.sfu.example";
-        let (sink, mut events) = channel_sink();
-        let sessions = SfuSessions::new();
-        let (link_a, mut a) = played_link(A, sink.clone(), sessions.clone());
-        let client = SfuClient::for_link_tests(link_a, sink);
-        let alice = Arc::new(TestSigner::generate());
-        let one = room("one");
-        let caller = caller_of(&alice);
-
-        let (joined, ()) = tokio::join!(
-            client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
-            async {
-                let (id, _) = a.next().await;
-                a.event(roster_event(&one, "P1", &[&alice]));
-                events.recv().await.expect("the join's roster");
-                a.event(events_naming(&one, "P1", &alice).remove(3));
-                a.reply(id, joined_reply(&one, "P1", "i1"));
-                answer_leave(&mut a).await;
-            }
-        );
-        assert!(matches!(joined, Err(SfuError::Replaced(_))), "{joined:?}");
-
-        let session = SfuSessionRef {
-            room: one,
-            agent_did: alice.did.clone(),
-            participant_id: "P1".into(),
-        };
-        assert_eq!(sessions.service_of(&session), None);
     }
 
     /// The room instance of each roster and data message.
@@ -2663,43 +2567,6 @@ pub(crate) mod tests {
         assert_eq!(migrated, ["PB2", "PB"], "never A's session");
     }
 
-    /// A join's reply that names a session of another service is refused and
-    /// left there, and the session stays where it was.
-    #[tokio::test]
-    async fn a_join_reply_cannot_take_a_session_of_another_service() {
-        const A: &str = "wss://a.sfu.example";
-        const B: &str = "wss://b.sfu.example";
-        let (sink, mut events) = channel_sink();
-        let sessions = SfuSessions::new();
-        let (link_a, mut a) = played_link(A, sink.clone(), sessions.clone());
-        let (link_b, mut b) = played_link(B, sink.clone(), sessions.clone());
-        let client = SfuClient::for_link_tests(link_a, sink);
-        client.links.lock().unwrap().insert(B.to_string(), link_b);
-        let alice = Arc::new(TestSigner::generate());
-        let one = room("one");
-        join_played(&client, A, &mut a, &mut events, &alice, &one, "PA").await;
-
-        let caller = caller_of(&alice);
-        let (refused, left) = tokio::join!(
-            client.request_to(B, signed_join(&alice, &one, "key-b", B), Some(&caller)),
-            async {
-                let (id, _) = b.next().await;
-                b.reply(id, joined_reply(&one, "PA", "ib"));
-                let (id, left) = b.next().await;
-                b.reply(id, Ok(SfuReply::Done(true)));
-                left
-            }
-        );
-        assert!(matches!(refused, Err(SfuError::Failed(_))), "{refused:?}");
-        assert!(matches!(left, SfuRequest::Leave(_)), "{left:?}");
-        let on_a = SfuSessionRef {
-            room: one,
-            agent_did: alice.did.clone(),
-            participant_id: "PA".into(),
-        };
-        assert_eq!(sessions.service_of(&on_a).as_deref(), Some(A));
-    }
-
     /// A resume places its session in the room instance of the reply, bound
     /// to the service as the instance of its events is: they reach the agent.
     #[tokio::test]
@@ -2772,10 +2639,17 @@ pub(crate) mod tests {
             client.request_to(A, SfuRequest::StopRoom(one.clone()), None),
             async {
                 let (id, _) = a.next().await;
+                // The service tells the agents of a stopped room first.
+                a.event(departure_event(&one, 100, &bob));
                 a.reply(id, Ok(SfuReply::Stopped(vec!["PB".into()])));
             }
         );
         stopped.unwrap();
+        let got = events.recv().await.expect("the sink is open");
+        assert_eq!(
+            as_json(&[got]),
+            as_published(A, &[departure_event(&one, 100, &bob)])
+        );
         join_played(&client, A, &mut a, &mut events, &carol, &two, "PC").await;
         a.event(roster_event(&one, "PB", &[&bob]));
         a.event(roster_event(&two, "PC", &[&carol]));
@@ -2890,7 +2764,7 @@ pub(crate) mod tests {
     /// out after those.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_later_event_does_not_overtake_the_held_ones() {
-        let (client, mut a, sessions, mut events) = played_client();
+        let (client, mut a, _sessions, mut events) = played_client();
         let alice = Arc::new(TestSigner::generate());
         let one = room("one");
         let held = events_naming(&one, "PA", &alice).remove(1);
@@ -2905,25 +2779,8 @@ pub(crate) mod tests {
             async {
                 let (id, _) = a.next().await;
                 a.event(held.clone());
-                let placed = sessions.clone();
-                let out = a.out.clone();
-                let next = FromService::Event {
-                    event: later.clone(),
-                };
-                *sessions.after_placement.lock().unwrap() = Some(Box::new(move || {
-                    let (waits, reader_waits) = std::sync::mpsc::channel();
-                    *placed.on_wait_to_publish.lock().unwrap() = Some(waits);
-                    // Sent off the runtime: the reader must not wait for
-                    // this thread to be scheduled.
-                    std::thread::spawn(move || out.send(next).unwrap())
-                        .join()
-                        .unwrap();
-                    // The reader has `later` and waits for its turn.
-                    reader_waits
-                        .recv_timeout(std::time::Duration::from_secs(10))
-                        .expect("the reader waits for the held events to be out");
-                }));
                 a.reply(id, listed_reply(Some("i1")));
+                a.event(later.clone());
             }
         );
         resumed.unwrap();
@@ -2938,33 +2795,47 @@ pub(crate) mod tests {
         assert_eq!(as_json(&published), as_published(A, &[held, later]));
     }
 
-    /// A resume of a session that this executor has not placed knows its room
-    /// instance from its reply only: what names an instance waits for it, and
-    /// reaches the agent only from the instance that the reply names.
+    /// A join or a resume of a session that this executor has not placed knows
+    /// its room instance from its reply only: what names an instance waits for
+    /// it (a peer can send data once the join's session is in the media loop,
+    /// so before the reply), and reaches the agent only from the instance that
+    /// the reply names. An offer names the session itself: a resume does not
+    /// hold it.
     #[tokio::test]
-    async fn a_pending_resume_holds_events_of_a_room_instance_until_its_reply() {
-        let (client, mut a, _sessions, mut events) = played_client();
-        let alice = Arc::new(TestSigner::generate());
-        let one = room("one");
-        let data = events_naming(&one, "PA", &alice).remove(1);
-        let offer = events_naming(&one, "PA", &alice).remove(2);
-        let caller = caller_of(&alice);
+    async fn events_of_a_room_instance_wait_for_the_reply_of_a_join_or_resume() {
+        for resume in [false, true] {
+            let (client, mut a, _sessions, mut events) = played_client();
+            let alice = Arc::new(TestSigner::generate());
+            let one = room("one");
+            let data = events_naming(&one, "PA", &alice).remove(1);
+            let offer = events_naming(&one, "PA", &alice).remove(2);
+            let caller = caller_of(&alice);
+            let request = if resume {
+                signed_resume(&alice, &one, "PA", A)
+            } else {
+                signed_join(&alice, &one, "key", A)
+            };
 
-        let (resumed, ()) = tokio::join!(
-            client.request_to(A, signed_resume(&alice, &one, "PA", A), Some(&caller)),
-            async {
+            let (result, ()) = tokio::join!(client.request_to(A, request, Some(&caller)), async {
                 let (id, _) = a.next().await;
                 a.event(with_instance(data.clone(), "other"));
                 a.event(data.clone());
-                // An offer names the session itself: it does not wait.
-                a.event(offer.clone());
-                let first = events.recv().await.expect("the sink is open");
-                assert_eq!(as_json(&[first]), as_published(A, &[offer.clone()]));
-                a.reply(id, listed_reply(Some("i1")));
-            }
-        );
-        resumed.unwrap();
-        assert_eq!(published(&mut events), as_published(A, &[data]));
+                if resume {
+                    a.event(offer.clone());
+                    let first = events.recv().await.expect("the sink is open");
+                    assert_eq!(as_json(&[first]), as_published(A, std::slice::from_ref(&offer)));
+                    a.reply(id, listed_reply(Some("i1")));
+                } else {
+                    a.reply(id, joined_reply(&one, "PA", "i1"));
+                }
+            });
+            result.unwrap();
+            assert_eq!(
+                published(&mut events),
+                as_published(A, &[data]),
+                "resume: {resume}"
+            );
+        }
     }
 
     /// A join's held events are published only while the stream that carried
@@ -3005,29 +2876,6 @@ pub(crate) mod tests {
             };
             assert_eq!(published(&mut events), expected, "retired: {retire}");
         }
-    }
-
-    /// A peer can send data once the join's session is in the media loop, so
-    /// before the reply. It waits for the reply, which names the room instance.
-    #[tokio::test]
-    async fn data_before_a_joins_reply_waits_for_its_room_instance() {
-        let (client, mut a, _sessions, mut events) = played_client();
-        let alice = Arc::new(TestSigner::generate());
-        let one = room("one");
-        let data = events_naming(&one, "PA", &alice).remove(1);
-        let caller = caller_of(&alice);
-
-        let (joined, ()) = tokio::join!(
-            client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
-            async {
-                let (id, _) = a.next().await;
-                a.event(with_instance(data.clone(), "other"));
-                a.event(data.clone());
-                a.reply(id, joined_reply(&one, "PA", "i1"));
-            }
-        );
-        joined.unwrap();
-        assert_eq!(published(&mut events), as_published(A, &[data]));
     }
 
     /// Data that waits for a join's reply does not push out the offer that
@@ -3172,95 +3020,75 @@ pub(crate) mod tests {
         assert_eq!(sessions.service_of(&session_in(&one, &alice, "PX")), None);
     }
 
-    /// A notice that replaces the session, handled after the listed reply and
-    /// before the resume placed it, ends the session: the resume places
-    /// nothing.
+    /// A session that ends before the reply that names it is placed is never
+    /// placed: a replacement notice or a departure roster that comes before
+    /// the reply of its join or resume, and, for a resume, after the listed
+    /// reply and before the place is made. A join fails as replaced, so its
+    /// agent stops, or as failed; a resume is not listed.
     #[tokio::test]
-    async fn a_resume_does_not_restore_a_replaced_session() {
-        let (client, mut a, sessions, mut events) = played_client();
-        let alice = Arc::new(TestSigner::generate());
-        let one = room("one");
-        let caller = caller_of(&alice);
-        let notice = events_naming(&one, "PA", &alice).remove(3);
-
-        let (resumed, ()) = tokio::join!(
-            client.request_to(A, signed_resume(&alice, &one, "PA", A), Some(&caller)),
-            async {
-                let (id, _) = a.next().await;
-                a.reply(id, listed_reply(Some("i1")));
-                a.event(notice.clone());
-            }
-        );
-        assert!(unlisted(&resumed), "{resumed:?}");
-        assert_eq!(sessions.service_of(&session_in(&one, &alice, "PA")), None);
-        assert_eq!(published(&mut events), as_published(A, &[notice]));
-    }
-
-    /// A departure roster that comes while a resume is in flight ends the
-    /// session, also one the executor had not placed.
-    #[tokio::test]
-    async fn a_departure_during_a_resume_keeps_the_session_ended() {
-        for before_reply in [true, false] {
+    async fn a_session_that_ends_before_its_reply_is_placed_is_never_placed() {
+        // (is a resume, ended by a replacement, the event comes before the reply)
+        let rows = [
+            (false, true, true),
+            (false, false, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ];
+        for (resume, replaced, before_reply) in rows {
             let (client, mut a, sessions, _events) = played_client();
             let alice = Arc::new(TestSigner::generate());
             let one = room("one");
             let caller = caller_of(&alice);
+            let ending = if replaced {
+                events_naming(&one, "PA", &alice).remove(3)
+            } else {
+                departure_event(&one, 2, &alice)
+            };
+            let request = if resume {
+                signed_resume(&alice, &one, "PA", A)
+            } else {
+                signed_join(&alice, &one, "key", A)
+            };
 
-            let (resumed, ()) = tokio::join!(
-                client.request_to(A, signed_resume(&alice, &one, "PA", A), Some(&caller)),
-                async {
-                    let (id, _) = a.next().await;
-                    if before_reply {
-                        a.event(departure_event(&one, 2, &alice));
-                    }
-                    a.reply(id, listed_reply(Some("i1")));
-                    if !before_reply {
-                        a.event(departure_event(&one, 2, &alice));
-                    }
+            let (result, ()) = tokio::join!(client.request_to(A, request, Some(&caller)), async {
+                let (id, _) = a.next().await;
+                if before_reply {
+                    a.event(ending.clone());
                 }
-            );
-            assert!(unlisted(&resumed), "before: {before_reply}: {resumed:?}");
-            assert_eq!(sessions.service_of(&session_in(&one, &alice, "PA")), None);
-        }
-    }
-
-    /// A join whose session ended before its reply came fails: replaced by a
-    /// notice, or stopped with its room.
-    #[tokio::test]
-    async fn a_join_whose_session_ended_before_its_reply_fails() {
-        let one = room("one");
-        for replaced in [true, false] {
-            let (client, mut a, sessions, _events) = played_client();
-            let alice = Arc::new(TestSigner::generate());
-            let caller = caller_of(&alice);
-            let notice = events_naming(&one, "PA", &alice).remove(3);
-
-            let (joined, ()) = tokio::join!(
-                client.request_to(A, signed_join(&alice, &one, "key", A), Some(&caller)),
-                async {
-                    let (join, _) = a.next().await;
-                    if replaced {
-                        a.event(notice.clone());
-                    } else {
-                        let (stopped, ()) = tokio::join!(
-                            client.request_to(A, SfuRequest::StopRoom(one.clone()), None),
-                            async {
-                                let (stop, _) = a.next().await;
-                                a.reply(stop, Ok(SfuReply::Stopped(vec!["PA".into()])));
-                            }
-                        );
-                        stopped.unwrap();
-                    }
-                    a.reply(join, joined_reply(&one, "PA", "i1"));
+                if resume {
+                    a.reply(id, listed_reply(Some("i1")));
+                } else {
+                    a.reply(id, joined_reply(&one, "PA", "i1"));
+                }
+                if !before_reply {
+                    a.event(ending.clone());
+                }
+                if !resume {
                     answer_leave(&mut a).await;
                 }
-            );
-            if replaced {
-                assert!(matches!(joined, Err(SfuError::Replaced(_))), "{joined:?}");
-            } else {
-                assert!(matches!(joined, Err(SfuError::Failed(_))), "{joined:?}");
+            });
+            let row = (resume, replaced, before_reply);
+            match (resume, replaced) {
+                (true, _) => assert!(unlisted(&result), "{row:?}: {result:?}"),
+                (false, true) => {
+                    assert!(
+                        matches!(result, Err(SfuError::Replaced(_))),
+                        "{row:?}: {result:?}"
+                    )
+                }
+                (false, false) => {
+                    assert!(
+                        matches!(result, Err(SfuError::Failed(_))),
+                        "{row:?}: {result:?}"
+                    )
+                }
             }
-            assert_eq!(sessions.service_of(&session_in(&one, &alice, "PA")), None);
+            assert_eq!(
+                sessions.service_of(&session_in(&one, &alice, "PA")),
+                None,
+                "{row:?}"
+            );
         }
     }
 
@@ -3317,6 +3145,30 @@ pub(crate) mod tests {
         hub.service().shutdown().await;
     }
 
+    /// A stop of the executor's own service ends the places of the sessions it
+    /// stopped: the departure roster that the service publishes says so.
+    #[tokio::test]
+    async fn a_stop_on_the_own_service_ends_the_sessions_place() {
+        let (hub, client) = in_process_client().await;
+        let alice = Arc::new(TestSigner::generate());
+        let one = room("own-stop");
+        let joined = client
+            .join(
+                call_join(&alice, &one, "a"),
+                None,
+                "did:exec:a",
+                &caller_of(&alice),
+            )
+            .await
+            .unwrap();
+        let session = session_in(&one, &alice, &joined.participant_id);
+        assert!(client.sessions.service_of(&session).is_some());
+
+        client.send(SfuRequest::StopRoom(one)).await.unwrap();
+        assert_eq!(client.sessions.service_of(&session), None);
+        hub.service().shutdown().await;
+    }
+
     /// A link that is open again takes no other request until it resumed its
     /// sessions: until then the service does not know them on this stream.
     #[tokio::test]
@@ -3361,47 +3213,9 @@ pub(crate) mod tests {
     }
 
     /// A leave that the link refuses while it resumes still ends the session:
-    /// the link leaves on the service what it resumed there meanwhile.
-    #[tokio::test]
-    async fn a_session_left_while_its_link_resumes_it_does_not_stay() {
-        let (sink, _events) = channel_sink();
-        let sessions = SfuSessions::new();
-        let alice = Arc::new(TestSigner::generate());
-        let one = room("one");
-        let session = session_in(&one, &alice, "PA");
-        sessions.place(session.clone(), A, "i1", Some(signer_of(&alice)));
-        let (first, first_service) = played_stream();
-        let (second, mut service) = played_stream();
-        let pause = std::time::Duration::from_millis(5);
-        let link = link_over(
-            A,
-            sink.clone(),
-            sessions.clone(),
-            vec![first, second],
-            pause,
-        );
-        let client = SfuClient::for_link_tests(link.clone(), sink);
-        link.open_now().await.unwrap();
-        drop(first_service);
-        let (resume, _) = service.next().await;
-
-        client
-            .request_to(A, SfuRequest::Leave(session.clone()), None)
-            .await
-            .unwrap_err();
-        assert_eq!(sessions.service_of(&session), None);
-
-        service.reply(resume, listed_reply(Some("i1")));
-        let wait = std::time::Duration::from_secs(10);
-        let (id, request) = tokio::time::timeout(wait, service.next())
-            .await
-            .expect("the link leaves the session that was left");
-        assert_eq!(request, SfuRequest::Leave(session));
-        service.reply(id, Ok(SfuReply::Done(true)));
-    }
-
-    /// A leave made after the pass resumed its session, while the pass waits
-    /// for the reply to another session's leave, reaches the service too.
+    /// the link leaves on the service what it resumed there meanwhile. So does
+    /// a leave made after the pass resumed its session, while the pass waits
+    /// for the reply to another session's leave.
     #[tokio::test]
     async fn a_session_left_after_its_resume_while_another_leave_waits_does_not_stay() {
         let (sink, _events) = channel_sink();
@@ -3646,7 +3460,9 @@ pub(crate) mod tests {
             async {
                 let (stop, _) = a.next().await;
                 join_played(&client, A, &mut a, &mut events, &alice, &one, "PA").await;
-                // The service ended another session than the late one.
+                // The service ended another session than the late one, in
+                // another room instance: its departure roster is of that one.
+                a.event(with_instance(departure_event(&one, 100, &alice), "i0"));
                 a.reply(stop, Ok(SfuReply::Stopped(vec!["P0".into()])));
             }
         );

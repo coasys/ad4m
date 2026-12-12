@@ -56,7 +56,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use log::{debug, info, warn};
+use log::{debug, warn};
 #[cfg(test)]
 use tokio::sync::oneshot;
 
@@ -425,15 +425,6 @@ impl Routes {
     }
 }
 
-/// What the end of a lost connection's window did with its sessions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Expired {
-    /// Left.
-    ended: usize,
-    /// Their leave was still running at [`LEAVE_DEADLINE`].
-    slow: usize,
-}
-
 /// The service with its executor connections.
 pub struct SfuHub {
     service: Arc<SfuService>,
@@ -544,8 +535,7 @@ impl SfuHub {
     /// resume can still take each one that is not ending yet, and no resume
     /// waits for a leave. A leave that takes longer than [`LEAVE_DEADLINE`]
     /// goes on alone, and the next session ends.
-    async fn expire(self: &Arc<Self>, conn: ConnId, losses: u64) -> Expired {
-        let mut expired = Expired::default();
+    async fn expire(self: &Arc<Self>, conn: ConnId, losses: u64) {
         loop {
             let (participant_id, owned) = {
                 // Not in the middle of a resume, which may move the session.
@@ -580,18 +570,10 @@ impl SfuHub {
                 }
                 hub.routes.lock().ending.remove(&participant_id);
             });
-            if tokio::time::timeout(LEAVE_DEADLINE, leaving).await.is_ok() {
-                expired.ended += 1;
-            } else {
-                expired.slow += 1;
-                warn!("SFU: a session of a lost connection is slow to end");
+            if tokio::time::timeout(LEAVE_DEADLINE, leaving).await.is_err() {
+                warn!("SFU: a session of connection {conn} is slow to end");
             }
         }
-        let Expired { ended, slow } = expired;
-        if ended + slow > 0 {
-            info!("SFU: connection {conn} did not come back: ended {ended} of its sessions, still ending {slow}");
-        }
-        expired
     }
 
     /// The connection that owns session `pid`, with the session.

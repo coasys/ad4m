@@ -371,10 +371,9 @@ impl RoomManager {
     }
 
     /// The next roster revision. 1 the first time this process publishes,
-    /// then one more on every publish, whichever room it is. `id` names the
-    /// room the caller is publishing; the number is not per room. Stays at
+    /// then one more on every publish, whichever room it is. Stays at
     /// `u64::MAX` rather than wrapping to 0.
-    pub fn next_roster_revision(&mut self, _id: &RoomId) -> u64 {
+    pub fn next_roster_revision(&mut self) -> u64 {
         self.roster_revision = self.roster_revision.saturating_add(1);
         self.roster_revision
     }
@@ -988,15 +987,14 @@ mod tests {
     fn roster_revisions_are_one_sequence_across_rooms() {
         let mut rooms = RoomManager::new();
         let a = RoomId::new("n", "a");
-        let b = RoomId::new("n", "b");
-        assert_eq!(rooms.next_roster_revision(&a), 1);
-        assert_eq!(rooms.next_roster_revision(&a), 2);
+        assert_eq!(rooms.next_roster_revision(), 1);
+        assert_eq!(rooms.next_roster_revision(), 2);
         rooms.create_room(a.clone(), None).unwrap();
         rooms.destroy_room(&a).unwrap();
-        let b_first = rooms.next_roster_revision(&b);
+        let b_first = rooms.next_roster_revision();
         assert!(b_first > 2, "room b restarted at {b_first}");
-        let b_last = rooms.next_roster_revision(&b);
-        let again = rooms.next_roster_revision(&a);
+        let b_last = rooms.next_roster_revision();
+        let again = rooms.next_roster_revision();
         assert!(
             again > b_last,
             "a recreated room went backwards to {again}, after {b_last}"

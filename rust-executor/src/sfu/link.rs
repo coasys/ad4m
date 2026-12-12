@@ -8,7 +8,7 @@
 //! - each [`SfuEvent`] of the service comes back as a [`FromService::Event`],
 //!   in order with the replies, and goes to the executor's event sink for the
 //!   agents that the executor admitted on this service
-//!   ([`super::client::SfuSessions::admitted`]);
+//!   ([`super::client::Placements::admit`]);
 //! - each room instance of a reply or an event is the service's own name for
 //!   a room. The executor binds it to the service ([`scoped_instance`]), so
 //!   that no service can name a room of another.
@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use super::client::SfuSessions;
+use super::client::{Placements, SfuSessions};
 use super::contract::{
     SfuError, SfuEvent, SfuEventSink, SfuNodeStatus, SfuReply, SfuRequest, SfuResult, SfuResume,
     SfuRoomRef, SfuSessionRef,
@@ -265,7 +265,7 @@ struct Open {
 
 /// Where an event of a link comes from: one stream, which publishes it only
 /// while the link has not given the stream up. An event that waits for a
-/// placement ([`SfuSessions::admitted`]) keeps its origin.
+/// placement ([`Placements::admit`]) keeps its origin.
 #[derive(Clone)]
 pub(crate) struct EventOrigin {
     /// Set by [`Open::retire`]. Held while an event is published.
@@ -284,17 +284,17 @@ impl EventOrigin {
     /// Publish `event` of `service` to those that `sessions` admits, unless
     /// the stream is retired.
     pub(crate) fn publish(&self, sessions: &SfuSessions, service: &str, event: SfuEvent) {
-        let _order = sessions.publishing();
-        self.publish_in_order(sessions, service, event);
+        self.publish_locked(&mut sessions.lock(), service, event);
     }
 
-    /// [`Self::publish`] for a caller that holds [`SfuSessions::publishing`].
-    pub(crate) fn publish_in_order(&self, sessions: &SfuSessions, service: &str, event: SfuEvent) {
+    /// [`Self::publish`] for a caller that holds the sessions' state. Events
+    /// go out one at a time, in the order of their turns on that state.
+    pub(crate) fn publish_locked(&self, state: &mut Placements, service: &str, event: SfuEvent) {
         let retired = self.retired.lock().expect("retired poisoned");
         if *retired {
             return;
         }
-        let Some(event) = sessions.admitted(service, &event, self) else {
+        let Some(event) = state.admit(service, &event, self) else {
             debug!(
                 "SFU: kept back an event of the SFU service {service}: no agent admitted there takes it now"
             );

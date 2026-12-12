@@ -1081,7 +1081,7 @@ impl SfuService {
         participants.sort();
         RosterSnapshot {
             departed: rooms.take_departed(room_id, &instance),
-            revision: rooms.next_roster_revision(room_id),
+            revision: rooms.next_roster_revision(),
             instance,
             local,
             participants,

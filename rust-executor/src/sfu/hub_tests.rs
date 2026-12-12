@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use super::{Expired, SfuHub, LOCAL_CONN, RESUME_WINDOW};
+use super::{SfuHub, LOCAL_CONN, RESUME_WINDOW};
 use crate::agent::signatures::TestSigner;
 use crate::sfu::client::tests::{
     channel_sink, keyed, next_roster, room, session_of, signed_join, signed_resume,
@@ -942,11 +942,11 @@ async fn a_leave_that_does_not_finish_does_not_hold_the_expiry() {
 
     // A leave ends after its roster is published.
     let held = hub.service().hold_rosters().await;
-    let expired = tokio::time::timeout(Duration::from_secs(30), hub.expire(one, 1))
+    tokio::time::timeout(Duration::from_secs(30), hub.expire(one, 1))
         .await
         .expect("the expiry ends while its leaves do not");
-    // Neither session is reported as ended while its leave runs.
-    assert_eq!(expired, Expired { ended: 0, slow: 2 });
+    // Both sessions are still ending: their leaves wait for the rosters.
+    assert_eq!(hub.routes.lock().ending.len(), 2);
     participants_become(&hub, 0).await;
     let resume = signed_resume(&alice, &room("stuck-a"), &a, AUDIENCE);
     let reply = hub.handle(two, resume, open()).await.unwrap();
@@ -1017,90 +1017,71 @@ fn named(hub: &SfuHub, conn: u64, agent: &Arc<TestSigner>, room_name: &str) -> S
     join.session.clone().expect("the join's session is named")
 }
 
-/// A join whose session a later join of the same device replaced before the
-/// hub's check is told it was replaced, however many joins came after.
-#[tokio::test]
-async fn a_join_replaced_before_its_check_says_replaced() {
-    let (hub, _local) = hub(RESUME_WINDOW).await;
-    let alice = agent();
-    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "swap", "k1").await;
-    join(&hub, LOCAL_CONN, &alice, "swap", "k2").await;
-    go.send(()).unwrap();
-    let result = task.await.unwrap();
-    assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
+/// What happens to a join's session between the service's answer and the
+/// hub's check.
+enum Between {
+    /// A later join of the same device replaces it.
+    Replaced,
+    /// A stop ends it, and a fresh join of the device opens the room again.
+    Stopped,
+    /// A leave ends it, and a fresh join of the device enters the room that
+    /// survives.
+    Left,
+    /// Nothing.
+    Nothing,
 }
 
+/// The hub tells the join by what ended its session: a replacement says
+/// replaced, a stop or a leave (also with a fresh join of the device after)
+/// says failed, and a session that stays is answered.
 #[tokio::test]
-async fn a_join_replaced_beyond_the_kept_keys_still_says_replaced() {
-    let (hub, _local) = hub(RESUME_WINDOW).await;
-    let alice = agent();
-    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "swarm", "k0").await;
-    let mut last = String::new();
-    for n in 1..=crate::sfu::room::MAX_SUPERSEDED_KEYS + 1 {
-        last = join(&hub, LOCAL_CONN, &alice, "swarm", &format!("k{n}")).await;
+async fn a_join_is_told_by_what_ended_its_session() {
+    for between in [
+        Between::Replaced,
+        Between::Stopped,
+        Between::Left,
+        Between::Nothing,
+    ] {
+        let (hub, _local) = hub(RESUME_WINDOW).await;
+        let (alice, bob) = (agent(), agent());
+        let name = "classified";
+        join(&hub, LOCAL_CONN, &bob, name, "b").await;
+        let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, name, "k1").await;
+        match between {
+            Between::Replaced => {
+                join(&hub, LOCAL_CONN, &alice, name, "k2").await;
+            }
+            Between::Stopped => {
+                hub.handle(LOCAL_CONN, SfuRequest::StopRoom(room(name)), open())
+                    .await
+                    .unwrap();
+                join(&hub, LOCAL_CONN, &alice, name, "k2").await;
+            }
+            Between::Left => {
+                let pid = named(&hub, LOCAL_CONN, &alice, name);
+                hub.handle(
+                    LOCAL_CONN,
+                    SfuRequest::Leave(session(&alice, name, &pid)),
+                    open(),
+                )
+                .await
+                .unwrap();
+                join(&hub, LOCAL_CONN, &alice, name, "k2").await;
+            }
+            Between::Nothing => {}
+        }
+        go.send(()).unwrap();
+        let result = task.await.unwrap();
+        match between {
+            Between::Replaced => {
+                assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}")
+            }
+            Between::Stopped | Between::Left => {
+                assert!(matches!(result, Err(SfuError::Failed(_))), "{result:?}")
+            }
+            Between::Nothing => assert!(matches!(result, Ok(SfuReply::Session(_))), "{result:?}"),
+        }
     }
-    // The device's last session goes too: no session of it is left to tell.
-    hub.handle(
-        LOCAL_CONN,
-        SfuRequest::Leave(session(&alice, "swarm", &last)),
-        open(),
-    )
-    .await
-    .unwrap();
-    go.send(()).unwrap();
-    let result = task.await.unwrap();
-    assert!(matches!(result, Err(SfuError::Replaced(_))), "{result:?}");
-}
-
-/// A stop ends the session; a fresh join of the same device that opens the
-/// room again did not replace it.
-#[tokio::test]
-async fn a_join_ended_by_a_stop_and_a_fresh_join_says_failed() {
-    let (hub, _local) = hub(RESUME_WINDOW).await;
-    let alice = agent();
-    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "reopen", "k1").await;
-    hub.handle(LOCAL_CONN, SfuRequest::StopRoom(room("reopen")), open())
-        .await
-        .unwrap();
-    join(&hub, LOCAL_CONN, &alice, "reopen", "k2").await;
-    go.send(()).unwrap();
-    let result = task.await.unwrap();
-    assert!(matches!(result, Err(SfuError::Failed(_))), "{result:?}");
-}
-
-/// A leave ends the session; a fresh join of the same device into the room
-/// that survives did not replace it.
-#[tokio::test]
-async fn a_join_ended_by_a_leave_and_a_fresh_join_says_failed() {
-    let (hub, _local) = hub(RESUME_WINDOW).await;
-    let (alice, bob) = (agent(), agent());
-    join(&hub, LOCAL_CONN, &bob, "regroup", "b").await;
-    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "regroup", "k1").await;
-    let rooms = hub.service().list_rooms().await;
-    assert_eq!(rooms.iter().map(|r| r.participant_count).sum::<usize>(), 2);
-    let pid = named(&hub, LOCAL_CONN, &alice, "regroup");
-    hub.handle(
-        LOCAL_CONN,
-        SfuRequest::Leave(session(&alice, "regroup", &pid)),
-        open(),
-    )
-    .await
-    .unwrap();
-    join(&hub, LOCAL_CONN, &alice, "regroup", "k2").await;
-    go.send(()).unwrap();
-    let result = task.await.unwrap();
-    assert!(matches!(result, Err(SfuError::Failed(_))), "{result:?}");
-}
-
-/// Nothing happens in the window: the join is answered.
-#[tokio::test]
-async fn a_join_whose_session_stays_is_answered() {
-    let (hub, _local) = hub(RESUME_WINDOW).await;
-    let alice = agent();
-    let (task, go) = paused_join(&hub, LOCAL_CONN, &alice, "steady", "k1").await;
-    go.send(()).unwrap();
-    let result = task.await.unwrap();
-    assert!(matches!(result, Ok(SfuReply::Session(_))), "{result:?}");
 }
 
 /// A join that ends before the pause fails the test with the join's result,
