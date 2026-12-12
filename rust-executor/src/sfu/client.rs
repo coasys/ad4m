@@ -2823,7 +2823,10 @@ pub(crate) mod tests {
                 if resume {
                     a.event(offer.clone());
                     let first = events.recv().await.expect("the sink is open");
-                    assert_eq!(as_json(&[first]), as_published(A, std::slice::from_ref(&offer)));
+                    assert_eq!(
+                        as_json(&[first]),
+                        as_published(A, std::slice::from_ref(&offer))
+                    );
                     a.reply(id, listed_reply(Some("i1")));
                 } else {
                     a.reply(id, joined_reply(&one, "PA", "i1"));
