@@ -94,8 +94,8 @@ pub(crate) fn write_overlay_registry(
 }
 
 /// Rebuild one base's SQLite overlay records before its stores first open after
-/// a platform restore. Consume the manifest only after every record is durable;
-/// an interrupted import is therefore idempotent and retryable.
+/// a platform restore. The manifest stays until every checkpoint is present and
+/// every store has opened, so an interrupted import is retryable.
 pub(crate) fn restore_overlay_records(perspectives_dir: &Path, uuid: &str) -> Result<(), AnyError> {
     let path = overlay_registry_path(perspectives_dir, uuid);
     if !path.exists() {
@@ -112,6 +112,18 @@ pub(crate) fn restore_overlay_records(perspectives_dir: &Path, uuid: &str) -> Re
                 owner_did,
             },
         )?;
+    }
+    Ok(())
+}
+
+/// Consume a restored registry only after its stores have all opened.
+pub(crate) fn consume_overlay_registry(
+    perspectives_dir: &Path,
+    uuid: &str,
+) -> Result<(), AnyError> {
+    let path = overlay_registry_path(perspectives_dir, uuid);
+    if !path.exists() {
+        return Ok(());
     }
     std::fs::remove_file(&path)
         .map_err(|e| anyhow!("Failed to consume overlay registry {:?}: {}", path, e))?;

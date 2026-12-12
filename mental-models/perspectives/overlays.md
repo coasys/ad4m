@@ -22,7 +22,7 @@ Bob's reads   = base + Bob overlay
 2. A scoped read uses `UnionDataset`, one SPARQL dataset over the two stores. Index scans also cover both. When the same signed link is in both, the overlay copy wins by reifier digest. Distinct reifier prefixes keep their annotations apart.
 3. `perspective.ensureOverlay` returns the caller's record. `perspective.overlayLinkMutations` signs and writes directly into that caller's store, never through a union view and never to a link language. Status remains link metadata.
 4. Live queries, abstract-class triggers and notifications evaluate per owner. Overlay link events and update revisions reach only that owner; base changes reach every owner, each with their own overlay. A scoped status adds only that overlay's write counters to the base counters.
-5. Base removal deletes every attached record and directory. Owner departure deletes that owner's overlay in the same serialized handle update. Main-agent re-key checkpoints its overlay to the new DID before changing owners and rejects a prepared write that would land in the retired store. Hosted snapshots include the overlay ownership registry beside the checkpoints and restore it before reopening.
+5. Base removal deletes every attached record and directory. Owner departure deletes that owner's overlay in the same serialized handle update. Main-agent re-key checkpoints its overlay to the new DID before changing owners, rejects a prepared write or new store under the retired DID, and carries pending subscription changes with it. Hosted snapshots include the overlay ownership registry beside the checkpoints and restore it before reopening; a missing checkpoint aborts reopening instead of exposing an empty overlay.
 
 </details>
 

@@ -26,6 +26,13 @@ pub(super) struct OverlayStores {
     /// Runtime counters stay per owner too: a scoped status never includes
     /// another owner's writes, while executor metrics can sum the whole map.
     metrics: Arc<RwLock<HashMap<String, Arc<crate::metrics::PerspectiveCounters>>>>,
+    /// Derived abstract-class state must persist between scoped views: its
+    /// generation is what tells a live subscription that shapes changed.
+    abstract_caches:
+        Arc<RwLock<HashMap<String, Arc<RwLock<super::abstract_classes::AbstractCache>>>>>,
+    /// Successful moves retire the source immediately, before the handle owner
+    /// changes. Otherwise that interval could authorize a fresh old-DID store.
+    moved_owners: Arc<RwLock<HashMap<String, String>>>,
 }
 
 fn owner_digest(owner_did: &str) -> String {
@@ -113,10 +120,12 @@ impl OverlayStores {
     /// overlay registry yet; a store a record cannot open is fatal, like the
     /// base store, so the record cannot silently expose base-only reads.
     pub(super) fn load(perspective_uuid: &str) -> Self {
-        if let Some(data_path) = crate::perspectives::get_app_data_path() {
-            let perspectives_dir = PathBuf::from(data_path).join("perspectives");
+        let perspectives_dir = crate::perspectives::get_app_data_path()
+            .map(PathBuf::from)
+            .map(|data_path| data_path.join("perspectives"));
+        if let Some(perspectives_dir) = &perspectives_dir {
             crate::perspective_snapshot::restore_overlay_records(
-                &perspectives_dir,
+                perspectives_dir,
                 perspective_uuid,
             )
             .unwrap_or_else(|error| {
@@ -130,6 +139,18 @@ impl OverlayStores {
                 // base-only reads while all of the owner's overlay is hidden.
                 panic!("Failed to load overlays of {perspective_uuid}: {error}")
             });
+        for record in &records {
+            if let Some(path) = owner_path(perspective_uuid, &record.owner_did) {
+                let current = path.join("sparql_store/CURRENT");
+                if !current.is_file() {
+                    panic!(
+                        "Missing or incomplete overlay checkpoint of {perspective_uuid} for {}: {} not found",
+                        record.owner_did,
+                        current.display()
+                    );
+                }
+            }
+        }
         let stores = records
             .into_iter()
             .map(|record| {
@@ -148,9 +169,24 @@ impl OverlayStores {
             .keys()
             .map(|owner| (owner.clone(), Arc::new(Default::default())))
             .collect();
+        let abstract_caches = stores
+            .keys()
+            .map(|owner| (owner.clone(), Arc::new(RwLock::new(Default::default()))))
+            .collect();
+        if let Some(perspectives_dir) = &perspectives_dir {
+            crate::perspective_snapshot::consume_overlay_registry(
+                perspectives_dir,
+                perspective_uuid,
+            )
+            .unwrap_or_else(|error| {
+                panic!("Failed to consume the overlay registry of {perspective_uuid}: {error}")
+            });
+        }
         Self {
             stores: Arc::new(RwLock::new(stores)),
             metrics: Arc::new(RwLock::new(metrics)),
+            abstract_caches: Arc::new(RwLock::new(abstract_caches)),
+            moved_owners: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -158,16 +194,21 @@ impl OverlayStores {
         self.stores.read().unwrap().get(owner_did).cloned()
     }
 
-    fn get_with_metrics(
+    fn get_scoped_parts(
         &self,
         owner_did: &str,
-    ) -> Option<(Arc<SparqlStore>, Arc<crate::metrics::PerspectiveCounters>)> {
+    ) -> Option<(
+        Arc<SparqlStore>,
+        Arc<crate::metrics::PerspectiveCounters>,
+        Arc<RwLock<super::abstract_classes::AbstractCache>>,
+    )> {
         let stores = self.stores.read().unwrap();
         let store = stores.get(owner_did)?.clone();
-        // Removal takes the registry lock before the counters lock, so holding
-        // the read side here keeps the pair present together.
+        // Removal takes the registry lock before the counters locks, so holding
+        // the read side here keeps the scope's three parts present together.
         let metrics = self.metrics.read().unwrap().get(owner_did)?.clone();
-        Some((store, metrics))
+        let abstract_cache = self.abstract_caches.read().unwrap().get(owner_did)?.clone();
+        Some((store, metrics, abstract_cache))
     }
 
     fn write_metrics(&self, owner_did: &str) -> Arc<crate::metrics::PerspectiveCounters> {
@@ -210,12 +251,22 @@ impl OverlayStores {
         Ok(current)
     }
 
+    fn check_not_moved(&self, owner_did: &str) -> Result<(), AnyError> {
+        if let Some(new_owner) = self.moved_owners.read().unwrap().get(owner_did) {
+            return Err(anyhow!(
+                "Overlay ownership moved from {owner_did} to {new_owner}; the retired DID cannot create or write a store"
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure(
         &self,
         perspective_uuid: &str,
         owner_did: &str,
         torn_down: &AtomicBool,
     ) -> Result<Arc<SparqlStore>, AnyError> {
+        self.check_not_moved(owner_did)?;
         if torn_down.load(Ordering::Acquire) {
             return Err(anyhow!(
                 "Perspective {perspective_uuid} is being removed; cannot open an overlay"
@@ -232,6 +283,7 @@ impl OverlayStores {
             .stores
             .write()
             .map_err(|_| anyhow!("Overlay registry lock poisoned"))?;
+        self.check_not_moved(owner_did)?;
         if torn_down.load(Ordering::Acquire) {
             return Err(anyhow!(
                 "Perspective {perspective_uuid} is being removed; cannot open an overlay"
@@ -253,6 +305,11 @@ impl OverlayStores {
             .map_err(|_| anyhow!("Overlay counters lock poisoned"))?
             .entry(owner_did.to_string())
             .or_default();
+        self.abstract_caches
+            .write()
+            .map_err(|_| anyhow!("Overlay abstract-cache lock poisoned"))?
+            .entry(owner_did.to_string())
+            .or_default();
         stores.insert(owner_did.to_string(), store.clone());
         Ok(store)
     }
@@ -270,6 +327,10 @@ impl OverlayStores {
         self.metrics
             .write()
             .map_err(|_| anyhow!("Overlay counters lock poisoned"))?
+            .remove(owner_did);
+        self.abstract_caches
+            .write()
+            .map_err(|_| anyhow!("Overlay abstract-cache lock poisoned"))?
             .remove(owner_did);
         crate::db_backend::db_backend().remove_perspective_overlay(perspective_uuid, owner_did)?;
         if let Some(path) = owner_path(perspective_uuid, owner_did) {
@@ -319,6 +380,10 @@ impl OverlayStores {
             || old_open
             || (!new_exists && old_path.as_ref().is_some_and(|path| path.exists()));
         if !old_exists {
+            self.moved_owners
+                .write()
+                .map_err(|_| anyhow!("Overlay moved-owner lock poisoned"))?
+                .insert(old_owner_did.to_string(), new_owner_did.to_string());
             return Ok(());
         }
         if new_exists {
@@ -371,6 +436,13 @@ impl OverlayStores {
         let metrics = all_metrics.remove(old_owner_did).unwrap_or_default();
         all_metrics.insert(new_owner_did.to_string(), metrics);
         drop(all_metrics);
+        let mut abstract_caches = self
+            .abstract_caches
+            .write()
+            .map_err(|_| anyhow!("Overlay abstract-cache lock poisoned"))?;
+        let abstract_cache = abstract_caches.remove(old_owner_did).unwrap_or_default();
+        abstract_caches.insert(new_owner_did.to_string(), abstract_cache);
+        drop(abstract_caches);
         stores.insert(new_owner_did.to_string(), new_store);
         drop(old_store);
 
@@ -390,6 +462,10 @@ impl OverlayStores {
                 }
             }
         }
+        self.moved_owners
+            .write()
+            .map_err(|_| anyhow!("Overlay moved-owner lock poisoned"))?
+            .insert(old_owner_did.to_string(), new_owner_did.to_string());
         Ok(())
     }
 
@@ -417,31 +493,60 @@ impl OverlayStores {
     fn clear(&self) {
         self.stores.write().unwrap().clear();
         self.metrics.write().unwrap().clear();
+        self.abstract_caches.write().unwrap().clear();
     }
 }
 
 impl PerspectiveInstance {
-    /// Get or create `owner_did`'s independent overlay of this perspective.
-    /// Callers write to this store directly, never through a union read view.
-    pub(crate) fn ensure_overlay(&self, owner_did: &str) -> Result<Arc<SparqlStore>, AnyError> {
+    fn check_overlay_access(&self, owner_did: &str) -> Result<(), AnyError> {
         if !may_access_overlay(owner_did, &self.persisted.snapshot()) {
             return Err(anyhow!(
                 "Agent {owner_did} does not own perspective {}",
                 self.uuid
             ));
         }
+        Ok(())
+    }
+
+    /// Get or create `owner_did`'s independent overlay of this perspective.
+    /// Callers write to this store directly, never through a union read view.
+    pub(crate) fn ensure_overlay(&self, owner_did: &str) -> Result<Arc<SparqlStore>, AnyError> {
+        // Authorization and creation share the removal/rekey barrier. A call
+        // admitted before departure cannot create a fresh store afterward.
+        let _persist = self
+            .persist_lock
+            .lock()
+            .map_err(|_| anyhow!("Perspective persist lock poisoned"))?;
+        self.check_overlay_access(owner_did)?;
         self.overlays
             .ensure(&self.uuid, owner_did, &self.is_teardown)
     }
 
     /// Re-key this owner's independent store before changing the perspective
     /// handle, so reconciliation cannot mistake the retired owner for removal.
+    pub(crate) async fn lock_overlay_revision(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.overlay_revision_lock.lock().await
+    }
+
+    /// Move through the ordinary one-owner path. Rekeying multiple retired main
+    /// DIDs takes [`Self::lock_overlay_revision`] once and calls the `_locked`
+    /// form for each, holding it through the subsequent handle update so no
+    /// delivery can be filtered against the retired owner list in between.
     pub(crate) async fn move_overlay_owner(
         &self,
         old_owner_did: &str,
         new_owner_did: &str,
     ) -> Result<(), AnyError> {
-        let _revision = self.overlay_revision_lock.lock().await;
+        let _revision = self.lock_overlay_revision().await;
+        self.move_overlay_owner_locked(old_owner_did, new_owner_did)
+            .await
+    }
+
+    pub(crate) async fn move_overlay_owner_locked(
+        &self,
+        old_owner_did: &str,
+        new_owner_did: &str,
+    ) -> Result<(), AnyError> {
         if self.is_teardown.load(Ordering::Acquire) {
             return Err(anyhow!(
                 "Perspective {} is being removed; cannot move an overlay",
@@ -470,6 +575,13 @@ impl PerspectiveInstance {
             };
             pending.insert(new_owner_did.to_string(), changes);
         }
+        drop(pending);
+        let mut subscriptions = self.subscribed_queries.lock().await;
+        for query in subscriptions.values_mut() {
+            if query.subscriber.as_deref() == Some(old_owner_did) {
+                query.subscriber = Some(new_owner_did.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -482,7 +594,9 @@ impl PerspectiveInstance {
         else {
             return self.clone();
         };
-        let Some((overlay, overlay_metrics)) = self.overlays.get_with_metrics(&owner_did) else {
+        let Some((overlay, overlay_metrics, abstract_cache)) =
+            self.overlays.get_scoped_parts(&owner_did)
+        else {
             return self.clone();
         };
         let mut scoped = self.clone();
@@ -491,7 +605,7 @@ impl PerspectiveInstance {
         // Shape resolution and verdict memos can contain facts from an
         // overlay. Never share those caches with the base or another owner.
         scoped.shape_cache = Arc::new(std::sync::RwLock::new(HashMap::new()));
-        scoped.abstract_cache = Arc::new(std::sync::RwLock::new(Default::default()));
+        scoped.abstract_cache = abstract_cache;
         scoped.receipt_verdict_memo = Arc::new(Default::default());
         scoped
     }
@@ -551,8 +665,18 @@ impl PerspectiveInstance {
                 .persist_lock
                 .lock()
                 .map_err(|_| anyhow!("Perspective persist lock poisoned"))?;
+            self.check_overlay_access(owner_did)?;
             let overlay = self.overlays.current_for_write(owner_did, &overlay)?;
+            let touches = super::touches_shape(
+                diff.removals
+                    .iter()
+                    .chain(diff.additions.iter())
+                    .map(|link| &link.data),
+            );
             let (added, removed) = overlay.apply_diff(&diff.removals, &diff.additions, own)?;
+            if touches {
+                self.scoped_view(Some(owner_did)).clear_shape_cache();
+            }
             crate::metrics::record_link_writes(
                 &self.overlays.write_metrics(owner_did),
                 added,
@@ -821,6 +945,33 @@ mod tests {
             .exists());
         restored.remove("base", owner).unwrap();
         assert!(OverlayStores::load("base").get(owner).is_none());
+    }
+
+    #[test]
+    fn an_incomplete_snapshot_keeps_its_registry_and_fails_instead_of_opening_empty() {
+        let _data = TestDataPath::new();
+        let owner = "did:key:missing-checkpoint";
+        let perspectives_dir = crate::perspectives::get_app_data_path()
+            .map(PathBuf::from)
+            .unwrap()
+            .join("perspectives");
+        crate::perspective_snapshot::write_overlay_registry(
+            &perspectives_dir,
+            "base",
+            &[owner.to_string()],
+        )
+        .unwrap();
+
+        let missing = std::panic::catch_unwind(|| OverlayStores::load("base"));
+        assert!(missing.is_err());
+        assert!(perspectives_dir
+            .join("base/overlays/registry.json")
+            .exists());
+        assert!(!perspectives_dir
+            .join("base/overlays")
+            .join(owner_digest(owner))
+            .join("sparql_store/CURRENT")
+            .exists());
     }
 
     #[test]

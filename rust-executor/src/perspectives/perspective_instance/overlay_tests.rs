@@ -217,6 +217,7 @@ async fn owner_overlays_join_and_isolate_every_caller_read_path() {
 }
 
 async fn recheck_overlay_writes(p: &PerspectiveInstance) {
+    let _revision = p.overlay_revision_lock.lock().await;
     let changes = std::mem::take(&mut *p.overlay_changed_predicates.lock().await);
     p.check_subscription_changes(ChangedPredicates::NoneRecorded, changes)
         .await;
@@ -229,6 +230,7 @@ async fn recheck_base_write(p: &PerspectiveInstance, link: LinkExpression) {
         Some(completion),
     );
     done.await.unwrap();
+    let _revision = p.overlay_revision_lock.lock().await;
     let base = std::mem::replace(
         &mut *p.changed_predicates.lock().await,
         ChangedPredicates::NoneRecorded,
@@ -412,7 +414,7 @@ async fn abstract_subscriptions_refresh_from_their_subscribers_overlay() {
     }
 
     let signer = TestSigner::generate();
-    let mut private =
+    let original_shape =
         crate::perspectives::shacl_parser::parse_shacl_to_links(MESSAGE, "PrivateMessage")
             .unwrap()
             .into_iter()
@@ -422,6 +424,7 @@ async fn abstract_subscriptions_refresh_from_their_subscribers_overlay() {
                 link
             })
             .collect::<Vec<_>>();
+    let mut private = original_shape.clone();
     for (predicate, target) in [
         (
             "abstract-test://entryType",
@@ -471,6 +474,73 @@ async fn abstract_subscriptions_refresh_from_their_subscribers_overlay() {
     assert!(!queries["abstract-a"].last_result.contains("Bob"));
     assert!(!queries["abstract-b"].last_result.contains("Late-private"));
     drop(queries);
+
+    // A later shape revision must not compare equal to the generation of the
+    // first scoped refresh. Move the alias, then use only the new predicate.
+    let moved = MESSAGE
+        .replace("abstract-test://body", "abstract-test://content")
+        .replace("\"name\":\"body\"", "\"name\":\"content\"");
+    let shape_links = |sdna: &str| {
+        crate::perspectives::shacl_parser::parse_shacl_to_links(sdna, "PrivateMessage")
+            .unwrap()
+            .into_iter()
+            .map(|link| {
+                let mut link = LinkExpression::from(signer.sign(link));
+                link.status = Some(LinkStatus::Local);
+                link
+            })
+            .collect::<Vec<_>>()
+    };
+    p.apply_overlay_diff(
+        ALICE,
+        PerspectiveDiff {
+            additions: shape_links(&moved),
+            removals: original_shape,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    recheck_overlay_writes(&p).await;
+    let latest = vec![
+        signed(
+            &signer,
+            "abstract-test://record/latest",
+            "abstract-test://entryType",
+            "abstract-test://privateMessage",
+            LinkStatus::Local,
+        ),
+        signed(
+            &signer,
+            "abstract-test://record/latest",
+            "abstract-test://content",
+            "literal://string:Moved-private",
+            LinkStatus::Local,
+        ),
+    ];
+    p.apply_overlay_diff(ALICE, additions(latest), false)
+        .await
+        .unwrap();
+    recheck_overlay_writes(&p).await;
+    let scoped = p.scoped_view(Some(ALICE));
+    let generation = scoped.shapes_generation();
+    let direct = scoped
+        .model_query("TextContent", r#"{"includeUnverified":true}"#)
+        .await
+        .unwrap();
+    assert!(direct.contains("Moved-private"), "{direct}");
+    {
+        let queries = p.subscribed_queries.lock().await;
+        let abstract_read = queries["abstract-a"]
+            .model_query_params
+            .as_ref()
+            .unwrap()
+            .abstract_read;
+        assert_eq!(abstract_read, Some(generation));
+        assert!(queries["abstract-a"].last_result.contains("Moved-private"));
+        assert!(!queries["abstract-b"].last_result.contains("Moved-private"));
+    }
+
     for (id, connection) in [("abstract-a", "abstract-ca"), ("abstract-b", "abstract-cb")] {
         p.dispose_query_subscription(id, connection).await;
     }
@@ -529,7 +599,20 @@ async fn main_agent_overlay_writes_wake_none_scoped_subscriptions() {
 #[tokio::test]
 async fn rekey_moves_an_overlay_and_its_pending_subscription_changes() {
     const NEW: &str = "did:test:overlay-new-main";
+    const WATCH: &str = "SELECT ?source ?target WHERE { ?source <overlay-test://title> ?target }";
     let p = empty_perspective().await;
+    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+    let mut events = get_global_pubsub().await.subscribe_events();
+    p.scoped_view(Some(ALICE))
+        .subscribe_and_query(
+            &EvalStop::none(),
+            WATCH.into(),
+            "watch-rekey".into(),
+            "conn-rekey".into(),
+            Some(ALICE.into()),
+        )
+        .await
+        .unwrap();
     let signer = TestSigner::generate();
     let private = signed(
         &signer,
@@ -541,10 +624,21 @@ async fn rekey_moves_an_overlay_and_its_pending_subscription_changes() {
     p.apply_overlay_diff(ALICE, additions(vec![private]), false)
         .await
         .unwrap();
-    p.move_overlay_owner(ALICE, NEW).await.unwrap();
+    let revision = p.lock_overlay_revision().await;
+    p.move_overlay_owner_locked(ALICE, NEW).await.unwrap();
+    crate::perspectives::update_perspective_with(&p.uuid, |handle| {
+        handle.owners = Some(vec![NEW.to_string(), BOB.to_string()]);
+    })
+    .await
+    .unwrap();
+    drop(revision);
 
     assert!(!p.has_overlay(ALICE));
     assert!(p.has_overlay(NEW));
+    assert!(
+        p.ensure_overlay(ALICE).is_err(),
+        "the retired DID is rejected even before its handle owner changes"
+    );
     let pending = p.overlay_changed_predicates.lock().await;
     assert!(!pending.contains_key(ALICE));
     assert!(pending.contains_key(NEW));
@@ -557,6 +651,27 @@ async fn rekey_moves_an_overlay_and_its_pending_subscription_changes() {
     assert!(links
         .iter()
         .any(|link| link.data.target.contains("Before-rekey")));
+    recheck_overlay_writes(&p).await;
+    let queries = p.subscribed_queries.lock().await;
+    assert_eq!(queries["watch-rekey"].subscriber.as_deref(), Some(NEW));
+    assert!(queries["watch-rekey"].last_result.contains("Before-rekey"));
+    drop(queries);
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.topic == Topic::PerspectiveQuerySubscription
+                && event.payload["subscriptionId"] == "watch-rekey"
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("the new-owner live query event is delivered");
+    assert_eq!(delivered.audience, Audience::Dids(vec![NEW.to_string()]));
+    p.dispose_query_subscription("watch-rekey", "conn-rekey")
+        .await;
+    crate::perspectives::unregister_perspective(&p.uuid);
 }
 
 #[tokio::test]
@@ -700,6 +815,8 @@ async fn overlays_reopen_leave_with_their_owner_and_die_with_the_base() {
     .await
     .unwrap();
     assert!(reopened.has_overlay(ALICE));
+    assert!(!reopened.has_overlay(BOB));
+    assert!(reopened.ensure_overlay(BOB).is_err());
     assert!(!reopened.has_overlay(BOB));
     let records = crate::db_backend::db_backend()
         .get_perspective_overlays(&handle.uuid)

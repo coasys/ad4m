@@ -195,8 +195,9 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
         }
 
         let mut failed_owners = std::collections::HashSet::new();
+        let revision = instance.lock_overlay_revision().await;
         for old in moving {
-            if let Err(e) = instance.move_overlay_owner(&old, new).await {
+            if let Err(e) = instance.move_overlay_owner_locked(&old, new).await {
                 failed_owners.insert(old.clone());
                 failed.push(format!(
                     "the overlay of {old} on perspective {}: {e}",
@@ -219,6 +220,9 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
         if let Err(e) = moved {
             failed.push(format!("the owners of perspective {}: {e}", handle.uuid));
         }
+        // New-owner evaluation and delivery now see both the moved store and
+        // the new handle recipient list; neither can overtake the other.
+        drop(revision);
     }
 
     let db = db_backend();

@@ -7065,6 +7065,11 @@ impl PerspectiveInstance {
                 // triggers that arrived during the debounce window.
                 self.trigger_subscription_check
                     .swap(false, Ordering::AcqRel);
+                // A rekey cannot move the drained owner map before these
+                // evaluations, and an overlay writer cannot finalize one under
+                // the retired DID after that move. Base writes use their own
+                // change channel and remain free to schedule the next pass.
+                let _revision = self.overlay_revision_lock.lock().await;
                 let changed_preds = std::mem::replace(
                     &mut *self.changed_predicates.lock().await,
                     ChangedPredicates::NoneRecorded,

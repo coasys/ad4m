@@ -45,9 +45,13 @@ queries and writes. Split plan: spec items 3, 7, 8.
   typed event (`Topic::LinkAdded/LinkRemoved/LinkUpdated`, one event to all owners via
   `publish_to_owners`, the main agent if unowned) → commit to
   link language if `LinkStatus::Shared`. An explicit overlay write instead prepares signers,
-  writes only the independent owner store, publishes only to that owner and wakes only their
-  subscriptions; it never enters link-language commit. Use the correct sequence for the target;
-  a shared helper is planned.
+  revalidates owner access and the current store under `persist_lock`, writes only the independent
+  owner store, publishes only to that owner and wakes only their subscriptions; it never enters
+  link-language commit. `overlay_revision_lock` serializes that finalization, rekey's store/pending-change
+  and handle-owner moves, and a subscription pass's drain/evaluation/delivery. Abstract caches and their shape generations are
+  per owner and persist between scoped views; overlay shape writes invalidate them with `touches_shape`.
+  Successful owner moves reject any later creation under the retired DID. Use the correct sequence
+  for the target; a shared helper is planned.
   The persist step (`persist_link_diff`) writes the whole diff in one store transaction
   (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
