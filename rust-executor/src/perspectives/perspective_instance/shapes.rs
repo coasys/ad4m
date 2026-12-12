@@ -400,6 +400,16 @@ impl PerspectiveInstance {
         let mut unchanged = Vec::new();
         let mut written = Vec::new();
         let mut mutations = extra;
+        // A property node is `{namespace}{Class}.{property}`. `a://Thing`
+        // property `x.y` and `a://Thing.x` property `y` are the same node.
+        // Dropping one class must not delete links the classes being written
+        // still store on that node.
+        let mut retained_triples = BTreeSet::new();
+        for class in expected.keys() {
+            for link in self.own_shape_links(class)? {
+                retained_triples.insert(triple(&link.data));
+            }
+        }
         for target_class in drop_classes {
             if expected.contains_key(target_class) {
                 continue;
@@ -407,6 +417,7 @@ impl PerspectiveInstance {
             mutations.removals.extend(
                 self.own_shape_links(target_class)?
                     .into_iter()
+                    .filter(|l| !retained_triples.contains(&triple(&l.data)))
                     .map(Into::into),
             );
         }

@@ -1742,6 +1742,75 @@ async fn a_polymorphic_relation_registers_once_and_reads_back() {
     );
 }
 
+/// `a://Thing` property `x.y` and `a://Thing.x` property `y` share the node
+/// `a://Thing.x.y`. Dropping `Thing` must keep the links the class that
+/// stays still stores on that node.
+#[tokio::test]
+async fn dropping_a_class_keeps_a_shared_property_node() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    let thing: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing",
+        "properties": [
+            {"path": "a://kept", "name": "x.y", "max_count": 1},
+            {"path": "a://only", "name": "only", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let nested: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing.x",
+        "properties": [
+            {"path": "a://kept", "name": "y", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![thing, nested.clone()], &ctx)
+        .await
+        .unwrap();
+    // Each class writes its own link. The triples match, so the node holds two.
+    assert_eq!(
+        count(&perspective, "a://Thing.x.y", "sh://path", "a://kept"),
+        2
+    );
+    assert_eq!(
+        count(&perspective, "a://Thing.only", "sh://path", "a://only"),
+        1
+    );
+
+    perspective
+        .register_shapes_with(
+            vec![nested],
+            crate::types::LinkMutations::default(),
+            &["a://Thing".to_string()],
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        count(&perspective, "a://Thing.x.y", "sh://path", "a://kept"),
+        2,
+        "the shared property path was removed with the dropped class"
+    );
+    assert_eq!(
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "rdf://type",
+            "sh://PropertyShape"
+        ),
+        2
+    );
+    assert_eq!(
+        count(&perspective, "a://Thing.only", "sh://path", "a://only"),
+        0
+    );
+    assert_eq!(
+        count(&perspective, "a://Thing", "rdf://type", SUBJECT_CLASS),
+        0
+    );
+}
+
 /// A class in `bench{i}://` with 5 string properties, as an app's model
 /// registration builds it.
 fn bench_class(i: usize) -> SHACLShape {
