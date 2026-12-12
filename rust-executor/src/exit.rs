@@ -14,7 +14,6 @@
 //! whose cleanup a second signal or the 4 s deadline cuts short ends with 1: the stop was asked
 //! for, but nothing was cleaned up.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -139,7 +138,20 @@ pub fn stop_when_closed(
 /// The exclusive lock on a data folder: one executor per folder. Held until the process
 /// ends; the operating system frees it then, also after a crash.
 pub struct DataFolderLock {
-    _file: File,
+    /// The open lock file: the operating system frees the lock when it
+    /// closes, so the guard keeps it for its life. On Windows the handle
+    /// below already keeps it.
+    #[cfg(unix)]
+    _file: std::fs::File,
+    /// The held file's identity. On unix its metadata — compared against a
+    /// candidate's device and inode, never by opening the candidate: a FIFO
+    /// in the paths a caller checks cannot block (an open would wait for a
+    /// writer). On Windows the `same_file` handle — volume serial number and
+    /// file index.
+    #[cfg(unix)]
+    identity: std::fs::Metadata,
+    #[cfg(windows)]
+    file: same_file::Handle,
 }
 
 impl DataFolderLock {
@@ -158,7 +170,14 @@ impl DataFolderLock {
             .write(true)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(DataFolderLock { _file: file }),
+            Ok(()) => Ok(DataFolderLock {
+                #[cfg(unix)]
+                identity: file.metadata()?,
+                #[cfg(unix)]
+                _file: file,
+                #[cfg(windows)]
+                file: same_file::Handle::from_file(file)?,
+            }),
             Err(std::fs::TryLockError::WouldBlock) => Err(StartRefused::new(
                 ExitReason::DataFolderBusy,
                 format!(
@@ -171,6 +190,37 @@ impl DataFolderLock {
             .into()),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
+    }
+
+    /// Whether `path` names the file this guard holds — whatever its spelling.
+    /// Compared by file identity (device and inode on unix, volume serial
+    /// number and file index on Windows), from metadata only — the candidate
+    /// is never opened, so a FIFO in the paths a caller checks cannot block:
+    /// an open would wait for a writer that may never come. Another hard
+    /// link to the lock, a symlink standing at `path`, or a spelling a
+    /// case-insensitive volume folds onto the lock's real name all match.
+    /// A path that cannot be examined does not match.
+    pub fn holds_file(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(candidate) = std::fs::metadata(path) else {
+                return false;
+            };
+            return candidate.dev() == self.identity.dev()
+                && candidate.ino() == self.identity.ino();
+        }
+        #[cfg(windows)]
+        {
+            let Ok(candidate) = same_file::Handle::from_path(path) else {
+                return false;
+            };
+            return candidate == self.file;
+        }
+        #[cfg(not(any(unix, windows)))]
+        compile_error!(
+            "the held lock's file identity has a unix and a windows implementation only"
+        );
     }
 }
 
@@ -270,6 +320,30 @@ mod tests {
         );
         drop(first);
         DataFolderLock::take(folder.path()).expect("free again once the first lets go");
+    }
+
+    /// `holds_file` answers by file identity, not by spelling: another hard
+    /// link to the lock matches (as would a case-folded name on a
+    /// case-insensitive volume), an unrelated or missing file does not.
+    #[test]
+    fn the_lock_recognizes_its_file_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = DataFolderLock::take(dir.path()).unwrap();
+        let lock = dir.path().join(DataFolderLock::FILE_NAME);
+        assert!(held.holds_file(&lock));
+        let alias = dir.path().join("second-name");
+        std::fs::hard_link(&lock, &alias).unwrap();
+        assert!(held.holds_file(&alias), "another hard link to the lock");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link-to-lock");
+            std::os::unix::fs::symlink(&lock, &link).unwrap();
+            assert!(held.holds_file(&link), "a symlink standing at it");
+        }
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        assert!(!held.holds_file(&other));
+        assert!(!held.holds_file(&dir.path().join("missing")));
     }
 
     #[test]
