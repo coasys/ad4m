@@ -280,28 +280,71 @@ pub struct IndexClient {
     http: reqwest::Client,
 }
 
+/// A non-success index answer. `status` and the body's optional `code` stay
+/// machine-readable so a caller can add guidance for a known failure (e.g.
+/// signup on a registered email); `message` is the composed user-facing text.
+#[derive(Debug)]
+struct IndexError {
+    status: u16,
+    code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IndexError {}
+
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
+    let path = res.url().path().to_string();
     let text = res.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
-    let msg = body
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| text.chars().take(300).collect());
-    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-    Err(anyhow!(
-        "{what}: index answered {}{}: {msg}",
-        status.as_u16(),
-        if code.is_empty() {
-            String::new()
+    let code = body.get("code").and_then(Value::as_str).map(str::to_string);
+    let status_text = match &code {
+        Some(code) => format!("{} ({code})", status.as_u16()),
+        None => status.as_u16().to_string(),
+    };
+    let message = if let Some(msg) = body.get("error").and_then(Value::as_str) {
+        format!("{what}: index answered {status_text}: {msg}")
+    } else if !body.is_null() {
+        format!(
+            "{what}: index answered {status_text}: {}",
+            body.to_string().chars().take(300).collect::<String>()
+        )
+    } else {
+        // A non-JSON error body is usually a proxy's or an older index's HTML
+        // error page: report status and a hint, never the raw body.
+        let snippet: String = text
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        if status.as_u16() == 404 {
+            format!("{what}: the hosting index has no {path} (404) — is it an older version?")
+        } else if snippet.is_empty() {
+            format!("{what}: index answered {status_text} with an empty body — is it an older version or behind a proxy?")
+        } else if snippet.contains('<') {
+            format!("{what}: index answered {status_text} with an HTML error page — is it an older version or behind a proxy?")
         } else {
-            format!(" ({code})")
+            format!("{what}: index answered {status_text}: {snippet}")
         }
-    ))
+    };
+    Err(IndexError {
+        status: status.as_u16(),
+        code,
+        message,
+    }
+    .into())
 }
 
 fn validate_index_url(base: &str) -> Result<reqwest::Url> {
@@ -942,6 +985,93 @@ mod tests {
             .to_string();
         assert!(
             err.contains("401") && err.contains("Invalid credentials"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_json_error_prints_its_code() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(400)
+            .with_body(r#"{"error":"terms out of date","code":"terms_not_accepted"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("400")
+                && err.contains("terms out of date")
+                && err.contains("terms_not_accepted"),
+            "{err}"
+        );
+    }
+
+    /// A proxy's or an old index's HTML error page is summarized, never printed.
+    #[tokio::test]
+    async fn a_missing_endpoint_404_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body><h1>404 Not Found</h1></body></html>")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("404") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+        assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_non_json_error_body_is_never_printed_raw() {
+        for status in [502, 503] {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/hosts/login")
+                .with_status(status)
+                .with_header("content-type", "text/html")
+                .with_body("<html><body><h1>Bad Gateway</h1></body></html>")
+                .create_async()
+                .await;
+            let err = IndexClient::new(&server.url())
+                .unwrap()
+                .login("a@b.c", "x")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+        }
+        // A short plain-text body still surfaces — it is the useful part.
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(503)
+            .with_body("upstream unavailable")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("503") && err.contains("upstream unavailable"),
             "{err}"
         );
     }
