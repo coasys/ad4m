@@ -85,7 +85,39 @@ pub(crate) enum MountInstallWait {
 }
 
 struct InstallFlight {
+    id: u64,
     rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+}
+
+static NEXT_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_flight_id() -> u64 {
+    NEXT_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A test plants the next flight for one address in the moment a waiter
+/// has observed its result and has not yet dropped the flight it joined.
+#[cfg(test)]
+static BEFORE_FORGET: std::sync::Mutex<Option<(String, fn(&str))>> = std::sync::Mutex::new(None);
+
+/// Drop `address` only while it still names flight `id`. A waiter that
+/// finishes must not delete a newer flight another caller already started.
+fn forget_flight(address: &str, id: u64) {
+    #[cfg(test)]
+    {
+        let hook = BEFORE_FORGET.lock().unwrap().take();
+        if let Some((hook_address, hook)) = hook {
+            if hook_address == address {
+                hook(address);
+            } else {
+                *BEFORE_FORGET.lock().unwrap() = Some((hook_address, hook));
+            }
+        }
+    }
+    let mut installs = INSTALLS.lock().unwrap();
+    if installs.get(address).is_some_and(|flight| flight.id == id) {
+        installs.remove(address);
+    }
 }
 
 static INSTALLS: std::sync::LazyLock<
@@ -120,33 +152,34 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
-    let mut rx = {
+    let (flight_id, mut rx) = {
         let mut installs = INSTALLS.lock().unwrap();
         if let Some(flight) = installs.get(address) {
-            let rx = flight.rx.clone();
+            let joined = (flight.id, flight.rx.clone());
             drop(start);
-            rx
+            joined
         } else {
+            let id = next_flight_id();
             let (tx, rx) = tokio::sync::watch::channel(None);
             tokio::spawn(async move {
                 let _ = tx.send(Some(start().await));
             });
-            installs.insert(address.to_string(), InstallFlight { rx: rx.clone() });
-            rx
+            installs.insert(address.to_string(), InstallFlight { id, rx: rx.clone() });
+            (id, rx)
         }
     };
     let sleep = tokio::time::sleep(budget);
     tokio::pin!(sleep);
     loop {
         if let Some(result) = rx.borrow().clone() {
-            INSTALLS.lock().unwrap().remove(address);
+            forget_flight(address, flight_id);
             return result.map_err(MountInstallWait::Failed);
         }
         tokio::select! {
             _ = rx.changed() => {}
             _ = &mut sleep => {
                 if let Some(result) = rx.borrow().clone() {
-                    INSTALLS.lock().unwrap().remove(address);
+                    forget_flight(address, flight_id);
                     return result.map_err(MountInstallWait::Failed);
                 }
                 return Err(MountInstallWait::StillLoading);
@@ -616,5 +649,51 @@ mod tests {
         .await;
         assert!(retried.is_ok(), "{retried:?}");
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    static PLANTED_FLIGHT: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
+    /// Runs while a waiter has observed its result and has not yet dropped
+    /// the flight it joined. Stores a different flight at the same address.
+    fn plant_newer_flight(address: &str) {
+        let id = next_flight_id();
+        let (_tx, rx) = tokio::sync::watch::channel(None::<Result<(), String>>);
+        INSTALLS
+            .lock()
+            .unwrap()
+            .insert(address.to_string(), InstallFlight { id, rx });
+        *PLANTED_FLIGHT.lock().unwrap() = Some((address.to_string(), id));
+    }
+
+    /// A waiter must drop only the flight it joined. A newer flight stored
+    /// for the same address while that waiter finishes stays in the map.
+    #[tokio::test]
+    async fn a_finished_waiter_does_not_drop_a_newer_flight() {
+        let address = format!("install-flight-{}", uuid::Uuid::new_v4());
+        *BEFORE_FORGET.lock().unwrap() = Some((address.clone(), plant_newer_flight));
+        let failed = super::join_language_install(&address, Duration::from_secs(1), || async {
+            Err("gone".into())
+        })
+        .await;
+        *BEFORE_FORGET.lock().unwrap() = None;
+        assert!(
+            matches!(failed, Err(super::MountInstallWait::Failed(ref message)) if message == "gone"),
+            "{failed:?}"
+        );
+        let planted = PLANTED_FLIGHT.lock().unwrap().clone();
+        let still = INSTALLS
+            .lock()
+            .unwrap()
+            .get(&address)
+            .map(|flight| flight.id);
+        INSTALLS.lock().unwrap().remove(&address);
+        *PLANTED_FLIGHT.lock().unwrap() = None;
+        let (planted_address, planted_id) = planted.expect("the hook did not run");
+        assert_eq!(planted_address, address);
+        assert_eq!(
+            still,
+            Some(planted_id),
+            "the waiter removed the flight planted while it was finishing"
+        );
     }
 }
