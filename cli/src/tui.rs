@@ -1,14 +1,20 @@
 //! Admin and debug screens for `ad4m tui`.
 //!
-//! Three screens, in this order: executor status, the list of perspectives
-//! and neighbourhoods, and the links of one perspective. Keys `1`, `2`, and
-//! `3` open those screens. Tab moves to the next screen. The open screen
-//! loads again every two seconds. A slow load does not block `q` or Ctrl-C.
-//! The links screen shows at most 200 links.
+//! Five screens, in this order: node status, Unyt, perspectives (metadata
+//! only), the raw links of one perspective, and settings. Keys `1`..`5` open
+//! them, Tab moves to the next, `?` shows every key. The open screen loads
+//! again on its own interval. A slow load or a running write never blocks
+//! `q` or Ctrl-C: loads are polled in input slices, writes run as spawned
+//! tasks (see [`admin`]). The links screen shows at most 200 links.
+
+pub(crate) mod admin;
+#[cfg(test)]
+mod snapshots;
 
 use std::future::Future;
 use std::io::{self, Stdout};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ad4m_client::connect::normalize_base_url;
@@ -26,10 +32,11 @@ use crossterm::{
 };
 use ratatui::{
     backend::CrosstermBackend,
+    layout::Rect,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
 
@@ -37,28 +44,48 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// How often the input loop looks for a key while a refresh is in flight.
 const INPUT_SLICE: Duration = Duration::from_millis(50);
 const LINK_LIMIT: i64 = 200;
+/// The index and settings change rarely; do not poll them every two seconds.
+const SLOW_REFRESH: Duration = Duration::from_secs(15);
+
+use admin::{
+    Action, ActionResult, CliSettings, Confirm, ExecutorSettings, Form, FormKind, ModalOutcome,
+    Mode, NoRenderer, PerspectiveRenderer, SettingRow, UnytView,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Status,
+    Unyt,
     Perspectives,
     Links,
+    Settings,
 }
 
 impl Screen {
     fn next(self) -> Self {
         match self {
-            Screen::Status => Screen::Perspectives,
+            Screen::Status => Screen::Unyt,
+            Screen::Unyt => Screen::Perspectives,
             Screen::Perspectives => Screen::Links,
-            Screen::Links => Screen::Status,
+            Screen::Links => Screen::Settings,
+            Screen::Settings => Screen::Status,
+        }
+    }
+
+    fn interval(self) -> Duration {
+        match self {
+            Screen::Unyt | Screen::Settings => SLOW_REFRESH,
+            _ => REFRESH,
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            Screen::Status => "Executor status",
-            Screen::Perspectives => "Perspectives and neighbourhoods",
-            Screen::Links => "Links",
+            Screen::Status => "Node status",
+            Screen::Unyt => "Unyt",
+            Screen::Perspectives => "Perspectives (metadata)",
+            Screen::Links => "Links (raw debug)",
+            Screen::Settings => "Settings",
         }
     }
 }
@@ -79,6 +106,18 @@ struct Model {
     /// Bumped when the user asks for a new load. An in-flight result from an
     /// older generation is dropped, so `r` and a screen change are not overwritten.
     refresh_gen: u64,
+    /// Round trip of the last good status load, for the health row.
+    latency_ms: Option<u128>,
+    unyt: Option<UnytView>,
+    executor_settings: Option<ExecutorSettings>,
+    cli: CliSettings,
+    setting_selected: usize,
+    mode: Mode,
+    /// Result of the last write, shown in the status bar.
+    notice: Option<String>,
+    /// The write in flight, if any. One at a time.
+    busy: Option<&'static str>,
+    renderer: Box<dyn PerspectiveRenderer>,
 }
 
 impl Model {
@@ -97,13 +136,36 @@ impl Model {
             error: None,
             loaded_at: None,
             refresh_gen: 0,
+            latency_ms: None,
+            unyt: None,
+            executor_settings: None,
+            cli: CliSettings {
+                executor_url: display_executor_url(&executor_url),
+                ..CliSettings::default()
+            },
+            setting_selected: 0,
+            mode: Mode::Normal,
+            notice: None,
+            busy: None,
+            renderer: Box::new(NoRenderer),
         }
+    }
+
+    fn setting_rows(&self) -> Vec<SettingRow> {
+        admin::setting_rows(&self.cli, self.executor_settings.as_ref())
+    }
+
+    fn selected_perspective(&self) -> Option<&PerspectiveHandle> {
+        let visible = self.visible();
+        visible
+            .get(self.selected)
+            .map(|index| &self.perspectives[*index])
     }
 
     fn stale(&self) -> bool {
         match self.loaded_at {
             None => true,
-            Some(at) => at.elapsed() >= REFRESH,
+            Some(at) => at.elapsed() >= self.screen.interval(),
         }
     }
 
@@ -137,6 +199,10 @@ impl Model {
             self.link_selected = 0;
         } else if self.link_selected >= self.links.len() {
             self.link_selected = self.links.len() - 1;
+        }
+        let rows = self.setting_rows().len();
+        if self.setting_selected >= rows {
+            self.setting_selected = rows.saturating_sub(1);
         }
     }
 }
@@ -173,6 +239,27 @@ pub(crate) fn status_lines(
         }
         None => lines.push("Runtime info: <not loaded>".to_string()),
     }
+    lines
+}
+
+/// The status rows plus health, uptime, and network. The executor reports
+/// no uptime and no network summary, so those rows say so instead of guessing.
+fn node_lines(model: &Model) -> Vec<String> {
+    let mut lines = status_lines(
+        &model.executor_url,
+        model.agent.as_ref(),
+        model.runtime.as_ref(),
+    );
+    let health = match (&model.error, model.latency_ms, &model.agent) {
+        (Some(error), _, _) => format!("failing: {error}"),
+        (None, Some(ms), Some(_)) => format!("ok (agent and runtime answered in {ms} ms)"),
+        _ => "checking…".to_string(),
+    };
+    lines.push(format!("Health: {health}"));
+    lines.push("Uptime: unavailable (the executor does not report it)".to_string());
+    lines.push(
+        "Network: unavailable as a summary (raw: `ad4m runtime network-metrics`)".to_string(),
+    );
     lines
 }
 
@@ -239,8 +326,13 @@ fn invalidate(model: &mut Model) {
 }
 
 pub(crate) fn key_quits(key: &KeyEvent) -> bool {
+    key_quits_while(key, false)
+}
+
+/// While a form takes text, only Ctrl-C quits: `q` is a letter there.
+pub(crate) fn key_quits_while(key: &KeyEvent, typing: bool) -> bool {
     match key.code {
-        KeyCode::Char('q') => true,
+        KeyCode::Char('q') => !typing,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
         _ => false,
     }
@@ -261,6 +353,9 @@ struct RefreshOutcome {
     wrote_runtime: bool,
     perspectives: Option<Vec<PerspectiveHandle>>,
     links: Option<Vec<LinkExpression>>,
+    latency_ms: Option<u128>,
+    unyt: Option<UnytView>,
+    executor_settings: Option<ExecutorSettings>,
 }
 
 impl RefreshOutcome {
@@ -274,6 +369,9 @@ impl RefreshOutcome {
             wrote_runtime: false,
             perspectives: None,
             links: None,
+            latency_ms: None,
+            unyt: None,
+            executor_settings: None,
         }
     }
 }
@@ -293,6 +391,15 @@ fn apply_outcome(model: &mut Model, outcome: RefreshOutcome) {
     }
     if let Some(links) = outcome.links {
         model.links = links;
+    }
+    if outcome.latency_ms.is_some() {
+        model.latency_ms = outcome.latency_ms;
+    }
+    if let Some(unyt) = outcome.unyt {
+        model.unyt = Some(unyt);
+    }
+    if let Some(settings) = outcome.executor_settings {
+        model.executor_settings = Some(settings);
     }
     model.error = outcome.error;
     model.loaded_at = Some(Instant::now());
@@ -320,13 +427,25 @@ async fn fetch(client: &Ad4mClient, request: RefreshRequest) -> RefreshOutcome {
             },
         },
         Screen::Links => fetch_links(client, open_uuid, gen).await,
+        Screen::Unyt => RefreshOutcome {
+            gen,
+            unyt: Some(admin::fetch_unyt(client).await),
+            ..RefreshOutcome::blank()
+        },
+        Screen::Settings => RefreshOutcome {
+            gen,
+            executor_settings: Some(admin::fetch_settings(client).await),
+            ..RefreshOutcome::blank()
+        },
     }
 }
 
 async fn fetch_status(client: &Ad4mClient, gen: u64) -> RefreshOutcome {
     // Both calls run together. A failed agent status still drops the runtime
     // value, matching the old `agent?` short-circuit: the previous rows stay.
+    let started = Instant::now();
     let (agent, runtime) = tokio::join!(client.agent.status(), client.runtime.info());
+    let latency_ms = Some(started.elapsed().as_millis());
     match agent {
         Err(error) => RefreshOutcome {
             gen,
@@ -347,6 +466,7 @@ async fn fetch_status(client: &Ad4mClient, gen: u64) -> RefreshOutcome {
                 wrote_agent: true,
                 runtime: Some(runtime),
                 wrote_runtime: true,
+                latency_ms,
                 ..RefreshOutcome::blank()
             },
         },
@@ -393,24 +513,28 @@ type BoxedRefresh<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>
 /// `biased` polls the sleep first. When the slice has elapsed it does not poll
 /// the refresh, so that future can go back into `inflight` unharmed. A quit
 /// drops it. The key source runs only after the slice, never behind the RPC.
-async fn refresh_or_quit<F, K>(inflight: &mut Option<F>, mut next_key: K) -> Result<DriveEvent>
+async fn refresh_or_quit<F, K>(
+    inflight: &mut Option<F>,
+    typing: bool,
+    mut next_key: K,
+) -> Result<DriveEvent>
 where
     F: Future<Output = RefreshOutcome> + Unpin,
     K: FnMut() -> io::Result<Option<KeyEvent>>,
 {
     let Some(mut pending) = inflight.take() else {
         tokio::time::sleep(INPUT_SLICE).await;
-        return drive_key(next_key()?);
+        return drive_key(next_key()?, typing);
     };
 
     tokio::select! {
         biased;
         _ = tokio::time::sleep(INPUT_SLICE) => {
             match next_key()? {
-                Some(key) if key_quits(&key) => Ok(DriveEvent::Quit),
+                Some(key) if key_quits_while(&key, typing) => Ok(DriveEvent::Quit),
                 other => {
                     *inflight = Some(pending);
-                    drive_key(other)
+                    drive_key(other, typing)
                 }
             }
         }
@@ -418,9 +542,9 @@ where
     }
 }
 
-fn drive_key(key: Option<KeyEvent>) -> Result<DriveEvent> {
+fn drive_key(key: Option<KeyEvent>, typing: bool) -> Result<DriveEvent> {
     Ok(match key {
-        Some(key) if key_quits(&key) => DriveEvent::Quit,
+        Some(key) if key_quits_while(&key, typing) => DriveEvent::Quit,
         Some(key) => DriveEvent::Key(key),
         None => DriveEvent::Tick,
     })
@@ -650,37 +774,98 @@ impl Drop for TerminalSession {
     }
 }
 
-pub async fn run(client: Ad4mClient, executor_url: String) -> Result<()> {
+pub async fn run(client: Ad4mClient, executor_url: String, cli: CliSettings) -> Result<()> {
     let mut session = TerminalSession::enter()?;
-    let mut model = Model::new(executor_url);
-    let outcome = drive(&client, &mut session, &mut model).await;
+    let mut model = Model::new(executor_url.clone());
+    model.cli = cli;
+    let client = Arc::new(client);
+    let outcome = drive(client, executor_url, &mut session, &mut model).await;
     session.restore()?;
     outcome
 }
 
 async fn drive(
-    client: &Ad4mClient,
+    client: Arc<Ad4mClient>,
+    executor_url: String,
     session: &mut TerminalSession,
     model: &mut Model,
 ) -> Result<()> {
+    let (results_tx, mut results) = tokio::sync::mpsc::unbounded_channel::<ActionResult>();
     let mut inflight: Option<BoxedRefresh<'_>> = None;
     loop {
         if should_start_refresh(model, inflight.is_some()) {
             let request = model.refresh_request();
-            inflight = Some(Box::pin(fetch(client, request)));
+            inflight = Some(Box::pin(fetch(&client, request)));
         }
-        session
+        let terminal = session
             .terminal
             .as_mut()
-            .context("tui terminal is not open")?
-            .draw(|frame| draw(frame, model))?;
-        match refresh_or_quit(&mut inflight, poll_key).await? {
+            .context("tui terminal is not open")?;
+        terminal.draw(|frame| draw(frame, model))?;
+        let typing = model.mode.typing();
+        match refresh_or_quit(&mut inflight, typing, poll_key).await? {
             DriveEvent::Quit => return Ok(()),
             DriveEvent::Refresh(outcome) => apply_outcome(model, *outcome),
-            DriveEvent::Key(key) => handle_key(model, &key),
+            DriveEvent::Key(key) => {
+                if let Some(action) = handle_key(model, &key) {
+                    start_action(model, &client, &executor_url, &results_tx, action);
+                }
+            }
             DriveEvent::Tick => {}
         }
+        if let Ok(result) = results.try_recv() {
+            // The index flow logs progress on stderr; repaint over it.
+            terminal.clear()?;
+            if let Some(action) = apply_action_result(model, result) {
+                start_action(model, &client, &executor_url, &results_tx, action);
+            }
+        }
     }
+}
+
+fn start_action(
+    model: &mut Model,
+    client: &Arc<Ad4mClient>,
+    executor_url: &str,
+    results: &tokio::sync::mpsc::UnboundedSender<ActionResult>,
+    action: Action,
+) {
+    if let Some(busy) = model.busy {
+        model.error = Some(format!("still {busy}; wait for it to finish"));
+        return;
+    }
+    model.busy = Some(action.label());
+    model.notice = None;
+    let (client, url, results) = (client.clone(), executor_url.to_string(), results.clone());
+    tokio::spawn(async move {
+        let _ = results.send(admin::run_action(client, url, action).await);
+    });
+}
+
+/// Show a write's result. Returns a follow-up write, if any (none today:
+/// the terms step asks the user first).
+fn apply_action_result(model: &mut Model, result: ActionResult) -> Option<Action> {
+    model.busy = None;
+    match result {
+        ActionResult::Done(message) => {
+            model.error = None;
+            model.notice = Some(message);
+            invalidate(model);
+        }
+        ActionResult::Failed(error) => model.error = Some(error),
+        ActionResult::Terms {
+            email,
+            password,
+            terms,
+        } => {
+            model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
+                email,
+                password,
+                terms,
+            }));
+        }
+    }
+    None
 }
 
 fn select_screen(model: &mut Model, screen: Screen) {
@@ -690,27 +875,91 @@ fn select_screen(model: &mut Model, screen: Screen) {
     }
 }
 
-fn handle_key(model: &mut Model, key: &KeyEvent) {
-    match key.code {
-        KeyCode::Char('1') => select_screen(model, Screen::Status),
-        KeyCode::Char('2') => select_screen(model, Screen::Perspectives),
-        KeyCode::Char('3') => select_screen(model, Screen::Links),
-        KeyCode::Tab => {
+/// Apply a key. Returns a write to start, if the key asked for one.
+fn handle_key(model: &mut Model, key: &KeyEvent) -> Option<Action> {
+    if !matches!(model.mode, Mode::Normal) {
+        return match admin::modal_key(&mut model.mode, key) {
+            ModalOutcome::Stay => None,
+            ModalOutcome::Close => {
+                model.mode = Mode::Normal;
+                None
+            }
+            ModalOutcome::Error(error) => {
+                model.error = Some(error);
+                None
+            }
+            ModalOutcome::Run(action) => {
+                model.mode = Mode::Normal;
+                Some(action)
+            }
+        };
+    }
+    let form = |kind| Mode::Form(Form::new(kind));
+    match (model.screen, key.code) {
+        (_, KeyCode::Char('1')) => select_screen(model, Screen::Status),
+        (_, KeyCode::Char('2')) => select_screen(model, Screen::Unyt),
+        (_, KeyCode::Char('3')) => select_screen(model, Screen::Perspectives),
+        (_, KeyCode::Char('4')) => select_screen(model, Screen::Links),
+        (_, KeyCode::Char('5')) => select_screen(model, Screen::Settings),
+        (_, KeyCode::Tab) => {
             let next = model.screen.next();
             select_screen(model, next);
         }
-        KeyCode::Char('r') => invalidate(model),
-        KeyCode::Char('n') if model.screen == Screen::Perspectives => {
+        (_, KeyCode::Char('?')) => model.mode = Mode::Help,
+        (_, KeyCode::Char('r')) => invalidate(model),
+        (Screen::Perspectives, KeyCode::Char('n')) => {
             model.neighbourhoods_only = !model.neighbourhoods_only;
             model.selected = 0;
             model.clamp_selection();
         }
-        KeyCode::Up | KeyCode::Char('k') => move_selection(model, -1),
-        KeyCode::Down | KeyCode::Char('j') => move_selection(model, 1),
-        KeyCode::Enter if model.screen == Screen::Perspectives => open_selected(model),
-        KeyCode::Esc if model.screen == Screen::Links => model.screen = Screen::Perspectives,
+        (Screen::Perspectives, KeyCode::Enter) => open_selected(model),
+        (Screen::Perspectives, KeyCode::Char('D')) => {
+            if let Some(p) = model.selected_perspective() {
+                let uuid = p.uuid.clone();
+                model.mode = Mode::Confirm(Confirm::new(Action::RemovePerspective { uuid }));
+            }
+        }
+        (Screen::Links, KeyCode::Esc) => model.screen = Screen::Perspectives,
+        (Screen::Unyt, KeyCode::Char('s')) => model.mode = form(FormKind::UnytSignup),
+        (Screen::Unyt, KeyCode::Char('l')) => model.mode = form(FormKind::UnytLogin),
+        (Screen::Unyt, KeyCode::Char('v')) => model.mode = form(FormKind::UnytVerify),
+        (Screen::Unyt, KeyCode::Char('e')) => return Some(Action::UnytResend),
+        (Screen::Unyt, KeyCode::Char('j')) => {
+            model.mode = Mode::Confirm(Confirm::new(Action::UnytJoin { replace: false }))
+        }
+        (Screen::Unyt, KeyCode::Char('J')) => {
+            model.mode = Mode::Confirm(Confirm::new(Action::UnytJoin { replace: true }))
+        }
+        (Screen::Unyt, KeyCode::Char('R')) => {
+            model.mode = Mode::Confirm(Confirm::new(Action::UnytReset))
+        }
+        (Screen::Settings, KeyCode::Char('a')) => {
+            let rows = model.setting_rows();
+            let kind = rows.get(model.setting_selected).and_then(SettingRow::kind);
+            match kind {
+                Some(kind) => model.mode = form(FormKind::AddSetting(kind)),
+                None => {
+                    model.error = Some("select an executor list to add to".to_string());
+                }
+            }
+        }
+        (Screen::Settings, KeyCode::Char('d')) => {
+            let rows = model.setting_rows();
+            match rows.get(model.setting_selected) {
+                Some(SettingRow::ListEntry { kind, value }) => {
+                    model.mode = Mode::Confirm(Confirm::new(Action::RemoveSetting {
+                        kind: *kind,
+                        value: value.clone(),
+                    }));
+                }
+                _ => model.error = Some("select a list entry to remove".to_string()),
+            }
+        }
+        (_, KeyCode::Up | KeyCode::Char('k')) => move_selection(model, -1),
+        (_, KeyCode::Down | KeyCode::Char('j')) => move_selection(model, 1),
         _ => {}
     }
+    None
 }
 
 fn move_selection(model: &mut Model, delta: isize) {
@@ -722,7 +971,11 @@ fn move_selection(model: &mut Model, delta: isize) {
         Screen::Links => {
             model.link_selected = step(model.link_selected, model.links.len(), delta);
         }
-        Screen::Status => {}
+        Screen::Settings => {
+            let len = model.setting_rows().len();
+            model.setting_selected = step(model.setting_selected, len, delta);
+        }
+        Screen::Status | Screen::Unyt => {}
     }
 }
 
@@ -752,6 +1005,36 @@ fn open_selected(model: &mut Model) {
     invalidate(model);
 }
 
+/// The one-line key hint for the open screen. `?` lists them all.
+fn key_hint(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Status => "1-5/tab screens  r refresh  ? help  q quit",
+        Screen::Unyt => {
+            "s signup  l login  v verify  e resend  j join  J replace  R reset  ? help  q quit"
+        }
+        Screen::Perspectives => {
+            "j/k move  enter links  n neighbourhoods  D remove  r refresh  ? help  q quit"
+        }
+        Screen::Links => "j/k move  esc back  r refresh  ? help  q quit",
+        Screen::Settings => "j/k move  a add  d remove  r refresh  ? help  q quit",
+    }
+}
+
+fn status_bar(model: &Model) -> (String, Style) {
+    if let Some(error) = &model.error {
+        (error.clone(), Style::default().fg(Color::Red))
+    } else if let Some(busy) = model.busy {
+        (
+            format!("Working: {busy}…"),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if let Some(notice) = &model.notice {
+        (notice.clone(), Style::default().fg(Color::Green))
+    } else {
+        (String::new(), Style::default())
+    }
+}
+
 fn draw(frame: &mut Frame, model: &Model) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -771,43 +1054,106 @@ fn draw(frame: &mut Frame, model: &Model) {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     )]))
-    .block(Block::default().borders(Borders::ALL).title("ad4m tui"));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(tabs_title(model.screen)),
+    );
     frame.render_widget(title, chunks[0]);
 
     match model.screen {
-        Screen::Status => draw_status(frame, model, chunks[1]),
+        Screen::Status => draw_lines(frame, node_lines(model), chunks[1]),
+        Screen::Unyt => draw_lines(frame, admin::unyt_lines(model.unyt.as_ref()), chunks[1]),
         Screen::Perspectives => draw_perspectives(frame, model, chunks[1]),
         Screen::Links => draw_links(frame, model, chunks[1]),
+        Screen::Settings => draw_settings(frame, model, chunks[1]),
     }
 
-    let error = model.error.clone().unwrap_or_default();
-    let error_line = Paragraph::new(error).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Error")
-            .style(Style::default().fg(Color::Red)),
-    );
-    frame.render_widget(error_line, chunks[2]);
+    let (text, style) = status_bar(model);
+    let status = Paragraph::new(text)
+        .style(style)
+        .block(Block::default().borders(Borders::ALL).title("Status"));
+    frame.render_widget(status, chunks[2]);
 
-    let help = Paragraph::new(
-        "1 status  2 perspectives  3 links  tab next  j/k move  enter open  n neighbourhoods  r refresh  q quit",
-    )
-    .block(Block::default().borders(Borders::ALL).title("Keys"));
+    let help = Paragraph::new(key_hint(model.screen))
+        .block(Block::default().borders(Borders::ALL).title("Keys"));
     frame.render_widget(help, chunks[3]);
+
+    draw_modal(frame, model);
 }
 
-fn draw_status(frame: &mut Frame, model: &Model, area: ratatui::layout::Rect) {
-    let lines = status_lines(
-        &model.executor_url,
-        model.agent.as_ref(),
-        model.runtime.as_ref(),
-    );
+fn tabs_title(screen: Screen) -> String {
+    let tabs = [
+        (Screen::Status, "1 Node"),
+        (Screen::Unyt, "2 Unyt"),
+        (Screen::Perspectives, "3 Perspectives"),
+        (Screen::Links, "4 Links"),
+        (Screen::Settings, "5 Settings"),
+    ];
+    let parts: Vec<String> = tabs
+        .iter()
+        .map(|(s, name)| {
+            if *s == screen {
+                format!("[{name}]")
+            } else {
+                name.to_string()
+            }
+        })
+        .collect();
+    format!("ad4m tui  {}", parts.join(" "))
+}
+
+fn draw_lines(frame: &mut Frame, lines: Vec<String>, area: Rect) {
     let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
     let paragraph = Paragraph::new(text).block(Block::default().borders(Borders::ALL));
     frame.render_widget(paragraph, area);
 }
 
-fn draw_perspectives(frame: &mut Frame, model: &Model, area: ratatui::layout::Rect) {
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn draw_modal(frame: &mut Frame, model: &Model) {
+    let (title, lines, color): (String, Vec<String>, Color) = match &model.mode {
+        Mode::Normal => return,
+        Mode::Help => (
+            "Keys (Esc closes)".to_string(),
+            admin::HELP.iter().map(|l| l.to_string()).collect(),
+            Color::Cyan,
+        ),
+        Mode::Form(form) => (form.title.clone(), form.lines(), Color::Cyan),
+        Mode::Confirm(confirm) => {
+            let mut lines = confirm.body.clone();
+            lines.push(String::new());
+            lines.push("y yes   n/Esc no".to_string());
+            (confirm.title.clone(), lines, Color::Yellow)
+        }
+    };
+    let height = lines.len() as u16 + 2;
+    let area = centered(frame.size(), 76, height);
+    frame.render_widget(Clear, area);
+    let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(color)),
+    );
+    frame.render_widget(paragraph, area);
+}
+
+fn draw_perspectives(frame: &mut Frame, model: &Model, area: Rect) {
+    let halves = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
     let visible = model.visible();
     let (total, neighbourhoods) = (
         model.perspectives.len(),
@@ -826,21 +1172,47 @@ fn draw_perspectives(frame: &mut Frame, model: &Model, area: ratatui::layout::Re
         .block(Block::default().borders(Borders::ALL).title(format!(
             "{total} perspectives, {neighbourhoods} neighbourhoods, {filter}"
         )))
-        .highlight_style(
-            Style::default()
-                .bg(Color::Cyan)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        )
+        .highlight_style(highlight())
         .highlight_symbol("> ");
     let mut state = ListState::default();
     if !visible.is_empty() {
         state.select(Some(model.selected));
     }
+    frame.render_stateful_widget(list, halves[0], &mut state);
+
+    let detail = match model.selected_perspective() {
+        Some(p) => admin::perspective_detail(p, model.renderer.as_ref()),
+        None => vec!["No perspective selected.".to_string()],
+    };
+    let text: Vec<Line> = detail.into_iter().map(Line::from).collect();
+    let paragraph = Paragraph::new(text)
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL).title("Metadata"));
+    frame.render_widget(paragraph, halves[1]);
+}
+
+fn highlight() -> Style {
+    Style::default()
+        .bg(Color::Cyan)
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn draw_settings(frame: &mut Frame, model: &Model, area: Rect) {
+    let rows = model.setting_rows();
+    let items: Vec<ListItem> = rows.iter().map(|r| ListItem::new(r.label())).collect();
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL))
+        .highlight_style(highlight())
+        .highlight_symbol("> ");
+    let mut state = ListState::default();
+    if !rows.is_empty() {
+        state.select(Some(model.setting_selected));
+    }
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn draw_links(frame: &mut Frame, model: &Model, area: ratatui::layout::Rect) {
+fn draw_links(frame: &mut Frame, model: &Model, area: Rect) {
     let title = links_title(model.open_uuid.as_deref(), model.links.len());
     let items: Vec<ListItem> = if model.open_uuid.is_none() {
         vec![ListItem::new(
@@ -857,12 +1229,7 @@ fn draw_links(frame: &mut Frame, model: &Model, area: ratatui::layout::Rect) {
     };
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
-        .highlight_style(
-            Style::default()
-                .bg(Color::Cyan)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        )
+        .highlight_style(highlight())
         .highlight_symbol("> ");
     let mut state = ListState::default();
     if model.open_uuid.is_some() && !model.links.is_empty() {
@@ -952,7 +1319,42 @@ mod tests {
             assert!(!shown.contains("secret"), "{shown}");
             assert!(!shown.contains("token="), "{shown}");
         }
-        assert!(header.starts_with("Executor status  "));
+        assert!(header.starts_with("Node status  "));
+    }
+
+    #[test]
+    fn destructive_keys_open_a_confirmation_first() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Unyt;
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(handle_key(&mut model, &key('R')).is_none());
+        assert!(matches!(model.mode, Mode::Confirm(_)));
+        assert!(handle_key(&mut model, &key('n')).is_none());
+        assert!(matches!(model.mode, Mode::Normal));
+        handle_key(&mut model, &key('R'));
+        assert!(matches!(
+            handle_key(&mut model, &key('y')),
+            Some(Action::UnytReset)
+        ));
+        assert!(matches!(model.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn q_is_a_letter_in_a_form_and_ctrl_c_still_quits() {
+        let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!key_quits_while(&q, true));
+        assert!(key_quits_while(&ctrl_c, true));
+        assert!(key_quits(&q));
+    }
+
+    #[test]
+    fn a_failed_write_shows_inline_and_frees_the_slot() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.busy = Some("joining HoloFuel");
+        apply_action_result(&mut model, ActionResult::Failed("not loopback".to_string()));
+        assert!(model.busy.is_none());
+        assert_eq!(model.error.as_deref(), Some("not loopback"));
     }
 
     #[test]
@@ -1095,7 +1497,7 @@ mod tests {
             let (tx, mut inflight) = pending_refresh();
             let event = tokio::time::timeout(
                 Duration::from_millis(500),
-                refresh_or_quit(&mut inflight, move || Ok(Some(key))),
+                refresh_or_quit(&mut inflight, false, move || Ok(Some(key))),
             )
             .await
             .expect("quit waited on the refresh")
@@ -1115,7 +1517,7 @@ mod tests {
             let (tx, mut inflight) = pending_refresh();
             let event = tokio::time::timeout(
                 Duration::from_millis(500),
-                refresh_or_quit(&mut inflight, move || Ok(Some(key))),
+                refresh_or_quit(&mut inflight, false, move || Ok(Some(key))),
             )
             .await
             .expect("input waited on the refresh")

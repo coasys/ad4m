@@ -181,7 +181,7 @@ fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 /// Remove the session only if it is still the one whose host was deleted: a `login`
 /// that saved another account meanwhile keeps its session.
-fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
+pub(crate) fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
     if load_session(path).ok().as_ref() == Some(deleted) {
         let _ = std::fs::remove_file(path);
     }
@@ -424,7 +424,7 @@ fn proof_path(session_file: &Path, session: &HostSession, key: &str) -> PathBuf 
     session_file.with_file_name(format!("{name}.proof-{key_hex}.json"))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct BetaTerms {
     pub version: String,
     pub text: String,
