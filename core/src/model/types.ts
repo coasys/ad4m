@@ -401,15 +401,6 @@ export type Query = {
   order?: Order;
   offset?: number;
   limit?: number;
-  /**
-   * Keyset cursor: `""` for the first page, then the previous result's
-   * `nextCursor`. Needs the timestamp order (no `order`, or one of
-   * `timestamp` / `createdAt` / `updatedAt`, either direction), a `limit`, and
-   * no non-zero `offset`; the executor refuses it on any other query. Unlike
-   * `offset`, a row added before the cursor does not shift the next page.
-   * The subscribe RPC rejects a cursor, so `Ad4mModel.query` and `queryOf` drop it before sending.
-   */
-  after?: string;
   /** Ask for `totalCount`. Without it the result has none and the executor runs no COUNT query. */
   count?: boolean;
   /**
@@ -508,8 +499,7 @@ export type LinksMap = Record<string, LinkRow[]>;
 /**
  * Sub-query options for a specific relation inside an `IncludeMap`.
  *
- * Equivalent to `Query` without top-level scoping (`parent`), `count` or a
- * cursor (`after`), since the result set is already constrained to the linked
+ * Equivalent to `Query` without top-level scoping (`parent`) or `count`, since the result set is already constrained to the linked
  * relation. Page a relation with `limit`/`offset`.
  *
  * @example
@@ -517,7 +507,7 @@ export type LinksMap = Record<string, LinkRow[]>;
  * await post.get({ include: { comments: { order: { createdAt: 'DESC' }, limit: 5 } } });
  * ```
  */
-export type RelationSubQuery = Omit<Query, 'parent' | 'count' | 'after'>;
+export type RelationSubQuery = Omit<Query, 'parent' | 'count'>;
 
 // ---------------------------------------------------------------------------
 // Typed Query DSL — Phase 1 of PLAN_6_TYPED_QUERIES.md
@@ -729,8 +719,6 @@ type StrictTypedQuery<T extends Ad4mModel> = {
   order?: TypedOrder<T>;
   offset?: number;
   limit?: number;
-  /** See {@link Query.after}. */
-  after?: string;
   count?: boolean;
   deepQuery?: boolean;
   /** See {@link Query.linkStatus}. */
@@ -758,16 +746,11 @@ export type GetOptions = Pick<Query, 'include' | 'properties'>;
 export type AllInstancesResult = { AllInstances: Ad4mModel[]; TotalCount?: number };
 /**
  * A model query's rows; `totalCount` is set when the query asked for it
- * (`count: true`), `nextCursor` when a cursor query (`after`) got a full page.
+ * (`count: true`).
  */
-export type Page<T> = { results: T[]; totalCount?: number; nextCursor?: string };
+export type Page<T> = { results: T[]; totalCount?: number };
 /** The result of `findAllAndCount()`, which always asks for the count. */
 export type ResultsWithTotalCount<T> = { results: T[]; totalCount: number };
-/**
- * One cursor page. `nextCursor` is present while a full page came back; pass
- * it to the next `page()` call. Its absence means this was the last page.
- */
-export type CursorPage<T> = { results: T[]; nextCursor?: string; pageSize: number };
 /** The result of `paginate()`, which always asks for the count. */
 export type PaginationResult<T> = { results: T[]; totalCount: number; pageSize: number; pageNumber: number };
 

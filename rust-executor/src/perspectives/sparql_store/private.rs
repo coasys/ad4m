@@ -28,7 +28,7 @@
 //! required-property link of, current values also for those it holds a single-valued property
 //! link of. It computes them from its links and the shared links of the same subject, so a
 //! class whose instance has properties in both stores still classifies. A write of the shared store recomputes the
-//! subjects it touched in every private store ([`SparqlStore::refresh_private_derived`]).
+//! subjects it touched in every private store (`refresh_private_derived`).
 
 use super::SparqlStore;
 use anyhow::{anyhow, Error};
@@ -233,6 +233,9 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                         .writer
                         .lock()
                         .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+                    // The loader writes no derived state: without the record, the import's
+                    // rebuild covers this store.
+                    store.forget_built_from()?;
                     let mut loader = store.store.bulk_loader();
                     for step in taken {
                         match step {

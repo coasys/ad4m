@@ -8,7 +8,9 @@
 use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::{ensure_db_init, TASK_SDNA};
-use crate::perspectives::sparql_store::type_index::{types_of, ALL_GRAPH};
+use crate::perspectives::scope_index::{Scope, BUILT_FROM_KEY};
+use crate::perspectives::sparql_store::type_index::{types_of, TypeRules, ALL_GRAPH};
+use crate::perspectives::sparql_store::SparqlStore;
 use crate::perspectives::{get_app_data_path, set_app_data_path, APP_DATA_PATH};
 use serde_json::json;
 
@@ -97,6 +99,14 @@ fn tasks_among<'a>(p: &PerspectiveInstance, bases: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// How many Tasks the scope index of `store` lists.
+fn listed_tasks(store: &SparqlStore) -> i64 {
+    let class = Scope::Class {
+        class: "ns://Task".to_string(),
+    };
+    store.scope_reader().count(&class).unwrap()
+}
+
 /// The `?v` bindings of `query` over every link of `p`, admitted or not.
 fn values_of(p: &PerspectiveInstance, query: &str) -> Vec<serde_json::Value> {
     let rows = p
@@ -122,7 +132,10 @@ async fn writes_after_a_restart_change_the_type_index() {
     drop(first);
 
     let mut p = persisted.restart().await;
+    assert_eq!(p.sparql_store.rebuilds(), 0, "the shapes are unchanged");
+    assert_eq!(listed_tasks(&p.sparql_store), 2);
     create_task(&mut p, bases[2]).await;
+    assert_eq!(listed_tasks(&p.sparql_store), 3);
     let flag = p
         .get_links_local(&LinkQuery {
             source: Some(bases[0].into()),
@@ -135,12 +148,58 @@ async fn writes_after_a_restart_change_the_type_index() {
     p.remove_link(flag, None).await.unwrap();
 
     assert_eq!(tasks_among(&p, &bases), bases[1..]);
+    assert_eq!(listed_tasks(&p.sparql_store), 2);
     // A read that asks the rules which classes of the index are concrete ones.
     let classes = p.subject_classes_of(&[bases[1].to_string()]).unwrap();
     assert_eq!(
         classes.get(bases[1]),
         Some(&vec!["Task".to_string()]),
         "an instance written before the restart"
+    );
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+/// A store whose derived state was built from other rules than its shapes give (here: none)
+/// is built again at the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_rebuilds_a_store_built_from_other_rules() {
+    let persisted = Persisted::new();
+    let bases = ["ad4m://t1", "ad4m://t2"];
+    let first = persisted.with_tasks(&bases).await;
+    first
+        .sparql_store
+        .set_type_rules(TypeRules::default())
+        .unwrap();
+    assert!(tasks_among(&first, &bases).is_empty());
+    drop(first);
+
+    let p = persisted.restart().await;
+    assert_eq!(p.sparql_store.rebuilds(), 1);
+    assert_eq!(tasks_among(&p, &bases), bases);
+    assert_eq!(listed_tasks(&p.sparql_store), 2);
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+/// A store with no record of what it was built from is built again at the restart, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_rebuilds_a_store_with_no_record_of_its_build() {
+    let persisted = Persisted::new();
+    let bases = ["ad4m://t1", "ad4m://t2"];
+    let first = persisted.with_tasks(&bases).await;
+    let mut tx = first.sparql_store.raw_store().start_transaction().unwrap();
+    tx.aux_delete(&BUILT_FROM_KEY);
+    tx.commit().unwrap();
+    drop(first);
+
+    let p = persisted.restart().await;
+    assert_eq!(p.sparql_store.rebuilds(), 1);
+    assert_eq!(tasks_among(&p, &bases), bases);
+    assert_eq!(listed_tasks(&p.sparql_store), 2);
+    p.refresh_type_index();
+    assert_eq!(
+        p.sparql_store.rebuilds(),
+        1,
+        "the rebuild recorded its rules"
     );
     crate::perspectives::remove_perspective(&p.uuid).await;
 }
@@ -193,5 +252,74 @@ async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
         "the sweep removed the forged one"
     );
     assert_eq!(tasks_among(&p, &bases), bases[..1]);
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+/// Start-up cost of a stored perspective with 100,000 links: 25,000 Tasks, each
+/// with its flag, title, owner and a link from one of 100 channels. Prints the
+/// time `initialize_from_db` takes to open it, then the time of its steps that read
+/// the store, each run once more. Run it in release:
+/// `cargo test --release -p ad4m-executor --lib start_up_cost -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "bench: run in release with --nocapture"]
+async fn start_up_cost_of_a_large_perspective() {
+    const TASKS: usize = 25_000;
+    let persisted = Persisted::new();
+    let first = persisted.with_tasks(&[]).await;
+    let signer = TestSigner::generate();
+    let mut batch = Vec::new();
+    for i in 0..TASKS {
+        let base = format!("ad4m://task/{i}");
+        let channel = format!("ad4m://channel/{}", i % 100);
+        for (source, predicate, target) in [
+            (base.as_str(), "ns://type", "ns://task"),
+            (base.as_str(), "ns://title", "literal:string:t"),
+            (base.as_str(), "ns://owner", "literal:string:o"),
+            (channel.as_str(), "ns://has_task", base.as_str()),
+        ] {
+            let link = Link {
+                source: source.to_string(),
+                predicate: Some(predicate.to_string()),
+                target: target.to_string(),
+            };
+            let mut expression = LinkExpression::from(signer.sign(link.normalize()));
+            expression.status = Some(LinkStatus::Shared);
+            batch.push(expression);
+        }
+        if batch.len() >= 4_000 || i + 1 == TASKS {
+            first.sparql_store.apply_diff(&[], &batch, true).unwrap();
+            batch.clear();
+        }
+    }
+    first.sparql_store.flush().unwrap();
+    drop(first);
+
+    let started = std::time::Instant::now();
+    let p = persisted.restart().await;
+    println!(
+        "start-up of a perspective with {} links: {:?}",
+        TASKS * 4,
+        started.elapsed()
+    );
+    assert_eq!(p.sparql_store.rebuilds(), 0, "the shapes are unchanged");
+    assert_eq!(
+        tasks_among(&p, &["ad4m://task/0", "ad4m://task/24999"]).len(),
+        2
+    );
+    assert_eq!(listed_tasks(&p.sparql_store), TASKS as i64);
+    let step = |name: &str, run: &dyn Fn()| {
+        let started = std::time::Instant::now();
+        run();
+        println!("  {name}: {:?}", started.elapsed());
+    };
+    step("metadata-vocabulary sweep", &|| {
+        p.sparql_store.purge_link_metadata_links().unwrap();
+    });
+    step("verdict migration", &|| {
+        p.sparql_store.migrate_link_verdicts().unwrap();
+    });
+    step("type rules from the shapes, and their install", &|| {
+        p.refresh_type_index()
+    });
     crate::perspectives::remove_perspective(&p.uuid).await;
 }

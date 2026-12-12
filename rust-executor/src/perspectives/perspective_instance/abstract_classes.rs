@@ -80,8 +80,9 @@ impl PerspectiveInstance {
         self.refresh_type_index();
     }
 
-    /// Give the store's type index the rules of the installed shapes, so it classifies every
-    /// subject again. A failure leaves the old rules, and is logged.
+    /// Give the store's type index the rules of the installed shapes. It classifies every subject
+    /// again unless it was built from these rules (`SparqlStore::set_type_rules`). A failure is
+    /// logged, and the store it hit keeps its old rules.
     pub(in crate::perspectives) fn refresh_type_index(&self) {
         if let Err(e) = self.try_refresh_type_index() {
             log::warn!("type index: not refreshed: {e}");

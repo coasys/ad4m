@@ -210,6 +210,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Operator record** (`record_operator_at_init`, `operator_record`, `first_link_check`): The `did:scid` that `ad4m-executor init --operator`, or the accepted first join of a desktop executor, records as the operator's identity. The main agent's first link to an identity must go to it, and a key login with it gets the operator role. Example: "The main agent can join only the identity the operator record names." [Person identity](agents/identity/person-identity/README.md)
 
+**Ordered index** (`perspectives/sparql_store/ordered.rs`, `candidates.rs`): The answer of a page or a count in time order from the scope index, for a raw SPARQL query and a model query alike. The query that would give the page runs over the first entries the index lists, so its rows are the rows of plain evaluation. Example: "The newest 20 messages of a channel come from the ordered index." [Ordered index](perspectives/querying/ordered-index.md)
+
 **Owner** (`PerspectiveHandle.owners`, `is_owned_by`): An agent whose DID is in the `owners` list of a perspective, which lets the agent reach that perspective. Agents of one executor that join the same neighbourhood share one perspective as its owners. Example: "Alice and Bob are owners of the shared perspective on this executor." [Access checks](agents/access/checks.md)
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
@@ -255,6 +257,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Runtime service** (`RuntimeService`, `rust-executor/src/runtime_service/`, `runtime.*` RPC, `known_link_languages` table): The executor service that holds the bootstrap seed and the lists of trusted agents, known link languages and friends. Its `runtime.*` calls also cover notifications, export, import and quit. Example: "The runtime service lists the trusted agents." [Executor services](agents/executor/services/README.md)
 
 **Scribe** (`bootstrap-languages/p-diff-sync/`): In p-diff-sync, the one agent that makes merge commits: the one with the lowest DID among the peers it sees and itself. Example: "Each agent computes the scribe from the peers it sees." [Perspective diff sync](languages/link-languages/perspective-diff-sync.md)
+
+**Scope index** (`scope_index/`): The ordered lists that a store keeps in its auxiliary key space: the members of a class by time, and the links of one source and predicate by time. The type index decides who is a member. Example: "The newest page of a class is one seek in the scope index." [Ordered index](perspectives/querying/ordered-index.md)
 
 **Server link language** (`bootstrap-languages/server-link-language/`, `src/encryption.ts`): The link language that syncs through a link server and encrypts links end to end. Each link-server room has an AES-256-GCM room key, which the language seals to the DID of each member. Example: "The server link language seals the room key to each member's DID." [Server link language](languages/link-languages/server-link-language.md)
 

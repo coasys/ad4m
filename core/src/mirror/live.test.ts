@@ -355,7 +355,7 @@ describe('live entries of the mirror', () => {
             expect(calls('perspective.modelQuery')).toBe(1)
         })
 
-        it('asks the executor while the live query is not ready, for another query, perspective or cursor', async () => {
+        it('asks the executor while the live query is not ready, for another query or perspective', async () => {
             const { client, calls } = setup()
             const live = client.liveQuery('p1', model, project)
             // still loading
@@ -363,9 +363,8 @@ describe('live entries of the mirror', () => {
             expect(calls('perspective.modelQuery')).toBe(1)
             await live.first
             await client.modelQuery('p1', model.className, '{"limit":11}')
-            await client.modelQuery('p1', model.className, '{"limit":10,"after":"c"}')
             await client.modelQuery('p2', model.className, model.queryJson)
-            expect(calls('perspective.modelQuery')).toBe(4)
+            expect(calls('perspective.modelQuery')).toBe(3)
         })
 
         it('asks the executor after an own write, until an update changes the result', async () => {

@@ -201,8 +201,7 @@ export class PerspectiveClient {
      * The result of an open live query with this text, while it is ready and live: what a
      * one-shot read of the same question answers, so it needs no request (a call whose signal
      * is already aborted takes no answer: it goes to the RPC, which rejects it). The one-shot's
-     * params are the live query's: a one-shot with a cursor (`after`) differs in its
-     * `queryJson`, so it is no match.
+     * params are the live query's: a one-shot with another `queryJson` is no match.
      */
     #liveAnswer(uuid: string, query: LiveQueryText): { result: any } | undefined {
         return this.#apiClient.mirror.liveResult({
