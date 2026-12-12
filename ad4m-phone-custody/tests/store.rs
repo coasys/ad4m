@@ -1636,7 +1636,7 @@ fn a_device_code_of_another_store_is_refused() {
     ));
 }
 
-// ─── make, restore and replace on the phone ─────────────────────────────────────────────
+// ─── make, restore and rotate on the phone ─────────────────────────────────────────────
 
 /// The words a make showed, and the two asked back.
 fn answers(words: &[String], positions: &[u32]) -> PhoneInput {
@@ -1816,7 +1816,7 @@ fn the_phone_makes_an_identity_from_new_words() {
 }
 
 // A key store that is not secure hardware keeps no master key until the person agrees: refused
-// before any word is made. A replace needs an identity.
+// before any word is made. A rotation needs an identity.
 #[test]
 fn a_make_on_a_software_keystore_waits_for_the_person_to_agree() {
     let world = world();
@@ -2501,7 +2501,7 @@ fn reopened(phone: &Phone) -> (Arc<DeviceKeys>, Arc<PhoneIdentity>) {
 // A make whose key file is not written after the publish (the write fails, or the app is killed
 // then) leaves the phone in a log its key file does not name, with no incept pending. Opened
 // again on the same key and vault, the phone finds itself in the verified log of the identity
-// it made and records it: its status reads, and a replace of the master key starts.
+// it made and records it: its status reads, and a rotation of the master key starts.
 #[test]
 fn a_make_stopped_between_its_publish_and_the_key_file_is_recorded_when_opened_again() {
     let world = world();
@@ -2531,13 +2531,13 @@ fn a_make_stopped_between_its_publish_and_the_key_file_is_recorded_when_opened_a
     let rotate = identity.start_rotate(false).unwrap();
     assert!(matches!(
         rotate.next().unwrap(),
-        PhoneScreen::EnterWords { purpose, .. } if purpose == "replace"
+        PhoneScreen::EnterWords { purpose, .. } if purpose == "rotate"
     ));
 }
 
 // The same for a restore: its rotation and this phone's enrolment are published, and the key
 // file is not written. Opened again, a make or a restore records the identity the store lists
-// this phone in, then refuses as for any phone in an identity; the phone replaces its master key.
+// this phone in, then refuses as for any phone in an identity; the phone rotates its master key.
 #[test]
 fn a_restore_stopped_between_its_enrolment_and_the_key_file_is_recorded_when_opened_again() {
     let world = world();
@@ -2581,7 +2581,7 @@ fn a_restore_stopped_between_its_enrolment_and_the_key_file_is_recorded_when_ope
     let rotate = identity.start_rotate(false).unwrap();
     assert!(matches!(
         rotate.next().unwrap(),
-        PhoneScreen::EnterWords { purpose, .. } if purpose == "replace"
+        PhoneScreen::EnterWords { purpose, .. } if purpose == "rotate"
     ));
 }
 
@@ -2807,10 +2807,10 @@ fn an_identity_chosen_and_never_published_does_not_hold_back_a_restore() {
     restore.cancel();
 }
 
-// The phone replaces its master key with the words it showed at the make: words that are not
+// The phone rotates its master key with the words it showed at the make: words that are not
 // the identity's change nothing and are asked again; the right ones make master #1, kept here.
 #[test]
-fn the_phone_replaces_its_master_key_with_the_words() {
+fn the_phone_rotates_its_master_key_with_the_words() {
     let world = world();
     let phone = phone(&world, "strongbox");
     let (did, words) = made(&phone);
@@ -2820,7 +2820,7 @@ fn the_phone_replaces_its_master_key_with_the_words() {
     assert_eq!(
         steps.next().unwrap(),
         PhoneScreen::EnterWords {
-            purpose: "replace".into(),
+            purpose: "rotate".into(),
             error: None,
             position: None,
         }
@@ -2838,14 +2838,14 @@ fn the_phone_replaces_its_master_key_with_the_words() {
         "nothing kept for wrong words"
     );
     assert_eq!(phone.identity.status().unwrap().master_index, Some(0));
-    let replaced = steps
+    let rotated = steps
         .step(PhoneInput::TwelveWords {
             words: words.join(" "),
         })
         .unwrap();
     assert_eq!(
-        replaced,
-        PhoneScreen::MasterReplaced {
+        rotated,
+        PhoneScreen::MasterRotated {
             index: 1,
             revoked: Vec::new(),
             note: None,
@@ -2861,11 +2861,11 @@ fn the_phone_replaces_its_master_key_with_the_words() {
     );
 }
 
-// A fingerprint declined at the replace keeps the new master key nowhere, so nothing is published:
+// A fingerprint declined at the rotation keeps the new master key nowhere, so nothing is published:
 // the old key stays in force, the flow ends, and the log is as it was. Asking again is a new
 // replace, started by the person, and it works.
 #[test]
-fn a_declined_fingerprint_on_a_replace_publishes_nothing() {
+fn a_declined_fingerprint_on_a_rotation_publishes_nothing() {
     let world = world();
     let phone = phone(&world, "strongbox");
     let (did, words) = made(&phone);
@@ -2908,14 +2908,14 @@ fn a_declined_fingerprint_on_a_replace_publishes_nothing() {
     phone.master.next(Finger::Touch);
     let steps = phone.identity.start_rotate(false).unwrap();
     steps.next().unwrap();
-    let replaced = steps
+    let rotated = steps
         .step(PhoneInput::TwelveWords {
             words: words.join(" "),
         })
         .unwrap();
     assert!(
-        matches!(replaced, PhoneScreen::MasterReplaced { index: 1, .. }),
-        "{replaced:?}"
+        matches!(rotated, PhoneScreen::MasterRotated { index: 1, .. }),
+        "{rotated:?}"
     );
     assert_eq!(phone.http.appends.lock().unwrap().len(), published + 1);
 }
@@ -3461,7 +3461,7 @@ fn a_lost_master_key_file_does_not_bring_back_a_removed_phone() {
     let (_, identity) = reopened(&removed_phone);
     let steps = identity.start_restore(false).unwrap();
     steps.next().unwrap();
-    // The tablet's restore replaced the master, so the phone's words are the old ones of the
+    // The tablet's restore rotated the master, so the phone's words are the old ones of the
     // same identity.
     let refused = steps.step(PhoneInput::TwelveWords { words });
     assert!(

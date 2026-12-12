@@ -597,7 +597,7 @@ impl DesktopVault {
     /// looked and means to go on: a new entry in a fresh incarnation, which an epoch read
     /// before the loss matches only by a 1 in 2³² draw (improbable, not impossible), so a
     /// removal paused across it keeps the key rather than forgetting it. An epoch that is there
-    /// is left as it is. Answers the epoch. The app takes it in "Replace master key", once
+    /// is left as it is. Answers the epoch. The app takes it in "Rotate master key", once
     /// the words are checked (`crate::service`).
     pub fn recover_custody_epoch(&self, scid: &str) -> Result<u64, VaultError> {
         log::info!("custody: recover a lost custody epoch");
@@ -861,7 +861,7 @@ impl Vault for Unlocking<'_> {
     /// ([`Forgot::Kept`]). None kept is [`Forgot::Forgot`]; a kept item that does not say its
     /// index is an error.
     ///
-    /// A staged key stays: a refresh forgets a kept key the log has replaced while a rotation's
+    /// A staged key stays: a refresh forgets a kept key the log has rotated out while a rotation's
     /// stage ahead of the log (this app's, or another app's on this computer) may still be
     /// waiting for its publish, and `promote_master` needs it then. The logout (`remove_master`)
     /// calls this too, then discards a stage at or behind the log itself with
@@ -2987,7 +2987,7 @@ mod tests {
         locked.discard_staged("QmScid", 3, None).unwrap();
         assert_eq!(locked.staged_index("QmScid").unwrap(), None);
 
-        // A refresh forgetting a replaced kept key leaves a staged one (a rotation's publish may
+        // A refresh forgetting a rotated-out kept key leaves a staged one (a rotation's publish may
         // be on its way).
         flow.stage_master("QmScid", 3, Secret::new([7u8; 32]), &ours)
             .unwrap();

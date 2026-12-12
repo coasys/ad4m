@@ -478,7 +478,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         let chain = chain_of(self.executor, &self.did).await?;
         if current_index(&chain, &self.seed)? != index {
             return Err(ClientError::Protocol(format!(
-                "master #{index} of this restore was replaced; restore again with the words"
+                "master #{index} of this restore was rotated out; restore again with the words"
             )));
         }
         // The custody epoch before the acquisition: the intent names it. A device the log

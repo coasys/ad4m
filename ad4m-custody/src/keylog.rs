@@ -89,9 +89,9 @@ pub fn another_copy(
 /// keep it (see [`device`]), and their first end came after the last rotation. A key's first end
 /// is the one that counts, its unlink or its revoke, whichever the log has first. Neither an
 /// unlink nor a revoke changes the master key, so a copy such a device took stays valid until the
-/// master key is replaced; a rotation after the end replaced it. A key ended at or before the last
+/// master key is rotated; a rotation after the end rotated it. A key ended at or before the last
 /// rotation was never sent the new master key: a rotation that unlinks a key ends it at the
-/// rotation ("revoke and replace master key" and a restore's lock-out do), and a revoke after that
+/// rotation ("revoke and rotate master key" and a restore's lock-out do), and a revoke after that
 /// does not put the device back on the list. A key first ended after the last rotation is listed:
 /// the log cannot say whether it was sent the new key. The private record cannot say either: its
 /// write drops the entries of ended keys.
@@ -376,7 +376,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_device_the_rotation_never_sent_the_new_master_key_is_not_listed_as_holding_it() {
-        // Revoke and replace the master key: the rotation unlinks d2, the next event revokes it.
+        // Revoke and rotate the master key: the rotation unlinks d2, the next event revokes it.
         let (mut events, _) = log_with_d2(true);
         rotate_to(&mut events, 1, &["d2"]);
         assert!(
@@ -386,7 +386,7 @@ pub(crate) mod tests {
         revoke_by(&mut events, 1, "d2");
         assert!(ended_holders(&events).is_empty(), "then revoked");
 
-        // Revoked first, replaced later: the rotation took the master key from its copy.
+        // Revoked first, rotated later: the rotation took the master key from its copy.
         let (mut events, _) = log_with_d2(true);
         revoke_by(&mut events, 0, "d2");
         assert_eq!(ended_holders(&events), vec!["d2".to_string()]);
