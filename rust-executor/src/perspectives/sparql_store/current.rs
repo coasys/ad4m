@@ -6,7 +6,8 @@
 //! `GRAPH <ad4m://derived/current> { ?s <predicate> ?value }` and gets one row.
 //!
 //! **The rule** ([`supersedes`]): of the counting links of a subject and a predicate, the one
-//! with the latest timestamp is current. With equal timestamps, the greater target is current.
+//! with the latest timestamp is current, compared as instants. With equal instants, the greater
+//! target is current.
 //! The model query hydration uses the same function.
 //!
 //! **Which properties.** A subject gets a current value for each single-valued property of each
@@ -20,6 +21,7 @@
 
 use super::storage_term_to_target_string;
 use super::type_index::Evidence;
+use chrono::{DateTime, FixedOffset};
 use oxigraph::model::*;
 use oxigraph::store::Transaction;
 
@@ -39,7 +41,19 @@ pub struct SingleProperty {
 /// Whether the link `(timestamp, target)` replaces `held` as the current value. The target is
 /// in the wire form of the link.
 pub(crate) fn supersedes(link: (&str, &str), held: (&str, &str)) -> bool {
-    link > held
+    order(link) > order(held)
+}
+
+/// The order of a link: its time as an instant, so `.123Z` is before `.123001Z` and two
+/// spellings of one instant are equal; then the target. A time that is no RFC 3339 time comes
+/// before every instant, in the order of its text.
+fn order<'a>(
+    (timestamp, target): (&'a str, &'a str),
+) -> (Option<DateTime<FixedOffset>>, &'a str, &'a str) {
+    match DateTime::parse_from_rfc3339(timestamp) {
+        Ok(instant) => (Some(instant), "", target),
+        Err(_) => (None, timestamp, target),
+    }
 }
 
 /// The current target among `evidence`, the counting reifiers of one subject and predicate.

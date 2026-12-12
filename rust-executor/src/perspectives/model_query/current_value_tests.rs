@@ -216,6 +216,67 @@ async fn the_current_value_graphs_hold_what_hydration_reads() {
     assert!(!drafts(current::SHARED_GRAPH), "a local property");
 }
 
+/// Times compare as instants: `.123Z` is before `.123001Z`, though it sorts after it as text,
+/// and two spellings of one instant are equal, so the greater target is current. The graph and
+/// hydration agree.
+#[tokio::test]
+async fn the_current_value_is_the_latest_instant() {
+    let (store, resolver) = registered();
+    let at = |subject: &str, predicate: &str, target: &str, time: &str| {
+        let mut link = signed_link(subject, predicate, target, time);
+        link.status = Some(LinkStatus::Shared);
+        link
+    };
+    for link in [
+        at("ns://s/1", KIND, "ns://task", "2026-01-01T00:00:00.000Z"),
+        at(
+            "ns://s/1",
+            TITLE,
+            "literal:string:later",
+            "2026-01-01T00:00:00.123001Z",
+        ),
+        at(
+            "ns://s/1",
+            TITLE,
+            "literal:string:earlier",
+            "2026-01-01T00:00:00.123Z",
+        ),
+        at("ns://s/2", KIND, "ns://task", "2026-01-01T00:00:00.000Z"),
+        at(
+            "ns://s/2",
+            TITLE,
+            "literal:string:b",
+            "2026-01-01T10:00:00.000+10:00",
+        ),
+        at(
+            "ns://s/2",
+            TITLE,
+            "literal:string:a",
+            "2026-01-01T00:00:00Z",
+        ),
+    ] {
+        store.add_link(&link).unwrap();
+    }
+    let titles = |values: Values| -> Vec<(String, String)> {
+        values
+            .into_iter()
+            .filter(|(_, p, _)| p == TITLE)
+            .map(|(s, _, v)| (s, v))
+            .collect()
+    };
+    let want = [
+        ("ns://s/1".to_string(), "later".to_string()),
+        ("ns://s/2".to_string(), "b".to_string()),
+    ];
+    assert_eq!(
+        titles(derived(&store, current::ALL_GRAPH)),
+        want,
+        "the graph"
+    );
+    let hydrated = titles(hydrated(&store, &resolver, None).await);
+    assert_eq!(hydrated, want, "hydration");
+}
+
 /// The values are derived from the links: a wipe takes them with the links.
 #[test]
 fn clear_removes_the_current_values() {
