@@ -32,6 +32,59 @@ pub struct BootstrapSeed {
         skip_serializing_if = "Option::is_none"
     )]
     pub identity_store: Option<IdentityStoreSeed>,
+    /// The network this seed belongs to. Absent means staging: the committed seed and every
+    /// seed written before the field existed. A production release writes `production` into
+    /// the seed it compiles in, and the executor then refuses any other network's seed and any
+    /// identity store setting ([`Network`]).
+    #[serde(default, skip_serializing_if = "Network::is_staging")]
+    pub network: Network,
+}
+
+/// The network a build belongs to, fixed when it is built: the `network` of the seed compiled
+/// in. There is no setting that changes it. A staging artifact never talks to the production
+/// identity store, and a production artifact never to staging's, because the store comes from
+/// the seed and a production build refuses any other source of one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    #[default]
+    Staging,
+    Production,
+}
+
+impl Network {
+    pub fn is_staging(&self) -> bool {
+        *self == Network::Staging
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Network::Staging => "staging",
+            Network::Production => "production",
+        }
+    }
+
+    /// The network this executor was built for.
+    pub fn built_for() -> Network {
+        *BUILT_FOR
+    }
+
+    /// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
+    /// folder that another network's build wrote is such a seed.
+    pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
+        let built_for = Network::built_for();
+        if seed.network == built_for {
+            return Ok(());
+        }
+        Err(format!(
+            "{source} is a {} network seed, and this executor is a {} build: a build belongs to \
+             one network and cannot run another's. Use the {} build for this data folder, or a \
+             data folder of this network.",
+            seed.network.as_str(),
+            built_for.as_str(),
+            seed.network.as_str(),
+        ))
+    }
 }
 
 /// A seed's `identityStore`: the store's base URL and the keys (bare Ed25519 multikeys, `z6Mk…`)
@@ -54,6 +107,12 @@ use crate::{agent::did, types::SentMessage};
 
 lazy_static! {
     static ref RUNTIME_INSTANCE: Arc<Mutex<Option<RuntimeService>>> = Arc::new(Mutex::new(None));
+    /// The network of the seed compiled in (`mainnet_seed.json`): the network this executor was
+    /// built for. Parsed once; the seed is tested to parse.
+    static ref BUILT_FOR: Network =
+        serde_json::from_str::<BootstrapSeed>(crate::globals::MAINNET_JSON)
+            .expect("the compiled-in mainnet_seed.json parses")
+            .network;
     /// The identity store of the seed compiled in (`mainnet_seed.json`): the network this
     /// executor was built for. Parsed once; the seed is tested to parse.
     static ref EMBEDDED_IDENTITY_STORE: Option<IdentityStoreSeed> =
@@ -127,6 +186,20 @@ impl RuntimeService {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|service| service.identity_store())
+    }
+
+    /// The loaded seed's network check ([`Network::check_seed`]); fine when no seed is loaded.
+    pub fn check_loaded_seed() -> Result<(), String> {
+        match RUNTIME_INSTANCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            Some(service) => {
+                Network::check_seed(&service.seed, "the data folder's mainnet_seed.seed")
+            }
+            None => Ok(()),
+        }
     }
 
     pub fn get_language_language_bundle(&self) -> String {
@@ -274,6 +347,41 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A seed without `network` is staging's; `production` survives a round trip.
+    #[test]
+    fn the_network_of_a_seed_defaults_to_staging_and_round_trips() {
+        let committed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
+        let mut value: serde_json::Value = serde_json::to_value(&committed).unwrap();
+        assert!(
+            value.get("network").is_none(),
+            "staging is the absent field"
+        );
+        value["network"] = "production".into();
+        let production: BootstrapSeed = serde_json::from_value(value).unwrap();
+        assert_eq!(production.network, Network::Production);
+        assert_eq!(
+            serde_json::to_value(&production).unwrap()["network"],
+            "production"
+        );
+        assert_eq!(committed.network.as_str(), "staging");
+    }
+
+    #[test]
+    fn a_seed_of_another_network_than_the_build_is_refused() {
+        let built_for = Network::built_for();
+        let mut seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
+        assert_eq!(Network::check_seed(&seed, "seed"), Ok(()));
+        seed.network = match built_for {
+            Network::Staging => Network::Production,
+            Network::Production => Network::Staging,
+        };
+        let err = Network::check_seed(&seed, "seed").unwrap_err();
+        assert!(
+            err.contains(seed.network.as_str()) && err.contains(built_for.as_str()),
+            "{err}"
+        );
+    }
 
     /// The seed this build writes at `init` names its network's identity store
     /// (`https://store.ad4m.dev`) with a key the executor can match against a signed head.

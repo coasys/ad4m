@@ -12,7 +12,11 @@ on:
         type: boolean
         required: true
       channel:
-        description: staging or production. Used when publishing.
+        description: >-
+          The network every artefact belongs to, staging or production; empty is staging (a pull
+          request). production writes the production seed (the repository variables
+          PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS) into the build and
+          fails without them. Also names the release channel when publishing.
         type: string
         default: ''
       upload_url:
@@ -33,6 +37,14 @@ jobs:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       - uses: pnpm/action-setup@v4
 
@@ -55,6 +67,7 @@ jobs:
       - name: Check the headless executor
         run: |
           target/release/ad4m-executor --version
+          node scripts/network-seed.cjs check target/release/ad4m-executor "${{ inputs.channel == 'production' && 'production' || 'staging' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -93,6 +106,14 @@ jobs:
       # cargo through turbo. ld_classic generates branch island stubs.
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       # .cargo/config.toml links aarch64-apple-darwin with the Command Line Tools' ld-classic (the
       # executor is past the B/BL range of ld-prime's output). The runner image's default Xcode is
@@ -158,6 +179,7 @@ jobs:
           bin=target/release/ad4m-executor
           [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
           "$bin" --version
+          node scripts/network-seed.cjs check "$bin" "${{ inputs.channel == 'production' && 'production' || 'staging' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -192,6 +214,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
       - uses: ./.github/actions/setup-build-we
 
       # electron-builder's AppImage tooling runs from an AppImage itself.
@@ -223,6 +253,14 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       - name: Require the signing secrets
         if: inputs.publish
@@ -275,6 +313,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       - name: Require the signing secrets
         if: inputs.publish
@@ -332,6 +378,14 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       - name: Require the signing secrets
         if: inputs.publish
@@ -392,6 +446,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Every job builds one network: the production seed for a production release, else the
+      # committed staging seed. scripts/network-seed.cjs.
+      - uses: ./.github/actions/seal-network
+        with:
+          channel: ${{ inputs.channel }}
+          production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
+          production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       - name: Require the Netlify secrets
         if: inputs.publish

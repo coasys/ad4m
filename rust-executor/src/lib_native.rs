@@ -656,6 +656,11 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             &config,
             RuntimeService::seed_identity_store().as_ref(),
         );
+        // A data folder whose seed is another network's is not run: it holds that network's
+        // identities and store.
+        if let Err(e) = RuntimeService::check_loaded_seed() {
+            return failed_start(e);
+        }
         if let Err(e) = settings.check() {
             return failed_start(e);
         }

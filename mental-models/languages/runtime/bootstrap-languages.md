@@ -1,6 +1,6 @@
 # Bootstrap languages
 
-The **bootstrap seed** (`BootstrapSeed`) is a JSON file that names the languages an executor starts with: the language language bundle (inline), the addresses of the agent, neighbourhood and perspective languages, the **known link languages**, the trusted agents, and the network's identity store (`identityStore`: URL and store keys). **Bootstrap languages** are the packages in `bootstrap-languages/` that the seed points at.
+The **bootstrap seed** (`BootstrapSeed`) is a JSON file that names the languages an executor starts with: the language language bundle (inline), the addresses of the agent, neighbourhood and perspective languages, the **known link languages**, the trusted agents, the network's identity store (`identityStore`: URL and store keys) and the `network` it belongs to (`staging` or `production`; none means staging). An executor build compiles in one seed and runs no seed of the other network. **Bootstrap languages** are the packages in `bootstrap-languages/` that the seed points at.
 
 **Why:** A new executor must reach the network before it can install anything. The seed gives it the one bundle it cannot fetch (the language language) and the addresses of the rest. A different seed gives a different network: the local seed runs ADAM with no Holochain and no central services.
 

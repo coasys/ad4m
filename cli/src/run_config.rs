@@ -382,7 +382,7 @@ pub struct RunArgs {
     pub sfu_preferred_node: Option<String>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
     /// Default: the store the network's seed names (`identityStore` in the seed `init`
-    /// wrote; this build's seed names `https://store.ad4m.dev`); without one, no store.
+    /// wrote); without one, no store. Refused by a production build, which uses its seed's.
     #[arg(
         long,
         env = "AD4M_IDENTITY_STORE_URL",

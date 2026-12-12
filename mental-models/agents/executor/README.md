@@ -4,7 +4,7 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 
 **Why:** One process holds everything an agent needs, so an agent's data stays on the machine that runs it. Multi-user mode runs many agents on the same code paths, so a host can serve users who run no executor. Who may act on the executor is on [Access](../access/README.md).
 
-**Releases** ship the executor and CLI as binaries, and four apps built from the pinned `we/` submodule against the same commit: the Coasys Electron app (executor and `ad4m-custody` inside), the Android and iOS apps, and the web app. The docs site is released with them. The phone apps run no executor, and are built with the identity store of the executor's [bootstrap seed](../../languages/runtime/bootstrap-languages.md).
+**Releases** ship the executor and CLI as binaries, and four apps built from the pinned `we/` submodule against the same commit: the Coasys Electron app (executor and `ad4m-custody` inside), the Android and iOS apps, and the web app. The docs site is released with them. The phone apps run no executor, and are built with the identity store of the executor's [bootstrap seed](../../languages/runtime/bootstrap-languages.md). Every build belongs to one network, fixed when it is built: a production release compiles in the production seed (the production store and `"network": "production"`), every other build the staging seed. The executor refuses a store or a seed of the other network, and the apps of the two networks have different identities (name, bundle id, data folder), so one machine runs both and they share nothing.
 
 **Parent:** [Agents](../README.md)
 

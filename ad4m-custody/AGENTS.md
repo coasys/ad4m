@@ -167,8 +167,9 @@ The copies made before the sidecar have no such guarantee, and cannot be given o
 **The network names its identity store, not the app.** The executor's bootstrap seed carries
 `identityStore: { url, keys }` — the store's URL and the keys that sign its heads — and the
 executor uses that store unless it is given another. An app holds no store URL or key of its own; the
-mainnet seed names `https://store.ad4m.dev` and its key, so an ordinary build makes, links and
-revokes identities with no configuration. An account set up before seeds carried `identityStore`
+mainnet seed names its store and key (`https://store.coasys.id` in a production release,
+`https://store.ad4m.dev` in every other build, fixed when it is built), so an ordinary build
+makes, links and revokes identities with no configuration. An account set up before seeds carried `identityStore`
 keeps its old `mainnet_seed.seed` (both apps run `init` only when there is none); the executor
 reads a seed without the field as its compiled-in network's store, so that account needs nothing
 either.

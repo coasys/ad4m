@@ -1,19 +1,29 @@
 #!/usr/bin/env node
 // The identity store a phone build speaks to before it has joined one, for scripts/build-we.sh.
 // The executor of a release compiles in rust-executor/src/mainnet_seed.json, so the phone apps of
-// that release take its `identityStore` too. AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS
-// (comma-separated), when set, override it for local work. A phone app without a URL or a key
-// refuses every signed identity operation, so neither may be empty.
+// that release take its `identityStore` too, and the network of that seed (scripts/network-seed.cjs).
+// AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS (comma-separated), when set, override the
+// store of a staging build for local work; a production build refuses them, as the production
+// executor does, so no environment can point a release at another store. A phone app without a URL
+// or a key refuses every signed identity operation, so neither may be empty.
 //
-//   node scripts/we-store-config.cjs    prints the URL, then the comma-separated keys
+//   node scripts/we-store-config.cjs            prints the URL, then the comma-separated keys
+//   node scripts/we-store-config.cjs --network  prints the network of the seed: staging or production
 
 const fs = require('node:fs')
 const path = require('node:path')
+
+const { networkOf } = require('./network-seed.cjs')
 
 const SEED = path.join(__dirname, '..', 'rust-executor', 'src', 'mainnet_seed.json')
 
 /** `{ url, keys }` as the apps take them: `keys` is one comma-separated string. */
 function storeConfig(seed, env) {
+  if (networkOf(seed) === 'production' && (env.AD4M_IDENTITY_STORE_URL || env.AD4M_IDENTITY_STORE_KEYS)) {
+    throw new Error(
+      'the seed is a production seed, which takes its identity store from the seed only: unset AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS',
+    )
+  }
   const url = (env.AD4M_IDENTITY_STORE_URL || seed.identityStore?.url || '').trim()
   const listed = env.AD4M_IDENTITY_STORE_KEYS ? env.AD4M_IDENTITY_STORE_KEYS.split(',') : (seed.identityStore?.keys ?? [])
   const keys = listed.map((key) => key.trim()).filter(Boolean)
@@ -30,8 +40,13 @@ module.exports = { SEED, storeConfig }
 
 if (require.main === module) {
   try {
-    const { url, keys } = storeConfig(JSON.parse(fs.readFileSync(SEED, 'utf8')), process.env)
-    console.log(`${url}\n${keys}`)
+    const seed = JSON.parse(fs.readFileSync(SEED, 'utf8'))
+    if (process.argv.includes('--network')) {
+      console.log(networkOf(seed))
+    } else {
+      const { url, keys } = storeConfig(seed, process.env)
+      console.log(`${url}\n${keys}`)
+    }
   } catch (error) {
     console.error(`we-store-config: ${error.message}`)
     process.exit(1)

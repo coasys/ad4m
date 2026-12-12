@@ -19,7 +19,7 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`)
 | `perspectives/<uuid>/` | Oxigraph (RocksDB) store of one perspective | see [Oxigraph store](../../perspectives/links/oxigraph-store.md) |
 | `ad4m/languages/` | installed language bundles and settings | see [Installing languages](../../languages/runtime/installing/README.md) |
 | `ad4m/h/c` | Holochain conductor data (its `data_root_path`) | Holochain service |
-| `mainnet_seed.seed` | bootstrap seed (system language addresses) | `ad4m-executor init` ([init.rs](../../../rust-executor/src/init.rs)) |
+| `mainnet_seed.seed` | bootstrap seed (system language addresses); it also stamps the folder's network, and a build of the other network refuses the folder | `ad4m-executor init` ([init.rs](../../../rust-executor/src/init.rs)) |
 
 Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, friends, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists.
 
