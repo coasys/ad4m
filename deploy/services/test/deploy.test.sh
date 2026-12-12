@@ -9,7 +9,7 @@
 #
 # Needs docker, curl, jq, flock. Builds the two images from this checkout unless
 # DEPLOY_TEST_STORE_IMAGE / DEPLOY_TEST_LINK_IMAGE name built ones. Every container, volume
-# and the registry it makes is named coasys-deploytest-* (DEPLOY_TEST_PREFIX) and removed on exit.
+# and the registry it makes is named coasys-deploytest-<pid>-* and removed on exit.
 # Usage: deploy.test.sh
 set -euo pipefail
 
@@ -17,7 +17,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 DEPLOY=$HERE/../deploy.sh
 # Per run, so a second run never removes the first one's containers and volumes.
-P=${DEPLOY_TEST_PREFIX:-coasys-deploytest-$$}
+P=coasys-deploytest-$$
 PORT_BASE=${DEPLOY_TEST_PORT_BASE:-28480}
 T=$(mktemp -d)
 
@@ -195,6 +195,14 @@ check "an unknown environment is refused" bash -c "! '$DEPLOY' $S dev x"
 check "a failing first deploy fails" test "$rc" = 0
 check "last_result is failed_down" eq "$(status $S staging last_result)" failed_down
 check "nothing runs" is_down $S staging
+# The same failure, with a container list that fails: the removal is not confirmed.
+mkdir -p "$T/shim"
+# shellcheck disable=SC2016 # $1 and "$@" belong to the shim
+printf '#!/usr/bin/env bash\n[[ $1 == ps ]] && exit 1\nexec %q "$@"\n' "$(command -v docker)" >"$T/shim/docker"
+chmod +x "$T/shim/docker"
+! PATH=$T/shim:$PATH deploy $S staging "$STORE_EXITS" && rc=0 || rc=$?
+check "a failing deploy whose removal Docker cannot confirm fails" test "$rc" = 0
+check "last_result is failed_unknown" eq "$(status $S staging last_result)" failed_unknown
 ! roll $S staging "$STORE_V1" && rc=0 || rc=$?
 check "rollback with no previous image fails" test "$rc" = 0
 check "staging and production do not share a volume" bash -c "docker volume inspect $P-$S-staging-data $P-$S-production-data >/dev/null"

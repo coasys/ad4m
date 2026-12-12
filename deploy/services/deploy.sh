@@ -250,7 +250,9 @@ move_to() {
     fi
   fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  if docker inspect "$NAME" >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+  # Gone only when a container list that succeeded does not name it.
+  local left
+  if ! left=$(docker ps -aq --filter "name=^${NAME}\$" 2>/dev/null) || [[ -n $left ]]; then
     set_status last_result failed_unknown last_failed_image "$target" last_failed_at "$(now)" message "the new image failed its gate, and Docker could not confirm the container was removed"
     log "the container's state is unknown; check docker ps"
     return 1
