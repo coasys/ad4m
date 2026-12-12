@@ -1203,6 +1203,7 @@ async fn a_failed_delta_removal_does_not_forget_the_address() {
     let (mut p, _ctx) = mounted(&lang).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
     let generation = p.active_mount_generation(&lang).await.unwrap();
+    let seq = next_mount_seq();
     gates::fail_next_removal();
     let err = p
         .apply_mount_delta(
@@ -1212,12 +1213,14 @@ async fn a_failed_delta_removal_does_not_forget_the_address() {
                 ..Default::default()
             },
             generation,
-            next_mount_seq(),
+            seq,
         )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("injected"), "{err}");
     assert_eq!(things(&p).await.len(), 2);
+    // The same sequence: a retry must still apply. A new sequence would hide
+    // a first attempt that recorded itself before the removal failed.
     p.apply_mount_delta(
         &lang,
         &MountDelta {
@@ -1225,7 +1228,7 @@ async fn a_failed_delta_removal_does_not_forget_the_address() {
             ..Default::default()
         },
         generation,
-        next_mount_seq(),
+        seq,
     )
     .await
     .unwrap();
