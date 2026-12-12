@@ -229,10 +229,18 @@ $drift"
     # What was packaged is the network's: its name and id, and the executor inside it.
     desktop_app_id="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).appId' "$we")"
     desktop_name="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).productName' "$we")"
-    effective=apps/we-electron/dist-electron/builder-effective-config.yaml
-    [ -f "$effective" ] || fail "electron-builder wrote no $effective"
-    grep -qxF "appId: $desktop_app_id.electron" "$effective" || fail "$effective is not the app $desktop_app_id.electron of the $WE_NETWORK network"
-    grep -qxF "productName: $desktop_name" "$effective" || fail "$effective is not named $desktop_name"
+    # The configuration electron-builder used, read as it reads it. electron-builder writes its
+    # builder-effective-config.yaml only outside CI on a terminal, so that file proves nothing here.
+    config="$(node --input-type=module -e 'const c = (await import(process.argv[1])).default; console.log(`${c.appId}\n${c.productName}`)' "$we/apps/we-electron/electron-builder.config.js")" ||
+      fail "apps/we-electron/electron-builder.config.js cannot be read"
+    [ "$config" = "$desktop_app_id.electron"$'\n'"$desktop_name" ] ||
+      fail "electron-builder.config.js is not the app $desktop_app_id.electron named $desktop_name of the $WE_NETWORK network"
+    # And the artifact carries that name: electron-builder names the AppImage and the .app after productName.
+    if [ "$target" = electron-linux ]; then
+      compgen -G "apps/we-electron/dist-electron/$desktop_name-*.AppImage" >/dev/null || fail "no AppImage named $desktop_name"
+    else
+      compgen -G "apps/we-electron/dist-electron/mac*/$desktop_name.app" >/dev/null || fail "no $desktop_name.app"
+    fi
     packaged="$("$root/scripts/find-packaged-executor.sh" apps/we-electron/dist-electron)" || fail "no ad4m-executor in the packaged app"
     node "$root/scripts/network-seed.cjs" check "$packaged" "$WE_NETWORK" || fail "the packaged executor is not a $WE_NETWORK build"
     if [ "$target" = electron-linux ]; then
