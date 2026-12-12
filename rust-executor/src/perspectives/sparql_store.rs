@@ -2427,8 +2427,8 @@ enum ImportKind {
 /// commit — so a reifier or a retracted link found here was written
 /// before the file, never by it, and its presence refuses the file:
 /// an import adds links that are new to the perspective, it never
-/// merges or retracts. A `Local` link goes to its owner's private store
-/// ([`SparqlStore::local_owner`]), so that store is read too.
+/// merges or retracts. A `Local` link goes to the private store of the store's viewer, the
+/// owner the import names, so that store is read too; with no viewer the file is refused.
 /// `ends_keys` is [`stored_tombstone_keys`]'s set.
 ///
 /// [`stored_tombstone_keys`]: crate::perspectives::monotonic::stored_tombstone_keys
@@ -2439,8 +2439,6 @@ fn build_segment_quads(
     segment: &LinkSegment,
 ) -> Result<SegmentQuads, Error> {
     let mut out = Vec::with_capacity(segment.elements.len());
-    // `local_owner` of each signer of a `Local` link in this segment.
-    let mut owners: HashMap<String, String> = HashMap::new();
     for &(start, end) in &segment.elements {
         let decorated: DecoratedLinkExpression =
             serde_json::from_slice(&segment.bytes[start as usize..end as usize]).map_err(|e| {
@@ -2467,12 +2465,19 @@ fn build_segment_quads(
                     &crate::perspectives::monotonic::ends_key_of(&link),
                 )
             });
-            let owner = (link.status == Some(LinkStatus::Local)).then(|| {
-                owners
-                    .entry(link.author.clone())
-                    .or_insert_with(|| store.local_owner(&link.author))
-                    .clone()
-            });
+            // A file holds no owner of its `Local` links, and the signer of one need not
+            // be the agent that stored it: the import names the owner ([`SparqlStore::view_for`]).
+            let owner = if link.status == Some(LinkStatus::Local) {
+                let Some(owner) = store.viewer.as_deref() else {
+                    return Err(import_refused!(
+                        "Perspective import: the link at byte {} is local, and the import names no owner for local links",
+                        start
+                    ));
+                };
+                Some(owner.to_string())
+            } else {
+                None
+            };
             // `None` for a `Local` link whose owner has no private store yet.
             let private = owner.as_deref().and_then(|did| store.private.get(did));
             kind = if crate::perspectives::monotonic::ended_by_stored(ends_keys, &link) {
@@ -3123,8 +3128,8 @@ impl SparqlStore {
     /// The agent whose private store takes, and gives up, a `Local` link written through this
     /// handle: the viewer, which is the agent that stores it, whoever signed it (`author`).
     ///
-    /// A handle with no viewer writes for no caller (a rebuild, a migration, an import of a
-    /// file, a background write): the link is its signer's when that is an agent of this
+    /// A handle with no viewer writes for no caller (a rebuild, a migration, a background
+    /// write): the link is its signer's when that is an agent of this
     /// executor, and the main agent's otherwise. Before there is a main agent, the signer's.
     pub(crate) fn local_owner(&self, author: &str) -> String {
         if let Some(viewer) = self.viewer.as_deref() {
@@ -4771,7 +4776,10 @@ impl SparqlStore {
     /// and the periodic re-check ([`PerspectiveInstance::recheck_links`],
     /// scope `CantCheck`) reads the log and judges it. A `Local` link is
     /// judged as a write judges it: the re-check reads no private store. A
-    /// tombstone that ends nothing bulk-loads like any link.
+    /// tombstone that ends nothing bulk-loads like any link. A `Local` link
+    /// goes to the private store of this handle's viewer, the owner the
+    /// import names: the file does not name who stored it. With no viewer,
+    /// a file that holds one is refused.
     ///
     /// A refusal of the file's content is an [`ImportRefused`] error (the
     /// RPC answers 400); a failure of the load itself (disk, worker,
@@ -10426,6 +10434,7 @@ mod tests {
         imported.add_link(&stored).unwrap();
         let before = quads_of(&imported);
         let err = imported
+            .view_for(&signer.did)
             .import_links_file(file.path(), &ImportSigners::default())
             .unwrap_err()
             .to_string();

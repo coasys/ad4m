@@ -355,6 +355,9 @@ pub struct ImportRequest {
     pub file_path: String,
     // Required when `type` is "perspective": the perspective to load into.
     pub perspective_uuid: Option<String>,
+    // For `type` "perspective": the agent whose `local` links the file holds (the agent that
+    // exported it). Required when the file holds a `local` link.
+    pub owner: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
