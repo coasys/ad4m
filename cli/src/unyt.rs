@@ -37,8 +37,10 @@ pub enum UnytFunctions {
     },
     /// Enter the 6-digit code from the verification email, or send a new one.
     VerifyEmail {
-        #[arg(long, required_unless_present = "resend")]
+        /// The 6-digit code from the verification email.
+        #[arg(long)]
         code: Option<String>,
+        /// Send a new code to the account's email instead of verifying a code.
         #[arg(long)]
         resend: bool,
     },
@@ -200,13 +202,21 @@ fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
-    let bytes = std::fs::read(path).with_context(|| {
-        format!(
-            "no host session at {} — run `ad4m unyt host-signup` or `ad4m unyt login` first",
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "not logged in (no host session at {}): run `ad4m unyt login --email \
+             <email>` (existing account) or `ad4m unyt host-signup --email \
+             <email>` (new)",
             path.display()
-        )
-    })?;
-    let session: HostSession = serde_json::from_slice(&bytes)?;
+        ),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read the host session at {}", path.display()))
+        }
+    };
+    let session: HostSession = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid host session at {}", path.display()))?;
     validate_index_url(&session.index)?;
     Ok(session)
 }
@@ -270,28 +280,71 @@ pub struct IndexClient {
     http: reqwest::Client,
 }
 
+/// A non-success index answer. `status` and the body's optional `code` stay
+/// machine-readable so a caller can add guidance for a known failure (e.g.
+/// signup on a registered email); `message` is the composed user-facing text.
+#[derive(Debug)]
+struct IndexError {
+    status: u16,
+    code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IndexError {}
+
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
+    let path = res.url().path().to_string();
     let text = res.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
-    let msg = body
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| text.chars().take(300).collect());
-    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-    Err(anyhow!(
-        "{what}: index answered {}{}: {msg}",
-        status.as_u16(),
-        if code.is_empty() {
-            String::new()
+    let code = body.get("code").and_then(Value::as_str).map(str::to_string);
+    let status_text = match &code {
+        Some(code) => format!("{} ({code})", status.as_u16()),
+        None => status.as_u16().to_string(),
+    };
+    let message = if let Some(msg) = body.get("error").and_then(Value::as_str) {
+        format!("{what}: index answered {status_text}: {msg}")
+    } else if !body.is_null() {
+        format!(
+            "{what}: index answered {status_text}: {}",
+            body.to_string().chars().take(300).collect::<String>()
+        )
+    } else {
+        // A non-JSON error body is usually a proxy's or an older index's HTML
+        // error page: report status and a hint, never the raw body.
+        let snippet: String = text
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        if status.as_u16() == 404 {
+            format!("{what}: the hosting index has no {path} (404) — is it an older version?")
+        } else if snippet.is_empty() {
+            format!("{what}: index answered {status_text} with an empty body — is it an older version or behind a proxy?")
+        } else if snippet.contains('<') {
+            format!("{what}: index answered {status_text} with an HTML error page — is it an older version or behind a proxy?")
         } else {
-            format!(" ({code})")
+            format!("{what}: index answered {status_text}: {snippet}")
         }
-    ))
+    };
+    Err(IndexError {
+        status: status.as_u16(),
+        code,
+        message,
+    }
+    .into())
 }
 
 fn validate_index_url(base: &str) -> Result<reqwest::Url> {
@@ -623,7 +676,16 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let terms = index.terms().await?;
             accept_beta_terms(&terms, accept_terms)?;
             let password = read_password()?;
-            let s = index.register(&email, &password, &terms).await?;
+            let s = index.register(&email, &password, &terms).await.map_err(|e| {
+                // The index answers 409 {"error": "Email already registered"}.
+                if e.downcast_ref::<IndexError>().is_some_and(|i| {
+                    i.status == 409 || i.message.contains("already registered")
+                }) {
+                    anyhow!("this email already has a host account: use `ad4m unyt login --email {email}`")
+                } else {
+                    e
+                }
+            })?;
             save_session(&path, &s)?;
             println!(
                 "Registered host {} on {}. A 6-digit code was sent to {}: run `ad4m unyt verify-email --code <code>`.",
@@ -645,6 +707,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             } else if let Some(code) = code {
                 index.verify_email(&s, &code).await?;
                 println!("Email verified. Next, on the executor machine: `ad4m --admin-credential <credential> unyt join`.");
+            } else {
+                bail!("no --code and no --resend: run `ad4m unyt verify-email --resend` to get a code, then `ad4m unyt verify-email --code 123456`");
             }
         }
         UnytFunctions::DeleteHost => {
@@ -711,8 +775,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             println!("Installing in the background: run `ad4m --admin-credential <credential> unyt status`.");
         }
         UnytFunctions::Status => {
-            if let Ok(s) = load_session(&path) {
-                match IndexClient::new(&s.index)?.me(&s).await {
+            match load_session(&path) {
+                Ok(s) => match IndexClient::new(&s.index)?.me(&s).await {
                     Ok(me) => println!(
                         "host: {} on {} (email verified: {})",
                         s.host_id,
@@ -720,9 +784,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                         me.get("emailVerified").unwrap_or(&Value::Null)
                     ),
                     Err(e) => println!("host: {} on {} ({e})", s.host_id, s.index),
-                }
-            } else {
-                println!("host: not logged in");
+                },
+                Err(e) => println!("host: {e:#}"),
             }
             let status = need_client()?
                 .ws()
@@ -753,6 +816,26 @@ mod tests {
             "roles": { "alliance": { "membrane_proof": "cHJvb2Y=", "dna_modifiers": { "network_seed": "prod-1-0-0" } } },
             "network_config": { "bootstrap_url": "https://bs.test" }
         })
+    }
+
+    /// `SESSION_ENV` and `PASSWORD_ENV` are process-global: a test that sets
+    /// them holds this lock and clears them on drop so a parallel test never
+    /// sees a stray override.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(SESSION_ENV);
+            std::env::remove_var(PASSWORD_ENV);
+        }
     }
 
     #[tokio::test]
@@ -834,6 +917,66 @@ mod tests {
         m.assert_async().await;
     }
 
+    /// `verify-email` with neither flag does nothing but must say what to do.
+    #[tokio::test]
+    async fn verify_email_without_flags_explains_the_next_step() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(
+            &path,
+            &HostSession {
+                index: DEFAULT_INDEX.into(),
+                host_id: "h1".into(),
+                auth_token: "tok".into(),
+                email: "a@b.c".into(),
+            },
+        )
+        .unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        let err = run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify-email --resend") && err.contains("verify-email --code"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_email_resend_alone_requests_a_new_code() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .match_header("authorization", "Bearer tok")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true,
+            },
+        )
+        .await
+        .unwrap();
+        resend.assert_async().await;
+    }
+
     #[tokio::test]
     async fn an_index_error_carries_status_and_message() {
         let mut server = mockito::Server::new_async().await;
@@ -853,6 +996,155 @@ mod tests {
             err.contains("401") && err.contains("Invalid credentials"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_json_error_prints_its_code() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(400)
+            .with_body(r#"{"error":"terms out of date","code":"terms_not_accepted"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("400")
+                && err.contains("terms out of date")
+                && err.contains("terms_not_accepted"),
+            "{err}"
+        );
+    }
+
+    /// A proxy's or an old index's HTML error page is summarized, never printed.
+    #[tokio::test]
+    async fn a_missing_endpoint_404_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body><h1>404 Not Found</h1></body></html>")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("404") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+        assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_non_json_error_body_is_never_printed_raw() {
+        for status in [502, 503] {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/hosts/login")
+                .with_status(status)
+                .with_header("content-type", "text/html")
+                .with_body("<html><body><h1>Bad Gateway</h1></body></html>")
+                .create_async()
+                .await;
+            let err = IndexClient::new(&server.url())
+                .unwrap()
+                .login("a@b.c", "x")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+        }
+        // A short plain-text body still surfaces — it is the useful part.
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(503)
+            .with_body("upstream unavailable")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("503") && err.contains("upstream unavailable"),
+            "{err}"
+        );
+    }
+
+    /// The index answers 409 {"error": "Email already registered"}.
+    #[tokio::test]
+    async fn signup_on_a_registered_email_points_to_login() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_body(r#"{"version":"beta-v1","text":"Test beta terms"}"#)
+            .create_async()
+            .await;
+        let register = server
+            .mock("POST", "/hosts/register")
+            .with_status(409)
+            .with_body(r#"{"error":"Email already registered"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("session.json");
+        std::env::set_var(SESSION_ENV, &session_file);
+        std::env::set_var(PASSWORD_ENV, "longpassword");
+        let err = run(
+            None,
+            UnytFunctions::HostSignup {
+                email: "a@b.c".into(),
+                index: server.url(),
+                accept_terms: true,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        register.assert_async().await;
+        assert!(
+            err.contains("already has a host account") && err.contains("unyt login --email a@b.c"),
+            "{err}"
+        );
+        assert!(
+            !session_file.exists(),
+            "no session is saved on a failed signup"
+        );
+    }
+
+    #[test]
+    fn unyt_help_shows_the_new_and_existing_account_flows() {
+        use clap::Parser;
+        let help = crate::ClapApp::try_parse_from(["ad4m", "unyt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "New account",
+            "host-signup --email",
+            "verify-email --code",
+            "Existing account",
+            "login --email",
+            "unyt join",
+            "unyt status",
+        ] {
+            assert!(help.contains(needle), "{needle}\n{help}");
+        }
     }
 
     #[tokio::test]
@@ -960,6 +1252,32 @@ mod tests {
             err.contains("host-signup") && err.contains("login"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_missing_session_says_to_log_in_or_sign_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_session(&dir.path().join("missing.json"))
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "not logged in",
+            "unyt login --email",
+            "existing account",
+            "unyt host-signup --email",
+        ] {
+            assert!(err.contains(needle), "{needle}\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_or_parsed_is_not_a_login_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let err = load_session(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid host session"), "{err}");
+        assert!(!err.contains("not logged in"), "{err}");
     }
 
     #[tokio::test]
@@ -1240,6 +1558,26 @@ mod tests {
             help.contains("verify-email") && help.contains("saved proof"),
             "{help}"
         );
+        // Bare `verify-email` and `--resend` without --code both parse; the
+        // command itself then prints what to do.
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false
+            }
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email", "--resend"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true
+            }
+        ));
     }
     #[test]
     fn unyt_auth_rejects_app_capabilities_before_the_connect_flow() {
