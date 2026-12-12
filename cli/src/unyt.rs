@@ -37,8 +37,10 @@ pub enum UnytFunctions {
     },
     /// Enter the 6-digit code from the verification email, or send a new one.
     VerifyEmail {
-        #[arg(long, required_unless_present = "resend")]
+        /// The 6-digit code from the verification email.
+        #[arg(long)]
         code: Option<String>,
+        /// Send a new code to the account's email instead of verifying a code.
         #[arg(long)]
         resend: bool,
     },
@@ -645,6 +647,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             } else if let Some(code) = code {
                 index.verify_email(&s, &code).await?;
                 println!("Email verified. Next, on the executor machine: `ad4m --admin-credential <credential> unyt join`.");
+            } else {
+                bail!("no --code and no --resend: run `ad4m unyt verify-email --resend` to get a code, then `ad4m unyt verify-email --code 123456`");
             }
         }
         UnytFunctions::DeleteHost => {
@@ -755,6 +759,26 @@ mod tests {
         })
     }
 
+    /// `SESSION_ENV` and `PASSWORD_ENV` are process-global: a test that sets
+    /// them holds this lock and clears them on drop so a parallel test never
+    /// sees a stray override.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(SESSION_ENV);
+            std::env::remove_var(PASSWORD_ENV);
+        }
+    }
+
     #[tokio::test]
     async fn signup_returns_a_session_and_it_round_trips_0600() {
         let mut server = mockito::Server::new_async().await;
@@ -832,6 +856,66 @@ mod tests {
             .await
             .unwrap();
         m.assert_async().await;
+    }
+
+    /// `verify-email` with neither flag does nothing but must say what to do.
+    #[tokio::test]
+    async fn verify_email_without_flags_explains_the_next_step() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(
+            &path,
+            &HostSession {
+                index: DEFAULT_INDEX.into(),
+                host_id: "h1".into(),
+                auth_token: "tok".into(),
+                email: "a@b.c".into(),
+            },
+        )
+        .unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        let err = run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify-email --resend") && err.contains("verify-email --code"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_email_resend_alone_requests_a_new_code() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .match_header("authorization", "Bearer tok")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true,
+            },
+        )
+        .await
+        .unwrap();
+        resend.assert_async().await;
     }
 
     #[tokio::test]
@@ -1240,6 +1324,26 @@ mod tests {
             help.contains("verify-email") && help.contains("saved proof"),
             "{help}"
         );
+        // Bare `verify-email` and `--resend` without --code both parse; the
+        // command itself then prints what to do.
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false
+            }
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email", "--resend"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true
+            }
+        ));
     }
     #[test]
     fn unyt_auth_rejects_app_capabilities_before_the_connect_flow() {
