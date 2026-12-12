@@ -180,12 +180,28 @@ Make one key per environment, on an operator's machine, not on the host:
 ssh-keygen -t ed25519 -N '' -C deploy-<env> -f deploy-<env>
 ```
 
-Give the host the public half with a forced command, so the key can run nothing else (no shell,
-no port forwarding, no agent):
+Copy only the public half to the host; the private half never goes there:
 
 ```bash
-echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env>\" $(cat deploy-<env>.pub)" \
+scp deploy-<env>.pub <you>@<host>:/tmp/deploy-<env>.pub
+```
+
+On the host, add it with a forced command, so the key can run nothing else (no shell, no port
+forwarding, no agent). This creates `.ssh` (700) and `authorized_keys` (600) when they are missing
+and appends to an existing file:
+
+```bash
+sudo -u coasys-deploy install -d -m 700 ~coasys-deploy/.ssh
+sudo -u coasys-deploy touch ~coasys-deploy/.ssh/authorized_keys
+sudo -u coasys-deploy chmod 600 ~coasys-deploy/.ssh/authorized_keys
+echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env>\" $(cat /tmp/deploy-<env>.pub)" \
   | sudo -u coasys-deploy tee -a ~coasys-deploy/.ssh/authorized_keys >/dev/null
+rm /tmp/deploy-<env>.pub
+```
+
+Back on the operator's machine:
+
+```bash
 ssh -i deploy-<env> coasys-deploy@<host> status identity-store
 ```
 
