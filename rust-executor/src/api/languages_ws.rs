@@ -262,8 +262,9 @@ async fn apply_template(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 }
 
 /// `language.applyTemplate` minus the publish: save and load on this machine.
-/// Template parameters are public metadata; per-user secrets belong in local
-/// language settings.
+/// Template parameters are public metadata. Language settings are one
+/// settings.json per language address, shared by every user, and
+/// language.all and language.get return them unredacted.
 async fn apply_template_local(
     params: Value,
     _ctx: Arc<RequestContext>,
@@ -381,7 +382,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .long()
         .guard(Guard::Cap(LANGUAGE_CREATE_CAPABILITY.clone()));
     // The local twin of applyTemplate: same templating, nothing published.
-    // Template data is public metadata; secrets belong in local language settings.
+    // Template data is public metadata. Language settings are one settings.json
+    // per language address, shared by every user, and language.all and
+    // language.get return them unredacted.
     map.method::<ApplyTemplateRequest, LanguageRef>(
         "language.applyTemplateLocal",
         apply_template_local,

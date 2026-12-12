@@ -1,7 +1,9 @@
 //! `apply_template_local`: template a bundle on this machine only — read the
 //! source from the local languages directory, save it and load it. The
 //! language language is never asked and nothing is published. Template data
-//! is public metadata; per-user secrets belong in local language settings.
+//! is public metadata. Language settings are one settings.json per language
+//! address, shared by every user, and language.all and language.get return
+//! them unredacted.
 
 use super::error::LanguageError;
 use super::language_runtime::{LanguageOperation, LanguageRuntimeRequest};

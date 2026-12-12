@@ -1772,8 +1772,9 @@ impl LanguageController {
 
     /// Template `source_language_hash` with `template_data` from the bundle on this
     /// machine, save it and load it. Publishes nothing and reads nothing from the
-    /// language language. Template data is public metadata; per-user secrets
-    /// belong in local language settings. Refuses a `var happ = ` source because it
+    /// language language. Template data is public metadata. Language settings
+    /// are one settings.json per language address, shared by every user, and
+    /// language.all and language.get return them unredacted. Refuses a `var happ = ` source because it
     /// writes the template data into the DNA properties (`read_and_template_holochain_dna`).
     pub async fn apply_template_local(
         &self,
