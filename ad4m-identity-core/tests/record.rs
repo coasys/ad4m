@@ -1102,7 +1102,7 @@ fn a_revoked_or_bot_device_cannot_sign_a_record() {
 }
 
 #[test]
-fn the_current_master_signs_a_record_and_a_replaced_one_does_not() {
+fn the_current_master_signs_a_record_and_a_rotated_out_one_does_not() {
     let mut log = devices_log();
     let by_master = sealed_by(&log, 1, true, &master(log.n));
     assert_eq!(by_master.signer, "m0");
@@ -2159,7 +2159,7 @@ fn the_receipt_round_trips_as_json_and_names_the_signed_envelope() {
 
 /// Lal's P2-2 at 8f8a46e56: a stored record's attestation is checked against the master that
 /// was current when the store receipted it, as the envelope's writer is. A record receipted
-/// after a rotation whose recovery key is attested by the replaced master is refused, and so is
+/// after a rotation whose recovery key is attested by the rotated-out master is refused, and so is
 /// one receipted before the rotation attested by the master that only came in with it. The
 /// honest store refuses both at the write; a reader that trusts the receipt alone must too.
 #[test]
@@ -2193,7 +2193,7 @@ fn a_stored_attestation_is_by_the_master_valid_at_the_receipt() {
     );
     assert!(
         matches!(read, Err(RecordError::Attestation(_))),
-        "an attestation by the replaced master, receipted after the rotation, opened: {read:?}"
+        "an attestation by the rotated-out master, receipted after the rotation, opened: {read:?}"
     );
 
     // Attested by m1 (sealed after the rotation), receipted before it, when m1 was not a

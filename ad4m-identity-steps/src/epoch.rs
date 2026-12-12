@@ -1,7 +1,7 @@
 //! The way back from a lost custody epoch: a device that lost its count of the changes to the
 //! master key it keeps (a file of its custody folder gone) will not change or remove that key on
 //! its own. The 12 words, once checked to make the identity's current master, start the count
-//! again — taken by "Replace my master key" before it rotates, and by a restore before its
+//! again — taken by "Rotate master key" before it rotates, and by a restore before its
 //! rotation stages and before each try at enrolling after it.
 
 use ad4m_identity_client::{ClientError, ExecutorRpc, VaultError, ViaExecutor};

@@ -29,7 +29,7 @@ pub fn words_refused(e: &WordsError) -> (String, Option<usize>) {
             None,
         ),
         WordsError::Index(_) => (
-            "Your master key can't be replaced again with this recovery phrase.".into(),
+            "Your master key can't be rotated again with this recovery phrase.".into(),
             None,
         ),
     }

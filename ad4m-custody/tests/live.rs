@@ -975,7 +975,7 @@ async fn make_link_and_revoke_through_the_custody_service() {
 /// A desktop executor — `--custody-channel` with the custody credential on stdin, no `--operator`,
 /// so no operator record — joins the identity of the first holder that links it, through its own
 /// custody service as the desktop apps run it ("Show code" here, "Enter code" on the
-/// holder). B takes the master key, and after the holder replaces it, takes the new one the
+/// holder). B takes the master key, and after the holder rotates it, takes the new one the
 /// holder sends it. Its join records the operator (`FirstRun`; the claim alone records nothing): while
 /// bound an offer of another identity is refused `already-linked`, and after the holder revokes
 /// its key, `first-link` — before anything reaches the store.
@@ -1245,12 +1245,12 @@ async fn a_desktop_executor_takes_its_first_link_as_its_operator() {
         "B keeps the holder's master key"
     );
 
-    // The holder replaces the master key with its words. B kept the old one, so A sends B the new
+    // The holder rotates the master key with its words. B kept the old one, so A sends B the new
     // one sealed to B's custody enc key, and B takes it behind the passphrase it keeps the old one
     // under.
-    let enter = holder.start(IdentityStep::ReplaceMaster).await.unwrap();
+    let enter = holder.start(IdentityStep::RotateMaster).await.unwrap();
     assert!(
-        matches!(&enter, Screen::EnterWords { purpose, .. } if *purpose == "replace"),
+        matches!(&enter, Screen::EnterWords { purpose, .. } if *purpose == "rotate"),
         "{enter:?}"
     );
     let unlock = holder
@@ -1263,7 +1263,7 @@ async fn a_desktop_executor_takes_its_first_link_as_its_operator() {
         matches!(unlock, Screen::EnterPassphrase { error: None }),
         "{unlock:?}"
     );
-    let replaced = holder
+    let rotated = holder
         .step(StepInput::Passphrase {
             passphrase: PASSPHRASE.into(),
             confirm: None,
@@ -1271,8 +1271,8 @@ async fn a_desktop_executor_takes_its_first_link_as_its_operator() {
         .await
         .unwrap();
     assert!(
-        matches!(replaced, Screen::MasterReplaced { index: 1, .. }),
-        "{replaced:?}"
+        matches!(rotated, Screen::MasterRotated { index: 1, .. }),
+        "{rotated:?}"
     );
     let a_sealed = FileStore::new(world.dir.join("custody-a"))
         .get(&item_name(scid))

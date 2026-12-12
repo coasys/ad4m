@@ -102,7 +102,7 @@ fn encryption_keys_leave_out_bots() {
 #[test]
 fn content_signers_resolve_device_keys_only() {
     // A master never signs for the person (spec section 9): `device_key_id_of` answers no
-    // master, current or replaced, while `key_id_of` still finds every key of the log.
+    // master, current or rotated out, while `key_id_of` still finds every key of the log.
     let mut log = Log::new();
     let bot_id = log.add(KeyLife::Bot); // d2 at 1
     log.rotate(&[], false); // m1 at 2

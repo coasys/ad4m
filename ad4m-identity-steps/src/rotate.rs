@@ -1,4 +1,4 @@
-//! Replace the master key with the next one the 12 words make. Any device of the identity may:
+//! Rotate the master key to the next one the 12 words make. Any device of the identity may:
 //! the words, not a kept key, sign the rotation, and the device keeps the new key. The other
 //! apps that kept the old key are sent the new one; a push that fails stays on the retry list.
 

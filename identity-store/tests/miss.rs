@@ -187,7 +187,7 @@ async fn an_append_whose_fold_would_pass_a_small_budget_is_refused_whole_but_a_r
 
     // The log is at its budget. The owner's `rotate` (the recovery from a stolen master) is
     // still taken, and so is a batch of rotations, which take the live part past the budget
-    // (each adds an event hash and a master's slot; the master it replaces leaves the live part
+    // (each adds an event hash and a master's slot; the master it rotates out leaves the live part
     // only its slot). The store's fold holds at least the person's: an append clones the held
     // fold, so its vectors grow from their length.
     let mut grown = 0;

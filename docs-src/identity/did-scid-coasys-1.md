@@ -215,7 +215,7 @@ rule. Each rule names the error that the reference implementation returns
 and the seq that ended it, whether a key carries the bot mark, `next`, and `ended`.
 
 - `key_valid_at(k, s)`: `k` (a key id or a signing multikey) was added at or before `s` and not
-  revoked, replaced, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
+  revoked, rotated out, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
   valid below *N*.
 - The current master is the last master, until the log ends.
 
@@ -304,7 +304,7 @@ reference is `ad4m_identity_core::did_document`.
 | Standing device key `dN` valid at *s* (`key_valid_at`) | `verificationMethod` `#dN`: `Multikey`, `publicKeyMultibase` = its `sign`. Listed in `authentication` and `assertionMethod` | devices sign as the person: links, records, logins |
 | Bot key valid at *s* | `verificationMethod` `#dN` with `"coasys:bot": true`. Listed only in `capabilityInvocation`, never in `authentication` or `assertionMethod` | a bot is not the person: a generic verifier must not take a bot's statement as the person's |
 | The `enc` key of each standing key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
-| A key revoked, replaced, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
+| A key revoked, rotated out, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
 | Masters `mN` | absent | masters control the log, not the subject's statements; the log never lets them sign for the person |
 | Next-key commitment | absent | a log parameter, not a key |
 | Ended log | no verification methods, every relationship empty; metadata `deactivated: true` | DID Core's deactivation |
@@ -591,7 +591,7 @@ Coasys identity store adds these checks:
   what a log costs a host to hold or replay. The budget (default 16 MiB, configurable; a log
   of 16 384 rotations takes under 7 MB) has two bounds on the replayed state of the log in
   memory: its live part, the state without the records of keys revoked at the head (device
-  keys revoked, masters replaced by a `rotate`), may take at most the budget, and the whole
+  keys revoked, masters rotated out by a `rotate`), may take at most the budget, and the whole
   state, revoked keys included, at most twice it. The store refuses an append after which
   either bound would be passed, and stores none of the append's events (`400 log-too-large`).
   A log that reaches the budget may still take an event small enough to fit. Revoking keys
@@ -763,7 +763,7 @@ multibase) is that key over `signing_bytes("coasys:private-record", {scid, versi
 keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
 `recoveryAttestation` as `null`. A host checks the signature against the log at its head before
 it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
-envelope, or one by a key revoked, replaced or with the bot mark, is refused. A host also
+envelope, or one by a key revoked, rotated out or with the bot mark, is refused. A host also
 refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
 less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), a
 reader's key (the recovery key included) that is also the `enc` of another key the log has ever
@@ -1421,7 +1421,7 @@ current master key:
   through, a repeat confirms the same offer while it runs, since the executor accepts no other
   claim. When the log already lists the device key and its executor records no identity, the
   app publishes the listing event again, which the host already holds, so the executor records it.
-- *Refreshes a replaced master key* by taking the current one from its joined inbox, else
+- *Refreshes a rotated-out master key* by taking the current one from its joined inbox, else
   asking a holder with `send-master` and then forgetting its own key, so a request that fails
   to post is made again at the next refresh. It forgets its key only when
   the vault can tell the key's index (authenticated with the key, not a note beside it) and
@@ -1446,7 +1446,7 @@ current master key:
   posted the request (its signed store request, by that device key at a position the log
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
-  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed, or with the log moved to another master before it, is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, for the identity the pending revoke names, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
+  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed, or with the log moved to another master before it, is reported as such (the master is rotated, the keys are not revoked), and a separate resume publishes only the revoke, for the identity the pending revoke names, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
   request with a store request the master key signs (after a rotation, master *n*+1). A deletion
   that fails (an unlock that expired by then signs none) does not undo the answer: the app
   reports both, and the request stays in the box. After a rotation that landed with the `revoke`
