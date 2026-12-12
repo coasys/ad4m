@@ -585,6 +585,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "perspective.linkMutations",
         || json!({ "mutations": { "additions": [link()], "removals": [] } }),
     ),
+    (
+        "perspective.overlayLinkMutations",
+        || json!({ "mutations": { "additions": [link()], "removals": [] } }),
+    ),
     ("perspective.registerShapes", || json!({ "shapes": [] })),
     (
         "perspective.mutate",

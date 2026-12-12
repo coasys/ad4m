@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-255 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 41, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 19.
+257 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 41, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 19.
 
 | Method | Guard |
 |---|---|
@@ -349,6 +349,7 @@ the guard checked:
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.ensureOverlay` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.evaluateGetters` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
@@ -361,6 +362,7 @@ the guard checked:
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.overlayLinkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.queryLinks` | `Owns(Perspective uuid, perspective:READ)` |

@@ -7,7 +7,7 @@
 use super::side_effects::generated_verb_writes;
 use super::Ad4mMcpHandler;
 use crate::mcp::shacl::{self, ShaclProperty};
-use crate::perspectives::{all_perspectives, get_perspective};
+use crate::perspectives::all_perspectives;
 use crate::types::Link;
 use crate::types::{LinkQuery, LinkStatus};
 use rmcp::model::{CallToolResult, Content, Tool};
@@ -37,9 +37,9 @@ impl Ad4mMcpHandler {
                 continue;
             }
 
-            let perspective = match get_perspective(&uuid) {
-                Some(p) => p,
-                None => continue,
+            let perspective = match self.get_readable_perspective(&uuid).await {
+                Ok(p) => p,
+                Err(_) => continue,
             };
 
             let classes = shacl::load_classes(&perspective).await;

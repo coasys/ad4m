@@ -695,10 +695,10 @@ impl Ad4mMcpHandler {
         &self,
         perspective_id: &str,
     ) -> Result<PerspectiveInstance, String> {
-        let (perspective, _) = self
+        let (perspective, session) = self
             .admitted_perspective(perspective_id, perspective_query_capability)
             .await?;
-        Ok(perspective)
+        Ok(perspective.scoped_view(session.acts_as_did().as_deref()))
     }
 
     /// [`Self::get_readable_perspective`], and the gate its query runs under: the one every
@@ -718,6 +718,7 @@ impl Ad4mMcpHandler {
         let (perspective, session) = self
             .admitted_perspective(perspective_id, perspective_query_capability)
             .await?;
+        let perspective = perspective.scoped_view(session.acts_as_did().as_deref());
         let gate =
             crate::perspectives::sparql_store::query_gate(&request_context(session), &perspective)
                 .await;
