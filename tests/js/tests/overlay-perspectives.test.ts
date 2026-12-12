@@ -16,7 +16,7 @@ const PASSWORD = "overlay-perspectives-password";
 const SEED = path.join(__dirname, "..", "bootstrapSeed.json");
 const DIFF_SYNC = readFileSync(path.join(__dirname, "..", "scripts", "perspective-diff-sync-hash"), "utf8").trim();
 const JOIN = `SELECT ?title WHERE {
-    ?message <overlay-test://type> <overlay-test://Message> .
+    ?message <rdf://type> <overlay-test://Message> .
     ?message <overlay-test://title> ?title .
 }`;
 
@@ -97,7 +97,7 @@ describe("per-owner overlay perspectives [multi-user]", function () {
         await p1.registerShapes([shape]);
         await alice.perspective.addLink(base.uuid, new Link({
             source: "overlay-test://message/1",
-            predicate: "overlay-test://type",
+            predicate: "rdf://type",
             target: "overlay-test://Message",
         }), "shared");
 
@@ -127,7 +127,7 @@ describe("per-owner overlay perspectives [multi-user]", function () {
             const rows = await proxy.querySparql(JOIN);
             expect(text(rows)).to.include(own);
             expect(text(rows)).to.not.include(other);
-            const links = await proxy.get(new LinkQuery({}));
+            const links = await proxy.get(new LinkQuery({ source: "overlay-test://message/1" }));
             expect(links).to.have.length(2);
             expect(text(links)).to.include(own);
             expect(text(links)).to.not.include(other);

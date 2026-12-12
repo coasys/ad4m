@@ -19,6 +19,14 @@ const MESSAGE_SDNA: &str = r#"{
   ]
 }"#;
 
+const GETTER_MESSAGE_SDNA: &str = r#"{
+  "target_class": "overlay-test://GetterMessage",
+  "properties": [
+    {"path":"overlay-test://title","name":"computedTitle","datatype":"xsd:string",
+     "getter":"SELECT ?value WHERE { <Base> <overlay-test://title> ?value }"}
+  ]
+}"#;
+
 async fn empty_perspective() -> PerspectiveInstance {
     let (perspective, _, _) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
@@ -104,11 +112,23 @@ const JOIN: &str = r#"SELECT ?title WHERE {
 
 #[tokio::test]
 async fn owner_overlays_join_and_isolate_every_caller_read_path() {
-    let p = perspective().await;
+    let mut p = perspective().await;
+    p.register_shape_json(GETTER_MESSAGE_SDNA, &AgentContext::main_agent())
+        .await
+        .unwrap();
     let signer = TestSigner::generate();
     type_base(&p, &signer).await;
     let base_links = p.get_links(&LinkQuery::default()).await.unwrap().len();
+    let base_added = p
+        .metrics
+        .links_added
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let base_removed = p
+        .metrics
+        .links_removed
+        .load(std::sync::atomic::Ordering::Relaxed);
     titles(&p, &signer).await;
+    assert_eq!(p.overlay_link_write_totals(), (2, 0));
 
     let alice = p.scoped_view(Some(ALICE));
     let bob = p.scoped_view(Some(BOB));
@@ -131,7 +151,11 @@ async fn owner_overlays_join_and_isolate_every_caller_read_path() {
 
     for (view, private, other) in [(&alice, "Alice", "Bob"), (&bob, "Bob", "Alice")] {
         let links = view.get_links(&LinkQuery::default()).await.unwrap();
-        assert_eq!(links.len(), base_links + 2, "base={base_links}, links={links:#?}");
+        assert_eq!(
+            links.len(),
+            base_links + 1,
+            "base={base_links}, links={links:#?}"
+        );
         assert!(links.iter().any(|link| link.data.target.contains(private)));
         assert!(!links.iter().any(|link| link.data.target.contains(other)));
         let first = view
@@ -149,12 +173,15 @@ async fn owner_overlays_join_and_isolate_every_caller_read_path() {
         let getters = view
             .evaluate_getters_stopped(
                 &EvalStop::none(),
-                "Message",
+                "GetterMessage",
                 &["overlay-test://message/1".to_string()],
                 None,
             )
             .unwrap();
-        assert!(getters.contains(private) && !getters.contains(other));
+        assert!(
+            getters.contains(private) && !getters.contains(other),
+            "computed getter scope for {private}: {getters}"
+        );
         assert_eq!(
             view.sparql_store
                 .link_counts(&EvalStop::none())
@@ -162,10 +189,23 @@ async fn owner_overlays_join_and_isolate_every_caller_read_path() {
                 .unwrap(),
             (base_links as u64 + 1, base_links as u64)
         );
+        let status = view.status(&EvalStop::none()).await.unwrap();
+        assert_eq!(status.store.links_added, base_added + 1, "{private}");
+        assert_eq!(status.store.links_removed, base_removed, "{private}");
+        assert!(status.last_activity_at.is_some(), "{private}");
     }
 
-    // An overlay never becomes another registered perspective.
+    // An overlay never becomes another registered perspective. Executor-wide
+    // write metrics aggregate both independent stores by the one base UUID.
     crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+    let metrics = crate::metrics::snapshot().await;
+    let row = metrics
+        .perspectives
+        .iter()
+        .find(|row| row.uuid == p.uuid)
+        .unwrap();
+    assert_eq!(row.links_added, base_added + 2);
+    assert_eq!(row.links_removed, base_removed);
     assert_eq!(
         crate::perspectives::all_perspectives()
             .iter()
@@ -325,13 +365,299 @@ async fn model_subscriptions_join_only_the_subscribers_overlay() {
     }
 }
 
+#[tokio::test]
+async fn abstract_subscriptions_refresh_from_their_subscribers_overlay() {
+    const TEXT: &str = r#"{
+      "target_class":"abstract-test://TextContent",
+      "abstract":true,
+      "properties":[{"path":"abstract-test://text","name":"text","max_count":1}]
+    }"#;
+    const CHAT: &str = r#"{
+      "target_class":"abstract-test://Chat",
+      "constructor_actions":[{"action":"addLink","source":"this","predicate":"abstract-test://kind","target":"abstract-test://chat"}],
+      "properties":[
+        {"path":"abstract-test://kind","name":"kind","has_value":"abstract-test://chat","min_count":1,"max_count":1},
+        {"path":"abstract-test://message","name":"text","max_count":1}
+      ]
+    }"#;
+    const MESSAGE: &str = r#"{
+      "target_class":"abstract-test://PrivateMessage",
+      "constructor_actions":[{"action":"addLink","source":"this","predicate":"abstract-test://entryType","target":"abstract-test://privateMessage"}],
+      "properties":[
+        {"path":"abstract-test://entryType","name":"type","has_value":"abstract-test://privateMessage","min_count":1,"max_count":1},
+        {"path":"abstract-test://body","name":"body","max_count":1,"alias":{"TextContent":"text"}}
+      ]
+    }"#;
+    let mut p = empty_perspective().await;
+    for shape in [TEXT, CHAT] {
+        p.register_shape_json(shape, &AgentContext::main_agent())
+            .await
+            .unwrap();
+    }
+    for (owner, id, connection) in [
+        (ALICE, "abstract-a", "abstract-ca"),
+        (BOB, "abstract-b", "abstract-cb"),
+    ] {
+        p.scoped_view(Some(owner))
+            .model_subscribe_and_query(
+                &EvalStop::none(),
+                "TextContent".into(),
+                r#"{"includeUnverified":true}"#.into(),
+                id.into(),
+                connection.into(),
+                Some(owner.into()),
+            )
+            .await
+            .unwrap();
+    }
+
+    let signer = TestSigner::generate();
+    let mut private =
+        crate::perspectives::shacl_parser::parse_shacl_to_links(MESSAGE, "PrivateMessage")
+            .unwrap()
+            .into_iter()
+            .map(|link| {
+                let mut link = LinkExpression::from(signer.sign(link));
+                link.status = Some(LinkStatus::Local);
+                link
+            })
+            .collect::<Vec<_>>();
+    for (predicate, target) in [
+        (
+            "abstract-test://entryType",
+            "abstract-test://privateMessage",
+        ),
+        ("abstract-test://body", "literal://string:Early-private"),
+    ] {
+        private.push(signed(
+            &signer,
+            "abstract-test://record/early",
+            predicate,
+            target,
+            LinkStatus::Local,
+        ));
+    }
+    p.apply_overlay_diff(ALICE, additions(private), false)
+        .await
+        .unwrap();
+    recheck_overlay_writes(&p).await;
+    {
+        let queries = p.subscribed_queries.lock().await;
+        assert!(queries["abstract-a"].last_result.contains("Early-private"));
+        assert!(!queries["abstract-b"].last_result.contains("Early-private"));
+    }
+
+    for (predicate, target) in [
+        (
+            "abstract-test://entryType",
+            "abstract-test://privateMessage",
+        ),
+        ("abstract-test://body", "literal://string:Late-private"),
+    ] {
+        let late = signed(
+            &signer,
+            "abstract-test://record/late",
+            predicate,
+            target,
+            LinkStatus::Local,
+        );
+        p.apply_overlay_diff(ALICE, additions(vec![late]), false)
+            .await
+            .unwrap();
+    }
+    recheck_overlay_writes(&p).await;
+    let queries = p.subscribed_queries.lock().await;
+    assert!(queries["abstract-a"].last_result.contains("Late-private"));
+    assert!(!queries["abstract-a"].last_result.contains("Bob"));
+    assert!(!queries["abstract-b"].last_result.contains("Late-private"));
+    drop(queries);
+    for (id, connection) in [("abstract-a", "abstract-ca"), ("abstract-b", "abstract-cb")] {
+        p.dispose_query_subscription(id, connection).await;
+    }
+}
+
+#[tokio::test]
+async fn main_agent_overlay_writes_wake_none_scoped_subscriptions() {
+    let p = perspective().await;
+    let main = did_for_context(&AgentContext::main_agent()).unwrap();
+    p.persisted
+        .update(|handle| {
+            handle
+                .owners
+                .get_or_insert_with(Vec::new)
+                .push(main.clone());
+        })
+        .await;
+    const WATCH: &str = "SELECT ?source ?target WHERE { ?source <overlay-test://title> ?target }";
+    let (_, revision, _) = p
+        .scoped_view(None)
+        .subscribe_and_query(
+            &EvalStop::none(),
+            WATCH.to_string(),
+            "watch-main".into(),
+            "conn-main".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(revision, 0);
+
+    let signer = TestSigner::generate();
+    p.apply_overlay_diff(
+        &main,
+        additions(vec![signed(
+            &signer,
+            "overlay-test://message/1",
+            "overlay-test://title",
+            "literal://string:Main-private",
+            LinkStatus::Local,
+        )]),
+        false,
+    )
+    .await
+    .unwrap();
+    recheck_overlay_writes(&p).await;
+
+    let queries = p.subscribed_queries.lock().await;
+    assert_eq!(queries["watch-main"].revision, 1);
+    assert!(queries["watch-main"].last_result.contains("Main-private"));
+    drop(queries);
+    p.dispose_query_subscription("watch-main", "conn-main")
+        .await;
+}
+
+#[tokio::test]
+async fn rekey_moves_an_overlay_and_its_pending_subscription_changes() {
+    const NEW: &str = "did:test:overlay-new-main";
+    let p = empty_perspective().await;
+    let signer = TestSigner::generate();
+    let private = signed(
+        &signer,
+        "overlay-test://message/1",
+        "overlay-test://title",
+        "literal://string:Before-rekey",
+        LinkStatus::Local,
+    );
+    p.apply_overlay_diff(ALICE, additions(vec![private]), false)
+        .await
+        .unwrap();
+    p.move_overlay_owner(ALICE, NEW).await.unwrap();
+
+    assert!(!p.has_overlay(ALICE));
+    assert!(p.has_overlay(NEW));
+    let pending = p.overlay_changed_predicates.lock().await;
+    assert!(!pending.contains_key(ALICE));
+    assert!(pending.contains_key(NEW));
+    drop(pending);
+    let links = p
+        .scoped_view(Some(NEW))
+        .get_links(&LinkQuery::default())
+        .await
+        .unwrap();
+    assert!(links
+        .iter()
+        .any(|link| link.data.target.contains("Before-rekey")));
+}
+
+#[tokio::test]
+async fn notification_triggers_read_only_their_owners_overlay() {
+    let p = perspective().await;
+    let signer = TestSigner::generate();
+    type_base(&p, &signer).await;
+    titles(&p, &signer).await;
+    for owner in [ALICE, BOB] {
+        crate::db_backend::db_backend()
+            .add_notification(
+                crate::types::NotificationInput {
+                    description: "owner overlay".into(),
+                    app_name: "overlay-test".into(),
+                    app_url: "http://overlay.test".into(),
+                    app_icon_path: "".into(),
+                    trigger: JOIN.into(),
+                    perspective_ids: vec![p.uuid.clone()],
+                    webhook_url: "http://overlay.test/hook".into(),
+                    webhook_auth: "not-used".into(),
+                },
+                owner,
+                true,
+            )
+            .unwrap();
+    }
+    let matches = p.calc_notification_trigger_matches().await.unwrap();
+    assert_eq!(matches.len(), 2);
+    for (notification, rows) in matches {
+        let row = serde_json::to_string(&rows).unwrap();
+        match notification.owner_did.as_str() {
+            ALICE => {
+                assert!(row.contains("Alice") && !row.contains("Bob"), "{row}");
+            }
+            BOB => {
+                assert!(row.contains("Bob") && !row.contains("Alice"), "{row}");
+            }
+            other => panic!("unexpected notification owner {other}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_owner_update_cannot_delete_a_readded_overlay() {
+    let p = empty_perspective().await;
+    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+    p.ensure_overlay(ALICE).unwrap();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let hook_barrier = barrier.clone();
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let reached = std::sync::Mutex::new(Some(reached_tx));
+    let hook: crate::perspectives::RoutingCacheWriteHook = std::sync::Arc::new(move || {
+        if let Some(reached) = reached.lock().unwrap().take() {
+            reached.send(()).unwrap();
+        }
+        hook_barrier.wait();
+    });
+    let removing = p.clone();
+    let remove = tokio::spawn(crate::perspectives::BEFORE_OVERLAY_RECONCILE.scope(
+        hook,
+        async move {
+            crate::perspectives::update_perspective_with(&removing.uuid, |handle| {
+                handle.owners = Some(vec![BOB.to_string()]);
+            })
+            .await
+            .unwrap();
+        },
+    ));
+    reached_rx.await.unwrap();
+
+    let readding = p.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let readd = tokio::spawn(async move {
+        started_tx.send(()).unwrap();
+        crate::perspectives::update_perspective_with(&readding.uuid, |handle| {
+            handle.owners = Some(vec![ALICE.to_string(), BOB.to_string()]);
+        })
+        .await
+        .unwrap();
+        readding.ensure_overlay(ALICE).unwrap();
+    });
+    started_rx.await.unwrap();
+    // The hook and this wait are the two barrier parties. In the serialized
+    // order, reconciliation finishes before the re-add can enter the writer.
+    barrier.wait();
+    remove.await.unwrap();
+    readd.await.unwrap();
+
+    assert!(p.has_overlay(ALICE));
+    crate::perspectives::unregister_perspective(&p.uuid);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn overlays_reopen_leave_with_their_owner_and_die_with_the_base() {
-    let directory = tempfile::tempdir().unwrap();
-    crate::perspectives::set_app_data_path(directory.path().to_string_lossy().to_string());
+    let data = super::overlays::TestDataPath::new();
+    let directory = data.path();
     let p = perspective().await;
     let signer = TestSigner::generate();
+    type_base(&p, &signer).await;
     titles(&p, &signer).await;
     let handle = p.persisted.snapshot();
     drop(p);
@@ -386,11 +712,7 @@ async fn overlays_reopen_leave_with_their_owner_and_die_with_the_base() {
         .get_perspective_overlays(&handle.uuid)
         .unwrap()
         .is_empty());
-    assert!(!directory
-        .path()
-        .join("perspectives")
-        .join(&handle.uuid)
-        .exists());
+    assert!(!directory.join("perspectives").join(&handle.uuid).exists());
 }
 
 #[tokio::test]
@@ -447,16 +769,22 @@ async fn duplicate_links_use_overlay_status_once_and_cursor_pages_do_not_shorten
         bob.sparql_store.quad_count()
     );
 
-    let status = r#"SELECT ?status WHERE {
+    let status = r#"SELECT ?reifier ?status WHERE {
         ?reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>
-            <<( <overlay-test://duplicate> <overlay-test://title> "same" )>> .
+            <<( <overlay-test://duplicate> <overlay-test://title> ?target )>> .
+        FILTER(STR(?target) = "literal://string:same")
         ?reifier <ad4m://ontology/status> ?status .
     }"#;
     let alice_status = alice
         .sparql_query_stopped(&EvalStop::none(), status)
         .unwrap();
+    let status_rows: Vec<serde_json::Value> = serde_json::from_str(&alice_status).unwrap();
+    assert_eq!(status_rows.len(), 1, "{alice_status}");
+    assert_eq!(status_rows[0]["status"], "Local", "{alice_status}");
     assert!(
-        alice_status.contains("Local") && !alice_status.contains("Shared"),
+        status_rows[0]["reifier"]
+            .as_str()
+            .is_some_and(|reifier| reifier.starts_with("link-overlay:")),
         "{alice_status}"
     );
 
