@@ -55,6 +55,10 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_public_addr` | string (IP) | the STUN probe's address | `--sfu-public-addr` / `AD4M_SFU_PUBLIC_ADDR` |
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
 | `sfu_ice_servers` | list of `{urls, username?, credential?, secret?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
+| `sfu_process` | bool | `false`: the SFU service runs in the executor's process | `--sfu-process` / `AD4M_SFU_PROCESS` |
+| `sfu_service_public_url` | string (`ws://` or `wss://` URL) | none: no other executor uses this SFU service | `--sfu-service-public-url` / `AD4M_SFU_SERVICE_PUBLIC_URL` |
+| `sfu_service_listen` | string (`host:port`) | none | `--sfu-service-listen` / `AD4M_SFU_SERVICE_LISTEN` |
+| `sfu_service_url` | string (`ws://` or `wss://` URL) | none: the executor runs its own SFU service | `--sfu-service-url` / `AD4M_SFU_SERVICE_URL` |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -149,8 +153,8 @@ startup only: after the public IP changes, restart the executor.
 
 **`sfu_ice_servers`** are the STUN and TURN servers callers use, in calls
 through the SFU and in mesh calls. A TURN server is the relay a caller falls
-back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
-list to the members of a neighbourhood, and the SDK takes a call's ICE servers
+back to when it cannot send UDP to the other end. `sfu.getConfig` and
+`sfu.getIceServers` return the list to the members of a neighbourhood, and the SDK takes a call's ICE servers
 from there only: no neighbourhood or app sets them. The list replaces the
 SDK's public STUN, so include a STUN server if callers need one. The executor
 does not use the list for its own media. A relay entry takes one of two forms:
@@ -169,7 +173,7 @@ start, and so does a URL that holds a user name and password
 ```
 
 **With `secret`** (the TURN REST API scheme, which coturn calls
-`use-auth-secret`), each `sfu.getConfig` returns the entry's `urls` with a pair
+`use-auth-secret`), each of these reads returns the entry's `urls` with a pair
 minted for the calling member:
 
 ```text
@@ -180,7 +184,7 @@ credential = base64(HMAC-SHA1(secret, username))
 The pair is valid for 24 hours. The relay checks the expiry when a connection to
 it first authenticates, so a call that is already relayed keeps running past it;
 a new allocation (a join, an ICE restart, a rebuilt connection) needs an
-unexpired pair. A call through the SFU reads `sfu.getConfig` again before each
+unexpired pair. A call through the SFU reads `sfu.getIceServers` again before each
 new connection (a join or a rebuild); an ICE restart that cannot allocate ends
 in a rebuild, which reads it. A mesh session keeps the `sfuConfig` it was created with, so an
 app that holds one for longer than that reads the config again and creates a new
@@ -190,6 +194,56 @@ the relay's must agree.
 
 **With `username` and `credential`**, every member receives that pair, so use
 one made for the relay alone.
+
+**Several executors can share one SFU service.** On the executor that runs it,
+set `sfu_service_public_url` and `sfu_service_listen` together: the service
+then also listens on `sfu_service_listen` for other executors, with TLS
+(`wss`) when the executor has a `tls_config`, else `ws` for a TLS proxy in
+front of it. On each other executor, set `sfu_service_url` to that public
+URL: it runs no SFU service and sends its members' calls there. Its members
+still call through their own executor, and the executor still checks their
+membership and gives them its own `sfu_ice_servers`. With `sfu_service_url`,
+do not set `sfu_service_listen` or `sfu_process`: `run` stops with an error
+that says so.
+
+A call room is on the service that its first join opened it on: the one the
+neighbourhood's [call policy](/neighbourhoods) names, else this executor's
+(the one at `sfu_service_url`, when set). To let a neighbourhood name your
+service, give its creator your `sfu_service_public_url` exactly: members'
+agents sign their joins for that URL. A named service need not be a member of
+the neighbourhood. The first join returns the room's target
+(`CallSessionInfo.room`: the service's public URL, the executor, the room's
+key), and another member joins the same room with it
+(`createSession(room, { sfu })` in the SDK). A target
+without a URL names a service that listens for no executor: another executor
+refuses it with `sfu-unreachable`. A neighbourhood that stores no call policy
+uses `designated` on an executor with an SFU service (its own, or the one at
+`sfu_service_url`), so its calls go through the SFU.
+
+The executor that runs the service:
+
+```json
+{ "sfu_service_public_url": "wss://sfu.example.org:12010",
+  "sfu_service_listen": "0.0.0.0:12010" }
+```
+
+Each executor that uses it:
+
+```json
+{ "sfu_service_url": "wss://sfu.example.org:12010" }
+```
+
+The service trusts no executor: each join and resume carries a statement the
+member's agent key signed, for the service's public URL, valid for 60 s. A
+connected executor may not start or stop the service's rooms or read its
+diagnostics (`sfu.startRoom`, `sfu.listRooms`, `sfu.stopRoom`,
+`sfu.cascadeStatus` and `sfu.qualityPreferences` answer 403 on it), and it may
+send 20 joins at once and 5 a second after that. The service closes a
+connection that sends a message over 1 MiB, or that leaves more than 4096
+messages and requests waiting. An executor that hears nothing from the service
+for 30 s, not even the answer to a ping, takes the connection as lost. When a
+connection ends, its calls keep their media for 120 s; the executor connects
+again and resumes them, and after a restart its members' clients resume them.
 
 A file that holds a `secret` or a `credential` should be readable by the
 executor's user only. `config print` and the log show both as `"<redacted>"`;
@@ -332,8 +386,12 @@ answers 409 `no-config-file`. It writes a temporary file in the same folder,
 mode 0600, then renames it over the file, and keeps the keys it does not
 change. Every written key takes effect at the next start
 (`restartPending: true`); `runtime.restart` answers, then exits 75 so the
-supervisor starts the executor again. The answer lists each key it did not
-write, with a reason:
+supervisor starts the executor again. `sfu_service_url`,
+`sfu_service_public_url`, `sfu_service_listen` and `sfu_process` depend on each
+other. A change to one of them that the call may not make, such as a pinned key,
+is refused on its own first; the others in the call are then checked together:
+all are written, or none. The answer lists each key it did not write, with a
+reason:
 
 | Reason | When |
 |---|---|

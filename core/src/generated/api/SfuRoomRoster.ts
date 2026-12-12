@@ -8,6 +8,12 @@ import type { SfuRosterParticipant } from "./SfuRosterParticipant";
  */
 export type SfuRoomRoster = { neighbourhoodUrl: string, roomName: string, 
 /**
+ * Which instance of the room name this is
+ * ([`CallSessionInfo::room_instance`]): a client in another one drops
+ * the roster.
+ */
+roomInstance: string, 
+/**
  * One sequence for every roster this process publishes: 1 the first
  * time, then one more on every publish, a resume included. A later
  * room, and a room created again, continues it, so a roster from an

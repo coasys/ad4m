@@ -3,10 +3,9 @@
  *
  * The SDK's mesh builds peer connections from the global `RTCPeerConnection`
  * and `MediaStream`. Node has neither, so `installNodeWebRtc` puts
- * `@roamhq/wrtc`'s there. `joinCall` joins with default options — the path an
- * app takes — and records who the session's roster reports, which is what
- * these tests assert on: a participant appears when presence says it is in the
- * call, before any media flows.
+ * `@roamhq/wrtc`'s there. `joinCall` joins a mesh session and records who the
+ * session's roster reports, which is what these tests assert on: a participant
+ * appears when presence says it is in the call, before any media flows.
  */
 
 import { createRequire } from "node:module";
@@ -37,7 +36,7 @@ export interface JoinedCall {
 
 export async function joinCall(proxy: NeighbourhoodProxy, room: string): Promise<JoinedCall> {
     installNodeWebRtc();
-    const session = await proxy.createSession(room);
+    const session = await proxy.createSession(room, { topology: "mesh" });
     const roster = new Set<string>();
     const left = new Set<string>();
     session.on("participant-joined", (p: { did: string }) => { roster.add(p.did); left.delete(p.did); });

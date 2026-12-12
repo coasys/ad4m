@@ -35,6 +35,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// Whether `url` names a WebSocket, as the URL of an SFU service does.
+pub(crate) fn is_websocket_url(url: &str) -> bool {
+    url.starts_with("ws://") || url.starts_with("wss://")
+}
+
 /// Why a config file or a secret could not be used. The messages name files
 /// and variables, never a secret's value.
 #[derive(Debug)]
@@ -90,6 +95,8 @@ pub enum ConfigFileError {
     /// A `sfu_ice_servers` entry has a `secret` and also a `username` or
     /// `credential`: one would silently replace the other.
     IceServerSecretWithCredential,
+    /// The `sfu_service_*` keys do not fit together; the message says how.
+    SfuService(&'static str),
 }
 
 impl fmt::Display for ConfigFileError {
@@ -154,6 +161,7 @@ impl fmt::Display for ConfigFileError {
                 "a sfu_ice_servers entry has `secret` and also `username` or `credential`; \
                  give `secret` alone, or `username` and `credential`"
             ),
+            Self::SfuService(message) => f.write_str(message),
         }
     }
 }
@@ -296,6 +304,25 @@ pub struct ExecutorConfigFile {
     /// and SFU calls. Unset: none, and the SDK uses public STUN.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sfu_ice_servers: Option<Vec<IceServerSetting>>,
+    /// Run the SFU service (rooms, sessions, the media loop, the cascade) in
+    /// a child process with its own CPU budget. Unset: in the executor's
+    /// process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfu_process: Option<bool>,
+    /// The `ws://` or `wss://` URL of another executor's SFU service to use
+    /// (its `sfu_service_public_url`). This executor then runs no SFU
+    /// service. Unset: it runs its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfu_service_url: Option<String>,
+    /// The `ws://` or `wss://` URL other executors reach this executor's SFU
+    /// service at. Set with `sfu_service_listen`. Unset: the service serves
+    /// this executor only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfu_service_public_url: Option<String>,
+    /// The `host:port` the SFU service listens on for other executors. It
+    /// serves `wss` with the certificate and key of `tls_config`, else `ws`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfu_service_listen: Option<String>,
     /// `identity.storeUrl` and `identity.storeKeys`: the identity store the agent language
     /// reaches and the keys its heads must be signed by.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -623,6 +650,31 @@ impl ExecutorConfigFile {
         }
     }
 
+    /// The `sfu_service_*` keys: an executor either uses another executor's
+    /// service, or runs its own and may let others use it.
+    fn check_sfu_service(&self) -> Result<(), ConfigFileError> {
+        let websocket = |url: &Option<String>| url.as_deref().is_none_or(is_websocket_url);
+        if !websocket(&self.sfu_service_url) || !websocket(&self.sfu_service_public_url) {
+            return Err(ConfigFileError::SfuService(
+                "sfu_service_url and sfu_service_public_url are ws:// or wss:// URLs",
+            ));
+        }
+        if self.sfu_service_public_url.is_some() != self.sfu_service_listen.is_some() {
+            return Err(ConfigFileError::SfuService(
+                "sfu_service_public_url and sfu_service_listen go together: set both or neither",
+            ));
+        }
+        if self.sfu_service_url.is_some()
+            && (self.sfu_service_listen.is_some() || self.sfu_process == Some(true))
+        {
+            return Err(ConfigFileError::SfuService(
+                "sfu_service_url uses another executor's SFU service and runs none here: \
+                 do not set sfu_service_listen or sfu_process with it",
+            ));
+        }
+        Ok(())
+    }
+
     /// The executor config these settings and secrets describe. A key the
     /// file does not set stays unset, and `run` gives it its default (see
     /// [`Ad4mConfig::prepare`]); the TLS port defaults to `port + 1`.
@@ -639,6 +691,7 @@ impl ExecutorConfigFile {
         }) {
             return Err(ConfigFileError::IceServerSecretWithCredential);
         }
+        self.check_sfu_service()?;
         let multi_user = self.multi_user_config.as_ref();
 
         let tls = match multi_user.and_then(|m| m.tls_config.as_ref()) {
@@ -698,6 +751,10 @@ impl ExecutorConfigFile {
             sfu_public_addr: self.sfu_public_addr.clone(),
             sfu_stun_server: self.sfu_stun_server.clone(),
             sfu_ice_servers: self.sfu_ice_servers.clone(),
+            sfu_process: self.sfu_process,
+            sfu_service_url: self.sfu_service_url.clone(),
+            sfu_service_public_url: self.sfu_service_public_url.clone(),
+            sfu_service_listen: self.sfu_service_listen.clone(),
             identity_store_url: self.identity.as_ref().and_then(|i| i.store_url.clone()),
             identity_store_keys: self.identity.as_ref().and_then(|i| i.store_keys.clone()),
             identity_allow_private_src: self.identity.as_ref().and_then(|i| i.allow_private_src),
@@ -805,6 +862,54 @@ mod tests {
             .unwrap();
         assert_eq!(unset.sfu_udp_port, None);
         assert_eq!(unset.sfu_public_addr, None);
+    }
+
+    /// The SFU service keys reach the executor's config, and a combination
+    /// that cannot work is refused.
+    #[test]
+    fn sfu_service_keys_reach_the_executor_config() {
+        let config = |json: &str| {
+            parse(json)
+                .unwrap()
+                .to_ad4m_config(&ExecutorSecrets::default())
+        };
+        let listens = config(
+            r#"{"sfu_service_public_url": "wss://sfu.example.org:12010",
+                "sfu_service_listen": "0.0.0.0:12010"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            listens.sfu_service_public_url.as_deref(),
+            Some("wss://sfu.example.org:12010")
+        );
+        assert_eq!(listens.sfu_service_listen.as_deref(), Some("0.0.0.0:12010"));
+        assert_eq!(listens.sfu_service_url, None);
+
+        let uses = config(r#"{"sfu_service_url": "wss://sfu.example.org:12010"}"#).unwrap();
+        assert_eq!(
+            uses.sfu_service_url.as_deref(),
+            Some("wss://sfu.example.org:12010")
+        );
+
+        let unset = config("{}").unwrap();
+        assert_eq!(unset.sfu_service_url, None);
+        assert_eq!(unset.sfu_service_public_url, None);
+        assert_eq!(unset.sfu_service_listen, None);
+
+        for refused in [
+            r#"{"sfu_service_url": "https://sfu.example.org"}"#,
+            r#"{"sfu_service_public_url": "sfu.example.org:12010", "sfu_service_listen": "0.0.0.0:12010"}"#,
+            r#"{"sfu_service_public_url": "wss://sfu.example.org:12010"}"#,
+            r#"{"sfu_service_listen": "0.0.0.0:12010"}"#,
+            r#"{"sfu_service_url": "wss://a.example.org", "sfu_service_listen": "0.0.0.0:12010",
+                "sfu_service_public_url": "wss://b.example.org"}"#,
+            r#"{"sfu_service_url": "wss://a.example.org", "sfu_process": true}"#,
+        ] {
+            assert!(
+                matches!(config(refused), Err(ConfigFileError::SfuService(_))),
+                "{refused}"
+            );
+        }
     }
 
     /// `sfu_ice_servers` reaches the executor's config; a misspelt key inside a

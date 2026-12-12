@@ -749,9 +749,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         init_prolog_service().await;
     }
 
-    {
+    if let Some(url) = &config.sfu_service_url {
+        info!("Using the SFU service at {url}; no SFU service runs here");
+        crate::sfu::SfuClient::start_remote(
+            url,
+            config.sfu_ice_servers.clone().unwrap_or_default(),
+        );
+    } else {
         info!("Initializing SFU service...");
-        let gossip: std::sync::Arc<dyn crate::sfu::CascadeGossip> = build_sfu_gossip(&config).await;
         let (bind_addr, public_ip) = crate::sfu::server::sfu_media_addrs(
             config.sfu_bind_addr.as_deref(),
             config.sfu_udp_port,
@@ -762,25 +767,49 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             panic!("{}", message);
         });
         let fixed_port = Some(bind_addr.port()).filter(|port| *port != 0);
-        let sfu_config = crate::sfu::server::SfuServerConfig {
-            bind_addr,
-            stun_server: config.sfu_stun_server.clone(),
-            public_ip,
-            preferred_node: config.sfu_preferred_node.clone(),
-            ice_servers: config.sfu_ice_servers.clone().unwrap_or_default(),
-            cascade_peer_dids: config
-                .sfu_cascade_peers
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|entry| entry.split_once('=').map(|(did, _)| did.to_string()))
-                .collect(),
+        let gossip = crate::sfu::SfuGossipConfig {
+            local_did: config.sfu_local_did.clone(),
+            max_participants_per_node: config.sfu_max_participants_per_node.unwrap_or(8),
+            cascade_listen: config.sfu_cascade_listen.clone(),
+            cascade_peers: config.sfu_cascade_peers.clone().unwrap_or_default(),
         };
-        match crate::sfu::SfuService::start(sfu_config, gossip).await {
+        // Other executors reach the service with the executor's TLS
+        // certificate, as they reach its API.
+        let listen = match (&config.sfu_service_public_url, &config.sfu_service_listen) {
+            (Some(public_url), Some(address)) => Some(crate::sfu::SfuListenConfig {
+                address: address.clone(),
+                public_url: public_url.clone(),
+                tls: config.tls.as_ref().map(|tls| crate::sfu::SfuListenTls {
+                    cert_file_path: tls.cert_file_path.clone(),
+                    key_file_path: tls.key_file_path.clone(),
+                }),
+            }),
+            _ => None,
+        };
+        let listens = listen.is_some();
+        let sfu_config = crate::sfu::SfuServiceConfig {
+            server: crate::sfu::server::SfuServerConfig {
+                bind_addr,
+                stun_server: config.sfu_stun_server.clone(),
+                public_ip,
+                preferred_node: config.sfu_preferred_node.clone(),
+                cascade_peer_dids: gossip.peer_dids(),
+            },
+            gossip,
+            listen,
+        };
+        let ice_servers = config.sfu_ice_servers.clone().unwrap_or_default();
+        let started = if config.sfu_process.unwrap_or(false) {
+            crate::sfu::SfuClient::start_process(sfu_config, ice_servers).await
+        } else {
+            crate::sfu::SfuClient::start_in_process(sfu_config, ice_servers).await
+        };
+        match started {
             Ok(_) => {}
-            // A fixed port is what the router forwards: running without it
-            // would leave calls broken with nothing to say why.
-            Err(e) if fixed_port.is_some() => {
+            // A fixed port is what the router forwards, and other executors
+            // use a listener they were told of: running without either would
+            // leave calls broken with nothing to say why.
+            Err(e) if fixed_port.is_some() || listens => {
                 error!("{}", e);
                 panic!("{}", e);
             }
@@ -1085,64 +1114,6 @@ fn failed_start(reason: String) -> JoinHandle<Result<(), AnyError>> {
 fn refused_start(error: AnyError) -> JoinHandle<Result<(), AnyError>> {
     error!("{error}");
     std::thread::spawn(move || Err(error))
-}
-
-/// Build the cascade-gossip transport based on the SFU-related fields
-/// of [`Ad4mConfig`].  Returns a [`NoopGossip`] when cascade is
-/// unconfigured, a [`TcpGossip`] when `sfu_cascade_listen` is set, or
-/// falls back to no-op (with a warning) if the requested transport
-/// fails to bind.
-async fn build_sfu_gossip(config: &Ad4mConfig) -> std::sync::Arc<dyn crate::sfu::CascadeGossip> {
-    let max = config.sfu_max_participants_per_node.unwrap_or(8);
-    let local_did = match config.sfu_local_did.clone() {
-        Some(did) => did,
-        None => {
-            return std::sync::Arc::new(crate::sfu::NoopGossip::new("self".to_string(), max));
-        }
-    };
-    let Some(listen) = config.sfu_cascade_listen.as_ref() else {
-        return std::sync::Arc::new(crate::sfu::NoopGossip::new(local_did, max));
-    };
-    let bind_addr: std::net::SocketAddr = match listen.parse() {
-        Ok(addr) => addr,
-        Err(e) => {
-            warn!(
-                "SFU cascade listen `{}` parse error: {} — running standalone",
-                listen, e
-            );
-            return std::sync::Arc::new(crate::sfu::NoopGossip::new(local_did, max));
-        }
-    };
-    let peers: Vec<crate::sfu::GossipPeer> = config
-        .sfu_cascade_peers
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|entry| {
-            let (did, addr) = entry.split_once('=')?;
-            let addr: std::net::SocketAddr = addr.parse().ok()?;
-            Some(crate::sfu::GossipPeer {
-                did: did.to_string(),
-                addr,
-            })
-        })
-        .collect();
-    info!(
-        "SFU cascade: local_did={}, listen={}, {} peer(s)",
-        local_did,
-        bind_addr,
-        peers.len()
-    );
-    match crate::sfu::TcpGossip::start(local_did.clone(), max, bind_addr, peers).await {
-        Ok(g) => g as std::sync::Arc<dyn crate::sfu::CascadeGossip>,
-        Err(e) => {
-            warn!(
-                "SFU cascade gossip failed to start: {} — running standalone",
-                e
-            );
-            std::sync::Arc::new(crate::sfu::NoopGossip::new(local_did, max))
-        }
-    }
 }
 
 /// For executor binaries: exit once the REST API thread from [`run`] fails or panics, with the

@@ -552,12 +552,15 @@ mod tests {
                 target_did: "did:alice".into(),
                 neighbourhood_url: "n".into(),
                 room_name: "r".into(),
+                participant_id: "p1".into(),
+                room_instance: "i1".into(),
                 migrate_to_did: "did:node".into(),
             }),
             Event::sfu_room_roster(
                 &SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    room_instance: "i1".into(),
                     revision: 1,
                     participants: vec![
                         SfuRosterParticipant {
@@ -576,8 +579,12 @@ mod tests {
                 &SfuDataMessage::new(
                     "did:bob".into(),
                     "P2".into(),
-                    "n".into(),
-                    "r".into(),
+                    crate::sfu::room::RoomId {
+                        neighbourhood_url: "n".into(),
+                        room_name: "r".into(),
+                        instance: None,
+                    },
+                    "i1".into(),
                     "chat".into(),
                     false,
                     b"hi",

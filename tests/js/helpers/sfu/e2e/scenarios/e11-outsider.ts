@@ -36,9 +36,12 @@ export const e11Outsider = e2eScenario({
 
     // Eve's read of the same config is refused below.
     await step("a member reads the executor's ICE servers", async () => {
-      const { iceServers } = await world.users.ben.client.neighbourhood.sfuGetConfig(url);
-      if (!isDeepStrictEqual(iceServers, ICE_SERVERS)) {
-        throw new Error(`ben read ${JSON.stringify(iceServers)}`);
+      const ben = world.users.ben.client.neighbourhood;
+      const { iceServers } = await ben.sfuGetConfig(url);
+      // A call reads them alone, without the rest of the config.
+      const alone = await ben.sfuGetIceServers(url);
+      for (const read of [iceServers, alone]) {
+        if (!isDeepStrictEqual(read, ICE_SERVERS)) throw new Error(`ben read ${JSON.stringify(read)}`);
       }
     });
 
@@ -50,6 +53,7 @@ export const e11Outsider = e2eScenario({
     const attempts: [string, () => Promise<unknown>][] = [
       ["join the room", () => eve.neighbourhood.sfuCallJoin(url, "e11", "{}", "eve-laptop", "eve-key")],
       ["read the call config", () => eve.neighbourhood.sfuGetConfig(url)],
+      ["read the ICE servers", () => eve.neighbourhood.sfuGetIceServers(url)],
       ["send data into the room", () => eve.neighbourhood.sfuSendData(url, "e11", "P1", "chat", "hi")],
       ["end a session in the room", () => eve.neighbourhood.sfuCallLeave(url, "e11", "P1")],
     ];

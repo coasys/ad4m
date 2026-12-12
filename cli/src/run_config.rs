@@ -380,6 +380,35 @@ pub struct RunArgs {
         value_parser = non_empty(StringValueParser::new())
     )]
     pub sfu_preferred_node: Option<String>,
+    /// Run the SFU service (rooms, sessions, the media loop, the cascade) in
+    /// a child process with its own CPU budget. RPC auth, the call policy
+    /// and ICE credentials stay on the executor. Default: in-process.
+    #[arg(long, action, env = "AD4M_SFU_PROCESS", value_parser = non_empty(BoolValueParser::new()))]
+    pub sfu_process: Option<bool>,
+    /// Use the SFU service of another executor at this `ws://` or `wss://`
+    /// URL (its `sfu_service_public_url`) and run no SFU service here.
+    #[arg(
+        long,
+        env = "AD4M_SFU_SERVICE_URL",
+        value_parser = non_empty(StringValueParser::new())
+    )]
+    pub sfu_service_url: Option<String>,
+    /// The URL other executors reach this executor's SFU service at. With
+    /// `--sfu-service-listen`, the service listens for other executors.
+    #[arg(
+        long,
+        env = "AD4M_SFU_SERVICE_PUBLIC_URL",
+        value_parser = non_empty(StringValueParser::new())
+    )]
+    pub sfu_service_public_url: Option<String>,
+    /// The `host:port` the SFU service listens on for other executors, with
+    /// TLS when the executor has a TLS certificate and key.
+    #[arg(
+        long,
+        env = "AD4M_SFU_SERVICE_LISTEN",
+        value_parser = non_empty(StringValueParser::new())
+    )]
+    pub sfu_service_listen: Option<String>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
     /// Default: the store the network's seed names (`identityStore` in the seed `init`
     /// wrote; this build's seed names `https://store.ad4m.dev`); without one, no store.
@@ -490,6 +519,13 @@ impl RunArgs {
                 .context("invalid --sfu-ice-servers / AD4M_SFU_ICE_SERVERS")?;
             file.sfu_ice_servers = Some(servers);
         }
+        overlay(&mut file.sfu_process, &self.sfu_process);
+        overlay(&mut file.sfu_service_url, &self.sfu_service_url);
+        overlay(
+            &mut file.sfu_service_public_url,
+            &self.sfu_service_public_url,
+        );
+        overlay(&mut file.sfu_service_listen, &self.sfu_service_listen);
         overlay(&mut file.log_dir, &self.log_dir);
         overlay(&mut file.public_origins, &self.public_origins);
         if self.identity_store_url.is_some()
@@ -573,6 +609,12 @@ impl RunArgs {
             ("sfu_public_addr", self.sfu_public_addr.is_some()),
             ("sfu_stun_server", self.sfu_stun_server.is_some()),
             ("sfu_ice_servers", self.sfu_ice_servers.is_some()),
+            ("sfu_service_url", self.sfu_service_url.is_some()),
+            (
+                "sfu_service_public_url",
+                self.sfu_service_public_url.is_some(),
+            ),
+            ("sfu_service_listen", self.sfu_service_listen.is_some()),
             ("identity", identity),
             (
                 "auto_permit_cap_requests",
@@ -1021,6 +1063,34 @@ pub(crate) mod tests {
             r#"[{"urls":["stun:stun.c.example:3478"]}]"#,
         ),
         (
+            "/sfu_process",
+            "AD4M_SFU_PROCESS",
+            "--sfu-process",
+            "false",
+            "true",
+        ),
+        (
+            "/sfu_service_url",
+            "AD4M_SFU_SERVICE_URL",
+            "--sfu-service-url",
+            "wss://sfu-b.example",
+            "wss://sfu-c.example",
+        ),
+        (
+            "/sfu_service_public_url",
+            "AD4M_SFU_SERVICE_PUBLIC_URL",
+            "--sfu-service-public-url",
+            "wss://sfu-b.example",
+            "wss://sfu-c.example",
+        ),
+        (
+            "/sfu_service_listen",
+            "AD4M_SFU_SERVICE_LISTEN",
+            "--sfu-service-listen",
+            "0.0.0.0:12102",
+            "0.0.0.0:12103",
+        ),
+        (
             "/identity/storeUrl",
             "AD4M_IDENTITY_STORE_URL",
             "--identity-store-url",
@@ -1102,6 +1172,10 @@ pub(crate) mod tests {
                 urls: vec!["stun:stun.a.example:3478".into()],
                 ..Default::default()
             }]),
+            sfu_process: Some(true),
+            sfu_service_url: Some("wss://sfu-a.example".into()),
+            sfu_service_public_url: Some("wss://sfu-a.example".into()),
+            sfu_service_listen: Some("0.0.0.0:12101".into()),
             identity: Some(rust_executor::config_file::IdentityFileSettings {
                 store_url: Some("http://127.0.0.1:8080".into()),
                 store_keys: Some(vec!["z6MkA".into()]),
@@ -1572,7 +1646,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 51, "every flag of run has a variable");
+        assert_eq!(checked, 55, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

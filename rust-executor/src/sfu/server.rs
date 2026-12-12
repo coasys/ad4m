@@ -23,8 +23,8 @@ use str0m::{net::Receive, Candidate, Event, IceConnectionState, Input, Output, R
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use super::contract::{SfuEvent, SfuEventSink};
 use super::hosts::{socket_for, MediaSockets};
-use super::ice_servers::IceServerSetting;
 use super::reachability::{assess, stun_reflexive, Advertised, SfuReachability};
 use super::relay::MediaRelay;
 use super::room::{random_upper_half_u64, ParticipantId, RoomId};
@@ -56,6 +56,9 @@ pub struct TrackOrigin {
 pub struct SfuPeer {
     pub id: ParticipantId,
     pub room_id: RoomId,
+    /// The public instance of that room ([`super::room::SfuRoom`]), which
+    /// the session's data messages carry. `None` for a pipe.
+    pub room_instance: Option<String>,
     pub agent_did: String,
     pub rtc: Rtc,
     /// Maps incoming Mid (media the peer sends us) to MediaKind
@@ -307,6 +310,7 @@ impl SfuPeer {
         Self {
             id,
             room_id,
+            room_instance: None,
             agent_did,
             rtc,
             tracks_in: HashMap::new(),
@@ -1117,7 +1121,8 @@ pub struct ResumeLoopReply {
 }
 
 /// Configuration for the SFU server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SfuServerConfig {
     /// Address to bind the UDP socket on.  The IP becomes the ICE host
     /// candidate in every SDP answer, so it must equal the address
@@ -1139,10 +1144,8 @@ pub struct SfuServerConfig {
     pub public_ip: Option<std::net::IpAddr>,
     /// DID of the cascade node that takes redirected joins first.
     pub preferred_node: Option<String>,
-    /// DIDs of the configured cascade peers, as `sfu.getConfig` reports them.
+    /// DIDs of the configured cascade peers, as the service status reports them.
     pub cascade_peer_dids: Vec<String>,
-    /// The executor's `sfu_ice_servers`; `sfu.getConfig` reports them per member.
-    pub ice_servers: Vec<IceServerSetting>,
 }
 
 impl Default for SfuServerConfig {
@@ -1155,7 +1158,6 @@ impl Default for SfuServerConfig {
             public_ip: None,
             preferred_node: None,
             cascade_peer_dids: Vec::new(),
-            ice_servers: Vec::new(),
         }
     }
 }
@@ -1341,15 +1343,20 @@ pub struct SfuServer {
 
 impl SfuServer {
     /// Start the SFU server. Binds its UDP sockets and spawns the event loop on tokio.
-    pub async fn start(config: SfuServerConfig) -> Result<Self, std::io::Error> {
+    /// The event loop sends its events (renegotiation offers, data) to `events`.
+    pub async fn start(
+        config: SfuServerConfig,
+        events: SfuEventSink,
+    ) -> Result<Self, std::io::Error> {
         let sockets = MediaSockets::bind(config.bind_addr).await?;
-        Self::start_on(config, sockets).await
+        Self::start_on(config, sockets, events).await
     }
 
     /// Start the SFU server on sockets already bound.
     pub async fn start_on(
         config: SfuServerConfig,
         sockets: MediaSockets,
+        events: SfuEventSink,
     ) -> Result<Self, std::io::Error> {
         let fixed_port = config.bind_addr.port() != 0;
         let local_addr = sockets.primary();
@@ -1396,6 +1403,7 @@ impl SfuServer {
             command_rx,
             dead_peer_tx,
             counters.clone(),
+            events,
         ));
 
         Ok(Self {
@@ -1490,6 +1498,7 @@ impl SfuServer {
         mut command_rx: mpsc::Receiver<SfuCommand>,
         dead_peer_tx: mpsc::UnboundedSender<DeadPeer>,
         counters: Arc<MediaCounters>,
+        events: SfuEventSink,
     ) {
         let mut peers: HashMap<ParticipantId, SfuPeer> = HashMap::new();
         let mut relay = MediaRelay::new();
@@ -1721,15 +1730,17 @@ impl SfuServer {
                         let payload = crate::sfu::types::SfuDataMessage::new(
                             origin_did.clone(),
                             participant_id.to_string(),
-                            origin_room.neighbourhood_url.clone(),
-                            origin_room.room_name.clone(),
+                            origin_room.clone(),
+                            room_instance_of(&peers, &origin_room, &participant_id),
                             channel_label.clone(),
                             binary,
                             &data,
                         );
                         let recipients = data_recipients(&peers, &origin_room, &participant_id);
-                        crate::pubsub::get_global_pubsub_sync()
-                            .publish_event(crate::events::Event::sfu_data(&payload, recipients));
+                        events(SfuEvent::Data {
+                            message: payload,
+                            recipients,
+                        });
                     }
                     Ok(SfuCommand::RestartIce { participant_id }) => {
                         let Some(peer) = peers.get_mut(&participant_id) else {
@@ -1749,7 +1760,7 @@ impl SfuServer {
                         reply,
                     }) => {
                         let report = if let Some(peer) = peers.get_mut(&participant_id) {
-                            resume_loop_reply(peer, Instant::now())
+                            resume_loop_reply(peer, Instant::now(), &events)
                         } else {
                             debug!("SFU: Resume for unknown participant {}", participant_id);
                             ResumeLoopReply {
@@ -1802,9 +1813,9 @@ impl SfuServer {
             // track, so this is what seeds it with the room's existing origins.
             let mut pipes_usable: Vec<ParticipantId> = Vec::new();
             let mut keyframe_requests: Vec<(ParticipantId, KeyframeRequest)> = Vec::new();
-            // Data channel messages, published once the poll loop no longer borrows `peers`.
-            let mut data_received: Vec<(ParticipantId, crate::sfu::types::SfuDataMessage)> =
-                Vec::new();
+            // Data channel messages (sender, label, binary, bytes), published once
+            // the poll loop no longer borrows `peers`.
+            let mut data_received = Vec::new();
 
             for pid in std::mem::take(&mut to_poll) {
                 let pid = &pid;
@@ -1887,24 +1898,15 @@ impl SfuServer {
                                 // label.  Collected here and relayed after
                                 // the poll loop (same pattern as media).
                                 if let Some(label) = peer.channels.get(&data.id).cloned() {
-                                    let origin_room = peer.room_id.clone();
-                                    let origin_did = peer.agent_did.clone();
-                                    let relay_binary = data.binary;
-                                    let relay_data = data.data;
-
                                     // Can't relay inside this loop (borrows
                                     // peers mutably): published after it, to
                                     // the room's agents, as `sfu-data`.
-                                    let payload = crate::sfu::types::SfuDataMessage::new(
-                                        origin_did,
-                                        pid.to_string(),
-                                        origin_room.neighbourhood_url,
-                                        origin_room.room_name,
+                                    data_received.push((
+                                        pid.clone(),
                                         label,
-                                        relay_binary,
-                                        &relay_data,
-                                    );
-                                    data_received.push((pid.clone(), payload));
+                                        data.binary,
+                                        data.data,
+                                    ));
                                 }
                             }
                             Event::MediaEgressStats(_) => {
@@ -1990,13 +1992,23 @@ impl SfuServer {
                 }
             }
 
-            if !data_received.is_empty() {
-                let pubsub = crate::pubsub::get_global_pubsub_sync();
-                for (sender, payload) in data_received {
-                    let room = RoomId::new(&payload.neighbourhood_url, &payload.room_name);
-                    let recipients = data_recipients(&peers, &room, &sender);
-                    pubsub.publish_event(crate::events::Event::sfu_data(&payload, recipients));
-                }
+            for (sender, label, binary, data) in data_received {
+                let Some(peer) = peers.get(&sender) else {
+                    continue;
+                };
+                let message = crate::sfu::types::SfuDataMessage::new(
+                    peer.agent_did.clone(),
+                    sender.to_string(),
+                    peer.room_id.clone(),
+                    room_instance_of(&peers, &peer.room_id, &sender),
+                    label,
+                    binary,
+                    &data,
+                );
+                events(SfuEvent::Data {
+                    message,
+                    recipients: data_recipients(&peers, &peer.room_id, &sender),
+                });
             }
 
             // Relay media data to other peers in the same room
@@ -2091,6 +2103,7 @@ impl SfuServer {
                     &due.offer_id,
                     due.sdp,
                     due.track_mapping,
+                    &events,
                 );
             }
 
@@ -2122,6 +2135,7 @@ impl SfuServer {
                             &offer_id,
                             sdp_offer_json,
                             track_mapping,
+                            &events,
                         );
                     }
                 }
@@ -2146,6 +2160,7 @@ impl SfuServer {
                         &offer_id,
                         sdp_offer_json,
                         track_mapping,
+                        &events,
                     );
                 }
             }
@@ -2672,6 +2687,25 @@ fn offer_new_tracks(
     offers
 }
 
+/// The public instance of the room `room_id` that data from `sender` is in:
+/// the sender's own, or, for a pipe, that of a client in the room.
+fn room_instance_of(
+    peers: &HashMap<ParticipantId, SfuPeer>,
+    room_id: &RoomId,
+    sender: &ParticipantId,
+) -> String {
+    peers
+        .get(sender)
+        .and_then(|peer| peer.room_instance.clone())
+        .or_else(|| {
+            peers
+                .values()
+                .filter(|peer| peer.room_id == *room_id)
+                .find_map(|peer| peer.room_instance.clone())
+        })
+        .unwrap_or_default()
+}
+
 /// The agents that get a data channel message the session `sender` sent in `room`: the agent
 /// of every other client peer in that room on this executor. The sender's own agent is in it
 /// only when it is in the call on another device too; the sending session drops its own
@@ -2703,6 +2737,7 @@ fn publish_renegotiation_offer(
     offer_id: &str,
     sdp_offer_json: String,
     track_mapping: Vec<crate::sfu::TrackMapEntry>,
+    events: &SfuEventSink,
 ) -> Option<SfuCallRenegotiationOffer> {
     let client_offer = if peer.is_pipe {
         let payload = crate::sfu::SfuPipeRenegotiationOffer {
@@ -2723,8 +2758,7 @@ fn publish_renegotiation_offer(
             sdp_offer: sdp_offer_json,
             track_mapping,
         };
-        crate::pubsub::get_global_pubsub_sync()
-            .publish_event(crate::events::Event::sfu_renegotiation_offer(&payload));
+        events(SfuEvent::Renegotiation(payload.clone()));
         Some(payload)
     };
     if let Some(pending) = &peer.pending {
@@ -2756,7 +2790,7 @@ fn publish_renegotiation_offer(
 /// not a client session. A client whose RTC has already closed is not
 /// listed: the disconnect sweep removes it after this command drain, so a
 /// resume in the same tick would otherwise report it as resumable.
-fn resume_loop_reply(peer: &mut SfuPeer, now: Instant) -> ResumeLoopReply {
+fn resume_loop_reply(peer: &mut SfuPeer, now: Instant, events: &SfuEventSink) -> ResumeLoopReply {
     if peer.is_pipe {
         warn!("SFU: Resume for pipe {} ignored", peer.id);
         return ResumeLoopReply {
@@ -2778,7 +2812,7 @@ fn resume_loop_reply(peer: &mut SfuPeer, now: Instant) -> ResumeLoopReply {
     let offer = match peer.resume_offer(now) {
         Some((offer_id, sdp, track_mapping)) => {
             info!("SFU: peer {pid} resumed; pending offer {offer_id} sent again");
-            publish_renegotiation_offer(peer, &pid, &offer_id, sdp, track_mapping)
+            publish_renegotiation_offer(peer, &pid, &offer_id, sdp, track_mapping, events)
         }
         None => {
             info!("SFU: peer {pid} resumed; no offer pending");
@@ -3054,6 +3088,11 @@ pub fn parse_trickle_candidate(sdp: &str) -> Result<Option<Candidate>, str0m::er
 
 #[cfg(test)]
 mod tests {
+    /// A sink for a test that does not look at the server's events.
+    fn no_events() -> super::SfuEventSink {
+        std::sync::Arc::new(|_| {})
+    }
+
     use super::super::cascade::{CascadeManager, CascadeSignal};
     use super::*;
 
@@ -5808,14 +5847,14 @@ mod tests {
         offer_outbound_audio(&mut peer, now);
         let resends = peer.pending.as_ref().unwrap().resends;
         peer.rtc.disconnect();
-        let reply = resume_loop_reply(&mut peer, now);
+        let reply = resume_loop_reply(&mut peer, now, &no_events());
         assert!(!reply.listed, "a closed RTC is not resumable");
         assert!(reply.offer.is_none());
         assert!(peer.pending.is_some());
         assert_eq!(peer.pending.as_ref().unwrap().resends, resends);
 
         let (_caller, mut live) = connected_pair();
-        let reply = resume_loop_reply(&mut live, now);
+        let reply = resume_loop_reply(&mut live, now, &no_events());
         assert!(reply.listed);
         assert!(reply.offer.is_none());
     }
@@ -6397,11 +6436,14 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: SocketAddr::new(ip, port),
-            stun_server: Some(stun_addr.to_string()),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: SocketAddr::new(ip, port),
+                stun_server: Some(stun_addr.to_string()),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         assert_eq!(server.local_addr, SocketAddr::new(ip, port));
@@ -6421,10 +6463,13 @@ mod tests {
     /// connected, nothing was sent.
     #[tokio::test]
     async fn the_loop_counts_its_passes_on_an_idle_server() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let passes = || server.counters.loop_iterations.load(Ordering::Relaxed);
@@ -6445,10 +6490,13 @@ mod tests {
     /// every datagram the socket accepted is counted.
     #[tokio::test]
     async fn the_datagrams_the_sfu_sent_are_counted() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         assert_eq!(server.counters.datagrams_sent.load(Ordering::Relaxed), 0);
@@ -6464,10 +6512,13 @@ mod tests {
     async fn a_taken_fixed_port_fails_with_a_message_that_names_it() {
         let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = taken.local_addr().unwrap().port();
-        let err = SfuServer::start(SfuServerConfig {
-            bind_addr: SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
-            ..Default::default()
-        })
+        let err = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .err()
         .expect("the port is taken");
@@ -6674,7 +6725,7 @@ mod tests {
         let sockets = MediaSockets::bind_with("0.0.0.0:0".parse().unwrap(), detect)
             .await
             .unwrap();
-        let server = SfuServer::start_on(SfuServerConfig::default(), sockets)
+        let server = SfuServer::start_on(SfuServerConfig::default(), sockets, no_events())
             .await
             .unwrap();
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
@@ -6693,10 +6744,13 @@ mod tests {
     /// and DTLS reach its own peer, and each is polled for its replies.
     #[tokio::test]
     async fn callers_connect_through_one_loop_at_the_same_time() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let loopback = "127.0.0.1".parse::<std::net::IpAddr>().unwrap();
@@ -6712,10 +6766,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_preference_for_a_peer_that_left_leaves_nothing_behind() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let gone = ParticipantId::next();
@@ -6744,10 +6801,13 @@ mod tests {
     /// the clock, and one that wakes on the command does not.
     #[tokio::test(start_paused = true)]
     async fn a_command_wakes_an_idle_loop_at_once() {
-        let server = SfuServer::start(SfuServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
+        let server = SfuServer::start(
+            SfuServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            no_events(),
+        )
         .await
         .unwrap();
         let ask = || async {

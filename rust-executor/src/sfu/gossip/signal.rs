@@ -21,7 +21,7 @@
 //! host application's signalling layer handles all of that.
 //!
 //! **Not in use yet.** The executor builds [`TcpGossip`](super::tcp::TcpGossip)
-//! or [`NoopGossip`](super::NoopGossip) (`build_sfu_gossip` in `lib.rs`);
+//! or [`NoopGossip`](super::NoopGossip) ([`SfuGossipConfig::build`](super::SfuGossipConfig::build));
 //! nothing constructs this transport. Wiring it to neighbourhood
 //! telepresence signals is a follow-up, and that wiring has to accept a
 //! frame only from a member's verified signal whose author is the frame's

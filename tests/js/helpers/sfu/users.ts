@@ -95,6 +95,7 @@ export async function provisionPeers(opts: ProvisionOptions): Promise<PeerSessio
     }
 
     const client = new InstrumentedClient({ port: opts.port, host, adminToken: token });
+    client.pins = opts.admin.pins;
     await client.connect();
 
     sessions.push({
@@ -213,6 +214,7 @@ export async function provisionClusterPeers(opts: {
         host: node.host ?? "127.0.0.1",
         adminToken: token,
       });
+      client.pins = node.admin.pins;
       await client.connect();
       byNode.set(node.nodeId, { token, did: create.did, client });
     }

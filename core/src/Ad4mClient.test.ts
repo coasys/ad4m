@@ -192,7 +192,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'neighbourhood.hasTelepresence': true,
     'neighbourhood.onlineAgents': [{ did: 'did:test:1', status: new Perspective() }],
     'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat', loopIterations: 0, datagramsSent: 0 },
-    'sfu.servesAllMembers': true,
     'neighbourhood.ownOnlineStatus': null,
     'neighbourhood.setOnlineStatus': true,
     'neighbourhood.sendSignal': true,
@@ -1114,12 +1113,6 @@ describe('NeighbourhoodClient', () => {
         expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
     });
 
-    test('sfuServesAllMembers() asks the executor about the perspective', async () => {
-        expect(await ad4m.neighbourhood.sfuServesAllMembers('uuid-1')).toBe(true);
-        expect(lastRpcCall!.type).toBe('sfu.servesAllMembers');
-        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
-    });
-
     test('SFU event subscriptions get only their events and are watched before the next call', async () => {
         const freshClient = newClient();
         const offers = jest.fn();
@@ -1136,13 +1129,14 @@ describe('NeighbourhoodClient', () => {
         const room = { neighbourhoodUrl: 'neighbourhood://n', roomName: 'r' };
         ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:other', participantId: 'P2', offerId: 'o2', ...room, sdpOffer: '{}' }));
         ws.emit(event('sfu-call-renegotiation-offer', { targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}' }));
-        ws.emit(event('sfu-migrate', { targetDid: 'did:me', ...room, migrateToDid: 'did:node' }));
-        const message = { senderDid: 'did:other', senderParticipantId: 'P2', ...room, channelLabel: 'chat', binary: false, data: 'hi' };
+        const migration = { targetDid: 'did:me', ...room, participantId: 'P1', roomInstance: 'i1', migrateToDid: 'did:node' };
+        ws.emit(event('sfu-migrate', migration));
+        const message = { senderDid: 'did:other', senderParticipantId: 'P2', ...room, roomInstance: 'i1', channelLabel: 'chat', binary: false, data: 'hi' };
         ws.emit(event('sfu-data', message));
 
         expect(offers).toHaveBeenCalledTimes(1);
         expect(offers).toHaveBeenCalledWith({ targetDid: 'did:me', participantId: 'P1', offerId: 'o1', ...room, sdpOffer: '{"x":1}', trackMapping: undefined });
-        expect(migrations).toHaveBeenCalledWith({ targetDid: 'did:me', ...room, migrateToDid: 'did:node' });
+        expect(migrations).toHaveBeenCalledWith(migration);
         expect(data).toHaveBeenCalledWith(expect.objectContaining(message));
 
         releaseOffers();

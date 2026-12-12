@@ -16,4 +16,8 @@ offer?: SfuCallRenegotiationOffer,
  * The room's sessions, when the session is listed. The same list and
  * the same `revision` the roster event carries.
  */
-roster?: SfuResumeRoster, };
+roster?: SfuResumeRoster, 
+/**
+ * [`CallSessionInfo::room_instance`] of the listed session.
+ */
+roomInstance?: string, };

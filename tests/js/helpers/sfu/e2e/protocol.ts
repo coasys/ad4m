@@ -1,6 +1,6 @@
 /** Messages between a scenario and its participant processes. */
 
-import type { SfuQualityPreference } from "@coasys/ad4m";
+import type { SfuQualityPreference, SfuRoomTarget } from "@coasys/ad4m";
 
 export interface JoinOptions {
   port: number;
@@ -19,6 +19,13 @@ export interface JoinOptions {
   failOffer?: boolean;
   /** The process may only use the relay of the ICE servers the SDK passes. */
   relayOnly?: boolean;
+  /** The room to join (`SessionCreateOptions.sfu`), as another member's `topology-changed` gave it. */
+  sfu?: SfuRoomTarget;
+  /**
+   * The perspective whose neighbourhood proxy creates the session. Unset, the
+   * perspective shared at `neighbourhoodUrl`; a synthetic neighbourhood has none.
+   */
+  perspectiveUuid?: string;
 }
 
 export interface Size {
@@ -30,7 +37,8 @@ export type Command =
   | { kind: "join"; options: JoinOptions }
   /** Create the session, as a tab that shows the space, without joining the call. */
   | { kind: "open"; options: JoinOptions }
-  | { kind: "rejoin" }
+  /** Join again after a leave, to the room the call has now (`sfu`), as an app does from the call's pin. */
+  | { kind: "rejoin"; sfu?: SfuRoomTarget }
   | { kind: "leave" }
   | { kind: "mute"; media: "audio" | "video" }
   | { kind: "unmute"; media: "audio" | "video" }
@@ -84,6 +92,8 @@ export interface Snapshot {
   joined: boolean;
   state: string;
   topology: string | null;
+  /** The SFU room of the last `topology-changed`, or null (mesh, or no event yet). */
+  room: SfuRoomTarget | null;
   /** DIDs the session's `participant-joined` / `participant-left` events say are in the call. */
   roster: string[];
   /** DIDs in `session.participants`. */

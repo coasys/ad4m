@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import WebSocket from "ws";
 
 /** The `sfu.*` calls about one session: each names the participant id its join returned. */
@@ -38,6 +39,14 @@ export class InstrumentedClient {
   private readonly sessionKey = randomUUID();
   /** The session each room's last join on this client returned, by `url\nroom`. */
   private sessions = new Map<string, string>();
+  /**
+   * The calls' pins, by `neighbourhoodUrl\nroomName`: the room the last join
+   * answered with. A join without a `target` passes it, as an app passes the
+   * room it reads from the call's pin; without it, a join opens a room of its
+   * own beside one that holds a session. The clients of one node's users share
+   * one map (`provisionPeers`), so they meet in one room.
+   */
+  pins = new Map<string, SfuRoomTarget>();
   private pendingRequests = new Map<
     string,
     { resolve: (v: any) => void; reject: (e: any) => void }
@@ -114,8 +123,11 @@ export class InstrumentedClient {
       if (params.acceptRedirect === undefined) params = { ...params, acceptRedirect: true };
       if (params.deviceId === undefined) params = { ...params, deviceId: this.deviceId };
       if (params.sessionKey === undefined) params = { ...params, sessionKey: this.sessionKey };
+      const pin = this.pins.get(room);
+      if (params.target === undefined && pin) params = { ...params, target: pin };
       const session = await this.wsCall<any>(method, params);
       if (session?.participantId) this.sessions.set(room, session.participantId);
+      if (session?.room) this.pins.set(room, session.room);
       return session as T;
     }
     // Calls about the session name the one this client's join returned, as the SDK does.

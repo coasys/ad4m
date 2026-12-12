@@ -12,6 +12,7 @@ import type {
     SfuCallRenegotiationOffer,
     SfuCascadeStatus,
     SfuConfig,
+    IceServer,
     SfuDataMessage,
     SfuMigrateEvent,
     SfuParticipantQualityPreference,
@@ -19,6 +20,7 @@ import type {
     SfuResumeResult,
     SfuRoomInfo,
     SfuRoomRoster,
+    SfuRoomTarget,
     SfuSessionReplaced,
 } from "./SfuTypes"
 
@@ -189,6 +191,15 @@ export class NeighbourhoodClient {
      * `sessionKey` is the caller's random key for the session: a rebuild
      * sends it again; a key a later join from this device replaced is
      * refused with `RpcError` status 409, and that session must stop.
+     *
+     * Without `target`, the call opens a room on the SFU service the call
+     * policy names, else on this executor's. With `target`, it joins the
+     * target's room, which can be on the service of another executor. The
+     * result's `room` is the room's target: a member on another executor
+     * joins with it. A target whose room has closed opens it again with the
+     * same key. A target on a service the executor cannot reach rejects with
+     * an `RpcError` whose `data.code` (see `sfuRefusal`) is
+     * `sfu-unreachable`.
      */
     async sfuCallJoin(
         neighbourhoodUrl: string,
@@ -196,6 +207,7 @@ export class NeighbourhoodClient {
         sdpOffer: string,
         deviceId: string,
         sessionKey: string,
+        target?: SfuRoomTarget,
     ): Promise<CallSessionInfo> {
         return this.#apiClient.call("sfu.callJoin", {
             neighbourhoodUrl,
@@ -203,6 +215,7 @@ export class NeighbourhoodClient {
             sdpOffer,
             deviceId,
             sessionKey,
+            ...(target ? { target } : {}),
         })
     }
 
@@ -270,9 +283,19 @@ export class NeighbourhoodClient {
      *  offer and the room's sessions when it is listed. A session of another
      *  agent is 403; an event loop that does not answer is 408. Sent
      *  urgent: the reply must land inside the restart window it shares
-     *  with the resends it follows. */
-    async sfuCallResume(neighbourhoodUrl: string, roomName: string, participantId: string): Promise<SfuResumeResult> {
-        return this.#apiClient.call("sfu.callResume", { neighbourhoodUrl, roomName, participantId }, { urgent: true })
+     *  with the resends it follows. `target` is the room the session
+     *  joined: the executor asks the service of that room. */
+    async sfuCallResume(
+        neighbourhoodUrl: string,
+        roomName: string,
+        participantId: string,
+        target?: SfuRoomTarget,
+    ): Promise<SfuResumeResult> {
+        return this.#apiClient.call(
+            "sfu.callResume",
+            { neighbourhoodUrl, roomName, participantId, ...(target ? { target } : {}) },
+            { urgent: true },
+        )
     }
 
     /** Fires after the client's socket opened again after a drop. See {@link ApiClient.onReconnect}. */
@@ -282,6 +305,12 @@ export class NeighbourhoodClient {
 
     async sfuGetConfig(neighbourhoodUrl: string): Promise<SfuConfig> {
         return this.#apiClient.call("sfu.getConfig", { neighbourhoodUrl })
+    }
+
+    /** The ICE servers of the executor, as `sfuGetConfig` reports them, without
+     *  waiting for its SFU service. */
+    async sfuGetIceServers(neighbourhoodUrl: string): Promise<IceServer[]> {
+        return this.#apiClient.call("sfu.getIceServers", { neighbourhoodUrl })
     }
 
     async sfuSetConfig(neighbourhoodUrl: string, config: SfuConfig): Promise<boolean> {
@@ -414,7 +443,9 @@ export class NeighbourhoodClient {
      * Subscribe to cascade rebalance migration events for `targetDid`.
      * The server publishes an `sfu-migrate` event when the cascade
      * rebalancer decides a participant should move to a less-loaded
-     * node.  Returns an unsubscribe function.
+     * node.  An agent in the call on two devices gets the events of both:
+     * each names the session that is to move (`participantId`) and its
+     * `roomInstance`.  Returns an unsubscribe function.
      */
     subscribeSfuMigrateEvent(
         targetDid: string,
@@ -426,22 +457,11 @@ export class NeighbourhoodClient {
                 targetDid: event.targetDid,
                 neighbourhoodUrl: event.neighbourhoodUrl,
                 roomName: event.roomName,
+                participantId: event.participantId,
+                roomInstance: event.roomInstance,
                 migrateToDid: event.migrateToDid,
             })
         })
-    }
-
-    // ── SFU topology ───────────────────────────────────────────────────
-
-    /**
-     * Whether every member of the neighbourhood is hosted on this
-     * executor — the members its SFU can serve. A call's "auto" topology
-     * uses the SFU only then: anyone else could not join the same room.
-     *
-     * @param perspectiveId  The neighbourhood's perspective handle UUID.
-     */
-    async sfuServesAllMembers(perspectiveId: string): Promise<boolean> {
-        return this.#apiClient.call("sfu.servesAllMembers", { uuid: perspectiveId })
     }
 
     // ── SFU diagnostic / test-harness endpoints ────────────────────────
