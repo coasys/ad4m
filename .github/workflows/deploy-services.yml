@@ -168,9 +168,11 @@ jobs:
 
   production:
     needs: [plan, staging]
-    # Staging is skipped when only production was asked for; it must not have failed.
+    # Staging is skipped when only production was asked for; when it was asked for, it must have
+    # succeeded (a cancelled or replaced staging run does not count).
     if: >-
-      !cancelled() && needs.plan.outputs.production == 'true' && needs.staging.result != 'failure'
+      !cancelled() && needs.plan.outputs.production == 'true' &&
+      (needs.plan.outputs.staging != 'true' || needs.staging.result == 'success')
     runs-on: ubuntu-latest
     # The environment's required reviewers hold this job until one approves; only then does it
     # get the production deploy key.

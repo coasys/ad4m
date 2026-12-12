@@ -132,15 +132,19 @@ Expect one line, the public multikey: `z6Mk…`. The key itself stays in the dat
 (`docker run --rm -v coasys-identity-store-<env>-data:/data debian:bookworm-slim ls -l /data` shows
 `store-key`); never print it. Run it again and it refuses to overwrite the key.
 
-Publish the multikey. **Production**: set the repository variables the seed reads:
+Publish the multikey. **Production**: set the repository variables that a production release
+writes into the executor's seed (`scripts/network-seed.cjs production`, from
+[#2206](https://github.com/coasys/ad4m/pull/2206); until both are set, a production release fails
+at its first step and names them):
 
 ```bash
 gh variable set PRODUCTION_IDENTITY_STORE_URL --repo coasys/ad4m --body https://store.coasys.id
 gh variable set PRODUCTION_IDENTITY_STORE_KEYS --repo coasys/ad4m --body 'z6Mk…'
 ```
 
-The staging network's key goes into the staging seed or executor config the same way. Later, the
-running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
+The staging network's key is the one in the committed seed (`rust-executor/src/mainnet_seed.json`
+and `cli/mainnet_seed.json`, `identityStore.keys`): a new staging key is a change to those two files.
+Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
 A store file from before the current schema is not upgraded (`identity-store/AGENTS.md`, "A fresh
 database"): the first store on a host starts on an empty volume, and the hand-made store behind
@@ -289,7 +293,11 @@ again (the image it left is now the previous one). Or run Deploy services for an
 
 When a deploy says `failed_down`, nothing runs: `status` shows `"last_result": "failed_down"` and
 `last_failed_image`. Read `docker logs coasys-<service>-<env>`; start a known image with
-`deploy.sh <service> <env> <image@digest>` (the digest is in the release of its tag).
+`deploy.sh <service> <env> <image@digest>` (the digest is in the release of its tag). `failed_unknown`
+means Docker could not confirm that the failed container was removed: check `docker ps -a` first.
+
+A rollback, or a deploy of a digest already on the host, works while ghcr.io is down: the script
+starts the local copy of that exact digest when the pull fails.
 
 ## Files and tests
 

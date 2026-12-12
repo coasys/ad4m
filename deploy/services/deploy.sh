@@ -18,7 +18,8 @@
 #     | ok                            answers 2xx within the gate time
 #   status.json: deployed_image = new, previous_image = the one before
 #                                     (fails --> remove it, start the last good image, gate;
-#                                      that fails too --> nothing runs, last_result failed_down)
+#                                      that fails too --> nothing runs, last_result failed_down;
+#                                      failed_unknown when Docker cannot confirm the removal)
 #
 # The image is always named by digest, and its repository must be the service's own (the
 # table below), so the workflow cannot be made to run any other image. The container keeps
@@ -150,7 +151,9 @@ read_env_file() {
   [[ $PORT =~ ^[0-9]+$ ]] || die "$ENV_FILE: DEPLOY_PORT must be a port number"
   # Written outside the repo's reach and removed on exit: the container's own env file.
   CONTAINER_ENV=$(mktemp)
-  grep -v '^DEPLOY_' "$ENV_FILE" >"$CONTAINER_ENV" || true
+  # sed, not grep -v: a file of only DEPLOY_ lines is fine, and any read error stops the deploy
+  # before the running container is touched.
+  sed '/^DEPLOY_/d' "$ENV_FILE" >"$CONTAINER_ENV"
 }
 
 # start <image>: removes the container of this service and environment, then runs <image>.
@@ -169,6 +172,11 @@ start() {
   docker "${args[@]}" "$image" >/dev/null
 }
 
+# answers: the health URL answers 2xx (curl --fail alone lets a 3xx through).
+answers() {
+  [[ $(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "http://$HEALTH_HOST:$PORT${HEALTH_PATH[$SERVICE]}" 2>/dev/null) == 2?? ]]
+}
+
 # gate: the container runs and the health URL answers 2xx, within the gate time.
 gate() {
   local deadline=$((SECONDS + GATE_SECONDS)) state
@@ -179,7 +187,7 @@ gate() {
       log "the container is not staying up ($state)"
       return 1
     fi
-    if curl -fsS --max-time 3 -o /dev/null "$url" 2>/dev/null; then
+    if answers; then
       return 0
     fi
     sleep 1
@@ -191,7 +199,7 @@ gate() {
 # running <image>: this image runs in the container, and answers.
 running() {
   [[ $(docker inspect -f '{{.Config.Image}} {{.State.Running}}' "$NAME" 2>/dev/null || true) == "$1 true" ]] \
-    && curl -fsS --max-time 3 -o /dev/null "http://$HEALTH_HOST:$PORT${HEALTH_PATH[$SERVICE]}" 2>/dev/null
+    && answers
 }
 
 # move_to <image> <result>: the whole swap; <result> is what last_result becomes on success.
@@ -202,12 +210,21 @@ move_to() {
   last_good=$good
 
   if running "$target"; then
-    log "$target is already running; nothing to do"
+    # A deploy whose status write failed left the record behind the container: record it now,
+    # keeping the recorded image as the one to go back to.
+    if [[ $good != "$target" ]]; then
+      set_status deployed_image "$target" previous_image "${good:-null}" deployed_at "$(now)" last_result "$result" message "null"
+      log "$target was already running; recorded it"
+    else
+      log "$target is already running; nothing to do"
+    fi
     return 0
   fi
 
   log "pulling $target"
-  if ! docker pull --quiet "$target" >/dev/null; then
+  # A digest already on the host is that exact image, so a registry outage does not block a
+  # rollback to it.
+  if ! docker pull --quiet "$target" >/dev/null && ! docker image inspect "$target" >/dev/null 2>&1; then
     set_status last_result failed last_failed_image "$target" last_failed_at "$(now)" message "pull failed; the running container is untouched"
     log "pull failed; the running container is untouched"
     return 1
@@ -232,6 +249,11 @@ move_to() {
     fi
   fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
+  if docker inspect "$NAME" >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    set_status last_result failed_unknown last_failed_image "$target" last_failed_at "$(now)" message "the new image failed its gate, and Docker could not confirm the container was removed"
+    log "the container's state is unknown; check docker ps"
+    return 1
+  fi
   set_status last_result failed_down last_failed_image "$target" last_failed_at "$(now)" message "the new image failed its gate and nothing runs"
   log "nothing runs now"
   return 1

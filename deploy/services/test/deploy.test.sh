@@ -16,7 +16,8 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 DEPLOY=$HERE/../deploy.sh
-P=${DEPLOY_TEST_PREFIX:-coasys-deploytest}
+# Per run, so a second run never removes the first one's containers and volumes.
+P=${DEPLOY_TEST_PREFIX:-coasys-deploytest-$$}
 PORT_BASE=${DEPLOY_TEST_PORT_BASE:-28480}
 T=$(mktemp -d)
 
@@ -123,7 +124,8 @@ KEY1=$(store_key $S production)
 check "the store made its head key" test -n "$KEY1"
 check "DEPLOY_* settings stay out of the container" bash -c "! docker exec $(container $S production) env | grep -q '^DEPLOY_'"
 check "the env file's own settings reach the container" bash -c "docker exec $(container $S production) env | grep -q '^POW_BITS=4'"
-check "the secrets dir is mounted read-only" bash -c "docker exec $(container $S production) cat /secrets/token | grep -q secret && ! docker exec $(container $S production) sh -c 'echo x > /secrets/x' 2>/dev/null"
+check "the secrets dir is readable" bash -c "docker exec $(container $S production) cat /secrets/token | grep -q secret"
+check "the secrets dir is mounted read-only" eq "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/secrets"}}{{.RW}}{{end}}{{end}}' "$(container $S production)")" false
 check "the port is bound to localhost only" bash -c "docker port $(container $S production) 8080/tcp | grep -q '^127.0.0.1:'"
 
 # --- The same digest again changes nothing.
@@ -176,8 +178,10 @@ check "the head key survived the rollback" eq "$(store_key $S production)" "$KEY
 # --- Refusals.
 ! deploy $S production "${STORE_V1%@*}:latest" && rc=0 || rc=$?
 check "a tag is refused" test "$rc" = 0
-! deploy $S production "ghcr.io/other/thing@sha256:$(printf 'a%.0s' $(seq 1 64))" && rc=0 || rc=$?
+# The allowed repository is the store's own, so only the repository check can refuse it.
+! COASYS_DEPLOY_IMAGE_REPO=${STORE_V1%@*} "$DEPLOY" $S production "ghcr.io/other/thing@sha256:$(printf 'a%.0s' $(seq 1 64))" >"$T/out" 2>&1 && rc=0 || rc=$?
 check "another repository is refused" test "$rc" = 0
+check "by the repository check" grep -q 'not an image of' "$T/out"
 check "the refusals changed nothing" eq "$(running_image $S production)" "$STORE_V1"
 chmod 644 "$T/config/$S-production.env"
 ! deploy $S production "$STORE_V2" && rc=0 || rc=$?
@@ -224,6 +228,17 @@ check "the link server's data is in its own volume" bash -c "docker volume inspe
 check "status prints status.json" bash -c "'$DEPLOY' status $L staging | jq -e '.deployed_image' >/dev/null"
 ! "$DEPLOY" status $L production >"$T/out" 2>&1 && rc=0 || rc=$?
 check "status of an undeployed service fails" test "$rc" = 0
+
+# --- A deploy whose status write was lost: the image runs, the record names another one.
+jq --arg i "$STORE_V2" '.deployed_image = $i' "$T/state/$S-production/status.json" >"$T/st" && mv "$T/st" "$T/state/$S-production/status.json"
+check "deploying the running image again succeeds" deploy $S production "$STORE_V1"
+check "and records it" eq "$(status $S production deployed_image)" "$STORE_V1"
+check "keeping the recorded one to go back to" eq "$(status $S production previous_image)" "$STORE_V2"
+
+# --- The registry is down: a digest already on the host still deploys.
+docker stop "$P-registry" >/dev/null
+check "a rollback with the registry down succeeds" roll $S production "$STORE_V2"
+check "from the image on the host" eq "$(running_image $S production)" "$STORE_V2"
 
 if ((failures > 0)); then
   echo "$failures check(s) failed"
