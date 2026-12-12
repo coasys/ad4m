@@ -88,13 +88,13 @@ pub struct MountDelta {
 pub enum MountState {
     /// The mount is reading its first snapshot.
     Mounting,
-    /// The mirror is live.
+    /// The binding is active; records are mirrored only when supported.
     Active,
     /// Not active yet; retried every tick (language not loaded yet, shapes
     /// not arrived yet, a read timed out).
     Waiting { reason: String },
     /// The language is not trusted on this node: it waits for the user's
-    /// answer to the install prompt. Not retried until then.
+    /// answer to the install prompt, a new entry, or independent installation.
     #[serde(rename_all = "camelCase")]
     PendingApproval { language: String, author: String },
     /// A retry does not fix it without a new fact (template mismatch, class

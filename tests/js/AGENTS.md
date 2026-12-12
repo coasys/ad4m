@@ -15,6 +15,13 @@ The integration tests are in `tests/js`. Four suites, one CI job each:
 | `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`); then `perspective.status` and `perspective.languageLog` with two managed agents on one multi-user executor and a third on a second executor (`tests/js/tests/perspective-status.test.ts`, `pnpm run test-perspective-status`) |
 | `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
 
+The Holochain lane also runs `test-mount-two-executors`: a joining executor
+activates a shared mount and queries its local mirror, follows an unmount,
+and resolves a file through `purpose:file-storage`. Run it alone after
+`pnpm run prepare-test`, with a built executor and file-storage language.
+It uses the Rust mount fixture with records seeded in the published bundle,
+plus the real Holochain file-storage language; it never mounts on the joining node.
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store

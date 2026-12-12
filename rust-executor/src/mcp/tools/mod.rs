@@ -836,7 +836,7 @@ impl Ad4mMcpHandler {
         property_name: &str,
         value: &str,
         agent_context: &crate::agent::AgentContext,
-    ) -> String {
+    ) -> Result<String, deno_core::anyhow::Error> {
         crate::perspectives::instances::property_target(
             perspective,
             class_name,

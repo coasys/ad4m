@@ -15,9 +15,11 @@ let counter = 0;
 // version reported by mountShapes(); setVersion changes it so a remount
 // can be told apart from the first install
 let mountVersion = "2";
-// the classes mountShapes() reports: [{ name, target, nodeShapeUri? }];
+// the classes mountShapes() reports: [{ name, target, nodeShapeUri?, tags? }];
 // setShapes changes them so tests can collide with another mount's names,
-// class IRIs and shape nodes
+// class IRIs and shape nodes. `tags` is merged over the `tags` property
+// (a null value drops that key), e.g. to declare a call adder instead of
+// the setter
 let shapeClasses = [{ name: CLASS, target: "mounttest://MountThing" }];
 // mountSnapshot() throws this message while it is set (setSnapshotFault)
 let snapshotFailure = null;
@@ -26,7 +28,22 @@ let extraEntries = [];
 // provenance mountSnapshot() and deltas give every record: { author, timestamp } (setProvenance)
 let provenance = {};
 
+// expressions expressionCreate made: "e<n>" -> content
+const expressions = new Map();
+
 export async function init() {}
+
+// A write that stores a property through this language (resolve_language,
+// also the mutation admission tests)
+// makes one expression per value; each is logged in `calls` as
+// { address: "expression", name: "expressionCreate", params: content }, so
+// tests can count them.
+export async function expressionCreate(content) {
+  calls.push({ address: "expression", name: "expressionCreate", params: content });
+  const id = "e" + (expressions.size + 1);
+  expressions.set(id, content);
+  return id;
+}
 export function isPublic() { return false; }
 
 function delta(address) {
@@ -82,7 +99,7 @@ export function interactions(address) {
       { label: "Who", name: "who", parameters: [],
         execute: async () => agentDid() },
       { label: "Reset", name: "reset", parameters: [],
-        execute: async () => { records.clear(); calls.length = 0; agents.length = 0; counter = 0; return true; } },
+        execute: async () => { records.clear(); expressions.clear(); calls.length = 0; agents.length = 0; counter = 0; return true; } },
       { label: "Address", name: "address", parameters: [],
         execute: async () => languageAddress() },
       // Change the version mountShapes() reports (tests re-install on version change).
@@ -149,6 +166,25 @@ export function interactions(address) {
           records.set(address, { ...records.get(address), ...p });
           return delta(address);
         } },
+      // The call adder / remover a shape may declare for `tags` (setShapes'
+      // `tags` override): params { tags: [members] }.
+      { label: "Add tags", name: "addTags", parameters: [],
+        execute: async (params) => {
+          const p = plain(params);
+          calls.push({ address, name: "addTags", params: p });
+          const record = records.get(address);
+          const tags = (record.tags ?? []).concat((p.tags ?? []).filter((t) => !(record.tags ?? []).includes(t)));
+          records.set(address, { ...record, tags });
+          return delta(address);
+        } },
+      { label: "Remove tags", name: "removeTags", parameters: [],
+        execute: async (params) => {
+          const p = plain(params);
+          calls.push({ address, name: "removeTags", params: p });
+          const record = records.get(address);
+          records.set(address, { ...record, tags: (record.tags ?? []).filter((t) => !(p.tags ?? []).includes(t)) });
+          return delta(address);
+        } },
       { label: "Delete", name: "delete", parameters: [],
         execute: async (params) => {
           ranAs("delete");
@@ -161,13 +197,19 @@ export function interactions(address) {
   return [];
 }
 
+function withOverride(property, override) {
+  const merged = { ...property, ...(override ?? {}) };
+  for (const key of Object.keys(merged)) if (merged[key] === null) delete merged[key];
+  return merged;
+}
+
 export function mountShapes() {
   ranAs("mountShapes");
   const lang = languageAddress();
   const update = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
   return {
     version: mountVersion,
-    shapes: shapeClasses.map(({ name, target, nodeShapeUri }) => ({
+    shapes: shapeClasses.map(({ name, target, nodeShapeUri, tags }) => ({
       name,
       shape: {
         ...(nodeShapeUri ? { node_shape_uri: nodeShapeUri } : {}),
@@ -178,7 +220,7 @@ export function mountShapes() {
           { path: "rdf://type", name: "type", has_value: target, min_count: 1, max_count: 1 },
           { path: "mounttest://title", name: "title", max_count: 1, writable: true, alias: { TextContent: "text" }, setter: update },
           { path: "mounttest://done", name: "done", max_count: 1, writable: true, setter: update },
-          { path: "mounttest://tag", name: "tags", collection: true, datatype: "xsd://string", writable: true, setter: update, ordering: "linkedList" },
+          withOverride({ path: "mounttest://tag", name: "tags", collection: true, datatype: "xsd://string", writable: true, setter: update, ordering: "linkedList" }, tags),
           { path: "mounttest://child", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", alias: { Container: "children" } },
           { path: "ad4m://collection_order", name: "_collectionOrder" },
         ],
@@ -195,12 +237,8 @@ export function mountSnapshot() {
 }
 
 export async function expressionGet(address) {
-  if (!records.has(address)) return null;
-  return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data: records.get(address), proof: { signature: "", key: "" } };
+  if (!records.has(address) && !expressions.has(address)) return null;
+  const data = expressions.has(address) ? expressions.get(address) : records.get(address);
+  return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data, proof: { signature: "", key: "" } };
 }
 
-// Observable custom value resolution for mutation admission tests.
-export async function expressionCreate(content) {
-  calls.push({ address: "resolver", name: "resolve", params: content });
-  return "resolved";
-}

@@ -433,37 +433,40 @@ async fn a_second_mount_of_the_same_classes_is_refused() {
 }
 
 #[tokio::test]
-async fn a_language_without_mount_exports_is_refused() {
+async fn a_language_without_both_mount_exports_binds_without_mirroring() {
     crate::test_utils::init_v8_platform();
     crate::test_utils::test_languages_directory();
     crate::test_utils::setup_wallet();
     crate::test_utils::setup_agent();
-
-    let source = format!(
-        "export const name = \"plain\"; export async function init() {{}}\n// instance {}\n",
-        uuid::Uuid::new_v4()
-    );
-    let controller = LanguageController::global_instance();
-    let address = crate::content_hash::content_hash(&source);
-    let path = controller
-        .save_language_bundle(&address, &source, None)
-        .unwrap();
-    let lang = controller.load_language(path, false).await.unwrap();
-
-    let (mut p, _shapes, _ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    let error = p.mount(&lang).await.unwrap_err();
-    assert!(error.to_string().contains("cannot be mounted"), "{error}");
-    assert!(
-        p.get_links(&LinkQuery {
-            predicate: Some("ad4m://mount".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .is_empty(),
-        "a refused mount wrote a mount link"
-    );
+    // Neither export, and each incomplete pair. A lone export must never be called.
+    for export in [
+        "",
+        "export function mountShapes() { throw new Error('must not read shapes'); }",
+        "export function mountSnapshot() { throw new Error('must not read snapshot'); }",
+    ] {
+        let source = format!("export const name = \"plain\"; export async function init() {{}}\n{export}\n// instance {}\n", uuid::Uuid::new_v4());
+        let controller = LanguageController::global_instance();
+        let address = crate::content_hash::content_hash(&source);
+        let path = controller
+            .save_language_bundle(&address, &source, None)
+            .unwrap();
+        let lang = controller.load_language(path, false).await.unwrap();
+        let (mut p, _, ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        p.mount_purpose_by(&lang, Some("plain"), &ctx)
+            .await
+            .unwrap();
+        let list = p.mount_list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(serde_json::to_value(&list[0])
+            .unwrap()
+            .get("mirrors")
+            .is_none());
+        assert!(list[0].classes.is_empty());
+        assert!(list[0].shapes_version.is_none());
+        assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+        p.unmount(&lang).await.unwrap();
+    }
 }
 
 #[tokio::test]

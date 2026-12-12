@@ -22,6 +22,7 @@ import type { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
 import type { MountSyncReport } from "../generated/api/MountSyncReport";
 import type { MountInfo } from "../generated/api/MountInfo";
+import type { MountTemplate } from "../generated/api/MountTemplate";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
@@ -573,10 +574,12 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Mount a language into this perspective: the executor installs the
-     * language's `mountShapes()`, reads `mountSnapshot()`, and keeps the
+     * Bind a purpose to a language, installing it under the language trust rule.
+     * When both `mountShapes()` and `mountSnapshot()` exist, the executor keeps the
      * records in step as local links — model queries, SPARQL and
      * subscriptions then see them like any other instances.
+     * `mounts()` lists expression-only bindings with the other mounts; the entry
+     * this method writes for them claims no classes.
      * Missing or empty record authors fall back to the language address;
      * missing or empty timestamps fall back to the mirror write time.
      *
@@ -588,13 +591,22 @@ export class PerspectiveProxy {
         return await this.#client.mount(this.#handle.uuid, languageAddress, purpose);
     }
 
-    /** Drop a mount: every record link it expanded, plus the mount link itself. */
+    /** Mount a local clone built from `template` (a source language and its
+     *  template data, e.g. a seed). The neighbourhood's mount entry carries
+     *  the template, so every member builds the same language. */
+    async mountTemplate(template: MountTemplate, purpose?: string): Promise<boolean> {
+        return await this.#client.mountTemplate(this.#handle.uuid, template, purpose);
+    }
+
+    /** Empty the purpose that holds this language: every member removes its
+     *  mirror, and the purpose's shapes are removed. */
     async unmount(languageAddress: string): Promise<boolean> {
         return await this.#client.unmount(this.#handle.uuid, languageAddress);
     }
 
     /**
      * Re-read the mounted language's snapshot and apply the diff.
+     * Expression-only bindings return an empty report.
      * Returns how many links the sync added and removed. Duplicate owned
      * triples keep the oldest copy, then the least author and reifier on ties.
      */

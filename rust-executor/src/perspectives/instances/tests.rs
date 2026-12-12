@@ -2921,3 +2921,105 @@ mod review_round_4 {
             .contains(&"ns://a".to_string()));
     }
 }
+
+/// A scalar `pinned` with the given `adder` and `remover` JSON: no setter, so
+/// a write would go through a synthesized one-member `collectionSetter`.
+fn pinned_sdna(class: &str, adder: &str, remover: &str) -> String {
+    format!(
+        r#"{{
+  "target_class": "ns://{class}",
+  "constructor_actions": [
+    {{"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://{class}"}}
+  ],
+  "properties": [
+    {{"path":"ns://pin_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
+     "setter":[{{"action":"setSingleTarget","source":"this","predicate":"ns://pin_title","target":"value"}}]}},
+    {{"path":"ns://pinned","name":"pinned","relation_kind":"hasOne","target_class_name":"Comment",
+     "class":"ns://CommentShape","node_kind":"IRI","max_count":1,"writable":true,
+     "adder":{adder},
+     "remover":{remover}}}
+  ]
+}}"#
+    )
+}
+
+const LINK_PIN: &str =
+    r#"[{"action":"addLink","source":"this","predicate":"ns://pinned","target":"value"}]"#;
+const CALL_PIN: &str = r#"[{"action":"interact","source":"this","predicate":"pin","target":"{}"}]"#;
+const CALL_UNPIN: &str =
+    r#"[{"action":"interact","source":"this","predicate":"unpin","target":"{}"}]"#;
+
+/// A scalar whose adder or remover is a `call` is not written as raw links:
+/// the one-member replace through a synthesized `collectionSetter` would
+/// never reach the language (for a link adder and a call remover, the old
+/// pin's link would be dropped without the language's remover). Create and
+/// update refuse it before they write anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_with_a_call_adder_or_remover_is_not_written_as_links() {
+    for (class, adder, remover) in [
+        ("CallPinPost", CALL_PIN, CALL_UNPIN),
+        ("MixedPinPost", LINK_PIN, CALL_UNPIN),
+    ] {
+        let sdna = pinned_sdna(class, adder, remover);
+        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[(class, sdna.as_str())]).await;
+        let refused_create = create(
+            &mut p,
+            &ctx,
+            InstanceCreate {
+                class_name: class.into(),
+                properties: Some(Map::from_iter([
+                    ("title".to_string(), json!("t")),
+                    ("pinned".to_string(), json!("ns://c1")),
+                ])),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(refused_create, Err(super::InstanceError::Validation { .. })),
+            "{class}: {refused_create:?}"
+        );
+
+        let base = create(
+            &mut p,
+            &ctx,
+            InstanceCreate {
+                class_name: class.into(),
+                properties: Some(Map::from_iter([("title".to_string(), json!("t"))])),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create")
+        .base_uri;
+        let refused = super::update(
+            &mut p,
+            &ctx,
+            super::InstanceUpdate {
+                class_name: class.into(),
+                base_uri: base.clone(),
+                properties: Map::from_iter([("pinned".to_string(), json!("ns://c1"))]),
+                batch_id: None,
+            },
+        )
+        .await;
+        match refused {
+            Err(super::InstanceError::Validation { errors, .. }) => {
+                assert_eq!(errors.len(), 1, "{class}: {errors:?}");
+                assert_eq!(errors[0].property, "pinned");
+            }
+            other => panic!("{class}: a call-side scalar must be refused: {other:?}"),
+        }
+        let pinned = p
+            .get_links(&LinkQuery {
+                predicate: Some("ns://pinned".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            pinned.is_empty(),
+            "{class}: a raw pin link was written: {pinned:?}"
+        );
+    }
+}

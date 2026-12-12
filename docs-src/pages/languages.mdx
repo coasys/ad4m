@@ -342,7 +342,9 @@ for a Holochain-backed one.
 ## Mounted Languages
 
 A Language usually keeps its data in its own form: a Holochain DNA, a
-remote API, a file. Mounting shows that data in a perspective as typed
+remote API, a file. Mounting binds a purpose to any Language, including expression-only
+file storage. When the Language exports both `mountShapes` and `mountSnapshot`,
+mounting also shows its data in a perspective as typed
 instances of subject classes. The Language stays the owner of the
 records. The perspective keeps a live copy of them, so model queries,
 SPARQL, subscriptions, the MCP `instance_*` tools and apps read the
@@ -351,7 +353,8 @@ back to the Language as an interaction.
 
 ### The two exports
 
-A mountable Language exports both of these, or neither:
+Record mirroring requires both exports. With either missing, mounting only binds
+the Language to the purpose:
 
 | Export | Returns | Purpose |
 |---|---|---|
@@ -459,7 +462,7 @@ An app or agent mounts a Language into a perspective it owns:
 
 ```typescript
 await perspective.mount(languageAddress);      // install shapes, copy records
-await perspective.mounts();                    // purposes, languages, phases, shapesBehind
+await perspective.mounts();                    // purposes, languages, classes, phases, shapesBehind
 await perspective.syncMount(languageAddress);  // re-read now: { added, removed }
 await perspective.unmount(languageAddress);    // remove the copy
 ```
@@ -468,9 +471,10 @@ The RPC methods are `perspective.mount`, `perspective.unmount`,
 `perspective.syncMount` and `perspective.mounts`. When you mount, the
 executor:
 
-1. Checks that the caller owns the perspective and reads the Language's shapes and snapshot.
+1. Checks that the caller owns the perspective and installs the Language through the trust checks.
+   If it exports both mirror functions, reads its shapes and snapshot.
 2. Refuses a class held by another purpose or registered outside a mount.
-3. Writes the shapes and a signed Shared entry in one diff:
+3. Writes any shapes and a signed Shared entry in one diff:
    `ad4m://dna -[ad4m://mount]-> literal:json:{v,purpose,language,shapesVersion,classes}`.
    The purpose defaults to the Language's name.
 4. Reconciles the local mirror with the entry in force. Peers receiving that entry
@@ -481,7 +485,15 @@ shapes. The caller must own the perspective, including when retrying cleanup aft
 the entry is gone. Each executor deactivates the mount and removes its mirror. Class claims
 belong to the purpose while its entry holds them, so another build can replace it.
 `perspective.mounts` reports each purpose's language, classes, entry author and time,
-phase, and `shapesBehind`. The last field compares the observed Language version
+phase and `shapesBehind` in one list. `classes` are the classes the entry claims;
+`mount` derives them from the language's shapes, so an expression-only binding it
+writes is Active with empty `classes` and no mirror ledger. `syncMount` is a no-op
+for it. A property with `resolveLanguage: "purpose:file-storage"` writes through
+the Language mounted in that purpose; reads use the stored expression URL.
+If that Language is not installed or its expression writer fails, model creates,
+setters and collection additions reject without writing the raw input as a link
+target. A failed replacement leaves the existing property link intact.
+`shapesBehind` compares the observed Language version
 with the entry's `shapesVersion`; resync never changes the shared shapes.
 
 ### How a record becomes links

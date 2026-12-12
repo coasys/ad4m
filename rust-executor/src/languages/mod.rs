@@ -3320,7 +3320,7 @@ impl LanguageController {
         let script = format!(
             r#"JSON.stringify(await (async () => {{
                 if (typeof language.mountShapes !== "function" || typeof language.mountSnapshot !== "function")
-                    throw new Error("language cannot be mounted: it must export mountShapes and mountSnapshot");
+                    throw new Error("language cannot mirror records: it must export mountShapes and mountSnapshot");
                 return await Promise.resolve(language.{export}());
             }})())"#
         );

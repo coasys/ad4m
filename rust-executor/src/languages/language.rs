@@ -179,6 +179,11 @@ impl Language {
         &self.address
     }
 
+    /// Both exports are required before the executor mirrors records.
+    pub(crate) fn mirrors(&self) -> bool {
+        self.has(Capability::MountShapes) && self.has(Capability::MountSnapshot)
+    }
+
     /// Returns true iff the language's detected capability set contains `cap`.
     ///
     /// The set is populated once in `LanguageRuntime::register_callbacks` and

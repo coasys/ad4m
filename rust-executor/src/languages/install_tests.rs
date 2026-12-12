@@ -19,9 +19,10 @@ use uuid::Uuid;
 struct Counts {
     meta: AtomicUsize,
     source: AtomicUsize,
+    catalogue: std::sync::Mutex<std::collections::HashMap<String, (JsonValue, String)>>,
 }
 
-/// Answer `requests` as a language language that has no language at all, or,
+/// Answer `requests` from the test catalogue (empty by default), or,
 /// with `answer` false, never answer them.
 fn serve_empty_language_language(
     mut requests: UnboundedReceiver<LanguageRuntimeRequest>,
@@ -32,15 +33,36 @@ fn serve_empty_language_language(
     tokio::spawn(async move {
         let mut unanswered = Vec::new();
         while let Some(request) = requests.recv().await {
+            let mut response = "null".to_string();
             if let LanguageOperation::Execute(script, ..) = &request.operation {
-                if script.contains("expressionGet(") {
+                let lookup = if let Some((_, arg)) = script.split_once("expressionGet(") {
                     counting.meta.fetch_add(1, Ordering::SeqCst);
-                } else if script.contains("languageGetSource(") {
+                    Some((arg, true))
+                } else if let Some((_, arg)) = script.split_once("languageGetSource(") {
                     counting.source.fetch_add(1, Ordering::SeqCst);
+                    Some((arg, false))
+                } else {
+                    None
+                };
+                if let Some((arg, meta)) = lookup {
+                    let address = serde_json::Deserializer::from_str(arg)
+                        .into_iter::<String>()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    if let Some((expression, source)) =
+                        counting.catalogue.lock().unwrap().get(&address)
+                    {
+                        response = if meta {
+                            expression.to_string()
+                        } else {
+                            source.clone()
+                        };
+                    }
                 }
             }
             if answer {
-                let _ = request.response_tx.send(Ok("null".to_string()));
+                let _ = request.response_tx.send(Ok(response));
             } else {
                 unanswered.push(request);
             }
@@ -389,3 +411,6 @@ async fn the_agent_language_is_not_loaded_when_its_store_url_cannot_be_written()
     .unwrap();
     assert_eq!(written["storeUrl"], "http://127.0.0.1:9");
 }
+
+#[path = "mount_approval_tests.rs"]
+mod mount_approval_tests;

@@ -598,6 +598,19 @@ impl PerspectiveInstance {
         if actions.is_some() || op != Op::Set || !membership {
             return Ok(actions);
         }
+        // A synthesized replace drops the old member as a link. If the
+        // remover is a `call`, its language would never see that removal,
+        // so a scalar with a call on either side gets no setter.
+        let remover = self
+            .get_property_actions_from_shacl(class, own, "ad4m://remover")
+            .await?;
+        if remover
+            .iter()
+            .flatten()
+            .any(|c| c.action == Action::Interact)
+        {
+            return Ok(None);
+        }
         let adder = self
             .get_property_actions_from_shacl(class, own, "ad4m://adder")
             .await?

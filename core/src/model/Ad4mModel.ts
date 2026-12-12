@@ -621,6 +621,8 @@ export class Ad4mModel {
   private _baseExpression: string;
   private _perspective: PerspectiveProxy;
   private _snapshot: Record<string, any> | null = null;
+  /** Fields the next save() sends whether or not they differ from the snapshot. */
+  private _forced: Set<string> | null = null;
   author: string;
   createdAt: any;
   updatedAt: any;
@@ -914,6 +916,7 @@ export class Ad4mModel {
     // else: null or empty object → skip all relations
 
     this._snapshot = snap;
+    this._forced = null;
   }
 
   /**
@@ -966,6 +969,10 @@ export class Ad4mModel {
     ];
 
     for (const field of allFields) {
+      if (this._forced?.has(field)) {
+        changed.push(field);
+        continue;
+      }
       // Skip fields that were not recorded in the snapshot (e.g. relation
       // fields omitted because the originating query had no `include`).
       // Without this guard, a relation populated by hydrateFromLinks with
@@ -2233,6 +2240,10 @@ export class Ad4mModel {
       throw new Error(`${this.getModelMetadata().className} not found: ${id}`);
     }
     Object.assign(instance, data);
+    // Every field given is sent, even when it equals what the read showed: the
+    // read can be stale (a interaction-backed language keeps its own value, e.g. Untag
+    // with tags = []). The executor's set is idempotent for an unchanged value.
+    (instance as any)._forced = new Set(Object.keys(data));
     await instance.save();
     return instance;
   }

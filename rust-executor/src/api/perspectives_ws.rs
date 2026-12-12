@@ -1046,12 +1046,27 @@ fn mount_engine_ws() -> WsRpcError {
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let language_address = params.require_str("languageAddress")?;
     let mut perspective = guarded_perspective(&params).await?;
     let purpose = params
         .get("purpose")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    if let Some(template) = params.get("template").filter(|t| !t.is_null()) {
+        // Building from a template creates and installs a language for the
+        // whole executor, as `language.applyTemplateLocal` does: it needs the
+        // same capability (final review P2-4). Peers that build it from the
+        // entry in reconcile go through the trust rule instead.
+        ctx.require(&LANGUAGE_CREATE_CAPABILITY)
+            .map_err(WsRpcError::forbidden)?;
+        let template = serde_json::from_value(template.clone())
+            .map_err(|e| WsRpcError::bad_request(format!("template: {e}")))?;
+        perspective
+            .mount_template_by(template, purpose.as_deref(), &ctx.acts_as())
+            .await
+            .map_err(mount_error_ws)?;
+        return Ok(Value::Bool(true));
+    }
+    let language_address = params.require_str("languageAddress")?;
     // Runs as the caller, who must be the perspective's single owner (#1775).
     perspective
         .mount_purpose_by(&language_address, purpose.as_deref(), &ctx.acts_as())
@@ -2368,7 +2383,14 @@ pub struct PerspectiveUuidParams {
 #[ts(export)]
 pub struct PerspectiveMountParams {
     pub uuid: String,
+    /// The language. `perspective.mount` takes `template` instead when the
+    /// language is a local clone (mount design §3.4).
+    #[serde(default)]
     pub language_address: String,
+    /// Build the language on this node from a template; the entry carries
+    /// it. Read by `perspective.mount` only.
+    #[ts(optional)]
+    pub template: Option<crate::perspectives::perspective_instance::mount_entry::MountTemplate>,
     /// What the language is for (`file-storage`, `acorn`). Default: the
     /// language's name. Read by `perspective.mount` only.
     #[ts(optional)]
