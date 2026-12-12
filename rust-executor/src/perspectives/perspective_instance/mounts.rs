@@ -891,13 +891,24 @@ impl PerspectiveInstance {
         // Addresses whose marked links were removed. Their digests go only
         // after that removal commits, so a failed removal is retried.
         let mut swept = Vec::new();
+        // A skipped record this sweep keeps has no digest. Remember it after
+        // the removal commits, so a later snapshot that omits it can sweep it.
+        let mut retained_without_digest = HashSet::new();
         let doomed: Vec<LinkExpression> = if sweep_ledger {
-            self.owned_links(lang_address)
-                .await?
-                .into_iter()
-                .filter(|l| !l.data.source.strip_prefix(&prefix).is_some_and(&keep))
-                .map(LinkExpression::from)
-                .collect()
+            let mut doomed = Vec::new();
+            for link in self.owned_links(lang_address).await? {
+                match link.data.source.strip_prefix(&prefix) {
+                    Some(address)
+                        if wanted.contains(address) || slot.newer_than_snapshot(address, seq) =>
+                    {
+                        if !slot.digests.contains_key(address) {
+                            retained_without_digest.insert(address.to_string());
+                        }
+                    }
+                    _ => doomed.push(LinkExpression::from(link)),
+                }
+            }
+            doomed
         } else {
             let mut gone: Vec<String> = slot
                 .digests
@@ -943,7 +954,14 @@ impl PerspectiveInstance {
             slot.forget_record(&address);
         }
         // A failed `remove_links` returned above, so the next snapshot
-        // sweeps the ledger again.
+        // sweeps the ledger again and these addresses are not remembered yet.
+        if sweep_ledger {
+            for address in retained_without_digest {
+                if !slot.digests.contains_key(&address) {
+                    slot.partial.insert(address);
+                }
+            }
+        }
         slot.ledger_swept = true;
         slot.snapshot_applied(seq);
         Ok(report)

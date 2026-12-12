@@ -1831,3 +1831,63 @@ async fn a_failed_ledger_sweep_is_retried() {
     );
     assert_eq!(things(&p).await.len(), 1);
 }
+
+/// A restart's first ledger sweep keeps a skipped record. A later snapshot
+/// that no longer lists it removes that mirror.
+#[tokio::test]
+async fn a_skipped_record_is_swept_once_it_leaves() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    {
+        let slot = p.mount_lifecycles.existing(&lang).expect("slot");
+        let mut guard = slot.lock_owned().await;
+        guard.digests.clear();
+        guard.partial.clear();
+        guard.ledger_swept = false;
+    }
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t1", "emit": false}),
+    )
+    .await
+    .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "setSnapshotFault",
+        json!({
+            "extra": [{
+                "class": "NotAClass",
+                "address": "t1",
+                "data": {"title": "a"}
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+    let report = p.sync_mount(&lang).await.unwrap();
+    assert!(
+        report.skipped.iter().any(|s| s.address == "t1"),
+        "the skipped record was not reported: {:?}",
+        report.skipped
+    );
+    let during = lang_links(&p, &lang).await;
+    assert!(
+        !marked_at(&p, &during, &format!("{lang}://t1")).is_empty(),
+        "the first sweep removed the skipped record"
+    );
+    interact(&format!("{lang}://project"), "setSnapshotFault", json!({}))
+        .await
+        .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    let links = lang_links(&p, &lang).await;
+    let left = marked_at(&p, &links, &format!("{lang}://t1"));
+    assert!(
+        left.is_empty(),
+        "the skipped record stayed after the snapshot omitted it: {left:?}"
+    );
+    assert_eq!(things(&p).await.len(), 1);
+}
