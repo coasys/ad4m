@@ -1579,7 +1579,7 @@ fn a_restarted_phone_refuses_a_log_behind_the_one_it_admitted() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let behind = restarted.status();
     assert!(
-        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("store-behind")),
+        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("old copy of your key log") && !reason.contains("store-behind")),
         "{behind:?}"
     );
 }
@@ -1600,7 +1600,11 @@ fn a_damaged_checkpoint_file_fails_the_read_closed() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let closed = restarted.status();
     assert!(closed.is_err(), "{closed:?}");
-    assert!(format!("{closed:?}").contains("checkpoint"), "{closed:?}");
+    // The cause is in the log; the screen says only that the identity service is not answering.
+    assert!(
+        matches!(&closed, Err(PhoneKeyError::Unavailable { reason }) if !reason.contains("checkpoint")),
+        "{closed:?}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
 }
 

@@ -1452,14 +1452,17 @@ async fn public_state_on<R: ExecutorRpc>(
         // forward. A master key that waits in the inbox is not taken here, whatever the store:
         // the person accepts it. An inbox that cannot be read may hold one, so it counts as
         // waiting: only a staged key is promoted, and nothing is taken or forgotten.
-        refresh_stale(
-            executor,
-            vault,
-            did,
-            own_key.as_deref(),
-            waits != Some(false),
-        )
-        .await;
+        // Not against a store that is out of date: the refresh writes to it.
+        if blocked.is_none() {
+            refresh_stale(
+                executor,
+                vault,
+                did,
+                own_key.as_deref(),
+                waits != Some(false),
+            )
+            .await;
+        }
         // A mark still owed after that refresh (a sealed item, whose passphrase only the person
         // gives; or a record write that failed again) is offered on its own, apart from a master
         // key sent by another device: the person makes it ([`repair_mark_on`]).
@@ -2306,6 +2309,8 @@ async fn holder_of<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &Arc<DesktopVault>,
 ) -> Result<(String, Option<String>), Screen> {
+    // Finishing a pending identity publishes, as every step through here changes the store.
+    trusted_store(executor).await?;
     finish_pending_quietly(executor, vault).await;
     match executor.status().await {
         Ok(status) => match status.did {
@@ -3848,6 +3853,15 @@ async fn take_master_on<R: ExecutorRpc>(
         Ok(status) => status,
         Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
     };
+    // Taking writes the record and acknowledges the message; a mark repair writes the record.
+    if let Some(message) = store_block(&status) {
+        return answer(
+            reply,
+            Ok(Screen::Failed {
+                message: message.into(),
+            }),
+        );
+    }
     let Some(did) = status.did.clone() else {
         return answer(
             reply,
@@ -4162,6 +4176,11 @@ async fn ask_master_on<R: ExecutorRpc>(
         Ok(status) => status,
         Err(e) => return failed(&ClientError::Rpc(e)),
     };
+    if let Some(message) = store_block(&status) {
+        return Screen::Failed {
+            message: message.into(),
+        };
+    }
     let (Some(did), Some(key_id)) = (status.did, status.key_id) else {
         return Screen::Failed {
             message: "This computer isn't linked yet.".into(),
@@ -7550,6 +7569,137 @@ mod tests {
             }]
         );
         assert_eq!(executor.rpc().publishes.get(), 0);
+    }
+
+    /// The store a test marks out of date, as `identity.status` reports it.
+    fn outdated_store() -> Value {
+        json!({ "url": "https://store.example", "trusted": true, "protocol": 0, "outdated": true })
+    }
+
+    /// The calls that change the store or what it holds for this computer, which a store that is
+    /// out of date is never sent.
+    fn writes_to_store(fake: &FakeExecutor) -> Vec<&'static str> {
+        [
+            "identity.publish",
+            "identity.recordPut",
+            "identity.postRequest",
+            "identity.inboxPut",
+            "identity.inboxAck",
+            "identity.openOffer",
+        ]
+        .into_iter()
+        .filter(|method| !fake.called(method).is_empty())
+        .collect()
+    }
+
+    /// Asking for the master key posts a request in the store: not to one that is out of date.
+    #[tokio::test]
+    async fn asking_for_the_master_key_is_refused_by_an_outdated_store() {
+        let executor = linked_executor();
+        *executor.rpc().store.borrow_mut() = outdated_store();
+        executor
+            .rpc()
+            .answer("identity.postRequest", json!({ "id": "r1" }));
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screen = ask_master_on(&executor, &vault).await;
+        assert_eq!(
+            screen,
+            Screen::Failed {
+                message: OUTDATED_STORE.into()
+            }
+        );
+        assert!(writes_to_store(executor.rpc()).is_empty());
+    }
+
+    /// Taking the master key writes the record and acknowledges the message, and repairing the
+    /// mark writes the record: neither starts against a store that is out of date.
+    #[tokio::test]
+    async fn taking_the_master_key_is_refused_by_an_outdated_store() {
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (executor, scid) = joined_executor(&vault, None);
+        list_d2(&executor);
+        let fake = executor.rpc().rpc();
+        // This fake answers a canned status.
+        let mut status = fake.canned.borrow()["identity.status"].clone();
+        status["store"] = outdated_store();
+        fake.answer("identity.status", status);
+        let (address, mut rx, mut reply, _window, first) = opened();
+        take_master_on(&executor, &vault, &address, &mut rx, &mut reply).await;
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            Screen::Failed {
+                message: OUTDATED_STORE.into()
+            }
+        );
+        assert!(!vault.holds(&scid).unwrap());
+        assert!(writes_to_store(fake).is_empty());
+
+        // No master key waits: the repair of the mark is the path, and it is refused the same.
+        let executor = linked_executor();
+        *executor.rpc().store.borrow_mut() = outdated_store();
+        let (address, mut rx, mut reply, _window, first) = opened();
+        take_master_on(&executor, &vault, &address, &mut rx, &mut reply).await;
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            Screen::Failed {
+                message: OUTDATED_STORE.into()
+            }
+        );
+        assert!(writes_to_store(executor.rpc()).is_empty());
+    }
+
+    /// A rename writes the record, and `holder_of` would finish a pending identity first: neither
+    /// is done against a store that is out of date.
+    #[tokio::test]
+    async fn a_rename_is_refused_by_an_outdated_store() {
+        let executor = linked_executor();
+        *executor.rpc().store.borrow_mut() = outdated_store();
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, window, first) = opened();
+        drop(window);
+        rename_on(
+            &executor,
+            &vault,
+            &address,
+            &mut rx,
+            &mut reply,
+            "d1".into(),
+        )
+        .await;
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            Screen::Failed {
+                message: OUTDATED_STORE.into()
+            }
+        );
+        assert_eq!(executor.rpc().publish_attempts.get(), 0);
+        assert!(writes_to_store(executor.rpc()).is_empty());
+    }
+
+    /// The state read that runs as the app starts brings keys forward and lists a lost one as not
+    /// held, which writes the record: against a store that is out of date it says so and writes
+    /// nothing.
+    #[tokio::test]
+    async fn the_state_read_does_not_refresh_against_an_outdated_store() {
+        let (events, _) = crate::keylog::tests::log_with_d2(true);
+        let mut record = ad4m_identity_core::record::PrivateRecord::default();
+        record.devices.insert(
+            "d1".into(),
+            this_computer(None, true, Some((0, VaultId([1; 16])))),
+        );
+        let (fake, _) = fake_with(&events, &record);
+        fake.keep_puts(&events);
+        fake.answer("identity.inboxSealed", json!([]));
+        *fake.store.borrow_mut() = outdated_store();
+        let enc = ad4m_identity_client::SoftEncKey::new(ad4m_identity_core::X25519Secret::from(
+            crate::keylog::tests::D1_ENC_SECRET,
+        ));
+        let executor =
+            ViaExecutor::new(WithEncKey::new(fake, Box::new(enc), Box::new(SystemClock)));
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let public = public_state_on(Some(&executor), &vault).await;
+        assert_eq!(public.blocked.as_deref(), Some(OUTDATED_STORE));
+        assert!(writes_to_store(executor.rpc().rpc()).is_empty());
     }
 
     #[test]

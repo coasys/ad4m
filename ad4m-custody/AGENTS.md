@@ -549,7 +549,7 @@ fails is logged, and the next take only acknowledges.
 
 `publicState` carries what the Devices page draws: `devices` (the private record's names, kinds and
 `holdsMaster`: `true`, `false` or `"offered"`), `requests` (what other devices asked, never their
-signed parts), `masterWaiting`, `recordOwed` (the mark or the device list is still owed, with no master key in the inbox), `pending`, `unsent`, `masterLeft`, `blocked` (the store is untrusted or out of date: `identity.status.store.outdated`, said as "The identity service is out of date") and `encMismatch` (the log lists another enc key for this computer
+signed parts), `masterWaiting`, `recordOwed` (the mark or the device list is still owed, with no master key in the inbox), `pending`, `unsent`, `masterLeft`, `blocked` (the store is untrusted or out of date: `identity.status.store.outdated`, said as "The identity service is out of date": while it is set, no step that publishes to or writes the store starts, and the state read skips its automatic refresh of keys and record; its reads and the local removal of the kept master key (`remove-master`, `forget_unlinked`) still run. One check, `store_block` (which also says `NO_STORE`), is applied by `trusted_store` (create, link, scan, show-code, answer, revoke, unlink, rotate, restore), by `holder_of` (so also retry-send and rename), and by the take-master and ask-master steps) and `encMismatch` (the log lists another enc key for this computer
 than the one kept here: a master key sent to it cannot be opened, and `take-master` and `ask-master`
 say to revoke this computer and link it again). Saying no to a request is closing the window: the
 request waits until it expires.

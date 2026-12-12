@@ -22,6 +22,7 @@ use ad4m_identity_client::{
 use ad4m_identity_core::link::{match_code, may_keep_master};
 use ad4m_identity_core::record::{claims_master, DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::{did_of, Event, KelChain};
+use ad4m_identity_steps::rpc_sentence;
 use ad4m_ldk::identity::DeviceRequestBody;
 use futures_executor::block_on;
 
@@ -232,20 +233,38 @@ fn answered_note(answered: requests::Answered) -> Option<String> {
     }
 }
 
+/// The store served a log under the head this phone admitted before (`store-behind`).
+const OLD_LOG: &str =
+    "This phone got an old copy of your key log. Nothing was signed. Try again in a moment.";
+
+/// The store served a log that does not pass through the head this phone admitted (`fork`).
+const FORKED_LOG: &str =
+    "Your key log doesn't match the one this phone saw before. Nothing was signed.";
+
 /// `ClientError` as the app sees it.
 pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
     match e {
         ClientError::Vault(v) => vault_error(v),
-        ClientError::Rpc(RpcError { code, message }) => {
-            if message.contains(CANCELLED) {
+        ClientError::Rpc(e) => {
+            if e.message.contains(CANCELLED) {
                 PhoneKeyError::Cancelled
-            } else if code >= 500 || code == 429 {
-                PhoneKeyError::Unavailable { reason: message }
-            } else if code == 410 {
-                ended(message)
+            } else if e.code == 409 && e.message.starts_with("store-behind") {
+                PhoneKeyError::Refused {
+                    reason: OLD_LOG.into(),
+                }
+            } else if e.code == 409 && e.message.starts_with("fork") {
+                PhoneKeyError::Refused {
+                    reason: FORKED_LOG.into(),
+                }
+            } else if e.code >= 500 || e.code == 429 {
+                PhoneKeyError::Unavailable {
+                    reason: rpc_sentence(&e),
+                }
+            } else if e.code == 410 {
+                ended(e.message)
             } else {
                 PhoneKeyError::Refused {
-                    reason: format!("{message} ({code})"),
+                    reason: rpc_sentence(&e),
                 }
             }
         }
@@ -259,14 +278,10 @@ pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
         // The same sentences as the desktop's custody service; the client's text is not for
         // the person.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => PhoneKeyError::Refused {
-            reason: "This phone got an old copy of your key log. Nothing was signed. Try again \
-                     in a moment."
-                .into(),
+            reason: OLD_LOG.into(),
         },
         ClientError::ForkedLog { .. } => PhoneKeyError::Refused {
-            reason: "Your key log doesn't match the one this phone saw before. Nothing was \
-                     signed."
-                .into(),
+            reason: FORKED_LOG.into(),
         },
         ClientError::WriteReceipt(_) => PhoneKeyError::Refused {
             reason: "Saved, but this phone could not confirm it. Try again.".into(),
@@ -998,6 +1013,36 @@ mod tests {
                 "Another change to your identity finished first. Nothing was sent. Try again."
             ),
             other => panic!("a refusal, not {other:?}"),
+        }
+    }
+
+    /// The store's refusals reach the screen as the sentences the desktop shows
+    /// (`ad4m_identity_steps::rpc_sentence`), never as a code or the store's own text.
+    #[test]
+    fn no_raw_store_code_reaches_a_phone_screen() {
+        for (code, message) in [
+            (404, "not-found: no log of this identity"),
+            (
+                400,
+                "invalid: the events start at seq 3, the log ends at None",
+            ),
+            (403, "forbidden: \"signer\""),
+            (409, "conflict: the store's head is seq 3 (h)"),
+            (429, "rate-limited: Ip, retry after 30 s"),
+            (502, "bad-head-signature: the store's head is not signed"),
+            (503, "unavailable: the store did not answer"),
+        ] {
+            let e = RpcError {
+                code,
+                message: message.into(),
+            };
+            let shown = match phone_error(ClientError::Rpc(e.clone())) {
+                PhoneKeyError::Refused { reason } | PhoneKeyError::Unavailable { reason } => reason,
+                other => panic!("{code}: {other:?}"),
+            };
+            assert_eq!(shown, rpc_sentence(&e));
+            assert!(!shown.contains(message), "{shown}");
+            assert!(!shown.contains(&format!("({code})")), "{shown}");
         }
     }
 

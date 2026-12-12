@@ -27,7 +27,7 @@ fn seen() -> &'static Seen {
 }
 
 /// The protocol number of the store at `base`: `Some(0)` for a store that answers without one
-/// (or has no `/v1/health`), `None` when it did not answer.
+/// (or has no `/v1/health`), `None` when it did not answer or its answer did not arrive whole.
 pub async fn protocol_of(base: &str) -> Option<u32> {
     let base = base.trim_end_matches('/');
     if let Some((at, answer)) = seen().lock().unwrap().get(base).copied() {
@@ -65,7 +65,14 @@ async fn fetch(base: &str) -> Option<u32> {
         log::warn!("identity: the store at {base} answered its health probe with {status}");
         return None;
     }
-    let body: serde_json::Value = reply.json().await.unwrap_or_default();
+    // A body that did not arrive or does not decode is no evidence of an old store.
+    let body: serde_json::Value = match reply.json().await {
+        Ok(body) => body,
+        Err(e) => {
+            log::warn!("identity: the health answer of the store at {base} cannot be read: {e}");
+            return None;
+        }
+    };
     Some(
         body.get("protocol")
             .and_then(serde_json::Value::as_u64)
@@ -109,6 +116,34 @@ mod tests {
         let now = protocol_from(body, "200 OK").await;
         assert_eq!(now, Some(STORE_PROTOCOL));
         assert!(!outdated(now));
+    }
+
+    /// A 200 whose body promises 100 bytes and delivers 5 before the connection closes.
+    async fn truncated_store() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"ok\"")
+                .await
+                .unwrap();
+        });
+        port
+    }
+
+    /// A body that did not arrive, or is not JSON, says nothing about the store's age.
+    #[tokio::test]
+    async fn an_answer_whose_body_fails_is_not_called_outdated() {
+        let cut = protocol_of(&format!("http://127.0.0.1:{}", truncated_store().await)).await;
+        assert_eq!(cut, None);
+        assert!(!outdated(cut));
+        let garbled = protocol_from(b"<html>", "200 OK").await;
+        assert_eq!(garbled, None);
+        assert!(!outdated(garbled));
     }
 
     #[tokio::test]
