@@ -70,8 +70,11 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `AgentService::with_global_instance`, `LanguageController::global_instance()`,
   `AIService::global_instance().await`, `get_global_pubsub()`, `perspectives::get_perspective(uuid)`.
   Do not add new ones; spec item 11 introduces `AppContext`.
-- **Perspective links live in the per-perspective `SparqlStore`** (oxigraph), not SQLite.
-  `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
+- **Perspective links live in Oxigraph stores**, not SQLite. A base perspective owns its base
+  `SparqlStore` and a map of independent owner-overlay stores (`perspective_instance/overlays.rs`),
+  each with a `perspective_overlay` DB record. An overlay is not another `PerspectiveInstance`.
+  Reads are base plus the caller's overlay; writes go directly to the intended physical store.
+  `PerspectiveInstance` is `Clone` and cheap: state is behind `Arc`. `get_perspective()` returns a clone.
 - **Open files.** Each perspective's RocksDB store holds about 70 descriptors and at most 274
   (see `perspectives/AGENTS.md`), so a 256 soft `RLIMIT_NOFILE` ran out at about a dozen
   perspectives ("Too many open files"). The executor raises its soft limit at startup in

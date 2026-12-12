@@ -49,7 +49,6 @@ pub mod migration;
 pub mod model_query;
 pub(crate) mod monotonic;
 pub mod ordering;
-pub(crate) mod union_dataset;
 pub mod perspective_instance;
 #[cfg(test)]
 mod read_back_round_trip_tests;
@@ -57,6 +56,7 @@ pub mod sdna;
 pub mod shacl_parser;
 pub mod sparql_store;
 pub mod subject_classes_of;
+pub(crate) mod union_dataset;
 pub mod utils;
 pub(crate) mod write_log;
 use crate::types::{

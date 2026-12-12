@@ -63,6 +63,27 @@ enum ChangedPredicates {
     /// Only these links changed
     Specific(subscription_triggers::Writes),
 }
+
+/// Base changes and the subscriber's own overlay changes, evaluated together
+/// so one pass has one result per subscription even when both stores changed.
+fn merge_changed_predicates(
+    base: &ChangedPredicates,
+    overlay: Option<&ChangedPredicates>,
+) -> ChangedPredicates {
+    use ChangedPredicates::{CheckAll, NoneRecorded, Specific};
+    let overlay = overlay.unwrap_or(&NoneRecorded);
+    match (base, overlay) {
+        (CheckAll, _) | (_, CheckAll) => CheckAll,
+        (NoneRecorded, NoneRecorded) => NoneRecorded,
+        (Specific(base), NoneRecorded) => Specific(base.clone()),
+        (NoneRecorded, Specific(overlay)) => Specific(overlay.clone()),
+        (Specific(base), Specific(overlay)) => {
+            let mut merged = base.clone();
+            merged.extend(overlay.clone());
+            Specific(merged)
+        }
+    }
+}
 use uuid;
 use uuid::Uuid;
 
@@ -85,6 +106,10 @@ pub(crate) use interaction_commands::{
 };
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
+// Independent per-owner SPARQL stores attached to this base instance.
+#[cfg(test)]
+mod overlay_tests;
+mod overlays;
 #[cfg(test)]
 pub(crate) use runner::hold_all_but;
 mod subscriptions;
@@ -752,6 +777,11 @@ pub struct PerspectiveInstance {
     last_successful_fallback_sync: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     fallback_sync_interval: Arc<Mutex<Duration>>,
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
+    /// Per-owner stores, never separate perspective instances.
+    overlays: overlays::OverlayStores,
+    /// Overlay changes accumulated per owner. Base changes stay in
+    /// `changed_predicates`; a subscription reads base plus only its own entry.
+    overlay_changed_predicates: Arc<Mutex<HashMap<String, ChangedPredicates>>>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
     /// [`Self::commit_batch_if`] from checking what it expects through its write, so no other
     /// write lands in between; and by `queue_still_shared` from its store check through its
@@ -912,6 +942,7 @@ impl PerspectiveInstance {
             p.to_string_lossy().to_string()
         });
 
+        let overlays = overlays::OverlayStores::load(&handle.uuid);
         PerspectiveInstance {
             persisted: Arc::new(PersistedHandle::new(handle.clone())),
             uuid: handle.uuid.clone(),
@@ -943,6 +974,8 @@ impl PerspectiveInstance {
                 crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
                     .expect("Failed to create per-perspective SPARQL service"),
             ),
+            overlays,
+            overlay_changed_predicates: Arc::new(Mutex::new(HashMap::new())),
             persist_lock: Arc::new(std::sync::Mutex::new(())),
             shape_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             receipt_verdict_memo: Arc::new(Default::default()),
@@ -4840,12 +4873,13 @@ impl PerspectiveInstance {
         //    .collect::<Vec<String>>()
         //    .join("\n"));
         let mut result_map = BTreeMap::new();
-        // Notifications with the same trigger share one query result.
-        let mut trigger_cache: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        // Notifications with the same trigger and owner share one query
+        // result. The same trigger on two owners may read different overlays.
+        let mut trigger_cache: HashMap<(String, String), Vec<serde_json::Value>> = HashMap::new();
 
         for n in notifications {
             //log::info!("🔔 NOTIFICATIONS: Processing notification for perspective {}: {}", uuid, n.trigger);
-            let cache_key = n.trigger.clone();
+            let cache_key = (n.owner_did.clone(), n.trigger.clone());
             if let Some(cached_matches) = trigger_cache.get(&cache_key) {
                 //log::info!("🔔 NOTIFICATIONS: Using cached matches for notification for perspective {}: {}", uuid, n.trigger);
                 result_map.insert(n.clone(), cached_matches.clone());
@@ -4855,7 +4889,8 @@ impl PerspectiveInstance {
                 // One failing trigger must not silence the other notifications.
                 match {
                     let query = n.trigger.clone();
-                    let result_json = self.sparql_store.query(&EvalStop::none(), &query);
+                    let scoped = self.scoped_view(Some(&n.owner_did));
+                    let result_json = scoped.sparql_store.query(&EvalStop::none(), &query);
                     match result_json {
                         Ok(json) => serde_json::from_str::<Vec<serde_json::Value>>(&json)
                             .map_err(|e| anyhow::anyhow!(e)),
@@ -6702,6 +6737,15 @@ impl PerspectiveInstance {
     }
 
     async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
+        self.check_subscription_changes(changed_predicates, HashMap::new())
+            .await;
+    }
+
+    async fn check_subscription_changes(
+        &self,
+        changed_predicates: ChangedPredicates,
+        overlay_changes: HashMap<String, ChangedPredicates>,
+    ) {
         // First, so the queries collected below carry the new class lists.
         let reresolved = self.refresh_abstract_subscriptions().await;
 
@@ -6725,19 +6769,29 @@ impl PerspectiveInstance {
                         query.query.clone(),
                         query.predicates.clone(),
                         query.model_query_params.clone(),
+                        query.subscriber.clone(),
                     )
                 })
                 .collect::<Vec<_>>()
         };
 
-        // Store reads the model triggers make, shared by every subscription.
-        let mut trigger_lookups = subscription_triggers::StoreLookups::new(&self.sparql_store);
-        // The subscriptions to re-run, grouped by what they evaluate.
-        let mut groups: Vec<(Vec<String>, String, Option<ModelSubscriptionParams>)> = Vec::new();
+        // The subscriptions to re-run, grouped by query and reader. An
+        // identical query on two owners is two evaluations.
+        let mut groups: Vec<(
+            Vec<String>,
+            String,
+            Option<ModelSubscriptionParams>,
+            Option<String>,
+        )> = Vec::new();
         let mut evaluations: HashMap<String, usize> = HashMap::new();
 
         // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params) in queries {
+        for (id, query_string, sub_predicates, model_params, subscriber) in queries {
+            let changed_predicates = merge_changed_predicates(
+                &changed_predicates,
+                subscriber.as_ref().and_then(|did| overlay_changes.get(did)),
+            );
+            let scoped = self.scoped_view(subscriber.as_deref());
             if reresolved.contains(&id) {
                 // A subscription over an abstract class resolved again this
                 // pass: what it reads moved, so it runs whatever was written.
@@ -6747,6 +6801,8 @@ impl PerspectiveInstance {
             else if let (Some(params), ChangedPredicates::Specific(ref writes)) =
                 (&model_params, &changed_predicates)
             {
+                let mut trigger_lookups =
+                    subscription_triggers::StoreLookups::new(&scoped.sparql_store);
                 if !params.trigger.matches(writes, &mut trigger_lookups) {
                     log::debug!(
                         "⏭️ Skipping model subscription {} — no write matches it",
@@ -6783,20 +6839,24 @@ impl PerspectiveInstance {
             // each one runs once and its result goes to every subscription
             // holding it. A client that retried a slow subscribe and left the
             // earlier ones behind then costs one evaluation, not one per retry.
-            let key = subscriptions::evaluation_key(&query_string, model_params.as_ref());
+            let key = subscriptions::evaluation_key(
+                &query_string,
+                model_params.as_ref(),
+                scoped.sparql_store.overlay_owner(),
+            );
             match evaluations.get(&key) {
                 Some(&i) => groups[i].0.push(id),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params));
+                    groups.push((vec![id], query_string, model_params, subscriber));
                 }
             }
         }
 
-        for (ids, query_string, model_params) in groups {
+        for (ids, query_string, model_params, subscriber) in groups {
             // Each future returns Option<(ids, new_result)> instead of locking individually.
             // This avoids a lock convoy where N futures all contend on subscribed_queries.
-            let self_clone = self.clone();
+            let self_clone = self.scoped_view(subscriber.as_deref());
             if let Some(params) = model_params {
                 // Model subscriptions run through the runner, which puts the
                 // run on a blocking slot itself and shares it with identical
@@ -6987,7 +7047,10 @@ impl PerspectiveInstance {
                     self.uuid,
                     changed_preds
                 );
-                self.check_subscribed_queries(changed_preds).await;
+                let overlay_changes =
+                    std::mem::take(&mut *self.overlay_changed_predicates.lock().await);
+                self.check_subscription_changes(changed_preds, overlay_changes)
+                    .await;
             }
 
             // Periodic subscription logging

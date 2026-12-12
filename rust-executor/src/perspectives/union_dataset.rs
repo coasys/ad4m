@@ -7,8 +7,8 @@
 use oxigraph::model::{
     GraphName, GraphNameRef, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad, Term,
 };
-use spareval::{InternalQuad, QueryableDataset};
 use oxigraph::store::{StorageError, Store};
+use spareval::{InternalQuad, QueryableDataset};
 use std::collections::HashSet;
 use std::sync::Arc;
 

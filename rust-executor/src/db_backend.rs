@@ -35,7 +35,7 @@ use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
     Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
     JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest, PendingDiffCounts,
-    UnytSettlement,
+    PerspectiveOverlay, UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -321,6 +321,11 @@ macro_rules! ad4m_db_methods {
             fn get_all_perspectives(&self) -> Ad4mDbResult<Vec<PerspectiveHandle>>;
             fn update_perspective(&self, perspective: &PerspectiveHandle) -> Ad4mDbResult<()>;
             fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()>;
+            fn put_perspective_overlay(&self, overlay: &PerspectiveOverlay) -> Ad4mDbResult<()>;
+            fn move_perspective_overlay(&self, perspective_uuid: &str, old_owner_did: &str, new_owner_did: &str) -> Ad4mDbResult<()>;
+            fn get_perspective_overlays(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<PerspectiveOverlay>>;
+            fn remove_perspective_overlay(&self, perspective_uuid: &str, owner_did: &str) -> Ad4mDbResult<()>;
+            fn remove_perspective_overlays(&self, perspective_uuid: &str) -> Ad4mDbResult<()>;
             fn add_owner_to_neighbourhood(
                 &self,
                 neighbourhood_url: &str,

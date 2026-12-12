@@ -1,8 +1,9 @@
 # perspectives/ — agent guide
 
-A Perspective = one local graph of links (+ optional neighbourhood sync). This
-module owns the registry, the instance type, storage, and everything that queries
-or writes the graph. Split plan: spec items 3, 7, 8.
+A Perspective = one base graph of links (+ optional neighbourhood sync) with an
+optional independent owner-overlay graph per owner. An owner reads base plus only
+their own overlay. This module owns the registry, instance type, storage, and all
+queries and writes. Split plan: spec items 3, 7, 8.
 
 ## Files
 
@@ -11,6 +12,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `mod.rs` | Global registry `PERSPECTIVES` (uuid → `PerspectiveInstance`), `add/update/remove_perspective`, `get_perspective(uuid)`, `all_perspectives()`, link-language signal routing (`handle_*_from_link_language`), telepresence publish, import/export |
 | `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, Prolog facade, auto-processor tick. One `impl`; being split into `perspective_instance/` |
 | `sparql_store.rs` | Per-perspective oxigraph store. Links stored as reified triples. `add_link/remove_link`, `query_links`, `query_arbitrary` (read-only SPARQL from clients), custom SPARQL fns (`parse_literal`, `strip_html`), named-graph → reifier migration |
+| `union_dataset.rs` | One `QueryableDataset` over base plus one owner overlay. Cross-store joins stay in the evaluator; duplicate reifiers prefer the overlay. Both writers are fenced for a union read |
+| `perspective_instance/overlays.rs` | Owner-store registry, `ensure_overlay` and direct overlay writes, scoped views, owner-leave/base-removal/re-key lifecycle. No overlay instance, handle, link language or tasks |
+| `perspective_instance/overlay_tests.rs` | Union joins/isolation across SPARQL, models, links and subscriptions; lifecycle and duplicate/paging behavior |
 | `write_log.rs` | The store's log of recent writes by generation: the links each one only added, or `Other` (`SparqlStore::additions_since`) |
 | `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram |
 | `shacl_parser.rs` | Writer side: a class's links (`shape_links`; `parse_shacl_to_links` from JSON), which links on a class node are its own (`is_own_link`), links → shape (`shape_from_links`), `canonical_json`; flow JSON ↔ links (`parse_flow_to_links`, `parse_flow_from_links`). Types `SHACLShape`, `SHACLFlow`, `AD4MAction` |
@@ -36,10 +40,13 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   use `persisted.update(...)`: its synchronous closure serializes mutations and ordered DB/cache
   writes. Lock order: `batch_store` → handle writer. `prolog_update_mutex` write is held across
   `PrologService` awaits on purpose.
-- Every link write goes: persist to `SparqlStore` → Prolog facts (no-op when disabled) →
+- Every base link write goes: persist to the base `SparqlStore` → Prolog facts (no-op when disabled) →
   typed event (`Topic::LinkAdded/LinkRemoved/LinkUpdated`, one event to all owners via
   `publish_to_owners`, the main agent if unowned) → commit to
-  link language if `LinkStatus::Shared`. Use the same sequence; a helper `apply_diff` is planned.
+  link language if `LinkStatus::Shared`. An explicit overlay write instead prepares signers,
+  writes only the independent owner store, publishes only to that owner and wakes only their
+  subscriptions; it never enters link-language commit. Use the correct sequence for the target;
+  a shared helper is planned.
   The persist step (`persist_link_diff`) writes the whole diff in one store transaction
   (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
@@ -205,18 +212,17 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   Identical runs in flight share one store run, keyed by the classes, the query text as the
   caller sent it (never normalised: a multi-key `order` ranks by key order, so another key order
   is another query; the SDK sends one text per call), the shape-wait budget,
-  `SparqlStore::write_generation` and `shapes_generation` (a shape change alters a result without a link write; a peer diff and a
+  both store generations (`read_revision`) and `shapes_generation` (a shape change alters a result without a link write; a peer diff and a
   local commit both advance the write generation through `note_write`). The run is spawned under
   its own deadline gate and takes one of `RECHECK_SLOTS`, so store reads never block async
   workers; the entry leaves the map when the run settles. A waiter's own gate (deadline, cancel,
   closed socket) ends its wait only; the last waiter to leave stops the run, and a run still
   queued for a slot leaves the queue without running (the permit is acquired against the run's
   cancel token, and the shape wait observes the run's stop). The connection's
-  running-query slot is held by the waiter, not the run. The agent is not in the key: a model
-  query's result does not depend on who asks (nothing under `model_query/` reads `AgentContext`),
-  so two agents' identical queries share one run. A re-check pass groups its subscriptions by
-  classes and query (`evaluation_key`), so N identical subscriptions, of any agents, cost one run
-  per write. A new way to run a model query must call
+  running-query slot is held by the waiter, not the run. The owner is in the key only when an overlay
+  is present: base-only identical queries still share, while different overlay scopes never share.
+  A re-check pass groups its subscriptions by classes, query and overlay scope (`evaluation_key`).
+  A new way to run a model query must call
   `PerspectiveInstance::run_model_query`, not `model_query_classes_within`. A read made *inside*
   a run (a `producedByFlow` filter reads each output back) already holds a slot and the run's
   stop, so it must not go back through the runner (a second slot deadlocks when every slot is
@@ -254,10 +260,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `TickOutcome::NoModel`, and the loop backs off as if idle, waiting on writes and on
   `AIService::watch_llm_readiness` (bumped by `set_default_model` and by every LLM worker
   `spawn_llm_model` registers), so a model configured while turns wait is used at once.
-- **File descriptors.** Every perspective keeps one RocksDB store open
-  (`SparqlStore::new`), and only `PerspectiveInstance` holds it: the store's descriptors close
-  when the last clone of the removed instance drops, i.e. once its background loops have seen
-  `is_teardown`. A store holds 17 fixed descriptors (LOCK, LOG, MANIFEST, WAL, one directory
+- **File descriptors.** Every base perspective and every stored owner overlay keeps a RocksDB store open
+  (`SparqlStore::new` / `new_overlay`: the overlay map lives on the base instance). Multi-owner
+  perspective scaling is therefore base stores + overlay stores, not just base stores. A store's descriptors close
+  when its last clone drops; removing a base clears its overlay map and directories. A store holds 17 fixed descriptors (LOCK, LOG, MANIFEST, WAL, one directory
   handle per column family) plus the SSTs in its table cache. `SparqlStore::new` opens with
   `SPARQL_STORE_MAX_OPEN_FILES` (266): oxigraph's default is the process fd limit minus 48 *per
   store*. RocksDB splits the table cache over 64 shards (oxigraph exposes `max_open_files` and

@@ -35,14 +35,16 @@ pub(super) struct RunKey {
     classes: QueryClasses,
     /// The query text as the caller sent it: key order can matter (a
     /// multi-key `order` ranks by it), so no spelling is normalised. The SDK
-    /// sends one text for one call. No agent: a result does not depend on who
-    /// asks, so agents share a run.
+    /// sends one text for one call. Different owners read different overlays,
+    /// so their runs never share.
     query: String,
     /// How long a missing class is waited for: it decides whether the run fails.
     shape_wait: Duration,
-    /// The store's write generation when the call started: a read after a
+    /// Base and overlay generations when the call started: a read after a
     /// write never joins a run that began before it.
-    writes: u64,
+    writes: (u64, u64),
+    /// The owner whose overlay the run reads. Different owners never share.
+    owner: Option<String>,
     /// The installed shapes' generation: a shape change alters a result
     /// without a link write.
     shapes: u64,
@@ -121,7 +123,8 @@ impl PerspectiveInstance {
             query: query_json.to_string(),
             shape_wait,
             // Read before the run starts, as `write_generation` asks.
-            writes: self.sparql_store.write_generation(),
+            writes: self.sparql_store.read_revision(),
+            owner: self.sparql_store.overlay_owner().map(str::to_string),
             shapes: self.shapes_generation(),
         }
     }

@@ -1,3 +1,4 @@
+use super::union_dataset::UnionDataset;
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
 use crate::identity::resolver::ImportSigners;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
@@ -17,6 +18,7 @@ use oxigraph::store::{Store, StoreOptions, Transaction};
 use oxigraph::store::{Store, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use spareval::QueryableDataset;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -926,6 +928,30 @@ fn make_reifier_iri(link: &LinkExpression) -> NamedNode {
     reifier_with_key(link).0
 }
 
+/// The same link identity in a store-private subject namespace. Overlay
+/// reifiers start `link-overlay:`; base reifiers keep `link:` for old stores.
+fn reifier_in_store(link: &LinkExpression, prefix: Option<&str>) -> NamedNode {
+    match prefix {
+        Some(prefix) => NamedNode::new_unchecked(format!(
+            "{prefix}{}",
+            make_reifier_iri(link).as_str().trim_start_matches("link:")
+        )),
+        None => make_reifier_iri(link),
+    }
+}
+
+/// The content digest of a stored reifier, or `None` for other subjects.
+/// Base and overlay copies of one signed link share this identity.
+fn reifier_digest(subject: &NamedOrBlankNode) -> Option<&str> {
+    let NamedOrBlankNode::NamedNode(subject) = subject else {
+        return None;
+    };
+    subject
+        .as_str()
+        .strip_prefix("link:")
+        .or_else(|| subject.as_str().strip_prefix("link-overlay:"))
+}
+
 /// [`make_reifier_iri`] plus a compact dedup key: the first eight bytes of
 /// the same hash the IRI encodes. The import's seen-set works on keys —
 /// 12M of them stay small where 12M IRIs would not.
@@ -1036,11 +1062,15 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
 /// [`WriteDelta::Added`] when none of their reifiers is stored yet (or
 /// written twice in `links`). A link written again over its own reifier
 /// replaces its annotations, which may remove a value a reader matched.
-fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDelta, Error> {
+fn added_delta(
+    tx: &Transaction<'_>,
+    links: &[LinkExpression],
+    reifier_prefix: Option<&str>,
+) -> Result<WriteDelta, Error> {
     let mut added = Vec::with_capacity(links.len());
     let mut reifiers = std::collections::HashSet::new();
     for link in links {
-        let reifier = make_reifier_iri(link);
+        let reifier = reifier_in_store(link, reifier_prefix);
         if holds_reifier(tx, &reifier) || !reifiers.insert(reifier.clone()) {
             return Ok(WriteDelta::Other);
         }
@@ -1159,11 +1189,17 @@ fn annotation_values(
 /// Whether the store, as `tx` reads it, holds `link` (by its reifier) with
 /// `Local` status. A link language's diff must not add to or remove such a
 /// link (#1146).
-fn is_stored_local(tx: &Transaction<'_>, link: &LinkExpression) -> Result<bool, Error> {
+fn is_stored_local(
+    tx: &Transaction<'_>,
+    link: &LinkExpression,
+    reifier_prefix: Option<&str>,
+) -> Result<bool, Error> {
     let local = status_str(&LinkStatus::Local);
-    Ok(annotation_values(tx, &make_reifier_iri(link), ONT_STATUS)?
-        .iter()
-        .any(|s| s == local))
+    Ok(
+        annotation_values(tx, &reifier_in_store(link, reifier_prefix), ONT_STATUS)?
+            .iter()
+            .any(|s| s == local),
+    )
 }
 
 /// What a link language's write did to the store
@@ -1183,8 +1219,12 @@ pub(crate) enum RemoteWrite {
 /// and the direct triple unless another reifier still references it. The
 /// transaction reads its own removals, so this reifier no longer counts.
 /// Returns whether `tx` held the reifier.
-fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<bool, Error> {
-    let reifier_iri = make_reifier_iri(link);
+fn remove_link_quads(
+    tx: &mut Transaction<'_>,
+    link: &LinkExpression,
+    reifier_prefix: Option<&str>,
+) -> Result<bool, Error> {
+    let reifier_iri = reifier_in_store(link, reifier_prefix);
 
     // 1. Remove all quads where reifier is subject (metadata + rdf:reifies)
     let quads: Vec<_> = tx
@@ -1377,8 +1417,9 @@ fn write_link_quads(
     link: &LinkExpression,
     status: &LinkStatus,
     own: bool,
+    reifier_prefix: Option<&str>,
 ) -> Result<(), Error> {
-    write_link_quads_proof(tx, link, status, false, own)
+    write_link_quads_proof(tx, link, status, false, own, reifier_prefix)
 }
 
 /// [`write_link_quads`], but with `repair` the whole proof is rewritten
@@ -1393,8 +1434,9 @@ fn write_link_quads_proof(
     status: &LinkStatus,
     repair: bool,
     own: bool,
+    reifier_prefix: Option<&str>,
 ) -> Result<(), Error> {
-    let reifier_iri = make_reifier_iri(link);
+    let reifier_iri = reifier_in_store(link, reifier_prefix);
 
     // The verdict is a read view over the signature and the signer's log: always
     // compute it here (the key map answers without I/O), never trust the caller's
@@ -1480,6 +1522,7 @@ fn write_link_quads_proof(
 fn signed_link_of(
     tx: &Transaction<'_>,
     reifier: &NamedNode,
+    reifier_prefix: Option<&str>,
 ) -> Result<Option<(LinkExpression, LinkStatus)>, Error> {
     let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
     let mut triple = None;
@@ -1539,7 +1582,9 @@ fn signed_link_of(
     let Some((author, timestamp)) = authors
         .iter()
         .flat_map(|a| timestamps.iter().map(move |t| (a, t)))
-        .find(|(a, t)| &make_reifier_iri(&link_with(a, t, &canonical, "", "", None)) == reifier)
+        .find(|(a, t)| {
+            &reifier_in_store(&link_with(a, t, &canonical, "", "", None), reifier_prefix) == reifier
+        })
     else {
         return Ok(None);
     };
@@ -1646,6 +1691,15 @@ type CountedLinks = (u64, (u64, u64));
 #[derive(Clone)]
 pub struct SparqlStore {
     store: Arc<Store>,
+    /// At most one owner's overlay. This field is present only on a scoped
+    /// read view; underlying stores never have one themselves.
+    overlay: Option<Arc<SparqlStore>>,
+    /// The DID whose overlay this scoped view includes. Model runs and live
+    /// query evaluations use it to keep results of different owners apart.
+    overlay_owner: Option<String>,
+    /// Overlay stores keep reifiers in a disjoint subject namespace. This
+    /// prevents annotations for the same signed link from mixing across stores.
+    reifier_prefix: Option<&'static str>,
     /// Serializes link mutations and clear across every clone of this store.
     writer: Arc<Mutex<()>>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
@@ -2305,7 +2359,8 @@ fn build_segment_quads(
                 )
             })?;
         let mut link = LinkExpression::from(decorated);
-        let (reifier, key) = reifier_with_key(&link);
+        let (_, key) = reifier_with_key(&link);
+        let reifier = store.reifier(&link);
         let kind;
         let mut ends_key = None;
         if is_link_metadata(link.data.predicate.as_deref().unwrap_or("")) {
@@ -2526,8 +2581,15 @@ impl SparqlStore {
             }
             None => Store::new()?,
         };
+        Self::from_store(store)
+    }
+
+    fn from_store(store: Store) -> Result<Self, Error> {
         Ok(SparqlStore {
             store: Arc::new(store),
+            overlay: None,
+            overlay_owner: None,
+            reifier_prefix: None,
             writer: Arc::new(Mutex::new(())),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -2542,11 +2604,94 @@ impl SparqlStore {
         })
     }
 
+    /// Open an independent store for one owner's overlay. Its reifier
+    /// namespace is disjoint from the base store's.
+    pub(crate) fn new_overlay(data_path: Option<&str>) -> Result<Self, Error> {
+        let mut store = Self::new(data_path)?;
+        store.reifier_prefix = Some("link-overlay:");
+        Ok(store)
+    }
+
+    /// A read-only-by-convention view over this base store and one overlay.
+    /// Perspective read handlers use this; writes target the returned overlay
+    /// handle from `ensure_overlay`, never this view.
+    pub(crate) fn with_overlay(&self, overlay: Arc<SparqlStore>, owner: &str) -> Self {
+        debug_assert!(self.overlay.is_none() && overlay.overlay.is_none());
+        let mut view = self.clone();
+        view.overlay = Some(overlay);
+        view.overlay_owner = Some(owner.to_string());
+        // Counts are scoped too: base and another owner's cache entries are
+        // not valid for this union even when their generations happen to match.
+        view.link_counts = Arc::new(tokio::sync::Mutex::new(None));
+        view
+    }
+
+    pub(crate) fn overlay_owner(&self) -> Option<&str> {
+        self.overlay_owner.as_deref()
+    }
+
+    fn stores(&self) -> Vec<Arc<Store>> {
+        let mut stores = vec![self.store.clone()];
+        if let Some(overlay) = &self.overlay {
+            stores.push(overlay.store.clone());
+        }
+        stores
+    }
+
+    fn reifier(&self, link: &LinkExpression) -> NamedNode {
+        reifier_in_store(link, self.reifier_prefix)
+    }
+
+    fn refuse_union_write(&self) -> Result<(), Error> {
+        if self.overlay.is_some() {
+            Err(anyhow!(
+                "Perspective overlay union views are read-only; write to the overlay store directly"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Every Store::quads_for_pattern takes its own snapshot. Hold both
+    /// writers for a whole union read so those snapshots describe one state.
+    /// Scoped writes never take these locks in the opposite order.
+    fn union_read_guard(
+        &self,
+    ) -> Result<Option<(std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'_, ()>)>, Error> {
+        let Some(overlay) = &self.overlay else {
+            return Ok(None);
+        };
+        let base = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let overlay = overlay
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL overlay writer lock poisoned"))?;
+        Ok(Some((base, overlay)))
+    }
+
     /// The current write generation. Read it *before* a query whose result
     /// is kept: a write that lands during the query then shows as a newer
     /// generation, and the result is read again.
     pub(crate) fn write_generation(&self) -> u64 {
-        *self.writes.borrow()
+        self.overlay.as_ref().map_or_else(
+            || *self.writes.borrow(),
+            |overlay| (*self.writes.borrow()).saturating_add(overlay.write_generation()),
+        )
+    }
+
+    /// The two independent generations behind a scoped read. A cache key
+    /// retains both so a writer's identity and its delta-log position are
+    /// never inferred from their sum.
+    pub(crate) fn read_revision(&self) -> (u64, u64) {
+        (
+            *self.writes.borrow(),
+            self.overlay
+                .as_ref()
+                .map_or(0, |overlay| *overlay.writes.borrow()),
+        )
     }
 
     /// A receiver that sees each new write generation.
@@ -2570,6 +2715,11 @@ impl SparqlStore {
     /// more than add links or the log no longer reaches back to `from`: the
     /// reader must then read everything again. See [`WriteLog`].
     pub(crate) fn additions_since(&self, from: u64, to: u64) -> Option<Vec<AddedLink>> {
+        // A summed generation does not identify positions in two write logs.
+        // A scoped caller must take the full-read fallback.
+        if self.overlay.is_some() {
+            return None;
+        }
         self.write_log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2578,9 +2728,21 @@ impl SparqlStore {
 
     /// Returns the number of quads in the store (for diagnostics).
     pub fn quad_count(&self) -> usize {
-        self.store
-            .quads_for_pattern(None, None, None, Some(GraphNameRef::DefaultGraph))
-            .count()
+        if self.overlay.is_none() {
+            return self
+                .store
+                .quads_for_pattern(None, None, None, Some(GraphNameRef::DefaultGraph))
+                .count();
+        }
+        let Ok(dataset) = UnionDataset::new(self.stores()) else {
+            return 0;
+        };
+        dataset
+            .internal_quads_for_pattern(None, None, None, Some(None))
+            .filter_map(Result::ok)
+            .map(|quad| (quad.subject, quad.predicate, quad.object))
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// Write all quads of one link in a single transaction: a failure, or a
@@ -2604,6 +2766,7 @@ impl SparqlStore {
         skip_local: bool,
         own: bool,
     ) -> Result<RemoteWrite, Error> {
+        self.refuse_union_write()?;
         // The caller decides the status; it is not defaulted here. A silent
         // `None => Shared` fallback would let any write path that forgot to
         // set it mislabel a local link as shared — the kind of quiet
@@ -2625,15 +2788,15 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
-        if skip_local && is_stored_local(&tx, link)? {
+        if skip_local && is_stored_local(&tx, link, self.reifier_prefix)? {
             return Ok(RemoteWrite::Local);
         }
-        let delta = added_delta(&tx, std::slice::from_ref(link))?;
+        let delta = added_delta(&tx, std::slice::from_ref(link), self.reifier_prefix)?;
         let write = match delta {
             WriteDelta::Added(_) => RemoteWrite::Changed,
             WriteDelta::Other => RemoteWrite::Unchanged,
         };
-        write_link_quads(&mut tx, link, status, own)?;
+        write_link_quads(&mut tx, link, status, own, self.reifier_prefix)?;
         tx.commit()?;
         self.note_write(delta);
         Ok(write)
@@ -2723,7 +2886,7 @@ impl SparqlStore {
         link: &LinkExpression,
         predicate: &str,
     ) -> Result<(), Error> {
-        let reifier_iri = make_reifier_iri(link);
+        let reifier_iri = self.reifier(link);
         let quads: Vec<_> = self
             .store
             .quads_for_pattern(
@@ -2753,6 +2916,7 @@ impl SparqlStore {
     /// `Local` is left alone (#1146), checked in the same transaction as the
     /// removal.
     fn delete_link(&self, link: &LinkExpression, skip_local: bool) -> Result<RemoteWrite, Error> {
+        self.refuse_union_write()?;
         // No link in the metadata vocabulary was stored, and removing one
         // would delete the annotation it names on another link's reifier.
         refuse_link_metadata(link)?;
@@ -2763,10 +2927,10 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
-        if skip_local && is_stored_local(&tx, link)? {
+        if skip_local && is_stored_local(&tx, link, self.reifier_prefix)? {
             return Ok(RemoteWrite::Local);
         }
-        let held = remove_link_quads(&mut tx, link)?;
+        let held = remove_link_quads(&mut tx, link, self.reifier_prefix)?;
         tx.commit()?;
         self.note_write(WriteDelta::Other);
         Ok(if held {
@@ -2792,6 +2956,7 @@ impl SparqlStore {
         additions: &[LinkExpression],
         own: bool,
     ) -> Result<(usize, usize), Error> {
+        self.refuse_union_write()?;
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
         }
@@ -2806,13 +2971,13 @@ impl SparqlStore {
                 .filter(|l| l.status.is_some())
                 .cloned()
                 .collect();
-            added_delta(&tx, &stored)?
+            added_delta(&tx, &stored, self.reifier_prefix)?
         } else {
             WriteDelta::Other
         };
         let mut removed = 0;
         for link in removals {
-            removed += usize::from(remove_link_quads(&mut tx, link)?);
+            removed += usize::from(remove_link_quads(&mut tx, link, self.reifier_prefix)?);
         }
         let mut added = 0;
         for link in additions {
@@ -2825,8 +2990,8 @@ impl SparqlStore {
                 );
                 continue;
             };
-            added += usize::from(!holds_reifier(&tx, &make_reifier_iri(link)));
-            write_link_quads(&mut tx, link, status, own)?;
+            added += usize::from(!holds_reifier(&tx, &self.reifier(link)));
+            write_link_quads(&mut tx, link, status, own, self.reifier_prefix)?;
         }
         tx.commit()?;
         self.note_write(delta);
@@ -2856,34 +3021,70 @@ impl SparqlStore {
         stop: &EvalStop,
         query: &str,
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let _union_read = self.union_read_guard()?;
         #[cfg(test)]
         let _eval_count = eval_count::one();
-        let results = self
+        let prepared = self
             .sparql_evaluator(stop)
             .parse_query(query)
-            .map_err(|e| anyhow!("Failed to parse link query: {}", e))?
-            .on_store(&self.store)
-            .execute()
-            .map_err(|e| {
-                stop.stopped_err("link query")
-                    .unwrap_or_else(|| anyhow!("link query failed: {}", e))
-            })?;
+            .map_err(|e| anyhow!("Failed to parse link query: {}", e))?;
+        let results = if self.overlay.is_some() {
+            prepared
+                .on_queryable_dataset(UnionDataset::new(self.stores())?)
+                .execute()
+        } else {
+            prepared.on_store(&self.store).execute()
+        }
+        .map_err(|e| {
+            stop.stopped_err("link query")
+                .unwrap_or_else(|| anyhow!("link query failed: {}", e))
+        })?;
 
         match results {
             QueryResults::Solutions(solutions) => {
                 let mut links = Vec::new();
+                let mut seen_links = HashSet::new();
                 for solution in solutions {
                     let solution = solution.map_err(|e| {
                         stop.stopped_err("link query").unwrap_or_else(|| anyhow!(e))
                     })?;
                     if let Some(link) = self.link_from_solution(&solution) {
-                        links.push(link);
+                        // Base and overlay use different subject namespaces,
+                        // but their reifier digests name the same signed link.
+                        if seen_links.insert(reifier_of(&link)) {
+                            links.push(link);
+                        }
                     }
                 }
                 Ok(links)
             }
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// Overlay pages use the signed-link identity cursor, not the physical
+    /// `link-overlay:` IRI. The caller's old `link:` cursor remains valid when
+    /// a link moves between stores, and no page can be shortened by SQL-side
+    /// deduplication or a namespace comparison.
+    fn union_page(
+        &self,
+        query: String,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        debug_assert!(self.overlay.is_some());
+        let cursor = after.map(|after| {
+            after
+                .strip_prefix("link-overlay:")
+                .map_or_else(|| after.to_string(), |digest| format!("link:{digest}"))
+        });
+        let mut links = self.query_decorated_links(&EvalStop::none(), &query)?;
+        links.sort_by_key(reifier_of);
+        if let Some(cursor) = cursor {
+            links.retain(|link| reifier_of(link).as_str() > cursor.as_str());
+        }
+        links.truncate(limit);
+        Ok(links)
     }
 
     /// The links signed by any of `authors` (`did:key` DIDs): a page of at most `limit`, in
@@ -2905,9 +3106,13 @@ impl SparqlStore {
             .join(" ");
         let query = decorated_links_query(
             &format!("VALUES ?author {{ {values} }}"),
-            &after_reifier("true", after),
+            &after_reifier("true", if self.overlay.is_some() { None } else { after }),
         );
-        self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+        if self.overlay.is_some() {
+            self.union_page(query, after, limit)
+        } else {
+            self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+        }
     }
 
     /// The links whose stored verdict is `verdict`: a page of at most `limit`, in reifier
@@ -2924,10 +3129,14 @@ impl SparqlStore {
             "",
             &after_reifier(
                 &format!("?linkVerdict = {}", sparql_string(&verdict.stored())),
-                after,
+                if self.overlay.is_some() { None } else { after },
             ),
         );
-        self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+        if self.overlay.is_some() {
+            self.union_page(query, after, limit)
+        } else {
+            self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+        }
     }
 
     /// The links stored with a person (a valid link whose signer a key log lists): a page of at
@@ -2938,14 +3147,25 @@ impl SparqlStore {
         limit: usize,
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         // `?person` is bound in an OPTIONAL; the FILTER keeps the rows where it matched.
-        let query = decorated_links_query("", &after_reifier("BOUND(?person)", after));
-        self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+        let query = decorated_links_query(
+            "",
+            &after_reifier(
+                "BOUND(?person)",
+                if self.overlay.is_some() { None } else { after },
+            ),
+        );
+        if self.overlay.is_some() {
+            self.union_page(query, after, limit)
+        } else {
+            self.query_decorated_links(&EvalStop::none(), &format!("{query} {}", page_order(limit)))
+        }
     }
 
     /// Gives every link stored before verdicts (a `proofValid` annotation and no
     /// `linkVerdict`) the verdict it had: `valid` for `proofValid "true"`, else
     /// `invalid:badSignature`. Idempotent; answers how many links it changed.
     pub fn migrate_link_verdicts(&self) -> Result<usize, Error> {
+        self.refuse_union_write()?;
         let _writer = self
             .writer
             .lock()
@@ -3198,6 +3418,7 @@ impl SparqlStore {
         F: FnMut(DecoratedLinkExpression) -> std::ops::ControlFlow<()>,
     {
         use std::ops::ControlFlow;
+        let _union_read = self.union_read_guard()?;
 
         #[cfg(test)]
         let _eval_count = eval_count::one();
@@ -3221,183 +3442,190 @@ impl SparqlStore {
         });
 
         let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
+        let mut seen_links = HashSet::new();
 
-        // Search direct triples in the default graph
-        for quad_result in
-            self.store
-                .quads_for_pattern(s_ref, p_ref, t_ref, Some(GraphNameRef::DefaultGraph))
-        {
-            if stop.is_stopped() {
-                return Err(stop
-                    .stopped_err("link scan")
-                    .unwrap_or_else(|| anyhow!("query cancelled")));
-            }
-            let quad = quad_result?;
-
-            // Skip reifier and metadata predicates — only process data triples
-            let pred_str = quad.predicate.as_str();
-            if is_link_metadata(pred_str) {
-                continue;
-            }
-
-            let src = match &quad.subject {
-                NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
-                _ => continue,
-            };
-            let pred = quad.predicate.as_str().to_string();
-            // Re-serialise stored typed literals back into the wire-format
-            // `literal:*:` URL so downstream consumers see the shape the SDK
-            // expects, regardless of how the value is held in oxigraph.
-            let tgt = match &quad.object {
-                Term::NamedNode(_) | Term::Literal(_) => {
-                    storage_term_to_target_string(&quad.object)
+        // Search direct triples in the default graph of base and this
+        // owner's overlay. A reifier's digest identifies the signed link in
+        // either namespace, so the same link in both stores is emitted once.
+        for store in self.stores().into_iter().rev() {
+            for quad_result in
+                store.quads_for_pattern(s_ref, p_ref, t_ref, Some(GraphNameRef::DefaultGraph))
+            {
+                if stop.is_stopped() {
+                    return Err(stop
+                        .stopped_err("link scan")
+                        .unwrap_or_else(|| anyhow!("query cancelled")));
                 }
-                _ => continue,
-            };
+                let quad = quad_result?;
 
-            // Build triple term for reifier lookup
-            let triple_term = Triple::new(
-                quad.subject.clone(),
-                quad.predicate.clone(),
-                quad.object.clone(),
-            );
-
-            // Find all reifiers for this triple
-            for reifier_quad in self.store.quads_for_pattern(
-                None,
-                Some(rdf_reifies),
-                Some(TermRef::Triple(&triple_term)),
-                Some(GraphNameRef::DefaultGraph),
-            ) {
-                let rq = reifier_quad?;
-                let reifier_node = match &rq.subject {
-                    NamedOrBlankNode::NamedNode(n) => n,
-                    _ => continue,
-                };
-
-                let reifier_subject: NamedOrBlankNodeRef = reifier_node.as_ref().into();
-
-                // Fetch ALL annotations in one pattern scan instead of 6
-                // separate quads_for_pattern calls. Each call to oxigraph's
-                // quads_for_pattern materialises an iterator (and likely a
-                // RocksDB snapshot); for a 10K-row query that's 6 × 10K =
-                // 60K iterator allocations on the hot path. One pass cuts
-                // that to 1 per link.
-                let mut author = String::new();
-                let mut timestamp = String::new();
-                let mut proof_key = String::new();
-                let mut proof_sig = String::new();
-                let mut proof_valid_str = String::new();
-                let mut proof_anchor = String::new();
-                let mut verdict_str = String::new();
-                let mut person = String::new();
-                let mut by_bot = String::new();
-                let mut status_val = String::new();
-                let mut wire_target = None;
-                for ann_quad in self.store.quads_for_pattern(
-                    Some(reifier_subject),
-                    None,
-                    None,
-                    Some(GraphNameRef::DefaultGraph),
-                ) {
-                    let aq = ann_quad?;
-                    let pred_str = aq.predicate.as_str();
-                    let value = match &aq.object {
-                        Term::Literal(l) => l.value().to_string(),
-                        _ => continue,
-                    };
-                    match pred_str {
-                        ONT_AUTHOR => author = value,
-                        ONT_TIMESTAMP => timestamp = value,
-                        ONT_PROOF_KEY => proof_key = value,
-                        ONT_PROOF_SIG => proof_sig = value,
-                        ONT_PROOF_VALID => proof_valid_str = value,
-                        ONT_PROOF_ANCHOR => proof_anchor = value,
-                        ONT_LINK_VERDICT => verdict_str = value,
-                        ONT_PERSON => person = value,
-                        ONT_BY_BOT => by_bot = value,
-                        ONT_STATUS => status_val = value,
-                        ONT_WIRE_TARGET => wire_target = Some(value),
-                        _ => {}
-                    }
-                }
-
-                // Skip links without required metadata
-                if author.is_empty() || timestamp.is_empty() {
+                // Skip reifier and metadata predicates — only process data triples
+                let pred_str = quad.predicate.as_str();
+                if is_link_metadata(pred_str) {
                     continue;
                 }
 
-                // Apply date filters using proper DateTime parsing
-                // (string comparison is unreliable when subsecond precision differs)
-                if let Some(from) = from_date {
-                    match (
-                        ChronoDateTime::parse_from_rfc3339(timestamp.as_str()),
-                        ChronoDateTime::parse_from_rfc3339(from),
-                    ) {
-                        (Ok(ts), Ok(fd)) => {
-                            if ts < fd {
-                                continue;
-                            }
-                        }
-                        _ => {
-                            // Fallback to string comparison if parsing fails
-                            if timestamp.as_str() < from {
-                                continue;
-                            }
-                        }
+                let src = match &quad.subject {
+                    NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
+                    _ => continue,
+                };
+                let pred = quad.predicate.as_str().to_string();
+                // Re-serialise stored typed literals back into the wire-format
+                // `literal:*:` URL so downstream consumers see the shape the SDK
+                // expects, regardless of how the value is held in oxigraph.
+                let tgt = match &quad.object {
+                    Term::NamedNode(_) | Term::Literal(_) => {
+                        storage_term_to_target_string(&quad.object)
                     }
-                }
-                if let Some(until) = until_date {
-                    match (
-                        ChronoDateTime::parse_from_rfc3339(timestamp.as_str()),
-                        ChronoDateTime::parse_from_rfc3339(until),
-                    ) {
-                        (Ok(ts), Ok(ud)) => {
-                            if ts > ud {
-                                continue;
-                            }
-                        }
-                        _ => {
-                            // Fallback to string comparison if parsing fails
-                            if timestamp.as_str() > until {
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let (proof, verdict, person, by_bot) = decode_proof(
-                    proof_key,
-                    proof_sig,
-                    &proof_anchor,
-                    &verdict_str,
-                    &proof_valid_str,
-                    &person,
-                    &by_bot,
-                );
-                let status = status_from_str(&status_val);
-
-                let link = DecoratedLinkExpression {
-                    author,
-                    timestamp,
-                    data: Link {
-                        source: src.clone(),
-                        predicate: if pred.is_empty() {
-                            None
-                        } else {
-                            Some(pred.clone())
-                        },
-                        target: wire_target.unwrap_or_else(|| tgt.clone()),
-                    },
-                    proof,
-                    status,
-                    verdict: Some(verdict),
-                    person,
-                    by_bot,
+                    _ => continue,
                 };
 
-                if let ControlFlow::Break(_) = callback(link) {
-                    return Ok(());
+                // Build triple term for reifier lookup
+                let triple_term = Triple::new(
+                    quad.subject.clone(),
+                    quad.predicate.clone(),
+                    quad.object.clone(),
+                );
+
+                // Find all reifiers for this triple
+                for reifier_quad in store.quads_for_pattern(
+                    None,
+                    Some(rdf_reifies),
+                    Some(TermRef::Triple(&triple_term)),
+                    Some(GraphNameRef::DefaultGraph),
+                ) {
+                    let rq = reifier_quad?;
+                    let reifier_node = match &rq.subject {
+                        NamedOrBlankNode::NamedNode(n) => n,
+                        _ => continue,
+                    };
+
+                    let reifier_subject: NamedOrBlankNodeRef = reifier_node.as_ref().into();
+
+                    // Fetch ALL annotations in one pattern scan instead of 6
+                    // separate quads_for_pattern calls. Each call to oxigraph's
+                    // quads_for_pattern materialises an iterator (and likely a
+                    // RocksDB snapshot); for a 10K-row query that's 6 × 10K =
+                    // 60K iterator allocations on the hot path. One pass cuts
+                    // that to 1 per link.
+                    let mut author = String::new();
+                    let mut timestamp = String::new();
+                    let mut proof_key = String::new();
+                    let mut proof_sig = String::new();
+                    let mut proof_valid_str = String::new();
+                    let mut proof_anchor = String::new();
+                    let mut verdict_str = String::new();
+                    let mut person = String::new();
+                    let mut by_bot = String::new();
+                    let mut status_val = String::new();
+                    let mut wire_target = None;
+                    for ann_quad in store.quads_for_pattern(
+                        Some(reifier_subject),
+                        None,
+                        None,
+                        Some(GraphNameRef::DefaultGraph),
+                    ) {
+                        let aq = ann_quad?;
+                        let pred_str = aq.predicate.as_str();
+                        let value = match &aq.object {
+                            Term::Literal(l) => l.value().to_string(),
+                            _ => continue,
+                        };
+                        match pred_str {
+                            ONT_AUTHOR => author = value,
+                            ONT_TIMESTAMP => timestamp = value,
+                            ONT_PROOF_KEY => proof_key = value,
+                            ONT_PROOF_SIG => proof_sig = value,
+                            ONT_PROOF_VALID => proof_valid_str = value,
+                            ONT_PROOF_ANCHOR => proof_anchor = value,
+                            ONT_LINK_VERDICT => verdict_str = value,
+                            ONT_PERSON => person = value,
+                            ONT_BY_BOT => by_bot = value,
+                            ONT_STATUS => status_val = value,
+                            ONT_WIRE_TARGET => wire_target = Some(value),
+                            _ => {}
+                        }
+                    }
+
+                    // Skip links without required metadata
+                    if author.is_empty() || timestamp.is_empty() {
+                        continue;
+                    }
+
+                    // Apply date filters using proper DateTime parsing
+                    // (string comparison is unreliable when subsecond precision differs)
+                    if let Some(from) = from_date {
+                        match (
+                            ChronoDateTime::parse_from_rfc3339(timestamp.as_str()),
+                            ChronoDateTime::parse_from_rfc3339(from),
+                        ) {
+                            (Ok(ts), Ok(fd)) => {
+                                if ts < fd {
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                // Fallback to string comparison if parsing fails
+                                if timestamp.as_str() < from {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(until) = until_date {
+                        match (
+                            ChronoDateTime::parse_from_rfc3339(timestamp.as_str()),
+                            ChronoDateTime::parse_from_rfc3339(until),
+                        ) {
+                            (Ok(ts), Ok(ud)) => {
+                                if ts > ud {
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                // Fallback to string comparison if parsing fails
+                                if timestamp.as_str() > until {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let (proof, verdict, person, by_bot) = decode_proof(
+                        proof_key,
+                        proof_sig,
+                        &proof_anchor,
+                        &verdict_str,
+                        &proof_valid_str,
+                        &person,
+                        &by_bot,
+                    );
+                    let status = status_from_str(&status_val);
+
+                    let link = DecoratedLinkExpression {
+                        author,
+                        timestamp,
+                        data: Link {
+                            source: src.clone(),
+                            predicate: if pred.is_empty() {
+                                None
+                            } else {
+                                Some(pred.clone())
+                            },
+                            target: wire_target.unwrap_or_else(|| tgt.clone()),
+                        },
+                        proof,
+                        status,
+                        verdict: Some(verdict),
+                        person,
+                        by_bot,
+                    };
+
+                    if !seen_links.insert(reifier_of(&link)) {
+                        continue;
+                    }
+                    if let ControlFlow::Break(_) = callback(link) {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -3457,19 +3685,25 @@ impl SparqlStore {
         target: &str,
     ) -> Result<bool, Error> {
         let target = target_to_storage_term(target);
-        Ok(self.store.contains(QuadRef::new(
+        let quad = QuadRef::new(
             NamedNodeRef::new_unchecked(source),
             NamedNodeRef::new_unchecked(predicate),
             target.as_ref(),
             GraphNameRef::DefaultGraph,
-        ))?)
+        );
+        for store in self.stores() {
+            if store.contains(quad)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the store holds `link` (by its reifier) as `Shared`. One index
     /// lookup on the reifier's status, without a query.
     pub(crate) fn holds_shared(&self, link: &LinkExpression) -> Result<bool, Error> {
         Ok(self.store.contains(QuadRef::new(
-            make_reifier_iri(link).as_ref(),
+            self.reifier(link).as_ref(),
             NamedNodeRef::new_unchecked(ONT_STATUS),
             literal(status_str(&LinkStatus::Shared)).as_ref(),
             GraphNameRef::DefaultGraph,
@@ -3507,42 +3741,47 @@ impl SparqlStore {
     /// without a query. A link stated both Local and Shared counts as Shared, as a read
     /// takes it.
     fn count_links(&self, stop: &EvalStop) -> Result<(u64, u64), Error> {
+        let _union_read = self.union_read_guard()?;
         #[cfg(test)]
         self.count_link_scan();
         let status = NamedNodeRef::new_unchecked(ONT_STATUS);
         let shared_status = literal(status_str(&LinkStatus::Shared));
         let local_status = literal(status_str(&LinkStatus::Local));
-        // One atomic load per row.
+        // One atomic load per row. Merge by the reifier's link identity,
+        // not by its store-private IRI.
         let stopped = || stop.stopped_err("link count").map_or(Ok(()), Err);
-        let mut shared = 0;
-        for quad in self.store.quads_for_pattern(
-            None,
-            Some(status),
-            Some(shared_status.as_ref().into()),
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            quad?;
-            shared += 1;
-            stopped()?;
-        }
-        let mut local_only = 0;
-        for quad in self.store.quads_for_pattern(
-            None,
-            Some(status),
-            Some(local_status.as_ref().into()),
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            let quad = quad?;
-            stopped()?;
-            if !self.store.contains(QuadRef::new(
-                quad.subject.as_ref(),
-                status,
-                shared_status.as_ref(),
-                GraphNameRef::DefaultGraph,
-            ))? {
-                local_only += 1;
+        let mut identities: HashMap<String, (bool, bool)> = HashMap::new();
+        for store in self.stores().into_iter().rev() {
+            let mut in_store: HashMap<String, (bool, bool)> = HashMap::new();
+            for (stored_status, is_shared) in
+                [(shared_status.clone(), true), (local_status.clone(), false)]
+            {
+                for quad in store.quads_for_pattern(
+                    None,
+                    Some(status),
+                    Some(stored_status.as_ref().into()),
+                    Some(GraphNameRef::DefaultGraph),
+                ) {
+                    let quad = quad?;
+                    stopped()?;
+                    if let Some(digest) = reifier_digest(&quad.subject) {
+                        let entry = in_store.entry(digest.to_string()).or_default();
+                        entry.0 |= is_shared;
+                        entry.1 |= !is_shared;
+                    }
+                }
+            }
+            // Overlay status is authoritative for a duplicate. Within one
+            // store the long-standing Local+Shared rule still counts Shared.
+            for (digest, status) in in_store {
+                identities.entry(digest).or_insert(status);
             }
         }
+        let shared = identities.values().filter(|(shared, _)| *shared).count() as u64;
+        let local_only = identities
+            .values()
+            .filter(|(shared, local)| *local && !*shared)
+            .count() as u64;
         Ok((shared + local_only, shared))
     }
 
@@ -3556,46 +3795,56 @@ impl SparqlStore {
         predicate: Option<&str>,
         limit: usize,
     ) -> Result<Option<Vec<(String, String)>>, Error> {
+        let _union_read = self.union_read_guard()?;
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         let as_subject = NamedNodeRef::new_unchecked(node);
         let predicate = predicate.map(NamedNodeRef::new_unchecked);
-        for quad in self.store.quads_for_pattern(
-            Some(as_subject.into()),
-            predicate,
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            let quad = quad?;
-            out.push((
-                quad.predicate.as_str().to_string(),
-                storage_term_to_target_string(&quad.object),
-            ));
-            if out.len() > limit {
-                return Ok(None);
-            }
-        }
         let as_object = target_to_storage_term(node);
-        for quad in self.store.quads_for_pattern(
-            None,
-            predicate,
-            Some(as_object.as_ref()),
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            let quad = quad?;
-            let NamedOrBlankNode::NamedNode(source) = &quad.subject else {
-                continue;
-            };
-            // A reifier's annotations can carry the same literal; they are
-            // not links.
-            if source.as_str().starts_with("link:") {
-                continue;
+        for store in self.stores() {
+            for quad in store.quads_for_pattern(
+                Some(as_subject.into()),
+                predicate,
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            ) {
+                let quad = quad?;
+                let edge = (
+                    quad.predicate.as_str().to_string(),
+                    storage_term_to_target_string(&quad.object),
+                );
+                if seen.insert(edge.clone()) {
+                    out.push(edge);
+                }
+                if out.len() > limit {
+                    return Ok(None);
+                }
             }
-            out.push((
-                quad.predicate.as_str().to_string(),
-                source.as_str().to_string(),
-            ));
-            if out.len() > limit {
-                return Ok(None);
+            for quad in store.quads_for_pattern(
+                None,
+                predicate,
+                Some(as_object.as_ref()),
+                Some(GraphNameRef::DefaultGraph),
+            ) {
+                let quad = quad?;
+                let NamedOrBlankNode::NamedNode(source) = &quad.subject else {
+                    continue;
+                };
+                // A reifier's annotations can carry the same literal; they
+                // are not links, in either store's namespace.
+                if reifier_digest(&quad.subject).is_some() {
+                    continue;
+                }
+                let edge = (
+                    quad.predicate.as_str().to_string(),
+                    source.as_str().to_string(),
+                );
+                if seen.insert(edge.clone()) {
+                    out.push(edge);
+                }
+                if out.len() > limit {
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(out))
@@ -3746,6 +3995,7 @@ impl SparqlStore {
             return Err(err);
         }
         validate_readonly_query(query_string)?;
+        let _union_read = self.union_read_guard()?;
         #[cfg(test)]
         self.query_log
             .lock()
@@ -3754,17 +4004,22 @@ impl SparqlStore {
         #[cfg(test)]
         let _eval_count = eval_count::one();
 
-        let results = self
+        let prepared = self
             .sparql_evaluator(stop)
             .parse_query(query_string)
-            .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?
-            .on_store(&self.store)
-            .execute()
-            .map_err(|e| {
-                let truncated = &query_string[..query_string.len().min(500)];
-                stop.stopped_err("query")
-                    .unwrap_or_else(|| anyhow!("SPARQL query failed: {}\nQuery: {}", e, truncated))
-            })?;
+            .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
+        let results = if self.overlay.is_some() {
+            prepared
+                .on_queryable_dataset(UnionDataset::new(self.stores())?)
+                .execute()
+        } else {
+            prepared.on_store(&self.store).execute()
+        }
+        .map_err(|e| {
+            let truncated = &query_string[..query_string.len().min(500)];
+            stop.stopped_err("query")
+                .unwrap_or_else(|| anyhow!("SPARQL query failed: {}\nQuery: {}", e, truncated))
+        })?;
 
         match results {
             QueryResults::Solutions(solutions) => {
@@ -3894,6 +4149,7 @@ impl SparqlStore {
     /// Remove all triples from the store, except the receipts ([`RECEIPTS_GRAPH`]): a link
     /// written again afterwards keeps the time its statement was first received.
     pub fn clear(&self) -> Result<(), Error> {
+        self.refuse_union_write()?;
         let _writer = self
             .writer
             .lock()
@@ -3974,6 +4230,7 @@ impl SparqlStore {
         path: &std::path::Path,
         signers: &ImportSigners,
     ) -> Result<LinkImportStats, Error> {
+        self.refuse_union_write()?;
         let _writer = self
             .writer
             .lock()
@@ -4136,6 +4393,7 @@ impl SparqlStore {
     /// whose [`make_reifier_iri`] is that reifier, and the key, signature and
     /// signed target that verify, if any do; its verdict is computed again.
     pub fn purge_link_metadata_links(&self) -> Result<usize, Error> {
+        self.refuse_union_write()?;
         let _writer = self
             .writer
             .lock()
@@ -4171,7 +4429,7 @@ impl SparqlStore {
         targeted.dedup();
         let mut restored = Vec::new();
         for reifier in &targeted {
-            if let Some(link) = signed_link_of(&tx, reifier)? {
+            if let Some(link) = signed_link_of(&tx, reifier, self.reifier_prefix)? {
                 restored.push(link);
             }
         }
@@ -4196,7 +4454,7 @@ impl SparqlStore {
             ));
         }
         for (link, status) in &restored {
-            write_link_quads_proof(&mut tx, link, status, true, false)?;
+            write_link_quads_proof(&mut tx, link, status, true, false, self.reifier_prefix)?;
         }
         tx.commit()?;
         self.note_write(WriteDelta::Other);
@@ -4252,7 +4510,13 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
-        write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
+        write_link_quads(
+            &mut tx,
+            link,
+            link.status.as_ref().unwrap(),
+            true,
+            self.reifier_prefix,
+        )?;
         tx.commit()?;
         self.note_write(WriteDelta::Other);
         Ok(())
