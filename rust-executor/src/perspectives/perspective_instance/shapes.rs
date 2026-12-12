@@ -2,7 +2,7 @@
 //! and `shapes` reads them back, both against one cached registry.
 //!
 //! A class is its target class IRI. Its links are the two index links on
-//! that IRI (`rdf://type ad4m://SubjectClass`, `ad4m://shape`), its shape
+//! that IRI (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass`, `ad4m://shape`), its shape
 //! node and one node per property, as `shacl_parser::shape_links` writes
 //! them. Those are the class's *own* links (`shacl_parser::is_own_link`);
 //! any other link on the same nodes is an annotation and is never touched.
@@ -115,7 +115,7 @@ impl PerspectiveInstance {
         let mut own = own_of(ShapeNode::Class, target_class)?;
         for shape in targets_of(&own, SHAPE_PREDICATE) {
             let shape_links = own_of(ShapeNode::Shape, &shape)?;
-            for property in targets_of(&shape_links, "sh://property") {
+            for property in targets_of(&shape_links, "http://www.w3.org/ns/shacl#property") {
                 own.extend(own_of(ShapeNode::Property, &property)?);
             }
             own.extend(shape_links);
@@ -138,7 +138,7 @@ impl PerspectiveInstance {
             .query_links(
                 &EvalStop::none(),
                 None,
-                Some("rdf://type"),
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
                 Some(SUBJECT_CLASS),
                 None,
                 None,

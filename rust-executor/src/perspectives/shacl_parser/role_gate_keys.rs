@@ -232,10 +232,18 @@ mod tests {
         let flow_uri = "test://GatedFlow";
         let state_uri = "test://Gated.approved";
         let links = vec![
-            link(flow_uri, "rdf://type", "ad4m://Flow"),
+            link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             link(flow_uri, "ad4m://flowName", &literal("Gated")),
             link(flow_uri, "ad4m://hasState", state_uri),
-            link(state_uri, "rdf://type", "ad4m://FlowState"),
+            link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             link(state_uri, "ad4m://stateName", &literal("approved")),
             link(state_uri, "ad4m://consensusRule", &literal(rule)),
         ];

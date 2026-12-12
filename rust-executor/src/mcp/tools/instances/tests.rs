@@ -25,7 +25,7 @@ const CHANNEL_SDNA: &str = r#"{
   "interpretation_hint": "A chat room that groups messages by topic.",
   "constructor_actions": [
     {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_channel"},
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Channel"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Channel"}
   ],
   "properties": [
     {"path":"flux://channel_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -51,7 +51,7 @@ const MESSAGE_SDNA: &str = r#"{
   "interpretation_hint": "One chat message.",
   "constructor_actions": [
     {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_message"},
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Message"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Message"}
   ],
   "properties": [
     {"path":"flux://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -70,7 +70,7 @@ const MESSAGE_SDNA: &str = r#"{
 const USER_SDNA: &str = r#"{
   "target_class": "ns://User",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://User"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://User"}
   ],
   "properties": [
     {"path":"ns://user_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -81,7 +81,7 @@ const USER_SDNA: &str = r#"{
 const POST_SDNA: &str = r#"{
   "target_class": "ns://Post",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Post"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Post"}
   ],
   "properties": [
     {"path":"ns://post_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -99,7 +99,7 @@ const POST_SDNA: &str = r#"{
 const COMMENT_SDNA: &str = r#"{
   "target_class": "ns://Comment",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Comment"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Comment"}
   ],
   "properties": [
     {"path":"ns://comment_text","name":"text","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -158,10 +158,16 @@ fn props(pairs: &[(&str, Value)]) -> Map<String, Value> {
 #[test]
 fn friendly_type_maps_xsd_datatypes() {
     assert_eq!(friendly_type(None), "string");
-    assert_eq!(friendly_type(Some("xsd://string")), "string");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#string")),
+        "string"
+    );
     assert_eq!(friendly_type(Some("xsd:string")), "string");
     assert_eq!(friendly_type(Some("xsd:boolean")), "boolean");
-    assert_eq!(friendly_type(Some("xsd://integer")), "integer");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#integer")),
+        "integer"
+    );
     assert_eq!(friendly_type(Some("xsd:int")), "integer");
     assert_eq!(friendly_type(Some("xsd:decimal")), "number");
     assert_eq!(friendly_type(Some("xsd:double")), "number");
@@ -231,7 +237,7 @@ async fn describe_perspective_reports_schema_as_data() {
 const LOCAL_CACHE_SDNA: &str = r#"{
   "target_class": "cache://Cache",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"cache://Cache"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"cache://Cache"}
   ],
   "properties": [
     {"path":"cache://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -530,7 +536,7 @@ fn task_sdna(ns: &str) -> String {
         r#"{{
   "target_class": "{ns}://Task",
   "constructor_actions": [
-    {{"action":"addLink","source":"this","predicate":"rdf://type","target":"{ns}://Task"}}
+    {{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}
   ],
   "properties": [
     {{"path":"{ns}://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -2211,7 +2217,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
 const ALBUM_SDNA: &str = r#"{
   "target_class": "flux://Album",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Album"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Album"}
   ],
   "properties": [
     {"path":"flux://album_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -2398,7 +2404,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
 /// failing outright, and a collection-link failing after the subject is
 /// already staged (create.rs). This hits the second one: Channel's
 /// create_subject issues exactly three `add_link_expression` calls for this
-/// input — the two constructor actions (`flux://entry_type`, `rdf://type`)
+/// input — the two constructor actions (`flux://entry_type`, `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`)
 /// plus one `SetSingleTarget` for `name` — so letting three through and
 /// failing the fourth fails the first collection-link add, after the subject
 /// itself has already landed in the batch's diff.
@@ -2569,13 +2575,13 @@ const READABLE_SDNA: &str = r#"{
 const THREAD_SDNA: &str = r#"{
   "target_class": "flux://Thread",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Thread"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
   ],
   "destructor_actions": [
-    {"action":"removeLink","source":"this","predicate":"rdf://type","target":"flux://Thread"}
+    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
   ],
   "properties": [
-    {"path":"rdf://type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
     {"path":"flux://thread_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
      "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://thread_body","target":"value"}]},
     {"path":"flux://thread_reply","name":"replies","collection":true,"writable":true,
@@ -3922,7 +3928,7 @@ async fn a_we_calls_blocks_are_its_children() {
 const TEMPLATE_SDNA: &str = r#"{
   "target_class": "we://Template",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"we://Template"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"we://Template"}
   ],
   "properties": [
     {"path":"we://name","name":"name","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4180,7 +4186,7 @@ async fn template_update_writes_nothing_the_class_schema_refuses() {
 const SIGHTING_SDNA: &str = r#"{
   "target_class": "ns://Sighting",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Sighting"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Sighting"}
   ],
   "properties": [
     {"path":"ns://species","name":"species","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4776,7 +4782,7 @@ async fn the_template_documentation_is_served_to_anyone() {
 const ATTACHMENT_SDNA: &str = r#"{
   "target_class": "ns://Attachment",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Attachment"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Attachment"}
   ],
   "properties": [
     {"path":"ns://attachment_title","name":"title","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4831,12 +4837,12 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
 }
 
 /// A channel class for the verdict tests: constructor plus one `local: true`
-/// collection (`messages`), so a `sh://path` or an `ad4m://local` link exists
+/// collection (`messages`), so a `http://www.w3.org/ns/shacl#path` or an `ad4m://local` link exists
 /// to corrupt.
 const VERDICT_CHANNEL_SDNA: &str = r#"{
   "target_class": "flux://VerdictedChannel",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://VerdictedChannel"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://VerdictedChannel"}
   ],
   "properties": [
     {"path":"flux://vc_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -4875,10 +4881,12 @@ fn store_shacl_links(
         perspective.sparql_store.add_link(&le).unwrap();
         written.push(le);
     }
+    // The links went past the perspective, so tell it the installed shapes changed.
+    perspective.clear_shape_cache();
     written
 }
 
-/// A collection whose only `sh://path` does not count is no collection: the
+/// A collection whose only `http://www.w3.org/ns/shacl#path` does not count is no collection: the
 /// add resolves no predicate from it and writes nothing — a definition link
 /// a peer sent that does not count must not decide the predicate of an
 /// authorised write. The counting control keeps its collection.
@@ -4890,7 +4898,10 @@ async fn instance_add_to_collection_does_not_use_a_path_that_does_not_count() {
         &perspective,
         "VerdictedChannel",
         VERDICT_CHANNEL_SDNA,
-        &[("VerdictedChannel.messages", "sh://path")],
+        &[(
+            "VerdictedChannel.messages",
+            "http://www.w3.org/ns/shacl#path",
+        )],
     );
     store_shacl_links(
         &perspective,
@@ -5233,7 +5244,7 @@ async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_coun
 
 // ---- sh:in (allowed values) --------------------------------------------------
 //
-// WE writes property `options` as `sh://in` links (one JSON array per
+// WE writes property `options` as `http://www.w3.org/ns/shacl#in` links (one JSON array per
 // property). The executor decodes them into `ShapeProperty.in_values` and
 // `coerce_scalar` enforces them on every validated write — instance_create,
 // instance_update, and collection items. A class with no `in` is
@@ -5246,7 +5257,7 @@ async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_coun
 const TASK_SDNA: &str = r#"{
   "target_class": "ns://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
   ],
   "properties": [
     {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5528,7 +5539,7 @@ async fn describe_perspective_lists_allowed_values() {
 const TAGGED_SDNA: &str = r#"{
   "target_class": "ns://Tagged",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Tagged"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Tagged"}
   ],
   "properties": [
     {"path":"ns://tagged_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5737,7 +5748,10 @@ async fn a_legacy_spelled_instance_is_updated_and_removed_where_it_is_stored() {
             .expect("fixture perspective");
         for (predicate, target) in [
             ("flux://entry_type", "flux://has_channel"),
-            ("rdf://type", "flux://Channel"),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "flux://Channel",
+            ),
             ("flux://channel_name", "literal:string:Old"),
         ] {
             perspective
@@ -5823,7 +5837,7 @@ fn an_ambiguous_class_error_names_the_candidate_iris() {
 const TASK_A_SDNA: &str = r#"{
   "target_class": "a://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"a://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"a://Task"}
   ],
   "properties": [
     {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5834,7 +5848,7 @@ const TASK_A_SDNA: &str = r#"{
 const TASK_B_SDNA: &str = r#"{
   "target_class": "b://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"b://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"b://Task"}
   ],
   "properties": [
     {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5911,8 +5925,14 @@ async fn a_generated_write_on_a_shared_name_is_refused_naming_both_iris() {
     // Nothing was written: no instance typed against either class, no title.
     let perspective = crate::perspectives::get_perspective(&uuid).expect("perspective");
     for (predicate, target) in [
-        ("rdf://type", Some("a://Task")),
-        ("rdf://type", Some("b://Task")),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("a://Task"),
+        ),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("b://Task"),
+        ),
         ("a://task_title", None),
     ] {
         let links = perspective

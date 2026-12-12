@@ -23,7 +23,7 @@ async fn call(method: &str, params: Value, ctx: Arc<RequestContext>) -> Result<V
 const TODO_SDNA: &str = r#"{
   "target_class": "test://Todo",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
   ],
   "properties": [
     {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,

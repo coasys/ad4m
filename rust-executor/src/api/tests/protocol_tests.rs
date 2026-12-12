@@ -130,7 +130,7 @@ async fn discard_batch_checks_the_update_capability() {
 pub(crate) const TODO_SDNA: &str = r#"{
   "target_class": "test://Todo",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
   ],
   "properties": [
     {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -141,7 +141,7 @@ pub(crate) const TODO_SDNA: &str = r#"{
 pub(crate) const NOTE_SDNA: &str = r#"{
   "target_class": "test://Note",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Note"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Note"}
   ],
   "properties": [
     {"path":"test://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -215,7 +215,7 @@ async fn shapes_names_filters_the_reply() {
 const TAG_SDNA: &str = r#"{
   "target_class": "test://Tag",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Tag"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Tag"}
   ],
   "properties": [
     {"path":"test://label","name":"label","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,

@@ -381,7 +381,7 @@ import { Model, Flag, Optional } from "@coasys/ad4m/model";
     destructorActions: { interaction: "delete" },
 })
 class Thing {
-    @Flag({ through: "rdf://type", value: "things://Thing" })
+    @Flag({ through: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", value: "things://Thing" })
     type!: string;
 
     @Optional({ through: "things://title", setter: { interaction: "update" } })
@@ -417,7 +417,7 @@ use ad4m_ldk::prelude::*;
     destructor = call("delete"),
 )]
 struct Thing {
-    #[ad4m_property(through = "rdf://type", flag = "things://Thing")]
+    #[ad4m_property(through = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", flag = "things://Thing")]
     r#type: String,
     #[ad4m_property(through = "things://title", setter = call("update"))]
     title: String,
@@ -489,7 +489,7 @@ The base expression of a mounted record is the Language's own expression
 URL, `<language address>://<address>`. For each property of the record's
 shape:
 
-- A flag property writes its fixed value. The `rdf://type` flag is what
+- A flag property writes its fixed value. The `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` flag is what
   makes the record an instance of the class.
 - Any other property reads `data[<property name>]`. A missing or `null`
   value writes nothing. An array writes one link per element. A string

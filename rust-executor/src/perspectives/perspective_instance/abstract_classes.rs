@@ -4,7 +4,7 @@
 //! wires it, as a child of `perspective_instance` to reach its private state.
 //!
 //! A write through an abstract class dispatches to the record's own classes
-//! among those the abstract class reads (`subject_class_iris_of` ∩ the
+//! among those the abstract class reads (`indexed_class_iris_of` ∩ the
 //! resolution), by target class IRI on both sides: of two classes of one
 //! name, a record's write runs its own class's actions. An update runs each
 //! class's setter for the property that answers to the abstract name; a delete runs each class's destructor.
@@ -21,14 +21,19 @@ use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
     self, AbstractIndex, Resolution, ViewResolver,
 };
-use crate::perspectives::model_query::builtin_classes::{builtin, CONTAINER_URI};
+use crate::perspectives::model_query::builtin_classes::{
+    builtin, CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
+};
 use crate::perspectives::model_query::containment::{self, ContainmentEdges};
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::perspectives::shacl_parser::class_name_of;
+use crate::perspectives::sparql_store::type_index::{TypeRules, ALL_GRAPH};
 use crate::perspectives::sparql_store::EvalStop;
-use crate::perspectives::subject_classes_of::subject_class_iris_of;
+use crate::perspectives::subject_classes_of::{
+    class_rules, concrete_subject_classes, indexed_class_iris_of,
+};
 use serde_json::Value;
 
 /// What the installed shapes say about abstract classes, and how many times
@@ -69,9 +74,49 @@ pub(super) const UNRESOLVED: u64 = u64::MAX;
 
 impl PerspectiveInstance {
     /// Drop every cached shape, and what was derived from them.
-    pub(in crate::perspectives) fn clear_shape_cache(&self) {
+    pub(crate) fn clear_shape_cache(&self) {
         self.shape_cache.write().unwrap().clear();
         self.forget_derived_shapes();
+        self.refresh_type_index();
+    }
+
+    /// Give the store's type index the rules of the installed shapes, so it classifies every
+    /// subject again. A failure leaves the old rules, and is logged.
+    pub(in crate::perspectives) fn refresh_type_index(&self) {
+        if let Err(e) = self.try_refresh_type_index() {
+            log::warn!("type index: not refreshed: {e}");
+        }
+    }
+
+    fn try_refresh_type_index(&self) -> Result<(), AnyError> {
+        let resolver = self.shape_resolver();
+        let mut rules = TypeRules {
+            classes: class_rules(
+                &resolver,
+                concrete_subject_classes(&EvalStop::none(), &self.sparql_store)?,
+            ),
+            ..TypeRules::default()
+        };
+        // Container reads class-less holders too, so it stays out of the index.
+        let mut abstract_classes: Vec<String> = self
+            .abstract_index()?
+            .abstract_class_iris()
+            .map(str::to_string)
+            .collect();
+        // The web executor cannot load the built-in classes: it has no key log, so it
+        // judges the scratch signature of their definitions `cantCheck`, and a shape
+        // read counts `valid` definitions only.
+        if cfg!(not(target_arch = "wasm32")) {
+            abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
+        }
+        for abstract_class in abstract_classes {
+            let resolution = self.resolve_abstract(&abstract_class)?;
+            rules
+                .abstracts
+                .push((abstract_class, resolution.classes.clone()));
+        }
+        self.sparql_store.set_type_rules(rules)?;
+        Ok(())
     }
 
     /// The installed shapes changed (added, refreshed or synced in): which
@@ -296,12 +341,12 @@ impl PerspectiveInstance {
     /// classes of one name are told apart, as the resolution tells them.
     fn own_classes(&self, base: &str) -> Result<Vec<String>, AnyError> {
         let resolver = self.shape_resolver();
-        Ok(subject_class_iris_of(
-            &EvalStop::none(),
+        Ok(indexed_class_iris_of(
             &self.sparql_store,
+            ALL_GRAPH,
             &resolver,
             &[base.to_string()],
-        )?
+        )
         .remove(base)
         .unwrap_or_default())
     }

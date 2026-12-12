@@ -22,12 +22,11 @@
  * signature does not verify is read only with `includeUnverified`, and never
  * under `linkStatus: 'shared'`.
  *
- * Which instances are *selected* follows the same rule (#1120): a Shared-only
- * `where` on the Local note does not return the card, nor count it. For the
- * same reason the card is flagged in a Local link as well as a Shared one, so
- * that it is an instance under `linkStatus: 'local'` too. A second card flagged
- * only in a Shared link is not an instance under `'local'`, though its Local
- * note is read without `linkStatus`.
+ * `where` follows the same rule: a Shared-only `where` on the Local note does
+ * not return the card, nor count it. Class membership is different: it comes
+ * from the type index, which has a Shared set and a Shared-or-Local set. So
+ * `linkStatus: 'local'` restricts values and `where`, and a card flagged only
+ * in a Shared link is still an instance under it.
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-link-status.test.ts
@@ -119,9 +118,7 @@ describe("Ad4mModel — linkStatus reads", function () {
       "local"
     );
 
-    // The card's flag, written Local as well. Selection reads links of the
-    // requested status (#1120), so without it the card is not an instance
-    // under `linkStatus: 'local'`.
+    // The card's flag, written Local as well.
     await perspective.add(
       new Link({ source: cardId, predicate: "lsc://type", target: "lsc://card" }),
       "local"
@@ -133,9 +130,8 @@ describe("Ad4mModel — linkStatus reads", function () {
     remark.body = "shared body";
     await remark.save();
     remarkId = remark.id;
-    // Flagged Local as well, so it is a Remark under `linkStatus: 'local'`:
-    // the typed relation's generated getter checks the target's flag under
-    // the same status (#1120).
+    // Flagged Local as well: the typed relation's generated getter checks the
+    // target's flag under the same status.
     await perspective.add(
       new Link({ source: remarkId, predicate: "lsc://type", target: "lsc://remark" }),
       "local"
@@ -232,7 +228,7 @@ describe("Ad4mModel — linkStatus reads", function () {
     ).to.not.include(remarkId);
   });
 
-  it("needs a Local flag under linkStatus: 'local'", async () => {
+  it("takes membership from Shared and Local flags under linkStatus: 'local'", async () => {
     // A second card, flagged only in a Shared link, with a private Local note.
     const shared = new LinkStatusCard(perspective);
     shared.title = "shared-only card";
@@ -256,21 +252,23 @@ describe("Ad4mModel — linkStatus reads", function () {
     expect(all.map((c) => c.id)).to.deep.equal([shared.id]);
     expect(all[0].note).to.equal("private note");
 
-    // Under 'local' the card is not an instance: its flag is Shared only.
+    // Under 'local' the card is an instance (its flag is Shared only), and the
+    // Local note selects it.
     const local = { ...byNote, linkStatus: "local" as const };
-    expect(await LinkStatusCard.findAll(perspective, local)).to.deep.equal([]);
+    expect((await LinkStatusCard.findAll(perspective, local)).map((c) => c.id)).to.deep.equal([
+      shared.id,
+    ]);
     const { results, totalCount } = await LinkStatusCard.findAllAndCount(perspective, {
       ...local,
       limit: 10,
     });
-    expect(results).to.deep.equal([]);
-    expect(totalCount).to.equal(0);
-    expect(await LinkStatusCard.count(perspective, local)).to.equal(0);
-    const ids = (await LinkStatusCard.findAll(perspective, { linkStatus: "local" })).map(
-      (c) => c.id
-    );
-    expect(ids, "the Local-flagged card is").to.include(cardId);
-    expect(ids).to.not.include(shared.id);
+    expect(results.map((c) => c.id)).to.deep.equal([shared.id]);
+    expect(totalCount).to.equal(1);
+    expect(await LinkStatusCard.count(perspective, local)).to.equal(1);
+    const allLocal = await LinkStatusCard.findAll(perspective, { linkStatus: "local" });
+    expect(allLocal.map((c) => c.id)).to.include.members([cardId, shared.id]);
+    // Its Shared title is not read under 'local'.
+    expect(allLocal.find((c) => c.id === shared.id)!.title).to.not.equal("shared-only card");
   });
 
   // Runs last: it adds a forged Local `note` link the cases above must not see.

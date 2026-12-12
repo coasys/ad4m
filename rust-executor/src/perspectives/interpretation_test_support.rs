@@ -182,7 +182,7 @@ pub(crate) fn shape_from_sdna(class: &str, sdna: &str) -> ModelShape {
     let mut links = vec![
         Link {
             source: target.clone(),
-            predicate: Some("rdf://type".into()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
             target: "ad4m://SubjectClass".into(),
         },
         Link {

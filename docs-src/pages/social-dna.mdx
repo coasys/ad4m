@@ -219,21 +219,21 @@ Here's how a Todo class maps to SHACL:
     # SHACL shapes are stored as links in the perspective:
 
     # The class index: the class IRI is a subject class and has a shape
-    (todo://Todo) --rdf://type--> (ad4m://SubjectClass)
+    (todo://Todo) --http://www.w3.org/1999/02/22-rdf-syntax-ns#type--> (ad4m://SubjectClass)
     (todo://Todo) --ad4m://shape--> (todo://TodoShape)
 
     # The shape and its properties:
-    (todo://TodoShape) --rdf://type--> (sh://NodeShape)
-    (todo://TodoShape) --sh://targetClass--> (todo://Todo)
-    (todo://TodoShape) --sh://property--> (todo://Todo.state)
+    (todo://TodoShape) --http://www.w3.org/1999/02/22-rdf-syntax-ns#type--> (http://www.w3.org/ns/shacl#NodeShape)
+    (todo://TodoShape) --http://www.w3.org/ns/shacl#targetClass--> (todo://Todo)
+    (todo://TodoShape) --http://www.w3.org/ns/shacl#property--> (todo://Todo.state)
 
     # Property shape for "state": the node is {namespace}{Class}.{name},
     # so the property name comes from the node
-    (todo://Todo.state) --rdf://type--> (sh://PropertyShape)
-    (todo://Todo.state) --sh://path--> (todo://state)
-    (todo://Todo.state) --sh://datatype--> (xsd://string)
-    (todo://Todo.state) --sh://maxCount--> (literal:1^^xsd:integer)
-    (todo://Todo.state) --sh://minCount--> (literal:1^^xsd:integer)
+    (todo://Todo.state) --http://www.w3.org/1999/02/22-rdf-syntax-ns#type--> (http://www.w3.org/ns/shacl#PropertyShape)
+    (todo://Todo.state) --http://www.w3.org/ns/shacl#path--> (todo://state)
+    (todo://Todo.state) --http://www.w3.org/ns/shacl#datatype--> (http://www.w3.org/2001/XMLSchema#string)
+    (todo://Todo.state) --http://www.w3.org/ns/shacl#maxCount--> (literal:1^^xsd:integer)
+    (todo://Todo.state) --http://www.w3.org/ns/shacl#minCount--> (literal:1^^xsd:integer)
 
     # ... and so on for each property
     ```

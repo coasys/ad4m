@@ -12,7 +12,8 @@
 //! `<s> flux://entry_type flux://post`. A class without a flag (see
 //! [`writer::ClassRule::from_shape`]) is not indexed. A node is in
 //! `Under(C, X, R)` when it is an instance of C and a link with a verified
-//! signature asserts `<X> <R> <node>`.
+//! signature asserts `<X> <R> <node>`. For a class whose type index rule is
+//! the flag triple alone, these are the instances the type index holds.
 //!
 //! **The member key** is `(t_ms << 20) | seq` ([`MemberKey`]): `t_ms` is the
 //! time of the member's earliest verified flag link and `seq` is a store-wide
@@ -197,8 +198,8 @@ impl Scope {
     }
 }
 
-/// The counter of a class's members whose flag time is not a canonical
-/// timestamp (see [`parse_timestamp`]). It has no entries, only a count.
+/// The counter of a class's members whose flag time the index does not hold
+/// exactly (see [`parse_timestamp`]). It has no entries, only a count.
 pub(crate) fn noncanonical_scope(class: &str) -> ScopeId {
     ScopeId(hash16(&["noncanonical", class]))
 }
@@ -267,13 +268,15 @@ pub(crate) fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 /// A member's time from a stored timestamp, and whether the timestamp is
 /// canonical.
 ///
-/// Canonical is the form the executor writes:
-/// `YYYY-MM-DDTHH:MM:SS.mmmZ` (`to_rfc3339_opts(Millis, true)`), in
-/// `[1970, 2527]`. The SPARQL path orders instances by the string of their
-/// earliest timestamp. Canonical strings sort as their times do, so the index
-/// order equals it for them. Any other string reads as its RFC 3339 time, or 0
-/// when it is not RFC 3339, and is reported as not canonical: a class with
-/// such a member is not read from the index (see [`ScopeReader::noncanonical`]).
+/// Canonical is a whole millisecond in `[1970, 2527]`, as the executor signs
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`, the text [`timestamp_text`] gives back for the
+/// stored `xsd:dateTime`). The SPARQL path orders instances by the instant of
+/// their earliest time, the index by the millisecond. They agree for canonical
+/// times. Any other string reads as its RFC 3339 time, or 0 when it is not
+/// RFC 3339, and is reported as not canonical: a class with such a member is
+/// not read from the index (see [`ScopeReader::noncanonical`]).
+///
+/// [`timestamp_text`]: crate::perspectives::sparql_store::facts::timestamp_text
 pub fn parse_timestamp(ts: &str) -> (u64, bool) {
     use chrono::{DateTime, SecondsFormat, Utc};
     let Ok(parsed) = DateTime::parse_from_rfc3339(ts) else {
@@ -457,7 +460,8 @@ impl<'a> ScopeReader<'a> {
             .collect()
     }
 
-    /// How many members of `class` have a flag time that is not canonical.
+    /// How many members of `class` have a flag time the index does not hold
+    /// exactly (see [`parse_timestamp`]).
     pub fn noncanonical(&self, class: &str) -> Result<i64, Error> {
         Ok(self
             .store

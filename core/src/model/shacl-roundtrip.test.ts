@@ -120,10 +120,10 @@ describe("Decorators → SHACL writer round-trip", () => {
     const { shape } = Holder2.generateSHACL();
     const links = flatten(shape);
 
-    expect(findLinkTarget(links, "ns://Holder2.hoRel", "sh://maxCount")).toBe(
+    expect(findLinkTarget(links, "ns://Holder2.hoRel", "http://www.w3.org/ns/shacl#maxCount")).toBe(
       "literal:1^^xsd:integer",
     );
-    expect(findLinkTarget(links, "ns://Holder2.btoRel", "sh://maxCount")).toBe(
+    expect(findLinkTarget(links, "ns://Holder2.btoRel", "http://www.w3.org/ns/shacl#maxCount")).toBe(
       "literal:1^^xsd:integer",
     );
   });
@@ -163,7 +163,7 @@ describe("Decorators → SHACL writer round-trip", () => {
     const hasValue = findLinkTarget(
       links,
       "ns://Channel.type",
-      "sh://hasValue",
+      "http://www.w3.org/ns/shacl#hasValue",
     );
     expect(hasValue).toBeDefined();
     // Writer emits literal:<value> for URI-style flags.
@@ -216,7 +216,7 @@ describe("Decorators → SHACL writer round-trip", () => {
     const { shape } = Profile.generateSHACL();
     const links = flatten(shape);
 
-    expect(findLinkTarget(links, "ns://Profile.name", "sh://path")).toBe(
+    expect(findLinkTarget(links, "ns://Profile.name", "http://www.w3.org/ns/shacl#path")).toBe(
       "ns://name",
     );
     // A bare @Property is deterministic-literal by default — no
@@ -503,7 +503,7 @@ describe("inverse relations appear once in the generated shape", () => {
   });
 
   describe("datatype inferred from class-field initialisers", () => {
-    it("maps number and boolean fields to xsd://decimal and xsd://boolean", () => {
+    it("maps number and boolean fields to http://www.w3.org/2001/XMLSchema#decimal and http://www.w3.org/2001/XMLSchema#boolean", () => {
       @Model({ name: "Counter" })
       class Counter extends Ad4mModel {
         @Property({ through: "ns://count" })
@@ -515,7 +515,7 @@ describe("inverse relations appear once in the generated shape", () => {
         @Property({ through: "ns://label" })
         label: string = "";
 
-        @Property({ through: "ns://explicit", datatype: "xsd://decimal" })
+        @Property({ through: "ns://explicit", datatype: "http://www.w3.org/2001/XMLSchema#decimal" })
         explicit: number = 0;
 
         // No initialiser: no runtime type to read, so it keeps the string default.
@@ -526,15 +526,15 @@ describe("inverse relations appear once in the generated shape", () => {
       const { shape } = (Counter as any).generateSHACL();
       const datatype = Object.fromEntries(shape.properties.map((p: any) => [p.name, p.datatype]));
       expect(datatype).toEqual({
-        count: "xsd://decimal",
-        done: "xsd://boolean",
-        label: "xsd://string",
-        explicit: "xsd://decimal",
-        bare: "xsd://string",
+        count: "http://www.w3.org/2001/XMLSchema#decimal",
+        done: "http://www.w3.org/2001/XMLSchema#boolean",
+        label: "http://www.w3.org/2001/XMLSchema#string",
+        explicit: "http://www.w3.org/2001/XMLSchema#decimal",
+        bare: "http://www.w3.org/2001/XMLSchema#string",
       });
       expect(
-        flatten(shape).find((l) => l.source === "ns://Counter.count" && l.predicate === "sh://datatype")?.target,
-      ).toBe("xsd://decimal");
+        flatten(shape).find((l) => l.source === "ns://Counter.count" && l.predicate === "http://www.w3.org/ns/shacl#datatype")?.target,
+      ).toBe("http://www.w3.org/2001/XMLSchema#decimal");
     });
 
     it("falls back to the string default when the constructor cannot run without arguments", () => {
@@ -550,7 +550,7 @@ describe("inverse relations appear once in the generated shape", () => {
       }
 
       const { shape } = (NeedsArgs as any).generateSHACL();
-      expect(shape.properties.find((p: any) => p.name === "count").datatype).toBe("xsd://string");
+      expect(shape.properties.find((p: any) => p.name === "count").datatype).toBe("http://www.w3.org/2001/XMLSchema#string");
     });
   });
 });

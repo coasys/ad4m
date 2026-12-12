@@ -27,9 +27,11 @@
 //! - The class has a flag, its rule in the index is the rule of this shape,
 //!   and the class is ready.
 //! - The SPARQL path orders by the same flag triple (its timestamp probe), and
-//!   the shape's conformance is that flag triple alone.
-//! - No member of the class has a timestamp that is not canonical: then the
-//!   index's time order and SPARQL's string order agree.
+//!   the type index's rule for the class is that flag triple alone: then the
+//!   index's members are the type index's members.
+//! - No member of the class has a time that is not a whole millisecond (or not
+//!   a time at all): the index orders by the millisecond, SPARQL by the
+//!   instant.
 //! - The parent is absent (the class scope), `{ id, predicate }`,
 //!   `{ model, id, field }` with a field (one `Under` scope), or `{ id }` over
 //!   containment (one `Under` scope per containment edge whose holder check
@@ -69,6 +71,7 @@ use super::utils::{emittable_iri, validate_iri};
 use crate::perspectives::scope_index::writer::ClassRule;
 use crate::perspectives::scope_index::{MemberKey, Readiness, Scope};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::subject_classes_of::membership_triples;
 
 /// The largest `offset` the index serves. See the module documentation.
 pub(super) const MAX_INDEX_OFFSET: usize = 1000;
@@ -303,11 +306,12 @@ fn indexed_rule(
 
 /// Whether the index can answer queries of `shape` under `rule`: the SPARQL
 /// path orders by the flag triple of `rule` (its timestamp probe), and the
-/// shape's conformance is that flag triple alone. A shape that fails this
-/// always goes to SPARQL, so the store does not index it
+/// type index's rule for the class ([`membership_triples`]) is that flag
+/// triple alone, so the index's members are the type index's members. A shape
+/// that fails this always goes to SPARQL, so the store does not index it
 /// ([`SparqlStore::scope_index_ensure`]).
 pub(crate) fn index_serves(shape: &ModelShape, rule: &ClassRule) -> bool {
-    probe_is_flag(shape, rule) && conformance_is_flag(shape, rule)
+    probe_is_flag(shape, rule) && membership_is_flag(shape, rule)
 }
 
 /// Whether `prop` is the flag property of `rule`.
@@ -331,24 +335,10 @@ fn probe_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
         .is_some_and(|p| is_rule_flag(p, rule))
 }
 
-/// Whether the shape's conformance patterns are the flag triple of `rule`
-/// alone (the same tiers as `sparql_builder::shape_conformance_patterns`):
-/// every required property with a valid predicate is the flag, or there is
-/// none and the first property with an initial value is the flag.
-fn conformance_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
-    let required: Vec<&ShapeProperty> = shape
-        .properties
-        .iter()
-        .filter(|p| p.is_required && validate_iri(&p.predicate).is_ok())
-        .collect();
-    if !required.is_empty() {
-        return required.iter().all(|p| is_rule_flag(p, rule));
-    }
-    shape
-        .properties
-        .iter()
-        .find(|p| p.initial_value.is_some() && validate_iri(&p.predicate).is_ok())
-        .is_some_and(|p| is_rule_flag(p, rule))
+/// Whether the type index's rule for the shape is the flag triple of `rule`
+/// alone: a model query's members are the instances the type index holds.
+fn membership_is_flag(shape: &ModelShape, rule: &ClassRule) -> bool {
+    membership_triples(shape) == [(rule.flag_predicate.clone(), Some(rule.flag_value.clone()))]
 }
 
 /// The scopes whose union is the query's parent scope, or `None` when the

@@ -28,8 +28,7 @@
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
 use super::sparql_builder::{
-    link_status_filter, proof_valid_filter, rebase_into_subquery, shape_conformance_patterns,
-    LinkGuard,
+    class_member, has_marker, link_status_filter, proof_valid_filter, LinkGuard,
 };
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
 use super::utils::{validate_iri, values_or_str_filter};
@@ -106,7 +105,7 @@ pub fn edges(
         if children.predicate == HAS_CHILD || validate_iri(&children.predicate).is_err() {
             continue;
         }
-        if shape_conformance_patterns(view, false, LinkGuard::default()).is_empty() {
+        if !has_marker(view) {
             log::warn!(
                 "Container: class '{class}' holds its children through '{}', but nothing marks \
                  its instances (no required property, flag or initial value); those links are \
@@ -141,21 +140,16 @@ pub(super) fn edge_patterns(
     format!(
         "{holder} {pred} {child} .{}{}",
         guard.join(&format!("?_ce{n}r"), holder, &pred, child),
-        holder_check(edge, n, holder, guard)
+        holder_check(edge, holder, guard)
     )
 }
 
-/// The edge's holder class's conformance on `holder`, its helper variables
-/// namespaced by `n`; empty for an edge any node holds through.
-fn holder_check(edge: &ContainmentEdge, n: usize, holder: &str, guard: LinkGuard) -> String {
+/// The edge's holder class's membership of `holder`; empty for an edge any node holds through.
+fn holder_check(edge: &ContainmentEdge, holder: &str, guard: LinkGuard) -> String {
     let Some(h) = &edge.holder else {
         return String::new();
     };
-    let conformance = shape_conformance_patterns(&h.shape, false, guard);
-    rebase_into_subquery(&conformance, &format!("ce{n}h"), holder)
-        .iter()
-        .map(|p| format!(" {}", p.trim()))
-        .collect()
+    format!(" {}", class_member(&h.shape, guard, holder, false).trim())
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch
@@ -509,12 +503,11 @@ pub async fn fill_container_rows(
     };
     let branches: Vec<String> = edges
         .iter()
-        .enumerate()
-        .map(|(n, edge)| {
+        .map(|edge| {
             format!(
                 "VALUES ?predicate {{ <{}> }} ?source ?predicate ?target .{}",
                 edge.predicate,
-                holder_check(edge, n, "?source", guard)
+                holder_check(edge, "?source", guard)
             )
         })
         .collect();
@@ -523,7 +516,7 @@ pub async fn fill_container_rows(
     // Required patterns before the first OPTIONAL (see `links::attach_links`): after it,
     // oxigraph leaves the joins before the OPTIONALs unkeyed, a cartesian product.
     let sparql = format!(
-        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot WHERE {{
+        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot WHERE {{
     {{ {} }}
     {}
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -534,6 +527,7 @@ pub async fn fill_container_rows(
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/byBot> ?byBot . }}
 }}"#,
@@ -658,6 +652,14 @@ mod tests {
                 }),
             },
         ];
+        // The holder test reads the type index: give the bare store the Block rule.
+        let holders: Vec<&ModelShape> = edges
+            .iter()
+            .filter_map(|e| e.holder.as_ref().map(|h| h.shape.as_ref()))
+            .collect();
+        let resolver = super::super::test_helpers::StaticShapeResolver::new();
+        super::super::test_helpers::ensure_type_rules(&store, &holders, &resolver, false);
+
         for (status, include_unverified) in [(None, None), (Some(LinkStatus::Shared), Some(true))] {
             let mut rows = vec![
                 json!({ "id": "we://s7", LINKS_KEY: { "children": [] } }),
