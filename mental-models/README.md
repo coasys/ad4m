@@ -93,6 +93,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Executor runtime](agents/executor/runtime.md)
       - [Web executor](agents/executor/web/README.md)
         - [Web executor boot](agents/executor/web/boot.md)
+        - [Web executor transport](agents/executor/web/transport.md)
         - [Web executor stubs](agents/executor/web/stubs.md)
     - [Access](agents/access/README.md)
       - [Sessions](agents/access/sessions.md)
