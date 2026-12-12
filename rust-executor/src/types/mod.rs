@@ -19,8 +19,8 @@ pub use domain::{
     ModelInput, NeighbourhoodSignalFilter, NotificationInput, OnlineAgent, PaymentRequestResult,
     PerspectiveEvent, PerspectiveExpression, PerspectiveHandle, PerspectiveInput,
     PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent, PerspectiveRemovedEvent, PerspectiveState,
-    PerspectiveStateFilter, PerspectiveUnsignedInput, PromptOutput, QuerySubscription,
-    QuerySubscriptionUpdate, QuerySubscriptionUpdateEvent, QueryUpdatesLagged, ReadinessStatus,
-    RequestContext, Resource, ResourceInput, RuntimeInfo, SentMessage, TranscriptionTextFilter,
-    UserCreationResult, UserStatistics, VerificationRequestResult,
+    PerspectiveStateFilter, PerspectiveUnsignedInput, PromptOutput, QuerySubscriptionUpdate,
+    QuerySubscriptionUpdateEvent, QueryUpdatesLagged, ReadinessStatus, RequestContext, Resource,
+    ResourceInput, RuntimeInfo, SentMessage, TranscriptionTextFilter, UserCreationResult,
+    UserStatistics, VerificationRequestResult,
 };

@@ -211,7 +211,8 @@ export class PerspectiveClient {
     }
 
     /** Open a live query: a SPARQL query, or a model query over one class or
-     *  several (#1238). Updates arrive through {@link onQueryUpdate}.
+     *  several (#1238). Updates arrive through {@link onQueryUpdate}. The result is
+     *  whole: a large one is read in parts first.
      *  `options.signal` cancels the call, and the executor stops computing the first result. */
     async subscribe(
         uuid: string,
@@ -220,12 +221,30 @@ export class PerspectiveClient {
     ): Promise<Subscribed> {
         const subscriptionId = mintSubscriptionId()
         const wire = subscribeWire(query)
-        return this.#released(uuid, subscriptionId, this.#apiClient.call(
-            'perspective.subscribe', { uuid, subscriptionId, ...wire }, options,
-        ))
+        const open = async (): Promise<Subscribed> => {
+            const reply = await this.#apiClient.call('perspective.subscribe', { uuid, subscriptionId, ...wire }, options)
+            return {
+                subscriptionId: reply.subscriptionId,
+                revision: reply.revision,
+                result: await this.#wholeResult(uuid, reply.subscriptionId, reply.result, reply.next, options),
+            }
+        }
+        return this.#released(uuid, subscriptionId, open())
     }
 
-    /** A subscribe call that failed (timed out, aborted, refused) leaves no live
+    /** `first`, and the parts that follow it from `next` on, as one result. */
+    async #wholeResult(uuid: string, subscriptionId: string, first: any, next: number | undefined, options?: CallOptions): Promise<any> {
+        while (next !== undefined) {
+            const part = await this.#apiClient.call(
+                'perspective.resyncSubscription', { uuid, subscriptionId, offset: next }, options,
+            )
+            for (const item of part.result) first.push(item)
+            next = part.next
+        }
+        return first
+    }
+
+    /** A subscribe that failed (timed out, aborted, refused, a part not read) leaves no live
      *  query on the executor that nobody holds. The client minted its id, so it
      *  disposes it without the reply. A timeout or an abort sends `request.cancel`
      *  first, and the executor handles a cancel before the calls after it: the
@@ -248,7 +267,8 @@ export class PerspectiveClient {
 
     /** The current result and revision of a live query, after a revision gap. */
     async resyncSubscription(uuid: string, subscriptionId: string): Promise<{ revision: number, result: any }> {
-        return this.#apiClient.call('perspective.resyncSubscription', { uuid, subscriptionId })
+        const reply = await this.#apiClient.call('perspective.resyncSubscription', { uuid, subscriptionId })
+        return { revision: reply.revision, result: await this.#wholeResult(uuid, subscriptionId, reply.result, reply.next) }
     }
 
     /** Ends the subscription on the executor. The caller releases its local listener

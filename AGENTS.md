@@ -15,6 +15,7 @@ before you work there.
 | `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
 | `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
 | `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
+| `sparql-reads/` | The quad patterns a SPARQL query reads, and an index that finds the queries a write affects (no ADAM terms) |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |

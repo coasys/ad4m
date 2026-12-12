@@ -636,16 +636,21 @@ them against those two guards.
   `capabilities::permit_capability` is the dev-mode auto-permit.
 - Live queries: `perspective.subscribe { uuid, subscriptionId, model | sparql }` (exactly one of
   `model` and `sparql`, else 400; `model` is `{ className | classNames, query }`) takes the id
-  the client minted (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
-  `{ subscriptionId, result, revision }` with it (revision 0, or later if a write landed while
-  the first result was computed: the subscription is registered first). An id already
-  registered on the perspective, by any connection, is refused with 409 and registers nothing
-  (`SubscriptionIdTaken`). Internal callers mint a uuid. Each `query-subscription-update` carries the change (models: `ids` + `upsert`; queries: `added` /
-  `removed` rows, or the whole `result` when the rows would lose their order; see
-  `perspectives/perspective_instance/subscriptions.rs`) and `revision` (+1 per update). On a gap,
-  `perspective.resyncSubscription { uuid, subscriptionId }` → `{ revision, result }`. When the
-  update topic lags, the socket gets one `{ type: 'query-subscription-update', lagged: true }` and
-  the client resyncs every live query.
+  the client minted (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and replies
+  `{ subscriptionId, revision, result, next? }` with it (revision 0, or later if a write landed while
+  the first result was computed: the subscription is registered first). The same connection
+  subscribing again under the id replaces its query: the reply has no `result`, the difference
+  arrives as an update (possibly before the reply), and a query that fails leaves the old one. An id
+  another connection holds on the perspective is refused with 409 (`SubscriptionIdTaken`). Internal
+  callers mint a uuid. Each `query-subscription-update` carries the change (models: `ids` +
+  `upsert`; rows and graphs: `added` / `removed`, or the whole `result` when rows would lose their
+  order; see `perspectives/perspective_instance/subscriptions/delta.rs`) and `revision` (+1 per
+  update). A large rows or graph result is sent in parts (`PART_ITEMS`, `PART_BYTES`): `next` is the
+  offset to pass to `perspective.resyncSubscription { uuid, subscriptionId, offset }`, which gives
+  the part at the revision of the first. On a gap, the same call without `offset` →
+  `{ revision, result, next? }`. Updates and model results are not split. When the update topic
+  lags, the socket gets one `{ type: 'query-subscription-update', lagged: true }` and the client
+  resyncs every live query.
 - A live query belongs to the RPC connection that opened it (`RequestContext::connection_id`, set
   by `ws_rpc::serve` next to the connection's `Session`): only that socket gets its updates (they
   bypass `events.watch`), and `ws_rpc::serve` ends them when the socket closes, and again as each
@@ -656,7 +661,7 @@ them against those two guards.
   `cancel_token` is a child of `Connection::closed`); every other call still finishes after the
   close. One connection runs at most `MAX_OPENING_LIVE_QUERIES` (8) of these opens at once, and
   the rest wait, cancellably. A subscribe cancelled before its reply unregisters its query again
-  (`open_subscription`), and one whose open completed in the same poll as the cancel disposes it
+  (`UnregisterOnDrop`), and one whose open completed in the same poll as the cancel disposes it
   (`perspectives_ws::subscribed` checks the token). Cancelling cannot stop a SPARQL statement
   that is already running: it stops at the next await, and a SPARQL `subscribe` first
   result has none (#1595). The SDK cancels an `OPENS_METHODS` call that timed out or was

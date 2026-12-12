@@ -4,8 +4,10 @@ pub(crate) mod candidates;
 pub(crate) mod current;
 pub(crate) mod facts;
 pub(crate) mod ordered;
+mod ordered_rewrite;
 mod overlay;
 pub mod private;
+pub(crate) mod reads;
 pub(crate) mod terms;
 pub(crate) mod type_index;
 use crate::identity::resolver::ImportSigners;
@@ -631,14 +633,6 @@ fn target_to_storage_term(target: &str) -> Term {
 /// comparing a written target with one read from the store.
 pub(crate) fn canonical_target(target: &str) -> String {
     storage_term_to_target_string(&target_to_storage_term(target))
-}
-
-/// Whether a link target is stored as an RDF literal (`literal:string:`,
-/// `:number:`, `:boolean:`, `:json:`), not as a node. A link source is always
-/// stored as a node, so a triple whose object is such a literal never links
-/// into a record: it is a value on its source.
-pub(crate) fn stored_as_literal(target: &str) -> bool {
-    matches!(target_to_storage_term(target), Term::Literal(_))
 }
 
 /// Inverse of [`target_to_storage_term`]: render a stored [`Term`] back into
@@ -1807,6 +1801,8 @@ pub struct SparqlStore {
     /// that kept a result can read only what was added since
     /// ([`Self::additions_since`]).
     write_log: Arc<Mutex<WriteLog>>,
+    /// Set on a handle from [`Self::recording`]: the read queries run through it.
+    record: Option<reads::QueryRecord>,
     /// Test-only: every read query's text, in order, shared across clones, so a test can
     /// assert which store queries a pipeline ran (see [`SparqlStore::queries_run`]).
     #[cfg(test)]
@@ -2766,6 +2762,7 @@ impl SparqlStore {
                 .map(|p| p.write_log.clone())
                 .unwrap_or_else(|| Arc::new(Mutex::new(WriteLog::default()))),
             peer,
+            record: None,
             #[cfg(test)]
             query_log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -2997,6 +2994,25 @@ impl SparqlStore {
         SparqlStore {
             viewer: Some(Arc::from(did)),
             ..self.clone()
+        }
+    }
+
+    /// A handle that notes the text of every read query run through it and its views: what a live
+    /// query reads ([`reads::read_set`]).
+    pub(crate) fn recording(&self) -> (SparqlStore, reads::QueryRecord) {
+        let record = reads::QueryRecord::default();
+        let handle = SparqlStore {
+            record: Some(record.clone()),
+            ..self.clone()
+        };
+        (handle, record)
+    }
+
+    /// A handle that reads as `viewer` ([`Self::view_for`]); `None` reads the shared links alone.
+    pub(crate) fn viewed_as(&self, viewer: Option<&str>) -> SparqlStore {
+        match viewer {
+            Some(did) => self.view_for(did),
+            None => self.shared_only(),
         }
     }
 
@@ -4152,32 +4168,6 @@ impl SparqlStore {
         self.query_links(stop, None, None, Some(target), None, None, None)
     }
 
-    /// Whether the link triple `source predicate target` is stored, whoever
-    /// wrote it. One index lookup on the direct triple, without reading the
-    /// link's annotations.
-    pub(crate) fn has_triple(
-        &self,
-        source: &str,
-        predicate: &str,
-        target: &str,
-    ) -> Result<bool, Error> {
-        let target = target_to_storage_term(target);
-        for store in self.read_stores() {
-            for graph in self.read_graphs() {
-                let quad = QuadRef::new(
-                    NamedNodeRef::new_unchecked(source),
-                    NamedNodeRef::new_unchecked(predicate),
-                    target.as_ref(),
-                    graph,
-                );
-                if store.contains(quad)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Whether the store holds `link` (by its reifier) as `Shared`. One index
     /// lookup on the reifier's status, without a query.
     pub(crate) fn holds_shared(&self, link: &LinkExpression) -> Result<bool, Error> {
@@ -4193,61 +4183,6 @@ impl SparqlStore {
             }
         }
         Ok(false)
-    }
-
-    /// `(predicate, other end)` of every link triple with `node` at either
-    /// end, and with `predicate` when one is given, other ends in wire
-    /// spelling. `None` when there are more than `limit`: the caller asked to
-    /// stop there.
-    pub(crate) fn neighbours(
-        &self,
-        node: &str,
-        predicate: Option<&str>,
-        limit: usize,
-    ) -> Result<Option<Vec<(String, String)>>, Error> {
-        let mut out = Vec::new();
-        let as_subject = NamedNodeRef::new_unchecked(node);
-        let predicate = predicate.map(NamedNodeRef::new_unchecked);
-        let as_object = target_to_storage_term(node);
-        for (store, graph) in self
-            .read_stores()
-            .iter()
-            .flat_map(|s| self.read_graphs().into_iter().map(move |g| (s, g)))
-        {
-            for quad in
-                store.quads_for_pattern(Some(as_subject.into()), predicate, None, Some(graph))
-            {
-                let quad = quad?;
-                out.push((
-                    quad.predicate.as_str().to_string(),
-                    storage_term_to_target_string(&quad.object),
-                ));
-                if out.len() > limit {
-                    return Ok(None);
-                }
-            }
-            for quad in
-                store.quads_for_pattern(None, predicate, Some(as_object.as_ref()), Some(graph))
-            {
-                let quad = quad?;
-                let NamedOrBlankNode::NamedNode(source) = &quad.subject else {
-                    continue;
-                };
-                // A reifier's annotations can carry the same literal; they are
-                // not links.
-                if source.as_str().starts_with("link:") {
-                    continue;
-                }
-                out.push((
-                    quad.predicate.as_str().to_string(),
-                    source.as_str().to_string(),
-                ));
-                if out.len() > limit {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(out))
     }
 
     /// Get all links with the given predicate.
@@ -4389,6 +4324,17 @@ impl SparqlStore {
         self.query_internal(stop, query_string, Bindings::Terms)
     }
 
+    /// [`Self::query_terms`] of a `CONSTRUCT` or `DESCRIBE`: the result graph as a set, each
+    /// triple the JSON of its [`terms::SparqlTriple`].
+    pub(crate) fn query_graph(
+        &self,
+        stop: &EvalStop,
+        query_string: &str,
+    ) -> Result<std::collections::BTreeSet<String>, Error> {
+        let rows: Vec<Value> = serde_json::from_str(&self.query_terms(stop, query_string)?)?;
+        Ok(rows.iter().map(Value::to_string).collect())
+    }
+
     /// [`Self::run_query`], timed (see [`timed`]).
     fn query_internal(
         &self,
@@ -4414,6 +4360,9 @@ impl SparqlStore {
             return Err(err);
         }
         validate_readonly_query(query_string)?;
+        if let Some(record) = &self.record {
+            record.note(query_string);
+        }
         #[cfg(test)]
         self.query_log
             .lock()
@@ -4515,6 +4464,16 @@ impl SparqlStore {
                 json: serde_json::to_string(&b)?,
                 rows: 0,
             }),
+            QueryResults::Graph(triples) if matches!(bindings, Bindings::Terms) => {
+                let mut rows = Vec::new();
+                for triple in triples {
+                    rows.push(terms::SparqlTriple::from(&triple?));
+                }
+                Ok(ordered::Rendered {
+                    rows: rows.len(),
+                    json: serde_json::to_string(&rows)?,
+                })
+            }
             QueryResults::Graph(triples) => {
                 let mut rows: Vec<serde_json::Map<String, Value>> = Vec::new();
                 for triple_result in triples {

@@ -12,7 +12,7 @@ use crate::perspectives::flow_instance::refusal::FlowError;
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::perspective_instance::{
-    is_sparql_query, result_json, SubscriptionIdTaken, PROLOG_LIVE_QUERY_UNSUPPORTED,
+    is_sparql_query, Subscribed, SubscriptionIdTaken, PROLOG_LIVE_QUERY_UNSUPPORTED,
 };
 use crate::perspectives::{
     add_perspective, get_perspective,
@@ -755,11 +755,13 @@ async fn discard_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value
 }
 
 /// `perspective.subscribe { uuid, subscriptionId, model | sparql }`: opens a live query,
-/// a model query or a SPARQL query, and replies with its first result.
+/// a model query or a SPARQL query, and replies with its first result (or the first part
+/// of it). With the id of a live query this connection holds, it replaces that query: the
+/// reply has no result, and the difference between the two results comes as an update.
 async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: PerspectiveSubscribeParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let subscription_id = client_subscription_id(body.subscription_id)?;
+    let id = client_subscription_id(body.subscription_id)?;
     let connection_id = connection_id(&ctx)?;
     match (body.model, body.sparql) {
         (Some(model), None) => {
@@ -772,12 +774,12 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     &gate.stop(),
                     classes,
                     model.query,
-                    subscription_id,
+                    id.clone(),
                     connection_id.clone(),
                     subscriber(&ctx),
                 )
                 .await;
-            subscribed(&perspective, &ctx, &connection_id, opened).await
+            subscribed(&perspective, &ctx, &connection_id, id, opened).await
         }
         (None, Some(sparql)) => {
             // Live queries are SPARQL; Prolog live queries were removed.
@@ -790,12 +792,12 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 .subscribe_and_query(
                     &gate.stop(),
                     sparql,
-                    subscription_id,
+                    id.clone(),
                     connection_id.clone(),
                     subscriber(&ctx),
                 )
                 .await;
-            subscribed(&perspective, &ctx, &connection_id, opened).await
+            subscribed(&perspective, &ctx, &connection_id, id, opened).await
         }
         _ => Err(WsRpcError::bad_request(
             "Pass exactly one of 'model' and 'sparql'",
@@ -832,20 +834,26 @@ fn subscriber(ctx: &RequestContext) -> Option<String> {
     ctx.user_did().map(str::to_string)
 }
 
-/// The reply to a call that opened a live query.
+/// The reply to a call that opened a live query, or replaced the one `subscription_id` held.
 ///
-/// A taken id is a 409. A call cancelled while it opened is ended here: the client that
-/// cancelled it disposes the id next, and that dispose may have found nothing yet, so the
-/// subscription would stay with nobody holding it. The cancel reached the executor before
-/// the dispose, so a dispose that ran before the subscription was registered left the call
-/// cancelled by now.
+/// An id another connection holds is a 409. A call cancelled while it opened is ended here:
+/// the client that cancelled it disposes the id next, and that dispose may have found
+/// nothing yet, so the subscription would stay with nobody holding it. The cancel reached
+/// the executor before the dispose, so a dispose that ran before the subscription was
+/// registered left the call cancelled by now. A cancelled replacement ends nothing: the
+/// subscription was the client's before the call.
 async fn subscribed(
     perspective: &PerspectiveInstance,
     ctx: &RequestContext,
     connection_id: &str,
-    opened: Result<(String, u64, String), anyhow::Error>,
+    subscription_id: String,
+    opened: Result<Subscribed, anyhow::Error>,
 ) -> Result<Value, WsRpcError> {
-    let (subscription_id, revision, result) = opened.map_err(|e| {
+    let Subscribed {
+        revision,
+        result,
+        next,
+    } = opened.map_err(|e| {
         if e.downcast_ref::<SubscriptionIdTaken>().is_some() {
             WsRpcError::conflict(e.to_string())
         } else {
@@ -853,42 +861,51 @@ async fn subscribed(
         }
     })?;
     if ctx.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
-        perspective
-            .dispose_query_subscription(&subscription_id, connection_id)
-            .await;
+        if result.is_some() {
+            perspective
+                .dispose_query_subscription(&subscription_id, connection_id)
+                .await;
+        }
         return Err(WsRpcError {
             data: None,
             code: 499,
             message: "Request cancelled by client".to_string(),
         });
     }
-    crate::call_diag::model::results(&result);
+    if let Some(result) = &result {
+        crate::call_diag::model::parsed_results(result);
+    }
     Ok(serde_json::to_value(PerspectiveSubscribed {
         subscription_id,
-        result: result_json(&result),
         revision,
+        result,
+        next,
     })?)
 }
 
-/// `perspective.resyncSubscription { uuid, subscriptionId }` →
-/// `{ revision, result }`: the current state of one of the caller's
+/// `perspective.resyncSubscription { uuid, subscriptionId, offset? }` →
+/// `{ revision, result, next? }`: the current state of one of the caller's
 /// subscriptions. A client that sees a revision gap (an update whose
 /// `revision` is not the previous one + 1) replaces its copy with `result`
-/// and applies the updates after `revision`. 404 unless this connection
-/// opened the subscription.
+/// and applies the updates after `revision`. A large result comes in parts:
+/// `next` is the `offset` that asks for the following one, and every part has
+/// the `revision` of the result it was cut from. The parts are read in order,
+/// each once. 404 unless this connection opened the subscription.
 async fn resync_subscription(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: ResyncSubscriptionRequest = serde_json::from_value(params.clone())
+    let body: PerspectiveResyncParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let connection_id = connection_id(&ctx)?;
     let perspective = guarded_perspective_as(&params, &ctx).await?;
     match perspective
-        .subscription_state(&body.subscription_id, &connection_id)
+        .subscription_state(&body.subscription_id, &connection_id, body.offset)
         .await
+        .map_err(|e| WsRpcError::bad_request(e.to_string()))?
     {
-        Some((revision, result)) => Ok(serde_json::to_value(PerspectiveResynced {
-            revision,
-            result: result_json(&result),
+        Some(state) => Ok(serde_json::to_value(PerspectiveResynced {
+            revision: state.revision,
+            result: state.result.unwrap_or_default(),
+            next: state.next,
         })?),
         None => Err(WsRpcError::not_found(format!(
             "No subscription {} on this perspective",
@@ -2036,7 +2053,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .opens()
     .guard(query());
-    map.method::<PerspectiveSubscriptionParams, PerspectiveResynced>(
+    map.method::<PerspectiveResyncParams, PerspectiveResynced>(
         "perspective.resyncSubscription",
         resync_subscription,
     )
@@ -2330,22 +2347,30 @@ pub struct PerspectiveShapesParams {
     pub names: Option<Vec<String>>,
 }
 
-/// Reply to `perspective.subscribe`:
-/// the first result, as JSON, at its revision (0 unless a change was
-/// published while it was computed).
+/// Reply to `perspective.subscribe`: the first result, as JSON, at its revision
+/// (0 unless a change was published while it was computed). A `SELECT` result is
+/// an array of rows and a `CONSTRUCT` or `DESCRIBE` result an array of triples;
+/// a large one comes in parts, the following ones from
+/// `perspective.resyncSubscription` at `next`. A call that replaced the query of
+/// a subscription has no `result`: the difference comes as an update.
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PerspectiveSubscribed {
     pub subscription_id: String,
-    #[ts(type = "any")]
-    pub result: Value,
     #[ts(type = "number")]
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "any")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub next: Option<u64>,
 }
 
 /// Reply to `perspective.resyncSubscription`: the subscription's current
-/// revision and the result it describes.
+/// revision and the result it describes, or one part of it (see `next` of
+/// [`PerspectiveSubscribed`]).
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -2354,6 +2379,22 @@ pub struct PerspectiveResynced {
     pub revision: u64,
     #[ts(type = "any")]
     pub result: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub next: Option<u64>,
+}
+
+/// `perspective.resyncSubscription`: without `offset`, the current result from
+/// its start.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PerspectiveResyncParams {
+    pub uuid: String,
+    pub subscription_id: String,
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub offset: Option<u64>,
 }
 
 #[derive(Deserialize, TS)]

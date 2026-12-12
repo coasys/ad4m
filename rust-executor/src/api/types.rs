@@ -708,13 +708,6 @@ pub struct DiscardBatchRequest {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct ResyncSubscriptionRequest {
-    pub subscription_id: String,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct DisposeQueryRequest {
     pub subscription_id: String,
 }

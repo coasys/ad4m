@@ -6,12 +6,11 @@
 //! state from the old graph is told to re-check once.
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::Error;
 
-use super::{notification_pool_name, ChangedPredicates, PerspectiveInstance};
+use super::{notification_pool_name, PerspectiveInstance};
 use crate::identity::resolver::{ImportSigners, Resolver};
 use crate::perspectives::sparql_store::{import_file_signers, LinkImportStats};
 use crate::prolog_service::{get_prolog_service, PrologMode, PROLOG_MODE};
@@ -120,13 +119,9 @@ impl PerspectiveInstance {
             }
         }
 
-        // Mark every predicate changed so the next subscription pass
-        // re-checks all live queries against the new graph rather than
-        // matching against a diff that never ran, and queue the
-        // subscription and notification checks.
-        *self.changed_predicates.lock().await = ChangedPredicates::CheckAll;
-        self.trigger_subscription_check
-            .store(true, Ordering::Release);
+        // No diff ran, so every live query runs again, and the notification
+        // check is queued.
+        self.wake_all_subscriptions();
         self.request_notification_check();
 
         pools.map_err(|e| {

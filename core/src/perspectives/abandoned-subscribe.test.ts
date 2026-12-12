@@ -76,7 +76,7 @@ class ExecutorSocket {
             if (executor.live.has(subscriptionId)) {
                 return this.#reply({ id: msg.id, error: { code: 409, message: `Subscription id ${subscriptionId} is already in use on this perspective` } })
             }
-            // `open_subscription` registers before it computes the first result.
+            // The executor registers before it computes the first result.
             executor.live.add(subscriptionId)
             const timer = setTimeout(() => {
                 this.#inflight.delete(msg.id)

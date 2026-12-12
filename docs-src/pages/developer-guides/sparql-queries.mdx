@@ -62,7 +62,23 @@ A `SELECT` gives one object per row, keyed by variable name. Each binding is a t
 
 `type` is `uri`, `bnode`, `literal` or `triple`. A plain string and a literal with a language carry no `datatype`. The `value` of a `triple` is `{ subject, predicate, object }`, each a term. The SDK types a row as `SparqlRow`, and `parseLit`, `parseLitNumber`, `parseLitBoolean` and `parseSparqlCount` read a term.
 
-`ASK` gives `true` or `false`. `CONSTRUCT` and `DESCRIBE` give triples.
+`ASK` gives `true` or `false`. `CONSTRUCT` and `DESCRIBE` give an array of triples, each `{ subject, predicate, object }` of terms (`SparqlTriple` in the SDK).
+
+### Live Queries
+
+`perspective.liveSparql(query)` keeps the result of a query current: the rows of a `SELECT`, or the triples of a `CONSTRUCT` or `DESCRIBE`. The executor runs the query again after a write that matches one of its patterns: a query of one channel does not run for a message in another. A query that can read any write (a variable predicate with no fixed or bound end, a graph variable, `DESCRIBE`, `SERVICE`) runs after every write. Writes within 100 ms are read by one run. A live graph is a set: it has no order and no duplicates.
+
+`CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }` (also inside `GRAPH <ad4m://graph/local>`) is a live copy of the dataset you can read. The executor sends the triples of each write, does not run the query again, and keeps no copy of the result.
+
+```typescript
+const graph = perspective.liveSparql<SparqlTriple[]>(`
+  CONSTRUCT { ?m <app://body> ?body }
+  WHERE { <channel://1> <app://has-message> ?m . ?m <app://body> ?body }
+`)
+graph.subscribe(({ data }) => console.log(data))
+// later
+graph.dispose()
+```
 
 Agents read the same rows through the MCP tool `sparql_query` (see [MCP](/developer-guides/mcp)).
 
@@ -335,7 +351,7 @@ const doneTodos = await Todo.findAll(perspective, {
   - `COUNT(*)` of those links, and `COUNT(DISTINCT ?member)` of a class from the type index (`GRAPH <ad4m://derived/all>`), alone or under one parent;
   - the page and total sub-selects of `perspective.modelQuery()`.
 
-  Other shapes run as written.
+  A shape can be the whole `SELECT`, or a sub-select of a `CONSTRUCT` (also of a live one). The source or the parent can be a variable that a `VALUES` of one row binds. Other shapes run as written.
 - For paginated model data, prefer `perspective.modelQuery()` which combines SPARQL with server-side hydration
 
 ## Security Note

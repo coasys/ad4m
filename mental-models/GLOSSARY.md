@@ -168,7 +168,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Literal expression** (`Literal` in `ad4m-literal`, `literal_encode`, `literal_decode`): A value that its URL holds in full: `literal:string:`, `literal:number:`, `literal:boolean:` or `literal:json:`. Example: "The link's target is the literal expression `literal:string:hello`." [Literal expressions](languages/expressions/literals.md)
 
-**Live query** (`SubscribedQuery`, `perspective.subscribe`, SDK `LiveQuery`): A SPARQL query or model query that the executor runs again after relevant writes. The executor sends each change of the result only to the RPC connection that opened the query. Identifiers and event names keep the word "subscription"; prose says "live query". Example: "The app opens a live query and gets each change of the result." [Live queries](perspectives/querying/live-queries.md)
+**Live query** (`SubscribedQuery`, `perspective.subscribe`, SDK `LiveQuery`): A SPARQL query or model query that the executor runs again after a write that it reads (its **read set**). The executor sends each change of the result only to the RPC connection that opened the query. Identifiers and event names keep the word "subscription"; prose says "live query". Example: "The app opens a live query and gets each change of the result." [Live queries](perspectives/querying/live-queries.md)
 
 **Local AI** (`ai_service/local/`, `ai.localInstall`): The AI service part that installs model servers and models on the device, supervises them as child processes and registers them as managed endpoints. It downloads only when the operator asks. Example: "Local AI installs llama-server and registers it as a managed endpoint." [AI service](agents/executor/services/ai.md)
 

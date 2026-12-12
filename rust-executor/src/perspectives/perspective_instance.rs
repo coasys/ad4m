@@ -40,7 +40,6 @@ use ad4m_literal::Literal;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
 use chrono::DateTime;
-use futures::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,7 +47,7 @@ use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tokio::join;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -74,58 +73,9 @@ fn link_audience(
     }
 }
 
-/// Tracks which predicates have changed since the last subscription check.
-#[derive(Debug, Clone)]
-enum ChangedPredicates {
-    /// No changes recorded yet (initial state)
-    NoneRecorded,
-    /// A predicate-less diff was seen — must check ALL subscriptions
-    CheckAll,
-    /// Only these links changed
-    Specific(subscription_triggers::Writes),
-}
-
-impl ChangedPredicates {
-    /// Fold in the writes of one diff: `None` is a diff with a predicate-less link.
-    fn record(&mut self, writes: Option<subscription_triggers::Writes>) {
-        // If already CheckAll, it's sticky — nothing to do
-        if matches!(self, ChangedPredicates::CheckAll) {
-            return;
-        }
-        let Some(writes) = writes else {
-            *self = ChangedPredicates::CheckAll;
-            return;
-        };
-        match self {
-            ChangedPredicates::NoneRecorded => *self = ChangedPredicates::Specific(writes),
-            ChangedPredicates::Specific(existing) => existing.extend(writes),
-            ChangedPredicates::CheckAll => {}
-        }
-    }
-
-    /// What a subscription of one agent has to react to: the shared writes and the agent's own
-    /// private writes. Another agent's private writes are not in `private`.
-    fn seen_by(&self, private: Option<&ChangedPredicates>) -> ChangedPredicates {
-        match (self, private) {
-            (shared, None) => shared.clone(),
-            (ChangedPredicates::CheckAll, _) | (_, Some(ChangedPredicates::CheckAll)) => {
-                ChangedPredicates::CheckAll
-            }
-            (ChangedPredicates::NoneRecorded, Some(private)) => private.clone(),
-            (shared, Some(ChangedPredicates::NoneRecorded)) => shared.clone(),
-            (ChangedPredicates::Specific(shared), Some(ChangedPredicates::Specific(private))) => {
-                let mut merged = shared.clone();
-                merged.extend(private.clone());
-                ChangedPredicates::Specific(merged)
-            }
-        }
-    }
-}
 use uuid;
 use uuid::Uuid;
 
-// Live query subscriptions, split out per the planned
-// `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
 pub(crate) use abstract_classes::Staged;
@@ -138,10 +88,12 @@ pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
 #[cfg(test)]
 pub(crate) use runner::hold_all_but;
+// Live query subscriptions, split out per the planned
+// `perspective_instance/` layout (see perspectives/AGENTS.md).
 mod subscriptions;
-pub(crate) use subscriptions::{result_json, SubscriptionIdTaken};
-// Which writes re-run a model subscription (#1237).
-mod subscription_triggers;
+#[cfg(test)]
+pub(crate) use subscriptions::Update;
+pub(crate) use subscriptions::{Subscribed, SubscriptionIdTaken};
 // Registering this executor's owners with the link language.
 mod local_agents;
 mod persisted_handle;
@@ -223,7 +175,6 @@ pub(crate) static MAX_COMMIT_BYTES: usize = 3_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
-static QUERY_SUBSCRIPTION_CHECK_INTERVAL: u64 = 200; // 200ms
 /// How long `model_query` will poll a shared perspective for a
 /// class's SHACL to arrive over p-diff-sync before erroring — see
 /// `PerspectiveInstance::get_shape_or_wait`. Deliberately shorter
@@ -560,56 +511,6 @@ pub struct Parameter {
     value: serde_json::Value,
 }
 
-#[derive(Clone)]
-struct SubscribedQuery {
-    query: String,
-    last_result: String,
-    /// Predicate IRIs extracted from the SPARQL query at registration time.
-    /// If empty, the subscription is always re-checked (safe fallback for variable predicates).
-    predicates: HashSet<String>,
-    /// When set, this subscription was registered via `model_subscribe_and_query`.
-    /// On trigger, the model query runs again instead of raw SPARQL.
-    model_query_params: Option<ModelSubscriptionParams>,
-    /// Number of updates sent so far; 0 = the subscribe reply. Each update
-    /// carries the change from the previous result (see
-    /// `perspective_instance/subscriptions.rs`).
-    revision: u64,
-    /// The RPC connection (`RequestContext::connection_id`) that opened it.
-    /// Only that connection receives its updates, and the subscription ends
-    /// when that socket closes.
-    connection: String,
-    /// The agent that subscribed: a managed agent's DID, or `None` for the
-    /// main agent. Its updates go to that agent's sessions only, and only while
-    /// it owns the perspective (`send_delta_update`).
-    subscriber: Option<String>,
-    /// The agent whose view of the perspective the query runs on: the shared links and the
-    /// agent's own `Local` links. `None` reads the shared links alone.
-    viewer: Option<String>,
-}
-
-impl SubscribedQuery {
-    /// A SPARQL subscription of `subscriber` for `connection`, before its
-    /// first result.
-    fn new(
-        query: String,
-        connection: String,
-        subscriber: Option<String>,
-        viewer: Option<String>,
-    ) -> Self {
-        let predicates = extract_predicates_from_sparql(&query);
-        SubscribedQuery {
-            query,
-            last_result: String::new(),
-            predicates,
-            model_query_params: None,
-            revision: 0,
-            connection,
-            subscriber,
-            viewer,
-        }
-    }
-}
-
 /// A batch with its creation timestamp, for timeout-based cleanup.
 struct TimestampedBatch {
     diff: PerspectiveDiff,
@@ -638,74 +539,13 @@ pub struct PerspectiveMemoryStats {
     pub quad_count: usize,
 }
 
-/// Parameters for a model query subscription. Stored alongside the trigger SPARQL
-/// so that `check_subscribed_queries` can re-execute the model query in Rust.
-/// Shape is resolved from the perspective's cache at each re-evaluation —
-/// no JSON metadata is held here.
-#[derive(Clone)]
-struct ModelSubscriptionParams {
-    classes: super::model_query::QueryClasses,
-    /// When `classes` is an abstract class (#1435): the shapes generation its
-    /// classes were resolved at, or `abstract_classes::UNRESOLVED`. See
-    /// `refresh_abstract_subscriptions`.
-    abstract_read: Option<u64>,
-    query: Arc<super::model_query::ModelQueryInput>,
-    /// Which writes re-run it; holds the nodes of `last_result`.
-    trigger: subscription_triggers::ModelTrigger,
-}
-
-/// Extract predicate IRIs from a SPARQL query by finding triple patterns.
-/// Returns an empty set if no fixed predicates are found (e.g. `?s ?p ?o`),
-/// which means the subscription should always be re-checked.
-///
-/// Also returns an empty set if a `GRAPH` pattern uses a variable predicate
-/// (e.g. `GRAPH ?g { ?source ?predicate ?target }`). Such patterns match links
-/// with ANY predicate, so we cannot narrow the subscription to a fixed set.
-/// Compiled regexes for SPARQL predicate extraction — compiled once, reused on every call.
-static RE_GRAPH_VAR_PRED: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r"GRAPH\s+\?\w+\s*\{[^}]*(?:\?\w+|<[^>]+>)\s+(\?\w+)\s+(?:\?\w+|<[^>]+>)[^}]*\}",
-    )
-    .unwrap()
-});
-static RE_VAR_PRED: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?:\?\w+|<[^>]+>)\s+\?\w+\s+(?:\?\w+|<[^>]+>)\s*\.").unwrap()
-});
-static RE_IRI_PRED: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?:\?\w+|<[^>]+>)\s+(<[^>]+>)\s+(?:\?\w+|<[^>]+>)").unwrap()
-});
-
-fn extract_predicates_from_sparql(query: &str) -> HashSet<String> {
-    // Detect variable predicate inside GRAPH patterns:
-    // GRAPH ?var { ... ?var1 ?varPred ?var2 ... }
-    // This is the pattern our model queries use for fetching all links.
-    if RE_GRAPH_VAR_PRED.is_match(query) {
-        return HashSet::new();
-    }
-
-    // Detect variable predicate in regular triple patterns (e.g. ?source ?predicate ?target)
-    // When a query uses a variable predicate, it can match any predicate,
-    // so we must always re-check.
-    if RE_VAR_PRED.is_match(query) {
-        return HashSet::new();
-    }
-
-    let mut predicates = HashSet::new();
-    // Match triple patterns: (var|uri) <uri> (var|uri)
-    // The middle <uri> is the predicate
-    for cap in RE_IRI_PRED.captures_iter(query) {
-        let pred = cap[1].trim_matches(|c| c == '<' || c == '>');
-        predicates.insert(pred.to_string());
-    }
-    predicates
-}
-
 /// One wake per background loop that waits on an event; see `PerspectiveInstance::wakes`.
 #[derive(Default)]
 struct LoopWakes {
     link_language: Notify,
     sync: Notify,
     notification: Notify,
+    subscriptions: Notify,
 }
 
 impl LoopWakes {
@@ -713,6 +553,7 @@ impl LoopWakes {
         self.link_language.notify_one();
         self.sync.notify_one();
         self.notification.notify_one();
+        self.subscriptions.notify_one();
     }
 }
 
@@ -768,17 +609,11 @@ pub struct PerspectiveInstance {
     /// Wakes the background loops that wait on state changes instead of a
     /// timer: `ensure_link_language` when the handle's link language changes
     /// (a publish sets `neighbourhood`), `nh_sync_loop` once it attaches,
-    /// `notification_check_loop` when links change. Each stores one permit,
-    /// so a wake that lands while its loop is busy is not lost. Teardown
-    /// wakes all three.
+    /// `notification_check_loop` when links change, `subscribed_queries_loop`
+    /// when a write wakes a live query. Each stores one permit, so a wake that
+    /// lands while its loop is busy is not lost. Teardown wakes them all.
     wakes: Arc<LoopWakes>,
     trigger_notification_check: Arc<AtomicBool>,
-    trigger_subscription_check: Arc<AtomicBool>,
-    /// Predicates of links changed since last subscription check.
-    changed_predicates: Arc<Mutex<ChangedPredicates>>,
-    /// The same for the `Local` links of each agent, by DID. A `Local` write wakes the
-    /// subscriptions of its author only.
-    changed_private: Arc<Mutex<HashMap<String, ChangedPredicates>>>,
     /// Where the next re-check of `cantCheck` links continues (the reifier of the last link
     /// of the previous page); `None` starts from the first.
     recheck_cursor: Arc<Mutex<Option<String>>>,
@@ -788,7 +623,8 @@ pub struct PerspectiveInstance {
     /// queued, so a diff that fails after a slow language call is queued ahead
     /// of every diff committed after it.
     commit_order: Arc<Mutex<()>>,
-    subscribed_queries: Arc<Mutex<HashMap<String, SubscribedQuery>>>,
+    /// The live queries and what each one reads (`subscriptions`).
+    subscriptions: Arc<std::sync::Mutex<subscriptions::registry::Registry>>,
     /// Model query runs in flight, shared by identical calls (see `runner.rs`).
     runs: runner::Runs,
     batch_store: Arc<RwLock<HashMap<String, TimestampedBatch>>>,
@@ -971,14 +807,11 @@ impl PerspectiveInstance {
             language_broadcasts: Arc::new(std::sync::Mutex::new(Default::default())),
             wakes: Arc::new(LoopWakes::default()),
             trigger_notification_check: Arc::new(AtomicBool::new(false)),
-            trigger_subscription_check: Arc::new(AtomicBool::new(false)),
-            changed_predicates: Arc::new(Mutex::new(ChangedPredicates::NoneRecorded)),
-            changed_private: Arc::new(Mutex::new(HashMap::new())),
             recheck_cursor: Arc::new(Mutex::new(None)),
             commit_debounce_timer: Arc::new(Mutex::new(None)),
             immediate_commits_remaining: Arc::new(Mutex::new(IMMEDIATE_COMMITS_COUNT)),
             commit_order: Arc::new(Mutex::new(())),
-            subscribed_queries: Arc::new(Mutex::new(HashMap::new())),
+            subscriptions: Default::default(),
             runs: runner::Runs::default(),
             batch_store: Arc::new(RwLock::new(HashMap::new())),
             last_successful_fallback_sync: Arc::new(Mutex::new(None)),
@@ -1283,15 +1116,7 @@ impl PerspectiveInstance {
 
     /// Return diagnostic stats for this perspective's memory-relevant data structures.
     pub async fn memory_diagnostics(&self) -> PerspectiveMemoryStats {
-        let (subscriptions, sub_result_bytes) = {
-            let subs = self.subscribed_queries.lock().await;
-            let count = subs.len();
-            let bytes: usize = subs
-                .values()
-                .map(|q| q.last_result.len() + q.query.len())
-                .sum();
-            (count, bytes)
-        };
+        let (subscriptions, sub_result_bytes) = self.subscription_footprint();
         let (batches, batch_links) = {
             let bs = self.batch_store.read().await;
             let count = bs.len();
@@ -1318,15 +1143,7 @@ impl PerspectiveInstance {
     /// Synchronous version of memory_diagnostics for use from sync contexts
     /// (e.g. when holding the sync PERSPECTIVES RwLock).
     pub fn memory_diagnostics_sync(&self) -> PerspectiveMemoryStats {
-        let (subscriptions, sub_result_bytes) = {
-            let subs = self.subscribed_queries.blocking_lock();
-            let count = subs.len();
-            let bytes: usize = subs
-                .values()
-                .map(|q| q.last_result.len() + q.query.len())
-                .sum();
-            (count, bytes)
-        };
+        let (subscriptions, sub_result_bytes) = self.subscription_footprint();
         let (batches, batch_links) = {
             let bs = self.batch_store.blocking_read();
             let count = bs.len();
@@ -3002,10 +2819,7 @@ impl PerspectiveInstance {
     /// This perspective as the agent `viewer` sees it; `None` reads the shared links alone.
     pub(crate) fn viewed_as(&self, viewer: Option<&str>) -> PerspectiveInstance {
         let mut view = self.clone();
-        view.sparql_store = Arc::new(match viewer {
-            Some(did) => self.sparql_store.view_for(did),
-            None => self.sparql_store.shared_only(),
-        });
+        view.sparql_store = Arc::new(self.sparql_store.viewed_as(viewer));
         view
     }
 
@@ -4681,59 +4495,26 @@ impl PerspectiveInstance {
         Ok(rewritten)
     }
 
-    /// Record the links of a diff into `changed_predicates`. A link without a
-    /// predicate makes it `CheckAll` (check everything).
-    async fn record_changed_predicates(&self, diff: &DecoratedPerspectiveDiff) {
-        // A `Local` link is seen only by the subscriptions of the agent that stores it, so its
-        // write is recorded under that agent; every other link wakes every subscription.
-        let is_local = |l: &&DecoratedLinkExpression| l.status == Some(LinkStatus::Local);
-        let links = || diff.additions.iter().chain(diff.removals.iter());
-        let shared = links().filter(|l| !is_local(l)).collect::<Vec<_>>();
-        if !shared.is_empty() || links().next().is_none() {
-            let writes = subscription_triggers::writes_of(shared);
-            self.changed_predicates.lock().await.record(writes);
-        }
-        let mut owned: BTreeMap<String, Vec<&DecoratedLinkExpression>> = BTreeMap::new();
-        for link in links().filter(is_local) {
-            let owner = self.sparql_store.local_owner(&link.author);
-            owned.entry(owner).or_default().push(link);
-        }
-        if owned.is_empty() {
-            return;
-        }
-        let mut private = self.changed_private.lock().await;
-        for (owner, links) in owned {
-            private
-                .entry(owner)
-                .or_insert(ChangedPredicates::NoneRecorded)
-                .record(subscription_triggers::writes_of(links));
-        }
-    }
-
-    /// Record a write for the subscription and notification checks: queue a
-    /// notification check, note the diff's predicates and flag the subscription
-    /// check, then signal `completion_sender`. In Pooled Prolog mode it also
-    /// brings the engine's facts up to date first.
+    /// Record a write the store has committed: wake the live queries that read
+    /// it, queue a notification check, then signal `completion_sender`. In
+    /// Pooled Prolog mode it brings the engine's facts up to date before the
+    /// notification check.
     fn record_write(
         &self,
         diff: DecoratedPerspectiveDiff,
         completion_sender: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
+        self.wake_subscriptions(&diff);
         let self_clone = self.clone();
 
         crate::rt::spawn(async move {
-            // In Disabled, Simple, or SdnaOnly mode, just trigger subscription checks
+            // In Disabled, Simple, or SdnaOnly mode, just trigger the notification check
             // (Pooled mode prolog updates don't apply - run_query_all only works in Pooled mode)
             if PROLOG_MODE == PrologMode::Disabled
                 || PROLOG_MODE == PrologMode::Simple
                 || PROLOG_MODE == PrologMode::SdnaOnly
             {
-                // Trigger notification and subscription checks
                 self_clone.request_notification_check();
-                self_clone.record_changed_predicates(&diff).await;
-                self_clone
-                    .trigger_subscription_check
-                    .store(true, Ordering::Release);
 
                 // NOTE: pubsub_publish_diff is NOT called here.
                 // The synchronous caller (add_link_expression / link_mutations /
@@ -4742,8 +4523,7 @@ impl PerspectiveInstance {
                 // Republishing here delivered every link event TWICE to every
                 // WS subscriber (confirmed 2.0× delivery ratio in wind-tunnel
                 // S9) which doubled broadcast cost and was a UI/subscription
-                // re-evaluation footgun. Subscription re-evaluation is already
-                // gated by `trigger_subscription_check` + changed_predicates.
+                // re-evaluation footgun.
 
                 if let Some(sender) = completion_sender {
                     let _ = sender.send(());
@@ -4856,18 +4636,12 @@ impl PerspectiveInstance {
             };
 
             if did_update {
-                self_clone.record_changed_predicates(&diff).await;
-
                 // NOTE: pubsub_publish_diff is NOT called here (Pooled mode).
                 // Same reason as the Disabled/Simple/SdnaOnly branch above —
                 // the synchronous caller already published this diff once.
-                // Subscription re-evaluation runs from the trigger flags below.
 
-                // Trigger notification and subscription checks after prolog facts are updated
+                // Check notifications after the prolog facts are updated
                 self_clone.request_notification_check();
-                self_clone
-                    .trigger_subscription_check
-                    .store(true, Ordering::Release);
             }
 
             //log::info!("🔧 PROLOG UPDATE: Total prolog update task took {:?}", spawn_start.elapsed());
@@ -6566,463 +6340,6 @@ impl PerspectiveInstance {
             .join(", ");
 
         Ok(format!("{{ {} }}", stringified))
-    }
-
-    /// Subscribe to a SPARQL query under `subscription_id` (the client's) for
-    /// the RPC connection `connection_id`, as `subscriber` (a managed agent's
-    /// DID, `None` for the main agent). Returns the subscription id and the
-    /// revision and result the reply carries (see `open_subscription`, which
-    /// refuses an id already in use); every change after that is published as
-    /// a delta update (`send_delta_update`). Each call makes a new
-    /// subscription, so every subscriber counts revisions from 0. A query that
-    /// is not SPARQL fails with [`PROLOG_LIVE_QUERY_UNSUPPORTED`].
-    pub async fn subscribe_and_query(
-        &self,
-        stop: &EvalStop,
-        query: String,
-        subscription_id: String,
-        connection_id: String,
-        subscriber: Option<String>,
-    ) -> Result<(String, u64, String), AnyError> {
-        if !is_sparql_query(&query) {
-            return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
-        }
-        let subscribed_query = SubscribedQuery::new(
-            query.clone(),
-            connection_id,
-            subscriber,
-            self.viewer().map(str::to_string),
-        );
-        let first_result = async { self.sparql_query_stopped(stop, &query) };
-        self.open_subscription(subscription_id, subscribed_query, first_result)
-            .await
-    }
-
-    /// Subscribe to model query changes. Builds trigger SPARQL from the model shape,
-    /// registers a subscription, and runs the initial model query — all in one call.
-    /// When link changes match the trigger predicates, the model query is
-    /// re-run in Rust and the change is pushed to the client as a delta
-    /// update. Each call makes a new subscription under `subscription_id`, the
-    /// client's (see `open_subscription`).
-    ///
-    /// `classes` is one class or a union (#1238). A union is one subscription:
-    /// it re-runs when a diff touches the trigger set of any class it names.
-    pub async fn model_subscribe_and_query(
-        &self,
-        stop: &EvalStop,
-        classes: super::model_query::QueryClasses,
-        query: super::model_query::ModelQueryInput,
-        subscription_id: String,
-        connection_id: String,
-        subscriber: Option<String>,
-    ) -> Result<(String, u64, String), AnyError> {
-        // An abstract class (#1435) is watched through the classes it reads
-        // now; `refresh_abstract_subscriptions` resolves it again when the
-        // installed shapes change. The generation is read first, so a change
-        // that lands while resolving is seen.
-        let generation = self.shapes_generation();
-        let targets = self.trigger_targets(&classes, &query);
-        // No result yet: `open_subscription` points the trigger at the
-        // nodes of the first result when it stores it.
-        let trigger = self.build_model_trigger_for(&targets, &query, "");
-        let abstract_read = Self::abstract_read(&targets, generation);
-        let query = Arc::new(query);
-
-        let subscribed_query = SubscribedQuery {
-            // Model subscriptions re-run through `trigger`, never through
-            // this text or a predicate set; the JSON is kept so the memory
-            // estimate still sees the query.
-            query: serde_json::to_string(query.as_ref())?,
-            last_result: String::new(),
-            predicates: HashSet::new(),
-            model_query_params: Some(ModelSubscriptionParams {
-                classes: classes.clone(),
-                abstract_read,
-                query: query.clone(),
-                trigger,
-            }),
-            revision: 0,
-            connection: connection_id,
-            subscriber,
-            viewer: self.viewer().map(str::to_string),
-        };
-        let first_result = self.run_model_query(stop, &classes, &query, MODEL_QUERY_SHAPE_WAIT);
-        self.open_subscription(subscription_id, subscribed_query, first_result)
-            .await
-    }
-
-    /// Re-run the subscriptions that `changed_predicates` (links of the shared store) touch.
-    async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
-        self.check_subscribed_queries_with(changed_predicates, HashMap::new())
-            .await;
-    }
-
-    /// [`Self::check_subscribed_queries`] with the writes to each agent's private store too:
-    /// a subscription re-runs on the shared writes and on the private writes of its own agent.
-    async fn check_subscribed_queries_with(
-        &self,
-        shared_changes: ChangedPredicates,
-        private_changes: HashMap<String, ChangedPredicates>,
-    ) {
-        // First, so the queries collected below carry the new class lists.
-        let reresolved = self.refresh_abstract_subscriptions().await;
-
-        // SPARQL subscriptions' re-checks, run on the re-check slots here, and
-        // the model subscriptions', whose runs take a slot themselves.
-        let mut query_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
-        let mut model_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
-
-        // Collect only the minimal data needed: ID, query string, predicates,
-        // and model_query_params (if this is a model subscription).
-        // DON'T clone the potentially huge last_result string
-        let queries = {
-            let queries = self.subscribed_queries.lock().await;
-            queries
-                .iter()
-                .map(|(id, query)| {
-                    (
-                        id.clone(),
-                        query.query.clone(),
-                        query.predicates.clone(),
-                        query.model_query_params.clone(),
-                        query.viewer.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-
-        // Store reads the model triggers make, shared by the subscriptions of one view.
-        let views: HashMap<Option<String>, crate::perspectives::sparql_store::SparqlStore> =
-            queries
-                .iter()
-                .map(|q| q.4.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .map(|viewer| {
-                    let store = match &viewer {
-                        Some(did) => self.sparql_store.view_for(did),
-                        None => self.sparql_store.shared_only(),
-                    };
-                    (viewer, store)
-                })
-                .collect();
-        let mut trigger_lookups: HashMap<Option<String>, subscription_triggers::StoreLookups> =
-            views
-                .iter()
-                .map(|(viewer, store)| {
-                    (
-                        viewer.clone(),
-                        subscription_triggers::StoreLookups::new(store),
-                    )
-                })
-                .collect();
-        // The subscriptions to re-run, grouped by what they evaluate: their ids,
-        // the query, the model parameters and the viewer whose dataset it reads.
-        type Group = (
-            Vec<String>,
-            String,
-            Option<ModelSubscriptionParams>,
-            Option<String>,
-        );
-        let mut groups: Vec<Group> = Vec::new();
-        let mut evaluations: HashMap<String, usize> = HashMap::new();
-
-        // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params, viewer) in queries {
-            // The writes this subscription's agent sees: the shared ones and its own private ones.
-            let changed_predicates =
-                shared_changes.seen_by(viewer.as_ref().and_then(|v| private_changes.get(v)));
-            if reresolved.contains(&id) {
-                // A subscription over an abstract class resolved again this
-                // pass: what it reads moved, so it runs whatever was written.
-            }
-            // Model subscriptions match each written link against their
-            // trigger (see `subscription_triggers`), not the predicate alone.
-            else if let (Some(params), ChangedPredicates::Specific(ref writes)) =
-                (&model_params, &changed_predicates)
-            {
-                if !params.trigger.matches(
-                    writes,
-                    trigger_lookups
-                        .get_mut(&viewer)
-                        .expect("a lookup per viewer"),
-                ) {
-                    log::debug!(
-                        "⏭️ Skipping model subscription {} — no write matches it",
-                        id
-                    );
-                    continue;
-                }
-            }
-            // Skip subscription if its predicates don't overlap with changed predicates
-            // sub_predicates empty => always check (variable predicate in query)
-            // ChangedPredicates::CheckAll => always check (couldn't determine changed predicates)
-            // ChangedPredicates::NoneRecorded => should not happen here, but skip if it does
-            else if !sub_predicates.is_empty() {
-                if let ChangedPredicates::Specific(ref writes) = changed_predicates {
-                    let changed = &writes.predicates;
-                    if sub_predicates.is_disjoint(changed) {
-                        log::debug!(
-                            "⏭️ Skipping subscription {} — predicates {:?} disjoint from changed {:?}",
-                            id, sub_predicates, changed
-                        );
-                        continue; // No overlap — skip this subscription
-                    }
-                } else if matches!(changed_predicates, ChangedPredicates::NoneRecorded) {
-                    continue;
-                }
-            } else if matches!(changed_predicates, ChangedPredicates::NoneRecorded) {
-                continue;
-            }
-
-            #[cfg(test)]
-            subscription_triggers::reruns::note(&id);
-
-            // Identical queries on one view give identical results, whoever subscribed, so
-            // each one runs once and its result goes to every subscription
-            // holding it. A client that retried a slow subscribe and left the
-            // earlier ones behind then costs one evaluation, not one per retry.
-            let key = format!(
-                "{}\u{0}{}",
-                viewer.as_deref().unwrap_or(""),
-                subscriptions::evaluation_key(&query_string, model_params.as_ref())
-            );
-            match evaluations.get(&key) {
-                Some(&i) => groups[i].0.push(id),
-                None => {
-                    evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params, viewer));
-                }
-            }
-        }
-
-        for (ids, query_string, model_params, viewer) in groups {
-            // Each future returns Option<(ids, new_result)> instead of locking individually.
-            // This avoids a lock convoy where N futures all contend on subscribed_queries.
-            let self_clone = self.viewed_as(viewer.as_deref());
-            if let Some(params) = model_params {
-                // Model subscriptions run through the runner, which puts the
-                // run on a blocking slot itself and shares it with identical
-                // runs in flight. With no shape wait: every subscription on
-                // the perspective is re-checked in the one pass below, so a
-                // wait here for one subscription's unsynced class would hold
-                // back every other subscription's update. A class still
-                // missing fails this pass at once and is retried on the next
-                // one. The run has its own deadline: one slow subscription is
-                // skipped for this pass, it does not kill the subscription or
-                // hold back the others.
-                model_futures.push(Box::pin(async move {
-                    match self_clone
-                        .run_model_query(
-                            &EvalStop::none(),
-                            &params.classes,
-                            &params.query,
-                            Duration::ZERO,
-                        )
-                        .await
-                    {
-                        Ok(result) => Some((ids, result)),
-                        Err(e) => {
-                            // A deadline or cancel is expected under load and
-                            // retried next pass; anything else is a warning.
-                            if crate::perspectives::sparql_store::is_stop_error(&e) {
-                                log::debug!(
-                                    "🔗 🧠 model-based subscription query stopped (subscriptions {:?}): {}",
-                                    ids,
-                                    e
-                                );
-                            } else {
-                                log::warn!(
-                                    "⚠️ 🔗 🧠 model-based subscription query failed (subscriptions {:?}): {}",
-                                    ids,
-                                    e
-                                );
-                            }
-                            None
-                        }
-                    }
-                }));
-                continue;
-            }
-            // A re-check runs under its own deadline gate: one slow
-            // subscription's eval stops there and is skipped for this
-            // pass. The gate drops with the future, so an eval still
-            // stopping is still ended.
-            query_futures.push(Box::pin(async move {
-                #[cfg(test)]
-                subscriptions::evaluations::note(&self_clone.uuid);
-                let gate = crate::perspectives::sparql_store::EvalGate::request(
-                    crate::perspectives::sparql_store::query_deadline(),
-                    None,
-                );
-                match self_clone.sparql_query_stopped(&gate.stop(), &query_string) {
-                    Ok(result) => Some((ids, result)),
-                    Err(e) => {
-                        if crate::perspectives::sparql_store::is_stop_error(&e) {
-                            log::debug!(
-                                "🔗 🔎 SPARQL subscription query stopped (subscriptions {:?}): {}",
-                                ids,
-                                e
-                            );
-                        } else {
-                            log::warn!(
-                                "⚠️ 🔗 🔎 SPARQL subscription query failed (subscriptions {:?}): {}",
-                                ids,
-                                e
-                            );
-                        }
-                        None
-                    }
-                }
-            }));
-        }
-
-        // Run the re-checks off the async workers, a bounded number at once
-        // across the executor (the store reads are blocking). No lock is
-        // held meanwhile. Each subscription runs at most once per pass and
-        // passes run one after another, so the results compared below are
-        // the newest.
-        // Every re-check of the pass, the model ones run by the runner too.
-        self.metrics.subscription_rechecks.fetch_add(
-            (query_futures.len() + model_futures.len()) as u64,
-            Ordering::Relaxed,
-        );
-        let (results, model_results) = future::join(
-            subscriptions::run_rechecks(query_futures, &subscriptions::RECHECK_SLOTS),
-            future::join_all(model_futures),
-        )
-        .await;
-        let results = results.into_iter().chain(model_results);
-
-        // Single lock acquisition to compare and update all results
-        let mut delta_updates = Vec::new();
-        {
-            let mut queries = self.subscribed_queries.lock().await;
-            let results = results
-                .into_iter()
-                .flatten()
-                .flat_map(|(ids, result)| ids.into_iter().map(move |id| (id, result.clone())));
-            for (id, result_string) in results {
-                if let Some(stored_query) = queries.get_mut(&id) {
-                    if result_string != stored_query.last_result {
-                        log::debug!(
-                            "📤 🔗 subscription {} result changed (old_len={}, new_len={})",
-                            id,
-                            stored_query.last_result.len(),
-                            result_string.len()
-                        );
-                        stored_query.revision += 1;
-                        // Watch the nodes of the new result (#1237).
-                        if let Some(params) = stored_query.model_query_params.as_mut() {
-                            params.trigger = params.trigger.with_result(&result_string);
-                        }
-                        let old =
-                            std::mem::replace(&mut stored_query.last_result, result_string.clone());
-                        let delta = subscriptions::result_delta(
-                            &old,
-                            &result_string,
-                            stored_query.model_query_params.is_some(),
-                        );
-                        delta_updates.push((
-                            id,
-                            stored_query.connection.clone(),
-                            stored_query.subscriber.clone(),
-                            stored_query.revision,
-                            delta,
-                        ));
-                    } else {
-                        log::trace!(
-                            "📭 🔗 subscription {} result unchanged (len={})",
-                            id,
-                            result_string.len()
-                        );
-                    }
-                }
-            }
-        }
-
-        // Send updates outside the lock
-        for (id, connection, subscriber, revision, delta) in delta_updates {
-            self.send_delta_update(id, connection, subscriber, revision, delta)
-                .await;
-        }
-    }
-
-    async fn subscribed_queries_loop(&self) {
-        // Live queries are SPARQL or model queries: the loop runs whatever
-        // the Prolog mode, since none of them use a Prolog engine.
-
-        let mut log_counter = 0;
-        const LOG_INTERVAL: u32 = 300; // Log every ~60 seconds (300 * 200ms)
-
-        // Debounce window for batching rapid link changes into a single
-        // subscription dispatch. A single Ad4mModel.save() can produce
-        // multiple link inserts (one per property/flag); without a wide
-        // enough window the dispatch can fire on a partial-state read
-        // — e.g. seeing the `name` link but not yet the `status` link a
-        // status="active" filter relies on — and the subsequent re-fetch
-        // reflects only part of the just-saved model. Back-to-back saves
-        // amplify this into a missed-update race that surfaces as a stuck
-        // `lastCall.args[0].results.length` in paginate-subscribe tests.
-        // 250ms is still imperceptible to UI consumers and absorbs both
-        // the multi-link-per-save and the rapid-saves-in-a-row cases.
-        const BATCH_WINDOW_MS: u64 = 250;
-
-        while !self.is_teardown.load(Ordering::Acquire) {
-            // Check trigger without holding lock during the operation
-            let should_check = self.trigger_subscription_check.load(Ordering::Acquire);
-
-            if should_check {
-                // Batch debounce: wait a short window for more changes to accumulate
-                sleep(Duration::from_millis(BATCH_WINDOW_MS)).await;
-
-                // Atomically reset trigger AFTER the sleep, so we catch any
-                // triggers that arrived during the debounce window.
-                self.trigger_subscription_check
-                    .swap(false, Ordering::AcqRel);
-                let changed_preds = std::mem::replace(
-                    &mut *self.changed_predicates.lock().await,
-                    ChangedPredicates::NoneRecorded,
-                );
-
-                let changed_private = std::mem::take(&mut *self.changed_private.lock().await);
-
-                log::debug!(
-                    "🔔 🔗 subscription check triggered for perspective {} with changed_preds: {:?}",
-                    self.uuid,
-                    changed_preds
-                );
-                self.check_subscribed_queries_with(changed_preds, changed_private)
-                    .await;
-            }
-
-            // Periodic subscription logging
-            log_counter += 1;
-            if log_counter >= LOG_INTERVAL {
-                log_counter = 0;
-                let queries = self.subscribed_queries.lock().await;
-
-                if !queries.is_empty() {
-                    // Heartbeat only — every ~60s per perspective. Kept at
-                    // debug to avoid steady-state noise; a subscription
-                    // register/dispose event is emitted at info instead.
-                    log::debug!(
-                        "📊 🔗 subscriptions [{}]: {} active",
-                        self.uuid,
-                        queries.len()
-                    );
-                    // Ids only: a model subscription's query is its JSON, whose `where`
-                    // values may be private.
-                    for id in queries.keys() {
-                        log::debug!("   - 🔗 [{}]", id);
-                    }
-                }
-            }
-
-            sleep(Duration::from_millis(QUERY_SUBSCRIPTION_CHECK_INTERVAL)).await;
-        }
     }
 
     async fn fallback_sync_loop(&self) {
@@ -9576,53 +8893,6 @@ mod tests {
         map.forget(&own.scid());
     }
 
-    /// A `Local` link that another key signed wakes the subscriptions of the agent that stores
-    /// it: that agent's view is the one that changed.
-    #[tokio::test]
-    async fn a_local_link_signed_elsewhere_wakes_the_storing_agents_subscriptions() {
-        let mut perspective = setup().await;
-        let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
-        let signer = crate::agent::signatures::TestSigner::generate();
-        let signed = signer.sign(
-            Link {
-                source: "ad4m://self".into(),
-                predicate: Some("ad4m://note".into()),
-                target: "literal://string:signed-elsewhere".into(),
-            }
-            .normalize(),
-        );
-        let link = LinkExpression {
-            author: signed.author,
-            timestamp: signed.timestamp,
-            data: signed.data,
-            proof: signed.proof,
-            status: Some(LinkStatus::Local),
-        };
-        perspective
-            .add_link_expression(link, LinkStatus::Local, None)
-            .await
-            .unwrap();
-        // The write is recorded on a spawned task, which raises the flag after it.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !perspective
-                .trigger_subscription_check
-                .load(Ordering::Acquire)
-            {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the write is recorded");
-        let woken: Vec<String> = perspective
-            .changed_private
-            .lock()
-            .await
-            .keys()
-            .cloned()
-            .collect();
-        assert_eq!(woken, vec![main]);
-    }
-
     /// A write for no caller (a rebuild, a migration, a file import) files a `Local` link under
     /// its signer when that is an agent of this executor, and under the main agent otherwise.
     #[tokio::test]
@@ -11094,16 +10364,14 @@ mod tests {
         }}"#,
             predicate = watched.data.predicate.clone().unwrap()
         );
-        let (id, _, first) = perspective
-            .subscribe_and_query(
-                &EvalStop::none(),
-                query,
-                uuid::Uuid::new_v4().to_string(),
-                "c".into(),
-                None,
-            )
+        let id = uuid::Uuid::new_v4().to_string();
+        let first = perspective
+            .subscribe_and_query(&EvalStop::none(), query, id.clone(), "c".into(), None)
             .await
-            .unwrap();
+            .unwrap()
+            .result
+            .expect("first result")
+            .to_string();
         let target = watched.data.target.clone();
         assert!(!first.contains(target.as_str()), "not counted yet: {first}");
 
@@ -11117,32 +10385,13 @@ mod tests {
             5
         );
 
-        // The subscription loop runs the check when woken; run it here too, so the test
-        // does not wait on its debounce.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if perspective
-                .trigger_subscription_check
-                .swap(false, Ordering::SeqCst)
-            {
-                let changed = std::mem::replace(
-                    &mut *perspective.changed_predicates.lock().await,
-                    ChangedPredicates::NoneRecorded,
-                );
-                perspective.check_subscribed_queries(changed).await;
-            }
-            if perspective.subscribed_queries.lock().await[&id]
-                .last_result
-                .contains(target.as_str())
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the subscription never saw the link turn valid"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Run what the re-check woke here, so the test does not wait on the debounce.
+        perspective.check_subscribed_queries().await;
+        let (_, seen) = perspective.held_result(&id).expect("subscribed");
+        assert!(
+            seen.to_string().contains(target.as_str()),
+            "the subscription never saw the link turn valid: {seen}"
+        );
         crate::identity::cache::global_key_map().forget(&log.scid());
     }
 
@@ -12085,175 +11334,6 @@ mod tests {
     //     assert!(links_after.len() > 0);
     // }
 
-    // ============================================================================
-    // DOCUMENTATION EXAMPLES TESTS
-    // These tests verify query examples against the SPARQL backend
-    // ============================================================================
-
-    // ============================================================================
-    // PREDICATE EXTRACTION TESTS
-    // ============================================================================
-
-    #[test]
-    fn test_extract_predicates_from_sparql() {
-        let predicates = extract_predicates_from_sparql(
-            "SELECT ?s ?t WHERE { GRAPH ?g { ?s <flux://has_message> ?t } }",
-        );
-        assert!(predicates.contains("flux://has_message"));
-        assert_eq!(predicates.len(), 1);
-    }
-
-    #[test]
-    fn test_extract_predicates_variable_predicate() {
-        // ?s ?p ?o — no fixed predicate, should return empty (always match)
-        let predicates = extract_predicates_from_sparql("SELECT ?s ?p ?o WHERE { ?s ?p ?o }");
-        assert!(predicates.is_empty());
-    }
-
-    #[test]
-    fn test_extract_predicates_multiple() {
-        let predicates = extract_predicates_from_sparql(
-            "SELECT ?s ?o1 ?o2 WHERE { ?s <flux://has_message> ?o1 . ?s <flux://has_reaction> ?o2 }"
-        );
-        assert!(predicates.contains("flux://has_message"));
-        assert!(predicates.contains("flux://has_reaction"));
-        assert_eq!(predicates.len(), 2);
-    }
-
-    #[test]
-    fn test_extract_predicates_uri_subject() {
-        let predicates = extract_predicates_from_sparql(
-            "SELECT ?o WHERE { <did:key:abc> <flux://has_name> ?o }",
-        );
-        assert!(predicates.contains("flux://has_name"));
-        assert_eq!(predicates.len(), 1);
-    }
-
-    #[test]
-    fn test_predicate_filtering_skips_unrelated() {
-        // Subscription with specific predicates should be skipped when
-        // changed predicates don't overlap
-        let sub_predicates: HashSet<String> = ["flux://has_message".to_string()].into();
-        let changed: HashSet<String> = ["flux://has_reaction".to_string()].into();
-        assert!(sub_predicates.is_disjoint(&changed));
-    }
-
-    #[test]
-    fn test_predicate_filtering_matches_related() {
-        let sub_predicates: HashSet<String> = ["flux://has_message".to_string()].into();
-        let changed: HashSet<String> = [
-            "flux://has_message".to_string(),
-            "flux://has_reaction".to_string(),
-        ]
-        .into();
-        assert!(!sub_predicates.is_disjoint(&changed));
-    }
-
-    #[test]
-    fn test_predicate_filtering_empty_sub_always_matches() {
-        // Empty sub predicates (variable predicate query) should always match
-        let sub_predicates: HashSet<String> = HashSet::new();
-        let _changed: HashSet<String> = ["flux://has_reaction".to_string()].into();
-        // Empty set is disjoint with everything, but our code checks !sub_predicates.is_empty() first
-        assert!(sub_predicates.is_empty()); // so this subscription would NOT be skipped
-    }
-
-    #[test]
-    fn test_changed_predicates_enum_check_all_is_sticky() {
-        let mut state = ChangedPredicates::NoneRecorded;
-
-        // NoneRecorded + specific → Specific
-        state = match state {
-            ChangedPredicates::NoneRecorded => {
-                let mut writes = subscription_triggers::Writes::new();
-                writes.record("s", "p1", "t");
-                ChangedPredicates::Specific(writes)
-            }
-            other => other,
-        };
-        assert!(matches!(state, ChangedPredicates::Specific(_)));
-
-        // Specific + more specific → Specific (union)
-        if let ChangedPredicates::Specific(ref mut writes) = state {
-            writes.record("s", "p2", "t");
-        }
-        if let ChangedPredicates::Specific(ref writes) = state {
-            assert!(writes.predicates.contains("p1"));
-            assert!(writes.predicates.contains("p2"));
-        }
-
-        // Specific + predicate-less → CheckAll
-        state = ChangedPredicates::CheckAll;
-        assert!(matches!(state, ChangedPredicates::CheckAll));
-
-        // CheckAll + anything → CheckAll (sticky)
-        state = match state {
-            ChangedPredicates::CheckAll => ChangedPredicates::CheckAll,
-            other => other,
-        };
-        assert!(matches!(state, ChangedPredicates::CheckAll));
-    }
-
-    #[test]
-    fn test_changed_predicates_none_recorded_to_check_all() {
-        // NoneRecorded + no predicates → CheckAll
-        let state = ChangedPredicates::NoneRecorded;
-        let has_predicate_less = true;
-        let result = if has_predicate_less {
-            ChangedPredicates::CheckAll
-        } else {
-            state
-        };
-        assert!(matches!(result, ChangedPredicates::CheckAll));
-    }
-
-    #[test]
-    fn test_extract_predicates_mixed_fixed_and_variable() {
-        // A real model SPARQL query has fixed predicates in join patterns
-        // (conformance checks) AND a variable predicate in the main triple
-        // pattern. Because the variable predicate matches ANY predicate,
-        // the subscription must always be re-checked → empty set.
-        let query = r#"
-            SELECT ?source ?predicate ?target ?author ?timestamp WHERE {
-                ?source <test://post_type> <test://post> .
-                ?source <test://has_title> ?cfTarget_title .
-                GRAPH ?linkGraph { ?source ?predicate ?target . }
-                FILTER(isIRI(?source) && isIRI(?predicate))
-                ?linkGraph <ad4m://ontology/author> ?author .
-                ?linkGraph <ad4m://ontology/timestamp> ?timestamp .
-            }
-        "#;
-        let predicates = extract_predicates_from_sparql(query);
-        assert!(
-            predicates.is_empty(),
-            "Query with variable ?predicate should return empty set, got: {:?}",
-            predicates
-        );
-    }
-
-    #[test]
-    fn test_extract_predicates_reifier_pattern_variable_predicate() {
-        // RDF 1.2 reifier-based queries use `?source ?predicate ?target .`
-        // outside of GRAPH patterns. The variable predicate must still be
-        // detected so subscriptions always re-check.
-        let query = r#"
-            SELECT ?source ?predicate ?target ?author ?timestamp WHERE {
-                ?source <test://post_type> <test://post> .
-                ?source ?predicate ?target .
-                ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
-                FILTER(isIRI(?source) && isIRI(?predicate))
-                ?_reifier <ad4m://ontology/author> ?author .
-                ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-            }
-        "#;
-        let predicates = extract_predicates_from_sparql(query);
-        assert!(
-            predicates.is_empty(),
-            "Reifier query with variable ?predicate should return empty set, got: {:?}",
-            predicates
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Shape cache: lazy load from SHACL, invalidation on re-write,
     // and explicit error for unknown classes.
@@ -12574,22 +11654,24 @@ mod tests {
             .store(true, Ordering::SeqCst);
 
         // No board has tasks yet, so hydration does not need `Task`.
-        let (board_sub, _, _) = perspective
+        let board_sub = uuid::Uuid::new_v4().to_string();
+        perspective
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 "Board".into(),
                 NESTED_INCLUDE_QUERY.clone(),
-                uuid::Uuid::new_v4().to_string(),
+                board_sub.clone(),
                 "c".into(),
                 None,
             )
             .await
             .expect("subscribe to Board");
-        let (other_sub, _, _) = perspective
+        let other_sub = uuid::Uuid::new_v4().to_string();
+        perspective
             .subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 "SELECT ?s ?o WHERE { ?s <ns://title> ?o . }".into(),
-                uuid::Uuid::new_v4().to_string(),
+                other_sub.clone(),
                 "c".into(),
                 None,
             )
@@ -12608,25 +11690,27 @@ mod tests {
         );
 
         let started = Instant::now();
-        perspective
-            .check_subscribed_queries(ChangedPredicates::CheckAll)
-            .await;
+        // The triples go straight into the store, which wakes nothing.
+        perspective.check_all_subscribed_queries().await;
         let elapsed = started.elapsed();
 
         assert!(
             elapsed < Duration::from_secs(5),
             "the pass waited {elapsed:?} for Task's shape (budget {MODEL_QUERY_SHAPE_WAIT:?})"
         );
-        let queries = perspective.subscribed_queries.lock().await;
+        let held = |id: &str| {
+            let (_, result) = perspective.held_result(id).expect("subscribed");
+            result.to_string()
+        };
         assert!(
-            queries[&other_sub].last_result.contains("ns://thing/1"),
+            held(&other_sub).contains("ns://thing/1"),
             "the other subscription is updated in the same pass, got: {}",
-            queries[&other_sub].last_result
+            held(&other_sub)
         );
         assert!(
-            !queries[&board_sub].last_result.contains("ad4m://task1"),
+            !held(&board_sub).contains("ad4m://task1"),
             "the Board subscription skips this pass, got: {}",
-            queries[&board_sub].last_result
+            held(&board_sub)
         );
     }
 

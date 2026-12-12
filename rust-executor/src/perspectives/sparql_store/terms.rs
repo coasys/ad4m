@@ -1,11 +1,11 @@
-//! The terms of a `SELECT` row, as a caller of SPARQL reads them.
+//! The terms of a `SELECT` row and of a result graph, as a caller of SPARQL reads them.
 //!
 //! A binding keeps what kind of term it is, and a literal keeps its datatype and language,
 //! in the encoding of the SPARQL 1.1 Query Results JSON Format.
 
 use super::facts;
 use oxigraph::model::vocab::{rdf, xsd};
-use oxigraph::model::{NamedOrBlankNode, Term};
+use oxigraph::model::{NamedOrBlankNode, Term, Triple};
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -35,7 +35,7 @@ pub enum SparqlTerm {
     },
 }
 
-/// The value of a triple term.
+/// The value of a triple term, and one triple of a result graph.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct SparqlTriple {
@@ -63,19 +63,23 @@ impl From<&Term> for SparqlTerm {
                     language: l.language().map(str::to_string),
                 }
             }
-            Term::Triple(t) => {
-                let subject = match &t.subject {
-                    NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
-                    NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
-                };
-                SparqlTerm::Triple {
-                    value: Box::new(SparqlTriple {
-                        subject: SparqlTerm::from(&subject),
-                        predicate: SparqlTerm::from(&Term::NamedNode(t.predicate.clone())),
-                        object: SparqlTerm::from(&t.object),
-                    }),
-                }
-            }
+            Term::Triple(t) => SparqlTerm::Triple {
+                value: Box::new(SparqlTriple::from(&**t)),
+            },
+        }
+    }
+}
+
+impl From<&Triple> for SparqlTriple {
+    fn from(triple: &Triple) -> Self {
+        let subject = match &triple.subject {
+            NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
+            NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
+        };
+        SparqlTriple {
+            subject: SparqlTerm::from(&subject),
+            predicate: SparqlTerm::from(&Term::NamedNode(triple.predicate.clone())),
+            object: SparqlTerm::from(&triple.object),
         }
     }
 }

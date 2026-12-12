@@ -13,11 +13,10 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use tokio::sync::broadcast;
 
 use crate::batch::Batch;
 use crate::instances::{mutate, MutateOp, ParentRef};
-use crate::subscription::{mint_subscription_id, LiveQuery, Subscribed};
+use crate::query_subscription::QuerySubscription;
 use crate::ws_rpc::WsRpcClient;
 
 /// One class (`class_name` on the wire) or a union query over several
@@ -312,109 +311,10 @@ impl Model {
     /// resync/re-open), like TS `Model.live`. A result equal to the last one
     /// is not yielded again.
     pub async fn subscribe(&self, query: &ModelQuery) -> Result<ModelSubscription> {
-        let ws = self.ws.clone();
-        let uuid = self.uuid.clone();
-        let classes = self.classes.clone();
-        let wire = query.to_wire();
-
-        let open: crate::subscription::OpenFn = {
-            let ws = ws.clone();
-            let uuid = uuid.clone();
-            let classes = classes.clone();
-            let wire = wire.clone();
-            Arc::new(move || {
-                let ws = ws.clone();
-                let uuid = uuid.clone();
-                let classes = classes.clone();
-                let wire = wire.clone();
-                Box::pin(async move {
-                    let subscription_id = mint_subscription_id();
-                    let mut params = Map::new();
-                    params.insert("uuid".into(), Value::from(uuid.clone()));
-                    params.insert("model".into(), classes.live_params(wire));
-                    params.insert(
-                        "subscriptionId".into(),
-                        Value::from(subscription_id.clone()),
-                    );
-                    // The call runs detached: `perspective.subscribe` opens a
-                    // server-side resource, so a caller that cancels
-                    // `subscribe`/`start` while the call is on the wire must
-                    // not strand it — the detached half owns the minted id
-                    // and releases the subscription when its reply has no
-                    // taker (R4).
-                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                    tokio::spawn(async move {
-                        match ws
-                            .call::<Value>("perspective.subscribe", Value::Object(params))
-                            .await
-                        {
-                            Ok(v) => {
-                                let subscribed = Subscribed {
-                                    subscription_id: v
-                                        .get("subscriptionId")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(&subscription_id)
-                                        .to_string(),
-                                    result: v.get("result").cloned().unwrap_or(Value::Null),
-                                    revision: v
-                                        .get("revision")
-                                        .and_then(Value::as_u64)
-                                        .unwrap_or(0),
-                                };
-                                let sent = done_tx.send(Ok(subscribed));
-                                #[cfg(test)]
-                                ws.test_park("open:reply-queued").await;
-                                if sent.is_err() {
-                                    // Open cancelled mid-call — nobody will
-                                    // hold the subscription we just made.
-                                    let _ = crate::subscription::dispose_query(
-                                        &ws,
-                                        &uuid,
-                                        &subscription_id,
-                                    )
-                                    .await;
-                                }
-                            }
-                            Err(e) => {
-                                // A failed subscribe leaves no live query
-                                // nobody holds — dispose the minted id (TS
-                                // `#released`).
-                                let _ = crate::subscription::dispose_query(
-                                    &ws,
-                                    &uuid,
-                                    &subscription_id,
-                                )
-                                .await;
-                                let _ = done_tx.send(Err(e));
-                            }
-                        }
-                    });
-                    done_rx
-                        .await
-                        .map_err(|_| anyhow!("perspective.subscribe lost its caller"))?
-                })
-            })
-        };
-
-        let live = LiveQuery::new(ws, &uuid, open);
-        // Attach the receiver before `start`: updates drained out of the
-        // open's buffer emit on `results()` as start resolves, and a
-        // broadcast send reaches only receivers that already exist (F4).
-        let rx = live.results();
-        let initial = match live.start().await {
-            Ok(v) => v,
-            Err(e) => {
-                // A failed open must not leave the installed watch, the
-                // listener and the reconnect registration running (F5).
-                live.dispose().await;
-                return Err(e);
-            }
-        };
+        let query = ("model", self.classes.live_params(query.to_wire()));
         Ok(ModelSubscription {
-            live,
-            rx,
-            initial: Some(initial.clone()),
-            last_fingerprint: Some(fingerprint_result(&initial)),
+            query: QuerySubscription::open(self.ws.clone(), &self.uuid, query).await?,
+            last_fingerprint: None,
         })
     }
 
@@ -636,9 +536,7 @@ fn fingerprint_result(raw: &Value) -> String {
 /// `ids`/`upsert` deltas applied to the last result, resyncs and re-opens
 /// arriving as their full result. Ends when disposed.
 pub struct ModelSubscription {
-    live: LiveQuery,
-    rx: broadcast::Receiver<Value>,
-    initial: Option<Value>,
+    query: QuerySubscription,
     last_fingerprint: Option<String>,
 }
 
@@ -647,38 +545,30 @@ impl ModelSubscription {
     /// `None` when the subscription ended (disposed or the socket closed for
     /// good).
     pub async fn next(&mut self) -> Option<ModelResult> {
-        if let Some(initial) = self.initial.take() {
-            return Some(parse_model_result(&initial));
-        }
         loop {
-            match self.rx.recv().await {
-                Ok(raw) => {
-                    let fp = fingerprint_result(&raw);
-                    if Some(&fp) == self.last_fingerprint.as_ref() {
-                        continue;
-                    }
-                    self.last_fingerprint = Some(fp);
-                    return Some(parse_model_result(&raw));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+            let raw = self.query.next().await?;
+            let fp = fingerprint_result(&raw);
+            if Some(&fp) == self.last_fingerprint.as_ref() {
+                continue;
             }
+            self.last_fingerprint = Some(fp);
+            return Some(parse_model_result(&raw));
         }
     }
 
     /// The current subscription id on the executor, if opened.
     pub async fn id(&self) -> Option<String> {
-        self.live.id().await
+        self.query.id().await
     }
 
     /// Whether a re-open failed and the query is waiting to retry it.
     pub async fn reopening(&self) -> bool {
-        self.live.reopening().await
+        self.query.live.reopening().await
     }
 
     /// End the subscription on the executor and stop the stream.
     pub async fn dispose(&self) {
-        self.live.dispose().await;
+        self.query.dispose().await;
     }
 }
 
@@ -1810,8 +1700,8 @@ mod tests {
 
         // Cancel mid-open: the caller's future dies with the call in flight.
         subscribe.abort();
-        fake.reply(&sub, json!({"result": {"instances": []}, "revision": 0}))
-            .await;
+        let reply = json!({ "subscriptionId": minted, "result": {"instances": []}, "revision": 0 });
+        fake.reply(&sub, reply).await;
 
         // The detached open must release what it created; the dropped
         // query's own teardown removes the watch meanwhile — either order.
@@ -1860,8 +1750,8 @@ mod tests {
         };
         assert_eq!(sub["type"], "perspective.subscribe");
         let minted = sub["params"]["subscriptionId"].clone();
-        fake.reply(&sub, json!({"result": {"instances": []}, "revision": 0}))
-            .await;
+        let reply = json!({ "subscriptionId": minted, "result": {"instances": []}, "revision": 0 });
+        fake.reply(&sub, reply).await;
 
         tokio::time::timeout(Duration::from_secs(2), async {
             if poll_caller {

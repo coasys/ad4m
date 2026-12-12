@@ -17,6 +17,7 @@ use crate::api::tests::support::{admin_ctx, registered_perspective};
 use crate::api::ws_handler::{build_handler_map, HandlerMap};
 use crate::api::ws_rpc::{serve, Connection};
 use crate::events::{Audience, Event, Topic};
+use crate::perspectives::perspective_instance::Update;
 use crate::pubsub::get_global_pubsub;
 use crate::types::RequestContext;
 
@@ -227,15 +228,9 @@ async fn closing_the_socket_ends_its_subscriptions_only() {
 
     a.close().await;
     let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
-    assert!(perspective
-        .subscription_state(&sub_a, &a.connection_id)
-        .await
-        .is_none());
+    assert!(!is_open(&perspective, &sub_a, &a.connection_id).await);
     assert!(
-        perspective
-            .subscription_state(&sub_b, &b.connection_id)
-            .await
-            .is_some(),
+        is_open(&perspective, &sub_b, &b.connection_id).await,
         "the other connection keeps its subscription"
     );
 }
@@ -281,24 +276,30 @@ async fn a_subscribe_cancelled_then_disposed_leaves_nothing() {
         }
         let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
         assert!(
-            perspective
-                .subscription_state(&sub, &socket.connection_id)
-                .await
-                .is_none(),
+            !is_open(&perspective, &sub, &socket.connection_id).await,
             "round {round}: the subscription stayed"
         );
     }
+}
+
+/// Whether `connection` has `subscription` open on `perspective`.
+async fn is_open(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    subscription: &str,
+    connection: &str,
+) -> bool {
+    perspective
+        .subscription_state(subscription, connection, None)
+        .await
+        .expect("the first part")
+        .is_some()
 }
 
 /// Poll until `subscription` of `connection` is gone, for up to 2 s.
 async fn ended(perspective: &str, subscription: &str, connection: &str) -> bool {
     let perspective = crate::perspectives::get_perspective(perspective).unwrap();
     for _ in 0..40 {
-        if perspective
-            .subscription_state(subscription, connection)
-            .await
-            .is_none()
-        {
+        if !is_open(&perspective, subscription, connection).await {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -334,12 +335,13 @@ async fn a_closed_socket_ends_its_subscriptions_without_waiting_for_calls() {
                 let (l, slot, uuid) = (l.clone(), slot.clone(), uuid.clone());
                 async move {
                     l.notified().await;
-                    let (id, _, _) = crate::perspectives::get_perspective(&uuid)
+                    let id = uuid::Uuid::new_v4().to_string();
+                    crate::perspectives::get_perspective(&uuid)
                         .unwrap()
                         .subscribe_and_query(
                             &crate::perspectives::sparql_store::EvalStop::none(),
                             QUERY.into(),
-                            uuid::Uuid::new_v4().to_string(),
+                            id.clone(),
                             ctx.connection_id.clone().unwrap(),
                             None,
                         )
@@ -394,13 +396,12 @@ async fn query_updates_reach_only_their_connection() {
     let delta =
         serde_json::Map::from_iter([("added".into(), json!([])), ("removed".into(), json!([]))]);
     perspective
-        .send_delta_update(
+        .send_delta_update(Update::for_test(
             sub.clone(),
             a.connection_id.clone(),
             Some(DID.into()),
-            1,
             delta,
-        )
+        ))
         .await;
 
     let got = a.next_of(|m| m["subscriptionId"] == sub).await;
@@ -468,7 +469,12 @@ async fn query_updates_of_an_owned_perspective_reach_only_its_owner() {
         let subscriber = Some(subscriber.to_string());
         async move {
             perspective
-                .send_delta_update(sub.clone(), connection, subscriber, 1, Default::default())
+                .send_delta_update(Update::for_test(
+                    sub.clone(),
+                    connection,
+                    subscriber,
+                    Default::default(),
+                ))
                 .await;
             sub
         }
@@ -512,13 +518,12 @@ async fn query_updates_of_a_co_owned_perspective_reach_only_the_subscriber() {
         let sub = uuid::Uuid::new_v4().to_string();
         for connection in [&receiver.connection_id, &other.connection_id] {
             perspective
-                .send_delta_update(
+                .send_delta_update(Update::for_test(
                     sub.clone(),
                     connection.clone(),
                     Some(subscriber.into()),
-                    1,
                     Default::default(),
-                )
+                ))
                 .await;
         }
         let got = receiver.next_of(|m| m["subscriptionId"] == sub).await;

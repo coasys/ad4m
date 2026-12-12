@@ -1,4 +1,4 @@
-import { Ad4mClient, Ad4mModel, HasMany, Link, LinkQuery, Literal, MentionMessage, Mentioning, Model, PerspectiveProxy, PerspectiveState, Property, TextContent, WakerSubscriptionManager } from "@coasys/ad4m";
+import { Ad4mClient, Ad4mModel, HasMany, Link, LinkQuery, Literal, MentionMessage, Mentioning, Model, PerspectiveProxy, PerspectiveState, Property, SparqlTriple, TextContent, WakerSubscriptionManager } from "@coasys/ad4m";
 import { TestContext } from './test-context'
 import { expect } from "chai";
 import * as sinon from "sinon";
@@ -386,6 +386,54 @@ export default function perspectiveTests(testContext: TestContext) {
 
                     await p.remove(link)
                     await pollUntil(() => rows().length === 0, { label: 'live query row removed with the link' })
+                } finally {
+                    live.dispose()
+                    await ad4mClient.perspective.remove(p.uuid)
+                }
+            })
+
+            it('a live graph holds a result of more than one part and follows each write', async () => {
+                const ad4mClient: Ad4mClient = testContext.ad4mClient!
+                const p = await ad4mClient.perspective.add("live graph")
+                // More triples than the 5,000 one part of a result holds.
+                const links = Array.from({ length: 5100 }, (_, i) =>
+                    new Link({ source: `test://graph-${i}`, predicate: 'test://graph-predicate', target: 'test://graph-target' }))
+                await p.addLinks(links)
+                const live = p.liveSparql<SparqlTriple[]>('CONSTRUCT { ?s <test://graph-predicate> ?o } WHERE { ?s <test://graph-predicate> ?o }')
+                const subjects = () => new Set((live.getSnapshot().data ?? []).map(t => (t.subject as { value: string }).value))
+                try {
+                    expect((await live.first).length).to.equal(5100)
+                    expect(subjects().size).to.equal(5100)
+
+                    const link = await p.add(new Link({ source: 'test://graph-new', predicate: 'test://graph-predicate', target: 'test://graph-target' }))
+                    await pollUntil(() => subjects().has('test://graph-new'), { label: 'live graph triple for the added link' })
+                    expect(subjects().size).to.equal(5101)
+
+                    await p.remove(link)
+                    await pollUntil(() => !subjects().has('test://graph-new'), { label: 'live graph triple removed with the link' })
+                    expect(subjects().size).to.equal(5100)
+                } finally {
+                    live.dispose()
+                    await ad4mClient.perspective.remove(p.uuid)
+                }
+            })
+
+            it('a live copy of the dataset follows each write', async () => {
+                const ad4mClient: Ad4mClient = testContext.ad4mClient!
+                const p = await ad4mClient.perspective.add("live dataset copy")
+                const copy = 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
+                const live = p.liveSparql<SparqlTriple[]>(copy)
+                // The triple of the link and the facts about it all name its source.
+                const naming = () => (live.getSnapshot().data ?? []).filter(t => JSON.stringify(t).includes('test://copy-source')).length
+                try {
+                    await live.first
+                    const link = await p.add(new Link({ source: 'test://copy-source', predicate: 'test://copy-predicate', target: 'test://copy-target' }))
+                    await pollUntil(() => naming() > 0, { label: 'dataset copy holds the added link' })
+                    expect(live.getSnapshot().data).to.have.deep.members(await p.querySparql<SparqlTriple[]>(copy))
+
+                    await p.remove(link)
+                    await pollUntil(() => naming() === 0, { label: 'dataset copy dropped the removed link' })
+                    expect(live.getSnapshot().data).to.have.deep.members(await p.querySparql<SparqlTriple[]>(copy))
                 } finally {
                     live.dispose()
                     await ad4mClient.perspective.remove(p.uuid)

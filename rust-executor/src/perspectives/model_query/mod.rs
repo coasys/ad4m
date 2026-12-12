@@ -118,12 +118,11 @@ pub(crate) mod utils;
 pub(super) mod vectors_tests;
 
 pub use construct::{construct_roots, read_roots};
-pub(crate) use getter_query::conformance_predicates;
 /// The per-value condition evaluator, shared with the flow engine so a
 /// `fromRole` rule's `author` condition means the same thing whether it is
 /// applied to a grant row here or to a revocation tombstone there.
 pub(crate) use late::matches_condition;
-pub(crate) use links::{links_rows, links_trigger_predicates};
+pub(crate) use links::links_rows;
 pub use read::read_model;
 pub(crate) use shape::{existence_predicates, load_shape_from_store, MissingShape};
 pub use types::{

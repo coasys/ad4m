@@ -24,6 +24,20 @@ describe('applyUpdate', () => {
             .toThrow('unknown instance x');
     });
 
+    it('applies the update of a dataset copy as a set, dropping the triples of removed subjects', () => {
+        const iri = (value: string) => ({ type: 'uri', value });
+        const triple = (s: string, o: string) => ({ subject: iri(s), predicate: iri('p'), object: iri(o) });
+        const held = [triple('link:1', 'old'), triple('a', 'x'), triple('b', 'y'), triple('c', 'z')];
+        const next = applyUpdate(held, {
+            subscriptionId: 's', revision: 1,
+            removedSubjects: [iri('link:1')],
+            removed: [triple('b', 'y')],
+            // `a x` is held already: another link asserts it again.
+            added: [triple('a', 'x'), triple('link:1', 'new')],
+        });
+        expect(next).toEqual([triple('c', 'z'), triple('a', 'x'), triple('link:1', 'new')]);
+    });
+
     it('replaces a result that could not be diffed', () => {
         expect(applyUpdate(true, { subscriptionId: 's', revision: 1, result: false })).toBe(false);
     });

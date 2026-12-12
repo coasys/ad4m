@@ -214,35 +214,6 @@ pub fn has_child_only() -> ContainmentEdges {
     Arc::new(vec![ContainmentEdge::has_child()])
 }
 
-/// Every predicate a containment read follows, and the predicates the holder
-/// classes are recognised by: a node that becomes a holder turns its existing
-/// links into containment, so those writes change the read too.
-pub fn watched_predicates(edges: &[ContainmentEdge]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for edge in edges {
-        out.push(edge.predicate.clone());
-        if let Some(h) = &edge.holder {
-            out.extend(h.recognised_by());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-impl Holder {
-    /// The predicates the holder check reads: its class's required
-    /// properties, flags and initial values.
-    pub fn recognised_by(&self) -> impl Iterator<Item = String> + '_ {
-        self.shape
-            .properties
-            .iter()
-            .filter(|p| p.is_required || p.is_flag || p.initial_value.is_some())
-            .filter(|p| !p.predicate.is_empty())
-            .map(|p| p.predicate.clone())
-    }
-}
-
 /// What one `children` condition of a `Container` `where` asks of a row.
 enum Holds {
     /// It holds one of these.

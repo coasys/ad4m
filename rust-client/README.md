@@ -16,6 +16,14 @@ let ad4m_client = Ad4mClient::new(executor_url, cap_token);
 println!("{:?}", ad4m_client.agent.me()?);
 ```
 
+## Live queries
+
+`PerspectiveProxy::subscribe` follows a SPARQL query and returns a
+`QuerySubscription`: `next()` gives the whole result after each change (the rows
+of a `SELECT`, the answer of an `ASK`, the triples of a `CONSTRUCT` or
+`DESCRIBE`), `replace(query)` changes the query, and `dispose()` ends it. Model
+classes subscribe through `Model`.
+
 ## Minimum executor
 
 Batched instance writes (`Batch`, `Model::transaction`, `Instance::save`

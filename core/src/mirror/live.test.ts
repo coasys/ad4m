@@ -598,3 +598,70 @@ describe('a displaced subscription and a reset', () => {
         expect(calls('perspective.disposeQuery')).toBe(2)
     })
 })
+
+describe('a live graph, and a result in parts', () => {
+    const triple = (s: string) => ({
+        subject: { type: 'uri', value: s },
+        predicate: { type: 'uri', value: 'test://p' },
+        object: { type: 'uri', value: 'test://o' },
+    })
+    const construct = { sparql: 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }' }
+    const copy = (raw: any) => structuredClone(raw)
+
+    /** The executor answers the first result and each resync in two parts. */
+    function inParts(s: ReturnType<typeof setup>, parts: any[][]) {
+        const other = s.call.getMockImplementation()!
+        s.call.mockImplementation(async (type: string, params: any) => {
+            if (type === 'perspective.subscribe') {
+                return { subscriptionId: params.subscriptionId, revision: 0, result: [...parts[0]], next: 1 }
+            }
+            if (type === 'perspective.resyncSubscription') {
+                return params.offset === undefined
+                    ? { revision: 4, result: [...parts[0]], next: 1 }
+                    : { revision: 4, result: [...parts[1]] }
+            }
+            return other(type, params)
+        })
+    }
+
+    it('the first result holds every part, and the graph follows added and removed triples', async () => {
+        const s = setup()
+        inParts(s, [[triple('test://a')], [triple('test://b')]])
+        const live = s.client.liveQuery('p1', construct, copy)
+        expect(await live.first).toEqual([triple('test://a'), triple('test://b')])
+        expect(s.call).toHaveBeenCalledWith(
+            'perspective.resyncSubscription',
+            { uuid: 'p1', subscriptionId: s.subscriptionId(), offset: 1 },
+            expect.anything(),
+        )
+        s.push({ subscriptionId: s.subscriptionId(), revision: 1, added: [triple('test://c')], removed: [triple('test://a')] })
+        expect(live.getSnapshot().data).toEqual([triple('test://b'), triple('test://c')])
+        live.dispose()
+    })
+
+    it('a resync after a revision gap reads every part', async () => {
+        const s = setup()
+        inParts(s, [[triple('test://a')], [triple('test://b')]])
+        const live = s.client.liveQuery('p1', construct, copy)
+        await live.first
+        s.push({ subscriptionId: s.subscriptionId(), revision: 4, added: [], removed: [] })
+        await flush()
+        expect(live.getSnapshot().revision).toBe(0)
+        expect(live.getSnapshot().data).toEqual([triple('test://a'), triple('test://b')])
+        expect(s.calls('perspective.resyncSubscription')).toBe(3)
+        live.dispose()
+    })
+
+    it('a part that cannot be read fails the query and ends the executor subscription', async () => {
+        const s = setup()
+        inParts(s, [[triple('test://a')], []])
+        const answer = s.call.getMockImplementation()!
+        s.call.mockImplementation(async (type: string, params: any) => {
+            if (type === 'perspective.resyncSubscription') throw new Error('gone')
+            return answer(type, params)
+        })
+        const live = s.client.liveQuery('p1', construct, copy)
+        await expect(live.first).rejects.toThrow('gone')
+        expect(s.calls('perspective.disposeQuery')).toBe(1)
+    })
+})
