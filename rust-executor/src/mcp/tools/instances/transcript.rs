@@ -16,11 +16,12 @@ use super::{error_json, link_target, Ad4mMcpHandler, MAX_QUERY_LIMIT};
 use crate::languages::LanguageController;
 use crate::perspectives::instances::run_model_query_stopped;
 use crate::perspectives::model_query::builtin_classes::TEXT_CONTENT_URI;
+use crate::perspectives::model_query::{ContainedScope, ModelQueryInput, OrderDirection, Scope};
 use crate::types::Agent;
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Default number of most-recent instances a transcript shows.
@@ -107,12 +108,15 @@ impl Ad4mMcpHandler {
             .limit
             .unwrap_or(DEFAULT_TRANSCRIPT_LIMIT)
             .clamp(1, MAX_QUERY_LIMIT);
-        let query = json!({
-            "parent": { "id": link_target(parent) },
-            "order": [["timestamp", "desc"]],
-            "limit": limit,
-            "count": true,
-        });
+        let query = ModelQueryInput {
+            parent: Some(Scope::Contained(ContainedScope {
+                id: link_target(parent),
+            })),
+            order: Some(vec![("timestamp".to_string(), OrderDirection::DESC)]),
+            limit: Some(limit),
+            count: Some(true),
+            ..Default::default()
+        };
         let result =
             run_model_query_stopped(&gate.stop(), &perspective, TEXT_CONTENT_URI, &query).await;
         // The query ends here: the author lookups below are no query time.

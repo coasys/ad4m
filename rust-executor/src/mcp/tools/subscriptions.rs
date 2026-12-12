@@ -1,6 +1,7 @@
 //! Subscription / waker query tools
 //!
-//! Tools for generating SPARQL and model queries for external waker processes.
+//! Tools for generating SPARQL strings and model query objects for external
+//! waker processes.
 //! Queries are derived from SHACL class definitions when available,
 //! avoiding hardcoded type-specific predicates.
 
@@ -10,10 +11,12 @@ use crate::mcp::shacl;
 use crate::perspectives::model_query::builtin_classes::{
     CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
 };
+use crate::perspectives::model_query::{ModelQueryInput, OrderDirection, WhereCondition, WhereOps};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 // ============================================================================
 // Parameter Types
@@ -82,6 +85,19 @@ fn validate_sparql_iri(s: &str) -> Result<&str, String> {
     Ok(s)
 }
 
+/// The SPARQL a waker watches: every link, narrowed by `condition` when it is
+/// not empty.
+fn watch_links_sparql(condition: &str) -> String {
+    let filter = if condition.is_empty() {
+        String::new()
+    } else {
+        format!(" FILTER({condition})")
+    };
+    format!(
+        "SELECT ?source ?predicate ?target WHERE {{ ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)){filter} }}"
+    )
+}
+
 // ============================================================================
 // Tool Implementations
 // ============================================================================
@@ -89,7 +105,7 @@ fn validate_sparql_iri(s: &str) -> Result<&str, String> {
 impl Ad4mMcpHandler {
     /// Generate a waker query config for watching model changes in a perspective
     #[tool(
-        description = "Generate a query config for watching changes in a perspective. This does NOT create a live subscription — it returns a query and config that you pass to an external waker process. The waker uses perspective query subscriptions for live updates. Flow: 1) Call this tool to get the query config, 2) Store subscription_id + context in memory, 3) Add waker_config to the waker's config file and restart it, 4) When woken, use MCP tools to fetch the latest data. With parent, the query is a model query over the built-in class in query_class (ad4m://Container): the parent's children, whatever their class and however the parent holds them; subscribe to it with a model subscription. Otherwise it is SPARQL derived from the SHACL class definition — no hardcoded type predicates."
+        description = "Generate a query config for watching changes in a perspective. This does NOT create a live subscription — it returns a query and config that you pass to an external waker process. The waker uses perspective query subscriptions for live updates. Flow: 1) Call this tool to get the query config, 2) Store subscription_id + context in memory, 3) Add waker_config to the waker's config file and restart it, 4) When woken, use MCP tools to fetch the latest data. With parent, `query` is a model query object over the built-in class in query_class (ad4m://Container): the parent's children, whatever their class and however the parent holds them; subscribe to it with a model subscription. Otherwise `query` is a SPARQL string derived from the SHACL class definition — no hardcoded type predicates."
     )]
     pub async fn generate_waker_query(&self, params: Parameters<SubscribeToModelParams>) -> String {
         let p = &params.0;
@@ -103,65 +119,48 @@ impl Ad4mMcpHandler {
         // Container (#1446): that parent's row, whose `children` are
         // everything it holds, through `has_child` or its class's own
         // `children` relation. It changes when a child is added or removed.
-        let mut query_class: Option<&str> = None;
-        let query = if let Some(ref parent) = p.parent {
+        let (query_class, query): (Option<&str>, Value) = if let Some(ref parent) = p.parent {
             let parent_encoded = Self::wrap_bare_as_literal(parent);
             if let Err(e) = validate_sparql_iri(&parent_encoded) {
                 return json!({"error": format!("Invalid parent: {}", e)}).to_string();
             }
-            query_class = Some(CONTAINER_URI);
-            json!({
-                "where": { "id": parent_encoded },
-                "properties": ["children"],
-            })
-            .to_string()
+            let children = ModelQueryInput {
+                properties: Some(vec!["children".to_string()]),
+                ..ModelQueryInput::having("id", parent_encoded)
+            };
+            (Some(CONTAINER_URI), json!(children))
         } else if let Some(ref predicate) = p.predicate {
             if let Err(e) = validate_sparql_iri(predicate) {
                 return json!({"error": format!("Invalid predicate: {}", e)}).to_string();
             }
+            let mut condition = format!("STR(?predicate) = \"{predicate}\"");
             if let Some(ref target) = p.target_value {
-                format!(
-                    "SELECT ?source ?predicate ?target WHERE {{ ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)) FILTER(STR(?predicate) = \"{}\" && STR(?target) = \"{}\") }}",
-                    predicate, escape_sparql_literal(target)
-                )
-            } else {
-                format!(
-                    "SELECT ?source ?predicate ?target WHERE {{ ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)) FILTER(STR(?predicate) = \"{}\") }}",
-                    predicate
-                )
+                condition.push_str(&format!(
+                    " && STR(?target) = \"{}\"",
+                    escape_sparql_literal(target)
+                ));
             }
+            (None, json!(watch_links_sparql(&condition)))
         } else {
             // Derive query from SHACL definition
-            let shacl_class = shacl::load_class(&perspective, &p.class_name).await;
-            if let Some(class) = shacl_class {
-                let predicates: Vec<String> = class
-                    .properties
-                    .iter()
-                    .filter_map(|prop| prop.predicate.clone())
-                    .filter(|p| validate_sparql_iri(p).is_ok())
-                    .collect();
-
-                if predicates.is_empty() {
-                    "SELECT ?source ?predicate ?target WHERE { ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)) } LIMIT 50".to_string()
-                } else if predicates.len() == 1 {
-                    format!(
-                        "SELECT ?source ?predicate ?target WHERE {{ ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)) FILTER(STR(?predicate) = \"{}\") }}",
-                        predicates[0]
-                    )
-                } else {
-                    let filter_conditions = predicates
-                        .iter()
-                        .map(|p| format!("STR(?predicate) = \"{}\"", p))
-                        .collect::<Vec<_>>()
-                        .join(" || ");
-                    format!(
-                        "SELECT ?source ?predicate ?target WHERE {{ ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)) FILTER({}) }}",
-                        filter_conditions
-                    )
-                }
+            let predicates: Vec<String> = shacl::load_class(&perspective, &p.class_name)
+                .await
+                .iter()
+                .flat_map(|class| &class.properties)
+                .filter_map(|prop| prop.predicate.clone())
+                .filter(|p| validate_sparql_iri(p).is_ok())
+                .collect();
+            let sparql = if predicates.is_empty() {
+                format!("{} LIMIT 50", watch_links_sparql(""))
             } else {
-                "SELECT ?source ?predicate ?target WHERE { ?source ?predicate ?target . FILTER(isIRI(?source) && isIRI(?predicate)) } LIMIT 50".to_string()
-            }
+                let any_of = predicates
+                    .iter()
+                    .map(|p| format!("STR(?predicate) = \"{}\"", p))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                watch_links_sparql(&any_of)
+            };
+            (None, json!(sparql))
         };
 
         let subscription_id = uuid::Uuid::new_v4().to_string();
@@ -187,7 +186,7 @@ impl Ad4mMcpHandler {
 
     /// Generate a single waker subscription config for mention tracking
     #[tool(
-        description = "Generate a single waker subscription config entry that watches for mentions of this agent in a neighbourhood. It carries two model queries over built-in abstract classes, which the waker opens under one id, so a record both find wakes it once, through the query that reports it first. `mentionQuery` reads Mentioning (class ad4m://Mentioning, `{ mentions }`): every record whose `mentions` relation links the agent's DID, whatever the app calls its class, with text or without: a class takes part when it has a relation named `mentions`, or one aliased to `mentions`, under any predicate (the built-in's own is `ad4m://mentions`). `query` reads TextContent (class ad4m://TextContent, `{ text }`): every record whose text contains one of the agent's profile names (username, given_name, family_name) or its DID, case-insensitively, whatever the app calls its class or text property. Both match only through a `valid` link another agent wrote, so the agent's own reply naming it does not wake it; both are newest first. A mention link wakes the agent whatever the text says. The text query matches substrings: the waker keeps a record found through its text only when the text holds a returned term as a whole word (\"data\" matches \"hi Data!\", not \"metadata\"); HTML markup is ignored, and a mention chip's DID attribute counts. The rows carry each mention link's or text link's author, timestamp and link verdict (`__links`), which the waker hands the woken agent. The waker opens both with perspective.subscribe and, when one fires, resolves the parent channels of each mentioned record in a second query. Agents should call this once per neighbourhood they join and add the returned waker_config entry to their waker config file, then restart the waker."
+        description = "Generate a single waker subscription config entry that watches for mentions of this agent in a neighbourhood. It carries two model query objects over built-in abstract classes, which the waker opens under one id, so a record both find wakes it once, through the query that reports it first. `mentionQuery` reads Mentioning (class ad4m://Mentioning, `{ mentions }`): every record whose `mentions` relation links the agent's DID, whatever the app calls its class, with text or without: a class takes part when it has a relation named `mentions`, or one aliased to `mentions`, under any predicate (the built-in's own is `ad4m://mentions`). `query` reads TextContent (class ad4m://TextContent, `{ text }`): every record whose text contains one of the agent's profile names (username, given_name, family_name) or its DID, case-insensitively, whatever the app calls its class or text property. Both match only through a `valid` link another agent wrote, so the agent's own reply naming it does not wake it; both are newest first. A mention link wakes the agent whatever the text says. The text query matches substrings: the waker keeps a record found through its text only when the text holds a returned term as a whole word (\"data\" matches \"hi Data!\", not \"metadata\"); HTML markup is ignored, and a mention chip's DID attribute counts. The rows carry each mention link's or text link's author, timestamp and link verdict (`__links`), which the waker hands the woken agent. The waker opens both with perspective.subscribe and, when one fires, resolves the parent channels of each mentioned record in a second query. Agents should call this once per neighbourhood they join and add the returned waker_config entry to their waker config file, then restart the waker."
     )]
     pub async fn get_mention_waker_config(
         &self,
@@ -233,8 +232,8 @@ impl Ad4mMcpHandler {
         }
 
         let perspective_id = &params.0.perspective_id;
-        let query = build_mention_query(&names, &did).to_string();
-        let mention_query = build_mentioning_query(&did).to_string();
+        let query = build_mention_query(&names, &did);
+        let mention_query = build_mentioning_query(&did);
         let terms = mention_terms(&names, &did);
         let sub_id = build_mention_sub_id(perspective_id);
 
@@ -320,18 +319,40 @@ pub fn mention_terms(names: &[String], did: &str) -> Vec<String> {
 /// (#1576).
 ///
 /// Pure over its inputs, so it unit-tests without an agent or perspective.
-pub fn build_mention_query(names: &[String], did: &str) -> serde_json::Value {
-    let any_term: Vec<serde_json::Value> = mention_terms(names, did)
-        .iter()
-        .map(|term| json!({ "text": { "contains": term, "author": { "not": did } } }))
+pub fn build_mention_query(names: &[String], did: &str) -> ModelQueryInput {
+    let any_term = mention_terms(names, did)
+        .into_iter()
+        .map(|term| {
+            let text = WhereOps {
+                contains: Some(term.into()),
+                author: Some(Box::new(anyone_but(did))),
+                ..Default::default()
+            };
+            BTreeMap::from([("text".to_string(), WhereCondition::Ops(text))])
+        })
         .collect();
-    json!({
-        "where": { "OR": any_term },
-        "order": { "timestamp": "DESC" },
-        "limit": MENTION_WINDOW,
-        "properties": ["text"],
-        "links": ["text"],
+    newest_mentions("OR", WhereCondition::SubClauses(any_term), "text")
+}
+
+/// The condition "not `did`", for the per-link `author` of a mention.
+fn anyone_but(did: &str) -> WhereCondition {
+    WhereCondition::Ops(WhereOps {
+        not: Some(did.into()),
+        ..Default::default()
     })
+}
+
+/// The newest [`MENTION_WINDOW`] records meeting one condition, with the
+/// `property` the mention is in and that property's links.
+fn newest_mentions(key: &str, condition: WhereCondition, property: &str) -> ModelQueryInput {
+    ModelQueryInput {
+        where_clause: Some(BTreeMap::from([(key.to_string(), condition)])),
+        order: Some(vec![("timestamp".to_string(), OrderDirection::DESC)]),
+        limit: Some(MENTION_WINDOW),
+        properties: Some(vec![property.to_string()]),
+        links: Some(vec![property.to_string()]),
+        ..Default::default()
+    }
 }
 
 /// The model query that finds mention links to `did`: every record whose
@@ -357,14 +378,13 @@ pub fn build_mention_query(names: &[String], did: &str) -> serde_json::Value {
 /// chip label may run into the next word, "@Datai have…").
 ///
 /// Pure over its input, so it unit-tests without an agent or perspective.
-pub fn build_mentioning_query(did: &str) -> serde_json::Value {
-    json!({
-        "where": { "mentions": { "eq": did, "author": { "not": did } } },
-        "order": { "timestamp": "DESC" },
-        "limit": MENTION_WINDOW,
-        "properties": ["mentions"],
-        "links": ["mentions"],
-    })
+pub fn build_mentioning_query(did: &str) -> ModelQueryInput {
+    let mentions = WhereOps {
+        eq: Some(Box::new(WhereCondition::String(did.to_string()))),
+        author: Some(Box::new(anyone_but(did))),
+        ..Default::default()
+    };
+    newest_mentions("mentions", WhereCondition::Ops(mentions), "mentions")
 }
 
 /// Build a mention-subscription id keyed on the perspective.
@@ -415,23 +435,21 @@ mod tests {
         );
         let not_me = json!({ "not": "did:key:zAgent" });
         assert_eq!(
-            q,
+            json!(q),
             json!({
                 "where": { "OR": [
                     { "text": { "contains": "Alice", "author": not_me } },
                     { "text": { "contains": "a\"b", "author": not_me } },
                     { "text": { "contains": "did:key:zAgent", "author": not_me } },
                 ] },
-                "order": { "timestamp": "DESC" },
+                "order": [["timestamp", "DESC"]],
                 "limit": MENTION_WINDOW,
                 "properties": ["text"],
                 "links": ["text"],
             })
         );
-        // It is a query the model query engine accepts.
-        let parsed: crate::perspectives::model_query::ModelQueryInput =
-            serde_json::from_value(q).expect("a model query");
-        assert_eq!(parsed.limit, Some(MENTION_WINDOW));
+        // The wire reads it back.
+        ModelQueryInput::deserialize(json!(q)).expect("a model query");
         assert_eq!(
             mention_terms(
                 &["Alice".into(), "".into(), "Alice".into()],
@@ -449,21 +467,19 @@ mod tests {
     fn mentioning_query_reads_mention_links_to_the_did_by_others() {
         let q = build_mentioning_query("did:key:zAgent");
         assert_eq!(
-            q,
+            json!(q),
             json!({
                 "where": { "mentions": {
                     "eq": "did:key:zAgent",
                     "author": { "not": "did:key:zAgent" },
                 } },
-                "order": { "timestamp": "DESC" },
+                "order": [["timestamp", "DESC"]],
                 "limit": MENTION_WINDOW,
                 "properties": ["mentions"],
                 "links": ["mentions"],
             })
         );
-        let parsed: crate::perspectives::model_query::ModelQueryInput =
-            serde_json::from_value(q).expect("a model query");
-        assert_eq!(parsed.limit, Some(MENTION_WINDOW));
+        ModelQueryInput::deserialize(json!(q)).expect("a model query");
     }
 
     #[test]

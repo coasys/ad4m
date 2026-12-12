@@ -1324,9 +1324,8 @@ function resolveRelationArgs(
         // only ever return bare URIs. With it, the values hydrate like any other
         // relation, because getters are evaluated before include resolution.
         //
-        // `where` is the same story: the executor applies post-getter where
-        // filters specifically to getter-backed relations
-        // (`apply_where_filter_to_relation`), and emitting `wherePredicates`
+        // `where` is the same story: the executor tests the members that a
+        // relation getter gives against it, and emitting `wherePredicates`
         // needs `target` to resolve the target's metadata — so the runtime is
         // built for all three together and only this check said otherwise.
         return opts;

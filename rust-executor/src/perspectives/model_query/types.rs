@@ -1,15 +1,17 @@
-//! Data types for the model query DSL and internal query execution.
+//! Data types for the model query DSL and the class shapes it reads.
 //!
-//! This module mirrors the TypeScript query types (`Query`, `WhereCondition`,
-//! `IncludeProjection`, etc.) as Rust structs with serde deserialization.  It
-//! also defines the internal shape metadata types ([`ModelShape`],
-//! [`ShapeProperty`], [`ShapeRelation`]) and the query execution plan
-//! ([`InstanceQueryPlan`]).
+//! [`ModelQueryInput`] is the model query on the wire: `perspective.modelQuery`
+//! and a model subscription take it as a JSON object, and `ts-rs` generates its
+//! TypeScript types (`core/src/generated/api/`). It is strict: a key that no
+//! type declares is an error. This module also defines the internal shape
+//! metadata types ([`ModelShape`], [`ShapeProperty`], [`ShapeRelation`]).
 
 use crate::types::prefixes;
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use ts_rs::TS;
 
 // ---------------------------------------------------------------------------
 // Query DSL types (mirrors TS types.ts)
@@ -19,92 +21,77 @@ use std::collections::{BTreeMap, HashMap};
 ///
 /// Used inside [`WhereCondition::Ops`] to express range queries, negation,
 /// and substring matching.  Multiple fields can be combined (e.g. `gt` + `lt`
-/// for an open range).
-///
-/// `deny_unknown_fields` ensures that when `#[serde(untagged)]` tries this
-/// variant, objects that contain non-WhereOps keys (e.g. a nested where clause
-/// like `{"name": "Alice"}`) are rejected and fall through to `SubClause`.
-#[derive(Debug, Clone, Deserialize)]
+/// for an open range). An object that deserializes as this is read as this;
+/// any other object is a nested clause.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
 #[serde(deny_unknown_fields)]
+#[ts(export)]
 pub struct WhereOps {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(
+        optional,
+        type = "string | number | boolean | Array<string> | Array<number>"
+    )]
     pub not: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub between: Option<(f64, f64)>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub lt: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub lte: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub gt: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub gte: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | number")]
     pub contains: Option<Value>,
     /// Relation quantifier: at least one linked target satisfies the nested
     /// clause. `{ comments: { some: { author: "did:…" } } }`. An empty clause
     /// means "has at least one".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub some: Option<BTreeMap<String, WhereCondition>>,
     /// Relation quantifier: no linked target satisfies the nested clause.
     /// `{ comments: { none: {} } }` is "has none at all".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub none: Option<BTreeMap<String, WhereCondition>>,
     /// Equality spelled as an operator: `{ eq: X }` means the same as the bare
     /// value `X` (a scalar, or an array for "any of"). It exists so a value can
     /// sit beside `author` in one operator object, and cannot be combined with
     /// the other value operators.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub eq: Option<Box<WhereCondition>>,
     /// Per-link author: the link that satisfies this property's value
     /// condition must have been written by an author meeting this condition
     /// (a DID, a DID array, `{ not }` or `{ contains }`). With no value
     /// condition beside it, some link on the property must have been. See
-    /// [`super::link_author`].
-    #[serde(default)]
+    /// [`super::lower::filter_of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub author: Option<Box<WhereCondition>>,
 }
 
-impl Default for WhereOps {
-    fn default() -> Self {
-        WhereOps {
-            not: None,
-            between: None,
-            lt: None,
-            lte: None,
-            gt: None,
-            gte: None,
-            contains: None,
-            some: None,
-            none: None,
-            eq: None,
-            author: None,
-        }
-    }
-}
-
-/// A single where-clause condition.
-///
-/// Deserialized from JSON with `#[serde(untagged)]` — the variant is inferred
-/// from the JSON value's type:
+/// A single where-clause condition. The variant follows from the JSON value:
 /// - `"active"` → [`String`](WhereCondition::String)
 /// - `42.0` → [`Number`](WhereCondition::Number)
 /// - `true` → [`Bool`](WhereCondition::Bool)
-/// - `["a","b"]` → [`StringArray`](WhereCondition::StringArray) (IN operator)
-/// - `[1,2,3]` → [`NumberArray`](WhereCondition::NumberArray) (IN operator)
-/// - `{"gt": 5, "lt": 10}` → [`Ops`](WhereCondition::Ops)
+/// - `["a","b"]` and `[]` → [`StringArray`](WhereCondition::StringArray) (IN)
+/// - `[1,2,3]` → [`NumberArray`](WhereCondition::NumberArray) (IN)
+/// - `{"gt": 5, "lt": 10}` → [`Ops`](WhereCondition::Ops): every key is an
+///   operator of [`WhereOps`] with a value of its type
 /// - `[{"name":"Alice"},{"name":"Bob"}]` → [`SubClauses`](WhereCondition::SubClauses) (OR / AND)
 /// - `{"name":"Alice","status":"active"}` → [`SubClause`](WhereCondition::SubClause) (NOT)
-///
-/// **Variant ordering** is significant for `#[serde(untagged)]`:
-/// - `Bool` before `Number` so JSON booleans don't coerce to `f64`.
-/// - `StringArray` / `NumberArray` before `SubClauses` so empty arrays `[]`
-///   become `StringArray([])` rather than `SubClauses([])`.
-/// - `Ops` (with `deny_unknown_fields`) before `SubClause` so operator objects
-///   like `{"gt": 5}` match `Ops` and where-clause objects like `{"name":"Alice"}`
-///   fall through to `SubClause`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[serde(untagged)]
+#[ts(export)]
 pub enum WhereCondition {
     Bool(bool),
     Number(f64),
@@ -116,11 +103,64 @@ pub enum WhereCondition {
     /// `"OR"` → any branch must pass; `"AND"` → all branches must pass.
     SubClauses(Vec<BTreeMap<String, WhereCondition>>),
     /// Operator-based condition (`gt`, `lt`, `contains`, `not`, etc.).
-    /// `WhereOps` uses `deny_unknown_fields` so objects whose keys are not
-    /// WhereOps fields are rejected here and fall through to `SubClause`.
     Ops(WhereOps),
     /// Single nested where clause used for the NOT combinator.
     SubClause(BTreeMap<String, WhereCondition>),
+}
+
+impl<'de> Deserialize<'de> for WhereCondition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        WhereCondition::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+fn clause_of(
+    map: serde_json::Map<String, Value>,
+) -> Result<BTreeMap<String, WhereCondition>, String> {
+    map.into_iter()
+        .map(|(key, value)| Ok((key, WhereCondition::from_value(value)?)))
+        .collect()
+}
+
+impl WhereCondition {
+    fn from_value(value: Value) -> Result<Self, String> {
+        Ok(match value {
+            Value::Bool(b) => Self::Bool(b),
+            Value::Number(n) => Self::Number(
+                n.as_f64()
+                    .ok_or_else(|| format!("the number {n} is out of range"))?,
+            ),
+            Value::String(s) => Self::String(s),
+            Value::Array(items) if items.iter().all(Value::is_string) => Self::StringArray(
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+            ),
+            Value::Array(items) if items.iter().all(Value::is_number) => {
+                Self::NumberArray(items.iter().filter_map(Value::as_f64).collect())
+            }
+            Value::Array(items) => Self::SubClauses(
+                items
+                    .into_iter()
+                    .map(|item| match item {
+                        Value::Object(map) => clause_of(map),
+                        other => Err(format!(
+                            "a list in `where` holds strings, numbers or clauses, got {other}"
+                        )),
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            // An object that reads as operators is one. Anything else is a
+            // clause, and lowering refuses a clause where an operator object
+            // belongs, naming what is wrong with it.
+            Value::Object(map) => match WhereOps::deserialize(Value::Object(map.clone())) {
+                Ok(ops) => Self::Ops(ops),
+                Err(_) => Self::SubClause(clause_of(map)?),
+            },
+            Value::Null => return Err("`where` has no `null` condition".to_string()),
+        })
+    }
 }
 
 impl WhereCondition {
@@ -166,7 +206,7 @@ impl WhereCondition {
         let mut put = |key: &str, cond: WhereCondition| {
             clause.insert(key.to_string(), cond);
         };
-        let from = |v: &Value| serde_json::from_value::<WhereCondition>(v.clone()).ok();
+        let from = |v: &Value| WhereCondition::from_value(v.clone()).ok();
         if let Some(ref v) = o.not {
             put("not", from(v)?);
         }
@@ -198,83 +238,23 @@ impl WhereCondition {
 }
 
 /// Sort direction for ORDER BY clauses.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, TS)]
+#[ts(export)]
 pub enum OrderDirection {
     ASC,
     DESC,
 }
 
-/// Custom serde deserializer for the `order` field.
-///
-/// Accepts two JSON shapes that the TS client may send:
-/// - Tuple array: `[["name", "ASC"], ["age", "DESC"]]`
-/// - Object map: `{"name": "ASC", "age": "DESC"}`
-///
-/// Top-level queries typically send the tuple form; sub-queries inside
-/// `include` may send the object form.
-fn deserialize_order_flex<'de, D>(
+/// `order`: a list of `[key, direction]`, the first key ranking first.
+fn deserialize_order<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Vec<(String, OrderDirection)>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let val: Option<Value> = Option::deserialize(deserializer)?;
-    let val = match val {
-        Some(v) => v,
-        None => return Ok(None),
-    };
-    match val {
-        // Array of [key, direction] tuples
-        Value::Array(arr) => {
-            let mut out = Vec::new();
-            for item in arr {
-                if let Value::Array(pair) = item {
-                    if pair.len() != 2 {
-                        return Err(serde::de::Error::custom(
-                            "order entry must be a [key, direction] pair",
-                        ));
-                    }
-                    let key = pair[0]
-                        .as_str()
-                        .ok_or_else(|| serde::de::Error::custom("order key must be a string"))?
-                        .to_string();
-                    if key.is_empty() {
-                        return Err(serde::de::Error::custom("order key must not be empty"));
-                    }
-                    let dir_str = pair[1].as_str().unwrap_or("ASC");
-                    let dir = if dir_str.eq_ignore_ascii_case("desc") {
-                        OrderDirection::DESC
-                    } else {
-                        OrderDirection::ASC
-                    };
-                    out.push((key, dir));
-                } else {
-                    return Err(serde::de::Error::custom("order entry must be an array"));
-                }
-            }
-            Ok(Some(out))
-        }
-        // Object map { key: direction }
-        Value::Object(map) => {
-            let mut out = Vec::new();
-            for (key, dir_val) in map {
-                if key.is_empty() {
-                    return Err(serde::de::Error::custom("order key must not be empty"));
-                }
-                let dir_str = dir_val
-                    .as_str()
-                    .ok_or_else(|| serde::de::Error::custom("order direction must be a string"))?;
-                let dir = if dir_str.eq_ignore_ascii_case("desc") {
-                    OrderDirection::DESC
-                } else {
-                    OrderDirection::ASC
-                };
-                out.push((key, dir));
-            }
-            Ok(Some(out))
-        }
-        _ => Ok(None),
+) -> Result<Option<Vec<(String, OrderDirection)>>, D::Error> {
+    let order = Option::<Vec<(String, OrderDirection)>>::deserialize(deserializer)
+        .map_err(|e| D::Error::custom(format!("`order` is a list of [key, direction]: {e}")))?;
+    if order.iter().flatten().any(|(key, _)| key.is_empty()) {
+        return Err(D::Error::custom("order key must not be empty"));
     }
+    Ok(order)
 }
 
 /// A named subgraph scope: a parent node + linking predicate.
@@ -285,17 +265,23 @@ where
 /// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scopes` fields — the
 /// former constrains dedup lookups; the latter turns each new mint into a
 /// child link under the given node).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+///
+/// Its keys pick the form: `ids` is a traversal, else `model` names the
+/// predicate through a class, else `predicate` is the raw form, else it is
+/// containment. A key the form does not have is an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(untagged)]
+#[ts(export)]
 pub enum Scope {
     Model {
         model: String,
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         field: Option<String>,
     },
     Raw {
         id: String,
-        #[serde(deserialize_with = "prefixes::deserialize_term")]
         predicate: String,
     },
     /// Bounded traversal from one or more anchors — see [`Traverse`](Scope::Traverse).
@@ -308,20 +294,12 @@ pub enum Scope {
     /// blast radius than the feature deserves. The split is also honest: the
     /// variants above identify *an* anchor, this one says how to walk from
     /// *several*.
-    ///
-    /// `rename_all` because the TS `TraverseScope` is spread verbatim into the
-    /// wire JSON, spelling this variant's multi-word fields in camelCase — and
-    /// serde ignores unknown fields on an untagged variant, so a missed
-    /// spelling here is not an error but a silently dropped limit. The other
-    /// variants' fields are all single words, which is why the enum never
-    /// needed this before. The snake_case alias keeps Rust-side spellings
-    /// working.
     #[serde(rename_all = "camelCase")]
+    #[ts(rename_all = "camelCase")]
     Traverse {
         /// The anchors to walk from. One query answers for all of them, which
         /// is what keeps a level of a tree to a single round trip (and a single
         /// subscription) rather than one per parent.
-        #[serde(deserialize_with = "deserialize_ids_flex")]
         ids: Vec<String>,
         /// The predicate to follow. `None` follows containment through
         /// `Container` instead (see [`super::containment`]): every edge of the
@@ -329,7 +307,8 @@ pub enum Scope {
         /// record reaches whatever holds it. A containment walk's
         /// intermediate nodes are any container, not instances of the queried
         /// class; only the rows are.
-        #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         predicate: Option<String>,
         /// Follow the predicate as far as it goes, rather than one step.
         ///
@@ -343,9 +322,9 @@ pub enum Scope {
         /// path gives that for free only in a tree; in a cycle the anchor is
         /// one-or-more steps from itself, so the exclusion is stated in the
         /// query rather than left to the path operator.
-        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
         transitive: bool,
-        #[serde(default)]
+        #[ts(as = "Option<ScopeDirection>", optional)]
         direction: ScopeDirection,
         /// Keep at most this many results *per anchor*, applied after ordering
         /// and before hydration.
@@ -355,7 +334,8 @@ pub enum Scope {
         /// executor between the two phases of the query. That placement is the
         /// whole point: the id phase over-fetches rows of one string, and the
         /// hydration phase, which is the expensive half, sees only the survivors.
-        #[serde(default, alias = "limit_per_anchor")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
         limit_per_anchor: Option<usize>,
         /// Walk the relation level by level, keeping this many results per anchor at each depth —
         /// `[10, 5, 3]` is "ten replies, five under each of those, three under each of *those*".
@@ -379,39 +359,101 @@ pub enum Scope {
         /// at each level, and the walk sets its own per-level limit at every depth regardless.
         /// Both are errors rather than a silent resolution in the walk's favour, which would be a
         /// wrong answer wearing the shape of a right one.
-        #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "Array<number>")]
         levels: Option<Vec<usize>>,
         /// With `transitive`, stop the walk after this many hops (`1` is the
         /// direct neighbours). The walk is made in the executor one depth at
         /// a time, so the bound holds over a union too. Refused without
         /// `transitive` and beside `levels`.
-        #[serde(default, alias = "max_depth")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
         max_depth: Option<usize>,
     },
     /// `{ id }`: everything contained in `id`, through `Container` (see
     /// [`super::containment`]): its `has_child` targets, and the targets of
     /// the `children` predicate of each conforming class `id` is an
     /// instance of. The caller never names `id`'s class.
-    ///
-    /// **Last**, and its struct refuses unknown fields: an untagged enum
-    /// takes the first variant that deserializes, and `{ id }` is a subset
-    /// of the variants above. Placed earlier it would read `{ id, predicate }`
-    /// as containment; without `deny_unknown_fields` a typo such as
-    /// `{ id, predicat }` would silently become a containment read instead of
-    /// an error.
     Contained(ContainedScope),
 }
 
 /// The fields of [`Scope::Contained`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(deny_unknown_fields)]
+#[ts(export)]
 pub struct ContainedScope {
     pub id: String,
 }
 
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Model {
+            model: String,
+            id: String,
+            #[serde(default)]
+            field: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            id: String,
+            #[serde(deserialize_with = "prefixes::deserialize_term")]
+            predicate: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Traverse {
+            ids: Vec<String>,
+            #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
+            predicate: Option<String>,
+            #[serde(default)]
+            transitive: bool,
+            #[serde(default)]
+            direction: ScopeDirection,
+            #[serde(default)]
+            limit_per_anchor: Option<usize>,
+            #[serde(default)]
+            levels: Option<Vec<usize>>,
+            #[serde(default)]
+            max_depth: Option<usize>,
+        }
+
+        let value = Value::deserialize(deserializer)?;
+        let has = |key: &str| value.get(key).is_some();
+        let scope = if has("ids") {
+            Traverse::deserialize(value).map(|t| Scope::Traverse {
+                ids: t.ids,
+                predicate: t.predicate,
+                transitive: t.transitive,
+                direction: t.direction,
+                limit_per_anchor: t.limit_per_anchor,
+                levels: t.levels,
+                max_depth: t.max_depth,
+            })
+        } else if has("model") {
+            Model::deserialize(value).map(|m| Scope::Model {
+                model: m.model,
+                id: m.id,
+                field: m.field,
+            })
+        } else if has("predicate") {
+            Raw::deserialize(value).map(|r| Scope::Raw {
+                id: r.id,
+                predicate: r.predicate,
+            })
+        } else {
+            ContainedScope::deserialize(value).map(Scope::Contained)
+        };
+        scope.map_err(|e| D::Error::custom(format!("in a `parent` scope: {e}")))
+    }
+}
+
 /// Which way a traversal follows its predicate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
+#[ts(export)]
 pub enum ScopeDirection {
     /// `anchor --predicate--> result`: the anchor owns the link. The default,
     /// and the only direction the other `Scope` variants have ever had.
@@ -425,43 +467,31 @@ pub enum ScopeDirection {
     In,
 }
 
-/// Accept `ids` as either a bare string or a list of them.
-///
-/// The single-anchor spelling is the common one (one branch of a thread, one
-/// node of a graph) and requiring `["x"]` for it would be a papercut at every
-/// call site.
-fn deserialize_ids_flex<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    match value {
-        Value::String(s) => Ok(vec![s]),
-        Value::Array(items) => items
-            .into_iter()
-            .map(|item| match item {
-                Value::String(s) => Ok(s),
-                other => Err(serde::de::Error::custom(format!(
-                    "scope ids must be strings, got {other}"
-                ))),
-            })
-            .collect(),
-        other => Err(serde::de::Error::custom(format!(
-            "scope ids must be a string or a list of strings, got {other}"
-        ))),
-    }
-}
-
 /// Value in the `include` map for eager-loading relations.
 ///
 /// - `Bool(true)` — include with default sub-query
 /// - `SubQuery(...)` — include with a custom nested query (supports where,
 ///   order, limit, and further nested includes)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[serde(untagged)]
+#[ts(export)]
 pub enum IncludeValue {
     Bool(bool),
     SubQuery(Box<ModelQueryInput>),
+}
+
+impl<'de> Deserialize<'de> for IncludeValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Bool(b) => Ok(Self::Bool(b)),
+            value @ Value::Object(_) => ModelQueryInput::deserialize(value)
+                .map(|q| Self::SubQuery(Box::new(q)))
+                .map_err(|e| D::Error::custom(format!("in an `include`: {e}"))),
+            other => Err(D::Error::custom(format!(
+                "an `include` entry is `true`, `false` or a sub-query, got {other}"
+            ))),
+        }
+    }
 }
 
 /// Configuration for a single projection key (mirrors TS `IncludeProjection`).
@@ -469,13 +499,15 @@ pub enum IncludeValue {
 /// Projections are lightweight aggregations that begin with `$` in the query
 /// object.  They compute either a count or a filtered list of related IRIs
 /// using a single grouped SPARQL query per key.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
 pub struct ProjectionInput {
     /// The relation name on the parent model to project over.
     pub from: String,
     /// When true, attach a count (integer) instead of a list.
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub count: bool,
     /// Count (or list) everything reachable through `from`, not just one step.
     ///
@@ -489,57 +521,73 @@ pub struct ProjectionInput {
     /// reification of *one* link, and a path is a reachability test with no
     /// single link to point at.
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub transitive: bool,
     /// Bare class name of the projection target.  The executor resolves the
     /// target shape from this through its in-memory cache when projection
     /// where-clauses reference target properties by name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub target_class_name: Option<String>,
     /// Optional where filter applied against target instance properties.
-    #[serde(default, rename = "where")]
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, rename = "where")]
     pub where_clause: Option<BTreeMap<String, WhereCondition>>,
     /// Limit the number of linked results (when 1, value is unwrapped to scalar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
     pub limit: Option<usize>,
     /// Order results before limiting.
-    #[serde(default, deserialize_with = "deserialize_order_flex")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_order",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
     pub order: Option<Vec<(String, OrderDirection)>>,
 }
 
-/// The structured query input (mirrors the TS `Query<T>` type).
-///
-/// This is the top-level request object deserialized from the JSON that
-/// the TypeScript client sends.  It supports filtering (`where`), sorting
+/// The model query on the wire. It supports filtering (`where`), sorting
 /// (`order`), pagination (`limit`/`offset`), eager-loading (`include`),
-/// projections, and property selection.
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+/// projections, and property selection. A key it does not declare is an error,
+/// here and in every type inside it.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
 pub struct ModelQueryInput {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub parent: Option<Scope>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub properties: Option<Vec<String>>,
-    #[serde(default)]
-    pub include: Option<HashMap<String, IncludeValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include: Option<BTreeMap<String, IncludeValue>>,
     /// Projection keys (begin with `$`): lightweight aggregations/lists that
     /// are computed Rust-side with a single grouped SPARQL per key.
-    #[serde(default)]
-    pub projections: Option<HashMap<String, ProjectionInput>>,
-    #[serde(default, rename = "where")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub projections: Option<BTreeMap<String, ProjectionInput>>,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, rename = "where")]
     pub where_clause: Option<BTreeMap<String, WhereCondition>>,
-    #[serde(default, deserialize_with = "deserialize_order_flex")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_order",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
     pub order: Option<Vec<(String, OrderDirection)>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
     pub offset: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
     pub limit: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub count: Option<bool>,
-    /// When true, evaluate **property** getters (@Property with `getter`) during
-    /// hydration. Relation conformance getters always run regardless.
-    /// Defaults to true — property getters are evaluated post-pagination via
-    /// batched VALUES queries (O(M) cost).  Set to false to skip them.
-    #[serde(default, rename = "deepQuery")]
-    pub deep_query: Option<bool>,
     /// Hydrate this relation's targets as the class each one actually *is*,
     /// rather than as the class the relation declares.
     ///
@@ -548,7 +596,8 @@ pub struct ModelQueryInput {
     /// a base class, in which case every subclass property is dropped on
     /// hydration, or declares nothing, in which case the include cannot resolve
     /// a shape at all.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub polymorphic: Option<bool>,
     /// Classes the caller would rather have, most wanted first.
     ///
@@ -571,7 +620,8 @@ pub struct ModelQueryInput {
     /// skipped — there is no shape to read it through.)
     ///
     /// Only meaningful alongside `polymorphic`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub prefer_classes: Option<Vec<String>>,
     /// Read the instance as it exists in links of this status only (#1116).
     ///
@@ -583,29 +633,34 @@ pub struct ModelQueryInput {
     /// The query reads the dataset of those stores
     /// ([`SparqlStore::for_query`](crate::perspectives::sparql_store::SparqlStore::for_query)),
     /// so no pattern of the query tests the status.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub link_status: Option<crate::types::LinkStatus>,
     /// Return the individual links behind these properties, relations or
     /// predicate IRIs under the additive `__links` key — see
     /// [`super::links`]. Reaches predicates the shape does not declare
     /// (annotation links such as revocation tombstones), and dates and
     /// attributes each link separately rather than the instance as a whole.
-    #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
+    #[serde(
+        default,
+        deserialize_with = "prefixes::deserialize_optional_terms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
     pub links: Option<Vec<String>>,
-    /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
-    /// over links the query's dataset holds (`linkStatus`), one
-    /// step at a time. Filled by the executor before the query is
-    /// built, because a property path cannot be restricted per hop (#1120).
-    /// Never on the wire.
-    #[serde(skip)]
-    pub(super) walked: Option<Vec<(String, String)>>,
-    /// The containment edge set a containment scope reads (`{ id }`, or a
-    /// `Traverse` naming no predicate), resolved by the perspective from the
-    /// installed classes and set before the query runs, on this query and on
-    /// every `include` sub-query (see [`super::containment::set_containment`]).
-    /// Unset, a containment scope reads `has_child` alone. Never on the wire.
-    #[serde(skip)]
-    pub(crate) containment: Option<super::containment::ContainmentEdges>,
+}
+
+impl ModelQueryInput {
+    /// The query for the instanceswhose `field` is `value`.
+    pub fn having(field: &str, value: impl Into<String>) -> Self {
+        Self {
+            where_clause: Some(BTreeMap::from([(
+                field.to_string(),
+                WhereCondition::String(value.into()),
+            )])),
+            ..Self::default()
+        }
+    }
 }
 
 /// Result returned by the model query endpoint.
@@ -799,30 +854,6 @@ pub fn constrain_ids(
     let any = !intersected.is_empty();
     wc.insert("id".to_string(), WhereCondition::StringArray(intersected));
     Ok(any)
-}
-
-/// Parameters for SPARQL-side pagination (pushed ORDER BY + LIMIT + OFFSET).
-pub(super) struct SparqlPagination {
-    pub(super) sort_key: SortKey,
-    pub(super) direction: OrderDirection,
-    pub(super) offset: Option<usize>,
-    pub(super) limit: Option<usize>,
-}
-
-/// What to sort by when pagination is pushed to SPARQL.
-pub(super) enum SortKey {
-    /// Sort by reifier timestamp (MIN(?_ts) per source).
-    Timestamp,
-    /// Sort by a property value extracted from its literal IRI.
-    Property(String), // predicate IRI
-    /// Sort by a projection count — uses `COUNT(DISTINCT ?_proj_t)` in the
-    /// GROUP BY pagination subquery.  The string is the relation predicate IRI
-    /// used to reach the counted items.
-    Projection(String), // relation predicate IRI
-    /// Sort by a scalar property on a directly-related model instance.
-    /// Emits a double-OPTIONAL join in the pagination subquery:
-    /// `?source <rel_pred> ?_rel . ?_rel <prop_pred> ?_sort_val`.
-    RelationProperty { rel_pred: String, prop_pred: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,45 +1104,6 @@ impl ModelShape {
 /// instances.
 pub trait ShapeResolver: Send + Sync {
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
-}
-
-/// SPARQL execution plan for an instance query.
-///
-/// For non-paginated queries, a single SPARQL `SELECT` fetches all matching
-/// rows.  For paginated queries we use a **two-phase** approach because
-/// Oxigraph's query planner doesn't push nested sub-queries with `ORDER BY`
-/// + `LIMIT` down efficiently (O(N * total_triples) vs O(page_size) lookups):
-///
-/// 1. **Phase 1** — A lightweight pagination sub-query retrieves just the
-///    source IRIs in sorted/limited order.
-/// 2. **Phase 2** — A `VALUES ?source { ... }` property query fetches all
-///    triples for those specific instances.
-pub(super) enum InstanceQueryPlan {
-    /// Single query -- no pagination or non-paginated query.
-    Single(String),
-    /// Two-phase: (pagination_subquery, predicate_filter, conformance, where_extra).
-    /// Phase 1: execute pagination_subquery -> get source IRIs.
-    /// Phase 2: build property query with VALUES ?source { ... }.
-    TwoPhase {
-        pagination_subquery: String,
-        predicate_filter: String,
-    },
-}
-
-impl InstanceQueryPlan {
-    /// The patterns of a non-paginated read as one string: the single query, or for a kind with
-    /// a membership check its ids query and the predicate filter its links are read under.
-    /// Used only in unit tests.
-    #[cfg(test)]
-    pub(super) fn into_single(self) -> String {
-        match self {
-            InstanceQueryPlan::Single(s) => s,
-            InstanceQueryPlan::TwoPhase {
-                pagination_subquery,
-                predicate_filter,
-            } => format!("{pagination_subquery}\n{predicate_filter}"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1385,16 +1377,4 @@ mod produced_by_flow_filter_tests {
         let mut q = input(serde_json::json!({}));
         assert!(!constrain_ids(&mut q, BTreeSet::new()).expect("ok"));
     }
-}
-
-/// Intermediate representation of all RDF links belonging to one instance.
-///
-/// Produced by [`super::hydration::group_results_by_source`] from raw SPARQL
-/// result rows, then consumed by [`super::hydration::hydrate_one`] to build
-/// a fully typed JSON object.
-#[derive(Debug)]
-pub(crate) struct InstanceLinks {
-    pub(super) source: String,
-    /// (predicate, target, author, timestamp) for each link
-    pub(super) links: Vec<(String, String, String, String)>,
 }

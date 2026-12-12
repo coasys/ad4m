@@ -21,8 +21,8 @@ class ScopedTask extends Ad4mModel {
 
 describe("containment scope { id }", () => {
   it("travels as the id alone", () => {
-    const { queryJson } = (ScopedNote as any).prepareModelQueryParams({ parent: { id: "ad4m://p" } });
-    expect(JSON.parse(queryJson).parent).toEqual({ id: "ad4m://p" });
+    const { query } = (ScopedNote as any).prepareModelQueryParams({ parent: { id: "ad4m://p" } });
+    expect(query.parent).toEqual({ id: "ad4m://p" });
   });
 
   it("is the scope with an id and nothing else", () => {
@@ -30,10 +30,10 @@ describe("containment scope { id }", () => {
   });
 
   it("is one scope over a union: every class sends the same", () => {
-    const { queryJson } = Ad4mModel.prepareUnionQueryParams([ScopedNote, ScopedTask] as any, {
+    const { query } = Ad4mModel.prepareUnionQueryParams([ScopedNote, ScopedTask] as any, {
       parent: { id: "ad4m://p" },
     });
-    expect(JSON.parse(queryJson).parent).toEqual({ id: "ad4m://p" });
+    expect(query.parent).toEqual({ id: "ad4m://p" });
   });
 
   it("names no single predicate, so the client-side resolver refuses it", () => {
@@ -74,10 +74,10 @@ describe("create({ parent: { id } })", () => {
 
 describe("containment traversal { ids } with no predicate", () => {
   it("travels without a predicate, with maxDepth", () => {
-    const { queryJson } = (ScopedNote as any).prepareModelQueryParams({
+    const { query } = (ScopedNote as any).prepareModelQueryParams({
       parent: { ids: ["ad4m://m"], direction: "in", transitive: true, maxDepth: 3 },
     });
-    expect(JSON.parse(queryJson).parent).toEqual({
+    expect(query.parent).toEqual({
       ids: ["ad4m://m"],
       direction: "in",
       transitive: true,
@@ -86,10 +86,10 @@ describe("containment traversal { ids } with no predicate", () => {
   });
 
   it("a traversal over a predicate still sends it", () => {
-    const { queryJson } = (ScopedNote as any).prepareModelQueryParams({
+    const { query } = (ScopedNote as any).prepareModelQueryParams({
       parent: { ids: ["ad4m://m"], predicate: "test://p", transitive: true, maxDepth: 2 },
     });
-    expect(JSON.parse(queryJson).parent).toEqual({
+    expect(query.parent).toEqual({
       ids: ["ad4m://m"],
       predicate: "test://p",
       transitive: true,

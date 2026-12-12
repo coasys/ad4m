@@ -20,17 +20,18 @@
 //! each conforming class whose `children` is not `has_child` adds one edge with
 //! its class as the holder check. A class whose `children` is `has_child` adds
 //! nothing, because (a) covers it. Every containment read is one `UNION`
-//! branch per edge ([`contains_patterns`]): a `parent: { id }` scope, a
-//! `Traverse` with no predicate (a step, or a walk one depth at a time), the
-//! `children` of a `Container` row ([`fill_container_rows`]), and a `where`
-//! on them ([`resolve_children_where`]).
+//! branch per edge: a `parent: { id }` scope and a `Traverse` with no
+//! predicate (compiled with the query, [`super::lower`]), the `children` of a
+//! `Container` row ([`fill_container_rows`]), and a `where` on them
+//! ([`resolve_children_where`]).
 
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
-use super::sparql_builder::{class_member, has_marker};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
-use super::utils::{validate_iri, values_or_str_filter};
+use super::utils::{emittable_iri, escape_sparql_string, validate_iri, values_or_str_filter};
+use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::subject_classes_of::membership_triples;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -130,16 +131,50 @@ pub(super) fn edge_patterns(edge: &ContainmentEdge, holder: &str, child: &str) -
 }
 
 /// The edge's holder class's membership of `holder`; empty for an edge any node holds through.
+///
+/// One triple on the type index (`sparql_store::type_index`), which rests on admitted links. The
+/// index has no rule for a class with no flag and no required property: such a holder is one
+/// that has a link for the class's initial value ([`edges`] admits no class with neither).
 fn holder_check(edge: &ContainmentEdge, holder: &str) -> String {
     let Some(h) = &edge.holder else {
         return String::new();
     };
-    format!(" {}", class_member(&h.shape, holder, false).trim())
+    let var = holder.replace(|c: char| !c.is_alphanumeric(), "_");
+    if membership_triples(&h.shape).is_empty() {
+        return h
+            .shape
+            .properties
+            .iter()
+            .find(|p| p.initial_value.is_some() && validate_iri(&p.predicate).is_ok())
+            .map(|p| format!(" {holder} <{}> ?_cls_init_{var} .", p.predicate))
+            .unwrap_or_default();
+    }
+    match validate_iri(&h.shape.target_class) {
+        Ok(class) if emittable_iri(class) => {
+            format!(" GRAPH <{ALL_GRAPH}> {{ {holder} a <{class}> }}")
+        }
+        // A class name that is not an absolute IRI is a term of the store all the same (the
+        // index writes it unchecked), so it is matched by its text.
+        Ok(class) => format!(
+            " GRAPH <{ALL_GRAPH}> {{ {holder} a ?_cls_{var} }} FILTER(STR(?_cls_{var}) = \"{}\")",
+            escape_sparql_string(class)
+        ),
+        Err(_) => " FILTER(false)".to_string(),
+    }
+}
+
+/// Whether something marks the instances of `shape`: a required property or an initial value.
+fn has_marker(shape: &ModelShape) -> bool {
+    shape
+        .properties
+        .iter()
+        .filter(|p| validate_iri(&p.predicate).is_ok())
+        .any(|p| p.is_required || p.initial_value.is_some())
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch
 /// per edge, or the one edge's patterns alone.
-pub(super) fn contains_patterns(edges: &[ContainmentEdge], holder: &str, child: &str) -> String {
+fn contains_patterns(edges: &[ContainmentEdge], holder: &str, child: &str) -> String {
     let branches: Vec<String> = edges
         .iter()
         .map(|e| edge_patterns(e, holder, child))
@@ -172,20 +207,9 @@ pub fn reads_containment(query: &ModelQueryInput) -> bool {
         })
 }
 
-/// Hand `edges` to `query` and every `include` sub-query: the builder reads
-/// containment from them (see `ModelQueryInput::containment`).
-pub fn set_containment(query: &mut ModelQueryInput, edges: &ContainmentEdges) {
-    query.containment = Some(edges.clone());
-    for value in query.include.iter_mut().flat_map(|m| m.values_mut()) {
-        if let IncludeValue::SubQuery(sub) = value {
-            set_containment(sub, edges);
-        }
-    }
-}
-
 /// E with no class installed: rule (a) alone. What a query gets when no
-/// perspective resolved E for it (a caller running the pipeline on a bare
-/// store), so a containment read never matches less than `has_child` does.
+/// perspective resolved E for it (a read on a bare store), so a containment
+/// read never matches less than `has_child` does.
 pub fn has_child_only() -> ContainmentEdges {
     Arc::new(vec![ContainmentEdge::has_child()])
 }

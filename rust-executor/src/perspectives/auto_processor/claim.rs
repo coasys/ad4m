@@ -63,6 +63,7 @@
 //!   that never syncs is still invisible, and both peers still proceed.
 
 use crate::agent::{did_for_context, AgentContext};
+use crate::perspectives::model_query::{ModelQueryInput, Scope};
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::{Link, LinkStatus};
 use sha2::{Digest, Sha256};
@@ -270,11 +271,18 @@ pub async fn active_claimants(
     if !subject_class_registered(perspective, PROCESSING_CLAIM_CLASS).await? {
         return Ok(Vec::new());
     }
-    let query = serde_json::json!({
-        "parent": { "id": batch_node(processor, key), "predicate": P_HAS_CLAIM },
-        "properties": ["claimant", "expires_at", "claim_status"],
-    })
-    .to_string();
+    let query = ModelQueryInput {
+        parent: Some(Scope::Raw {
+            id: batch_node(processor, key),
+            predicate: P_HAS_CLAIM.to_string(),
+        }),
+        properties: Some(
+            ["claimant", "expires_at", "claim_status"]
+                .map(String::from)
+                .to_vec(),
+        ),
+        ..Default::default()
+    };
     let result_json = perspective
         .model_query(PROCESSING_CLAIM_CLASS, &query)
         .await

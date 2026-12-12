@@ -549,11 +549,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     (
         "perspective.modelQuery",
-        || json!({ "class_name": "C", "query_json": "{}" }),
-    ),
-    (
-        "perspective.evaluateGetters",
-        || json!({ "class_name": "C" }),
+        || json!({ "class_name": "C", "query": {} }),
     ),
     ("perspective.verifyFlowReceipt", || json!({ "receipt": {} })),
     ("perspective.flowValidOutputs", || json!({ "flow": "f" })),

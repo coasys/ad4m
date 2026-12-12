@@ -71,34 +71,22 @@ fn keys(value: &Value) -> Vec<&str> {
 
 /// Hash the complete sanitized shape (FNV-1a, not Rust's version-dependent DefaultHasher),
 /// then bound its display. The hash is a grouping hint, not an identity/security primitive.
-fn summarize(query: &str) -> (String, String) {
-    let shape = match serde_json::from_str::<Value>(query) {
-        Ok(q) if q.is_object() => {
-            let mut order = Vec::new();
-            let mut add = |property: &str, direction: &Value| {
-                let direction = match direction.as_str() {
-                    Some(d) if d.eq_ignore_ascii_case("desc") => "DESC",
-                    _ => "ASC",
-                };
-                order.push(json!([property, direction]));
-            };
-            match &q["order"] {
-                // Source key order: a multi-key `order` ranks by key order
-                // (serde_json keeps insertion order here, `preserve_order`).
-                Value::Object(map) => {
-                    for (key, direction) in map {
-                        add(key, direction);
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        if let Some(p) = item.get(0).and_then(Value::as_str) {
-                            add(p, item.get(1).unwrap_or(&Value::Null));
-                        }
-                    }
-                }
-                _ => {}
-            }
+fn summarize(q: &Value) -> (String, String) {
+    let shape = match q {
+        q if q.is_object() => {
+            let order: Vec<Value> = q["order"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let property = item.get(0)?.as_str()?;
+                    let direction = match item.get(1).and_then(Value::as_str) {
+                        Some("DESC") => "DESC",
+                        _ => "ASC",
+                    };
+                    Some(json!([property, direction]))
+                })
+                .collect();
             json!({"limit": q["limit"].as_u64(), "offset": q["offset"].as_u64(),
                 "order": order, "scope": !q["parent"].is_null(),
                 "where": where_shape(&q["where"], 0),
@@ -113,7 +101,7 @@ fn summarize(query: &str) -> (String, String) {
     (bounded(&shape, 2048), format!("{hash:016x}"))
 }
 
-pub(crate) fn query(perspective: &str, classes: &[String], query: &str) {
+pub(crate) fn query(perspective: &str, classes: &[String], query: &Value) {
     let _ = FIELDS.try_with(|slot| {
         let (shape, hash) = summarize(query);
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = vec![
@@ -145,12 +133,15 @@ pub(crate) fn results(json: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parsed(query: &str) -> (String, String) {
+        summarize(&serde_json::from_str(query).unwrap())
+    }
     #[test]
     fn values_never_reach_shape_or_hash() {
         let a = r#"{"parent":{"id":"secret"},"where":{"name":"secret","age":{"gt":23},"OR":[{"text":{"contains":"secret"}}]},"limit":20,"order":[["name","DESC"]],"include":{"children":true},"projections":{"$count":{"from":"secret"}}}"#;
         let b = a.replace("secret", "other").replace("23", "99");
-        let (shape, hash) = summarize(a);
-        assert_eq!((shape.clone(), hash.clone()), summarize(&b));
+        let (shape, hash) = parsed(a);
+        assert_eq!((shape.clone(), hash.clone()), parsed(&b));
         assert!(!shape.contains("secret"));
         assert!(!shape.contains("23"));
         for name in [
@@ -159,26 +150,29 @@ mod tests {
             assert!(shape.contains(name));
         }
         assert_eq!(hash.len(), 16);
-        assert_ne!(summarize(a), summarize(&a.replace("gt", "lt")));
+        assert_ne!(parsed(a), parsed(&a.replace("gt", "lt")));
     }
     #[test]
     fn canonical_keys_and_bounded_utf8() {
         assert_eq!(
-            summarize(r#"{"where":{"b":1,"a":2}}"#),
-            summarize(r#"{"where":{"a":8,"b":9}}"#)
+            parsed(r#"{"where":{"b":1,"a":2}}"#),
+            parsed(r#"{"where":{"a":8,"b":9}}"#)
         );
-        let query = json!({"where": {("é".repeat(3000)): "private"}}).to_string();
+        let query = json!({"where": {("é".repeat(3000)): "private"}});
         let (shape, hash) = summarize(&query);
         assert!(shape.len() <= 2048);
         assert!(shape.ends_with("..."));
         assert_eq!(hash, summarize(&query).1);
         assert_eq!(bounded(&"é".repeat(1000), 512).len(), 511);
-        assert_eq!(summarize("secret"), summarize("other invalid input"));
+        assert_eq!(
+            summarize(&json!("secret")),
+            summarize(&json!("other invalid input"))
+        );
     }
     #[tokio::test]
     async fn slots_are_per_request_and_keep_initial_count() {
         let (_, fields) = collect(async {
-            query("p", &["C".into()], "{}");
+            query("p", &["C".into()], &json!({}));
             results(r#"{"instances":[{},{}]}"#);
         })
         .await;
@@ -189,12 +183,12 @@ mod tests {
     async fn concurrent_slots_do_not_mix_and_fields_are_bounded() {
         let (a, b) = tokio::join!(
             collect(async {
-                query("a", &["é".repeat(1000)], "{}");
+                query("a", &["é".repeat(1000)], &json!({}));
                 tokio::task::yield_now().await;
                 results(r#"{"instances":[],"totalCount":999}"#);
             }),
             collect(async {
-                query("b", &["B".into()], "{}");
+                query("b", &["B".into()], &json!({}));
                 tokio::task::yield_now().await;
                 results(r#"{"instances":[{"text":"private"}]}"#);
             }),
@@ -216,8 +210,8 @@ mod tests {
 
     #[test]
     fn multi_key_order_keeps_its_key_order() {
-        let a = summarize(r#"{"order":{"timestamp":"DESC","name":"ASC"}}"#);
-        let b = summarize(r#"{"order":{"name":"ASC","timestamp":"DESC"}}"#);
+        let a = parsed(r#"{"order":[["timestamp","DESC"],["name","ASC"]]}"#);
+        let b = parsed(r#"{"order":[["name","ASC"],["timestamp","DESC"]]}"#);
         assert_ne!(
             a.1, b.1,
             "different primary sort keys must not share a shape hash"
@@ -232,7 +226,7 @@ mod tests {
             json!([null, 7]),
             json!({"name":"secret"}),
         ] {
-            let (shape, _) = summarize(&json!({"order":order}).to_string());
+            let (shape, _) = summarize(&json!({"order":order}));
             assert!(!shape.contains("secret"));
         }
     }

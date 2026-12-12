@@ -6,6 +6,7 @@ pub(crate) mod facts;
 pub(crate) mod ordered;
 mod overlay;
 pub mod private;
+pub(crate) mod terms;
 pub(crate) mod type_index;
 use crate::identity::resolver::ImportSigners;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
@@ -32,7 +33,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use type_index::TypeRules;
 
-pub(crate) use facts::timestamp_literal;
 use facts::{fact_term, fact_text, signed_timestamp_annotation};
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
@@ -315,6 +315,17 @@ pub(crate) fn query_deadline() -> Duration {
             .filter(|secs| *secs > 0)
             .unwrap_or(30),
     )
+}
+
+/// How the bindings of a `SELECT` row are written.
+#[derive(Clone, Copy)]
+enum Bindings {
+    /// The text of each term, with a literal `?target`/`?t` in its `literal:*:` wire form.
+    Hydrated,
+    /// The text of each term.
+    Text,
+    /// Each term with its kind, datatype and language ([`terms::SparqlTerm`]).
+    Terms,
 }
 
 /// The gate one WS query call runs under: the configured deadline, the
@@ -637,28 +648,33 @@ pub(crate) fn stored_as_literal(target: &str) -> bool {
 /// consumers (TypeScript SDK, `parse_literal_value`) see the same shape they
 /// did before the typed-literal migration.
 fn storage_term_to_target_string(term: &Term) -> String {
-    use percent_encoding::utf8_percent_encode;
-
     match term {
         Term::NamedNode(n) => n.as_str().to_string(),
-        Term::Literal(l) => {
-            let dt = l.datatype().as_str();
-            let val = l.value();
-            match dt {
-                XSD_INTEGER | XSD_DECIMAL | XSD_DOUBLE => format!("literal:number:{val}"),
-                XSD_BOOLEAN => format!("literal:boolean:{val}"),
-                RDF_JSON => {
-                    let encoded = utf8_percent_encode(val, &RFC3986_COMPONENT_ENCODE).to_string();
-                    format!("literal:json:{encoded}")
-                }
-                _ => {
-                    let encoded = utf8_percent_encode(val, &RFC3986_COMPONENT_ENCODE).to_string();
-                    format!("literal:string:{encoded}")
-                }
-            }
-        }
+        Term::Literal(l) => target_string(l.value(), l.datatype().as_str(), false),
         Term::BlankNode(b) => format!("_:{}", b.as_str()),
         Term::Triple(_) => String::new(),
+    }
+}
+
+/// The target string of a value given as its lexical form and datatype: an IRI is its own text, a
+/// typed literal is its `literal:<kind>:` form.
+pub(crate) fn target_string(lexical: &str, datatype: &str, is_iri: bool) -> String {
+    use percent_encoding::utf8_percent_encode;
+
+    if is_iri {
+        return lexical.to_string();
+    }
+    match datatype {
+        XSD_INTEGER | XSD_DECIMAL | XSD_DOUBLE => format!("literal:number:{lexical}"),
+        XSD_BOOLEAN => format!("literal:boolean:{lexical}"),
+        RDF_JSON => {
+            let encoded = utf8_percent_encode(lexical, &RFC3986_COMPONENT_ENCODE).to_string();
+            format!("literal:json:{encoded}")
+        }
+        _ => {
+            let encoded = utf8_percent_encode(lexical, &RFC3986_COMPONENT_ENCODE).to_string();
+            format!("literal:string:{encoded}")
+        }
     }
 }
 
@@ -4355,20 +4371,22 @@ impl SparqlStore {
     /// query builders rely on. For query text supplied by an external or
     /// untrusted caller (who has no reason to expect — or want — a
     /// same-named variable of their own silently reformatted), use
-    /// [`Self::query_arbitrary`] instead.
+    /// [`Self::query_terms`].
     pub fn query(&self, stop: &EvalStop, query_string: &str) -> Result<String, Error> {
-        self.query_internal(stop, query_string, true)
+        self.query_internal(stop, query_string, Bindings::Hydrated)
     }
 
-    /// Execute a caller-supplied read-only SPARQL SELECT query (e.g. the
-    /// `perspective.querySparql` RPC). Unlike [`Self::query`], this never
-    /// re-encodes `?target`/`?t` bindings as wire-format `literal:*:`
-    /// strings — those names are purely an internal convention, and an
-    /// external caller choosing the same name for something unrelated
-    /// (say, `SELECT ?target WHERE { ?r <ad4m://ontology/author> ?target }`)
-    /// should get its plain lexical value back, not a silently mangled one.
+    /// [`Self::query`] without the re-encoding: each binding is the text of its term. For
+    /// a query that names its variables as it likes.
     pub fn query_arbitrary(&self, stop: &EvalStop, query_string: &str) -> Result<String, Error> {
-        self.query_internal(stop, query_string, false)
+        self.query_internal(stop, query_string, Bindings::Text)
+    }
+
+    /// Execute a caller-supplied read-only SPARQL query (the `perspective.querySparql`
+    /// RPC, a SPARQL subscription, the MCP `sparql_query` tool). Each binding of a `SELECT`
+    /// row is a [`terms::SparqlTerm`].
+    pub fn query_terms(&self, stop: &EvalStop, query_string: &str) -> Result<String, Error> {
+        self.query_internal(stop, query_string, Bindings::Terms)
     }
 
     /// [`Self::run_query`], timed (see [`timed`]).
@@ -4376,10 +4394,10 @@ impl SparqlStore {
         &self,
         stop: &EvalStop,
         query_string: &str,
-        hydrate_target_vars: bool,
+        bindings: Bindings,
     ) -> Result<String, Error> {
         timed(query_string, || {
-            self.run_query(stop, query_string, hydrate_target_vars)
+            self.run_query(stop, query_string, bindings)
         })
     }
 
@@ -4387,7 +4405,7 @@ impl SparqlStore {
         &self,
         stop: &EvalStop,
         query_string: &str,
-        hydrate_target_vars: bool,
+        bindings: Bindings,
     ) -> Result<String, Error> {
         // A stop that already fired must fail even on an empty store:
         // Oxigraph consults the token per quad it reads, so a query that
@@ -4407,7 +4425,7 @@ impl SparqlStore {
         // A page or a count the scope index answers runs as a query on its candidates.
         if let Some(json) = ordered::answer(self, stop, query_string, |query| {
             let prepared = self.sparql_evaluator(stop).for_query(query);
-            self.run_prepared(stop, prepared, query_string, hydrate_target_vars)
+            self.run_prepared(stop, prepared, query_string, bindings)
         })? {
             return Ok(json);
         }
@@ -4416,7 +4434,7 @@ impl SparqlStore {
             .parse_query(query_string)
             .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
         Ok(self
-            .run_prepared(stop, prepared, query_string, hydrate_target_vars)?
+            .run_prepared(stop, prepared, query_string, bindings)?
             .json)
     }
 
@@ -4427,7 +4445,7 @@ impl SparqlStore {
         stop: &EvalStop,
         prepared: oxigraph::sparql::PreparedSparqlQuery,
         query_string: &str,
-        hydrate_target_vars: bool,
+        bindings: Bindings,
     ) -> Result<ordered::Rendered, Error> {
         let results = self.execute_on_view(prepared).map_err(|e| {
             let truncated = &query_string[..query_string.len().min(500)];
@@ -4449,33 +4467,34 @@ impl SparqlStore {
                     let mut row = serde_json::Map::new();
                     for var in &vars {
                         if let Some(term) = solution.get(var.as_str()) {
-                            // Variables named `target` (or `t`) are special:
-                            // hydration / relation collection / projection
-                            // code consumes them as wire-format `literal:*:`
-                            // URLs.  Round-tripping typed literals back
-                            // through [`storage_term_to_target_string`]
-                            // keeps the JSON shape the SDK expects (an
-                            // `xsd:integer 5` becomes `literal:number:5` and
-                            // hydrates to a JSON `5`, not the string `"5"`).
-                            // All other variables emit the lexical form so
-                            // SPARQL `FILTER(STR(?x) = ...)` and `COUNT`
-                            // consumers continue to see the raw value. Only
-                            // applied for internal callers — see
-                            // `query_arbitrary` for external/untrusted queries.
-                            let is_target_var =
-                                hydrate_target_vars && (var == "target" || var == "t");
-                            let val = match term {
-                                Term::NamedNode(n) => Value::String(n.as_str().to_string()),
-                                Term::Literal(l) => {
-                                    if is_target_var {
-                                        Value::String(storage_term_to_target_string(term))
-                                    } else {
-                                        // A time reads as links write it ([`facts`]).
-                                        Value::String(facts::timestamp_text(l))
-                                    }
+                            let val = match bindings {
+                                Bindings::Terms => {
+                                    serde_json::to_value(terms::SparqlTerm::from(term))?
                                 }
-                                Term::BlankNode(b) => Value::String(format!("_:{}", b.as_str())),
-                                Term::Triple(_) => Value::Null,
+                                // Variables named `target` (or `t`) are special:
+                                // hydration / relation collection / projection code
+                                // consumes them as wire-format `literal:*:` URLs.
+                                // Round-tripping typed literals back through
+                                // [`storage_term_to_target_string`] keeps the JSON shape
+                                // the SDK expects (an `xsd:integer 5` becomes
+                                // `literal:number:5` and hydrates to a JSON `5`, not the
+                                // string `"5"`). All other variables emit the lexical
+                                // form so `COUNT` consumers see the raw value.
+                                Bindings::Hydrated
+                                    if matches!(term, Term::Literal(_))
+                                        && (var == "target" || var == "t") =>
+                                {
+                                    Value::String(storage_term_to_target_string(term))
+                                }
+                                Bindings::Hydrated | Bindings::Text => match term {
+                                    Term::NamedNode(n) => Value::String(n.as_str().to_string()),
+                                    // A time reads as links write it ([`facts`]).
+                                    Term::Literal(l) => Value::String(facts::timestamp_text(l)),
+                                    Term::BlankNode(b) => {
+                                        Value::String(format!("_:{}", b.as_str()))
+                                    }
+                                    Term::Triple(_) => Value::Null,
+                                },
                             };
                             row.insert(var.clone(), val);
                         }
@@ -4541,7 +4560,7 @@ impl SparqlStore {
         result
     }
 
-    /// `query_arbitrary` on the blocking pool under `stop` — the eval checks
+    /// [`Self::query_terms`] on the blocking pool under `stop` — the eval checks
     /// the token itself, so a stopped eval really ends (the oxigraph
     /// cancellation token fires in its inner quad loop), not merely its
     /// caller stops waiting. The error it reports says why: the deadline
@@ -4559,13 +4578,7 @@ impl SparqlStore {
         let store = self.clone();
         let stop = stop.clone();
         let query = query_string.to_string();
-        // query_arbitrary, not query: this is the arbitrary-caller-supplied-
-        // SPARQL entry point (matches the non-cancellable sparql_query path
-        // one level up in perspective_instance.rs). `query()` re-encodes
-        // external ?target/?t bindings into AD4M's internal literal:*: wire
-        // format, which callers of an ad-hoc query string have no reason to
-        // expect (CodeRabbit review, PR #855).
-        crate::rt::spawn_blocking(move || store.query_arbitrary(&stop, &query))
+        crate::rt::spawn_blocking(move || store.query_terms(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
     }

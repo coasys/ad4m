@@ -346,7 +346,7 @@ pub(crate) async fn create_with(
     // in between would be recorded as this call's expectation and both creates would succeed.
     //
     // `fetch_instance` finds a record by the links of `existence_predicates` (what membership
-    // reads: `class_member` in `model_query::sparql_builder`). Those links are read as
+    // reads, see `model_query/lower.rs`). Those links are read as
     // they stand and recorded into the create's batch, so the commit
     // (`commit_batch_if`, which `mutate` runs for its own batch) refuses it as `ConcurrentWrite`
     // when a create of the same id landed in between. A caller's batch commits elsewhere, so the

@@ -22,7 +22,13 @@ async fn fixture_query(
     query: &ModelQueryInput,
     resolver: &dyn super::types::ShapeResolver,
 ) -> Result<ModelQueryResult, deno_core::anyhow::Error> {
-    super::query::execute_model_query(&store.as_sole_private_owner(), shape, query, resolver).await
+    crate::perspectives::model_query::test_helpers::read_fixture(
+        &store.as_sole_private_owner(),
+        shape,
+        query,
+        resolver,
+    )
+    .await
 }
 
 /// `Placement.node` and `TaskBlock.extractedFrom` are untyped; `node_poly` and
@@ -165,9 +171,15 @@ async fn declared_polymorphic_applies_through_a_union() {
         let store = world(true);
         let query = q(json!({ "include": { "node": node_wire } }));
         let classes = vec!["Placement".to_string(), "EdgeRoute".to_string()];
-        let result = super::union::execute_union_query(&store, &classes, &query, &resolver)
-            .await
-            .unwrap();
+        let result = crate::perspectives::model_query::test_helpers::read_union_fixture(
+            &store,
+            &classes,
+            &query,
+            &resolver,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         let row = result
             .instances
             .iter()
@@ -378,7 +390,7 @@ async fn polymorphic_target_typed_only_by_an_unadmitted_link_falls_back() {
     let (resolver, holder, _) = status_shapes();
     let store = status_world();
     let query = q(json!({ "linkStatus": "SHARED", "include": { "items": true } }));
-    let result = super::query::execute_model_query(
+    let result = crate::perspectives::model_query::test_helpers::read_fixture(
         &store.as_sole_private_owner(),
         holder.as_ref(),
         &query,
@@ -401,7 +413,7 @@ async fn nested_polymorphic_target_typed_only_by_an_unadmitted_link_falls_back()
     let store = status_world();
     let query = q(json!({ "linkStatus": "SHARED",
         "include": { "holder": { "include": { "items": true } } } }));
-    let result = super::query::execute_model_query(
+    let result = crate::perspectives::model_query::test_helpers::read_fixture(
         &store.as_sole_private_owner(),
         shelf.as_ref(),
         &query,
@@ -432,7 +444,7 @@ async fn polymorphic_target_admitted_by_the_read_keeps_its_specific_class() {
     ]);
 
     let top = q(json!({ "include": { "items": true } }));
-    let result = super::query::execute_model_query(
+    let result = crate::perspectives::model_query::test_helpers::read_fixture(
         &store.as_sole_private_owner(),
         holder.as_ref(),
         &top,
@@ -443,7 +455,7 @@ async fn polymorphic_target_admitted_by_the_read_keeps_its_specific_class() {
     assert_eq!(item_classes(&result.instances[0]["items"]), expected);
 
     let nested = q(json!({ "include": { "holder": { "include": { "items": true } } } }));
-    let result = super::query::execute_model_query(
+    let result = crate::perspectives::model_query::test_helpers::read_fixture(
         &store.as_sole_private_owner(),
         shelf.as_ref(),
         &nested,

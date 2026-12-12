@@ -46,7 +46,7 @@ function setup() {
     }
 }
 
-const model = { className: 'Recipe', queryJson: '{"limit":10}' }
+const model = { className: 'Recipe', query: { limit: 10 } }
 const project = (raw: any) => raw.instances.map((i: any) => i.id) as string[]
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
 
@@ -95,7 +95,7 @@ describe('live entries of the mirror', () => {
         const other = setup()
         await Promise.all([
             one.client.liveQuery('p1', model, project).first,
-            one.client.liveQuery('p1', { ...model, queryJson: '{"limit":11}' }, project).first,
+            one.client.liveQuery('p1', { ...model, query: { limit: 11 } }, project).first,
             one.client.liveQuery('p2', model, project).first,
             one.client.liveQuery('p1', { sparql: 'SELECT ?s WHERE { ?s ?p ?o }' }, (rows) => rows).first,
             other.client.liveQuery('p1', model, project).first,
@@ -326,7 +326,7 @@ describe('live entries of the mirror', () => {
             const { client, calls } = setup()
             const live = client.liveQuery('p1', model, project)
             await live.first
-            const answer = await client.modelQuery('p1', model.className, model.queryJson)
+            const answer = await client.modelQuery('p1', model.className, model.query)
             expect(answer).toEqual({ instances: [{ id: 'a' }], totalCount: 1 })
             expect(calls('perspective.modelQuery')).toBe(0)
             // a copy: changing it does not change the live query
@@ -350,7 +350,7 @@ describe('live entries of the mirror', () => {
             await client.liveQuery('p1', model, project).first
             const signal = AbortSignal.abort()
             await client.querySparql('p1', text, { signal })
-            await client.modelQuery('p1', model.className, model.queryJson, { signal })
+            await client.modelQuery('p1', model.className, model.query, { signal })
             expect(calls('perspective.querySparql')).toBe(1)
             expect(calls('perspective.modelQuery')).toBe(1)
         })
@@ -359,11 +359,11 @@ describe('live entries of the mirror', () => {
             const { client, calls } = setup()
             const live = client.liveQuery('p1', model, project)
             // still loading
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
             await live.first
-            await client.modelQuery('p1', model.className, '{"limit":11}')
-            await client.modelQuery('p2', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, { limit: 11 })
+            await client.modelQuery('p2', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(3)
         })
 
@@ -371,11 +371,11 @@ describe('live entries of the mirror', () => {
             const { client, calls, push, subscriptionId } = setup()
             await client.liveQuery('p1', model, project).first
             await client.addLinks('p1', [])
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
 
             push({ subscriptionId: subscriptionId(), revision: 1, ids: ['a', 'b'], upsert: [{ id: 'b' }], totalCount: 2 })
-            const answer = await client.modelQuery('p1', model.className, model.queryJson)
+            const answer = await client.modelQuery('p1', model.className, model.query)
             expect(answer.instances.map((i: any) => i.id)).toEqual(['a', 'b'])
             expect(calls('perspective.modelQuery')).toBe(1)
         })
@@ -384,11 +384,11 @@ describe('live entries of the mirror', () => {
             const { client, calls, push, subscriptionId } = setup()
             await client.liveQuery('p1', model, project).first
             await client.mutate('p1', [])
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
 
             push({ subscriptionId: subscriptionId(), revision: 1, ids: ['a', 'b'], upsert: [{ id: 'b' }], totalCount: 2 })
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
         })
 
@@ -397,13 +397,13 @@ describe('live entries of the mirror', () => {
             const live = client.liveQuery('p1', model, project)
             await live.first
             mirror.markAllStale()
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
             // the live snapshot stays for display
             expect(live.getSnapshot()).toMatchObject({ status: 'ready', data: ['a'] })
             reconnect()
             await flush()
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
         })
 
@@ -411,7 +411,7 @@ describe('live entries of the mirror', () => {
             const { client, calls } = setup()
             await client.liveQuery('p1', model, project).first
             await client.addLinks('p2', [])
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(0)
         })
 
@@ -420,10 +420,10 @@ describe('live entries of the mirror', () => {
             const live = client.liveQuery('p1', model, project)
             await live.first
             live.dispose()
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(0)
             await jest.advanceTimersByTimeAsync(DEFAULT_KEEP_ALIVE_MS)
-            await client.modelQuery('p1', model.className, model.queryJson)
+            await client.modelQuery('p1', model.className, model.query)
             expect(calls('perspective.modelQuery')).toBe(1)
         })
     })
@@ -452,7 +452,7 @@ describe('live results around a loss, a resync and a write', () => {
         await live.first
         const asked: number[] = []
         live.subscribe(() => {
-            client.modelQuery('p1', model.className, model.queryJson).catch(() => {})
+            client.modelQuery('p1', model.className, model.query).catch(() => {})
             asked.push(calls('perspective.modelQuery'))
         })
         asked.length = 0
@@ -480,11 +480,11 @@ describe('live results around a loss, a resync and a write', () => {
         resolveResync({ revision: 5, result: { instances: [{ id: 'a' }], totalCount: 1 } })
         await flush()
         expect(live.getSnapshot().data).toEqual(['a', 'b'])
-        await client.modelQuery('p1', model.className, model.queryJson)
+        await client.modelQuery('p1', model.className, model.query)
         expect(calls('perspective.modelQuery')).toBe(1)
         // the update after the write opens it
         push({ subscriptionId: subscriptionId(), revision: 7, ids: ['a', 'b', 'c'], upsert: [{ id: 'c' }], totalCount: 3 })
-        const answer = await client.modelQuery('p1', model.className, model.queryJson)
+        const answer = await client.modelQuery('p1', model.className, model.query)
         expect(calls('perspective.modelQuery')).toBe(1)
         expect(answer.instances.map((i: any) => i.id)).toEqual(['a', 'b', 'c'])
     })
@@ -518,11 +518,11 @@ describe('the barrier of a write', () => {
         s.resync()
         await flush()
         expect(s.live.getSnapshot().data).toEqual(['a', 'b'])
-        await s.client.modelQuery('p1', model.className, model.queryJson)
+        await s.client.modelQuery('p1', model.className, model.query)
         expect(s.calls('perspective.modelQuery')).toBe(1)
         // an update applied live after all of it opens it
         update(s, 7, ['a', 'b', 'c'])
-        await s.client.modelQuery('p1', model.className, model.queryJson)
+        await s.client.modelQuery('p1', model.className, model.query)
         expect(s.calls('perspective.modelQuery')).toBe(1)
     })
 
@@ -533,7 +533,7 @@ describe('the barrier of a write', () => {
         s.mirror.markAllStale(false)
         s.resync()
         await flush()
-        await s.client.modelQuery('p1', model.className, model.queryJson)
+        await s.client.modelQuery('p1', model.className, model.query)
         expect(s.calls('perspective.modelQuery')).toBe(1)
     })
 

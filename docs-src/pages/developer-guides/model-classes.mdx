@@ -281,6 +281,7 @@ The `getter` option accepts a SPARQL SELECT expression that returns a single `?v
 averageRating: number = 0;
 ```
 
+The executor runs the getter inside the model query, as a `LATERAL` subquery with `<Base>` bound to each instance, so one store query returns the instances with their getter values. A getter runs for the instances of the returned page only. Because the getter body is part of that query, the prefixes the executor defines (`rdf:`, `rdfs:`, `xsd:`, `sh:`, `prov:`, `ldp:`, `ad4m:`) work in it, and the getter's own `LIMIT` applies to each instance. A `where` or `order` on a getter property reads the getter's value.
 
 
 #### The `transform` option
@@ -878,6 +879,8 @@ const recipes = await Recipe.findAll(perspective, {
 
 `eq` exists so a value can sit beside `author` in one operator object (see below). It takes a value or an array (any of), and cannot be combined with the other value operators.
 
+A single-valued property can hold more than one link, when two agents each wrote a value. `where` matches any of them, while `order` and the `$` counts read the current value, the one the instance shows. An empty string counts as no value for `not` and `order`.
+
 ### Filtering by Author
 
 Every link records who wrote it. `author` in a `where` can ask about one link or about the whole instance, and where you put it decides which.
@@ -911,7 +914,7 @@ This matters wherever `author` works as an authority check, such as role gating.
 
 **Scope stays in its object.** A top-level `author` does not reach into `AND`/`OR`/`NOT` sub-clauses, and an `author` inside a sub-clause applies only to its own object's properties. `{ agent: did, OR: [{ author: admin }, { author: lead }] }` is a bare `agent` condition and a bare `author`. Write `{ agent: { eq: did, author: [admin, lead] } }` for "admin or lead wrote the `agent` link".
 
-**Where it runs, and when it is refused.** A per-link `author` (nested, or the per-link half of side by side) is checked in the store, on each link's own author, so `findAll`, `count` and paginated queries agree. If any part of the query can only be evaluated after it runs (`timestamp`, a getter property, a relation `some`/`none` whose clause the store cannot express, or an operator the store cannot express), a per-link `author` makes the query fail with an error. At that stage each instance has only its single `.author`, and the engine refuses rather than check the wrong author. `author` nested under a getter property, `timestamp` or `id` is an error too, since there is no link to check.
+**Where it runs, and when it is refused.** A per-link `author` (nested, or the per-link half of side by side) is checked in the store, on each link's own author, so `findAll`, `count` and paginated queries agree. A value that a Language holds (`resolveLanguage` other than `literal`) is tested after the query runs, where each instance has only its single `.author`. A per-link `author`, `some` or `none` that is on such a property, or in one `OR` or `NOT` with it, makes the query fail with an error, and so does a top-level `author` beside such a property: the engine refuses rather than check the wrong author. Conditions on other properties beside it are still checked on their links. `author` nested under a getter property, `timestamp` or `id` is an error too, since there is no link to check.
 
 A condition on the value alone, such as `{ agent: did }`, accepts a link from any author. The instance JSON does not change: `.author` is still the author of the earliest link, and a property still reads its latest value.
 
@@ -981,6 +984,8 @@ const recipes = await Recipe.findAll(perspective, {
 
 The sub-query accepts: `where`, `order`, `limit`, `offset`, `include`, and `properties`.
 
+An included relation with no member is `[]`, or `null` for a to-one relation. An included to-one relation is the instance itself, not an array.
+
 `limit` and `offset` apply to **each parent** on its own: `include: { comments: { limit: 5 } }` on a page of twenty recipes gives every recipe its own five comments (chosen by the include's `order`, or oldest first without one). A comment linked from two recipes counts toward each. A `polymorphic` include refuses both.
 
 ### Sparse Fieldsets with `properties`
@@ -1029,7 +1034,7 @@ post.__links["app://revoked"]; // [] when there is no such link
 - **Local properties:** for a property declared `local: true`, only the agent's own local links are returned, the same rule hydration applies.
 - **Not one snapshot:** the rows come from a second read. A member added or removed between the two reads can appear in the relation but not in `__links`, or the other way round. If you date members by their own link, treat a member with no row as an error. Don't fall back to `createdAt`, which is earlier and so would widen any "since" window.
 
-The option is also accepted by the raw RPC: `perspective.modelQuery("Post", JSON.stringify({ links: ["comments"] }))`.
+The option is also accepted by the raw RPC: `perspective.modelQuery("Post", { links: ["comments"] })`.
 
 ### Parent-Scoped Queries
 
@@ -1086,7 +1091,7 @@ Each result is an instance of the class it was read as, and carries `__subjectCl
 
 These are refused with an error rather than approximated: a `parent` scope with `limitPerAnchor` or `levels` (each class would slice its own rows per anchor), and an `order` key on a related record (`"author.name"`), which needs every class to declare the relation. A `parent` given as a model class must resolve to the same predicate for every class; otherwise pass the predicate itself. Likewise a `$` projection that two classes declare over relations to different target classes is refused; query those classes separately.
 
-The raw RPC takes the classes as an array: `perspective.modelQuery(["Placement", "EdgeRoute"], JSON.stringify({ limit: 50 }))`.
+The raw RPC takes the classes as an array: `perspective.modelQuery(["Placement", "EdgeRoute"], { limit: 50 })`.
 
 ### Abstract Classes
 
@@ -1229,7 +1234,7 @@ A link makes an instance a member when it is a flag or a required property of th
 
 ### Query Engine
 
-`Ad4mModel` uses the **SPARQL query engine** for all query operations. The executor compiles queries to SPARQL for Oxigraph to execute, then hydrates results back into model instances.
+`Ad4mModel` uses the **SPARQL query engine** for all query operations. The executor compiles each query to SPARQL, one query for the page with its includes and counts, and builds model instances from the rows.
 
 ```typescript
 // All queries execute server-side via SPARQL

@@ -175,7 +175,7 @@ impl World {
                 "perspective.modelQuery",
                 json!({
                     "class_name": "Task",
-                    "query_json": json!({ "where": { "id": id }, "limit": 1 }).to_string(),
+                    "query": { "where": { "id": id }, "limit": 1 },
                 }),
             )
             .await;
@@ -208,6 +208,54 @@ fn error_for<'a>(errors: &'a [Value], property: &str) -> &'a Value {
         .iter()
         .find(|e| e["property"] == property)
         .unwrap_or_else(|| panic!("no error names {property}: {errors:?}"))
+}
+
+/// The RPC takes the typed query: a key it does not know is a 400 that names it, at the top
+/// and in a nested input, never a query that runs without it.
+#[tokio::test]
+async fn a_model_query_with_a_key_the_executor_does_not_know_is_refused() {
+    let world = World::new().await;
+    world.create(json!({ "title": "Ship it" })).await;
+
+    for (query, key) in [
+        (json!({ "limti": 1 }), "limti"),
+        (json!({ "deepQuery": true }), "deepQuery"),
+        (
+            json!({ "include": { "labels": { "offest": 1 } } }),
+            "offest",
+        ),
+        (
+            json!({ "parent": { "id": "ns://p", "predicat": "ns://has" } }),
+            "predicat",
+        ),
+        (
+            json!({ "where": { "title": { "containz": "Ship" } } }),
+            "containz",
+        ),
+    ] {
+        let refused = world
+            .call(
+                "perspective.modelQuery",
+                json!({ "class_name": "Task", "query": query }),
+            )
+            .await
+            .expect_err(&format!("{query} must be refused"));
+        assert!(
+            refused.message.contains(key),
+            "{query}: the refusal names `{key}`, got {} {}",
+            refused.code,
+            refused.message
+        );
+    }
+
+    let text = world
+        .call(
+            "perspective.modelQuery",
+            json!({ "class_name": "Task", "query": r#"{"limit":1}"# }),
+        )
+        .await
+        .expect_err("a query as JSON text must be refused");
+    assert_eq!(text.code, 400, "{}", text.message);
 }
 
 #[tokio::test(flavor = "multi_thread")]

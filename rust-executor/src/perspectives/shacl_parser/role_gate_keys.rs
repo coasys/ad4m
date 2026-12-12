@@ -20,7 +20,7 @@
 //! `equals`, which is passed to `model_query` as it is. `WhereOps` does not
 //! refuse an unknown key there: the object falls through to a `SubClause`,
 //! which matches no value, so the condition fails closed
-//! (`filtering::tests::an_unknown_operator_key_falls_through_to_a_subclause_that_matches_nothing`).
+//! (`late::tests::an_unknown_operator_key_falls_through_to_a_subclause_that_matches_nothing`).
 //!
 //! Only the rule is strict. `requires` guards and `context` use the same
 //! `ModelQuery` type and keep serde's lenient decode, so a flow definition

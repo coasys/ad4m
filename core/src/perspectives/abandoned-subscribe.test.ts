@@ -111,11 +111,11 @@ const mention = {
     perspective: '9995ba16-d14f-43c1-b2c3-83b9474633a0',
     channel: '',
     className: 'ad4m://TextContent',
-    query: JSON.stringify({ where: { OR: [{ text: { contains: 'Data', author: { not: ME } } }] }, links: ['text'] }),
+    query: { where: { OR: [{ text: { contains: 'Data', author: { not: ME } } }] }, links: ['text'] },
     terms: ['Data', ME],
     did: ME,
     mentionClass: 'ad4m://Mentioning',
-    mentionQuery: JSON.stringify({ where: { mentions: { eq: ME, author: { not: ME } } }, links: ['mentions'] }),
+    mentionQuery: { where: { mentions: { eq: ME, author: { not: ME } } }, links: ['mentions'] },
 }
 
 const quiet = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }
@@ -204,7 +204,7 @@ describe('a subscribe the client gave up on', () => {
         executor.firstResultMs = 1_000
         executor.transitMs = 50
         const controller = new AbortController()
-        const call = perspectives.subscribe('p', { className: 'ad4m://TextContent', queryJson: '{}' }, { signal: controller.signal })
+        const call = perspectives.subscribe('p', { className: 'ad4m://TextContent', query: {} }, { signal: controller.signal })
         call.catch(() => {})
         // Abort after the executor answered, before the answer arrives: the cancel finds nothing in flight.
         await jest.advanceTimersByTimeAsync(1_020)

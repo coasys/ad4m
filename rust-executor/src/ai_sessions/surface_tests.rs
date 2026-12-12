@@ -207,6 +207,10 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
             json!({"class_name": class, "base_uri": base}),
         ),
         ("instance_transcript", json!({"parent": base})),
+        (
+            "sparql_query",
+            json!({"query": "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"}),
+        ),
         ("get_children", json!({"parent": base})),
         (
             "flow_state",

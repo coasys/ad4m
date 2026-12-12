@@ -1,8 +1,8 @@
-//! `author` in a where clause, end to end through `execute_model_query` (#1114).
+//! `author` in a where clause, end to end through `read_model`.
 //!
 //! The invariant these suites prove: a per-link `author` is a condition on the
 //! **link that carries the property value**, not on the instance's earliest
-//! link. See [`super::link_author`] for the three forms.
+//! link. See [`super::lower::filter_of`] for the forms.
 //!
 //! This is the role-gating case from #1046 §1. A role query
 //! `{ agent: <candidate>, author: <admin> }` used to be matched after
@@ -26,7 +26,6 @@ mod nested;
 mod refusals;
 mod side_by_side;
 
-use super::query::execute_model_query;
 use super::shape::parse_shape_from_json;
 use super::test_helpers::StaticShapeResolver;
 use super::types::{ModelQueryInput, ModelQueryResult, ModelShape};
@@ -148,7 +147,7 @@ async fn try_run(
     resolver: &StaticShapeResolver,
     query: Value,
 ) -> Result<ModelQueryResult, Error> {
-    execute_model_query(store, shape, &input(query), resolver).await
+    super::test_helpers::read_fixture(store, shape, &input(query), resolver).await
 }
 
 async fn run(store: &SparqlStore, query: Value) -> ModelQueryResult {

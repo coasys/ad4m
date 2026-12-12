@@ -4,7 +4,7 @@
 //! `?_anchor` bound, and its `LIMIT` is the limit of that anchor. These tests read the result a
 //! caller gets, and compare it with the newest N of each parent computed by hand from the links.
 
-use super::test_helpers::{execute_model_query_from_json, signed_link};
+use super::test_helpers::{read_from_json, signed_link};
 use super::types::{ModelQueryInput, OrderDirection, Scope, ScopeDirection};
 use crate::perspectives::sparql_store::SparqlStore;
 
@@ -75,7 +75,7 @@ fn per_anchor(ids: &[&str], limit: usize) -> ModelQueryInput {
 }
 
 async fn ids_of(store: &SparqlStore, query: &ModelQueryInput) -> Vec<String> {
-    execute_model_query_from_json(store, "Comment", query, COMMENT_SHAPE_JSON)
+    read_from_json(store, "Comment", query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute")
         .instances
@@ -144,6 +144,65 @@ async fn a_parent_without_replies_and_an_unknown_parent_give_nothing() {
     assert!(ids_of(&store, &per_anchor(&["we://nobody"], 3))
         .await
         .is_empty());
+}
+
+/// A limit chooses what is read, not how many match: a limit of 0 reads nothing, and its total
+/// still counts every reply.
+#[tokio::test]
+async fn a_limit_of_zero_reads_nothing_and_counts_every_reply() {
+    let (store, replies) = thread_store();
+    for limit in [0, 2] {
+        let mut query = per_anchor(&["we://p2"], limit);
+        query.count = Some(true);
+        let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+            .await
+            .expect("query should execute");
+        assert_eq!(result.instances.len(), limit, "limit {limit}");
+        assert_eq!(
+            result.total_count,
+            Some(replies[1].1.len()),
+            "limit {limit}"
+        );
+    }
+}
+
+/// A per-anchor bound chooses in the store, before a value that a Language resolves is read:
+/// a `where` or an `order` on such a property is refused with it, not answered from the cut.
+#[tokio::test]
+async fn a_per_anchor_bound_refuses_a_language_value_in_where_or_order() {
+    let (store, _) = thread_store();
+    let shape = COMMENT_SHAPE_JSON.replace(
+        r#""properties": {"#,
+        r#""properties": { "file": { "predicate": "we://file", "resolveLanguage": "QmFiles" },"#,
+    );
+    let mut levels = per_anchor(&["we://p1"], 1);
+    if let Some(Scope::Traverse {
+        limit_per_anchor,
+        levels: by_level,
+        ..
+    }) = &mut levels.parent
+    {
+        *limit_per_anchor = None;
+        *by_level = Some(vec![1]);
+    }
+    for scope in [per_anchor(&["we://p1"], 1), levels] {
+        let mut by_where = scope.clone();
+        by_where.where_clause =
+            Some(serde_json::from_value(serde_json::json!({ "file": "x" })).unwrap());
+        let mut by_order = scope.clone();
+        by_order.order = Some(vec![("file.name".to_string(), OrderDirection::ASC)]);
+        for query in [by_where, by_order] {
+            let refusal = read_from_json(&store, "Comment", &query, &shape)
+                .await
+                .expect_err("refused");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("before a value that a Language resolves"),
+                "{refusal}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

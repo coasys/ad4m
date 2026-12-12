@@ -10,7 +10,7 @@ use crate::agent::capabilities::*;
 use crate::helpers::can_access_perspective_with_did;
 use crate::perspectives::flow_instance::refusal::FlowError;
 use crate::perspectives::model_query::types::ModelShape;
-use crate::perspectives::model_query::QueryClasses;
+use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::perspective_instance::{
     is_sparql_query, result_json, SubscriptionIdTaken, PROLOG_LIVE_QUERY_UNSUPPORTED,
 };
@@ -764,14 +764,14 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
     match (body.model, body.sparql) {
         (Some(model), None) => {
             let classes = classes_of(model.class_name, model.class_names)?;
-            crate::call_diag::model::query(&body.uuid, classes.names(), &model.query_json);
+            crate::call_diag::model::query(&body.uuid, classes.names(), &params["model"]["query"]);
             let perspective = guarded_perspective_as(&params, &ctx).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .model_subscribe_and_query(
                     &gate.stop(),
                     classes,
-                    model.query_json,
+                    model.query,
                     subscription_id,
                     connection_id.clone(),
                     subscriber(&ctx),
@@ -975,12 +975,16 @@ async fn subject_classes_of_handler(
 
 async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let classes = query_classes(&params)?;
-    let query_json = params.require_str("query_json")?;
+    let raw = params
+        .get("query")
+        .ok_or_else(|| WsRpcError::bad_request("Missing required parameter: 'query'"))?;
     crate::call_diag::model::query(
         &crate::api::guards::UUID_PARAM.require(&params)?,
         classes.names(),
-        &query_json,
+        raw,
     );
+    let query = ModelQueryInput::deserialize(raw)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid parameter 'query': {e}")))?;
 
     let perspective = guarded_perspective_as(&params, &ctx).await?;
 
@@ -988,7 +992,7 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
     // close, one of the connection's running-query slots.
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     match perspective
-        .model_query_classes_stopped(&gate.stop(), &classes, &query_json)
+        .model_query_classes_stopped(&gate.stop(), &classes, &query)
         .await
     {
         Ok(json) => {
@@ -996,57 +1000,6 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
             Ok(Value::String(json))
         }
         Err(e) => Err(query_eval_error_ws(e)),
-    }
-}
-
-async fn evaluate_getters_handler(
-    params: Value,
-    ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let class_name = params.require_str("class_name")?;
-
-    // Parse instance_ids array
-    let instance_ids: Vec<String> = params
-        .get("instance_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Parse optional property_names array
-    let property_names: Option<Vec<String>> = params
-        .get("property_names")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        });
-
-    let perspective = guarded_perspective_as(&params, &ctx).await?;
-
-    // The same gate every query call gets. The eval runs on a blocking
-    // thread under a clone of its stop, which the gate still owns: a
-    // cancel, the deadline, or this call's future dropped ends the eval.
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
-    let stop = gate.stop();
-    let result = crate::rt::spawn_blocking(move || {
-        perspective.evaluate_getters_stopped(
-            &stop,
-            &class_name,
-            &instance_ids,
-            property_names.as_deref(),
-        )
-    })
-    .await;
-
-    match result {
-        Ok(Ok(json)) => Ok(Value::String(json)),
-        Ok(Err(e)) => Err(query_eval_error_ws(e)),
-        Err(e) => Err(WsRpcError::internal(format!("Task join error: {}", e))),
     }
 }
 
@@ -1200,7 +1153,7 @@ async fn run_interpretation_handler(
 
     // Bound the LLM call: a stalled provider must not pin a WS request slot
     // indefinitely. Matches the pattern used by `query_sparql` /
-    // `model_query_handler` / `evaluate_getters_handler`, but with a longer
+    // `model_query_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
     let bases = match crate::rt::time::timeout(
@@ -2102,12 +2055,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(query());
-    map.method::<PerspectiveEvaluateGettersParams, String>(
-        "perspective.evaluateGetters",
-        evaluate_getters_handler,
-    )
-    .read()
-    .guard(query());
     map.method::<RunInterpretationRequest, Vec<String>>(
         "perspective.runInterpretation",
         run_interpretation_handler,
@@ -2326,7 +2273,7 @@ pub struct ModelLiveParams {
     pub class_name: Option<String>,
     #[ts(optional)]
     pub class_names: Option<Vec<String>>,
-    pub query_json: String,
+    pub query: ModelQueryInput,
 }
 
 #[derive(Deserialize, TS)]
@@ -2430,7 +2377,7 @@ pub struct PerspectiveModelQueryParams {
     pub class_name: Option<String>,
     #[ts(optional)]
     pub class_names: Option<Vec<String>>,
-    pub query_json: String,
+    pub query: ModelQueryInput,
 }
 
 /// The classes a `modelQuery` call names: `class_name` or
@@ -2471,18 +2418,6 @@ pub struct PerspectiveSubjectClassesOfParams {
     pub uuid: String,
     #[ts(optional)]
     pub uris: Option<Vec<String>>,
-}
-
-/// Wire names stay snake_case, as the handler reads them.
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveEvaluateGettersParams {
-    pub uuid: String,
-    pub class_name: String,
-    #[ts(optional)]
-    pub instance_ids: Option<Vec<String>>,
-    #[ts(optional)]
-    pub property_names: Option<Vec<String>>,
 }
 
 /// Register a neighbourhood auto-processor on a perspective. See

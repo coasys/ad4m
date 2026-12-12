@@ -24,7 +24,7 @@ import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { RegisterResult } from "../generated/api/RegisterResult";
-import type { MutateOp, PerspectiveMutateResult, Returns } from "../generated/api";
+import type { ModelQueryInput, MutateOp, PerspectiveMutateResult, Returns } from "../generated/api";
 
 import { SHACLShape } from "../shacl/SHACLShape";
 import { SHACLFlow } from "../shacl/SHACLFlow";
@@ -518,7 +518,7 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Execute a model query — the executor-side replacement for SPARQL query building + JS hydration.
+     * Run a model query in the executor.
      *
      * The executor resolves the model's shape from the perspective's SHACL
      * triples (written by `registerShapes`).  Callers no longer ship shape
@@ -527,11 +527,12 @@ export class PerspectiveProxy {
      * @param className - The model class name (e.g. "Recipe"), or several: one
      *   query over their union, whose rows carry `__subjectClass` and
      *   `__subjectClasses` (#1238)
-     * @param queryJson - Structured query as JSON string
+     * @param query - The query. The executor refuses a key it does not know.
+     *   `Ad4mModel` builds this from a class (`prepareModelQueryParams`)
      * @returns Object with `instances` array, `totalCount` when the query sets `count: true`
      */
-    async modelQuery(className: string | string[], queryJson: string, options?: CallOptions): Promise<{ instances: any[], totalCount?: number }> {
-        return await this.#client.modelQuery(this.#handle.uuid, className, queryJson, options);
+    async modelQuery(className: string | string[], query: ModelQueryInput, options?: CallOptions): Promise<{ instances: any[], totalCount?: number }> {
+        return await this.#client.modelQuery(this.#handle.uuid, className, query, options);
     }
 
     /** Resolve each URI to the names of every subject class it is an instance of.
@@ -567,28 +568,6 @@ export class PerspectiveProxy {
     async subjectClassesOf(uris: string[]): Promise<Record<string, string[]>> {
         if (uris.length === 0) return {};
         return await this.#client.subjectClassesOf(this.#handle.uuid, uris);
-    }
-
-    /**
-     * Evaluate property getters for a batch of instances in a single RPC call.
-     * Returns a map of `{ instanceId: { prop: value, ... } }`.
-     *
-     * Use this instead of `Ad4mModel.evaluateGetters()` for lazy-loading
-     * getter-backed properties on visible items (e.g. `replyingTo` on messages).
-     *
-     * @param className - The model class name (e.g. "Message")
-     * @param instanceIds - Array of instance base expression URIs
-     * @param propertyNames - Optional subset of property names to evaluate
-     * @returns Map of instance ID → evaluated property values
-     */
-    async evaluateGetters(
-        className: string,
-        instanceIds: string[],
-        propertyNames?: string[],
-    ): Promise<Record<string, Record<string, any>>> {
-        return await this.#client.evaluateGetters(
-            this.#handle.uuid, className, instanceIds, propertyNames,
-        );
     }
 
     /**
@@ -1190,11 +1169,10 @@ export class PerspectiveProxy {
             return `?base <${t.predicate}> ${target} .`;
         }).join('\n    ');
 
-        const results = await this.querySparql(
+        const results = await this.querySparql<SparqlRows>(
             `SELECT DISTINCT ?base WHERE {\n    ${patterns}\n}`
         );
-        if (!Array.isArray(results)) return [];
-        return results.map((row: any) => row.base);
+        return results.map(row => row.base.value as string);
     }
 
     /** Returns all subject instances of the given subject class.

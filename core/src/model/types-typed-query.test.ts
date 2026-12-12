@@ -320,7 +320,6 @@ expectAssignable<TypedQuery<Post>>({
   order: { views: "DESC" },
   include: { comments: { limit: 5 }, $commentCount: { from: "comments", count: true } },
   includeAll: false,
-  deepQuery: true,
   limit: 20,
   offset: 0,
   count: true,

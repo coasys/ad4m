@@ -39,16 +39,18 @@ describe('perspective.liveSparql', () => {
     expect(client.disposeQuerySubscription).toHaveBeenCalledWith('test-uuid', 'sub-1');
   });
 
+  const term = (value: string) => ({ type: 'literal' as const, value });
+
   it('publishes a copy of the rows, so changing `data` does not corrupt later diffs', async () => {
-    const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 }));
+    const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [{ s: term('a') }], revision: 0 }));
     let push!: (u: any) => void;
     client.onQueryUpdate = (cb: any) => { push = cb; return () => {}; };
     const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }');
     const rows = await live.first;
-    rows.push({ s: 'x' });
-    rows[0].s = 'changed';
-    push({ subscriptionId: 'sub-1', revision: 1, added: [{ s: 'b' }], removed: [] });
-    expect(live.getSnapshot().data).toEqual([{ s: 'a' }, { s: 'b' }]);
+    rows.push({ s: term('x') });
+    rows[0].s.value = 'changed';
+    push({ subscriptionId: 'sub-1', revision: 1, added: [{ s: term('b') }], removed: [] });
+    expect(live.getSnapshot().data).toEqual([{ s: term('a') }, { s: term('b') }]);
     live.dispose();
   });
 
@@ -138,6 +140,22 @@ describe('PerspectiveProxy resolves a template object to a registered class', ()
 
     await expect(proxy.getSubjectData({ title: '' }, 'expr://1')).rejects.toThrow('Could not resolve subject class name');
     expect(client.getSubjectData).not.toHaveBeenCalled();
+  });
+});
+
+describe('PerspectiveProxy.getAllSubjectInstances', () => {
+  it('reads each base from the value of its SPARQL term', async () => {
+    const client: any = {
+      shapes: jest.fn().mockResolvedValue([
+        { name: 'Post', hash: 'h', shape: { target_class: 'app://Post', properties: [], constructor_actions: [{ predicate: 'app://type', target: 'app://Post' }] } },
+      ]),
+      querySparql: jest.fn().mockResolvedValue([{ base: { type: 'uri', value: 'app://post/1' } }]),
+      getSubjectData: jest.fn().mockResolvedValue('{"title":"a"}'),
+    };
+
+    const instances = await createProxy(client).getAllSubjectInstances('Post' as any);
+
+    expect(instances).toEqual([{ id: 'app://post/1', title: 'a' }]);
   });
 });
 

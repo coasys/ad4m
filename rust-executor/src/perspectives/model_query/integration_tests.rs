@@ -1,16 +1,6 @@
-use super::getters::{
-    convert_ask_to_batched_select, evaluate_getters, inject_values_into_select,
-    strip_trailing_limit,
-};
-use super::projection::{
-    build_projection_order_clause, build_projection_where_patterns, resolve_projections,
-};
-use super::query::execute_model_query;
 use super::shape::parse_shape_from_json;
-use super::sparql_builder::build_instance_sparql;
 use super::test_helpers::{
-    evaluate_getters_batch_from_json, execute_model_query_from_json, signed_link,
-    StaticShapeResolver,
+    read_fixture, read_from_json, signed_link, signed_link_by, StaticShapeResolver,
 };
 use super::types::{ModelQueryInput, ModelShape, Scope, ScopeDirection, ShapeProperty};
 use super::utils::literal_percent_encode;
@@ -97,7 +87,7 @@ async fn local_property_hydrates_only_from_local_links() {
         ))
         .unwrap();
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Cache",
         &ModelQueryInput::default(),
@@ -134,7 +124,7 @@ async fn local_property_hydrates_only_from_local_links() {
         ))
         .unwrap();
 
-    let result2 = execute_model_query_from_json(
+    let result2 = read_from_json(
         &store2,
         "Cache",
         &ModelQueryInput::default(),
@@ -193,7 +183,7 @@ async fn test_full_model_query_with_where_filter() {
 
     // Query without WHERE - should find 1 instance
     let query_no_where = ModelQueryInput::default();
-    let result = execute_model_query_from_json(&store, "Recipe", &query_no_where, shape_json)
+    let result = read_from_json(&store, "Recipe", &query_no_where, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -216,7 +206,7 @@ async fn test_full_model_query_with_where_filter() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result2 = execute_model_query_from_json(&store, "Recipe", &query_with_where, shape_json)
+    let result2 = read_from_json(&store, "Recipe", &query_with_where, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -281,7 +271,7 @@ async fn test_where_clause_raw_uri_property() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Todo", &query, shape_json)
+    let result = read_from_json(&store, "Todo", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -350,7 +340,7 @@ async fn test_where_clause_literal_prop_with_raw_uri_value() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Todo", &query, shape_json)
+    let result = read_from_json(&store, "Todo", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -498,7 +488,7 @@ async fn test_shared_predicate_relations_all_populated_via_store() {
     }"#;
 
     let query = ModelQueryInput::default();
-    let result = execute_model_query_from_json(&store, "Channel", &query, shape_json)
+    let result = read_from_json(&store, "Channel", &query, shape_json)
         .await
         .unwrap();
 
@@ -626,7 +616,7 @@ async fn test_shared_predicate_with_unique_predicates_no_cross_contamination() {
     }"#;
 
     let query = ModelQueryInput::default();
-    let result = execute_model_query_from_json(&store, "Parent", &query, shape_json)
+    let result = read_from_json(&store, "Parent", &query, shape_json)
         .await
         .unwrap();
 
@@ -647,127 +637,129 @@ async fn test_shared_predicate_with_unique_predicates_no_cross_contamination() {
     assert_eq!(special[0].as_str().unwrap(), special_child_iri);
 }
 
-// --- IncludeProjection helpers ---
+// ---------------------------------------------------------------------------
+// `$` projections: a count or a list per instance
+// ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn test_build_projection_where_patterns_empty_when_no_clause() {
-    let proj = ProjectionInput {
-        transitive: false,
-        from: "signals".to_string(),
-        count: true,
-        target_class_name: None,
-        where_clause: None,
-        limit: None,
-        order: None,
+/// Fill each of `instances` with the projections that a read of `shape` gives its id.
+async fn read_projections(
+    store: &SparqlStore,
+    shape: &ModelShape,
+    instances: &mut [Value],
+    projections: &BTreeMap<String, ProjectionInput>,
+    resolver: &StaticShapeResolver,
+) {
+    let ids = instances
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    let query = ModelQueryInput {
+        where_clause: Some(BTreeMap::from([(
+            "id".to_string(),
+            WhereCondition::StringArray(ids),
+        )])),
+        projections: Some(projections.clone()),
+        ..Default::default()
     };
-    let resolver = super::test_helpers::StaticShapeResolver::new();
-    assert_eq!(build_projection_where_patterns(&proj, &resolver), "");
+    let found = read_fixture(store, shape, &query, resolver)
+        .await
+        .unwrap()
+        .instances;
+    for instance in instances {
+        let row = found
+            .iter()
+            .find(|row| row["id"] == instance["id"])
+            .unwrap_or_else(|| panic!("{} is not read: {found:?}", instance["id"]));
+        for key in projections.keys() {
+            instance[key] = row[key].clone();
+        }
+    }
 }
 
+/// A projection's `where` on a property with a Language of its own matches the stored target.
 #[tokio::test]
-async fn test_build_projection_where_patterns_id_filter() {
-    let mut wc = BTreeMap::new();
-    wc.insert(
-        "id".to_string(),
-        WhereCondition::String("signal://abc".to_string()),
-    );
-    let proj = ProjectionInput {
-        transitive: false,
-        from: "signals".to_string(),
-        count: false,
-        target_class_name: None,
-        where_clause: Some(wc),
-        limit: None,
-        order: None,
-    };
-    let resolver = super::test_helpers::StaticShapeResolver::new();
-    let patterns = build_projection_where_patterns(&proj, &resolver);
-    assert!(
-        patterns.contains("FILTER(STR(?t) = \"signal://abc\")"),
-        "expected id IRI filter, got: {patterns}"
-    );
-}
-
-#[tokio::test]
-async fn test_build_projection_where_patterns_with_target_shape() {
-    // A custom resolveLanguage stores signed-envelope URIs, not deterministic
-    // literals, so the WHERE builder must probe via FILTER(STR(?var)=...) rather
-    // than a typed-literal VALUES clause.
-    let target_shape_json = r#"{
+async fn a_projection_filters_its_targets_by_a_language_property() {
+    let store = SparqlStore::new(None).unwrap();
+    let parent = "test://parent/a";
+    for (signal, kind) in [("test://signal/1", "like"), ("test://signal/2", "dislike")] {
+        store
+            .add_link(&make_link(parent, "test://has_signal", signal, "1000"))
+            .unwrap();
+        let stored = format!("test-lang://{kind}");
+        store
+            .add_link(&make_link(signal, "signal://type", &stored, "1001"))
+            .unwrap();
+    }
+    let resolver = StaticShapeResolver::new();
+    let signal = r#"{
         "className": "Signal",
         "properties": {
             "signalTypeId": { "predicate": "signal://type", "resolveLanguage": "test://custom-lang" }
         },
         "relations": {}
     }"#;
-    let mut wc = BTreeMap::new();
-    wc.insert(
-        "signalTypeId".to_string(),
-        WhereCondition::String("like".to_string()),
-    );
-    let proj = ProjectionInput {
-        transitive: false,
-        from: "signals".to_string(),
-        count: true,
-        target_class_name: Some("Signal".to_string()),
-        where_clause: Some(wc),
-        limit: None,
-        order: None,
-    };
-    let resolver = super::test_helpers::StaticShapeResolver::new();
-    resolver.register(
-        "Signal",
-        parse_shape_from_json(target_shape_json, "Signal").unwrap(),
-    );
-    let patterns = build_projection_where_patterns(&proj, &resolver);
-    assert!(
-        patterns.contains("?t <signal://type>"),
-        "expected triple pattern for signal://type, got: {patterns}"
-    );
-    assert!(
-        patterns.contains("FILTER"),
-        "expected FILTER on STR(?var), got: {patterns}"
-    );
+    resolver.register("Signal", parse_shape_from_json(signal, "Signal").unwrap());
+    let shape = make_shape_with_relation("Parent", "signals", "test://has_signal");
+    let projections = BTreeMap::from([(
+        "$likes".to_string(),
+        ProjectionInput {
+            transitive: false,
+            from: "signals".to_string(),
+            count: true,
+            target_class_name: Some("Signal".to_string()),
+            where_clause: Some(BTreeMap::from([(
+                "signalTypeId".to_string(),
+                WhereCondition::String("test-lang://like".to_string()),
+            )])),
+            limit: None,
+            order: None,
+        },
+    )]);
+    let mut instances = vec![json!({ "id": parent })];
+    read_projections(&store, &shape, &mut instances, &projections, &resolver).await;
+    assert_eq!(instances[0]["$likes"], json!(1));
 }
 
 #[tokio::test]
-async fn test_build_projection_order_clause_empty_when_no_order() {
-    let proj = ProjectionInput {
-        transitive: false,
-        from: "signals".to_string(),
-        count: false,
-        target_class_name: None,
-        where_clause: None,
-        limit: Some(5),
-        order: None,
-    };
-    assert_eq!(build_projection_order_clause(&proj), "");
+async fn a_list_projection_takes_its_order_by_id() {
+    let store = SparqlStore::new(None).unwrap();
+    let parent = "test://parent/a";
+    for (n, item) in ["test://item/2", "test://item/3", "test://item/1"]
+        .into_iter()
+        .enumerate()
+    {
+        store
+            .add_link(&make_link(parent, "test://has_item", item, &n.to_string()))
+            .unwrap();
+    }
+    let shape = make_shape_with_relation("Parent", "items", "test://has_item");
+    let projections = BTreeMap::from([(
+        "$items".to_string(),
+        ProjectionInput {
+            transitive: false,
+            from: "items".to_string(),
+            count: false,
+            target_class_name: None,
+            where_clause: None,
+            limit: None,
+            order: Some(vec![("id".to_string(), OrderDirection::DESC)]),
+        },
+    )]);
+    let mut instances = vec![json!({ "id": parent })];
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
+    assert_eq!(
+        instances[0]["$items"],
+        json!(["test://item/3", "test://item/2", "test://item/1"])
+    );
 }
 
-#[tokio::test]
-async fn test_build_projection_order_clause_by_id() {
-    let proj = ProjectionInput {
-        transitive: false,
-        from: "signals".to_string(),
-        count: false,
-        target_class_name: None,
-        where_clause: None,
-        limit: None,
-        order: Some(vec![("id".to_string(), OrderDirection::DESC)]),
-    };
-    let clause = build_projection_order_clause(&proj);
-    assert!(clause.contains("ORDER BY DESC(?t)"), "got: {clause}");
-}
-
-// -----------------------------------------------------------------------
-// Integration tests: resolve_projections(&crate::perspectives::sparql_store::EvalStop::none(),)
-//
-// These tests verify that resolve_projections(&crate::perspectives::sparql_store::EvalStop::none(),) correctly issues grouped
-// SPARQL queries against a real SparqlStore and attaches the results to
-// the parent instance objects.
-// -----------------------------------------------------------------------
-
-/// Helper to build a minimal ModelShape with one forward collection property.
 fn make_shape_with_relation(class: &str, rel_name: &str, predicate: &str) -> ModelShape {
     ModelShape {
         target_class: class.to_string(),
@@ -799,7 +791,7 @@ fn make_shape_with_relation(class: &str, rel_name: &str, predicate: &str) -> Mod
 }
 
 #[tokio::test]
-async fn test_resolve_projections_count() {
+async fn test_projection_count() {
     // Set up a store with two parent nodes, each linked to different numbers
     // of child targets via the "test://has_item" predicate.
     let store = SparqlStore::new(None).unwrap();
@@ -824,7 +816,7 @@ async fn test_resolve_projections_count() {
 
     let mut instances = vec![json!({ "id": parent_a }), json!({ "id": parent_b })];
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$itemCount".to_string(),
         ProjectionInput {
@@ -838,20 +830,14 @@ async fn test_resolve_projections_count() {
         },
     );
 
-    {
-        let _resolver = super::test_helpers::StaticShapeResolver::new();
-        resolve_projections(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            &store.with_unadmitted(),
-            &mut instances,
-            &projections,
-            &shape,
-            &_resolver,
-            0,
-        )
-        .await
-        .unwrap();
-    }
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
     let count_a = instances[0]["$itemCount"].as_u64().unwrap_or(999);
     let count_b = instances[1]["$itemCount"].as_u64().unwrap_or(999);
@@ -860,7 +846,7 @@ async fn test_resolve_projections_count() {
 }
 
 #[tokio::test]
-async fn test_resolve_projections_list() {
+async fn test_projection_list() {
     // parent_a has two children; verify list projection returns them as an array.
     let store = SparqlStore::new(None).unwrap();
 
@@ -879,7 +865,7 @@ async fn test_resolve_projections_list() {
 
     let mut instances = vec![json!({ "id": parent_a })];
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$items".to_string(),
         ProjectionInput {
@@ -893,20 +879,14 @@ async fn test_resolve_projections_list() {
         },
     );
 
-    {
-        let _resolver = super::test_helpers::StaticShapeResolver::new();
-        resolve_projections(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            &store.with_unadmitted(),
-            &mut instances,
-            &projections,
-            &shape,
-            &_resolver,
-            0,
-        )
-        .await
-        .unwrap();
-    }
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
     let items = instances[0]["$items"]
         .as_array()
@@ -918,7 +898,7 @@ async fn test_resolve_projections_list() {
 }
 
 #[tokio::test]
-async fn test_resolve_projections_scalar() {
+async fn test_projection_scalar() {
     // limit: Some(1) should unwrap to a single string, not an array.
     let store = SparqlStore::new(None).unwrap();
 
@@ -933,7 +913,7 @@ async fn test_resolve_projections_scalar() {
 
     let mut instances = vec![json!({ "id": parent_a })];
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$firstItem".to_string(),
         ProjectionInput {
@@ -947,20 +927,14 @@ async fn test_resolve_projections_scalar() {
         },
     );
 
-    {
-        let _resolver = super::test_helpers::StaticShapeResolver::new();
-        resolve_projections(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            &store.with_unadmitted(),
-            &mut instances,
-            &projections,
-            &shape,
-            &_resolver,
-            0,
-        )
-        .await
-        .unwrap();
-    }
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
     let val = &instances[0]["$firstItem"];
     assert_eq!(
@@ -971,15 +945,23 @@ async fn test_resolve_projections_scalar() {
 }
 
 #[tokio::test]
-async fn test_resolve_projections_count_zero_when_no_links() {
+async fn test_projection_count_zero_when_no_links() {
     // A parent with no linked children should get count 0, not be absent.
     let store = SparqlStore::new(None).unwrap();
     let parent_a = "test://parent/a";
 
-    let shape = make_shape_with_relation("Parent", "items", "test://has_item");
+    let mut shape = make_shape_with_relation("Parent", "items", "test://has_item");
+    shape.properties.push(super::test_helpers::flag(
+        "type",
+        "test://type",
+        "test://Parent",
+    ));
+    store
+        .add_link(&make_link(parent_a, "test://type", "test://Parent", "1000"))
+        .unwrap();
     let mut instances = vec![json!({ "id": parent_a })];
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$itemCount".to_string(),
         ProjectionInput {
@@ -993,20 +975,14 @@ async fn test_resolve_projections_count_zero_when_no_links() {
         },
     );
 
-    {
-        let _resolver = super::test_helpers::StaticShapeResolver::new();
-        resolve_projections(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            &store.with_unadmitted(),
-            &mut instances,
-            &projections,
-            &shape,
-            &_resolver,
-            0,
-        )
-        .await
-        .unwrap();
-    }
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
     let count = instances[0]["$itemCount"].as_u64().unwrap_or(999);
     assert_eq!(
@@ -1016,7 +992,7 @@ async fn test_resolve_projections_count_zero_when_no_links() {
 }
 
 #[tokio::test]
-async fn test_resolve_projections_where_filter_by_plain_iri() {
+async fn test_projection_where_filter_by_plain_iri() {
     // Flux reactions are stored as plain expression IRIs (e.g. emoji://1f44d),
     // not as literal:json: blobs.  The STR() FILTER correctly narrows to
     // only the matching reaction type.
@@ -1055,7 +1031,7 @@ async fn test_resolve_projections_where_filter_by_plain_iri() {
 
     let mut instances = vec![json!({ "id": parent_a })];
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$likeCount".to_string(),
         ProjectionInput {
@@ -1069,20 +1045,14 @@ async fn test_resolve_projections_where_filter_by_plain_iri() {
         },
     );
 
-    {
-        let _resolver = super::test_helpers::StaticShapeResolver::new();
-        resolve_projections(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            &store.with_unadmitted(),
-            &mut instances,
-            &projections,
-            &shape,
-            &_resolver,
-            0,
-        )
-        .await
-        .unwrap();
-    }
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
     let count = instances[0]["$likeCount"].as_u64().unwrap_or(999);
     assert_eq!(
@@ -1092,11 +1062,9 @@ async fn test_resolve_projections_where_filter_by_plain_iri() {
 }
 
 #[tokio::test]
-async fn test_resolve_projections_where_filter_by_author() {
+async fn test_projection_where_filter_by_author() {
     // Mirrors the WE $myLikeSignal pattern:
     //   where: { author: { $store: 'adamStore.me.did' } }
-    // This was previously silently ignored because the projection SPARQL
-    // did not join the reifier. Now a ?_prj_reif join + FILTER is emitted.
     let store = SparqlStore::new(None).unwrap();
 
     let parent_a = "test://parent/a";
@@ -1144,7 +1112,7 @@ async fn test_resolve_projections_where_filter_by_author() {
     );
 
     let mut instances = vec![json!({ "id": parent_a })];
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$mySignalCount".to_string(),
         ProjectionInput {
@@ -1158,157 +1126,86 @@ async fn test_resolve_projections_where_filter_by_author() {
         },
     );
 
-    {
-        let _resolver = super::test_helpers::StaticShapeResolver::new();
-        resolve_projections(
-            &crate::perspectives::sparql_store::EvalStop::none(),
-            &store.with_unadmitted(),
-            &mut instances,
-            &projections,
-            &shape,
-            &_resolver,
-            0,
-        )
-        .await
-        .unwrap();
-    }
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
     let count = instances[0]["$mySignalCount"].as_u64().unwrap_or(999);
     assert_eq!(count, 2, "should count only alice's 2 signals, got {count}");
 }
 
+/// `author` and `timestamp` in a projection's `where` test the link that it follows, on one and
+/// the same link; `id` and `base` test the member, which needs no class.
 #[tokio::test]
-async fn test_deep_query_flag_controls_property_getters() {
-    // Create a shape with both a property getter and a relation getter
-    let shape_json = r#"{
-        "className": "TestModel",
-        "properties": {
-            "computedProp": {
-                "predicate": "test://computed",
-                "getter": "ASK WHERE { <Base> <test://is_active> ?x }"
-            }
-        },
-        "relations": {
-            "children": {
-                "predicate": "test://has_child",
-                "kind": "hasMany",
-                "getter": "SELECT ?target WHERE { <Base> <test://has_child> ?target }"
-            }
-        }
-    }"#;
+async fn a_projection_tests_its_link_and_the_ids_of_its_targets() {
+    let store = SparqlStore::new(None).unwrap();
+    let alice = crate::agent::signatures::TestSigner::generate();
+    let bob = crate::agent::signatures::TestSigner::generate();
+    let parent = "test://parent/a";
+    let [early, late] = ["2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z"];
+    for (signer, signal, at) in [
+        (&alice, "test://signal/1", early),
+        (&bob, "test://signal/2", early),
+        (&bob, "test://signal/3", late),
+        (&alice, "test://signal/3", early),
+    ] {
+        let link =
+            super::test_helpers::signed_link_by(signer, parent, "test://has_signal", signal, at);
+        store.add_link(&link).unwrap();
+    }
+    let shape = make_shape_with_relation("Parent", "signals", "test://has_signal");
+    let projections: BTreeMap<String, ProjectionInput> = serde_json::from_value(json!({
+        "$notAlice": {"from": "signals", "where": {"author": {"not": alice.did}}},
+        "$bobLate": {"from": "signals", "where": {"author": bob.did, "timestamp": late}},
+        "$bobAt": {"from": "signals", "count": true,
+            "where": {"author": bob.did, "timestamp": early}},
+        "$named": {"from": "signals", "order": [["id", "DESC"]],
+            "where": {"base": ["test://signal/1", "test://signal/2"]}},
+        "$walked": {"from": "signals", "count": true, "transitive": true,
+            "where": {"author": bob.did}},
+    }))
+    .unwrap();
 
-    let shape = parse_shape_from_json(shape_json, "TestModel").unwrap();
+    let mut instances = vec![json!({ "id": parent })];
+    read_projections(
+        &store,
+        &shape,
+        &mut instances,
+        &projections,
+        &StaticShapeResolver::new(),
+    )
+    .await;
 
-    // With deep_query=false, only relation getters (is_collection/is_scalar_relation) should be collected
-    let getter_props_shallow: Vec<&ShapeProperty> = shape
-        .properties
-        .iter()
-        .filter(|p| p.getter.is_some() && (false || p.is_collection || p.is_scalar_relation))
-        .collect();
+    let row = &instances[0];
     assert_eq!(
-        getter_props_shallow.len(),
-        1,
-        "shallow: only relation getter"
+        row["$notAlice"],
+        json!(["test://signal/2", "test://signal/3"])
     );
-    assert_eq!(getter_props_shallow[0].name, "children");
+    assert_eq!(row["$bobLate"], json!(["test://signal/3"]));
+    // Alice wrote the early link to signal 3, so no early link to it is Bob's.
+    assert_eq!(row["$bobAt"], json!(1));
+    assert_eq!(row["$named"], json!(["test://signal/2", "test://signal/1"]));
+    // A walk has no one link to test: the projection is left out.
+    assert_eq!(row["$walked"], Value::Null);
 
-    // With deep_query=true, all getters should be collected
-    let getter_props_deep: Vec<&ShapeProperty> = shape
-        .properties
-        .iter()
-        .filter(|p| p.getter.is_some() && (true || p.is_collection || p.is_scalar_relation))
-        .collect();
-    assert_eq!(
-        getter_props_deep.len(),
-        2,
-        "deep: both property and relation getters"
-    );
-}
-
-#[tokio::test]
-async fn test_evaluate_getters_batch_returns_results() {
-    let store = SparqlStore::new(None).unwrap();
-
-    // Insert a test link
-    store
-        .add_link(&make_link(
-            "test://inst-1",
-            "test://is_active",
-            "literal:boolean:true",
-            "2024-01-01T00:00:00Z",
-        ))
-        .unwrap();
-
-    let shape_json = r#"{
-        "className": "TestModel",
-        "properties": {
-            "isActive": {
-                "predicate": "test://is_active",
-                "getter": "ASK WHERE { <Base> <test://is_active> ?x }"
-            }
-        },
-        "relations": {}
-    }"#;
-
-    let result = evaluate_getters_batch_from_json(
-        &store,
-        "TestModel",
-        &["test://inst-1".to_string()],
-        None,
-        shape_json,
-    )
+    let nested: BTreeMap<String, ProjectionInput> = serde_json::from_value(json!({
+        "$bad": {"from": "signals", "count": true,
+            "where": {"kind": {"eq": "like", "author": bob.did}}},
+    }))
     .unwrap();
-
-    assert!(result.is_object(), "result should be an object");
-    let inst_result = &result["test://inst-1"];
-    assert!(inst_result.is_object(), "should have results for inst-1");
-    assert_eq!(inst_result["isActive"], Value::Bool(true));
-}
-
-#[tokio::test]
-async fn test_evaluate_getters_batch_empty_ids() {
-    let store = SparqlStore::new(None).unwrap();
-    let result = evaluate_getters_batch_from_json(
-        &store,
-        "TestModel",
-        &[],
-        None,
-        r#"{"className":"TestModel","properties":{},"relations":{}}"#,
-    )
-    .unwrap();
-    assert!(result.as_object().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_evaluate_getters_batch_filters_by_property_names() {
-    let store = SparqlStore::new(None).unwrap();
-
-    let shape_json = r#"{
-        "className": "TestModel",
-        "properties": {
-            "propA": {
-                "predicate": "test://a",
-                "getter": "ASK WHERE { <Base> <test://a> ?x }"
-            },
-            "propB": {
-                "predicate": "test://b",
-                "getter": "ASK WHERE { <Base> <test://b> ?x }"
-            }
-        },
-        "relations": {}
-    }"#;
-
-    // Only request propA — propB should not appear in results
-    let result = evaluate_getters_batch_from_json(
-        &store,
-        "TestModel",
-        &["test://inst-1".to_string()],
-        Some(&["propA".to_string()]),
-        shape_json,
-    )
-    .unwrap();
-
-    assert!(result.is_object());
+    let query = ModelQueryInput {
+        projections: Some(nested),
+        ..Default::default()
+    };
+    let refused = read_fixture(&store, &shape, &query, &StaticShapeResolver::new())
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("nested `author`"), "{refused}");
 }
 
 // ── VALUES batching tests ────────────────────────────────────────────
@@ -1449,14 +1346,7 @@ async fn test_evaluate_getters_where_compiled_literal_filter() {
     };
 
     let mut instances = vec![serde_json::json!({"id": board})];
-    let eval_result = evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    );
+    let eval_result = evaluate_getters(&store.with_unadmitted(), &mut instances, &shape).await;
     assert!(
         eval_result.is_ok(),
         "evaluate_getters should succeed: {:?}",
@@ -1475,251 +1365,41 @@ async fn test_evaluate_getters_where_compiled_literal_filter() {
     );
 }
 
-#[tokio::test]
-async fn test_strip_trailing_limit() {
-    assert_eq!(
-        strip_trailing_limit("SELECT ?t WHERE { ?s <p> ?t . } LIMIT 1"),
-        "SELECT ?t WHERE { ?s <p> ?t . }"
-    );
-    assert_eq!(
-        strip_trailing_limit("SELECT ?t WHERE { ?s <p> ?t . }"),
-        "SELECT ?t WHERE { ?s <p> ?t . }"
-    );
-    assert_eq!(
-        strip_trailing_limit("SELECT ?t WHERE { ?s <p> ?t . } LIMIT 100  "),
-        "SELECT ?t WHERE { ?s <p> ?t . }"
-    );
-}
-
-#[tokio::test]
-async fn test_convert_ask_to_batched_select() {
-    let result = convert_ask_to_batched_select(
-        r#"ASK WHERE { ?source <test://active> "true" . }"#,
-        "VALUES ?source { <test://a> <test://b> }",
-    );
-    assert!(
-        result.contains("SELECT ?source"),
-        "should be SELECT: {result}"
-    );
-    assert!(
-        result.contains("VALUES ?source { <test://a> <test://b> }"),
-        "should have VALUES: {result}"
-    );
-    assert!(
-        result.contains(r#"<test://active> "true""#),
-        "should keep body: {result}"
-    );
-}
-
-#[tokio::test]
-async fn test_convert_ask_with_base_to_batched_select() {
-    let result = convert_ask_to_batched_select(
-        "ASK WHERE { <Base> <test://active> ?x }",
-        "VALUES ?source { <test://a> }",
-    );
-    assert!(
-        result.contains("?source <test://active>"),
-        "should replace <Base> with ?source: {result}"
-    );
-    assert!(
-        result.contains("VALUES ?source"),
-        "should have VALUES: {result}"
-    );
-}
-
-#[tokio::test]
-async fn test_inject_values_into_select() {
-    let result = inject_values_into_select(
-        "SELECT ?target WHERE { ?source <test://reply> ?target . } LIMIT 1",
-        "VALUES ?source { <test://a> <test://b> }",
-    );
-    assert!(
-        result.contains("?source"),
-        "should have ?source in SELECT: {result}"
-    );
-    assert!(
-        result.contains("VALUES ?source { <test://a> <test://b> }"),
-        "should have VALUES: {result}"
-    );
-    assert!(
-        !result.to_uppercase().contains("LIMIT"),
-        "should strip LIMIT: {result}"
-    );
-}
-
-#[tokio::test]
-async fn test_inject_values_adds_source_to_projection() {
-    let result = inject_values_into_select(
-        "SELECT ?target WHERE { ?source <test://p> ?target . }",
-        "VALUES ?source { <test://a> }",
-    );
-    // ?source should appear in the SELECT projection
-    let upper = result.to_uppercase();
-    let select_end = upper.find("SELECT").unwrap() + 6;
-    let where_pos = upper.find("WHERE").unwrap();
-    let projection = &result[select_end..where_pos];
-    assert!(
-        projection.contains("?source"),
-        "?source should be in projection: {result}"
-    );
-}
-
-#[tokio::test]
-async fn test_batched_ask_getter_multiple_instances() {
-    let store = SparqlStore::new(None).unwrap();
-
-    // inst-1 is active, inst-2 is not
-    store
-        .add_link(&make_link(
-            "test://inst-1",
-            "test://is_active",
-            "literal:boolean:true",
-            "1000",
-        ))
-        .unwrap();
-    // inst-2 has no is_active link
-
-    let shape_json = r#"{
-        "className": "TestModel",
-        "properties": {
-            "isActive": {
-                "predicate": "test://is_active",
-                "getter": "ASK WHERE { ?source <test://is_active> ?x }"
-            }
-        },
-        "relations": {}
-    }"#;
-
-    let result = evaluate_getters_batch_from_json(
-        &store,
-        "TestModel",
-        &["test://inst-1".to_string(), "test://inst-2".to_string()],
-        None,
-        shape_json,
-    )
-    .unwrap();
-
-    assert_eq!(result["test://inst-1"]["isActive"], Value::Bool(true));
-    // inst-2 should be false (no matching link)
-    assert!(
-        result.get("test://inst-2").is_none()
-            || result["test://inst-2"].get("isActive").is_none()
-            || result["test://inst-2"]["isActive"] == Value::Bool(false),
-        "inst-2 should have isActive=false or be absent"
-    );
-}
-
-#[tokio::test]
-async fn test_batched_select_getter_multiple_instances() {
-    let store = SparqlStore::new(None).unwrap();
-
-    // inst-1 has a reply, inst-2 does not
-    store
-        .add_link(&make_link(
-            "test://inst-1",
-            "test://has_reply",
-            "test://reply-99",
-            "1000",
-        ))
-        .unwrap();
-
-    let shape_json = r#"{
-        "className": "TestModel",
-        "properties": {
-            "replyingTo": {
-                "predicate": "test://has_reply",
-                "getter": "SELECT ?target WHERE { ?source <test://has_reply> ?target . } LIMIT 1"
-            }
-        },
-        "relations": {}
-    }"#;
-
-    let result = evaluate_getters_batch_from_json(
-        &store,
-        "TestModel",
-        &["test://inst-1".to_string(), "test://inst-2".to_string()],
-        None,
-        shape_json,
-    )
-    .unwrap();
-
-    assert_eq!(
-        result["test://inst-1"]["replyingTo"].as_str().unwrap(),
-        "test://reply-99"
-    );
-    // inst-2 has no reply
-    assert!(
-        result.get("test://inst-2").is_none()
-            || result["test://inst-2"].get("replyingTo").is_none(),
-        "inst-2 should have no replyingTo"
-    );
-}
-
-#[tokio::test]
-async fn test_batched_collection_getter() {
-    let store = SparqlStore::new(None).unwrap();
-
-    // inst-1 has two children
-    store
-        .add_link(&make_link(
-            "test://inst-1",
-            "test://has_child",
-            "test://child-a",
-            "1000",
-        ))
-        .unwrap();
-    store
-        .add_link(&make_link(
-            "test://inst-1",
-            "test://has_child",
-            "test://child-b",
-            "1001",
-        ))
-        .unwrap();
-    // inst-2 has one child
-    store
-        .add_link(&make_link(
-            "test://inst-2",
-            "test://has_child",
-            "test://child-c",
-            "1002",
-        ))
-        .unwrap();
-
-    let shape_json = r#"{
-        "className": "TestModel",
-        "properties": {},
-        "relations": {
-            "children": {
-                "predicate": "test://has_child",
-                "kind": "hasMany",
-                "getter": "SELECT ?target WHERE { ?source <test://has_child> ?target }"
-            }
+/// Set on hand-built instances the values that a model query of `shape` reads for their ids.
+async fn evaluate_getters(
+    store: &SparqlStore,
+    instances: &mut [serde_json::Value],
+    shape: &ModelShape,
+) -> Result<(), anyhow::Error> {
+    let ids: Vec<String> = instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .collect();
+    let query = ModelQueryInput {
+        where_clause: Some(BTreeMap::from([(
+            "id".to_string(),
+            WhereCondition::StringArray(ids),
+        )])),
+        ..Default::default()
+    };
+    let found =
+        super::test_helpers::read_fixture(store, shape, &query, &StaticShapeResolver::new())
+            .await?
+            .instances;
+    for instance in instances {
+        let read = found.iter().find(|f| f["id"] == instance["id"]);
+        let values = read.and_then(serde_json::Value::as_object).cloned();
+        if let (Some(values), Some(object)) = (values, instance.as_object_mut()) {
+            object.extend(values);
         }
-    }"#;
-
-    let result = evaluate_getters_batch_from_json(
-        &store,
-        "TestModel",
-        &["test://inst-1".to_string(), "test://inst-2".to_string()],
-        None,
-        shape_json,
-    )
-    .unwrap();
-
-    let children_1 = result["test://inst-1"]["children"].as_array().unwrap();
-    assert_eq!(children_1.len(), 2, "inst-1 should have 2 children");
-
-    let children_2 = result["test://inst-2"]["children"].as_array().unwrap();
-    assert_eq!(children_2.len(), 1, "inst-2 should have 1 child");
-    assert_eq!(children_2[0].as_str().unwrap(), "test://child-c");
+    }
+    Ok(())
 }
 
 // ── Pipeline ordering: getters run post-pagination ───────────────────
 
 #[tokio::test]
-async fn test_deep_query_defaults_to_true() {
-    // Verify the default: when deep_query is None, property getters should run
+async fn test_a_to_one_relation_getter_runs() {
     let store = SparqlStore::new(None).unwrap();
 
     let base = "test://msg-1";
@@ -1754,28 +1434,24 @@ async fn test_deep_query_defaults_to_true() {
         }
     }"#;
 
-    let query_input = ModelQueryInput {
-        deep_query: None, // not set — should default to true
-        ..Default::default()
-    };
+    let query_input = ModelQueryInput::default();
 
-    let result = execute_model_query_from_json(&store, "Message", &query_input, shape_json)
+    let result = read_from_json(&store, "Message", &query_input, shape_json)
         .await
         .unwrap();
     assert!(!result.instances.is_empty(), "should find instance");
 
     let inst = &result.instances[0];
-    // replyingTo is a relation getter (always runs) — should be populated
     let reply = inst.get("replyingTo").and_then(|v| v.as_str());
     assert_eq!(
         reply,
         Some("test://reply-1"),
-        "replyingTo should be populated by default"
+        "replyingTo is read by its getter"
     );
 }
 
 #[tokio::test]
-async fn test_deep_query_false_skips_property_getters() {
+async fn test_property_getter_is_part_of_the_one_store_query() {
     let store = SparqlStore::new(None).unwrap();
 
     let base = "test://msg-1";
@@ -1808,28 +1484,16 @@ async fn test_deep_query_false_skips_property_getters() {
         "relations": {}
     }"#;
 
-    let query_input = ModelQueryInput {
-        deep_query: Some(false),
-        ..Default::default()
-    };
+    let query_input = ModelQueryInput::default();
 
-    let result = execute_model_query_from_json(&store, "Message", &query_input, shape_json)
+    let result = read_from_json(&store, "Message", &query_input, shape_json)
         .await
         .unwrap();
     assert!(!result.instances.is_empty());
 
     let inst = &result.instances[0];
-    // isPopular is a property getter — should NOT be evaluated when deepQuery=false
-    // It may still show the raw hydrated value from the link, but the getter itself
-    // (ASK → bool) should not have run.
-    // The hydrated value from the link is "true" (string), not true (bool).
-    // If the getter ran, it would be Value::Bool(true).
-    let is_popular = inst.get("isPopular");
-    assert!(
-        is_popular.is_none() || !is_popular.unwrap().is_boolean(),
-        "property getter should not run when deepQuery=false; got: {:?}",
-        is_popular
-    );
+    // isPopular is a property getter (an ASK, giving a bool).
+    assert_eq!(inst.get("isPopular"), Some(&Value::Bool(true)));
 }
 
 #[tokio::test]
@@ -1878,12 +1542,11 @@ async fn test_getters_run_after_pagination() {
     let query_input = ModelQueryInput {
         count: Some(true),
         limit: Some(2),
-        deep_query: Some(true),
         order: Some(vec![("timestamp".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Message", &query_input, shape_json)
+    let result = read_from_json(&store, "Message", &query_input, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 2, "should return 2 instances");
@@ -2029,15 +1692,9 @@ async fn test_where_filter_signed_expression_string() {
     };
 
     let mut instances = vec![json!({"id": board})];
-    evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    )
-    .unwrap();
+    evaluate_getters(&store.with_unadmitted(), &mut instances, &shape)
+        .await
+        .unwrap();
 
     let active = instances[0]["activeTasks"].as_array().unwrap();
     assert_eq!(
@@ -2117,15 +1774,9 @@ async fn test_where_filter_signed_expression_no_matches() {
     };
 
     let mut instances = vec![json!({"id": parent})];
-    evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    )
-    .unwrap();
+    evaluate_getters(&store.with_unadmitted(), &mut instances, &shape)
+        .await
+        .unwrap();
 
     let result = instances[0]["activeChildren"].as_array().unwrap();
     assert_eq!(result.len(), 0, "Should be empty when no matches");
@@ -2253,15 +1904,9 @@ async fn test_where_filter_multiple_conditions() {
     };
 
     let mut instances = vec![json!({"id": board})];
-    evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    )
-    .unwrap();
+    evaluate_getters(&store.with_unadmitted(), &mut instances, &shape)
+        .await
+        .unwrap();
 
     let result = instances[0]["highPriActive"].as_array().unwrap();
     assert_eq!(result.len(), 1, "Only task_hi should match: {:?}", result);
@@ -2334,15 +1979,9 @@ async fn test_where_filter_missing_property_on_target() {
     };
 
     let mut instances = vec![json!({"id": parent})];
-    evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    )
-    .unwrap();
+    evaluate_getters(&store.with_unadmitted(), &mut instances, &shape)
+        .await
+        .unwrap();
 
     let result = instances[0]["active"].as_array().unwrap();
     assert_eq!(result.len(), 1, "Only child_with should match");
@@ -2413,15 +2052,9 @@ async fn test_where_filter_plain_literal_string() {
     };
 
     let mut instances = vec![json!({"id": parent})];
-    evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    )
-    .unwrap();
+    evaluate_getters(&store.with_unadmitted(), &mut instances, &shape)
+        .await
+        .unwrap();
 
     let result = instances[0]["redChildren"].as_array().unwrap();
     assert_eq!(result.len(), 1);
@@ -2515,15 +2148,9 @@ async fn test_where_filter_on_multiple_instances() {
     };
 
     let mut instances = vec![json!({"id": board1}), json!({"id": board2})];
-    evaluate_getters(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &shape,
-        None,
-        true,
-    )
-    .unwrap();
+    evaluate_getters(&store.with_unadmitted(), &mut instances, &shape)
+        .await
+        .unwrap();
 
     let active1 = instances[0]["activeTasks"].as_array().unwrap();
     assert_eq!(active1.len(), 1, "board1 should have 1 active task");
@@ -2611,7 +2238,7 @@ async fn test_full_model_query_signed_expression_where() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
+    let result = read_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -2688,7 +2315,7 @@ async fn test_full_model_query_signed_expression_numeric_where() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
+    let result = read_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -2741,7 +2368,7 @@ async fn test_full_model_query_signed_expression_boolean_where() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Thing", &query, shape_json)
+    let result = read_from_json(&store, "Thing", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 1);
@@ -2809,7 +2436,7 @@ async fn test_full_model_query_where_string_array_in() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
+    let result = read_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 2, "active and pending should match");
@@ -2870,7 +2497,7 @@ async fn test_full_model_query_where_ops_not() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
+    let result = read_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 1);
@@ -2878,245 +2505,13 @@ async fn test_full_model_query_where_ops_not() {
 }
 
 // -----------------------------------------------------------------------
-// build_instance_sparql: predicate projection tests
-//
-// Verifies that the `FILTER(?predicate IN …)` clause correctly excludes
-// collection properties that have SPARQL getters (i.e. typed @HasMany
-// relations resolved by evaluate_getters) while retaining scalar
-// properties, flags, and raw-predicate collections without getters.
+// A relation with a getter holds what the getter gives
 // -----------------------------------------------------------------------
 
-/// Helper: build a minimal ShapeProperty for a scalar property.
-fn scalar_prop(name: &str, predicate: &str, required: bool, flag: bool) -> ShapeProperty {
-    ShapeProperty {
-        name: name.to_string(),
-        predicate: predicate.to_string(),
-        is_collection: false,
-        is_flag: flag,
-        is_required: required,
-        initial_value: if flag {
-            Some("ns://flag_value".to_string())
-        } else {
-            None
-        },
-        resolve_language: None,
-        datatype: None,
-        direction: None,
-        is_scalar_relation: false,
-        getter: None,
-        where_filter: None,
-        where_predicates: None,
-        transform: None,
-        interpretation_hint: None,
-        identity: false,
-        in_values: None,
-        local: false,
-        ordering: None,
-    }
-}
-
-/// Helper: build a ShapeProperty for a collection relation.
-fn collection_prop(name: &str, predicate: &str, getter: Option<&str>) -> ShapeProperty {
-    ShapeProperty {
-        name: name.to_string(),
-        predicate: predicate.to_string(),
-        is_collection: true,
-        is_flag: false,
-        is_required: false,
-        initial_value: None,
-        resolve_language: None,
-        datatype: None,
-        direction: None,
-        is_scalar_relation: false,
-        getter: getter.map(|s| s.to_string()),
-        where_filter: None,
-        where_predicates: None,
-        transform: None,
-        interpretation_hint: None,
-        identity: false,
-        in_values: None,
-        local: false,
-        ordering: None,
-    }
-}
-
-fn make_shape(props: Vec<ShapeProperty>) -> ModelShape {
-    ModelShape {
-        target_class: "TestModel".to_string(),
-        shape_uri: String::new(),
-        properties: props,
-        include_relations: vec![],
-        interpretation_hint: None,
-    }
-}
-
+/// Two relations over one predicate: the one without a getter holds every target, the one with a
+/// getter only those the getter selects.
 #[tokio::test]
-async fn test_build_instance_sparql_scalar_only_model_uses_values_clause() {
-    // A model with only scalar properties (like ChannelSummary) should
-    // produce a predicate filter listing only those predicates.
-    let shape = make_shape(vec![
-        scalar_prop("type", "flux://entry_type", true, true),
-        scalar_prop("name", "flux://name", false, false),
-        scalar_prop("description", "flux://description", false, false),
-    ]);
-    let query = ModelQueryInput::default();
-    let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
-
-    assert!(
-        sparql.contains("FILTER(?predicate IN"),
-        "Should have the predicate filter, got:\n{}",
-        sparql
-    );
-    assert!(sparql.contains("<flux://entry_type>"));
-    assert!(sparql.contains("<flux://name>"));
-    assert!(sparql.contains("<flux://description>"));
-}
-
-#[tokio::test]
-async fn test_build_instance_sparql_excludes_getter_backed_collections() {
-    // A model like Channel with typed @HasMany relations that have
-    // auto-generated getters.  The getter-backed collections (views,
-    // messages) should be EXCLUDED from the VALUES clause.
-    let shape = make_shape(vec![
-        scalar_prop("type", "flux://entry_type", true, true),
-        scalar_prop("name", "flux://name", false, false),
-        // Typed @HasMany — has a getter (auto-generated conformance filter)
-        collection_prop(
-            "views",
-            "ad4m://has_child",
-            Some("SELECT ?target WHERE { ?source <ad4m://has_child> ?target . ?target <flux://entry_type> <flux://has_app> . }"),
-        ),
-        // Another typed @HasMany with getter — same predicate
-        collection_prop(
-            "messages",
-            "ad4m://has_child",
-            Some("SELECT ?target WHERE { ?source <ad4m://has_child> ?target . ?target <flux://entry_type> <flux://has_message> . }"),
-        ),
-    ]);
-    let query = ModelQueryInput::default();
-    let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
-
-    assert!(
-        sparql.contains("FILTER(?predicate IN"),
-        "Should have the predicate filter"
-    );
-    assert!(sparql.contains("<flux://entry_type>"));
-    assert!(sparql.contains("<flux://name>"));
-    // ad4m://has_child should NOT appear because both collections using
-    // it have getters.
-    assert!(
-        !sparql.contains("<ad4m://has_child>"),
-        "Should exclude getter-backed collection predicate, got:\n{}",
-        sparql
-    );
-}
-
-#[tokio::test]
-async fn test_build_instance_sparql_retains_raw_predicate_collections() {
-    // A collection without a getter (raw predicate like participants)
-    // should be INCLUDED in the VALUES clause because it's resolved
-    // from the main query results, not by evaluate_getters.
-    let shape = make_shape(vec![
-        scalar_prop("type", "flux://entry_type", true, true),
-        // Raw @HasMany — no target class, no getter
-        collection_prop("participants", "flux://has_participant", None),
-        // Typed @HasMany — has getter
-        collection_prop(
-            "messages",
-            "ad4m://has_child",
-            Some("SELECT ?target WHERE { ?source <ad4m://has_child> ?target . }"),
-        ),
-    ]);
-    let query = ModelQueryInput::default();
-    let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
-
-    assert!(sparql.contains("FILTER(?predicate IN"));
-    assert!(sparql.contains("<flux://entry_type>"));
-    assert!(
-        sparql.contains("<flux://has_participant>"),
-        "Raw collection predicate should be included"
-    );
-    assert!(
-        !sparql.contains("<ad4m://has_child>"),
-        "Getter-backed collection predicate should be excluded"
-    );
-}
-
-#[tokio::test]
-async fn test_build_instance_sparql_shared_predicate_mixed_getter() {
-    // Edge case: two collections share the same predicate but only one
-    // has a getter.  The predicate should be INCLUDED because the
-    // getter-less collection needs it from the main query.
-    let shape = make_shape(vec![
-        scalar_prop("type", "flux://entry_type", true, true),
-        // No getter — needs predicate in main query
-        collection_prop("raw_children", "ad4m://has_child", None),
-        // Has getter — doesn't need predicate in main query
-        collection_prop(
-            "typed_children",
-            "ad4m://has_child",
-            Some("SELECT ?target WHERE { ?source <ad4m://has_child> ?target . }"),
-        ),
-    ]);
-    let query = ModelQueryInput::default();
-    let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
-
-    assert!(sparql.contains("FILTER(?predicate IN"));
-    // ad4m://has_child should appear because raw_children needs it
-    assert!(
-        sparql.contains("<ad4m://has_child>"),
-        "Predicate should be included when any collection without a getter uses it"
-    );
-}
-
-#[tokio::test]
-async fn test_build_instance_sparql_empty_shape_falls_back_to_wildcard() {
-    // A shape with no properties at all should fall back to the
-    // unrestricted wildcard (no predicate filter).
-    let shape = make_shape(vec![]);
-    let query = ModelQueryInput::default();
-    let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
-
-    assert!(
-        !sparql.contains("FILTER(?predicate IN"),
-        "Empty shape should produce wildcard (no predicate filter)"
-    );
-    // Should still have the basic pattern
-    assert!(sparql.contains("?source ?predicate ?target"));
-}
-
-#[tokio::test]
-async fn test_build_instance_sparql_values_clause_is_deduplicated() {
-    // If multiple scalar properties share the same predicate, the
-    // VALUES clause should contain it only once.
-    let shape = make_shape(vec![
-        scalar_prop("type", "ns://shared_pred", true, true),
-        scalar_prop("alias", "ns://shared_pred", false, false),
-        scalar_prop("name", "ns://name", false, false),
-    ]);
-    let query = ModelQueryInput::default();
-    let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
-
-    assert!(sparql.contains("FILTER(?predicate IN"));
-    // Count occurrences of the shared predicate in the VALUES clause
-    let values_line = sparql
-        .lines()
-        .find(|l| l.contains("FILTER(?predicate IN"))
-        .unwrap();
-    let count = values_line.matches("<ns://shared_pred>").count();
-    assert_eq!(
-        count, 1,
-        "Shared predicate should appear exactly once in the predicate filter"
-    );
-}
-
-#[tokio::test]
-async fn test_build_instance_sparql_integration_getter_excluded_from_results() {
-    // Full integration test: a Channel-like model with scalar properties
-    // and a getter-backed @HasMany relation.  The main query should NOT
-    // return rows for the getter-backed relation's predicate, so adding
-    // thousands of links with that predicate should not affect the result
-    // count from the main query.
+async fn a_getter_relation_does_not_take_the_links_of_its_predicate() {
     let store = SparqlStore::new(None).unwrap();
 
     let channel_id = "test://channel1";
@@ -3168,6 +2563,7 @@ async fn test_build_instance_sparql_integration_getter_excluded_from_results() {
             }
         },
         "relations": {
+            "children": { "predicate": "ad4m://has_child" },
             "messages": {
                 "predicate": "ad4m://has_child",
                 "getter": "SELECT ?target WHERE { ?source <ad4m://has_child> ?target . ?target <flux://entry_type> <flux://has_message> . }"
@@ -3176,7 +2572,7 @@ async fn test_build_instance_sparql_integration_getter_excluded_from_results() {
     }"#;
 
     let query = ModelQueryInput::default();
-    let result = execute_model_query_from_json(&store, "Channel", &query, shape_json)
+    let result = read_from_json(&store, "Channel", &query, shape_json)
         .await
         .unwrap();
 
@@ -3186,21 +2582,16 @@ async fn test_build_instance_sparql_integration_getter_excluded_from_results() {
         json!("general"),
         "Name should be hydrated"
     );
-    // The 100 message children should NOT appear in the main hydration
-    // because their predicate (ad4m://has_child) is excluded by the
-    // VALUES clause.  The "messages" relation has a getter, so it would
-    // be resolved by evaluate_getters (not tested here — that's a
-    // separate code path).
+    assert_eq!(
+        result.instances[0]["children"].as_array().map(Vec::len),
+        Some(100)
+    );
+    // No child has the type the getter asks for.
     let messages = result.instances[0].get("messages");
-    // messages should either be absent or empty (getter not run in this test)
-    match messages {
-        None => {} // expected — not hydrated from main query
-        Some(Value::Array(arr)) => assert!(
-            arr.is_empty(),
-            "Messages should not be hydrated from main query"
-        ),
-        other => panic!("Unexpected messages value: {:?}", other),
-    }
+    assert!(
+        messages.is_none() || messages == Some(&json!([])),
+        "{messages:?}"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -3248,7 +2639,7 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3270,7 +2661,7 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3292,7 +2683,7 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3349,7 +2740,7 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3371,7 +2762,7 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3423,7 +2814,7 @@ async fn test_full_model_query_ops_not_string_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Task",
         &ModelQueryInput {
@@ -3473,7 +2864,7 @@ async fn test_full_model_query_ops_not_array_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Thing",
         &ModelQueryInput {
@@ -3530,7 +2921,7 @@ async fn test_full_model_query_ops_with_pagination_pushed() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3589,7 +2980,7 @@ async fn test_full_model_query_ops_contains_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -3651,7 +3042,7 @@ async fn test_full_model_query_ops_contains_with_pagination() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -3760,7 +3151,7 @@ async fn test_plain_literal_where_paginate_count() {
         count: Some(true),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Task", &first_page, shape_json)
+    let result = read_from_json(&store, "Task", &first_page, shape_json)
         .await
         .unwrap();
 
@@ -3774,7 +3165,7 @@ async fn test_plain_literal_where_paginate_count() {
     assert_eq!(result.instances[1]["name"].as_str().unwrap(), "Beta");
     assert_eq!(result.instances[0]["status"].as_str().unwrap(), "active");
 
-    let result2 = execute_model_query_from_json(
+    let result2 = read_from_json(
         &store,
         "Task",
         &ModelQueryInput {
@@ -3796,7 +3187,7 @@ async fn test_plain_literal_where_paginate_count() {
 
     // Without `count`: the same rows, no total, and none on the wire.
     for count in [None, Some(false)] {
-        let uncounted = execute_model_query_from_json(
+        let uncounted = read_from_json(
             &store,
             "Task",
             &ModelQueryInput {
@@ -3812,7 +3203,7 @@ async fn test_plain_literal_where_paginate_count() {
         let wire = serde_json::to_value(&uncounted).unwrap();
         assert!(wire.get("totalCount").is_none(), "{wire}");
 
-        let count_only = execute_model_query_from_json(
+        let count_only = read_from_json(
             &store,
             "Task",
             &ModelQueryInput {
@@ -3888,7 +3279,7 @@ async fn test_plain_literal_contains_filter() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Msg",
         &ModelQueryInput {
@@ -3963,7 +3354,7 @@ async fn test_perf_large_dataset_paginated_query() {
     );
 
     let start = web_time::Instant::now();
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Message",
         &ModelQueryInput {
@@ -4072,7 +3463,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
 
     // Query: get 30 most recent messages from channel-2 (ORDER BY createdAt DESC)
     let start = web_time::Instant::now();
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Message",
         &ModelQueryInput {
@@ -4292,7 +3683,7 @@ async fn test_full_model_query_order_by_property_string() {
     }"#;
 
     // ORDER BY name ASC with limit (triggers SPARQL pagination)
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -4312,7 +3703,7 @@ async fn test_full_model_query_order_by_property_string() {
     assert_eq!(result.instances[1]["name"].as_str().unwrap(), "Bob");
 
     // ORDER BY name DESC with limit
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -4371,7 +3762,7 @@ async fn test_full_model_query_order_by_property_string_signed_envelope() {
         "relations": {}
     }"#;
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Person2",
         &ModelQueryInput {
@@ -4427,7 +3818,7 @@ async fn test_order_by_date_property_sorts_by_instant_not_text() {
         "relations": {}
     }"#;
     for limit in [Some(3), None] {
-        let result = execute_model_query_from_json(
+        let result = read_from_json(
             &store,
             "Dated",
             &ModelQueryInput {
@@ -4484,7 +3875,7 @@ async fn test_full_model_query_order_by_property_number() {
     }"#;
 
     // ORDER BY score ASC, limit 3 → should get 1, 5, 42
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -4507,7 +3898,7 @@ async fn test_full_model_query_order_by_property_number() {
     assert_eq!(got_scores, vec![1.0, 5.0, 42.0], "ASC numeric sort");
 
     // ORDER BY score DESC, limit 2 → should get 999, 100
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -4529,7 +3920,7 @@ async fn test_full_model_query_order_by_property_number() {
 }
 
 #[tokio::test]
-async fn test_resolve_projections_where_filter_via_target_shape_property() {
+async fn test_projection_where_filter_via_target_shape_property() {
     // Mirrors the WE $totalLikeCount pattern:
     //   include: {
     //     $totalLikeCount: { from: 'signals', where: { signalTypeId: 'like_type_id123' }, count: true }
@@ -4628,7 +4019,7 @@ async fn test_resolve_projections_where_filter_via_target_shape_property() {
     );
 
     let mut instances = vec![json!({ "id": parent_a })];
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$totalLikeCount".to_string(),
         ProjectionInput {
@@ -4642,17 +4033,7 @@ async fn test_resolve_projections_where_filter_via_target_shape_property() {
         },
     );
 
-    resolve_projections(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances,
-        &projections,
-        &shape,
-        &resolver,
-        0,
-    )
-    .await
-    .unwrap();
+    read_projections(&store, &shape, &mut instances, &projections, &resolver).await;
 
     let count = instances[0]["$totalLikeCount"].as_u64().unwrap_or(999);
     assert_eq!(
@@ -4662,7 +4043,7 @@ async fn test_resolve_projections_where_filter_via_target_shape_property() {
 
     // Also verify the LIST variant ($myLikeSignal pattern with limit: 1).
     let mut instances2 = vec![json!({ "id": parent_a })];
-    let mut projections2 = HashMap::new();
+    let mut projections2 = BTreeMap::new();
     projections2.insert(
         "$myLikeSignal".to_string(),
         ProjectionInput {
@@ -4676,17 +4057,7 @@ async fn test_resolve_projections_where_filter_via_target_shape_property() {
         },
     );
 
-    resolve_projections(
-        &crate::perspectives::sparql_store::EvalStop::none(),
-        &store.with_unadmitted(),
-        &mut instances2,
-        &projections2,
-        &shape,
-        &resolver,
-        0,
-    )
-    .await
-    .unwrap();
+    read_projections(&store, &shape, &mut instances2, &projections2, &resolver).await;
 
     let got = &instances2[0]["$myLikeSignal"];
     assert_eq!(
@@ -4752,7 +4123,7 @@ async fn test_sort_by_projection_count_desc() {
     }"#;
 
     // Build a projection: $likeCount = count of "likes" relation
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$likeCount".to_string(),
         ProjectionInput {
@@ -4766,7 +4137,7 @@ async fn test_sort_by_projection_count_desc() {
         },
     );
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Post",
         &ModelQueryInput {
@@ -4820,7 +4191,7 @@ async fn test_sort_by_projection_count_asc() {
         "relations": { "likes": { "predicate": "ns://has-like" } }
     }"#;
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$likeCount".to_string(),
         ProjectionInput {
@@ -4834,7 +4205,7 @@ async fn test_sort_by_projection_count_asc() {
         },
     );
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Post",
         &ModelQueryInput {
@@ -4893,7 +4264,7 @@ async fn test_sort_by_projection_count_with_pagination() {
         "relations": { "likes": { "predicate": "ns://has-like" } }
     }"#;
 
-    let mut projections = HashMap::new();
+    let mut projections = BTreeMap::new();
     projections.insert(
         "$likeCount".to_string(),
         ProjectionInput {
@@ -4908,7 +4279,7 @@ async fn test_sort_by_projection_count_with_pagination() {
     );
 
     // Ask for page 1 (top-2 by likes DESC): should be 10 and 8
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Post",
         &ModelQueryInput {
@@ -5016,7 +4387,7 @@ async fn test_sort_by_relation_property_asc() {
     resolver.register("Post", post_shape.clone());
     resolver.register("Location", loc_shape);
 
-    let result = execute_model_query(
+    let result = read_fixture(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5091,7 +4462,7 @@ async fn test_sort_by_relation_property_desc() {
     resolver.register("Post2", post_shape.clone());
     resolver.register("Location2", loc_shape);
 
-    let result = execute_model_query(
+    let result = read_fixture(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5184,7 +4555,7 @@ async fn test_sort_by_relation_property_with_signed_envelope_literal() {
     resolver.register("Post3", post_shape.clone());
     resolver.register("Location3", loc_shape);
 
-    let result = execute_model_query(
+    let result = read_fixture(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5289,7 +4660,7 @@ async fn test_sort_by_relation_property_with_missing_relation() {
     resolver.register("Post3", post_shape.clone());
     resolver.register("Location3", loc_shape);
 
-    let result = execute_model_query(
+    let result = read_fixture(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5500,7 +4871,7 @@ async fn test_persistent_store_typed_literal_comparison() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -5527,7 +4898,7 @@ async fn test_persistent_store_typed_literal_comparison() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -5557,7 +4928,7 @@ async fn test_persistent_store_typed_literal_comparison() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -5657,13 +5028,13 @@ async fn test_model_query_from_js_wire_format() {
     }"#;
 
     // Simulate exact JSON wire format from JS client:
-    // { "where": { "viewCount": { "gt": 30 } }, "deepQuery": true }
-    let wire_json = r#"{"where": {"viewCount": {"gt": 30}}, "deepQuery": true}"#;
+    // { "where": { "viewCount": { "gt": 30 } } }
+    let wire_json = r#"{"where": {"viewCount": {"gt": 30}}}"#;
     let query_input: ModelQueryInput = serde_json::from_str(wire_json).unwrap();
     eprintln!("[wire] parsed query: {:?}", query_input);
 
     let (resolver, shape) = StaticShapeResolver::from_json("TestPost", shape_json).unwrap();
-    let result = execute_model_query(&store, shape.as_ref(), &query_input, &resolver)
+    let result = read_fixture(&store, shape.as_ref(), &query_input, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -5674,11 +5045,11 @@ async fn test_model_query_from_js_wire_format() {
     );
 
     // not:Alpha from JS wire format
-    let wire_json = r#"{"where": {"title": {"not": "Alpha"}}, "deepQuery": true}"#;
+    let wire_json = r#"{"where": {"title": {"not": "Alpha"}}}"#;
     let query_input: ModelQueryInput = serde_json::from_str(wire_json).unwrap();
     eprintln!("[wire] parsed not query: {:?}", query_input);
 
-    let result = execute_model_query(&store, shape.as_ref(), &query_input, &resolver)
+    let result = read_fixture(&store, shape.as_ref(), &query_input, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -5689,9 +5060,9 @@ async fn test_model_query_from_js_wire_format() {
     );
 
     // between from JS wire format
-    let wire_json = r#"{"where": {"viewCount": {"between": [20, 40]}}, "deepQuery": true}"#;
+    let wire_json = r#"{"where": {"viewCount": {"between": [20, 40]}}}"#;
     let query_input: ModelQueryInput = serde_json::from_str(wire_json).unwrap();
-    let result = execute_model_query(&store, shape.as_ref(), &query_input, &resolver)
+    let result = read_fixture(&store, shape.as_ref(), &query_input, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -5753,10 +5124,9 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
     }"#;
 
     // Identical body text must NOT collapse the two instances into one.
-    let result =
-        execute_model_query_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
-            .await
-            .unwrap();
+    let result = read_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
+        .await
+        .unwrap();
     assert_eq!(
         result.instances.len(),
         2,
@@ -5792,7 +5162,7 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result2 = execute_model_query_from_json(&store, "Message", &query_where, shape_json)
+    let result2 = read_from_json(&store, "Message", &query_where, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -5823,10 +5193,9 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
         ))
         .unwrap();
 
-    let result3 =
-        execute_model_query_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
-            .await
-            .unwrap();
+    let result3 = read_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
+        .await
+        .unwrap();
     let body_by_id: HashMap<String, String> = result3
         .instances
         .iter()
@@ -6392,7 +5761,7 @@ async fn test_or_where_filters_in_sparql_with_order_and_limit() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
+    let result = read_from_json(&store, "Post", &query, shape_json)
         .await
         .unwrap();
 
@@ -6457,7 +5826,7 @@ async fn test_not_where_filters_in_sparql() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
+    let result = read_from_json(&store, "Post", &query, shape_json)
         .await
         .unwrap();
 
@@ -6517,7 +5886,7 @@ async fn test_and_with_two_conditions_on_one_property() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
+    let result = read_from_json(&store, "Post", &query, shape_json)
         .await
         .expect("the clause must compile to valid SPARQL");
 
@@ -6582,7 +5951,7 @@ async fn test_not_on_a_property_also_constrained_outside() {
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
+    let result = read_from_json(&store, "Post", &query, shape_json)
         .await
         .expect("the clause must compile to valid SPARQL");
 
@@ -6712,7 +6081,7 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
     };
 
     // "has no comments at all"
-    let none_any = execute_model_query(
+    let none_any = read_fixture(
         &store,
         post_shape.as_ref(),
         &quantifier(None, Some(BTreeMap::new())),
@@ -6723,7 +6092,7 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
     assert_eq!(ids(&none_any), vec!["we://post/3".to_string()]);
 
     // "has at least one comment"
-    let some_any = execute_model_query(
+    let some_any = read_fixture(
         &store,
         post_shape.as_ref(),
         &quantifier(Some(BTreeMap::new()), None),
@@ -6738,7 +6107,7 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
 
     // "has a comment whose body is spam" — the nested clause names a property
     // of Comment, so it only resolves because the target class is known.
-    let some_spam = execute_model_query(
+    let some_spam = read_fixture(
         &store,
         post_shape.as_ref(),
         &quantifier(
@@ -6838,14 +6207,14 @@ async fn test_getter_relation_with_target_class_hydrates_via_include() {
             "id".to_string(),
             super::types::WhereCondition::String(node_a.to_string()),
         )])),
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "related".to_string(),
             super::types::IncludeValue::Bool(true),
         )])),
         ..Default::default()
     };
 
-    let result = execute_model_query_from_json(&store, "TextBlock", &query, shape_json)
+    let result = read_from_json(&store, "TextBlock", &query, shape_json)
         .await
         .unwrap();
 
@@ -6986,7 +6355,7 @@ async fn test_relation_quantifier_requires_the_target_class() {
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, &post_shape, &query, &resolver)
+    let result = read_fixture(&store, &post_shape, &query, &resolver)
         .await
         .unwrap();
 
@@ -7117,7 +6486,7 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "children".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7127,7 +6496,7 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7253,7 +6622,7 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "children".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7263,7 +6632,7 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7383,7 +6752,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "children".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7393,7 +6762,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7478,7 +6847,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected() {
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "children".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7489,7 +6858,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected() {
         ..Default::default()
     };
 
-    let err = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let err = read_fixture(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .expect_err("a limit that cannot be honoured must not be dropped in silence");
     let msg = err.to_string();
@@ -7589,7 +6958,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "entries".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7600,7 +6969,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, feed_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, feed_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7712,7 +7081,7 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "entries".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7723,7 +7092,7 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, feed_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, feed_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7783,7 +7152,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected_even_with_no_targets() 
         let (resolver, shape) =
             StaticShapeResolver::from_json("Collection", collection_json).unwrap();
         let query = ModelQueryInput {
-            include: Some(HashMap::from([(
+            include: Some(BTreeMap::from([(
                 relation.to_string(),
                 super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                     polymorphic: Some(true),
@@ -7794,7 +7163,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected_even_with_no_targets() 
             ..Default::default()
         };
 
-        let err = execute_model_query(&store, shape.as_ref(), &query, &resolver)
+        let err = read_fixture(&store, shape.as_ref(), &query, &resolver)
             .await
             .expect_err("an empty relation must not make an unanswerable query answerable");
         let msg = err.to_string();
@@ -7827,14 +7196,14 @@ async fn test_untyped_include_without_polymorphic_explains_itself() {
     let (resolver, shape) = StaticShapeResolver::from_json("Collection", collection_json).unwrap();
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "children".to_string(),
             super::types::IncludeValue::Bool(true),
         )])),
         ..Default::default()
     };
 
-    let err = execute_model_query(&store, shape.as_ref(), &query, &resolver)
+    let err = read_fixture(&store, shape.as_ref(), &query, &resolver)
         .await
         .expect_err("must not silently succeed");
     let msg = err.to_string();
@@ -7949,7 +7318,7 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "containers".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 polymorphic: Some(true),
@@ -7959,7 +7328,7 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         ..Default::default()
     };
 
-    let result = execute_model_query(&store, block_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, block_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -8016,14 +7385,14 @@ async fn test_untyped_reverse_include_without_polymorphic_explains_itself() {
     let (resolver, shape) = StaticShapeResolver::from_json("TextBlock", block_json).unwrap();
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "containers".to_string(),
             super::types::IncludeValue::Bool(true),
         )])),
         ..Default::default()
     };
 
-    let err = execute_model_query(&store, shape.as_ref(), &query, &resolver)
+    let err = read_fixture(&store, shape.as_ref(), &query, &resolver)
         .await
         .expect_err("must not silently succeed");
     let msg = err.to_string();
@@ -8075,10 +7444,9 @@ async fn legacy_non_iri_store_id_round_trips_through_add_link_and_model_query() 
     }"#;
 
     // Class-wide read: the batch mixes an unparseable id with a real IRI.
-    let result =
-        execute_model_query_from_json(&store, "Recipe", &ModelQueryInput::default(), shape_json)
-            .await
-            .expect("a non-IRI store id must not make the query fail to parse");
+    let result = read_from_json(&store, "Recipe", &ModelQueryInput::default(), shape_json)
+        .await
+        .expect("a non-IRI store id must not make the query fail to parse");
     assert_eq!(
         result.instances.len(),
         2,
@@ -8101,7 +7469,7 @@ async fn legacy_non_iri_store_id_round_trips_through_add_link_and_model_query() 
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Recipe", &query, shape_json)
+    let result = read_from_json(&store, "Recipe", &query, shape_json)
         .await
         .expect("where-by-id on a non-IRI id must not fail to parse");
     assert_eq!(result.instances.len(), 1, "exactly the legacy row");
@@ -8184,7 +7552,7 @@ async fn test_ordered_collection_hydrates_in_crdt_order() {
         }
     }"#;
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Collection",
         &ModelQueryInput::default(),
@@ -8205,6 +7573,95 @@ async fn test_ordered_collection_hydrates_in_crdt_order() {
         vec!["we://x/a", "we://x/b", "we://x/c"],
         "CRDT order, not the link-timestamp order the data links were written in",
     );
+}
+
+/// An `include` of an ordered relation shows its members in the CRDT order, as the plain read
+/// does, whether the relation is read by its links or by a generated getter. An `order` of the
+/// include's own wins.
+#[tokio::test]
+async fn an_include_of_an_ordered_collection_keeps_its_order() {
+    use crate::perspectives::ordering::{
+        encode_ordering_entry, OrderingEntry, COLLECTION_ORDER_PREDICATE, LIST_HEAD,
+    };
+
+    let store = SparqlStore::new(None).unwrap();
+    // The links are written in the order c, a, b.
+    let nodes = ["we://col/1", "we://x/c", "we://x/a", "we://x/b"];
+    for (i, node) in nodes.iter().enumerate() {
+        store
+            .add_link(&make_link(node, "we://flag", "we://collection", "1"))
+            .unwrap();
+        if i > 0 {
+            let ts = format!("170000000001{i}");
+            store
+                .add_link(&make_link("we://col/1", "we://children", node, &ts))
+                .unwrap();
+        }
+    }
+    let mut after = LIST_HEAD.to_string();
+    for (i, item) in ["we://x/a", "we://x/b", "we://x/c"].iter().enumerate() {
+        let entry = OrderingEntry {
+            predicate: "we://children".to_string(),
+            item: item.to_string(),
+            pid: format!("000000000000000{i}_did:x"),
+            after: Some(after.clone()),
+            position: None,
+        };
+        after = item.to_string();
+        store
+            .add_link(&make_link(
+                "we://col/1",
+                COLLECTION_ORDER_PREDICATE,
+                &encode_ordering_entry(&entry).unwrap(),
+                "1700000000020",
+            ))
+            .unwrap();
+    }
+
+    let getter = "SELECT ?target WHERE { <Base> <we://children> ?target . ?target <we://flag> <we://collection> . }";
+    for getter in [None, Some(getter)] {
+        let shape_json = json!({
+            "className": "Collection",
+            "properties": {
+                "flag": {"predicate":"we://flag","required":true,"flag":true,"initial":"we://collection"}
+            },
+            "relations": {
+                "children": {
+                    "predicate": "we://children",
+                    "kind": "hasMany",
+                    "ordering": "linkedList",
+                    "targetClassName": "Collection",
+                    "getter": getter,
+                }
+            }
+        })
+        .to_string();
+        for (include, expected) in [
+            (json!(true), ["we://x/a", "we://x/b", "we://x/c"]),
+            (
+                json!({ "order": [["id", "DESC"]] }),
+                ["we://x/c", "we://x/b", "we://x/a"],
+            ),
+        ] {
+            let query = super::test_helpers::wire(
+                json!({
+                    "where": { "id": "we://col/1" },
+                    "include": { "children": include },
+                })
+                .to_string(),
+            );
+            let result = read_from_json(&store, "Collection", &query, &shape_json)
+                .await
+                .unwrap();
+            let children: Vec<&str> = result.instances[0]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(children, expected, "getter {getter:?}");
+        }
+    }
 }
 
 /// A collection with no ordering entries yet still reads, by timestamp.
@@ -8240,7 +7697,7 @@ async fn test_ordered_collection_without_entries_falls_back_to_timestamps() {
         }
     }"#;
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Collection",
         &ModelQueryInput::default(),
@@ -8357,7 +7814,7 @@ async fn traverse_ids(store: &SparqlStore, scope: Scope, order: bool) -> Vec<Str
         },
         ..Default::default()
     };
-    let result = execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     let mut ids: Vec<String> = result
@@ -8515,7 +7972,7 @@ async fn transitive_projection_counts_descendants_not_children() {
     let counts = |transitive: bool| {
         let store = &store;
         async move {
-            let mut projections = HashMap::new();
+            let mut projections = BTreeMap::new();
             projections.insert(
                 "$replyCount".to_string(),
                 ProjectionInput {
@@ -8538,10 +7995,9 @@ async fn transitive_projection_counts_descendants_not_children() {
                 projections: Some(projections),
                 ..Default::default()
             };
-            let result =
-                execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_WITH_REPLIES)
-                    .await
-                    .expect("query should execute");
+            let result = read_from_json(store, "Comment", &query, COMMENT_SHAPE_WITH_REPLIES)
+                .await
+                .expect("query should execute");
             result
                 .instances
                 .iter()
@@ -8559,6 +8015,82 @@ async fn transitive_projection_counts_descendants_not_children() {
     );
 }
 
+/// [`COMMENT_SHAPE_WITH_REPLIES`] with `comments` as the SDK registers a typed relation: with
+/// the conformance getter of its target class.
+const COMMENT_SHAPE_WITH_TYPED_REPLIES: &str = r#"{
+    "className": "Comment",
+    "properties": {
+        "type": {
+            "predicate": "ad4m://type",
+            "required": true,
+            "flag": true,
+            "initial": "we://Comment"
+        },
+        "text": {
+            "predicate": "we://text",
+            "required": false
+        }
+    },
+    "relations": {
+        "comments": {
+            "predicate": "we://comment",
+            "targetClassName": "Comment",
+            "getter": "SELECT ?target WHERE { <Base> <we://comment> ?target . ?target <ad4m://type> <we://Comment> . }"
+        }
+    }
+}"#;
+
+/// A projection over a typed relation, which a generated getter computes: a transitive one walks
+/// the relation's link and counts what conforms, and a link `author` tests that same link.
+#[tokio::test]
+async fn a_projection_over_a_typed_relation_walks_and_tests_its_link() {
+    let store = comment_tree_store();
+    // A third reply, whose link one known agent wrote, and a link by that agent to a node that
+    // is no Comment, which no count includes.
+    let signer = crate::agent::signatures::TestSigner::generate();
+    let at = "2026-01-01T00:00:50Z";
+    for link in [
+        signed_link_by(&signer, "we://c1", "we://comment", "we://r3", at),
+        signed_link_by(&signer, "we://r3", "ad4m://type", "we://Comment", at),
+        signed_link_by(&signer, "we://c1", "we://comment", "we://stray", at),
+    ] {
+        store.add_link(&link).unwrap();
+    }
+    let writer = signed_link_by(&signer, "we://c1", "we://comment", "we://r3", at).author;
+
+    let count = |transitive: bool, author: Option<String>| {
+        let store = &store;
+        async move {
+            let projection = json!({
+                "from": "comments",
+                "count": true,
+                "transitive": transitive,
+                "where": author.map(|a| json!({ "author": a })),
+            });
+            let query = super::test_helpers::wire(
+                json!({
+                    "where": { "id": "we://c1" },
+                    "projections": { "$replyCount": projection },
+                })
+                .to_string(),
+            );
+            let result = read_from_json(store, "Comment", &query, COMMENT_SHAPE_WITH_TYPED_REPLIES)
+                .await
+                .expect("query should execute");
+            result.instances[0]["$replyCount"].as_u64().unwrap_or(0)
+        }
+    };
+
+    assert_eq!(count(false, None).await, 3, "r1, r2 and r3");
+    assert_eq!(count(true, None).await, 4, "r1, r2, r3 and rr1");
+    assert_eq!(
+        count(false, Some(writer)).await,
+        1,
+        "the link that agent wrote"
+    );
+    assert_eq!(count(false, Some("did:key:zNobody".to_string())).await, 0);
+}
+
 const COMMENT_SHAPE_WITH_REPLIES: &str = r#"{
     "className": "Comment",
     "properties": {
@@ -8571,14 +8103,13 @@ const COMMENT_SHAPE_WITH_REPLIES: &str = r#"{
         "text": {
             "predicate": "we://text",
             "required": false
-        },
-        "comments": {
-            "predicate": "we://comment",
-            "required": false,
-            "collection": true
         }
     },
-    "relations": {}
+    "relations": {
+        "comments": {
+            "predicate": "we://comment"
+        }
+    }
 }"#;
 
 /// A wide, deep thread: 4 top-level replies, 4 under each of those, 4 under each of *those*.
@@ -8626,7 +8157,7 @@ async fn walk(store: &SparqlStore, levels: Vec<usize>) -> Vec<String> {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
+    read_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute")
         .instances
@@ -8729,14 +8260,13 @@ async fn a_level_walk_survives_a_where_clause_it_cannot_push_down() {
         ..Default::default()
     };
 
-    let ids: Vec<String> =
-        execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
-            .await
-            .expect("walk should execute")
-            .instances
-            .iter()
-            .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
-            .collect();
+    let ids: Vec<String> = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+        .await
+        .expect("walk should execute")
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
+        .collect();
 
     assert_eq!(
         ids.len(),
@@ -8772,10 +8302,9 @@ async fn global_limit_caps_the_union_after_the_per_anchor_slice() {
                 limit: Some(limit),
                 ..Default::default()
             };
-            let result =
-                execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
-                    .await
-                    .expect("query should execute");
+            let result = read_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
+                .await
+                .expect("query should execute");
             result
                 .instances
                 .iter()
@@ -8823,7 +8352,7 @@ async fn global_limit_applies_when_the_filter_cannot_be_pushed() {
         limit: Some(1),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     let ids: Vec<&str> = result
@@ -8858,14 +8387,13 @@ async fn the_window_applies_to_the_walks_union_not_to_each_level() {
         limit: Some(4),
         ..Default::default()
     };
-    let ids: Vec<String> =
-        execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
-            .await
-            .expect("walk should execute")
-            .instances
-            .iter()
-            .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
-            .collect();
+    let ids: Vec<String> = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+        .await
+        .expect("walk should execute")
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
+        .collect();
     // Breadth-first union: a0 a1 a2 b00 b01 b10 b11 b20 b21 — skip 1, take 4.
     assert_eq!(
         ids,
@@ -8893,10 +8421,9 @@ async fn a_walk_refuses_the_combinations_its_docs_rule_out() {
         }),
         ..Default::default()
     };
-    let err =
-        execute_model_query_from_json(&store, "Comment", &with_transitive, COMMENT_SHAPE_JSON)
-            .await
-            .expect_err("transitive + levels must be refused");
+    let err = read_from_json(&store, "Comment", &with_transitive, COMMENT_SHAPE_JSON)
+        .await
+        .expect_err("transitive + levels must be refused");
     assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
 
     let with_limit = ModelQueryInput {
@@ -8911,7 +8438,7 @@ async fn a_walk_refuses_the_combinations_its_docs_rule_out() {
         }),
         ..Default::default()
     };
-    let err = execute_model_query_from_json(&store, "Comment", &with_limit, COMMENT_SHAPE_JSON)
+    let err = read_from_json(&store, "Comment", &with_limit, COMMENT_SHAPE_JSON)
         .await
         .expect_err("limitPerAnchor + levels must be refused");
     assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
@@ -8948,7 +8475,7 @@ async fn a_level_walk_through_a_cycle_terminates_and_excludes_the_anchor() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -8988,7 +8515,7 @@ async fn an_anchor_named_below_another_is_not_also_reported_as_its_child() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9065,7 +8592,7 @@ async fn a_per_anchor_limit_counts_instances_not_timestamp_rows() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
+    let result = read_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
         .await
         .expect("query should execute");
     let ids: Vec<&str> = result
@@ -9091,7 +8618,7 @@ async fn a_global_limit_counts_instances_not_timestamp_rows() {
         limit: Some(2),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
+    let result = read_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
         .await
         .expect("query should execute");
     let ids: Vec<&str> = result
@@ -9136,7 +8663,7 @@ async fn a_traverse_scope_with_an_unwritable_predicate_matches_nothing() {
         }),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert!(
@@ -9165,7 +8692,7 @@ async fn the_older_scopes_with_an_unwritable_id_match_nothing() {
         }),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &raw, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &raw, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert!(result.instances.is_empty(), "Raw scope must match nothing");
@@ -9178,7 +8705,7 @@ async fn the_older_scopes_with_an_unwritable_id_match_nothing() {
         }),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &model, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &model, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert!(
@@ -9207,7 +8734,7 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
         ]),
         ..Default::default()
     };
-    let err = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let err = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect_err("two order keys cannot drive a per-anchor slice");
     assert!(err.to_string().contains("one key"), "got: {err}");
@@ -9223,7 +8750,7 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &ok, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &ok, COMMENT_SHAPE_JSON)
         .await
         .expect("one key is fine");
     assert_eq!(result.instances.len(), 2);
@@ -9249,7 +8776,7 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    execute_model_query_from_json(&store, "Comment", &unpushable_filter, COMMENT_SHAPE_JSON)
+    read_from_json(&store, "Comment", &unpushable_filter, COMMENT_SHAPE_JSON)
         .await
         .expect("a post-hydration filter is not a refusal");
 }
@@ -9276,7 +8803,7 @@ async fn a_walk_totals_the_walk_rather_than_one_step_of_it() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9316,7 +8843,7 @@ async fn a_count_only_walk_totals_the_walk_too() {
         limit: Some(0),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("count-only walk should execute");
     assert!(
@@ -9376,7 +8903,7 @@ async fn a_node_reached_twice_does_not_consume_the_second_anchor_s_slot() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9467,7 +8994,7 @@ async fn a_transitive_read_totals_what_it_returns() {
         )),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = read_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert_eq!(
@@ -9596,7 +9123,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     let member = "did:key:zMember";
     let tombstone = seed_role(&store, role, member, true).expect("seeded");
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Reviewer",
         &links_query(&[REVOKED]),
@@ -9636,7 +9163,7 @@ async fn a_links_row_carries_the_status_of_its_link() {
     local.status = Some(crate::types::LinkStatus::Local);
     store.add_link(&local).unwrap();
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Reviewer",
         &links_query(&[REVOKED]),
@@ -9674,7 +9201,7 @@ async fn links_is_additive_and_a_tombstone_does_not_move_updated_at() {
     let role = "role://instance/1";
     seed_role(&store, role, "did:key:zMember", true);
 
-    let plain = execute_model_query_from_json(
+    let plain = read_from_json(
         &store,
         "Reviewer",
         &ModelQueryInput::default(),
@@ -9682,7 +9209,7 @@ async fn links_is_additive_and_a_tombstone_does_not_move_updated_at() {
     )
     .await
     .unwrap();
-    let with_links = execute_model_query_from_json(
+    let with_links = read_from_json(
         &store,
         "Reviewer",
         &links_query(&[REVOKED]),
@@ -9735,7 +9262,7 @@ async fn a_member_is_dated_and_attributed_by_its_own_link() {
         .add_link(&link_by(mallory, role, "role://member", bob, ROLE_T2))
         .unwrap();
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Reviewer",
         &links_query(&["members"]),
@@ -9790,7 +9317,7 @@ async fn links_on_the_paginated_plan_with_a_property_selection() {
         limit: Some(10),
         ..Default::default()
     };
-    let result = execute_model_query_from_json(&store, "Reviewer", &query, ROLE_SHAPE_JSON)
+    let result = read_from_json(&store, "Reviewer", &query, ROLE_SHAPE_JSON)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 2);
@@ -9836,7 +9363,7 @@ async fn links_on_a_local_property_withhold_a_shared_link() {
         ))
         .unwrap();
 
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Cache",
         &links_query(&["state"]),
@@ -9854,7 +9381,7 @@ async fn links_on_a_local_property_withhold_a_shared_link() {
 async fn links_rejects_a_key_it_cannot_resolve() {
     let store = SparqlStore::new(None).unwrap();
     seed_role(&store, "role://instance/1", "did:key:zA", true);
-    let err = execute_model_query_from_json(
+    let err = read_from_json(
         &store,
         "Reviewer",
         &links_query(&["role_grant_revoked"]),
@@ -9898,7 +9425,7 @@ async fn links_rejects_a_reverse_relation_name() {
     }"#;
 
     // Control: the forward relation on the same shape is read.
-    let ok = execute_model_query_from_json(&store, "Post", &links_query(&["children"]), post_json)
+    let ok = read_from_json(&store, "Post", &links_query(&["children"]), post_json)
         .await
         .unwrap();
     assert_eq!(
@@ -9909,7 +9436,7 @@ async fn links_rejects_a_reverse_relation_name() {
         1
     );
 
-    let err = execute_model_query_from_json(&store, "Post", &links_query(&["markedBy"]), post_json)
+    let err = read_from_json(&store, "Post", &links_query(&["markedBy"]), post_json)
         .await
         .expect_err("a reverse relation must not resolve to an empty list");
     let msg = format!("{err}");
@@ -9928,9 +9455,12 @@ struct RoleStore(SparqlStore);
 
 #[async_trait::async_trait]
 impl crate::perspectives::flow_evaluator::RequiresQueryable for RoleStore {
-    async fn model_query(&self, class_name: &str, query_json: &str) -> anyhow::Result<String> {
-        let input: ModelQueryInput = serde_json::from_str(query_json)?;
-        let result = execute_model_query_from_json(&self.0, class_name, &input, ROLE_SHAPE_JSON)
+    async fn model_query(
+        &self,
+        class_name: &str,
+        input: &ModelQueryInput,
+    ) -> anyhow::Result<String> {
+        let result = read_from_json(&self.0, class_name, input, ROLE_SHAPE_JSON)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(serde_json::to_string(&result)?)
@@ -10030,9 +9560,7 @@ async fn a_did_collection_role_gate_does_not_admit_a_non_member() {
     }
 }
 
-/// `links` inside an `include` sub-query: the sub-query recurses through
-/// `execute_model_query_inner`, so each included instance carries its own
-/// `__links`.
+/// `links` inside an `include` sub-query: each included instance carries its own `__links`.
 #[tokio::test]
 async fn links_inside_an_include_sub_query() {
     let store = SparqlStore::new(None).unwrap();
@@ -10072,13 +9600,13 @@ async fn links_inside_an_include_sub_query() {
     );
 
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(BTreeMap::from([(
             "children".to_string(),
             super::types::IncludeValue::SubQuery(Box::new(links_query(&["we://note"]))),
         )])),
         ..Default::default()
     };
-    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
     let child = &result.instances[0]["children"][0];
@@ -10242,7 +9770,7 @@ async fn test_polymorphic_has_one_hydrates_as_one_record_of_its_own_class() {
     let (store, resolver, shape) = placement_fixture().await;
     let query: ModelQueryInput =
         serde_json::from_value(json!({ "include": { "node": { "polymorphic": true } } })).unwrap();
-    let result = execute_model_query(&store, shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -10268,7 +9796,7 @@ async fn test_projection_on_a_polymorphic_include_is_read_per_member_class() {
         "projections": { "$signalsCount": { "from": "signals", "count": true } }
     } } }))
     .unwrap();
-    let result = execute_model_query(&store, shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -10294,7 +9822,7 @@ async fn test_projection_where_on_a_polymorphic_include_reads_the_member_class_t
         }
     } } }))
     .unwrap();
-    let result = execute_model_query(&store, shape.as_ref(), &query, &resolver)
+    let result = read_fixture(&store, shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -10343,7 +9871,7 @@ fn five_scored_items() -> (SparqlStore, &'static str) {
 async fn paged(offset: Option<usize>, limit: usize) -> (Vec<String>, usize, bool) {
     let (store, shape_json) = five_scored_items();
     let before = store.queries_run().len();
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -10428,7 +9956,7 @@ async fn an_empty_page_after_an_offset_still_counts() {
 #[tokio::test]
 async fn a_short_page_sliced_per_anchor_keeps_the_stores_count() {
     let store = comment_tree_store();
-    let result = execute_model_query_from_json(
+    let result = read_from_json(
         &store,
         "Comment",
         &ModelQueryInput {
@@ -10458,49 +9986,4 @@ async fn a_short_page_sliced_per_anchor_keeps_the_stores_count() {
         Some(3),
         "the page is short because of the slice, not because the scope ran out"
     );
-}
-
-/// A getter cut off by the call's stop fails the call. Logging and skipping it,
-/// as for a getter that errors on its own, would answer with properties missing,
-/// and a model subscription's re-check would keep that as its baseline.
-#[tokio::test]
-async fn a_stopped_getter_fails_the_call_instead_of_dropping_the_property() {
-    let store = SparqlStore::new(None).unwrap();
-    store
-        .add_link(&make_link(
-            "test://inst-1",
-            "test://is_active",
-            "literal:boolean:true",
-            "2024-01-01T00:00:00Z",
-        ))
-        .unwrap();
-    let shape = parse_shape_from_json(
-        r#"{
-        "className": "TestModel",
-        "properties": {
-            "isActive": {
-                "predicate": "test://is_active",
-                "getter": "ASK WHERE { <Base> <test://is_active> ?x }"
-            },
-            "status": {
-                "predicate": "test://is_active",
-                "getter": "SELECT ?value WHERE { <Base> <test://is_active> ?value }"
-            }
-        },
-        "relations": {}
-    }"#,
-        "TestModel",
-    )
-    .unwrap();
-
-    let result = super::getters::evaluate_getters_batch(
-        &crate::perspectives::sparql_store::EvalStop::cancelled(),
-        &store,
-        &shape,
-        &["test://inst-1".to_string()],
-        None,
-    );
-
-    let err = result.expect_err("a stopped getter must fail the call, not drop the property");
-    assert!(err.to_string().contains("cancelled"), "{err}");
 }

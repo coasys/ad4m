@@ -229,7 +229,7 @@ describe('PerspectiveClient RPC operations', () => {
         mockCall.mockResolvedValue(JSON.stringify({ instances: [], totalCount: 0 }))
         const client = new PerspectiveClient('http://localhost:12000', 'token')
         const controller = new AbortController()
-        await client.modelQuery('uuid-q', 'Recipe', '{}', { signal: controller.signal })
+        await client.modelQuery('uuid-q', 'Recipe', {}, { signal: controller.signal })
         expect(mockCall).toHaveBeenCalledWith(
             'perspective.modelQuery',
             expect.objectContaining({ uuid: 'uuid-q', class_name: 'Recipe' }),
@@ -243,8 +243,8 @@ describe('PerspectiveClient RPC operations', () => {
             method === 'perspective.modelQuery' ? JSON.stringify({ instances: [], totalCount: 0 }) : JSON.stringify([]))
         const client = new PerspectiveClient('http://localhost:12000', 'token')
         await Promise.all([
-            client.modelQuery('uuid-s', 'Recipe', '{}'),
-            client.modelQuery('uuid-s', 'Recipe', '{}'),
+            client.modelQuery('uuid-s', 'Recipe', {}),
+            client.modelQuery('uuid-s', 'Recipe', {}),
             client.querySparql('uuid-s', 'SELECT 1'),
             client.querySparql('uuid-s', 'SELECT 1'),
         ])

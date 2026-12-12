@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::perspectives::interpretation_test_support::{setup_perspective_no_llm, TASK_SDNA};
+use crate::perspectives::model_query::test_helpers::wire;
 use crate::pubsub::get_global_pubsub;
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -79,7 +80,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             "Task".into(),
-            query_json.into(),
+            wire(query_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -90,7 +91,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             "Task".into(),
-            query_json.into(),
+            wire(query_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -364,7 +365,7 @@ async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 "Memo".into(),
-                "{}".into(),
+                Default::default(),
                 uuid::Uuid::new_v4().to_string(),
                 format!("{did}-connection"),
                 Some(did.clone()),
@@ -464,7 +465,7 @@ async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             classes,
-            r#"{"count":true}"#.into(),
+            wire(r#"{"count":true}"#),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -536,7 +537,7 @@ async fn union_model_subscription_ignores_a_write_outside_its_classes() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             classes,
-            "{}".into(),
+            wire("{}"),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -595,7 +596,7 @@ async fn union_model_subscriptions_answer_the_same_regardless_of_class_order() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             QueryClasses::union(vec!["Task".into(), "Note".into()]),
-            query_json.into(),
+            wire(query_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -606,7 +607,7 @@ async fn union_model_subscriptions_answer_the_same_regardless_of_class_order() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             QueryClasses::union(vec!["Note".into(), "Task".into(), "Note".into()]),
-            query_json.into(),
+            wire(query_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -634,7 +635,7 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 "Task".into(),
-                query_json.into(),
+                wire(query_json),
                 uuid::Uuid::new_v4().to_string(),
                 connection.into(),
                 None,
@@ -647,7 +648,7 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             "Task".into(),
-            other_json.into(),
+            wire(other_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,

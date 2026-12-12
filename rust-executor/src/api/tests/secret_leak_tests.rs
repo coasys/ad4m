@@ -48,7 +48,6 @@ use crate::types::{
 const READ_ONLY_UNFLAGGED: &[&str] = &[
     "expression.getMany",
     "expression.interactions",
-    "perspective.evaluateGetters",
     "perspective.flowValidOutputs",
     "perspective.get",
     "perspective.getSubjectData",
@@ -216,9 +215,8 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "uuid": uuid, "subjectClass": "Leak", "expressionAddress": "test://leak" })
         }
         "perspective.modelQuery" => {
-            json!({ "uuid": uuid, "class_name": "Leak", "query_json": "{}" })
+            json!({ "uuid": uuid, "class_name": "Leak", "query": {} })
         }
-        "perspective.evaluateGetters" => json!({ "uuid": uuid, "class_name": "Leak" }),
         "perspective.verifyFlowReceipt" => json!({ "uuid": uuid, "receipt": {} }),
         "perspective.flowValidOutputs" => json!({ "uuid": uuid, "flow": "Leak" }),
         "perspective.querySparql" => {
