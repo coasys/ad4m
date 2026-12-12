@@ -654,6 +654,10 @@ fn the_phone_takes_the_master_key_the_computer_sent_it() {
     // The phone sees the key waiting without a prompt, and seeing it leaves it there.
     assert!(phone.identity.master_waiting().unwrap());
     assert!(phone.identity.master_waiting().unwrap());
+    assert!(
+        !phone.identity.record_owed().unwrap(),
+        "a key in the inbox is waiting, not an owed mark"
+    );
     assert!(phone.master.prompts().is_empty());
 
     let taken = phone
@@ -673,6 +677,7 @@ fn the_phone_takes_the_master_key_the_computer_sent_it() {
     // Nothing waits any more: the message was acknowledged.
     assert_eq!(phone.identity.take_master(false).unwrap(), None);
     assert!(!phone.identity.master_waiting().unwrap());
+    assert!(!phone.identity.record_owed().unwrap());
 
     // The record, as the computer reads it, says the phone holds master #0.
     let opened = world
@@ -1020,7 +1025,11 @@ fn a_mark_a_cancelled_take_still_owes_is_made_by_a_take_after_a_restart() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     assert!(
         restarted.master_waiting().unwrap(),
-        "the owed mark is offered"
+        "the message still waits"
+    );
+    assert!(
+        restarted.record_owed().unwrap(),
+        "the kept key's mark is owed too: the two facts are apart, and an app shows the waiting key"
     );
     let repaired = restarted
         .take_master(false)
@@ -1036,6 +1045,7 @@ fn a_mark_a_cancelled_take_still_owes_is_made_by_a_take_after_a_restart() {
         ]
     );
     assert!(!restarted.master_waiting().unwrap());
+    assert!(!restarted.record_owed().unwrap());
     assert_eq!(restarted.take_master(false).unwrap(), None);
 
     let opened = world
@@ -1381,6 +1391,7 @@ fn a_master_key_arriving_during_the_read_of_a_lost_one_is_not_taken() {
     assert_eq!(phone.master.prompts(), prompts);
     assert_eq!(restarted.status().unwrap().master_index, None);
     assert!(restarted.master_waiting().unwrap());
+    assert!(!restarted.record_owed().unwrap());
     let recorded = world
         .on(record::read(&laptop.exec, &laptop.vault, &did))
         .unwrap()
@@ -1579,7 +1590,7 @@ fn a_restarted_phone_refuses_a_log_behind_the_one_it_admitted() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let behind = restarted.status();
     assert!(
-        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("store-behind")),
+        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("old copy of your key log") && !reason.contains("store-behind")),
         "{behind:?}"
     );
 }
@@ -1600,7 +1611,11 @@ fn a_damaged_checkpoint_file_fails_the_read_closed() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let closed = restarted.status();
     assert!(closed.is_err(), "{closed:?}");
-    assert!(format!("{closed:?}").contains("checkpoint"), "{closed:?}");
+    // The cause is in the log; the screen says only that the identity service is not answering.
+    assert!(
+        matches!(&closed, Err(PhoneKeyError::Unavailable { reason }) if !reason.contains("checkpoint")),
+        "{closed:?}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
 }
 
@@ -2031,6 +2046,19 @@ fn a_pending_identity_is_published_after_the_flow_is_gone() {
     assert_eq!(phone.keys.status().identity.unwrap().did, did);
     assert_eq!(phone.identity.finish_pending().unwrap(), None);
     assert_eq!(phone.identity.status().unwrap().master_index, Some(0));
+
+    // The note says the phone's mark is owed, with no master key in the inbox: `record_owed`,
+    // not `master_waiting`. The take makes the mark.
+    assert!(!phone.identity.master_waiting().unwrap());
+    assert!(phone.identity.record_owed().unwrap());
+    let taken = phone
+        .identity
+        .take_master(false)
+        .unwrap()
+        .expect("the owed mark is made");
+    assert_eq!(taken.note, None, "the mark was made");
+    assert!(!phone.identity.master_waiting().unwrap());
+    assert!(!phone.identity.record_owed().unwrap());
 }
 
 // A make cancelled while its words are shown ends: no more input is taken, nothing was kept or
@@ -2985,9 +3013,13 @@ fn a_restore_waiting_to_enrol_again_does_not_hold_the_publish_gate() {
             name: Some("Pixel".into()),
         })
         .unwrap();
+    // The rotation and the revoke stand: the screen never denies them.
+    let PhoneScreen::RestoreNotLinked { reason, .. } = &stopped else {
+        panic!("expected the restore not linked, got {stopped:?}");
+    };
     assert!(
-        matches!(stopped, PhoneScreen::RestoreNotLinked { .. }),
-        "{stopped:?}"
+        !reason.contains("Nothing") && !reason.is_empty(),
+        "{reason}"
     );
     assert!(!steps.ended(), "the flow waits for the next try");
 

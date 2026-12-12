@@ -241,7 +241,8 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(before.deviceKey).to.match(/^z6Mk/);
         expect(before.deviceEnc).to.match(/^z6LS/);
         // The configured store (AD4M_IDENTITY_STORE_URL/KEYS) wins over the seed's, trusted.
-        expect(before.store).to.deep.equal({ url: store.url, trusted: true });
+        // The store's /v1/health names its interface number (ad4m_ldk STORE_PROTOCOL), which status reports.
+        expect(before.store).to.deep.equal({ url: store.url, trusted: true, protocol: 1, outdated: false });
 
         const created = await holder.send({ cmd: "create" });
         did = created.did;
@@ -807,7 +808,12 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         fs.writeFileSync(seedPath, JSON.stringify(seed));
         const e = await startNode("e", [], { seedPath, env: {} });
 
-        expect((await e.client.identity.status()).store).to.deep.equal({ url: store.url, trusted: true });
+        expect((await e.client.identity.status()).store).to.deep.equal({
+            url: store.url,
+            trusted: true,
+            protocol: 1,
+            outdated: false,
+        });
         // The seed's store serves the log under the seed's key: e resolves the DID at its head.
         const resolved = await e.client.identity.resolve(did, { fresh: true });
         const meta = resolved.didResolutionMetadata;

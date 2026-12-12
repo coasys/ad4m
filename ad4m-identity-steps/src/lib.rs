@@ -11,6 +11,7 @@
 //! - [`epoch`]: the words-gated way back from a lost custody epoch, before a rotation.
 //! - [`rotate`]: rotate the master key with the words.
 //! - [`restore`]: the lock-out list, its check, and the restore's rotation and enrolment.
+//! - [`rpc`]: what a refusal from the executor says to a person, in a sentence.
 //! - [`notes`]: what a hand-over of a new master key left undone.
 //! - [`publish`]: finishing an identity that was made and not seen published, one publish at a
 //!   time, and not again once the store has refused it for good.
@@ -26,6 +27,7 @@ pub mod notes;
 pub mod publish;
 pub mod restore;
 pub mod rotate;
+pub mod rpc;
 pub mod words;
 
 pub use epoch::{recover_lost_epoch, words_make_current_master, EpochRecovery};
@@ -36,4 +38,5 @@ pub use restore::{
     enrol_again, finish_restore, listed, lock_out_of, record_note, revoke_again, RestoreDevice,
 };
 pub use rotate::rotate_with_words;
+pub use rpc::{rpc_sentence, without_denial};
 pub use words::{words_refused, NOT_THESE_WORDS, WRONG_CONFIRM};

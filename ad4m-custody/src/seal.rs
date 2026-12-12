@@ -128,7 +128,7 @@ impl PassphraseProblem {
                 format!("Use at least {PASSPHRASE_MIN_CHARS} characters. Spaces count.")
             }
             PassphraseProblem::TooLong => format!("Use at most {PASSPHRASE_MAX_CHARS} characters."),
-            PassphraseProblem::Mismatch => "The two passphrases are not the same.".into(),
+            PassphraseProblem::Mismatch => "Passphrases don't match.".into(),
         }
     }
 }

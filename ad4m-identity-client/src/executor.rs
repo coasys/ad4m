@@ -101,6 +101,12 @@ pub struct IdentityStatus {
 pub struct StoreInfo {
     pub url: String,
     pub trusted: bool,
+    /// The store's interface number; `None` when it did not answer.
+    #[serde(default)]
+    pub protocol: Option<u32>,
+    /// The store serves an older interface than the executor needs.
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 /// The executor's configured store answering a log behind its cache, since `since` (unix

@@ -33,6 +33,9 @@
 //! enc key, and its custody service opens the master key the holder sealed to it, which the
 //! executor only passes on (`identity.inboxSealed`).
 //!
+//! Another makes an identity, asserts that no master key is then waiting on this computer, adds a
+//! bot and renames both devices.
+//!
 //! The cases run one at a time: each starts its own store and executors.
 
 use std::io::{BufRead, BufReader, Write};
@@ -506,6 +509,111 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// A new identity owes its record nothing and has no master key waiting; its computer then adds
+/// a bot and renames both devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn make_add_a_bot_and_rename_through_the_custody_service() {
+    let Some((_one, world)) = set_up().await else {
+        return;
+    };
+    let (admin, custody_credential) = (
+        "custody-live-admin-credential",
+        "custody-live-custody-channel-credential",
+    );
+    let a = world
+        .start_node("a", None, Some(admin), Some(custody_credential))
+        .await;
+    let custody = custody_on(a.url(), custody_credential, &world.dir.join("custody"));
+
+    let (did, _words) = make_identity(&custody).await;
+    let public = custody.public_state().await.unwrap();
+    assert!(public.holds_master.is_some());
+    // This computer made the master key: none is waiting for it, and its record owes no mark.
+    assert!(!public.master_waiting);
+
+    let c = world.start_node("c", Some(&did), None, None).await;
+    let enter = custody.start(IdentityStep::AddBot).await.unwrap();
+    assert!(matches!(enter, Screen::EnterPassphrase { error: None }));
+    let offer = custody
+        .step(StepInput::Passphrase {
+            passphrase: PASSPHRASE.into(),
+            confirm: None,
+        })
+        .await
+        .unwrap();
+    let Screen::Offer {
+        link, bot: true, ..
+    } = offer
+    else {
+        panic!("no bot offer: {offer:?}")
+    };
+    let mut claim_cmd = Command::new(world.executor());
+    claim_cmd.current_dir(world.repo.join("tests/js")).args([
+        "--executor-url",
+        &c.url(),
+        "claim",
+        &link,
+        "--hint",
+        "bot c",
+    ]);
+    let mut claim = Proc::spawn(claim_cmd, "claim");
+    let matched = custody.step(StepInput::WaitClaim).await.unwrap();
+    assert!(
+        matches!(matched, Screen::Match { bot: true, .. }),
+        "{matched:?}"
+    );
+    let linked = custody
+        .step(StepInput::Confirm {
+            name: Some("Helper".into()),
+            keep_master: false,
+            this_name: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            linked,
+            Screen::Linked {
+                seq: 1,
+                bot: true,
+                note: None,
+                ..
+            }
+        ),
+        "{linked:?}"
+    );
+    claim.wait_for(60, |l| l.starts_with(&format!("Joined {did} as d2")));
+
+    // This computer, then the other device.
+    for (device, new_name) in [("d1", "Desk"), ("d2", "Bot box")] {
+        let rename = IdentityStep::Rename {
+            key_id: device.into(),
+        };
+        let asked = custody.start(rename.clone()).await.unwrap();
+        assert!(
+            matches!(&asked, Screen::Rename { key_id, error: None, .. } if key_id == device),
+            "{asked:?}"
+        );
+        let renamed = custody
+            .step(StepInput::Name {
+                name: new_name.into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(&renamed, Screen::Renamed { key_id, name } if key_id == device && name == new_name),
+            "{renamed:?}"
+        );
+        let again = custody.start(rename).await.unwrap();
+        assert!(
+            matches!(&again, Screen::Rename { name, .. } if name == new_name),
+            "{again:?}"
+        );
+        assert!(custody.cancel().await.is_none());
+    }
+    assert!(!custody.public_state().await.unwrap().master_waiting);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn make_link_and_revoke_through_the_custody_service() {
     let Some((_one, world)) = set_up().await else {
@@ -513,7 +621,10 @@ async fn make_link_and_revoke_through_the_custody_service() {
     };
     let js = world.repo.join("tests/js");
 
-    let (admin, custody_credential) = ("custody-live-admin-credential", "custody-live-custody");
+    let (admin, custody_credential) = (
+        "custody-live-admin-credential",
+        "custody-live-custody-channel-credential",
+    );
     let a = world
         .start_node("a", None, Some(admin), Some(custody_credential))
         .await;
@@ -579,7 +690,7 @@ async fn make_link_and_revoke_through_the_custody_service() {
             .await
             .unwrap(),
     );
-    let Screen::IdentityReady { did, key_id } = ready else {
+    let Screen::IdentityReady { did, key_id, .. } = ready else {
         panic!("not ready: {ready:?}")
     };
     assert!(did.starts_with("did:scid:coasys:1:"));
@@ -757,7 +868,9 @@ async fn make_link_and_revoke_through_the_custody_service() {
             .step(StepInput::Revoke {
                 rotate: false,
                 passphrase: Some(PASSPHRASE.into()),
-                since: Some(u64::MAX / 2),
+                // One day ahead: below the executor's 2^53 limit, so the store's own refusal of a
+                // time in the future is what answers.
+                since: Some(now_ms() + 86_400_000),
             })
             .await
             .unwrap(),
@@ -873,7 +986,10 @@ async fn a_desktop_executor_takes_its_first_link_as_its_operator() {
     };
 
     // A: a computer keeping the master key of the identity B joins.
-    let (a_admin, a_custody) = ("custody-live-a-admin", "custody-live-a-custody");
+    let (a_admin, a_custody) = (
+        "custody-live-a-admin",
+        "custody-live-a-custody-channel-credential",
+    );
     let a = world
         .start_node("a", None, Some(a_admin), Some(a_custody))
         .await;
@@ -881,7 +997,10 @@ async fn a_desktop_executor_takes_its_first_link_as_its_operator() {
     let (did, phrase) = make_identity(&holder).await;
 
     // C: another person's computer, with an identity of its own and an offer of it.
-    let (c_admin, c_custody) = ("custody-live-c-admin", "custody-live-c-custody");
+    let (c_admin, c_custody) = (
+        "custody-live-c-admin",
+        "custody-live-c-custody-channel-credential",
+    );
     let c = world
         .start_node("c", None, Some(c_admin), Some(c_custody))
         .await;
@@ -908,7 +1027,10 @@ async fn a_desktop_executor_takes_its_first_link_as_its_operator() {
     };
 
     // B: the desktop executor, and its custody service on the custody credential alone.
-    let (b_admin, b_custody) = ("custody-live-b-admin", "custody-live-b-custody");
+    let (b_admin, b_custody) = (
+        "custody-live-b-admin",
+        "custody-live-b-custody-channel-credential",
+    );
     let b = world
         .start_node("b", None, Some(b_admin), Some(b_custody))
         .await;

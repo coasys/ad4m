@@ -23,6 +23,7 @@ pub mod rekey;
 pub mod resolver;
 pub mod service;
 pub mod src_fetch;
+pub mod store_protocol;
 pub mod types;
 pub mod unlink;
 pub mod verdict;
