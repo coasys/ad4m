@@ -2491,21 +2491,7 @@ impl Ad4mDb {
             serde_json::to_value(perspectives)?,
         );
 
-        // Overlay ownership is separate from the perspective handle table.
-        let overlays: Vec<serde_json::Value> = self
-            .conn
-            .prepare("SELECT perspective_uuid, owner_did FROM perspective_overlay")?
-            .query_map([], |row| {
-                Ok(serde_json::json!({
-                    "perspective_uuid": row.get::<_, String>(0)?,
-                    "owner_did": row.get::<_, String>(1)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        export_data.insert(
-            "perspective_overlays".to_string(),
-            serde_json::to_value(overlays)?,
-        );
+        // JSON excludes private overlay records and RocksDB contents; use a platform snapshot.
 
         // Export links
         let links: Vec<(LinkSchema, String, String)> = self.conn.prepare(
@@ -3022,22 +3008,7 @@ impl Ad4mDb {
             }
         }
 
-        // Overlay records attach to the already-restored base perspectives.
-        if let Some(overlays) = data.get("perspective_overlays") {
-            let overlays = serde_json::from_value::<Vec<serde_json::Value>>(overlays.clone())?;
-            for overlay in overlays {
-                let perspective_uuid = overlay["perspective_uuid"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid overlay perspective_uuid"))?;
-                let owner_did = overlay["owner_did"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid overlay owner_did"))?;
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO perspective_overlay (perspective_uuid, owner_did) VALUES (?1, ?2)",
-                    params![perspective_uuid, owner_did],
-                )?;
-            }
-        }
+        // Ignore legacy perspective_overlays: JSON carries no corresponding checkpoints.
 
         // Import links
         if let Some(links) = data.get("links") {
@@ -4820,15 +4791,7 @@ mod tests {
         let languages = import_db.get_all_known_link_languages().unwrap();
         assert_eq!(languages, vec!["test-lang-1", "test-lang-2"]);
 
-        assert_eq!(
-            import_db
-                .get_perspective_overlays(&perspective1.uuid)
-                .unwrap(),
-            vec![crate::db::PerspectiveOverlay {
-                perspective_uuid: perspective1.uuid.clone(),
-                owner_did: "did:key:overlay-owner".to_string(),
-            }]
-        );
+        assert!(import_db.get_perspective_overlays(&perspective1.uuid).unwrap().is_empty());
 
         // Verify notifications
         let notifications = import_db.get_notifications().unwrap();

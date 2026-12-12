@@ -930,3 +930,23 @@ async fn duplicate_links_use_overlay_status_once_and_cursor_pages_do_not_shorten
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn metadata_import_restarts_without_checkpoint_records(){
+use crate::db::Ad4mDb;
+let _data=super::overlays::TestDataPath::new();
+let handle=empty_perspective().await.persisted.snapshot();
+let source=Ad4mDb::new(":memory:").unwrap();
+source.add_perspective(&handle).unwrap();
+source.put_perspective_overlay(&crate::db::PerspectiveOverlay{perspective_uuid:handle.uuid.clone(),owner_did:ALICE.into()}).unwrap();
+let mut json=source.export_all_to_json().unwrap();
+assert!(json.get("perspective_overlays").is_none());
+json["perspective_overlays"]=serde_json::json!([{"perspective_uuid":handle.uuid,"owner_did":ALICE}]);
+let fresh=super::overlays::TestDataPath::new();
+let path=fresh.path().join("db.sqlite");
+let path=path.to_str().unwrap();
+Ad4mDb::new(path).unwrap().import_from_json(json,None).unwrap();
+Ad4mDb::init_global_instance(path).unwrap();
+let restored=Ad4mDb::global_instance().lock().unwrap().as_ref().unwrap()._get_perspective(&handle.uuid).unwrap().unwrap();
+assert!(!PerspectiveInstance::new(restored,None).has_overlay(ALICE));
+}
