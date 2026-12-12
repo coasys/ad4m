@@ -155,7 +155,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/actions/deploy-service
+          sparse-checkout: |
+            .github/actions/deploy-service
+            deploy/services
           persist-credentials: false
       - uses: ./.github/actions/deploy-service
         with:
@@ -184,7 +186,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/actions/deploy-service
+          sparse-checkout: |
+            .github/actions/deploy-service
+            deploy/services
           persist-credentials: false
       - uses: ./.github/actions/deploy-service
         with:

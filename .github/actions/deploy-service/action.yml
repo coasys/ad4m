@@ -57,11 +57,13 @@ runs:
       env:
         URL: ${{ inputs.health-url }}
       run: |
-        # A 2xx from the URL itself: curl --fail alone lets a redirect through.
+        # A full 2xx answer from the URL itself (http-ok.sh): no redirect, no cut-off body.
         for attempt in $(seq 1 12); do
-          code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$URL" || true)
-          case "$code" in 2??) echo "$URL answered $code"; exit 0 ;; esac
-          echo "attempt $attempt: $URL answered ${code:-nothing}"
+          if "$GITHUB_WORKSPACE/deploy/services/http-ok.sh" "$URL" 10; then
+            echo "$URL answers"
+            exit 0
+          fi
+          echo "attempt $attempt: no full 2xx answer from $URL"
           sleep 5
         done
         echo "::error::$URL does not answer"

@@ -2380,7 +2380,7 @@ jobs:
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
-              deploy/services/test/ssh-command.test.sh \
+              deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
@@ -2393,6 +2393,9 @@ jobs:
           # The deploy key's forced command allows only deploy, rollback and status. No Docker.
           name: ssh-command.sh test
           command: deploy/services/test/ssh-command.test.sh
+      - run:
+          name: http-ok.sh test
+          command: deploy/services/test/http-ok.test.sh
       - run:
           # The `.sha256` line the release workflows publish beside each executor binary
           # checks a download with `sha256sum -c` and refuses an altered one. No network.

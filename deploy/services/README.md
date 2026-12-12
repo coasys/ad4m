@@ -305,16 +305,19 @@ starts the local copy of that exact digest when the pull fails.
 |---|---|
 | `deploy.sh` | the deploy, `rollback`, `status` and `keygen`; the per-service table is at its top |
 | `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the two services through, for the environment `authorized_keys` names |
+| `http-ok.sh` | the health check of `deploy.sh`'s gate and of the workflow's public check: a full 2xx answer, no redirect followed, no cut-off body |
 | `test/deploy.test.sh` | the script against real Docker: both service images, a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
 | `test/ssh-command.test.sh` | the forced command against a stub `deploy.sh`: the allowed commands, the environment, refusals; no Docker |
+| `test/http-ok.test.sh` | `http-ok.sh` against a local server: a full 200 passes; a redirect, a 500, a cut-off 200 and a stalled 200 fail; no Docker |
 | `../../.github/workflows/deploy-services.yml` | the workflow |
 | `../../.github/actions/deploy-service/` | the SSH deploy step and the public health check of one environment |
 
 ```bash
 deploy/services/test/ssh-command.test.sh   # seconds
+deploy/services/test/http-ok.test.sh       # seconds
 deploy/services/test/deploy.test.sh        # builds identity-store and link-server images (several minutes cold)
 ```
 
 Expect `all checks passed`; containers and volumes it makes are named `coasys-deploytest-*` and removed
 on exit. `DEPLOY_TEST_STORE_IMAGE` and `DEPLOY_TEST_LINK_IMAGE` name images already built. CI's
-`deploy-scripts` job runs shellcheck on these scripts and `ssh-command.test.sh`, not the Docker test.
+`deploy-scripts` job runs shellcheck on these scripts, `ssh-command.test.sh` and `http-ok.test.sh`, not the Docker test.

@@ -162,7 +162,8 @@ tools the executor compiles in, on an `agent-tools-v<version>` tag. `publish-ima
 and `link-server` images on their own tags, and writes the digest into the tag's release
 (`.github/actions/record-image-release`). `deploy-services.yml` deploys those digests to staging and,
 after approval, production, over SSH with a per-environment deploy key (`deploy/services/README.md`).
-The `deploy-scripts` job runs `scripts/release-checksum.test.sh` and `deploy/services/test/ssh-command.test.sh`,
+The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
+`deploy/services/test/http-ok.test.sh`,
 and shellchecks `deploy/services/`; it does not run
 `deploy/services/test/deploy.test.sh`, which builds both images and needs Docker (run it by hand
 when `deploy/services/` changes).

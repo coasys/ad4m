@@ -42,6 +42,7 @@
 #   DEPLOY_SECRETS_DIR   optional; a host dir mounted read-only at /secrets in the container
 set -euo pipefail
 umask 077
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # --- The per-service table: image repository, container port, health path, fixed container env.
 declare -A IMAGE_REPO=(
@@ -172,9 +173,9 @@ start() {
   docker "${args[@]}" "$image" >/dev/null
 }
 
-# answers: the health URL answers 2xx (curl --fail alone lets a 3xx through).
+# answers: the health URL answers 2xx in full (http-ok.sh).
 answers() {
-  [[ $(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "http://$HEALTH_HOST:$PORT${HEALTH_PATH[$SERVICE]}" 2>/dev/null) == 2?? ]]
+  "$HERE/http-ok.sh" "http://$HEALTH_HOST:$PORT${HEALTH_PATH[$SERVICE]}" 3 2>/dev/null
 }
 
 # gate: the container runs and the health URL answers 2xx, within the gate time.
