@@ -54,8 +54,8 @@ impl Classes {
 
 /// The options of `perspective.modelQuery` and a model `perspective.subscribe` — the `Query`
 /// type of the TS SDK (`where`, `order`, `limit`, `offset`, `include`,
-/// `count`, plus `properties`, `links`, `parent`, `deepQuery`, `linkStatus`,
-/// `includeUnverified`). `query_json` serialises like TS
+/// `count`, plus `properties`, `links`, `parent`, `deepQuery`, `linkStatus`).
+/// `query_json` serialises like TS
 /// `prepareModelQueryParams`: `include` keys starting with `$` become
 /// `projections`, `order` becomes `[[key, direction]]`, and `deepQuery`
 /// defaults to `true`.
@@ -82,8 +82,6 @@ pub struct ModelQuery {
     pub deep_query: Option<bool>,
     /// `shared` or `local` — which links may satisfy the query.
     pub link_status: Option<String>,
-    /// Include links whose proof could not be verified.
-    pub include_unverified: Option<bool>,
 }
 
 impl ModelQuery {
@@ -157,9 +155,6 @@ impl ModelQuery {
         );
         if let Some(link_status) = &self.link_status {
             q.insert("linkStatus".into(), Value::from(link_status.clone()));
-        }
-        if let Some(include_unverified) = self.include_unverified {
-            q.insert("includeUnverified".into(), Value::from(include_unverified));
         }
         Value::Object(q).to_string()
     }
@@ -2034,7 +2029,6 @@ mod tests {
             links: Some(json!({"status": "local"})),
             parent: Some(json!({"id": "p1", "predicate": "x://has"})),
             link_status: Some("shared".into()),
-            include_unverified: Some(true),
             ..Default::default()
         };
         let v: Value = serde_json::from_str(&q.query_json()).unwrap();
@@ -2050,7 +2044,6 @@ mod tests {
         assert_eq!(v["parent"], json!({"id": "p1", "predicate": "x://has"}));
         assert_eq!(v["deepQuery"], json!(true));
         assert_eq!(v["linkStatus"], json!("shared"));
-        assert_eq!(v["includeUnverified"], json!(true));
     }
 
     #[test]

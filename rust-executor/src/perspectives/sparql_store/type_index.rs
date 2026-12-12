@@ -5,15 +5,19 @@
 //! are allowed. This module only keeps the answer in the store, so a reader asks one triple
 //! `?s rdf:type <Class>` and not a join over the shape.
 //!
-//! **Never written by apps.** The triples live in two named graphs. No link read, no export, no
-//! gossip and no link query reads a named graph, so a derived triple is never signed or sent.
-//! The executor writes them, in the same transaction as the link that changed them.
+//! **Never written by apps.** The triples live in a named graph, [`ALL_GRAPH`]. No link read, no
+//! export, no gossip and no link query reads a named graph, so a derived triple is never signed
+//! or sent. The executor writes them, in the same transaction as the link that changed them.
 //!
-//! **Evidence.** Only links that count (valid proof) give evidence. The two graphs differ by
-//! status:
-//! - [`SHARED_GRAPH`]: evidence from `Shared` links only. A read that must not see `Local` data
-//!   uses it.
-//! - [`ALL_GRAPH`]: evidence from `Shared` and `Local` links.
+//! **Evidence.** Only links that count (valid proof) give evidence. Each store has the graph for
+//! the links it holds:
+//! - The shared store holds `Shared` links only, so its graph is the classes of the shared
+//!   evidence. Every reader sees it.
+//! - A private store holds the `Local` links of one agent. For a subject it holds a flag or
+//!   required-property link of, its graph is worked out from its links *and the shared ones*
+//!   (`peer` below): a class whose properties are some `Shared` and some `Local` still classifies. Only that agent's reads
+//!   include the private store, so the facts that rest on a `Local` link stay with its author.
+//!   A write of the shared store works the subjects it touched out again in every private store.
 //!
 //! **Abstract classes** stay structural, with aliases. The caller resolves each abstract class
 //! to the concrete classes that conform (`model_query::abstract_classes::resolve`). A subject
@@ -34,18 +38,16 @@
 
 use super::current::{self, SingleProperty};
 use super::{
-    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
-    ONT_TIMESTAMP, RDF_REIFIES,
+    annotation_values, status_str, target_to_storage_term, QuadSource, ONT_STATUS, ONT_TIMESTAMP,
+    RDF_REIFIES,
 };
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
-use oxigraph::store::Transaction;
+use oxigraph::store::{Store, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Membership evidence from `Shared` links only.
-pub const SHARED_GRAPH: &str = "ad4m://derived/shared";
-/// Membership evidence from `Shared` and `Local` links.
+/// The classes of the subjects of a store.
 pub const ALL_GRAPH: &str = "ad4m://derived/all";
 pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
@@ -70,9 +72,9 @@ pub struct TypeRules {
     /// `(abstract class, concrete classes that conform to it)`.
     pub abstracts: Vec<(String, Vec<String>)>,
     /// Set only on a bare fixture store (`model_query::test_helpers::ensure_type_rules`), whose
-    /// links carry placeholder proofs: whether an unverified link is evidence there.
+    /// rules grow with each class it is queried for.
     #[cfg(test)]
-    pub fixture: Option<bool>,
+    pub fixture: bool,
 }
 
 impl TypeRules {
@@ -144,20 +146,34 @@ impl TypeRules {
 pub(super) struct Evidence {
     pub(super) target: Term,
     pub(super) timestamp: String,
-    pub(super) shared: bool,
+    /// The link is `Local`: it sits in a private store.
     pub(super) local: bool,
 }
 
-/// The counting reifiers of `subject` and `predicate`.
+/// The counting reifiers of `subject` and `predicate` in `tx`, and in `peer` when the store is
+/// a private store reading the shared links of the subject too.
 fn evidence(
     tx: &Transaction<'_>,
-    #[allow(unused_variables)] rules: &TypeRules,
+    peer: Option<&Store>,
     subject: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<Evidence>, Error> {
-    let p = NamedNode::new_unchecked(predicate);
     let mut out = Vec::new();
-    for quad in tx.quads_for_pattern(
+    evidence_in(tx, subject, predicate, &mut out)?;
+    if let Some(peer) = peer {
+        evidence_in(peer, subject, predicate, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn evidence_in<Q: QuadSource + ?Sized>(
+    src: &Q,
+    subject: &NamedNode,
+    predicate: &str,
+    out: &mut Vec<Evidence>,
+) -> Result<(), Error> {
+    let p = NamedNode::new_unchecked(predicate);
+    for quad in src.find(
         Some(subject.as_ref().into()),
         Some(p.as_ref()),
         None,
@@ -165,7 +181,7 @@ fn evidence(
     ) {
         let target = quad?.object;
         let triple = Triple::new(subject.clone(), p.clone(), target.clone());
-        for reifier in tx.quads_for_pattern(
+        for reifier in src.find(
             None,
             Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
             Some(Term::Triple(Box::new(triple)).as_ref()),
@@ -174,53 +190,36 @@ fn evidence(
             let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
                 continue;
             };
-            let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
-                .iter()
-                .any(|v| v == "true");
-            #[cfg(test)]
-            let verified = verified || rules.fixture == Some(true);
-            if !verified {
-                continue;
-            }
-            let status = annotation_values(tx, &reifier, ONT_STATUS)?;
-            let has = |wanted: LinkStatus| status.iter().any(|v| v == status_str(&wanted));
+            let status = annotation_values(src, &reifier, ONT_STATUS)?;
             out.push(Evidence {
                 target: target.clone(),
-                timestamp: annotation_values(tx, &reifier, ONT_TIMESTAMP)?
+                timestamp: annotation_values(src, &reifier, ONT_TIMESTAMP)?
                     .into_iter()
                     .max()
                     .unwrap_or_default(),
-                shared: has(LinkStatus::Shared),
-                local: has(LinkStatus::Local),
+                local: status.iter().any(|v| v == status_str(&LinkStatus::Local)),
             });
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The counting facts of `subject` on the predicates the rules read: for each predicate its
-/// targets, from all counting links and from the counting `Shared` ones.
+/// The facts of `subject` the rules read: predicate to the targets of its counting links.
 fn facts(
     tx: &Transaction<'_>,
+    peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
-) -> Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Term>>), Error> {
+) -> Result<HashMap<String, Vec<Term>>, Error> {
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
-    let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
-        for link in evidence(tx, rules, subject, predicate)? {
-            if link.shared {
-                shared
-                    .entry(predicate.to_string())
-                    .or_default()
-                    .push(link.target.clone());
-            }
+        for link in evidence(tx, peer, subject, predicate)? {
             all.entry(predicate.to_string())
                 .or_default()
                 .push(link.target);
         }
     }
-    Ok((all, shared))
+    Ok(all)
 }
 
 fn graph(name: &str) -> GraphNameRef<'_> {
@@ -228,19 +227,18 @@ fn graph(name: &str) -> GraphNameRef<'_> {
 }
 
 /// Compute the classes and the current values of `subject` again and write them in the
-/// derived graphs.
+/// derived graphs. A private store (`peer` is the shared store) works them out from its links
+/// and the shared ones. It keeps current values only for a subject it holds a link of with a
+/// predicate the rules read, and classes only when such a link is a flag or a required
+/// property: a `linkStatus: local` read selects a subject through such a link alone.
 fn refresh_one(
     tx: &mut Transaction<'_>,
+    peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<(), Error> {
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    for (name, predicate) in [
-        (SHARED_GRAPH, Some(rdf_type)),
-        (ALL_GRAPH, Some(rdf_type)),
-        (current::SHARED_GRAPH, None),
-        (current::ALL_GRAPH, None),
-    ] {
+    for (name, predicate) in [(ALL_GRAPH, Some(rdf_type)), (current::ALL_GRAPH, None)] {
         let stale: Vec<Quad> = tx
             .quads_for_pattern(
                 Some(subject.as_ref().into()),
@@ -253,32 +251,55 @@ fn refresh_one(
             tx.remove(quad);
         }
     }
-    let (all, shared) = facts(tx, rules, subject)?;
-    for (types_graph, values_graph, facts) in [
-        (ALL_GRAPH, current::ALL_GRAPH, all),
-        (SHARED_GRAPH, current::SHARED_GRAPH, shared),
-    ] {
-        let types = rules.classify(&facts);
+    let keeps_classes = match peer {
+        None => true,
+        Some(_) => {
+            let membership = rules.predicates();
+            let (mut read, mut member) = (false, false);
+            for quad in tx.quads_for_pattern(
+                Some(subject.as_ref().into()),
+                None,
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            ) {
+                let predicate = quad?.predicate;
+                member = membership.contains(predicate.as_str());
+                read |= member || rules.reads(predicate.as_str());
+                if member {
+                    break;
+                }
+            }
+            if !read {
+                return Ok(());
+            }
+            member
+        }
+    };
+    let facts = facts(tx, peer, rules, subject)?;
+    let types = rules.classify(&facts);
+    if keeps_classes {
         for class in &types {
             tx.insert(QuadRef::new(
                 subject.as_ref(),
                 rdf_type,
                 NamedNodeRef::new_unchecked(class),
-                graph(types_graph),
+                graph(ALL_GRAPH),
             ));
         }
-        for property in rules.singles(&types) {
-            let evidence = evidence(tx, rules, subject, &property.predicate)?;
-            current::write(tx, values_graph, subject, &property, &evidence);
-        }
+    }
+    for property in rules.singles(&types) {
+        let evidence = evidence(tx, peer, subject, &property.predicate)?;
+        current::write(tx, current::ALL_GRAPH, subject, &property, &evidence);
     }
     Ok(())
 }
 
 /// Recompute the classes of the sources of the changed links. Call it before the commit of the
-/// transaction that wrote or removed them. `changed` gives `(source, predicate)`.
+/// transaction that wrote or removed them. `changed` gives `(source, predicate)`. `peer` is the
+/// shared store when `tx` is a transaction of a private store.
 pub fn refresh<'a>(
     tx: &mut Transaction<'_>,
+    peer: Option<&Store>,
     rules: &TypeRules,
     changed: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<(), Error> {
@@ -290,21 +311,21 @@ pub fn refresh<'a>(
     // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
     // does not parse as an IRI and is a subject all the same.
     for source in subjects {
-        refresh_one(tx, rules, &NamedNode::new_unchecked(source))?;
+        refresh_one(tx, peer, rules, &NamedNode::new_unchecked(source))?;
     }
     Ok(())
 }
 
 /// Throw the derived graphs away and compute every subject again with `rules`. The
-/// `rdfs:subClassOf` statements of the abstract classes are written in both graphs. Returns how
-/// many `rdf:type` triples the shared-or-local graph holds.
-pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
-    for name in [
-        SHARED_GRAPH,
-        ALL_GRAPH,
-        current::SHARED_GRAPH,
-        current::ALL_GRAPH,
-    ] {
+/// `rdfs:subClassOf` statements of the abstract classes are written by the shared store only
+/// (`peer` is `None`): an overlay gives them to every caller. Returns how many `rdf:type`
+/// triples the graph holds.
+pub fn rebuild(
+    tx: &mut Transaction<'_>,
+    peer: Option<&Store>,
+    rules: &TypeRules,
+) -> Result<usize, Error> {
+    for name in [ALL_GRAPH, current::ALL_GRAPH] {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
             .collect::<Result<_, _>>()?;
@@ -313,17 +334,30 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         }
     }
     // A subject of a class carries every predicate of the class, so one predicate per class
-    // finds all candidates.
+    // finds all candidates. A private store has links of a subject that carries only some of
+    // them, so it looks at every predicate a rule reads, single-valued properties included.
     let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
-    for rule in &rules.classes {
-        let first = rule
-            .flags
-            .first()
-            .map(|(p, _)| p.as_str())
-            .or_else(|| rule.required.first().map(String::as_str));
-        let Some(p) = first.map(NamedNode::new_unchecked) else {
-            continue;
-        };
+    let mut predicates: BTreeSet<&str> = BTreeSet::new();
+    if peer.is_some() {
+        predicates.extend(rules.predicates());
+        predicates.extend(
+            rules
+                .classes
+                .iter()
+                .flat_map(|rule| rule.single.iter().map(|s| s.predicate.as_str())),
+        );
+    } else {
+        for rule in &rules.classes {
+            let first = rule
+                .flags
+                .first()
+                .map(|(p, _)| p.as_str())
+                .or_else(|| rule.required.first().map(String::as_str));
+            predicates.extend(first);
+        }
+    }
+    for predicate in predicates {
+        let p = NamedNode::new_unchecked(predicate);
         for quad in tx.quads_for_pattern(
             None,
             Some(p.as_ref()),
@@ -336,19 +370,19 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         }
     }
     for subject in &subjects {
-        refresh_one(tx, rules, subject)?;
+        refresh_one(tx, peer, rules, subject)?;
     }
-    let sub = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
-    for (abstract_class, concrete) in &rules.abstracts {
-        let Ok(a) = NamedNode::new(abstract_class) else {
-            continue;
-        };
-        for class in concrete {
-            let Ok(c) = NamedNode::new(class) else {
+    if peer.is_none() {
+        let sub = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
+        for (abstract_class, concrete) in &rules.abstracts {
+            let Ok(a) = NamedNode::new(abstract_class) else {
                 continue;
             };
-            for name in [SHARED_GRAPH, ALL_GRAPH] {
-                tx.insert(QuadRef::new(c.as_ref(), sub, a.as_ref(), graph(name)));
+            for class in concrete {
+                let Ok(c) = NamedNode::new(class) else {
+                    continue;
+                };
+                tx.insert(QuadRef::new(c.as_ref(), sub, a.as_ref(), graph(ALL_GRAPH)));
             }
         }
     }
@@ -358,23 +392,27 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         .count())
 }
 
-/// The classes `subject` has in the named derived graph, sorted: the concrete classes and the
-/// abstract ones.
+/// The classes of `subject` in the derived graph `graph_name`, as the viewer of `store` reads
+/// them: the shared store's, and the viewer's private store's.
 pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
-    let mut out: Vec<String> = store
-        .store
-        .quads_for_pattern(
-            Some(NamedNodeRef::new_unchecked(subject).into()),
-            Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
-            None,
-            Some(graph(graph_name)),
-        )
+    let private = store.view_private();
+    let mut out: Vec<String> = std::iter::once(&store.store)
+        .chain(private.as_ref().map(|p| &p.store))
+        .flat_map(|s| {
+            s.quads_for_pattern(
+                Some(NamedNodeRef::new_unchecked(subject).into()),
+                Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
+                None,
+                Some(graph(graph_name)),
+            )
+        })
         .filter_map(|q| match q.ok()?.object {
             Term::NamedNode(n) => Some(n.into_string()),
             _ => None,
         })
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -566,17 +604,16 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
-        assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
     }
 
-    /// A Local flag classifies in the all graph and not in the shared graph.
+    /// A Local flag classifies in the derived graph of its author's private store and not in
+    /// the shared store's; the class of the subject there still counts the shared properties.
     #[test]
-    fn local_evidence_stays_out_of_the_shared_graph() {
+    fn local_evidence_classifies_in_the_private_store_only() {
         let (store, signer) = store_with_rules();
         let s = "t://l";
-        store
-            .add_link(&link(&signer, s, FLAG, "t://text_block", LinkStatus::Local))
-            .unwrap();
+        let flag = link(&signer, s, FLAG, "t://text_block", LinkStatus::Local);
+        store.view_for(&flag.author).add_link(&flag).unwrap();
         store
             .add_link(&link(
                 &signer,
@@ -586,8 +623,15 @@ mod tests {
                 LinkStatus::Shared,
             ))
             .unwrap();
-        assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
-        assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
+        assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
+        let private = store
+            .private
+            .get(&flag.author)
+            .expect("the author's private store");
+        assert_eq!(
+            types(&private, ALL_GRAPH, s),
+            vec![TEXT_CONTENT, POST, TEXT_BLOCK]
+        );
     }
 
     /// A new shape (new rules) classifies the subjects that already exist; a changed shape

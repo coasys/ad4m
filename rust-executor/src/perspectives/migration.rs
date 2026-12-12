@@ -656,7 +656,9 @@ mod tests {
         assert_eq!(result2.literal_conversions, 0);
 
         // SPARQL store should still have the link with converted URI
+        // The migrated link is `Local`: it is in its author's private store.
         let sparql_links = sparql
+            .as_sole_private_owner()
             .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
             .expect("Failed to get SPARQL links");
         assert!(

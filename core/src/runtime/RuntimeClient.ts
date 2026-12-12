@@ -202,9 +202,14 @@ export class RuntimeClient {
      * whole file is refused (nothing committed) when a link's reifier
      * already stands in the store, a reifier appears twice in the file,
      * or a valid tombstone in the file ends a stored or in-file link.
+     *
+     * `owner` is the agent whose `local` links the file holds: the agent
+     * that exported it. The file does not name it, so a file with a
+     * `local` link and no `owner` is refused, as is an `owner` that is not
+     * an agent of this executor.
      */
-    async importPerspective(uuid: string, filePath: string): Promise<RuntimeImportPerspectiveResult> {
-        const result = await this.#apiClient.call('runtime.importData', { type: "perspective", perspectiveUuid: uuid, filePath })
+    async importPerspective(uuid: string, filePath: string, owner?: string): Promise<RuntimeImportPerspectiveResult> {
+        const result = await this.#apiClient.call('runtime.importData', { type: "perspective", perspectiveUuid: uuid, filePath, owner })
         if ('imported' in result) return result
         throw new Error('runtime.importData answered a db import for type "perspective"')
     }

@@ -5,8 +5,9 @@ use super::getters::{
 use super::projection::{
     build_projection_order_clause, build_projection_where_patterns, resolve_projections,
 };
+use super::query::execute_model_query;
 use super::shape::parse_shape_from_json;
-use super::sparql_builder::{build_instance_sparql, LinkGuard};
+use super::sparql_builder::build_instance_sparql;
 use super::test_helpers::{
     evaluate_getters_batch_from_json, execute_model_query_from_json, signed_link,
     StaticShapeResolver,
@@ -38,42 +39,6 @@ fn make_link_with_status(
     let mut link = make_link(source, predicate, target, ts);
     link.status = Some(status);
     link
-}
-
-/// `query` with the #1113 opt-in set, unless it sets the flag itself.
-///
-/// `make_link` proofs are `key`/`sig` and its timestamps are `"1"`, `"2"`…, so
-/// no fixture link verifies and the default `proof_valid_filter` withholds every
-/// row. The tests that use these fixtures are about hydration, filtering and
-/// paging, not signatures, so they read through [`fixture_query`] /
-/// [`fixture_query_from_json`] with `include_unverified` (which `include` and
-/// projection sub-queries inherit). The default itself is tested against real
-/// signatures in `proof_valid_tests.rs`, and through the SDK in
-/// `tests/js/tests/model/model-unverified-links.test.ts`.
-fn with_unverified(query: &ModelQueryInput) -> ModelQueryInput {
-    let mut query = query.clone();
-    if query.include_unverified.is_none() {
-        query.include_unverified = Some(true);
-    }
-    query
-}
-
-async fn fixture_query(
-    store: &SparqlStore,
-    shape: &ModelShape,
-    query: &ModelQueryInput,
-    resolver: &dyn super::types::ShapeResolver,
-) -> Result<super::types::ModelQueryResult, anyhow::Error> {
-    super::query::execute_model_query(store, shape, &with_unverified(query), resolver).await
-}
-
-async fn fixture_query_from_json(
-    store: &SparqlStore,
-    class_name: &str,
-    query: &ModelQueryInput,
-    shape_json: &str,
-) -> Result<super::types::ModelQueryResult, anyhow::Error> {
-    execute_model_query_from_json(store, class_name, &with_unverified(query), shape_json).await
 }
 
 const LOCAL_CACHE_SHAPE_JSON: &str = r#"{
@@ -132,7 +97,7 @@ async fn local_property_hydrates_only_from_local_links() {
         ))
         .unwrap();
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Cache",
         &ModelQueryInput::default(),
@@ -169,7 +134,7 @@ async fn local_property_hydrates_only_from_local_links() {
         ))
         .unwrap();
 
-    let result2 = fixture_query_from_json(
+    let result2 = execute_model_query_from_json(
         &store2,
         "Cache",
         &ModelQueryInput::default(),
@@ -228,7 +193,7 @@ async fn test_full_model_query_with_where_filter() {
 
     // Query without WHERE - should find 1 instance
     let query_no_where = ModelQueryInput::default();
-    let result = fixture_query_from_json(&store, "Recipe", &query_no_where, shape_json)
+    let result = execute_model_query_from_json(&store, "Recipe", &query_no_where, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -251,7 +216,7 @@ async fn test_full_model_query_with_where_filter() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result2 = fixture_query_from_json(&store, "Recipe", &query_with_where, shape_json)
+    let result2 = execute_model_query_from_json(&store, "Recipe", &query_with_where, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -316,7 +281,7 @@ async fn test_where_clause_raw_uri_property() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Todo", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Todo", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -385,7 +350,7 @@ async fn test_where_clause_literal_prop_with_raw_uri_value() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Todo", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Todo", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -533,7 +498,7 @@ async fn test_shared_predicate_relations_all_populated_via_store() {
     }"#;
 
     let query = ModelQueryInput::default();
-    let result = fixture_query_from_json(&store, "Channel", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Channel", &query, shape_json)
         .await
         .unwrap();
 
@@ -661,7 +626,7 @@ async fn test_shared_predicate_with_unique_predicates_no_cross_contamination() {
     }"#;
 
     let query = ModelQueryInput::default();
-    let result = fixture_query_from_json(&store, "Parent", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Parent", &query, shape_json)
         .await
         .unwrap();
 
@@ -696,10 +661,7 @@ async fn test_build_projection_where_patterns_empty_when_no_clause() {
         order: None,
     };
     let resolver = super::test_helpers::StaticShapeResolver::new();
-    assert_eq!(
-        build_projection_where_patterns(&proj, &resolver, LinkGuard::ANY),
-        ""
-    );
+    assert_eq!(build_projection_where_patterns(&proj, &resolver), "");
 }
 
 #[tokio::test]
@@ -719,7 +681,7 @@ async fn test_build_projection_where_patterns_id_filter() {
         order: None,
     };
     let resolver = super::test_helpers::StaticShapeResolver::new();
-    let patterns = build_projection_where_patterns(&proj, &resolver, LinkGuard::ANY);
+    let patterns = build_projection_where_patterns(&proj, &resolver);
     assert!(
         patterns.contains("FILTER(STR(?t) = \"signal://abc\")"),
         "expected id IRI filter, got: {patterns}"
@@ -757,7 +719,7 @@ async fn test_build_projection_where_patterns_with_target_shape() {
         "Signal",
         parse_shape_from_json(target_shape_json, "Signal").unwrap(),
     );
-    let patterns = build_projection_where_patterns(&proj, &resolver, LinkGuard::ANY);
+    let patterns = build_projection_where_patterns(&proj, &resolver);
     assert!(
         patterns.contains("?t <signal://type>"),
         "expected triple pattern for signal://type, got: {patterns}"
@@ -880,14 +842,12 @@ async fn test_resolve_projections_count() {
         let _resolver = super::test_helpers::StaticShapeResolver::new();
         resolve_projections(
             &crate::perspectives::sparql_store::EvalStop::none(),
-            &store,
+            &store.with_unadmitted(),
             &mut instances,
             &projections,
             &shape,
             &_resolver,
             0,
-            None,
-            Some(true),
         )
         .await
         .unwrap();
@@ -937,14 +897,12 @@ async fn test_resolve_projections_list() {
         let _resolver = super::test_helpers::StaticShapeResolver::new();
         resolve_projections(
             &crate::perspectives::sparql_store::EvalStop::none(),
-            &store,
+            &store.with_unadmitted(),
             &mut instances,
             &projections,
             &shape,
             &_resolver,
             0,
-            None,
-            Some(true),
         )
         .await
         .unwrap();
@@ -993,14 +951,12 @@ async fn test_resolve_projections_scalar() {
         let _resolver = super::test_helpers::StaticShapeResolver::new();
         resolve_projections(
             &crate::perspectives::sparql_store::EvalStop::none(),
-            &store,
+            &store.with_unadmitted(),
             &mut instances,
             &projections,
             &shape,
             &_resolver,
             0,
-            None,
-            Some(true),
         )
         .await
         .unwrap();
@@ -1041,14 +997,12 @@ async fn test_resolve_projections_count_zero_when_no_links() {
         let _resolver = super::test_helpers::StaticShapeResolver::new();
         resolve_projections(
             &crate::perspectives::sparql_store::EvalStop::none(),
-            &store,
+            &store.with_unadmitted(),
             &mut instances,
             &projections,
             &shape,
             &_resolver,
             0,
-            None,
-            Some(true),
         )
         .await
         .unwrap();
@@ -1119,14 +1073,12 @@ async fn test_resolve_projections_where_filter_by_plain_iri() {
         let _resolver = super::test_helpers::StaticShapeResolver::new();
         resolve_projections(
             &crate::perspectives::sparql_store::EvalStop::none(),
-            &store,
+            &store.with_unadmitted(),
             &mut instances,
             &projections,
             &shape,
             &_resolver,
             0,
-            None,
-            Some(true),
         )
         .await
         .unwrap();
@@ -1152,16 +1104,32 @@ async fn test_resolve_projections_where_filter_by_author() {
     let signal_2 = "test://signal/2";
     let signal_3 = "test://signal/3";
 
-    let alice = "did:key:alice";
-    let bob = "did:key:bob";
+    let alice_signer = crate::agent::signatures::TestSigner::generate();
+    let bob_signer = crate::agent::signatures::TestSigner::generate();
+    let alice = alice_signer.did.as_str();
 
     // Two signals from alice, one from bob.
-    let mut link1 = make_link(parent_a, "test://has_signal", signal_1, "1000");
-    link1.author = alice.to_string();
-    let mut link2 = make_link(parent_a, "test://has_signal", signal_2, "1001");
-    link2.author = alice.to_string();
-    let mut link3 = make_link(parent_a, "test://has_signal", signal_3, "1002");
-    link3.author = bob.to_string();
+    let link1 = super::test_helpers::signed_link_by(
+        &alice_signer,
+        parent_a,
+        "test://has_signal",
+        signal_1,
+        "1000",
+    );
+    let link2 = super::test_helpers::signed_link_by(
+        &alice_signer,
+        parent_a,
+        "test://has_signal",
+        signal_2,
+        "1001",
+    );
+    let link3 = super::test_helpers::signed_link_by(
+        &bob_signer,
+        parent_a,
+        "test://has_signal",
+        signal_3,
+        "1002",
+    );
 
     store.add_link(&link1).unwrap();
     store.add_link(&link2).unwrap();
@@ -1194,14 +1162,12 @@ async fn test_resolve_projections_where_filter_by_author() {
         let _resolver = super::test_helpers::StaticShapeResolver::new();
         resolve_projections(
             &crate::perspectives::sparql_store::EvalStop::none(),
-            &store,
+            &store.with_unadmitted(),
             &mut instances,
             &projections,
             &shape,
             &_resolver,
             0,
-            None,
-            Some(true),
         )
         .await
         .unwrap();
@@ -1485,13 +1451,11 @@ async fn test_evaluate_getters_where_compiled_literal_filter() {
     let mut instances = vec![serde_json::json!({"id": board})];
     let eval_result = evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     );
     assert!(
         eval_result.is_ok(),
@@ -1795,7 +1759,7 @@ async fn test_deep_query_defaults_to_true() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Message", &query_input, shape_json)
+    let result = execute_model_query_from_json(&store, "Message", &query_input, shape_json)
         .await
         .unwrap();
     assert!(!result.instances.is_empty(), "should find instance");
@@ -1849,7 +1813,7 @@ async fn test_deep_query_false_skips_property_getters() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Message", &query_input, shape_json)
+    let result = execute_model_query_from_json(&store, "Message", &query_input, shape_json)
         .await
         .unwrap();
     assert!(!result.instances.is_empty());
@@ -1919,7 +1883,7 @@ async fn test_getters_run_after_pagination() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Message", &query_input, shape_json)
+    let result = execute_model_query_from_json(&store, "Message", &query_input, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 2, "should return 2 instances");
@@ -2067,13 +2031,11 @@ async fn test_where_filter_signed_expression_string() {
     let mut instances = vec![json!({"id": board})];
     evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     )
     .unwrap();
 
@@ -2157,13 +2119,11 @@ async fn test_where_filter_signed_expression_no_matches() {
     let mut instances = vec![json!({"id": parent})];
     evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     )
     .unwrap();
 
@@ -2295,13 +2255,11 @@ async fn test_where_filter_multiple_conditions() {
     let mut instances = vec![json!({"id": board})];
     evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     )
     .unwrap();
 
@@ -2378,13 +2336,11 @@ async fn test_where_filter_missing_property_on_target() {
     let mut instances = vec![json!({"id": parent})];
     evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     )
     .unwrap();
 
@@ -2459,13 +2415,11 @@ async fn test_where_filter_plain_literal_string() {
     let mut instances = vec![json!({"id": parent})];
     evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     )
     .unwrap();
 
@@ -2563,13 +2517,11 @@ async fn test_where_filter_on_multiple_instances() {
     let mut instances = vec![json!({"id": board1}), json!({"id": board2})];
     evaluate_getters(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &shape,
         None,
         true,
-        None,
-        Some(true),
     )
     .unwrap();
 
@@ -2659,7 +2611,7 @@ async fn test_full_model_query_signed_expression_where() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Item", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -2736,7 +2688,7 @@ async fn test_full_model_query_signed_expression_numeric_where() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Item", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -2789,7 +2741,7 @@ async fn test_full_model_query_signed_expression_boolean_where() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Thing", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Thing", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 1);
@@ -2857,7 +2809,7 @@ async fn test_full_model_query_where_string_array_in() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Item", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 2, "active and pending should match");
@@ -2918,7 +2870,7 @@ async fn test_full_model_query_where_ops_not() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Item", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Item", &query, shape_json)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 1);
@@ -3224,7 +3176,7 @@ async fn test_build_instance_sparql_integration_getter_excluded_from_results() {
     }"#;
 
     let query = ModelQueryInput::default();
-    let result = fixture_query_from_json(&store, "Channel", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Channel", &query, shape_json)
         .await
         .unwrap();
 
@@ -3296,7 +3248,7 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3318,7 +3270,7 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3340,7 +3292,7 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3397,7 +3349,7 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3419,7 +3371,7 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3471,7 +3423,7 @@ async fn test_full_model_query_ops_not_string_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Task",
         &ModelQueryInput {
@@ -3521,7 +3473,7 @@ async fn test_full_model_query_ops_not_array_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Thing",
         &ModelQueryInput {
@@ -3578,7 +3530,7 @@ async fn test_full_model_query_ops_with_pagination_pushed() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -3637,7 +3589,7 @@ async fn test_full_model_query_ops_contains_sparql_push() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -3699,7 +3651,7 @@ async fn test_full_model_query_ops_contains_with_pagination() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -3808,7 +3760,7 @@ async fn test_plain_literal_where_paginate_count() {
         count: Some(true),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Task", &first_page, shape_json)
+    let result = execute_model_query_from_json(&store, "Task", &first_page, shape_json)
         .await
         .unwrap();
 
@@ -3822,7 +3774,7 @@ async fn test_plain_literal_where_paginate_count() {
     assert_eq!(result.instances[1]["name"].as_str().unwrap(), "Beta");
     assert_eq!(result.instances[0]["status"].as_str().unwrap(), "active");
 
-    let result2 = fixture_query_from_json(
+    let result2 = execute_model_query_from_json(
         &store,
         "Task",
         &ModelQueryInput {
@@ -3844,7 +3796,7 @@ async fn test_plain_literal_where_paginate_count() {
 
     // Without `count`: the same rows, no total, and none on the wire.
     for count in [None, Some(false)] {
-        let uncounted = fixture_query_from_json(
+        let uncounted = execute_model_query_from_json(
             &store,
             "Task",
             &ModelQueryInput {
@@ -3860,7 +3812,7 @@ async fn test_plain_literal_where_paginate_count() {
         let wire = serde_json::to_value(&uncounted).unwrap();
         assert!(wire.get("totalCount").is_none(), "{wire}");
 
-        let count_only = fixture_query_from_json(
+        let count_only = execute_model_query_from_json(
             &store,
             "Task",
             &ModelQueryInput {
@@ -3936,7 +3888,7 @@ async fn test_plain_literal_contains_filter() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Msg",
         &ModelQueryInput {
@@ -4011,7 +3963,7 @@ async fn test_perf_large_dataset_paginated_query() {
     );
 
     let start = web_time::Instant::now();
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Message",
         &ModelQueryInput {
@@ -4120,7 +4072,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
 
     // Query: get 30 most recent messages from channel-2 (ORDER BY createdAt DESC)
     let start = web_time::Instant::now();
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Message",
         &ModelQueryInput {
@@ -4340,7 +4292,7 @@ async fn test_full_model_query_order_by_property_string() {
     }"#;
 
     // ORDER BY name ASC with limit (triggers SPARQL pagination)
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -4360,7 +4312,7 @@ async fn test_full_model_query_order_by_property_string() {
     assert_eq!(result.instances[1]["name"].as_str().unwrap(), "Bob");
 
     // ORDER BY name DESC with limit
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Person",
         &ModelQueryInput {
@@ -4419,7 +4371,7 @@ async fn test_full_model_query_order_by_property_string_signed_envelope() {
         "relations": {}
     }"#;
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Person2",
         &ModelQueryInput {
@@ -4475,7 +4427,7 @@ async fn test_order_by_date_property_sorts_by_instant_not_text() {
         "relations": {}
     }"#;
     for limit in [Some(3), None] {
-        let result = fixture_query_from_json(
+        let result = execute_model_query_from_json(
             &store,
             "Dated",
             &ModelQueryInput {
@@ -4532,7 +4484,7 @@ async fn test_full_model_query_order_by_property_number() {
     }"#;
 
     // ORDER BY score ASC, limit 3 → should get 1, 5, 42
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -4555,7 +4507,7 @@ async fn test_full_model_query_order_by_property_number() {
     assert_eq!(got_scores, vec![1.0, 5.0, 42.0], "ASC numeric sort");
 
     // ORDER BY score DESC, limit 2 → should get 999, 100
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -4692,14 +4644,12 @@ async fn test_resolve_projections_where_filter_via_target_shape_property() {
 
     resolve_projections(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances,
         &projections,
         &shape,
         &resolver,
         0,
-        None,
-        Some(true),
     )
     .await
     .unwrap();
@@ -4728,14 +4678,12 @@ async fn test_resolve_projections_where_filter_via_target_shape_property() {
 
     resolve_projections(
         &crate::perspectives::sparql_store::EvalStop::none(),
-        &store,
+        &store.with_unadmitted(),
         &mut instances2,
         &projections2,
         &shape,
         &resolver,
         0,
-        None,
-        Some(true),
     )
     .await
     .unwrap();
@@ -4818,7 +4766,7 @@ async fn test_sort_by_projection_count_desc() {
         },
     );
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Post",
         &ModelQueryInput {
@@ -4886,7 +4834,7 @@ async fn test_sort_by_projection_count_asc() {
         },
     );
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Post",
         &ModelQueryInput {
@@ -4960,7 +4908,7 @@ async fn test_sort_by_projection_count_with_pagination() {
     );
 
     // Ask for page 1 (top-2 by likes DESC): should be 10 and 8
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Post",
         &ModelQueryInput {
@@ -5068,7 +5016,7 @@ async fn test_sort_by_relation_property_asc() {
     resolver.register("Post", post_shape.clone());
     resolver.register("Location", loc_shape);
 
-    let result = fixture_query(
+    let result = execute_model_query(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5143,7 +5091,7 @@ async fn test_sort_by_relation_property_desc() {
     resolver.register("Post2", post_shape.clone());
     resolver.register("Location2", loc_shape);
 
-    let result = fixture_query(
+    let result = execute_model_query(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5236,7 +5184,7 @@ async fn test_sort_by_relation_property_with_signed_envelope_literal() {
     resolver.register("Post3", post_shape.clone());
     resolver.register("Location3", loc_shape);
 
-    let result = fixture_query(
+    let result = execute_model_query(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5341,7 +5289,7 @@ async fn test_sort_by_relation_property_with_missing_relation() {
     resolver.register("Post3", post_shape.clone());
     resolver.register("Location3", loc_shape);
 
-    let result = fixture_query(
+    let result = execute_model_query(
         &store,
         &post_shape,
         &ModelQueryInput {
@@ -5552,7 +5500,7 @@ async fn test_persistent_store_typed_literal_comparison() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -5579,7 +5527,7 @@ async fn test_persistent_store_typed_literal_comparison() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -5609,7 +5557,7 @@ async fn test_persistent_store_typed_literal_comparison() {
             ..Default::default()
         }),
     );
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -5715,7 +5663,7 @@ async fn test_model_query_from_js_wire_format() {
     eprintln!("[wire] parsed query: {:?}", query_input);
 
     let (resolver, shape) = StaticShapeResolver::from_json("TestPost", shape_json).unwrap();
-    let result = fixture_query(&store, shape.as_ref(), &query_input, &resolver)
+    let result = execute_model_query(&store, shape.as_ref(), &query_input, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -5730,7 +5678,7 @@ async fn test_model_query_from_js_wire_format() {
     let query_input: ModelQueryInput = serde_json::from_str(wire_json).unwrap();
     eprintln!("[wire] parsed not query: {:?}", query_input);
 
-    let result = fixture_query(&store, shape.as_ref(), &query_input, &resolver)
+    let result = execute_model_query(&store, shape.as_ref(), &query_input, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -5743,7 +5691,7 @@ async fn test_model_query_from_js_wire_format() {
     // between from JS wire format
     let wire_json = r#"{"where": {"viewCount": {"between": [20, 40]}}, "deepQuery": true}"#;
     let query_input: ModelQueryInput = serde_json::from_str(wire_json).unwrap();
-    let result = fixture_query(&store, shape.as_ref(), &query_input, &resolver)
+    let result = execute_model_query(&store, shape.as_ref(), &query_input, &resolver)
         .await
         .unwrap();
     assert_eq!(
@@ -5806,7 +5754,7 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
 
     // Identical body text must NOT collapse the two instances into one.
     let result =
-        fixture_query_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
+        execute_model_query_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
             .await
             .unwrap();
     assert_eq!(
@@ -5844,7 +5792,7 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result2 = fixture_query_from_json(&store, "Message", &query_where, shape_json)
+    let result2 = execute_model_query_from_json(&store, "Message", &query_where, shape_json)
         .await
         .unwrap();
     assert_eq!(
@@ -5876,7 +5824,7 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
         .unwrap();
 
     let result3 =
-        fixture_query_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
+        execute_model_query_from_json(&store, "Message", &ModelQueryInput::default(), shape_json)
             .await
             .unwrap();
     let body_by_id: HashMap<String, String> = result3
@@ -6444,7 +6392,7 @@ async fn test_or_where_filters_in_sparql_with_order_and_limit() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Post", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
         .await
         .unwrap();
 
@@ -6509,7 +6457,7 @@ async fn test_not_where_filters_in_sparql() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Post", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
         .await
         .unwrap();
 
@@ -6569,7 +6517,7 @@ async fn test_and_with_two_conditions_on_one_property() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Post", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
         .await
         .expect("the clause must compile to valid SPARQL");
 
@@ -6634,7 +6582,7 @@ async fn test_not_on_a_property_also_constrained_outside() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "Post", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Post", &query, shape_json)
         .await
         .expect("the clause must compile to valid SPARQL");
 
@@ -6764,7 +6712,7 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
     };
 
     // "has no comments at all"
-    let none_any = fixture_query(
+    let none_any = execute_model_query(
         &store,
         post_shape.as_ref(),
         &quantifier(None, Some(BTreeMap::new())),
@@ -6775,7 +6723,7 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
     assert_eq!(ids(&none_any), vec!["we://post/3".to_string()]);
 
     // "has at least one comment"
-    let some_any = fixture_query(
+    let some_any = execute_model_query(
         &store,
         post_shape.as_ref(),
         &quantifier(Some(BTreeMap::new()), None),
@@ -6790,7 +6738,7 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
 
     // "has a comment whose body is spam" — the nested clause names a property
     // of Comment, so it only resolves because the target class is known.
-    let some_spam = fixture_query(
+    let some_spam = execute_model_query(
         &store,
         post_shape.as_ref(),
         &quantifier(
@@ -6897,7 +6845,7 @@ async fn test_getter_relation_with_target_class_hydrates_via_include() {
         ..Default::default()
     };
 
-    let result = fixture_query_from_json(&store, "TextBlock", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "TextBlock", &query, shape_json)
         .await
         .unwrap();
 
@@ -7038,7 +6986,7 @@ async fn test_relation_quantifier_requires_the_target_class() {
         ..Default::default()
     };
 
-    let result = fixture_query(&store, &post_shape, &query, &resolver)
+    let result = execute_model_query(&store, &post_shape, &query, &resolver)
         .await
         .unwrap();
 
@@ -7179,7 +7127,7 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         ..Default::default()
     };
 
-    let result = fixture_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7315,7 +7263,7 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
         ..Default::default()
     };
 
-    let result = fixture_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7445,7 +7393,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
         ..Default::default()
     };
 
-    let result = fixture_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7541,7 +7489,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected() {
         ..Default::default()
     };
 
-    let err = fixture_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let err = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .expect_err("a limit that cannot be honoured must not be dropped in silence");
     let msg = err.to_string();
@@ -7652,7 +7600,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
         ..Default::default()
     };
 
-    let result = fixture_query(&store, feed_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, feed_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7775,7 +7723,7 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
         ..Default::default()
     };
 
-    let result = fixture_query(&store, feed_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, feed_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -7846,7 +7794,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected_even_with_no_targets() 
             ..Default::default()
         };
 
-        let err = fixture_query(&store, shape.as_ref(), &query, &resolver)
+        let err = execute_model_query(&store, shape.as_ref(), &query, &resolver)
             .await
             .expect_err("an empty relation must not make an unanswerable query answerable");
         let msg = err.to_string();
@@ -7886,7 +7834,7 @@ async fn test_untyped_include_without_polymorphic_explains_itself() {
         ..Default::default()
     };
 
-    let err = fixture_query(&store, shape.as_ref(), &query, &resolver)
+    let err = execute_model_query(&store, shape.as_ref(), &query, &resolver)
         .await
         .expect_err("must not silently succeed");
     let msg = err.to_string();
@@ -8011,7 +7959,7 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         ..Default::default()
     };
 
-    let result = fixture_query(&store, block_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, block_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -8075,7 +8023,7 @@ async fn test_untyped_reverse_include_without_polymorphic_explains_itself() {
         ..Default::default()
     };
 
-    let err = fixture_query(&store, shape.as_ref(), &query, &resolver)
+    let err = execute_model_query(&store, shape.as_ref(), &query, &resolver)
         .await
         .expect_err("must not silently succeed");
     let msg = err.to_string();
@@ -8127,9 +8075,10 @@ async fn legacy_non_iri_store_id_round_trips_through_add_link_and_model_query() 
     }"#;
 
     // Class-wide read: the batch mixes an unparseable id with a real IRI.
-    let result = fixture_query_from_json(&store, "Recipe", &ModelQueryInput::default(), shape_json)
-        .await
-        .expect("a non-IRI store id must not make the query fail to parse");
+    let result =
+        execute_model_query_from_json(&store, "Recipe", &ModelQueryInput::default(), shape_json)
+            .await
+            .expect("a non-IRI store id must not make the query fail to parse");
     assert_eq!(
         result.instances.len(),
         2,
@@ -8152,7 +8101,7 @@ async fn legacy_non_iri_store_id_round_trips_through_add_link_and_model_query() 
         where_clause: Some(where_clause),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Recipe", &query, shape_json)
+    let result = execute_model_query_from_json(&store, "Recipe", &query, shape_json)
         .await
         .expect("where-by-id on a non-IRI id must not fail to parse");
     assert_eq!(result.instances.len(), 1, "exactly the legacy row");
@@ -8235,7 +8184,7 @@ async fn test_ordered_collection_hydrates_in_crdt_order() {
         }
     }"#;
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Collection",
         &ModelQueryInput::default(),
@@ -8291,7 +8240,7 @@ async fn test_ordered_collection_without_entries_falls_back_to_timestamps() {
         }
     }"#;
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Collection",
         &ModelQueryInput::default(),
@@ -8408,7 +8357,7 @@ async fn traverse_ids(store: &SparqlStore, scope: Scope, order: bool) -> Vec<Str
         },
         ..Default::default()
     };
-    let result = fixture_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     let mut ids: Vec<String> = result
@@ -8590,7 +8539,7 @@ async fn transitive_projection_counts_descendants_not_children() {
                 ..Default::default()
             };
             let result =
-                fixture_query_from_json(store, "Comment", &query, COMMENT_SHAPE_WITH_REPLIES)
+                execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_WITH_REPLIES)
                     .await
                     .expect("query should execute");
             result
@@ -8677,7 +8626,7 @@ async fn walk(store: &SparqlStore, levels: Vec<usize>) -> Vec<String> {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    fixture_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
+    execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute")
         .instances
@@ -8780,13 +8729,14 @@ async fn a_level_walk_survives_a_where_clause_it_cannot_push_down() {
         ..Default::default()
     };
 
-    let ids: Vec<String> = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
-        .await
-        .expect("walk should execute")
-        .instances
-        .iter()
-        .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
-        .collect();
+    let ids: Vec<String> =
+        execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+            .await
+            .expect("walk should execute")
+            .instances
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
+            .collect();
 
     assert_eq!(
         ids.len(),
@@ -8822,9 +8772,10 @@ async fn global_limit_caps_the_union_after_the_per_anchor_slice() {
                 limit: Some(limit),
                 ..Default::default()
             };
-            let result = fixture_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
-                .await
-                .expect("query should execute");
+            let result =
+                execute_model_query_from_json(store, "Comment", &query, COMMENT_SHAPE_JSON)
+                    .await
+                    .expect("query should execute");
             result
                 .instances
                 .iter()
@@ -8872,7 +8823,7 @@ async fn global_limit_applies_when_the_filter_cannot_be_pushed() {
         limit: Some(1),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     let ids: Vec<&str> = result
@@ -8907,13 +8858,14 @@ async fn the_window_applies_to_the_walks_union_not_to_each_level() {
         limit: Some(4),
         ..Default::default()
     };
-    let ids: Vec<String> = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
-        .await
-        .expect("walk should execute")
-        .instances
-        .iter()
-        .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
-        .collect();
+    let ids: Vec<String> =
+        execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+            .await
+            .expect("walk should execute")
+            .instances
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
+            .collect();
     // Breadth-first union: a0 a1 a2 b00 b01 b10 b11 b20 b21 — skip 1, take 4.
     assert_eq!(
         ids,
@@ -8941,9 +8893,10 @@ async fn a_walk_refuses_the_combinations_its_docs_rule_out() {
         }),
         ..Default::default()
     };
-    let err = fixture_query_from_json(&store, "Comment", &with_transitive, COMMENT_SHAPE_JSON)
-        .await
-        .expect_err("transitive + levels must be refused");
+    let err =
+        execute_model_query_from_json(&store, "Comment", &with_transitive, COMMENT_SHAPE_JSON)
+            .await
+            .expect_err("transitive + levels must be refused");
     assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
 
     let with_limit = ModelQueryInput {
@@ -8958,7 +8911,7 @@ async fn a_walk_refuses_the_combinations_its_docs_rule_out() {
         }),
         ..Default::default()
     };
-    let err = fixture_query_from_json(&store, "Comment", &with_limit, COMMENT_SHAPE_JSON)
+    let err = execute_model_query_from_json(&store, "Comment", &with_limit, COMMENT_SHAPE_JSON)
         .await
         .expect_err("limitPerAnchor + levels must be refused");
     assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
@@ -8995,7 +8948,7 @@ async fn a_level_walk_through_a_cycle_terminates_and_excludes_the_anchor() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9035,7 +8988,7 @@ async fn an_anchor_named_below_another_is_not_also_reported_as_its_child() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9112,7 +9065,7 @@ async fn a_per_anchor_limit_counts_instances_not_timestamp_rows() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
         .await
         .expect("query should execute");
     let ids: Vec<&str> = result
@@ -9138,7 +9091,7 @@ async fn a_global_limit_counts_instances_not_timestamp_rows() {
         limit: Some(2),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Loose", &query, LOOSE_SHAPE_JSON)
         .await
         .expect("query should execute");
     let ids: Vec<&str> = result
@@ -9183,7 +9136,7 @@ async fn a_traverse_scope_with_an_unwritable_predicate_matches_nothing() {
         }),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert!(
@@ -9212,7 +9165,7 @@ async fn the_older_scopes_with_an_unwritable_id_match_nothing() {
         }),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &raw, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &raw, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert!(result.instances.is_empty(), "Raw scope must match nothing");
@@ -9225,7 +9178,7 @@ async fn the_older_scopes_with_an_unwritable_id_match_nothing() {
         }),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &model, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &model, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert!(
@@ -9254,7 +9207,7 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
         ]),
         ..Default::default()
     };
-    let err = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let err = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect_err("two order keys cannot drive a per-anchor slice");
     assert!(err.to_string().contains("one key"), "got: {err}");
@@ -9270,7 +9223,7 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &ok, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &ok, COMMENT_SHAPE_JSON)
         .await
         .expect("one key is fine");
     assert_eq!(result.instances.len(), 2);
@@ -9296,7 +9249,7 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    fixture_query_from_json(&store, "Comment", &unpushable_filter, COMMENT_SHAPE_JSON)
+    execute_model_query_from_json(&store, "Comment", &unpushable_filter, COMMENT_SHAPE_JSON)
         .await
         .expect("a post-hydration filter is not a refusal");
 }
@@ -9323,7 +9276,7 @@ async fn a_walk_totals_the_walk_rather_than_one_step_of_it() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9363,7 +9316,7 @@ async fn a_count_only_walk_totals_the_walk_too() {
         limit: Some(0),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("count-only walk should execute");
     assert!(
@@ -9423,7 +9376,7 @@ async fn a_node_reached_twice_does_not_consume_the_second_anchor_s_slot() {
         order: Some(vec![("createdAt".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("walk should execute");
     let ids: Vec<&str> = result
@@ -9514,7 +9467,7 @@ async fn a_transitive_read_totals_what_it_returns() {
         )),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Comment", &query, COMMENT_SHAPE_JSON)
         .await
         .expect("query should execute");
     assert_eq!(
@@ -9535,7 +9488,8 @@ async fn a_transitive_read_totals_what_it_returns() {
 // ---------------------------------------------------------------------------
 
 const REVOKED: &str = "ad4m://flow/role_grant_revoked";
-const ROLE_ADMIN: &str = "did:key:zRoleAdmin";
+/// The name of the role admin: [`author_did`] maps it to the DID of its signer.
+const ROLE_ADMIN: &str = "admin";
 const ROLE_T0: &str = "2026-09-01T10:00:00.000Z";
 const ROLE_T1: &str = "2026-09-01T11:00:00.000Z";
 const ROLE_T2: &str = "2026-09-01T12:00:00.000Z";
@@ -9564,10 +9518,27 @@ const ROLE_SHAPE_JSON: &str = r#"{
     }
 }"#;
 
+/// The signer of the fixture author `name`: one per name for the whole run, so
+/// every link of `name` carries the same DID and a signature that holds (an
+/// author set by hand would fail the check and leave the link unadmitted).
+fn author_signer(name: &str) -> &'static crate::agent::signatures::TestSigner {
+    use std::sync::{Mutex, OnceLock};
+    static SIGNERS: OnceLock<
+        Mutex<HashMap<String, &'static crate::agent::signatures::TestSigner>>,
+    > = OnceLock::new();
+    let mut signers = SIGNERS.get_or_init(Default::default).lock().unwrap();
+    signers
+        .entry(name.to_string())
+        .or_insert_with(|| Box::leak(Box::new(crate::agent::signatures::TestSigner::generate())))
+}
+
+/// The DID of the fixture author `name`.
+fn author_did(name: &str) -> String {
+    author_signer(name).did.clone()
+}
+
 fn link_by(author: &str, source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    let mut l = make_link(source, predicate, target, ts);
-    l.author = author.to_string();
-    l
+    super::test_helpers::signed_link_by(author_signer(author), source, predicate, target, ts)
 }
 
 /// Role instance created at T0 (type + name by admin), one member added at T1
@@ -9625,7 +9596,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     let member = "did:key:zMember";
     let tombstone = seed_role(&store, role, member, true).expect("seeded");
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Reviewer",
         &links_query(&[REVOKED]),
@@ -9665,7 +9636,7 @@ async fn a_links_row_carries_the_status_of_its_link() {
     local.status = Some(crate::types::LinkStatus::Local);
     store.add_link(&local).unwrap();
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Reviewer",
         &links_query(&[REVOKED]),
@@ -9703,7 +9674,7 @@ async fn links_is_additive_and_a_tombstone_does_not_move_updated_at() {
     let role = "role://instance/1";
     seed_role(&store, role, "did:key:zMember", true);
 
-    let plain = fixture_query_from_json(
+    let plain = execute_model_query_from_json(
         &store,
         "Reviewer",
         &ModelQueryInput::default(),
@@ -9711,7 +9682,7 @@ async fn links_is_additive_and_a_tombstone_does_not_move_updated_at() {
     )
     .await
     .unwrap();
-    let with_links = fixture_query_from_json(
+    let with_links = execute_model_query_from_json(
         &store,
         "Reviewer",
         &links_query(&[REVOKED]),
@@ -9756,13 +9727,15 @@ async fn a_member_is_dated_and_attributed_by_its_own_link() {
     let role = "role://instance/1";
     let alice = "did:key:zAlice";
     let bob = "did:key:zBob";
-    let mallory = "did:key:zMallory";
+    let mallory = "mallory";
+    let mallory_did = author_did(mallory);
+    let admin = author_did(ROLE_ADMIN);
     seed_role(&store, role, alice, false);
     store
         .add_link(&link_by(mallory, role, "role://member", bob, ROLE_T2))
         .unwrap();
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Reviewer",
         &links_query(&["members"]),
@@ -9788,7 +9761,10 @@ async fn a_member_is_dated_and_attributed_by_its_own_link() {
         .collect();
     assert_eq!(
         seen,
-        vec![(alice, ROLE_T1, ROLE_ADMIN), (bob, ROLE_T2, mallory)],
+        vec![
+            (alice, ROLE_T1, admin.as_str()),
+            (bob, ROLE_T2, mallory_did.as_str())
+        ],
         "each member dated and attributed by its own link, earliest first"
     );
     assert_eq!(
@@ -9814,7 +9790,7 @@ async fn links_on_the_paginated_plan_with_a_property_selection() {
         limit: Some(10),
         ..Default::default()
     };
-    let result = fixture_query_from_json(&store, "Reviewer", &query, ROLE_SHAPE_JSON)
+    let result = execute_model_query_from_json(&store, "Reviewer", &query, ROLE_SHAPE_JSON)
         .await
         .unwrap();
     assert_eq!(result.instances.len(), 2);
@@ -9860,7 +9836,7 @@ async fn links_on_a_local_property_withhold_a_shared_link() {
         ))
         .unwrap();
 
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Cache",
         &links_query(&["state"]),
@@ -9878,7 +9854,7 @@ async fn links_on_a_local_property_withhold_a_shared_link() {
 async fn links_rejects_a_key_it_cannot_resolve() {
     let store = SparqlStore::new(None).unwrap();
     seed_role(&store, "role://instance/1", "did:key:zA", true);
-    let err = fixture_query_from_json(
+    let err = execute_model_query_from_json(
         &store,
         "Reviewer",
         &links_query(&["role_grant_revoked"]),
@@ -9922,7 +9898,7 @@ async fn links_rejects_a_reverse_relation_name() {
     }"#;
 
     // Control: the forward relation on the same shape is read.
-    let ok = fixture_query_from_json(&store, "Post", &links_query(&["children"]), post_json)
+    let ok = execute_model_query_from_json(&store, "Post", &links_query(&["children"]), post_json)
         .await
         .unwrap();
     assert_eq!(
@@ -9933,7 +9909,7 @@ async fn links_rejects_a_reverse_relation_name() {
         1
     );
 
-    let err = fixture_query_from_json(&store, "Post", &links_query(&["markedBy"]), post_json)
+    let err = execute_model_query_from_json(&store, "Post", &links_query(&["markedBy"]), post_json)
         .await
         .expect_err("a reverse relation must not resolve to an empty list");
     let msg = format!("{err}");
@@ -9948,17 +9924,13 @@ async fn links_rejects_a_reverse_relation_name() {
 /// The flow engine's role reads, answered by the real query pipeline over
 /// [`ROLE_SHAPE_JSON`] instead of a stub that decides membership by looking
 /// for the DID in the query text. Here nothing but `model_query` decides.
-///
-/// [`seed_role`] links do not verify, so it reads through
-/// [`fixture_query_from_json`] (#1113 opt-in): the tests are about the DID
-/// gate, not signatures.
 struct RoleStore(SparqlStore);
 
 #[async_trait::async_trait]
 impl crate::perspectives::flow_evaluator::RequiresQueryable for RoleStore {
     async fn model_query(&self, class_name: &str, query_json: &str) -> anyhow::Result<String> {
         let input: ModelQueryInput = serde_json::from_str(query_json)?;
-        let result = fixture_query_from_json(&self.0, class_name, &input, ROLE_SHAPE_JSON)
+        let result = execute_model_query_from_json(&self.0, class_name, &input, ROLE_SHAPE_JSON)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(serde_json::to_string(&result)?)
@@ -10016,14 +9988,14 @@ async fn a_did_collection_role_gate_does_not_admit_a_non_member() {
     let cases: Vec<(&str, Value)> = vec![
         ("top level: didProperty beside `author` (the reviewed route, per-link since #1122)",
          json!({ "className": "Reviewer", "didProperty": "members",
-                 "where": { "author": ROLE_ADMIN } })),
+                 "where": { "author": author_did(ROLE_ADMIN) } })),
         ("top level: `$did` on the collection beside `author`",
          json!({ "className": "Reviewer",
-                 "where": { "members": "$did", "author": ROLE_ADMIN } })),
+                 "where": { "members": "$did", "author": author_did(ROLE_ADMIN) } })),
         ("`or`: the DID condition beside `author` in a branch",
          json!({ "className": "Reviewer",
                  "or": [{ "className": "Reviewer",
-                          "where": { "members": "$did", "author": ROLE_ADMIN } }] })),
+                          "where": { "members": "$did", "author": author_did(ROLE_ADMIN) } }] })),
         ("top level: didProperty beside an unpushable sibling",
          json!({ "className": "Reviewer", "didProperty": "members",
                  "where": { "timestamp": since_t0 } })),
@@ -10106,7 +10078,7 @@ async fn links_inside_an_include_sub_query() {
         )])),
         ..Default::default()
     };
-    let result = fixture_query(&store, collection_shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, collection_shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
     let child = &result.instances[0]["children"][0];
@@ -10270,7 +10242,7 @@ async fn test_polymorphic_has_one_hydrates_as_one_record_of_its_own_class() {
     let (store, resolver, shape) = placement_fixture().await;
     let query: ModelQueryInput =
         serde_json::from_value(json!({ "include": { "node": { "polymorphic": true } } })).unwrap();
-    let result = fixture_query(&store, shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -10296,7 +10268,7 @@ async fn test_projection_on_a_polymorphic_include_is_read_per_member_class() {
         "projections": { "$signalsCount": { "from": "signals", "count": true } }
     } } }))
     .unwrap();
-    let result = fixture_query(&store, shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -10322,7 +10294,7 @@ async fn test_projection_where_on_a_polymorphic_include_reads_the_member_class_t
         }
     } } }))
     .unwrap();
-    let result = fixture_query(&store, shape.as_ref(), &query, &resolver)
+    let result = execute_model_query(&store, shape.as_ref(), &query, &resolver)
         .await
         .unwrap();
 
@@ -10371,7 +10343,7 @@ fn five_scored_items() -> (SparqlStore, &'static str) {
 async fn paged(offset: Option<usize>, limit: usize) -> (Vec<String>, usize, bool) {
     let (store, shape_json) = five_scored_items();
     let before = store.queries_run().len();
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Scored",
         &ModelQueryInput {
@@ -10456,7 +10428,7 @@ async fn an_empty_page_after_an_offset_still_counts() {
 #[tokio::test]
 async fn a_short_page_sliced_per_anchor_keeps_the_stores_count() {
     let store = comment_tree_store();
-    let result = fixture_query_from_json(
+    let result = execute_model_query_from_json(
         &store,
         "Comment",
         &ModelQueryInput {

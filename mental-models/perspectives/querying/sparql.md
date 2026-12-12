@@ -16,7 +16,7 @@ A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 
 6. The prefixes of the [prefix table](../links/link-expressions.md) are declared in each query.
 7. The default graph holds the links. A query names a derived graph to read the [type index](type-index.md) or the [current values](current-values.md).
 
-Read a link with its metadata. SPARQL also returns links that are not `valid` ([Link verdicts](../links/verdicts.md)); to read only `valid` links, add `?r ad4m:proofValid true` to the pattern.
+Read a link with its metadata. SPARQL reads the admitted links, those with a `valid` verdict ([Link verdicts](../links/verdicts.md)); no pattern needs to test `ad4m:proofValid`.
 
 ```sparql
 SELECT ?s ?p ?o ?author WHERE {

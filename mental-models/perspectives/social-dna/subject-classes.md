@@ -4,7 +4,7 @@ A **subject class** is a named SHACL node shape stored in a perspective. It list
 
 **Why:** One stored definition serves every writer: the SDK, MCP tools, interpretation and apps on other executors produce the same links for the same class. The links present decide conformance, not a stored type tag, so any data with the right links is an instance. Actions are data, not code, so the executor runs them without loading app code.
 
-The store keeps a **type index**: for each counting subject, one `rdf:type <class>` triple per class it conforms to, abstract classes included (from the same alias resolution). Conformance stays the truth; the index only answers it. The store writes the index in the write transaction, in the named graphs `ad4m://derived/shared` (`Shared` links) and `ad4m://derived/all` (`Shared` and `Local`). It reads only links with a valid proof. These triples are never links: they are not signed, synced or exported. A shape change recomputes them. Containment and governance do not read the index.
+The store keeps a **type index**: for each counting subject, one `rdf:type <class>` triple per class it conforms to, abstract classes included (from the same alias resolution). Conformance stays the truth; the index only answers it. The store writes the index in the write transaction, in the named graph `ad4m://derived/all`, of each store: the shared store holds the shared links' types, an agent's private store its own `Local` links' types and the shared ones. It reads only links with a valid proof. These triples are never links: they are not signed, synced or exported. A shape change recomputes them. Containment and governance do not read the index.
 
 **Parent:** [Social DNA](README.md)
 

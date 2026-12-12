@@ -15,9 +15,8 @@
 //! reifier metadata (author/timestamp).
 
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
-use super::sparql_builder::LinkGuard;
 use super::types::{
     ModelQueryInput, ModelShape, OrderDirection, ProjectionInput, ShapeResolver, WhereCondition,
 };
@@ -43,7 +42,6 @@ fn typed_number_literal(n: f64) -> Option<String> {
     Some(format!("\"{s}\"^^<{dt}>"))
 }
 use crate::perspectives::sparql_store::{timestamp_literal, EvalStop, SparqlStore};
-use crate::types::LinkStatus;
 
 /// Resolve all projections for a set of parent instances.
 ///
@@ -54,7 +52,8 @@ use crate::types::LinkStatus;
 /// When `proj.target_shape` is set, raw target IRIs are replaced with fully
 /// hydrated model instances via a recursive `execute_model_query_inner` call
 /// (one batch per projection key, eliminating TS-side round-trips). That call
-/// inherits the parent query's `link_status` and `include_unverified`.
+/// inherits the parent query's `link_status`, and every read here is of
+/// `store`, the dataset that picks.
 pub(super) async fn resolve_projections(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -63,8 +62,6 @@ pub(super) async fn resolve_projections(
     shape: &ModelShape,
     resolver: &dyn ShapeResolver,
     depth: u8,
-    link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
 ) -> Result<(), anyhow::Error> {
     if instances.is_empty() || projections.is_empty() {
         return Ok(());
@@ -81,10 +78,6 @@ pub(super) async fn resolve_projections(
     }
 
     let parent_constraint = values_or_str_filter("parent", &parent_ids);
-    let guard = LinkGuard {
-        status: link_status,
-        include_unverified,
-    };
 
     for (key, proj) in projections {
         let predicate = match shape.properties.iter().find(|p| p.name == proj.from) {
@@ -137,14 +130,8 @@ pub(super) async fn resolve_projections(
             ));
         }
         let where_patterns =
-            build_projection_where_patterns(&with_where_target(proj, shape), resolver, guard);
+            build_projection_where_patterns(&with_where_target(proj, shape), resolver);
         let reifier_patterns = build_projection_reifier_patterns(proj, &safe_pred);
-        let verified = projection_verified_pattern(
-            proj.transitive,
-            !reifier_patterns.is_empty(),
-            &safe_pred,
-            guard,
-        );
 
         // A transitive projection counts (or lists) everything reachable, which
         // is what "42 replies" on a collapsed branch means to a reader. The
@@ -165,32 +152,7 @@ pub(super) async fn resolve_projections(
             );
             continue;
         }
-        // For the same reason a path cannot be restricted to the links the
-        // guard admits. Unless the guard is open, the walk is done here, one
-        // guarded step at a time (#1120).
-        let walked = if proj.transitive && !guard.is_open() {
-            Some(walk_guarded(
-                stop,
-                store,
-                &parent_ids,
-                &safe_pred,
-                &where_patterns,
-                proj,
-                guard,
-            )?)
-        } else {
-            None
-        };
-
-        if let Some(ref pairs) = walked.as_ref().filter(|_| proj.count) {
-            for inst in instances.iter_mut() {
-                if let Some(obj) = inst.as_object_mut() {
-                    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let cnt = pairs.iter().filter(|(p, _)| p == id).count() as u64;
-                    obj.insert(key.clone(), Value::Number(cnt.into()));
-                }
-            }
-        } else if proj.count {
+        if proj.count {
             let sparql = format!(
                 concat!(
                     "SELECT ?parent (COUNT(DISTINCT ?t) AS ?n) WHERE {{\n",
@@ -198,7 +160,6 @@ pub(super) async fn resolve_projections(
                     "    ?parent <{safe_pred}>{path} ?t .\n",
                     "{where_patterns}",
                     "{reifier_patterns}",
-                    "{verified}",
                     "}} GROUP BY ?parent"
                 ),
                 parent_constraint = parent_constraint,
@@ -206,7 +167,6 @@ pub(super) async fn resolve_projections(
                 path = path,
                 where_patterns = where_patterns,
                 reifier_patterns = reifier_patterns,
-                verified = verified,
             );
 
             let result_json = store.query(stop, &sparql)?;
@@ -244,7 +204,6 @@ pub(super) async fn resolve_projections(
                     "    ?parent <{safe_pred}>{path} ?t .\n",
                     "{where_patterns}",
                     "{reifier_patterns}",
-                    "{verified}",
                     "}}{order_clause}"
                 ),
                 parent_constraint = parent_constraint,
@@ -252,17 +211,10 @@ pub(super) async fn resolve_projections(
                 path = path,
                 where_patterns = where_patterns,
                 reifier_patterns = reifier_patterns,
-                verified = verified,
                 order_clause = order_clause,
             );
 
-            let rows: Vec<Value> = match walked {
-                Some(pairs) => pairs
-                    .into_iter()
-                    .map(|(parent, t)| serde_json::json!({ "parent": parent, "t": t }))
-                    .collect(),
-                None => serde_json::from_str(&store.query(stop, &sparql)?)?,
-            };
+            let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
 
             // Collapse duplicate targets per parent.
             //
@@ -330,8 +282,6 @@ pub(super) async fn resolve_projections(
                             let sub_query = ModelQueryInput {
                                 where_clause: Some(sub_where),
                                 deep_query: Some(true),
-                                link_status: link_status.cloned(),
-                                include_unverified,
                                 ..ModelQueryInput::default()
                             };
 
@@ -444,7 +394,6 @@ fn with_where_target<'a>(
 pub(super) fn build_projection_where_patterns(
     proj: &ProjectionInput,
     resolver: &dyn ShapeResolver,
-    guard: LinkGuard,
 ) -> String {
     let Some(ref wc) = proj.where_clause else {
         return String::new();
@@ -508,15 +457,9 @@ pub(super) fn build_projection_where_patterns(
 
     let mut patterns = Vec::new();
     let mut filter_idx = 0usize;
-    // `?t <pred> object .`, kept only when a link the guard admits asserts it:
-    // a withheld link on a target neither counts it nor lists it. Each
-    // condition's reifier is named after its `?_pwN` variable.
-    let triple = |var: &str, pred: &str, object: &str| {
-        format!(
-            "    ?t <{pred}> {object} .{}\n",
-            guard.join(&format!("?{var}r"), "?t", &format!("<{pred}>"), object)
-        )
-    };
+    // `?t <pred> object .`, read from the dataset of the query: a link it does not
+    // hold neither counts a target nor lists it.
+    let triple = |pred: &str, object: &str| format!("    ?t <{pred}> {object} .\n");
 
     for (prop_name, condition) in wc {
         // OR/AND/NOT combinators are not supported in projection where clauses
@@ -569,10 +512,10 @@ pub(super) fn build_projection_where_patterns(
                         items.push(format!("<{val}>"));
                     }
                     patterns.push(format!("    VALUES ?{var} {{ {} }}\n", items.join(" ")));
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                 } else {
                     let escaped = escape_sparql_string(val);
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                     patterns.push(format!(
                         "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{escaped}\")\n",
                     ));
@@ -580,10 +523,10 @@ pub(super) fn build_projection_where_patterns(
             }
             WhereCondition::Bool(b) => {
                 if is_literal_prop {
-                    patterns.push(triple(&var, &pred, &format!("\"{b}\"^^<{XSD_BOOLEAN}>")));
+                    patterns.push(triple(&pred, &format!("\"{b}\"^^<{XSD_BOOLEAN}>")));
                 } else {
                     let bval = if *b { "true" } else { "false" };
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                     patterns.push(format!(
                         "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{bval}\")\n",
                     ));
@@ -592,12 +535,12 @@ pub(super) fn build_projection_where_patterns(
             WhereCondition::Number(n) => {
                 if is_literal_prop {
                     if let Some(typed) = typed_number_literal(*n) {
-                        patterns.push(triple(&var, &pred, &typed));
+                        patterns.push(triple(&pred, &typed));
                     } else {
                         patterns.push("    FILTER(false)\n".to_string());
                     }
                 } else {
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                     patterns.push(format!(
                         "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{n}\")\n",
                     ));
@@ -614,14 +557,14 @@ pub(super) fn build_projection_where_patterns(
                         }
                     }
                     patterns.push(format!("    VALUES ?{var} {{ {} }}\n", items.join(" ")));
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                 } else {
                     let list = vals
                         .iter()
                         .map(|v| format!("\"{}\"", escape_sparql_string(v)))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                     patterns.push(format!(
                         "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
@@ -637,7 +580,7 @@ pub(super) fn build_projection_where_patterns(
                         patterns.push("    FILTER(false)\n".to_string());
                     } else {
                         patterns.push(format!("    VALUES ?{var} {{ {} }}\n", items.join(" ")));
-                        patterns.push(triple(&var, &pred, &format!("?{var}")));
+                        patterns.push(triple(&pred, &format!("?{var}")));
                     }
                 } else {
                     let list = vals
@@ -645,7 +588,7 @@ pub(super) fn build_projection_where_patterns(
                         .map(|n| format!("\"{n}\""))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    patterns.push(triple(&var, &pred, &format!("?{var}")));
+                    patterns.push(triple(&pred, &format!("?{var}")));
                     patterns.push(format!(
                         "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
@@ -686,98 +629,6 @@ pub(super) fn build_projection_order_clause(proj: &ProjectionInput) -> String {
         let joined = terms.join(" ");
         format!("\nORDER BY {joined}")
     }
-}
-
-/// The query's [`LinkGuard`] for one projection's `?parent <predicate> ?t`
-/// link: its `linkStatus` and #1113 verdict.
-///
-/// With an `author` / `timestamp` filter the query already joins that link's
-/// reifier as `?_prj_reif`, so the checks are read off the same reifier: a
-/// passing link by someone else must not stand in for the one the filter
-/// matched. Without one, [`LinkGuard::join`] joins a reifier of its own; two
-/// passing links over one target yield it twice, which `COUNT(DISTINCT ?t)`
-/// and the list's per-parent deduplication absorb.
-///
-/// Empty for a transitive projection, which [`walk_guarded`] answers instead,
-/// and when the guard is open.
-pub(super) fn projection_verified_pattern(
-    transitive: bool,
-    joins_reifier: bool,
-    safe_pred: &str,
-    guard: LinkGuard,
-) -> String {
-    if transitive || guard.is_open() {
-        String::new()
-    } else if joins_reifier {
-        format!("   {}\n", guard.on_reifier("?_prj_reif"))
-    } else {
-        format!(
-            "   {}\n",
-            guard.join("?_prj_link", "?parent", &format!("<{safe_pred}>"), "?t")
-        )
-    }
-}
-
-/// A transitive projection's `(parent, target)` pairs, reached over links the
-/// guard admits only ([`super::query::guarded_reach`]), in the projection's
-/// `order` and deduplicated.
-///
-/// A property path (`<p>+`) has no link per hop whose status or verdict it
-/// could read, so the walk is done in Rust, one guarded step per depth. The
-/// projection's `where` is applied afterwards to the reached targets, with the
-/// same guarded patterns the non-transitive form uses.
-fn walk_guarded(
-    stop: &EvalStop,
-    store: &SparqlStore,
-    parent_ids: &[String],
-    safe_pred: &str,
-    where_patterns: &str,
-    proj: &ProjectionInput,
-    guard: LinkGuard,
-) -> Result<Vec<(String, String)>, anyhow::Error> {
-    let edge = super::containment::ContainmentEdge {
-        predicate: safe_pred.to_string(),
-        holder: None,
-    };
-    let mut pairs = super::query::guarded_reach(
-        stop,
-        store,
-        parent_ids,
-        std::slice::from_ref(&edge),
-        super::types::ScopeDirection::Out,
-        guard,
-        None,
-    )?;
-
-    if !where_patterns.is_empty() && !pairs.is_empty() {
-        let targets: Vec<String> = pairs
-            .iter()
-            .map(|(_, t)| t.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let sparql = format!(
-            "SELECT DISTINCT ?t WHERE {{\n    {}\n{where_patterns}}}",
-            values_or_str_filter("t", &targets)
-        );
-        let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
-        let passing: HashSet<&str> = rows.iter().filter_map(|r| r["t"].as_str()).collect();
-        pairs.retain(|(_, t)| passing.contains(t.as_str()));
-    }
-
-    // `build_projection_order_clause` orders by `?t` alone; the same here.
-    let direction = proj.order.as_ref().and_then(|order| {
-        order
-            .iter()
-            .find(|(k, _)| k == "id" || k == "base")
-            .map(|(_, d)| d)
-    });
-    match direction {
-        Some(OrderDirection::ASC) => pairs.sort_by(|a, b| a.1.cmp(&b.1)),
-        Some(OrderDirection::DESC) => pairs.sort_by(|a, b| b.1.cmp(&a.1)),
-        None => {}
-    }
-    Ok(pairs)
 }
 
 /// Build SPARQL patterns that filter projection targets by reifier metadata.

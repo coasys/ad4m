@@ -21,6 +21,8 @@ pub mod link_status_ws_tests;
 #[cfg(test)]
 pub mod live_query_tests;
 #[cfg(test)]
+pub mod local_links_isolation_tests;
+#[cfg(test)]
 pub mod method_matrix_mcp_tests;
 #[cfg(test)]
 pub mod method_matrix_tests;
@@ -37,6 +39,7 @@ pub mod protocol_tests;
 #[cfg(test)]
 pub mod query_stop_tests;
 #[cfg(test)]
+pub mod run_interpretation_local_class_tests;
 pub mod run_interpretation_mint_scopes_tests;
 #[cfg(test)]
 pub mod runtime_access_tests;

@@ -332,9 +332,8 @@ pub struct DecoratedLinkExpression {
     pub proof: DecoratedExpressionProof,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<LinkStatus>,
-    /// The link's verdict, as this executor judged it. Logic reads count only `valid`;
-    /// display reads show `cantCheck` and `flagged` with it, and show `invalid` only with
-    /// `includeUnverified: true`.
+    /// The link's verdict, as this executor judged it. A query reads `valid` links only: a
+    /// `cantCheck`, `flagged` or `invalid` link is stored and exported, not queried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<crate::identity::verdict::LinkVerdict>,

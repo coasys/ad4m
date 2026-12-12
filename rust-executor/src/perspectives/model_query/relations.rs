@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 use super::query::{execute_model_query_inner, order_fully_pushable};
-use super::sparql_builder::{all_where_pushable, verified_link_exists};
+use super::sparql_builder::all_where_pushable;
 use super::types::{
     IncludeValue, ModelQueryInput, ModelShape, OrderDirection, Scope, ScopeDirection,
     ShapeRelation, ShapeResolver, WhereCondition,
@@ -40,17 +40,13 @@ use crate::types::LinkStatus;
 /// containing all instance IDs.  The results are attached to each instance
 /// as either a scalar (for `belongsToOne`) or an array (for `belongsToMany`).
 ///
-/// With a `link_status` (#1116), only links of that status are read, and a
-/// link whose signature did not verify is not read unless the query opted in
-/// with `include_unverified` (#1113). Both are checked on one reifier
-/// ([`verified_link_exists`]).
+/// The links are read from `store`, the dataset of the query: its `linkStatus`
+/// is already the handle's.
 pub fn resolve_reverse_relations(
     stop: &EvalStop,
     store: &SparqlStore,
     instances: &mut [Value],
     relations: &[(String, String, bool)], // (name, predicate, is_single)
-    link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
 ) -> Result<(), Error> {
     if relations.is_empty() || instances.is_empty() {
         return Ok(());
@@ -74,15 +70,8 @@ pub fn resolve_reverse_relations(
             Err(_) => continue,
         };
 
-        let filter = verified_link_exists(
-            "?source",
-            safe_pred,
-            "?target",
-            link_status,
-            include_unverified,
-        );
         let sparql = format!(
-            "SELECT ?source ?target WHERE {{ {} ?source <{safe_pred}> ?target .{filter} }}",
+            "SELECT ?source ?target WHERE {{ {} ?source <{safe_pred}> ?target . }}",
             target_constraint
         );
         let result_json = store.query(stop, &sparql)?;
@@ -132,11 +121,9 @@ pub fn resolve_reverse_relations(
 /// or [`resolve_reverse_include`].  Sub-queries within `IncludeValue::SubQuery`
 /// are passed through to the recursive call.
 ///
-/// `link_status` and `include_unverified` are the parent query's. A sub-query
-/// that does not set its own inherits each of them, so a Shared-only read stays
-/// Shared-only on the included instances, and a caller that asked to see
-/// unverified rows sees them there too. A sub-query's own setting wins,
-/// including an explicit `includeUnverified: false`.
+/// `link_status` is the parent query's. A sub-query that does not set its own
+/// inherits it, so a Shared-only read stays Shared-only on the included
+/// instances. A sub-query's own setting wins.
 pub(super) async fn resolve_includes_recursive(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -146,7 +133,6 @@ pub(super) async fn resolve_includes_recursive(
     resolver: &dyn ShapeResolver,
     depth: u8,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
 ) -> Result<(), Error> {
     for (rel_name, include_val) in include {
         match include_val {
@@ -167,9 +153,11 @@ pub(super) async fn resolve_includes_recursive(
         if sub_query.link_status.is_none() {
             sub_query.link_status = link_status.cloned();
         }
-        if sub_query.include_unverified.is_none() {
-            sub_query.include_unverified = include_unverified;
-        }
+
+        // `store` is the caller's handle: the sub-query's `linkStatus` (its own wins over the
+        // parent's) picks the dataset the include reads.
+        let dataset = store.for_query(sub_query.link_status.as_ref());
+        let store = &dataset;
 
         // A relation's declared `polymorphic` (carried in its shape as
         // `ad4m://polymorphic`) is the default for its include, at every depth,
@@ -190,12 +178,11 @@ pub(super) async fn resolve_includes_recursive(
             resolve_reverse_include(stop, store, instances, rel, &sub_query, resolver, depth)
                 .await?;
         } else {
-            // The scope guards the parent's links with the sub-query's link
-            // guard, where the members were read with the parent's: the two
-            // reach the same rows only when the sub-query keeps the parent's.
-            let links = links_are_the_relation(shape, rel)
-                && sub_query.link_status.as_ref() == link_status
-                && sub_query.include_unverified == include_unverified;
+            // The scope reads the dataset of the sub-query, where the members were
+            // read from the parent's: the two reach the same rows only when the
+            // sub-query keeps the parent's `linkStatus`.
+            let links =
+                links_are_the_relation(shape, rel) && sub_query.link_status.as_ref() == link_status;
             resolve_forward_include(
                 stop, store, instances, rel, links, &sub_query, resolver, depth,
             )
@@ -390,11 +377,7 @@ async fn hydrate_polymorphic(
     // `reject_pagination_on_polymorphic`. Nothing to check here.
     // By class IRI: two classes may share a name, and each target hydrates
     // through the class it conforms to.
-    let graph = if sub_query.link_status == Some(crate::types::LinkStatus::Shared) {
-        crate::perspectives::sparql_store::type_index::SHARED_GRAPH
-    } else {
-        crate::perspectives::sparql_store::type_index::ALL_GRAPH
-    };
+    let graph = crate::perspectives::sparql_store::type_index::ALL_GRAPH;
     let classes = crate::perspectives::subject_classes_of::indexed_class_iris_of(
         store, graph, resolver, target_ids,
     );
@@ -512,7 +495,7 @@ async fn hydrate_polymorphic(
 /// the SDK generates for a typed relation (the target class's conformance is
 /// also applied by the include's own query). False for a getter of the model
 /// author's own, a relation `where`, and a `local` relation (read from Local
-/// links only, which the scope's link guard does not know of): each of those
+/// links only, which the scope does not read): each of those
 /// lists something other than the links. False too for a to-one relation:
 /// hydration keeps its latest link only, where the scope reaches every target
 /// the predicate ever linked.
@@ -874,15 +857,8 @@ async fn resolve_reverse_include(
         Err(_) => return Ok(()),
     };
     let target_constraint = values_or_str_filter("target", &safe_ids);
-    let filter = verified_link_exists(
-        "?source",
-        safe_pred,
-        "?target",
-        sub_query.link_status.as_ref(),
-        sub_query.include_unverified,
-    );
     let sparql = format!(
-        "SELECT ?source ?target WHERE {{ ?source <{safe_pred}> ?target . {target_constraint}{filter} }}"
+        "SELECT ?source ?target WHERE {{ ?source <{safe_pred}> ?target . {target_constraint} }}"
     );
     let result_json = store.query(stop, &sparql)?;
     let rows: Vec<Value> = serde_json::from_str(&result_json)?;
@@ -959,7 +935,7 @@ async fn resolve_reverse_include(
             let target_shape = resolver.get_shape(rel.target())?;
             if let Some(page) = &page {
                 // The sources were read above over the same predicate and
-                // under the same link guard as the scope's step, so the scope
+                // from the same dataset as the scope's step, so the scope
                 // is the relation.
                 query = per_parent_query(
                     sub_query,

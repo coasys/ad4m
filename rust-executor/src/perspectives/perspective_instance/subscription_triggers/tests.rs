@@ -111,7 +111,8 @@ async fn add(
             predicate: Some(predicate.into()),
             target: target.into(),
         },
-        LinkStatus::Local,
+        // The subscriptions here are the instance's own, which read the shared links.
+        LinkStatus::Shared,
         None,
         &AgentContext::main_agent(),
     )
@@ -154,8 +155,6 @@ async fn check(p: &PerspectiveInstance) {
 }
 
 async fn subscribe(p: &PerspectiveInstance, class: &str, query: Value) -> (String, Value) {
-    let mut query = query;
-    query["includeUnverified"] = json!(true);
     let (id, _revision, result) = p
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),

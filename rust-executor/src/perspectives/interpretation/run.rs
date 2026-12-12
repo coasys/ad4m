@@ -1574,7 +1574,8 @@ fn offered_class_tools(
 
 /// The MCP context of an interpretation pass on `perspective`. The pass runs in-process but
 /// has no request headers, so its reach is `Network`: a tokenless fallback inside it is
-/// anonymous. Its dynamic tool list names the classes of `perspective` only.
+/// anonymous. Its dynamic tool list names the classes of `perspective` only, and its tools
+/// read shared links only: no `Local` link reaches the model.
 ///
 /// - A pass with a caller acts as the caller's session: the one its RPC request arrived on,
 ///   so the pass's tools reach what the caller reaches, and stop once that session's grant
@@ -1606,6 +1607,7 @@ pub(crate) async fn pass_mcp_context(
         true,
     )
     .scoped_to(&perspective.uuid)
+    .reading_shared_links_only()
     .with_session(session)
 }
 
@@ -1928,6 +1930,77 @@ mod pass_session_tests {
                 .unwrap_or_else(|e| e.to_string());
             assert!(!answer.contains(B_SECRET), "{tool} read B: {answer}");
             assert!(!answer.contains(&b.uuid), "{tool} named B: {answer}");
+        }
+    }
+
+    /// The class tools of a pass read shared links only: what they answer goes to the model,
+    /// and a `Local` link is its author's alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tools_of_a_pass_do_not_read_local_links() {
+        const BASE: &str = "pass://private-note";
+        const PARENT: &str = "pass://private-parent";
+        const SECRET: &str = "pass-test-local-secret";
+        let mut note = fixture("Note", NOTE_SDNA, None).await;
+        let author = AgentContext::main_agent();
+        note.perspective
+            .add_links(
+                vec![
+                    crate::types::Link {
+                        source: BASE.into(),
+                        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
+                        target: "pass://Note".into(),
+                    },
+                    crate::types::Link {
+                        source: BASE.into(),
+                        predicate: Some("pass://note_title".into()),
+                        target: format!("literal:string:{SECRET}"),
+                    },
+                    crate::types::Link {
+                        source: PARENT.into(),
+                        predicate: Some("ad4m://has_child".into()),
+                        target: BASE.into(),
+                    },
+                ],
+                crate::types::LinkStatus::Local,
+                None,
+                &author,
+            )
+            .await
+            .expect("the author's Local note");
+
+        // The author's own session reads it: it is there for a tool to leak.
+        let operator = crate::mcp::tools::test_support::handler_as(
+            crate::mcp::tools::test_support::operator(),
+        );
+        let pass = pass_handler(&note, &author).await;
+        // `query` and `list` answer with addresses; `get` is asked for one, so only its
+        // values tell.
+        for (tool, args, private) in [
+            ("note_query", json!({ "perspective_id": note.uuid }), BASE),
+            (
+                "note_list",
+                json!({ "perspective_id": note.uuid, "parent": PARENT }),
+                BASE,
+            ),
+            (
+                "note_get",
+                json!({ "perspective_id": note.uuid, "expression_address": BASE }),
+                SECRET,
+            ),
+        ] {
+            let own = operator
+                .call_tool_by_name(tool, args.clone())
+                .await
+                .unwrap();
+            assert!(own.contains(private), "{tool}: {own}");
+            let answer = pass
+                .call_tool_by_name(tool, args)
+                .await
+                .unwrap_or_else(|e| e.to_string());
+            assert!(
+                !answer.contains(private),
+                "{tool} read a Local link: {answer}"
+            );
         }
     }
 
@@ -2976,7 +3049,7 @@ mod empty_answer_retry_tests {
     const RECORD: &str = r#"[{"class":"Task","title":"Write the spec"}]"#;
     const FLOW_ONLY: &str = r#"{"instances":[],"flow_proposals":[{"instance":"ad4m://flow/instance/1","toState":"scoped"}]}"#;
 
-    fn reply(content: &str, finish: &str) -> String {
+    pub(super) fn reply(content: &str, finish: &str) -> String {
         serde_json::json!({
             "choices": [{
                 "message": { "content": content },
@@ -2998,7 +3071,7 @@ mod empty_answer_retry_tests {
         body(request)["chat_template_kwargs"]["enable_thinking"] == false
     }
 
-    async fn install_llama(base_url: &str) {
+    pub(super) async fn install_llama(base_url: &str) {
         AIService::init_global_instance().await.expect("AIService");
         let service = AIService::global_instance().await.expect("AIService");
         service.wait_loaded().await;
@@ -3053,7 +3126,7 @@ mod empty_answer_retry_tests {
         (outcome, titles)
     }
 
-    fn said(text: &str) -> Vec<TranscriptTurn> {
+    pub(super) fn said(text: &str) -> Vec<TranscriptTurn> {
         vec![TranscriptTurn::from_speaker_text("Ada", text)]
     }
 
@@ -3469,5 +3542,122 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         thinking_off_call.assert_async().await;
+    }
+}
+
+/// A class that declares a property or collection `Local` cannot be interpreted: the pass
+/// reads and writes shared links only. It is refused by name before the model is called.
+#[cfg(test)]
+mod local_class_tests {
+    use super::empty_answer_retry_tests::{install_llama, reply, said};
+    use super::*;
+    use crate::perspectives::interpretation_test_support::{
+        graph_titles_lower, setup_perspective_no_llm,
+    };
+
+    /// `owner` is a Local property.
+    const LOCAL_OWNER_SDNA: &str = r#"{
+      "target_class":"ns://Task",
+      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
+      "properties":[
+        {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://owner","name":"owner","local":true,"min_count":0,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+      ]
+    }"#;
+
+    /// `blocks` is a Local collection.
+    const LOCAL_BLOCKS_SDNA: &str = r#"{
+      "target_class":"ns://Task",
+      "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
+      "properties":[
+        {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
+        {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+        {"path":"ns://blocks","name":"blocks","local":true,"relation_kind":"hasMany","target_class_name":"Task","class":"ns://TaskShape"}
+      ]
+    }"#;
+
+    const RECORD: &str = r#"[{"class":"Task","title":"Write the spec","owner":"Ada"}]"#;
+
+    /// An LLM that must not be called.
+    async fn uncalled_llm() -> (mockito::ServerGuard, mockito::Mock) {
+        let mut upstream = mockito::Server::new_async().await;
+        let call = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(reply(RECORD, "stop"))
+            .expect(0)
+            .create_async()
+            .await;
+        (upstream, call)
+    }
+
+    fn assert_refused(outcome: anyhow::Result<InterpretationOutcome>, property: &str) {
+        let error = outcome.expect_err("a class with a Local property is refused");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "interpretation refuses class `Task`: its property `{property}` is Local, \
+                 and interpretation reads and writes shared links only"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_class_with_a_local_property_is_refused_before_the_model_is_called() {
+        let (upstream, call) = uncalled_llm().await;
+        let (mut perspective, shapes, ctx) =
+            setup_perspective_no_llm(&[("Task", LOCAL_OWNER_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Ada, write the spec"),
+            "ad4m://local-class/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+
+        call.assert_async().await;
+        assert_refused(outcome, "owner");
+        let titles = graph_titles_lower(&perspective, &shapes).await;
+        assert!(titles.is_empty(), "nothing is written, got {titles:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_harness_pass_refuses_a_class_with_a_local_collection() {
+        let (upstream, call) = uncalled_llm().await;
+        let (mut perspective, shapes, ctx) =
+            setup_perspective_no_llm(&[("Task", LOCAL_BLOCKS_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+
+        let outcome = run_interpretation_with_harness_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Ada, write the spec"),
+            "ad4m://local-class/",
+            &ctx,
+            None,
+            None,
+            None,
+            4,
+            None,
+            None,
+            false,
+            None,
+            None,
+            &[],
+        )
+        .await;
+
+        call.assert_async().await;
+        assert_refused(outcome, "blocks");
     }
 }

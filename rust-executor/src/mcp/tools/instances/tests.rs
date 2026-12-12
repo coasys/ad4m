@@ -3564,11 +3564,17 @@ fn reifier_of(
     target: &str,
 ) -> String {
     let found = parse(
+        // The unverified link is only in the dataset of a `with_unadmitted` handle.
         &perspective
-            .sparql_query(format!(
-                "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+            .sparql_store
+            .with_unadmitted()
+            .query_arbitrary(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                &format!(
+                    "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
                  <<( <{source}> <{predicate}> <{target}> )>> }}"
-            ))
+                ),
+            )
             .unwrap(),
     );
     found[0]["r"]

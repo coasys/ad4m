@@ -309,22 +309,140 @@ async fn operator_imports_a_perspective_snapshot_into_the_store() {
     assert_eq!(result, json!({ "imported": 3, "covered": 0, "skipped": 0 }));
 
     let stored = perspective
-        .get_links(&crate::types::LinkQuery {
-            source: None,
-            target: None,
-            predicate: None,
-            from_date: None,
-            until_date: None,
-            limit: None,
-            include_unverified: None,
-        })
+        .with_unadmitted()
+        .get_links(&crate::types::LinkQuery::default())
         .await
         .unwrap();
     assert_eq!(stored.len(), 3);
+    assert!(
+        perspective
+            .get_links(&crate::types::LinkQuery::default())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a cantCheck link is not admitted"
+    );
     // The import is offline: the signer's key log is not in the store's key map, so its
     // unanchored links wait (`cantCheck`) for the periodic re-check, never `valid` unseen.
     assert!(stored.iter().all(|l| l.proof.valid == Some(false)
         && l.verdict == Some(crate::identity::verdict::LinkVerdict::CantCheck)));
+
+    // An export is the backup of the perspective: it carries the links that wait, too.
+    let exported = tempfile::NamedTempFile::new().unwrap();
+    map.dispatch(
+        "runtime.exportData",
+        json!({
+            "type": "perspective",
+            "filePath": exported.path().to_str().unwrap(),
+            "perspectiveUuid": uuid,
+        }),
+        Arc::new(RequestContext::operator_for_test()),
+    )
+    .await
+    .unwrap();
+    let exported: DomainPerspective =
+        serde_json::from_str(&std::fs::read_to_string(exported.path()).unwrap()).unwrap();
+    assert_eq!(exported.links.len(), 3);
+}
+
+// The backup holds what the caller sees, their `Local` links with it, and an import
+// gives them back as `Local` links.
+#[tokio::test]
+async fn a_perspective_export_carries_the_callers_local_links() {
+    use super::support::{admin_ctx, registered_perspective};
+    use crate::api::ws_handler::build_handler_map;
+
+    let handlers = build_handler_map();
+    let call = |method: &'static str, params: serde_json::Value| {
+        let handlers = &handlers;
+        async move {
+            handlers
+                .dispatch(method, params, admin_ctx())
+                .await
+                .unwrap_or_else(|e| panic!("{method}: {} {}", e.code, e.message))
+        }
+    };
+    let statuses = |links: &serde_json::Value| {
+        let mut statuses: Vec<String> = links
+            .as_array()
+            .expect("links")
+            .iter()
+            .map(|l| l["status"].as_str().expect("status").to_string())
+            .collect();
+        statuses.sort();
+        statuses
+    };
+
+    // Both before the first write: the fixture makes a new main agent each time.
+    let from = registered_perspective(&[]).await;
+    let into = registered_perspective(&[]).await;
+    for (target, status) in [("ad4m://t/shared", "shared"), ("ad4m://t/local", "local")] {
+        call(
+            "perspective.addLink",
+            json!({
+                "uuid": from.0,
+                "link": { "source": "ad4m://s", "predicate": "ad4m://p", "target": target },
+                "status": status,
+            }),
+        )
+        .await;
+    }
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    call(
+        "runtime.exportData",
+        json!({ "type": "perspective", "filePath": path, "perspectiveUuid": from.0 }),
+    )
+    .await;
+    let exported: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
+    assert_eq!(statuses(&exported["links"]), ["LOCAL", "SHARED"]);
+
+    // The file does not name who stored its `local` link: the import must, and only an agent
+    // of this executor can own it.
+    let refused = |params: serde_json::Value| {
+        let handlers = &handlers;
+        async move {
+            handlers
+                .dispatch("runtime.importData", params, admin_ctx())
+                .await
+                .expect_err("refused")
+        }
+    };
+    let import = json!({ "type": "perspective", "filePath": path, "perspectiveUuid": into.0 });
+    let no_owner = refused(import.clone()).await;
+    assert!(
+        no_owner.message.contains("names no owner"),
+        "{}",
+        no_owner.message
+    );
+    let mut stranger = import.clone();
+    stranger["owner"] = json!(crate::agent::signatures::TestSigner::generate().did);
+    let stranger = refused(stranger).await;
+    assert!(
+        stranger.message.contains("not an agent of this executor"),
+        "{}",
+        stranger.message
+    );
+
+    let owner = crate::agent::did_for_context(&admin_ctx().acts_as()).unwrap();
+    let mut import = import;
+    import["owner"] = json!(owner);
+    let stats = call("runtime.importData", import).await;
+    assert_eq!(stats, json!({ "imported": 2, "covered": 0, "skipped": 0 }));
+    // The import is offline, so the links may wait for their check: read with those.
+    let links = crate::perspectives::get_perspective(&into.0)
+        .expect("registered perspective")
+        .for_caller(&admin_ctx().acts_as())
+        .with_unadmitted()
+        .get_links(&crate::types::LinkQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&serde_json::to_value(links).unwrap()),
+        ["LOCAL", "SHARED"]
+    );
 }
 
 // Nothing delivers a friend message and the outbox has no owner, so storing one would let

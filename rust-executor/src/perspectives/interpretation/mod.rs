@@ -6,11 +6,14 @@
 //! and can attach to it (refine an existing node), grow it (link a new node to
 //! an existing or co-minted one), or create fresh nodes.
 //!
+//! A run reads and writes shared links only, so no `Local` link reaches the model.
+//!
 //! Data flow of one interpretation run (`run_interpretation` wires it end to end):
 //!   1. Read the instances already present per class (`existing_instance_context`
 //!      — each row is `{id, identity value, class}`, keyed by the class's declared
 //!      `identity` property) so the model can be steered away from re-proposing
-//!      known items *and* handed the `id`s it needs to update or link them.
+//!      known items *and* handed the `id`s it needs to update or link them. A class
+//!      that declares a property `local` is refused here.
 //!   2. Render those, plus each class's `interpretation_hint`, scalar fields and
 //!      forward relations, and the transcript, into a single prompt
 //!      (`build_interpretation_input`). The prompt shows only the rows that fit
@@ -34,7 +37,7 @@
 //!      `create_subject` / `update_subject` / `add_links` — the same
 //!      constructor+setter pipeline app code uses. Scalar values are
 //!      literal-encoded by the class's `ad4m://setter` actions; link status
-//!      derives from the SDNA's `local` flags, not a caller choice.
+//!      derives from those actions, not a caller choice.
 //!
 //! The pure parse/DB-only units (`parse_interpretation_response`,
 //! `filter_already_present`, `plan_interpretation_ops_with_context`,

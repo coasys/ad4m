@@ -1,8 +1,7 @@
-//! #1113: links whose signature does not verify are withheld by default.
+//! Links whose signature does not verify are not admitted, so no query reads them.
 //!
-//! These tests use real signatures ([`TestSigner`]) rather than the
-//! `key`/`sig` fixtures of `integration_tests.rs`, which never verify and so
-//! read through `include_unverified` there.
+//! These tests use real signatures ([`TestSigner`]). Where one shows that a forged link
+//! would otherwise matter, it reads through [`SparqlStore::with_unadmitted`].
 
 use super::shape::parse_shape_from_json;
 use super::test_helpers::{execute_model_query_from_json, StaticShapeResolver};
@@ -114,9 +113,9 @@ fn pv_seed(store: &SparqlStore) -> TestSigner {
 
 /// #1113: by default a link whose signature does not verify does not hydrate,
 /// on both instance-query plans. The forged value is the *later* one, so under
-/// last-write-wins it would become the property's value — which it does on
-/// `dev`, and does again here with `include_unverified`. The signed value is
-/// present both ways.
+/// last-write-wins it would become the property's value, which it does on the
+/// handle that reads the unadmitted links. The signed value is present both
+/// ways.
 #[tokio::test]
 async fn proof_valid_a_forged_later_value_does_not_hydrate_by_default() {
     let store = SparqlStore::new(None).unwrap();
@@ -148,12 +147,11 @@ async fn proof_valid_a_forged_later_value_does_not_hydrate_by_default() {
             "limit {limit:?}: nor move `updatedAt`"
         );
 
-        let opted_in = execute_model_query_from_json(
-            &store,
+        let unadmitted = execute_model_query_from_json(
+            &store.with_unadmitted(),
             "Recipe",
             &ModelQueryInput {
                 limit,
-                include_unverified: Some(true),
                 ..Default::default()
             },
             PV_SHAPE_JSON,
@@ -161,16 +159,15 @@ async fn proof_valid_a_forged_later_value_does_not_hydrate_by_default() {
         .await
         .unwrap();
         assert_eq!(
-            opted_in.instances[0]["name"],
+            unadmitted.instances[0]["name"],
             json!("forged"),
-            "limit {limit:?}: the opt-in returns the unverified link"
+            "limit {limit:?}: the unadmitted handle reads the unverified link"
         );
     }
 }
 
-/// #1113 on the other hydration paths: `include` sub-queries inherit the
-/// caller's opt-in (an explicit `false` in the sub-query still wins), and a
-/// reverse relation (`belongsToMany`) is read under the same rule.
+/// The other hydration paths: `include` sub-queries and a reverse relation
+/// (`belongsToMany`) read the dataset of the query.
 #[tokio::test]
 async fn proof_valid_applies_to_includes_and_reverse_relations() {
     let store = SparqlStore::new(None).unwrap();
@@ -192,23 +189,18 @@ async fn proof_valid_applies_to_includes_and_reverse_relations() {
         "Comment",
         parse_shape_from_json(PV_COMMENT_SHAPE_JSON, "Comment").unwrap(),
     );
-    let run = |top: Option<bool>, sub: Option<bool>| {
+    let run = |dataset: SparqlStore| {
         let query = ModelQueryInput {
-            include_unverified: top,
             include: Some(HashMap::from([(
                 "comments".to_string(),
-                super::types::IncludeValue::SubQuery(Box::new(ModelQueryInput {
-                    include_unverified: sub,
-                    ..Default::default()
-                })),
+                super::types::IncludeValue::SubQuery(Box::default()),
             )])),
             ..Default::default()
         };
-        let store = &store;
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            super::query::execute_model_query(store, shape.as_ref(), &query, resolver)
+            super::query::execute_model_query(&dataset, shape.as_ref(), &query, resolver)
                 .await
                 .unwrap()
                 .instances[0]
@@ -216,64 +208,52 @@ async fn proof_valid_applies_to_includes_and_reverse_relations() {
         }
     };
 
-    let default = run(None, None).await;
+    let default = run(store.clone()).await;
     assert_eq!(default["comments"][0]["body"], json!("real"), "{default}");
     assert_eq!(default["markedBy"], json!(["pv://m/good"]), "{default}");
 
-    let opted_in = run(Some(true), None).await;
+    let unadmitted = run(store.with_unadmitted()).await;
     assert_eq!(
-        opted_in["comments"][0]["body"],
+        unadmitted["comments"][0]["body"],
         json!("forged"),
-        "inherited: {opted_in}"
+        "the include reads the same handle: {unadmitted}"
     );
-    let mut marks: Vec<String> = serde_json::from_value(opted_in["markedBy"].clone()).unwrap();
+    let mut marks: Vec<String> = serde_json::from_value(unadmitted["markedBy"].clone()).unwrap();
     marks.sort();
     assert_eq!(marks, vec!["pv://m/bad", "pv://m/good"]);
-
-    let overridden = run(Some(true), Some(false)).await;
-    assert_eq!(
-        overridden["comments"][0]["body"],
-        json!("real"),
-        "an explicit `false` on the sub-query wins: {overridden}"
-    );
 }
 
-/// #1113 on `__links` (#1117): the per-link rows get the same default. A
-/// consumer reading members or tombstones through `links` sees only links
-/// that verified, unless it opts in and checks `proof` itself.
+/// The `__links` rows read the same dataset: a consumer reading members or
+/// tombstones through `links` sees only links that verified.
 #[tokio::test]
 async fn proof_valid_applies_to_links_rows() {
     let store = SparqlStore::new(None).unwrap();
     pv_seed(&store);
-    let targets = |include_unverified: Option<bool>| {
-        let store = &store;
-        async move {
-            let result = execute_model_query_from_json(
-                store,
-                "Recipe",
-                &ModelQueryInput {
-                    links: Some(vec!["name".to_string()]),
-                    include_unverified,
-                    ..Default::default()
-                },
-                PV_SHAPE_JSON,
-            )
-            .await
-            .unwrap();
-            result.instances[0]["__links"]["name"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["data"]["target"].as_str().unwrap().to_string())
-                .collect::<Vec<_>>()
-        }
+    let targets = |dataset: SparqlStore| async move {
+        let result = execute_model_query_from_json(
+            &dataset,
+            "Recipe",
+            &ModelQueryInput {
+                links: Some(vec!["name".to_string()]),
+                ..Default::default()
+            },
+            PV_SHAPE_JSON,
+        )
+        .await
+        .unwrap();
+        result.instances[0]["__links"]["name"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["data"]["target"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
     };
 
-    assert_eq!(targets(None).await, vec!["literal:string:real"]);
+    assert_eq!(targets(store.clone()).await, vec!["literal:string:real"]);
     assert_eq!(
-        targets(Some(true)).await,
+        targets(store.with_unadmitted()).await,
         vec!["literal:string:real", "literal:string:forged"],
-        "the opt-in returns the unverified row, oldest first"
+        "the unadmitted handle returns the unverified row, oldest first"
     );
 }
 
@@ -381,8 +361,8 @@ async fn pv_page(
 /// unpaginated row count, and a `$` count shown on the page with the one it
 /// was sorted by.
 ///
-/// Each order key is also run with `include_unverified`, which must see the
-/// reordering, so the comparison cannot pass because the unverified links
+/// Each order key is also run on the handle that reads the unadmitted links,
+/// which must see the reordering, so the comparison cannot pass because the unverified links
 /// never mattered.
 #[tokio::test]
 async fn proof_valid_unverified_links_do_not_reorder_a_page() {
@@ -412,12 +392,10 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
     )]);
     let query = |order: Option<(&str, OrderDirection)>,
                  limit: Option<usize>,
-                 offset: Option<usize>,
-                 include_unverified: Option<bool>| ModelQueryInput {
+                 offset: Option<usize>| ModelQueryInput {
         order: order.map(|(k, d)| vec![(k.to_string(), d)]),
         limit,
         offset,
-        include_unverified,
         count: Some(true),
         projections: Some(projections.clone()),
         ..Default::default()
@@ -438,15 +416,14 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
         Some(("$n", OrderDirection::DESC)),
         Some(("comments.body", OrderDirection::ASC)),
     ] {
-        let expected_first =
-            pv_page(&clean, &shape, &resolver, query(order, Some(2), None, None)).await;
+        let expected_first = pv_page(&clean, &shape, &resolver, query(order, Some(2), None)).await;
         assert_eq!(
             ids(&expected_first),
             vec!["pv://r/a", "pv://r/b"],
             "order {order:?}: fixture"
         );
 
-        let first = pv_page(&dirty, &shape, &resolver, query(order, Some(2), None, None)).await;
+        let first = pv_page(&dirty, &shape, &resolver, query(order, Some(2), None)).await;
         assert_eq!(
             ids(&first),
             ids(&expected_first),
@@ -457,13 +434,7 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
             counts(&expected_first),
             "order {order:?}: `$n` on page 1"
         );
-        let second = pv_page(
-            &dirty,
-            &shape,
-            &resolver,
-            query(order, Some(2), Some(2), None),
-        )
-        .await;
+        let second = pv_page(&dirty, &shape, &resolver, query(order, Some(2), Some(2))).await;
         assert_eq!(
             ids(&second),
             vec!["pv://r/c"],
@@ -475,7 +446,7 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
             "order {order:?}: `$n` on page 2 counts unverified links"
         );
 
-        let all = pv_page(&dirty, &shape, &resolver, query(order, None, None, None)).await;
+        let all = pv_page(&dirty, &shape, &resolver, query(order, None, None)).await;
         assert_eq!(all.instances.len(), 3, "order {order:?}");
         assert_eq!(
             first.total_count.unwrap(),
@@ -483,17 +454,17 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
             "order {order:?}: totalCount disagrees with the rows"
         );
 
-        let opted_in = pv_page(
-            &dirty,
+        let unadmitted = pv_page(
+            &dirty.with_unadmitted(),
             &shape,
             &resolver,
-            query(order, Some(2), None, Some(true)),
+            query(order, Some(2), None),
         )
         .await;
         assert_eq!(
-            ids(&opted_in)[0],
+            ids(&unadmitted)[0],
             "pv://r/c",
-            "order {order:?}: the opt-in sees the unverified links"
+            "order {order:?}: the unadmitted handle sees the unverified links"
         );
     }
 }
@@ -505,9 +476,8 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
 /// executor adding the verdict to the relation's own triple, a forged link
 /// makes a genuine, conforming comment a target of the typed relation.
 ///
-/// A hand-written getter is the model author's SPARQL, run as written: it
-/// reads unverified links unless it joins `proofValid` itself, as the docs
-/// show. Both directions are pinned here.
+/// A hand-written getter is the model author's SPARQL, run as written on the
+/// dataset of the query, which holds no unadmitted link. Both are pinned here.
 #[tokio::test]
 async fn proof_valid_applies_to_getter_backed_relations() {
     let store = SparqlStore::new(None).unwrap();
@@ -551,18 +521,16 @@ async fn proof_valid_applies_to_getter_backed_relations() {
         })
         .to_string()
     };
-    let comments = |shape_json: String, include_unverified: Option<bool>| {
-        let store = &store;
+    let comments = |shape_json: String, dataset: SparqlStore| {
         async move {
             let mut out = Vec::new();
             // `limit` switches to the two-phase plan.
             for limit in [None, Some(10)] {
                 let result = execute_model_query_from_json(
-                    store,
+                    &dataset,
                     "Recipe",
                     &ModelQueryInput {
                         limit,
-                        include_unverified,
                         ..Default::default()
                     },
                     &shape_json,
@@ -588,14 +556,14 @@ async fn proof_valid_applies_to_getter_backed_relations() {
         "SELECT ?target WHERE { <Base> <pv://comment> ?target . ?target <ad4m://type> <pv://Comment> . }",
     );
     assert_eq!(
-        comments(generated.clone(), None).await,
+        comments(generated.clone(), store.clone()).await,
         vec!["pv://c/real"],
         "a forged link must not add a target to a typed relation"
     );
     assert_eq!(
-        comments(generated, Some(true)).await,
+        comments(generated, store.with_unadmitted()).await,
         vec!["pv://c/forged", "pv://c/real"],
-        "the opt-in returns the unverified target"
+        "the unadmitted handle returns the unverified target"
     );
 
     // Hand-written: does not open with the relation's own triple, so it runs
@@ -606,9 +574,9 @@ async fn proof_valid_applies_to_getter_backed_relations() {
         ))
     };
     assert_eq!(
-        comments(hand_written(""), None).await,
-        vec!["pv://c/forged", "pv://c/real"],
-        "the executor does not rewrite a hand-written getter"
+        comments(hand_written(""), store.clone()).await,
+        vec!["pv://c/real"],
+        "a hand-written getter reads the dataset too: the unadmitted link is not in it"
     );
     assert_eq!(
         comments(
@@ -616,7 +584,7 @@ async fn proof_valid_applies_to_getter_backed_relations() {
                 "?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <Base> <pv://comment> ?target )>> ; \
                  <ad4m://ontology/proofValid> true . "
             ),
-            None
+            store.clone()
         )
         .await,
         vec!["pv://c/real"],
@@ -683,19 +651,17 @@ async fn proof_valid_a_forged_value_does_not_pass_a_relation_where() {
         }
     })
     .to_string();
-    let comments = |include_unverified: Option<bool>| {
-        let store = &store;
+    let comments = |dataset: SparqlStore| {
         let shape_json = &shape_json;
         async move {
             let mut out = Vec::new();
             // `limit` switches to the two-phase plan.
             for limit in [None, Some(10)] {
                 let result = execute_model_query_from_json(
-                    store,
+                    &dataset,
                     "Recipe",
                     &ModelQueryInput {
                         limit,
-                        include_unverified,
                         ..Default::default()
                     },
                     shape_json,
@@ -717,14 +683,14 @@ async fn proof_valid_a_forged_value_does_not_pass_a_relation_where() {
     };
 
     assert_eq!(
-        comments(None).await,
+        comments(store.clone()).await,
         vec!["pv://c/signed"],
         "a forged `status` must not pass the relation's `where`"
     );
     assert_eq!(
-        comments(Some(true)).await,
+        comments(store.with_unadmitted()).await,
         vec!["pv://c/forged", "pv://c/signed"],
-        "the opt-in reads the unverified `status`"
+        "the unadmitted handle reads the unverified `status`"
     );
 }
 
@@ -732,15 +698,15 @@ async fn proof_valid_a_forged_value_does_not_pass_a_relation_where() {
 /// `sparql_store.get_all_links(&crate::perspectives::sparql_store::EvalStop::none(),)` output to the link language, and every
 /// joiner ingests those copies with `add_link`. This signs one property link
 /// per `(name, target)` on store A, copies A's read-back links into store B
-/// the same way, and reads A with the default and B with `include_unverified`.
-/// Returns the cases that do not hydrate on B, that is, with the default,
-/// whose read-back copy no longer verifies. `pre_1141` strips A's
+/// the same way, and reads A with a plain handle and B with one that is
+/// `unadmitted` when asked. Returns the cases that do not hydrate on B, that
+/// is, on a plain handle, those whose read-back copy no longer verifies. `pre_1141` strips A's
 /// `wireTarget` annotations before the copy, as in a store written before
 /// #1141.
 async fn pv_withheld_after_read_back_with(
     cases: &[(&str, &str)],
     pre_1141: bool,
-    include_unverified: Option<bool>,
+    unadmitted: bool,
 ) -> Vec<String> {
     let mut properties = serde_json::Map::new();
     properties.insert(
@@ -778,15 +744,9 @@ async fn pv_withheld_after_read_back_with(
     }
 
     let mut withheld = Vec::new();
+    let b = if unadmitted { b.with_unadmitted() } else { b };
     for (store, label) in [(&a, "a"), (&b, "b")] {
-        let input = ModelQueryInput {
-            include_unverified: if label == "b" {
-                include_unverified
-            } else {
-                None
-            },
-            ..Default::default()
-        };
+        let input = ModelQueryInput::default();
         let result = execute_model_query_from_json(store, "Recipe", &input, &shape_json)
             .await
             .unwrap();
@@ -810,7 +770,7 @@ async fn pv_withheld_after_read_back_with(
 }
 
 async fn pv_withheld_after_read_back(cases: &[(&str, &str)]) -> Vec<String> {
-    pv_withheld_after_read_back_with(cases, false, None).await
+    pv_withheld_after_read_back_with(cases, false, false).await
 }
 
 /// The forms the SDK writes (`Literal.from(v).toUrl()`, which uses
@@ -858,8 +818,8 @@ async fn proof_valid_an_unencoded_literal_still_verifies_after_a_read_back() {
 /// The case #1141 cannot fix: a store written before it kept no signed bytes,
 /// so a non-canonical literal it already holds reads back canonical. The
 /// signing node still returns it (its stored verdict is `"true"`), but the
-/// published copy does not verify, so a joiner withholds it by default and
-/// returns it with `include_unverified`. An SDK-encoded literal from the same
+/// published copy does not verify, so a joiner does not admit it and only an
+/// unadmitted handle returns it. An SDK-encoded literal from the same
 /// old store is not affected. Pinned for the CHANGELOG and docs note.
 #[tokio::test]
 async fn proof_valid_a_pre_1141_non_canonical_literal_is_withheld_after_a_read_back() {
@@ -871,7 +831,7 @@ async fn proof_valid_a_pre_1141_non_canonical_literal_is_withheld_after_a_read_b
         ("sdkString", "literal:string:Write%20the%20guide"),
     ];
     assert_eq!(
-        pv_withheld_after_read_back_with(&cases, true, None).await,
+        pv_withheld_after_read_back_with(&cases, true, false).await,
         vec![
             "unencoded (literal:string:Write the guide)".to_string(),
             r#"unencodedJson (literal:json:{"a":1})"#.to_string(),
@@ -880,55 +840,8 @@ async fn proof_valid_a_pre_1141_non_canonical_literal_is_withheld_after_a_read_b
         "the default withholds only the non-canonical pre-#1141 literals"
     );
     assert_eq!(
-        pv_withheld_after_read_back_with(&cases, true, Some(true)).await,
+        pv_withheld_after_read_back_with(&cases, true, true).await,
         Vec::<String>::new(),
-        "`include_unverified` returns them"
+        "the unadmitted handle returns them"
     );
-}
-
-/// #1113 when a link's reifier carries no `proofValid` quad at all. The filter
-/// is `EXISTS "true"`, so a missing verdict reads as not verified, like a
-/// `"false"` one. `insert_link_triples` always writes the quad today; this pins
-/// the default in case a refactor makes the verdict `OPTIONAL` or turns the cut
-/// into `NOT EXISTS "false"`, which would keep every other test green.
-#[tokio::test]
-async fn proof_valid_a_link_with_no_verdict_does_not_hydrate_by_default() {
-    let store = SparqlStore::new(None).unwrap();
-    let signer = TestSigner::generate();
-    let r = "pv://r/1";
-    store
-        .add_link(&pv_signed(&signer, r, "ad4m://type", "pv://Recipe", 0))
-        .unwrap();
-    let name = pv_signed(&signer, r, "pv://name", "literal:string:real", 1);
-    store.add_link(&name).unwrap();
-    store.remove_proof_valid_annotation(&name).unwrap();
-
-    let name_of = |include_unverified: Option<bool>| {
-        let store = &store;
-        async move {
-            let mut out = Vec::new();
-            // `limit` switches to the two-phase plan.
-            for limit in [None, Some(10)] {
-                let result = execute_model_query_from_json(
-                    store,
-                    "Recipe",
-                    &ModelQueryInput {
-                        limit,
-                        include_unverified,
-                        ..Default::default()
-                    },
-                    PV_SHAPE_JSON,
-                )
-                .await
-                .unwrap();
-                assert_eq!(result.instances.len(), 1);
-                out.push(result.instances[0].get("name").cloned());
-            }
-            assert_eq!(out[0], out[1], "both plans agree");
-            out.remove(0).filter(|v| !v.is_null())
-        }
-    };
-
-    assert_eq!(name_of(None).await, None, "no verdict reads as unverified");
-    assert_eq!(name_of(Some(true)).await, Some(json!("real")));
 }

@@ -21,9 +21,11 @@
 5. Drop no-op updates; apply all writes in one batch with overlays (`apply_with_overlay`). Each `Raw` entry of `mintScopes` adds a `parent --predicate--> base` link for every base the pass creates, in that same batch.
 6. Run flow spawn and the flow evaluator ([Flow spawn and transition guards](../flows/spawn-and-guards.md)).
 
+Interpretation reads and writes shared links only, so no [local link](../../links/local-and-shared.md) in the perspective reaches the LLM. It refuses a requested class that declares a property or collection `local`, in step 1, with an error naming the class and the property (`require_shared_property`). A call without `classes` requests every class of the perspective that declares nothing `local`: the others are left out and logged at debug level (`interpretation_shapes`). An [auto-processor](auto-processor.md) always names its classes.
+
 The RPC answers after all six steps: its handler awaits `run_interpretation_observed`, which runs `apply_ops_and_run_flow_passes`, and returns only the written base URIs.
 
-`perspective.runInterpretationWithHarness` replaces step 3 with a tool-calling loop (`ai_service::harness`) in which the LLM reads the graph through the MCP tools. Both paths share steps 4–6.
+`perspective.runInterpretationWithHarness` replaces step 3 with a tool-calling loop (`ai_service::harness`) in which the LLM reads the graph through the MCP tools, which read shared links only here. Both paths share steps 4–6.
 
 </details>
 
@@ -31,6 +33,7 @@ The RPC answers after all six steps: its handler awaits `run_interpretation_obse
 
 - [perspectives/interpretation/](../../../../rust-executor/src/perspectives/interpretation): [mod.rs](../../../../rust-executor/src/perspectives/interpretation/mod.rs) (data flow), [run.rs](../../../../rust-executor/src/perspectives/interpretation/run.rs) (`run_interpretation`, `apply_ops_and_run_flow_passes`), [prompt.rs](../../../../rust-executor/src/perspectives/interpretation/prompt.rs), [parse.rs](../../../../rust-executor/src/perspectives/interpretation/parse.rs), [dedup.rs](../../../../rust-executor/src/perspectives/interpretation/dedup.rs), [graph/](../../../../rust-executor/src/perspectives/interpretation/graph), [types.rs](../../../../rust-executor/src/perspectives/interpretation/types.rs).
 - [api/types.rs](../../../../rust-executor/src/api/types.rs): `RunInterpretationRequest`.
+- [api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): the RPC handlers and their class selection (`interpretation_shapes`).
 - [ai_service/harness/](../../../../rust-executor/src/ai_service/harness): the tool-calling loop.
 - Built-in classes: [hardwired_sdna/interpretation_run.json](../../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_run.json), [interpretation_overlay.json](../../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_overlay.json).
 - SDK: [core/src/perspectives/InterpretationModels.ts](../../../../core/src/perspectives/InterpretationModels.ts).

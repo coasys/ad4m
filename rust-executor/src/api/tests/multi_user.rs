@@ -23,6 +23,8 @@ pub(crate) struct User {
     pub email: String,
     pub did: String,
     pub session: Session,
+    /// The user token that opened `session`.
+    pub token: String,
 }
 
 /// An executor with multi-user mode on, until dropped.
@@ -82,6 +84,7 @@ impl Executor {
             email,
             did,
             session,
+            token,
         }
     }
 

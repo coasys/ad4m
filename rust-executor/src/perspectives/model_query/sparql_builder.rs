@@ -13,17 +13,17 @@
 //! [`build_count_sparql`] (lightweight `COUNT`).  Both delegate to
 //! [`build_query_patterns`] for the shared conformance + where logic.
 //!
-//! Every link either kind of pattern matches passes the query's [`LinkGuard`]
-//! (`linkStatus`, `includeUnverified`), the same links hydration reads. So a
-//! link that is withheld from an instance's values cannot select it, count it,
-//! order it or exclude it either (#1120).
+//! The patterns carry no condition on a link's status or verdict. The query
+//! runs against the dataset of the caller, narrowed by its `linkStatus`
+//! ([`crate::perspectives::SparqlStore::for_query`]), so a link that dataset
+//! does not hold (one that is not admitted among them) cannot hydrate, select,
+//! count, order or exclude an instance.
 
 use serde_json::Value;
 
-use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
-use crate::perspectives::sparql_store::{status_str, timestamp_literal};
+use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
+use crate::perspectives::sparql_store::{timestamp_literal, LOCAL_LINKS_GRAPH};
 use crate::perspectives::subject_classes_of::membership_triples;
-use crate::types::LinkStatus;
 use std::collections::BTreeMap;
 
 use super::containment::{contains_patterns, has_child_only};
@@ -106,11 +106,9 @@ fn typed_number_literal(n: f64) -> Option<String> {
 /// times against a limit. Aggregating is therefore not an optimisation — it is
 /// what makes a row mean an instance.
 ///
-/// Only links the query's [`LinkGuard`] admits are probed (#1113, #1120), so
-/// an unverified or other-status earlier link cannot move an instance up the
-/// page. The probe joins one reifier per link, so the checks sit on that same
-/// reifier. The probe is a required pattern, so its predicate is one that every
-/// member carries.
+/// Only links the query's dataset holds are probed, so an unadmitted or
+/// other-store earlier link cannot move an instance up the page. The probe is a
+/// required pattern, so its predicate is one that every member carries.
 ///
 /// Every branch binds the plain triple before its reifier, and the caller puts
 /// the probe first in the id phase's `WHERE`. Oxigraph's join planner
@@ -125,19 +123,10 @@ fn typed_number_literal(n: f64) -> Option<String> {
 /// its reifier in one transaction and removes the triple only with its last
 /// reifier (`SparqlStore::write_link_quads_proof`,
 /// `SparqlStore::remove_link_quads`), so the triple is present exactly when
-/// some reifier of it is. The guard still filters on the reifier.
-pub(super) fn build_timestamp_probe(shape: &ModelShape, guard: LinkGuard) -> String {
+/// some reifier of it is in the same graph.
+pub(super) fn build_timestamp_probe(shape: &ModelShape) -> String {
     let rdf_reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     let ont_ts = "ad4m://ontology/timestamp";
-    // The probe is a required pattern, so it must not drop a member: membership counts
-    // `Shared` and `Local` evidence unless the read asks for `Shared` ([`class_member`]),
-    // so a `Local` read probes both.
-    let guard = LinkGuard {
-        status: guard.status.filter(|status| **status == LinkStatus::Shared),
-        ..guard
-    };
-    let verified = guard.on_reifier("?_r");
-
     if let Some(prop) = shape.properties.iter().find(|p| {
         // `emittable_iri` on the initial: the value is inlined as `<…>`
         // below, so an initial that is not a parseable IRI (e.g. "true")
@@ -152,7 +141,7 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape, guard: LinkGuard) -> Str
     }) {
         let initial = prop.initial_value.as_ref().unwrap();
         return format!(
-            "?source <{0}> <{initial}> . ?_r <{rdf_reifies}> <<( ?source <{0}> <{initial}> )>> . ?_r <{ont_ts}> ?_first_ts_v .{verified}",
+            "?source <{0}> <{initial}> . ?_r <{rdf_reifies}> <<( ?source <{0}> <{initial}> )>> . ?_r <{ont_ts}> ?_first_ts_v .",
             prop.predicate
         );
     }
@@ -164,13 +153,13 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape, guard: LinkGuard) -> Str
     {
         let safe_name = prop.name.replace(|c: char| !c.is_alphanumeric(), "_");
         return format!(
-            "?source <{0}> ?_cf_{safe_name} . ?_r <{rdf_reifies}> <<( ?source <{0}> ?_cf_{safe_name} )>> . ?_r <{ont_ts}> ?_first_ts_v .{verified}",
+            "?source <{0}> ?_cf_{safe_name} . ?_r <{rdf_reifies}> <<( ?source <{0}> ?_cf_{safe_name} )>> . ?_r <{ont_ts}> ?_first_ts_v .",
             prop.predicate
         );
     }
 
     format!(
-        "?source ?_anyP ?_anyT . ?_r <{rdf_reifies}> <<( ?source ?_anyP ?_anyT )>> . ?_r <{ont_ts}> ?_first_ts_v .{verified}"
+        "?source ?_anyP ?_anyT . ?_r <{rdf_reifies}> <<( ?source ?_anyP ?_anyT )>> . ?_r <{ont_ts}> ?_first_ts_v ."
     )
 }
 
@@ -260,7 +249,6 @@ pub(super) fn build_instance_sparql(
     resolver: Option<&dyn ShapeResolver>,
 ) -> InstanceQueryPlan {
     let (conformance, where_extra) = build_query_patterns(shape, query, resolver);
-    let guard = LinkGuard::of(query);
     let selection = selection_of(&conformance, &where_extra);
 
     let needed = instance_link_predicates(shape);
@@ -345,7 +333,7 @@ pub(super) fn build_instance_sparql(
             SortKey::Timestamp => {
                 // The probe goes first: see `build_timestamp_probe` for why the
                 // join planner needs its plain triple ahead of every other pattern.
-                let ts_probe = build_timestamp_probe(shape, guard);
+                let ts_probe = build_timestamp_probe(shape);
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (MIN(?_first_ts_v) AS ?_first_ts) WHERE {{
             {ts_probe}
@@ -366,7 +354,7 @@ pub(super) fn build_instance_sparql(
                 // value parses as a number, and the xsd:dateTime cast the
                 // instant when it parses as a date-time, so numbers sort as
                 // numbers and dates by instant (offsets compared), not as text.
-                let link = order_key_link(guard, "?source", predicate, "?_sort_raw");
+                let link = format!("?source <{predicate}> ?_sort_raw .");
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_nv) AS ?_sort_num) (SAMPLE(?_dv) AS ?_sort_dt) (SAMPLE(?_sv) AS ?_sort_str) WHERE {{
 {selection}
@@ -375,7 +363,7 @@ pub(super) fn build_instance_sparql(
                 )
             }
             SortKey::Projection(predicate) => {
-                let link = order_key_link(guard, "?source", predicate, "?_proj_t");
+                let link = format!("?source <{predicate}> ?_proj_t .");
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (COUNT(DISTINCT ?_proj_t) AS ?_proj_sort) WHERE {{
 {selection}
@@ -387,8 +375,8 @@ pub(super) fn build_instance_sparql(
                 rel_pred,
                 prop_pred,
             } => {
-                let rel_link = order_key_link(guard, "?source", rel_pred, "?_rp_rel");
-                let prop_link = order_key_link(guard, "?_rp_rel", prop_pred, "?_rp_raw");
+                let rel_link = format!("?source <{rel_pred}> ?_rp_rel .");
+                let prop_link = format!("?_rp_rel <{prop_pred}> ?_rp_raw .");
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_rp_num_v) AS ?_rp_num) (SAMPLE(?_rp_dt_v) AS ?_rp_dt) (SAMPLE(?_rp_str_v) AS ?_rp_str) WHERE {{
 {selection}
@@ -410,7 +398,7 @@ pub(super) fn build_instance_sparql(
                 predicate_filter,
             },
             None => {
-                let links = hydrated_links(shape, query, &predicate_filter);
+                let links = hydrated_links(shape, &predicate_filter);
                 InstanceQueryPlan::Single(format!(
                     r#"SELECT DISTINCT ?source ?predicate ?target ?author ?timestamp WHERE {{
 {where_extra}
@@ -475,7 +463,7 @@ pub(super) fn created_at_query(
         None => format!("{conformance}\n{where_extra}"),
     };
     let predicate_filter = super::utils::predicate_in_filter(&instance_link_predicates(shape));
-    let links = hydrated_links(shape, query, &predicate_filter);
+    let links = hydrated_links(shape, &predicate_filter);
     format!(
         r#"SELECT DISTINCT ?source (MIN(?timestamp) AS ?_first_ts) WHERE {{
 {selecting}
@@ -488,299 +476,37 @@ pub(super) fn created_at_query(
 /// shape's predicates (`predicate_filter`), under the read's link status,
 /// proof and `local` filters. [`created_at_query`] takes its `MIN` over the
 /// same links, so it is the `timestamp` / `createdAt` the hydrated row carries.
-fn hydrated_links(shape: &ModelShape, query: &ModelQueryInput, predicate_filter: &str) -> String {
-    let local_status = local_status_filter(shape);
-    let link_status = link_status_filter(query.link_status.as_ref());
-    let proof_valid = proof_valid_filter(query.include_unverified);
-    format!(
-        r#"{predicate_filter}    ?source ?predicate ?target .
+pub(super) fn hydrated_links(shape: &ModelShape, predicate_filter: &str) -> String {
+    let link = |graph: Option<&str>| {
+        let patterns = r#"?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
-    FILTER(isIRI(?source) && isIRI(?predicate))
     ?_reifier <ad4m://ontology/author> ?author .
-    ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}{local_status}"#
+    ?_reifier <ad4m://ontology/timestamp> ?timestamp ."#;
+        match graph {
+            None => patterns.to_string(),
+            Some(graph) => format!("GRAPH <{graph}> {{ {patterns} }}"),
+        }
+    };
+    let local = local_predicates(shape);
+    if local.is_empty() {
+        return format!(
+            "{predicate_filter}    {}\n    FILTER(isIRI(?source) && isIRI(?predicate))\n",
+            link(None)
+        );
+    }
+    let local = local.join(", ");
+    format!(
+        "{predicate_filter}    {{ {} FILTER(!(?predicate IN ({local}))) }}\n    UNION {{ {} FILTER(?predicate IN ({local})) }}\n    FILTER(isIRI(?source) && isIRI(?predicate))\n",
+        link(None),
+        link(Some(LOCAL_LINKS_GRAPH))
     )
 }
 
-/// The link an order key reads, `subject <predicate> object`, as the pattern
-/// inside its `OPTIONAL`: only a link the guard admits supplies the key.
-///
-/// The guarded form is a sub-`SELECT`. Oxigraph evaluates an `OPTIONAL` over a
-/// reifier join, or over `FILTER EXISTS`, row by row with a scan, which made a
-/// page ordered by a property take seconds on a few thousand instances
-/// (`test_perf_guarded_selection_paginated_query`); the sub-`SELECT` is
-/// evaluated once. Plain triple when the guard is open.
-fn order_key_link(guard: LinkGuard, subject: &str, predicate: &str, object: &str) -> String {
-    let triple = format!("{subject} <{predicate}> {object} .");
-    let join = guard.join("?_skr", subject, &format!("<{predicate}>"), object);
-    if join.is_empty() {
-        triple
-    } else {
-        format!("{{ SELECT {subject} {object} WHERE {{ {triple}{join} }} }}")
-    }
-}
-
-/// SPARQL fragment restricting the rows that hydrate an instance to links of
-/// one [`LinkStatus`], for every predicate: the `linkStatus` query option
-/// (#1046 §7, #1116).
-///
-/// Each row of the instance query is one link joined through its own reifier,
-/// so requiring `?_reifier <ad4m://ontology/status> "Shared"` keeps exactly the
-/// Shared links. The pattern is required, not `OPTIONAL`: a link with no status
-/// annotation is dropped, the same fail-closed rule as [`local_status_filter`].
-/// So a link written by a binary that stored no status is invisible under
-/// either value, and an old store can answer "no Shared links" without
-/// anything being wrong. Only callers that opt in are affected.
-/// The two compose. Under `Shared` a `local: true` property hydrates nothing,
-/// because its links are Local by declaration. That is the answer to "this
-/// instance as it exists in Shared links".
-///
-/// It sits next to [`proof_valid_filter`] on the same `?_reifier`, so the two
-/// combine per link: a row is kept when its link has the status **and**
-/// verified (or the query set `include_unverified`). A Local link that did not
-/// verify is withheld under `Some(Local)` unless `include_unverified` is set.
-///
-/// Scope: this filters the rows that hydrate an instance, in both query plans,
-/// including the include and `$` projection sub-queries that hydrate related
-/// instances, and the `__links` rows. Everything that matches a bare triple
-/// instead, which is what *selects* instances (conformance, `where`, `COUNT`,
-/// the two-phase plan's order keys, scopes, projections) and the reverse
-/// relations, applies the same status through [`LinkGuard`].
-///
-/// Empty when no status is requested.
-pub(super) fn link_status_filter(status: Option<&LinkStatus>) -> String {
-    match status {
-        None => String::new(),
-        Some(s) => format!("   {}\n", status_is("?_reifier", s)),
-    }
-}
-
-/// SPARQL fragment withholding rows whose link signature did not verify — the
-/// `model_query` default (#1046 §2, #1113).
-///
-/// Each row of the instance query is one link, joined through its own reifier,
-/// and since #1064 the reifier's `proofValid` is computed from the signature on
-/// every insert rather than taken from the caller. So requiring it to be
-/// `"true"` drops exactly the links whose signature does not verify, and a link
-/// with no verdict at all is dropped with them: the triple pattern is required,
-/// not `OPTIONAL`, so absence fails closed. That is the same rule the flow
-/// engine applies by hand (`proof.valid == Some(true)`), and the reason it
-/// matters for hydration in particular is last-write-wins — without it, a later
-/// forged link on a scalar property *becomes* the property's value.
-///
-/// Why the join is sound: the reifier IRI is keyed on author, source,
-/// predicate, normalized target and timestamp (`make_reifier_iri` in
-/// `sparql_store.rs`), not on the triple alone. Two links asserting the same
-/// triple under different authors or timestamps get different reifiers, each
-/// with one `author`, one `timestamp` and one `proofValid`. So putting this
-/// pattern next to the `author`/`timestamp` reads is not a cross product, and a
-/// forged link cannot borrow a genuine sibling's verdict. A reifier holds two
-/// verdicts only when the same link expression is ingested twice, and then
-/// every projected column is identical. That is also why the cut is "a `true`
-/// exists" rather than "no `false` exists": the latter would let a
-/// re-ingestion of a genuine link suppress it.
-///
-/// Scope: this filters the rows that hydrate an instance, in both query plans,
-/// and the `__links` rows (`links.rs`). The reads that match a bare triple,
-/// which exists as soon as any link asserts it, get the same verdict through
-/// [`LinkGuard`]: conformance, pushed `where` (on the author's reifier when an
-/// `author` scopes the link), `COUNT` / `totalCount`, the order keys of the
-/// two-phase plan's pagination subquery ([`build_timestamp_probe`] on its own
-/// reifier), scopes, `$` projections and the reverse relations. A transitive
-/// scope or projection is walked one guarded step at a time
-/// (`query::guarded_reach`). A typed relation's generated getter gets it in
-/// `getters::verify_relation_getter`; a hand-written getter runs as written.
-///
-/// Empty when the query opts in with `includeUnverified`.
-pub(super) fn proof_valid_filter(include_unverified: Option<bool>) -> String {
-    if include_unverified.unwrap_or(false) {
-        String::new()
-    } else {
-        format!("   {}\n", proof_is_valid("?_reifier"))
-    }
-}
-
-/// One annotation of a link's reifier, required to hold `term`: the reifier's
-/// `<ad4m://ontology/{name}>` read into a variable and compared in a `FILTER`.
-///
-/// Not the constant pattern `?r <…/proofValid> true`. Oxigraph plans joins by
-/// how many terms each pattern binds and has no statistics, so a pattern with
-/// two constants looks as cheap to start from as the query's own ids. It then
-/// begins at every verified reifier in the store — every link anyone ever
-/// wrote — and joins the ids last. On a space with 1,531 tasks that took a
-/// kind's fetch from 191 ms to about 820 ms, and the plan it falls into depends
-/// on which other patterns share the query. With the value in a variable the
-/// pattern binds only the reifier, so it is joined after the reifier is known.
-/// Same rows: the reifier has one value per annotation, and the filter keeps
-/// exactly the rows the constant matched.
-///
-/// The variable is `?_ann_` and the annotation's name and the reifier's, so two guarded
-/// reifiers in one query never share it, and no other generated variable (`?_r{prop}`,
-/// `?_rcf{prop}`, ...) can be it: a required property called `name_proofValid` has the
-/// reifier `?_rname_proofValid`.
-pub(super) fn annotation_is(reifier: &str, name: &str, term: &str) -> String {
-    let var = format!("?_ann_{name}_{}", reifier.trim_start_matches('?'));
-    format!(" {reifier} <ad4m://ontology/{name}> {var} . FILTER({var} = {term})")
-}
-
-/// [`annotation_is`] for the link status, a string literal.
-pub(super) fn status_is(reifier: &str, status: &LinkStatus) -> String {
-    annotation_is(reifier, "status", &format!("\"{}\"", status_str(status)))
-}
-
-/// [`annotation_is`] for a verified link: `proofValid` is an `xsd:boolean`.
-pub(super) fn proof_is_valid(reifier: &str) -> String {
-    annotation_is(reifier, "proofValid", "true")
-}
-
-/// Which links a read may use: the query's `linkStatus` (#1116) and
-/// `includeUnverified` (#1113), as one value.
-///
-/// Every read that matches a link goes through this, whether it hydrates an
-/// instance or decides which instances match (#1120). The checks always sit on
-/// **one** reifier variable: a link passes when *it* has the status and *it*
-/// verified. Two clauses over two reifier variables would mean "a Shared link
-/// exists and a verified link exists", which a verified Local link and a forged
-/// Shared one on the same triple satisfy between them.
-///
-/// The default (`LinkGuard::default()`) is no status restriction and verified
-/// links only. A missing annotation fails closed: both checks are required
-/// triples, so a link with no status or no verdict does not pass.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct LinkGuard<'a> {
-    pub(super) status: Option<&'a LinkStatus>,
-    pub(super) include_unverified: Option<bool>,
-}
-
-impl<'a> LinkGuard<'a> {
-    /// The guard a query asks for.
-    pub(super) fn of(query: &'a ModelQueryInput) -> Self {
-        LinkGuard {
-            status: query.link_status.as_ref(),
-            include_unverified: query.include_unverified,
-        }
-    }
-
-    /// No restriction at all: any status, unverified links included. The
-    /// emitted SPARQL is then what it was before the guard existed.
-    #[cfg(test)]
-    pub(super) const ANY: LinkGuard<'static> = LinkGuard {
-        status: None,
-        include_unverified: Some(true),
-    };
-
-    /// Whether this guard lets every link through, so nothing is emitted.
-    pub(super) fn is_open(&self) -> bool {
-        self.status.is_none() && self.include_unverified.unwrap_or(false)
-    }
-
-    /// The checks as triple patterns on `reifier`, a variable the caller has
-    /// already joined to the link through `rdf:reifies`. Empty when open.
-    pub(super) fn on_reifier(&self, reifier: &str) -> String {
-        let mut out = String::new();
-        if let Some(s) = self.status {
-            out.push_str(&status_is(reifier, s));
-        }
-        if !self.include_unverified.unwrap_or(false) {
-            out.push_str(&proof_is_valid(reifier));
-        }
-        out
-    }
-
-    /// Join `reifier` to a link asserting `subject predicate object` and check
-    /// it: what the patterns that *select* instances use. `predicate` is a
-    /// term, `<iri>` or a variable; `reifier` must be a fresh `?_` variable,
-    /// unique in the query. Empty when open.
-    ///
-    /// A join rather than [`Self::exists`]: Oxigraph evaluates a `FILTER
-    /// EXISTS` over a triple term by scanning, which made a guarded page two
-    /// orders of magnitude slower (`test_perf_guarded_selection_paginated_query`).
-    /// Two passing links over one triple yield the solution twice, so every
-    /// consumer of these patterns deduplicates: `COUNT(DISTINCT ?source)`, the
-    /// id phase's `GROUP BY ?source`, and the single plan's `SELECT DISTINCT`.
-    pub(crate) fn join(
-        &self,
-        reifier: &str,
-        subject: &str,
-        predicate: &str,
-        object: &str,
-    ) -> String {
-        if self.is_open() {
-            return String::new();
-        }
-        format!(
-            " {reifier} <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
-             <<( {subject} {predicate} {object} )>> .{}",
-            self.on_reifier(reifier)
-        )
-    }
-
-    /// [`join`] wrapped so the guarded triple yields at most one row per
-    /// binding of the triple's variables, however many reifiers pass the
-    /// checks — the `order_key_link` shape (`{ SELECT DISTINCT <vars> WHERE
-    /// { triple join } }`). For the definition reads that must not let a
-    /// second signer of one triple multiply a result row
-    /// (`AbstractIndex::load`, `load_shape`): a join yields one row per
-    /// passing reifier, and rows here are consumed without dedupe.
-    pub(crate) fn join_once(
-        &self,
-        reifier: &str,
-        subject: &str,
-        predicate: &str,
-        object: &str,
-    ) -> String {
-        let triple = format!("{subject} {predicate} {object} .");
-        let join = self.join(reifier, subject, predicate, object);
-        if join.is_empty() {
-            return triple;
-        }
-        format!(
-            "{{ SELECT DISTINCT {} WHERE {{ {triple}{join} }} }}",
-            distinct_vars(subject, predicate, object)
-        )
-    }
-
-    /// For a read that matches the bare triple `subject predicate object`
-    /// rather than joining one reifier per row: kept when at least one link
-    /// asserting the triple passes both checks on the same reifier.
-    /// `FILTER EXISTS` rather than a join, so two passing links over one triple
-    /// do not return the subject twice: the reads that hydrate a relation use
-    /// it. `predicate` is a term: `<iri>` or a variable. Empty when open.
-    ///
-    /// The checks on the reifier sit in an inner `FILTER EXISTS`, where
-    /// `?_pv` is bound. Side by side in one group, Oxigraph joins them to the
-    /// `rdf:reifies` pattern without a key (it does not reorder joins inside
-    /// an expression): a Cartesian product that scanned every reifier passing
-    /// the checks, for every row. On 76k links that was a full scan per
-    /// hydrated relation (`test_perf_exists_guard_binds_the_reifier`).
-    pub(super) fn exists(&self, subject: &str, predicate: &str, object: &str) -> String {
-        if self.is_open() {
-            return String::new();
-        }
-        format!(
-            " FILTER EXISTS {{ ?_pv <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
-             <<( {subject} {predicate} {object} )>> . FILTER EXISTS {{{} }} }}",
-            self.on_reifier("?_pv")
-        )
-    }
-}
-
-/// The `?var`s among `subject`, `predicate` and `object`, each once, for the
-/// `SELECT DISTINCT` of a `join_once` wrapper.
-fn distinct_vars(subject: &str, predicate: &str, object: &str) -> String {
-    let mut vars = Vec::new();
-    for term in [subject, predicate, object] {
-        if term.starts_with('?') && !vars.contains(&term) {
-            vars.push(term);
-        }
-    }
-    vars.join(" ")
-}
-
-/// The [`LinkGuard::join`] for the one read that must admit the verdicts a
-/// *display* read shows rather than the ones that count: `valid`,
-/// `cantCheck`, `flagged` and a link with no verdict annotation at all —
-/// every stored verdict but `invalid:*`, where `proofValid` is not asked.
+/// The join of the one read that must admit the verdicts a *display* read
+/// shows rather than the ones that count: `valid`, `cantCheck`, `flagged` and a
+/// link with no verdict annotation at all — every stored verdict but
+/// `invalid:*`. It reads a dataset that includes the unadmitted links
+/// ([`crate::perspectives::SparqlStore::with_unadmitted`]).
 /// `invalid` stays out: a forged declaration must never act for its victim.
 ///
 /// For `ad4m://local`, where locality fails toward Local: a `true` a peer
@@ -803,51 +529,6 @@ pub(crate) fn shown_link_join(
          <<( {subject} {predicate} {object} )>> . \
          OPTIONAL {{ {reifier} <ad4m://ontology/linkVerdict> {reifier}_lv . }} \
          FILTER(!BOUND({reifier}_lv) || !STRSTARTS(STR({reifier}_lv), \"invalid:\"))"
-    )
-}
-
-/// [`LinkGuard::exists`] for an IRI predicate, with the two options passed
-/// separately: the reverse relations in `relations.rs`, and a typed relation's
-/// generated getter and a relation's `where` (`getters.rs`).
-///
-/// Empty when no status is requested and `include_unverified` is `Some(true)`.
-pub(super) fn verified_link_exists(
-    subject: &str,
-    predicate: &str,
-    object: &str,
-    status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
-) -> String {
-    LinkGuard {
-        status,
-        include_unverified,
-    }
-    .exists(subject, &format!("<{predicate}>"), object)
-}
-
-/// SPARQL fragment restricting `local: true` properties to `LinkStatus::Local` links.
-///
-/// A peer can gossip a Shared link on a predicate the class declared local; without
-/// this filter, hydration surfaces that foreign link as the local value. A Shared
-/// link on a local predicate is foreign or pre-flag legacy data by definition, so it
-/// is dropped rather than read.
-///
-/// A link carrying no status annotation is likewise dropped: `?_status` stays unbound,
-/// the equality yields an error, and the row is excluded. Withholding is the safe
-/// failure for a privacy-adjacent flag — the opposite default would gossip a value the
-/// class declared executor-private.
-///
-/// Returns an empty string when the shape declares no local properties, leaving the
-/// query byte-identical to before.
-pub(super) fn local_status_filter(shape: &ModelShape) -> String {
-    let preds = local_predicates(shape);
-    if preds.is_empty() {
-        return String::new();
-    }
-
-    format!(
-        "    OPTIONAL {{ ?_reifier <ad4m://ontology/status> ?_status . }}\n    FILTER(!(?predicate IN ({})) || ?_status = \"Local\")\n",
-        preds.join(", ")
     )
 }
 
@@ -909,7 +590,7 @@ pub(super) fn all_where_pushable(
 ) -> bool {
     match query.where_clause {
         None => true,
-        Some(ref wc) => compile_where_clause(wc, shape, resolver, LinkGuard::of(query)).complete,
+        Some(ref wc) => compile_where_clause(wc, shape, resolver).complete,
     }
 }
 
@@ -929,7 +610,6 @@ pub(super) fn build_query_patterns(
     resolver: Option<&dyn ShapeResolver>,
 ) -> (String, String) {
     let mut conformance_patterns = Vec::new();
-    let guard = LinkGuard::of(query);
 
     /// A scope the builder cannot express, as patterns that match nothing.
     ///
@@ -973,8 +653,7 @@ pub(super) fn build_query_patterns(
                 if let (Ok(safe_id), Ok(safe_pred)) = (validate_iri(id), validate_iri(predicate)) {
                     let (subj, filter) = parent_subject(safe_id);
                     let pred = format!("<{safe_pred}>");
-                    let guarded = guard.join("?_sr", &subj, &pred, "?source");
-                    conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
+                    conformance_patterns.push(format!("    {subj} {pred} ?source ."));
                     conformance_patterns.extend(filter);
                 } else {
                     log::warn!(
@@ -997,8 +676,7 @@ pub(super) fn build_query_patterns(
                     if let Ok(safe_f) = validate_iri(f) {
                         let (subj, filter) = parent_subject(safe_id);
                         let pred = format!("<{safe_f}>");
-                        let guarded = guard.join("?_sr", &subj, &pred, "?source");
-                        conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
+                        conformance_patterns.push(format!("    {subj} {pred} ?source ."));
                         conformance_patterns.extend(filter);
                     } else {
                         log::warn!("Parent scope matches nothing: invalid IRI in field='{}'", f);
@@ -1008,9 +686,7 @@ pub(super) fn build_query_patterns(
                     let safe_model = escape_sparql_string(model);
                     let hash_model = format!("#{safe_model}");
                     let (subj, filter) = parent_subject(safe_id);
-                    let guarded = guard.join("?_sr", &subj, "?_parentPred", "?source");
-                    conformance_patterns
-                        .push(format!("    {subj} ?_parentPred ?source .{guarded}"));
+                    conformance_patterns.push(format!("    {subj} ?_parentPred ?source ."));
                     conformance_patterns.extend(filter);
                     conformance_patterns.push(format!(
                         "    FILTER(STRENDS(STR(?_parentPred), \"/{safe_model}\") || STRENDS(STR(?_parentPred), \"{hash_model}\"))",
@@ -1075,7 +751,7 @@ pub(super) fn build_query_patterns(
                             ScopeDirection::Out => (anchor.as_str(), "?source"),
                             ScopeDirection::In => ("?source", anchor.as_str()),
                         };
-                        conformance_patterns.push(contains_patterns(&edges, holder, child, guard));
+                        conformance_patterns.push(contains_patterns(&edges, holder, child));
                         conformance_patterns.push(format!(
                             "    {}",
                             values_or_str_filter(ANCHOR_VAR, &safe_ids)
@@ -1100,10 +776,6 @@ pub(super) fn build_query_patterns(
                         // descendant. The exclusion the doc promises is stated below
                         // rather than inferred from the path operator.
                         //
-                        // A single step is guarded like any other link. A path has no
-                        // single link per hop to read a verdict or status from, so
-                        // under a guard that restricts links the executor walks it
-                        // (`query::guarded_reach`) and this binds the pairs it reached.
                         let path = if *transitive { "+" } else { "" };
                         let (subject, object) = match direction {
                             ScopeDirection::Out => (anchor.as_str(), "?source"),
@@ -1115,14 +787,8 @@ pub(super) fn build_query_patterns(
                                 &format!("    {subject} <{safe_pred}>+ {object} ."),
                             )),
                             _ => {
-                                let guarded = if *transitive {
-                                    String::new()
-                                } else {
-                                    guard.join("?_sr", subject, &format!("<{safe_pred}>"), object)
-                                };
-                                conformance_patterns.push(format!(
-                                    "    {subject} <{safe_pred}>{path} {object} .{guarded}"
-                                ));
+                                conformance_patterns
+                                    .push(format!("    {subject} <{safe_pred}>{path} {object} ."));
                             }
                         }
                         // An empty anchor list yields an empty VALUES, which is legal
@@ -1163,7 +829,7 @@ pub(super) fn build_query_patterns(
                 };
                 let edges = query.containment.clone().unwrap_or_else(has_child_only);
                 let (subj, filter) = parent_subject(safe_id);
-                conformance_patterns.push(contains_patterns(&edges, &subj, "?source", guard));
+                conformance_patterns.push(contains_patterns(&edges, &subj, "?source"));
                 conformance_patterns.extend(filter);
             }
         }
@@ -1172,13 +838,13 @@ pub(super) fn build_query_patterns(
     // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
     let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(shape, guard, "?source", !scoped_by_parent));
+    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent));
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
         .where_clause
         .as_ref()
-        .map(|wc| compile_where_clause(wc, shape, resolver, guard).patterns)
+        .map(|wc| compile_where_clause(wc, shape, resolver).patterns)
         .unwrap_or_default();
 
     let conformance = conformance_patterns.join("\n");
@@ -1226,35 +892,26 @@ fn walked_pairs(pairs: &[(String, String)], path: &str) -> String {
 /// The pattern that says "`subject` is an instance of this class": one triple on the type
 /// index (`sparql_store::type_index`), `GRAPH <graph> { subject a <Class> }`.
 ///
-/// The index holds the structural answer (the class's flags and required predicates, from links
-/// with a valid proof), so no per-link check and no join over the shape is needed here. The two
-/// graphs are the two guards a read can ask for: `linkStatus: shared` reads the `Shared`-evidence
-/// graph, every other read the graph of `Shared` and `Local` evidence. A link that did not verify
-/// is never evidence, so `includeUnverified` does not change membership: it only lets a read
-/// return unverified links as values (see [`LinkGuard`]).
+/// The index holds the structural answer (the class's flags and required predicates, from admitted
+/// links), so no per-link check and no join over the shape is needed here. The graph is the one
+/// of the dataset the read runs on: a `linkStatus: shared` read runs on the shared store alone
+/// (`SparqlStore::shared_only`), so its classes rest on `Shared` evidence; any other read runs on
+/// the caller's view, with the classes of the caller's `Local` links too. A link that is not
+/// admitted is never evidence.
 ///
 /// The index has no rule for a class with no flag and no required property, so such a class keeps
 /// a query-time test ([`unindexed_member`]); a class that also declares no predicate restricts
 /// nothing. A class IRI that is not an IRI matches nothing.
 /// `Container` is classless: no pattern.
-pub(super) fn class_member(
-    shape: &ModelShape,
-    guard: LinkGuard,
-    subject: &str,
-    allow_scan: bool,
-) -> String {
+pub(super) fn class_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> String {
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
         return String::new();
     }
     if membership_triples(shape).is_empty() {
-        return unindexed_member(shape, guard, subject, allow_scan).unwrap_or_default();
+        return unindexed_member(shape, subject, allow_scan).unwrap_or_default();
     }
-    let graph = if guard.status == Some(&LinkStatus::Shared) {
-        SHARED_GRAPH
-    } else {
-        ALL_GRAPH
-    };
+    let graph = ALL_GRAPH;
     match validate_iri(&shape.target_class) {
         Ok(class) if emittable_iri(class) => {
             format!("    GRAPH <{graph}> {{ {subject} a <{class}> }}")
@@ -1276,17 +933,11 @@ pub(super) fn class_member(
 }
 
 /// The membership test of a class the type index has no rule for (no flag, no required
-/// property): a link the guard admits gives `subject` the first initial value the class
+/// property): a link of the read's dataset gives `subject` the first initial value the class
 /// declares, else (with `allow_scan`) holds any predicate it declares. `None` when neither
 /// applies, so the read is not restricted.
-fn unindexed_member(
-    shape: &ModelShape,
-    guard: LinkGuard,
-    subject: &str,
-    allow_scan: bool,
-) -> Option<String> {
+fn unindexed_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> Option<String> {
     let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
-    let reifier = format!("?_rcls_{var}");
     let initial = shape
         .properties
         .iter()
@@ -1296,10 +947,7 @@ fn unindexed_member(
     if let Some(prop) = initial {
         let predicate = format!("<{}>", prop.predicate);
         let object = format!("?_cls_init_{var}");
-        return Some(format!(
-            "    {subject} {predicate} {object} .{}",
-            guard.join(&reifier, subject, &predicate, &object)
-        ));
+        return Some(format!("    {subject} {predicate} {object} ."));
     }
     let predicates: Vec<String> = structural_predicates(shape)
         .into_iter()
@@ -1310,9 +958,8 @@ fn unindexed_member(
     }
     let (p, o) = (format!("?_cls_p_{var}"), format!("?_cls_o_{var}"));
     Some(format!(
-        "    {{ SELECT DISTINCT {subject} WHERE {{ {subject} {p} {o} . FILTER({p} IN ({})){} }} }}",
-        predicates.join(", "),
-        guard.join(&reifier, subject, &p, &o)
+        "    {{ SELECT DISTINCT {subject} WHERE {{ {subject} {p} {o} . FILTER({p} IN ({})) }} }}",
+        predicates.join(", ")
     ))
 }
 
@@ -1404,12 +1051,10 @@ pub(super) fn compile_where_clause(
     wc: &BTreeMap<String, WhereCondition>,
     shape: &ModelShape,
     resolver: Option<&dyn ShapeResolver>,
-    guard: LinkGuard,
 ) -> CompiledWhere {
     let mut seq = 0usize;
     let mut la = LinkAuthorState::default();
-    let (patterns, complete) =
-        compile_where_clause_seq(wc, shape, resolver, guard, &mut seq, &mut la);
+    let (patterns, complete) = compile_where_clause_seq(wc, shape, resolver, &mut seq, &mut la);
     CompiledWhere {
         patterns,
         complete,
@@ -1440,7 +1085,6 @@ fn compile_where_clause_seq(
     wc: &BTreeMap<String, WhereCondition>,
     shape: &ModelShape,
     resolver: Option<&dyn ShapeResolver>,
-    guard: LinkGuard,
     seq: &mut usize,
     la: &mut LinkAuthorState,
 ) -> (Vec<String>, bool) {
@@ -1455,7 +1099,7 @@ fn compile_where_clause_seq(
         la.per_link = true;
         let tag = *seq;
         *seq += 1;
-        match instance_author_filter(shape, author, &tag.to_string(), guard) {
+        match instance_author_filter(shape, author, &tag.to_string()) {
             Some(p) => patterns.push(p),
             None => {
                 la.fail(
@@ -1473,8 +1117,7 @@ fn compile_where_clause_seq(
             "AND" => match condition {
                 WhereCondition::SubClauses(branches) => {
                     for branch in branches {
-                        let (p, c) =
-                            compile_where_clause_seq(branch, shape, resolver, guard, seq, la);
+                        let (p, c) = compile_where_clause_seq(branch, shape, resolver, seq, la);
                         patterns.extend(p);
                         complete &= c;
                     }
@@ -1490,8 +1133,7 @@ fn compile_where_clause_seq(
                     // what decides whether the declined `OR` may fall back to
                     // post-hydration at all.
                     for branch in branches {
-                        let (p, c) =
-                            compile_where_clause_seq(branch, shape, resolver, guard, seq, la);
+                        let (p, c) = compile_where_clause_seq(branch, shape, resolver, seq, la);
                         if !c || !binds_source(&p) {
                             ok = false;
                             continue;
@@ -1508,7 +1150,7 @@ fn compile_where_clause_seq(
             },
             "NOT" => match condition.as_not_clause() {
                 Some(branch) => {
-                    let (p, c) = compile_where_clause_seq(&branch, shape, resolver, guard, seq, la);
+                    let (p, c) = compile_where_clause_seq(&branch, shape, resolver, seq, la);
                     if c && !p.is_empty() {
                         patterns.push(format!(
                             "    FILTER NOT EXISTS {{\n{}\n    }}",
@@ -1534,7 +1176,6 @@ fn compile_where_clause_seq(
                     condition,
                     shape,
                     resolver,
-                    guard,
                     seq,
                     &scoping,
                     la,
@@ -1566,7 +1207,6 @@ fn compile_leaf_condition(
     condition: &WhereCondition,
     shape: &ModelShape,
     resolver: Option<&dyn ShapeResolver>,
-    guard: LinkGuard,
     seq: &mut usize,
     scoping: &[&WhereCondition],
     la: &mut LinkAuthorState,
@@ -1602,9 +1242,8 @@ fn compile_leaf_condition(
     }
 
     // What restricts the link behind a triple this leaf emits: its author when
-    // an `author` scopes the leaf (see `super::link_author`), and always the
-    // query's `guard`, on the same reifier. Empty when neither applies, `None`
-    // when an author cannot be rendered, which declines the leaf. `tag` tells
+    // an `author` scopes the leaf (see `super::link_author`). Empty when none
+    // applies, `None` when an author cannot be rendered, which declines the leaf. `tag` tells
     // apart two triples of one leaf, the arms of a UNION.
     let author_join = |subject: &str, predicate: &str, object: &str, tag: &str| {
         link_author_join(
@@ -1613,7 +1252,6 @@ fn compile_leaf_condition(
             predicate,
             object,
             &format!("{leaf_id}{tag}"),
-            guard,
         )
         .ok()
         .map(|join| join.map(|j| format!("\n{j}")).unwrap_or_default())
@@ -1822,7 +1460,7 @@ fn compile_leaf_condition(
                     }
                 };
                 let quantified = compile_relation_quantifier(
-                    shape, prop, safe_pred, inner, negate, resolver, guard, leaf_id, &authors, la,
+                    shape, prop, safe_pred, inner, negate, resolver, leaf_id, &authors, la,
                 )?;
                 out.push(quantified);
             }
@@ -2186,10 +1824,8 @@ mod tests {
             "should project ?_proj_sort: {sparql}"
         );
         assert!(
-            sparql.contains(
-                "OPTIONAL { { SELECT ?source ?_proj_t WHERE { ?source <test://has-like> ?_proj_t ."
-            ),
-            "should join via predicate OPTIONAL, guarded in a sub-SELECT: {sparql}"
+            sparql.contains("OPTIONAL { ?source <test://has-like> ?_proj_t . }"),
+            "should join via the predicate in an OPTIONAL: {sparql}"
         );
         assert!(
             sparql.contains("GROUP BY ?source"),
@@ -2301,7 +1937,7 @@ mod tests {
     #[test]
     fn timestamp_probe_skips_flag_with_non_iri_initial() {
         let s = shape("Todo", vec![flag("done", "todo://done", "true")]);
-        let probe = build_timestamp_probe(&s, LinkGuard::ANY);
+        let probe = build_timestamp_probe(&s);
         assert!(
             !probe.contains("<true>"),
             "must not inline a non-IRI initial: {probe}"
@@ -2312,7 +1948,7 @@ mod tests {
         );
         // A parseable initial keeps the targeted reified form.
         let s = shape("Todo", vec![flag("done", "todo://done", "todo://yes")]);
-        let probe = build_timestamp_probe(&s, LinkGuard::ANY);
+        let probe = build_timestamp_probe(&s);
         assert!(
             probe.contains("<todo://yes>"),
             "a parseable initial stays targeted: {probe}"
@@ -2367,7 +2003,7 @@ mod where_compiler_tests {
             WhereCondition::String("anything".to_string()),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.patterns.is_empty(), "nothing can be emitted");
         assert!(
@@ -2381,7 +2017,7 @@ mod where_compiler_tests {
     fn test_unknown_property_is_not_pushable() {
         let s = test_shape();
         let clause = wc(vec![("nope", WhereCondition::String("x".to_string()))]);
-        assert!(!compile_where_clause(&clause, &s, None, LinkGuard::ANY).complete);
+        assert!(!compile_where_clause(&clause, &s, None).complete);
     }
 
     #[test]
@@ -2394,7 +2030,7 @@ mod where_compiler_tests {
             ("nope", WhereCondition::String("x".to_string())),
         ]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(!compiled.patterns.is_empty(), "the known key still pushes");
         assert!(!compiled.complete, "but the clause is not fully covered");
@@ -2413,7 +2049,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2436,7 +2072,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(
             compiled.patterns.is_empty(),
@@ -2464,7 +2100,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete, "an id disjunction must push down");
         let sparql = compiled.patterns.join("\n");
@@ -2494,7 +2130,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -2512,7 +2148,7 @@ mod where_compiler_tests {
             )])),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2534,7 +2170,7 @@ mod where_compiler_tests {
             )])),
         )]);
 
-        assert!(compile_where_clause(&clause, &s, None, LinkGuard::ANY).complete);
+        assert!(compile_where_clause(&clause, &s, None).complete);
     }
 
     // ---- AND -------------------------------------------------------------
@@ -2552,7 +2188,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(!compiled.patterns.is_empty(), "the sound half still pushes");
         assert!(!compiled.complete);
@@ -2576,7 +2212,7 @@ mod where_compiler_tests {
             ]),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2721,7 +2357,6 @@ fn compile_relation_quantifier(
     inner: &BTreeMap<String, WhereCondition>,
     negate: bool,
     resolver: Option<&dyn ShapeResolver>,
-    guard: LinkGuard,
     leaf_id: usize,
     authors: &[&WhereCondition],
     la: &mut LinkAuthorState,
@@ -2748,17 +2383,10 @@ fn compile_relation_quantifier(
     } else {
         ("?source", target_var.as_str())
     };
-    let join = link_author_join(
-        authors,
-        subject,
-        safe_pred,
-        object,
-        &format!("q{leaf_id}"),
-        guard,
-    )
-    .ok()?
-    .map(|j| format!("\n    {j}"))
-    .unwrap_or_default();
+    let join = link_author_join(authors, subject, safe_pred, object, &format!("q{leaf_id}"))
+        .ok()?
+        .map(|j| format!("\n    {j}"))
+        .unwrap_or_default();
     let link = format!("        {subject} <{safe_pred}> {object} .{join}");
 
     let mut body = vec![link];
@@ -2797,12 +2425,7 @@ fn compile_relation_quantifier(
     // `comments` empty — the filter and the row disagreeing about the same
     // link.
     if let Some(ref target_shape) = target_shape {
-        body.push(class_member(
-            target_shape.as_ref(),
-            guard,
-            &target_var,
-            false,
-        ));
+        body.push(class_member(target_shape.as_ref(), &target_var, false));
     }
 
     if !inner.is_empty() {
@@ -2821,7 +2444,7 @@ fn compile_relation_quantifier(
             return None;
         };
 
-        let compiled = compile_where_clause(inner, target_shape.as_ref(), resolver, guard);
+        let compiled = compile_where_clause(inner, target_shape.as_ref(), resolver);
         // Carried up before the clause can be declined below: a per-link
         // `author` in a nested clause the store cannot answer in full must
         // reach `refuse_unanswerable_link_author`. The post-hydration filter
@@ -2935,7 +2558,7 @@ mod relation_quantifier_tests {
         let s = post_shape();
         let clause = wc(vec![("comments", ops_with(Some(vec![]), None))]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -2948,7 +2571,7 @@ mod relation_quantifier_tests {
         let s = post_shape();
         let clause = wc(vec![("comments", ops_with(None, Some(vec![])))]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete);
         assert!(compiled.patterns.join("\n").contains("FILTER NOT EXISTS"));
@@ -2966,7 +2589,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, Some(&r));
 
         assert!(compiled.complete, "the target shape resolves, so it pushes");
         let sparql = compiled.patterns.join("\n");
@@ -3001,7 +2624,7 @@ mod relation_quantifier_tests {
                 ..Default::default()
             }),
         )]);
-        assert!(!compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY).complete);
+        assert!(!compile_where_clause(&clause, &s, Some(&r)).complete);
     }
 
     #[test]
@@ -3017,7 +2640,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.patterns.is_empty());
         assert!(!compiled.complete, "must fall back rather than half-push");
@@ -3038,7 +2661,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, Some(&r));
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -3053,7 +2676,7 @@ mod relation_quantifier_tests {
         s.properties.push(rel);
 
         let clause = wc(vec![("mentions", ops_with(Some(vec![]), None))]);
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -3076,7 +2699,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, Some(&r));
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -3114,7 +2737,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let sparql = compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY)
+        let sparql = compile_where_clause(&clause, &s, Some(&r))
             .patterns
             .join("\n");
 
@@ -3139,7 +2762,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let sparql = compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY)
+        let sparql = compile_where_clause(&clause, &s, Some(&r))
             .patterns
             .join("\n");
 
@@ -3168,7 +2791,7 @@ mod relation_quantifier_tests {
             ),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, Some(&r));
 
         assert!(compiled.complete);
         let sparql = compiled.patterns.join("\n");
@@ -3260,7 +2883,7 @@ mod relation_quantifier_tests {
         });
 
         let clause = wc(vec![("author", ops_with(None, Some(vec![])))]);
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
 
         assert!(compiled.complete, "cardinality does not gate a quantifier");
         let sparql = compiled.patterns.join("\n");
@@ -3284,7 +2907,7 @@ mod relation_quantifier_tests {
             WhereCondition::String("anything".to_string()),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
         assert!(compiled.patterns.is_empty(), "nothing can be emitted");
         assert!(
             !compiled.complete,
@@ -3306,7 +2929,7 @@ mod relation_quantifier_tests {
             WhereCondition::String("not-an-iri".to_string()),
         )]);
 
-        let compiled = compile_where_clause(&clause, &s, None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&clause, &s, None);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -3318,7 +2941,7 @@ mod relation_quantifier_tests {
         let s = post_shape();
         let clause = wc(vec![("comments", ops_with(Some(vec![]), Some(vec![])))]);
 
-        assert!(!compile_where_clause(&clause, &s, None, LinkGuard::ANY).complete);
+        assert!(!compile_where_clause(&clause, &s, None).complete);
     }
 }
 
@@ -3347,7 +2970,7 @@ mod ops_completeness_tests {
                 ..Default::default()
             }),
         )]);
-        assert!(compile_where_clause(&c, &s(), None, LinkGuard::ANY).complete);
+        assert!(compile_where_clause(&c, &s(), None).complete);
     }
 
     #[test]
@@ -3362,7 +2985,7 @@ mod ops_completeness_tests {
                 ..Default::default()
             }),
         )]);
-        let compiled = compile_where_clause(&c, &s(), None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&c, &s(), None);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }
@@ -3376,7 +2999,7 @@ mod ops_completeness_tests {
                 ..Default::default()
             }),
         )]);
-        assert!(!compile_where_clause(&c, &s(), None, LinkGuard::ANY).complete);
+        assert!(!compile_where_clause(&c, &s(), None).complete);
     }
 
     #[test]
@@ -3392,7 +3015,7 @@ mod ops_completeness_tests {
             }),
         )]);
         assert!(
-            !compile_where_clause(&c, &s(), None, LinkGuard::ANY).complete,
+            !compile_where_clause(&c, &s(), None).complete,
             "a dropped `not` must not be masked by a rendered `gt`",
         );
     }
@@ -3403,7 +3026,7 @@ mod ops_completeness_tests {
         // to "the property exists", which is not what the Rust filter does for the
         // same clause — it matches everything.
         let c = wc(vec![("title", ops(WhereOps::default()))]);
-        let compiled = compile_where_clause(&c, &s(), None, LinkGuard::ANY);
+        let compiled = compile_where_clause(&c, &s(), None);
         assert!(!compiled.complete);
         assert!(compiled.patterns.is_empty());
     }

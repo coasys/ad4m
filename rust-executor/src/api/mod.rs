@@ -15,7 +15,7 @@ pub mod types;
 pub mod ws_rpc;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 // ── WS-native handler modules ──
 pub mod agent_session_ws;

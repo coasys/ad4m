@@ -681,6 +681,13 @@ impl Ad4mMcpHandler {
                 "Perspective {uuid} not found"
             )))
         })?;
+        // The perspective as the caller sees it: the shared links and its own `Local` ones,
+        // unless the context reads shared links only.
+        let perspective = if self.context.shared_links_only {
+            perspective.viewed_as(None)
+        } else {
+            perspective.for_caller(&session.acts_as())
+        };
         Ok((perspective, session))
     }
 

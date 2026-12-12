@@ -31,7 +31,7 @@ A **model class** is a TypeScript class that extends `Ad4mModel` and carries dec
 - [core/src/model/Ad4mModel.ts](../../../../core/src/model/Ad4mModel.ts): `Ad4mModel` (`register`, `registerAll`, `save`, `delete`, `findAll`, `findOne`, `count`, `paginate`, `query`, `transaction`, `fromJSONSchema`, `fromSHACL`).
 - [core/src/model/decorators.ts](../../../../core/src/model/decorators.ts): the decorators and their metadata registries.
 - [core/src/model/shacl-gen.ts](../../../../core/src/model/shacl-gen.ts): decorators to `SHACLShape`.
-- Model queries are compiled to SPARQL in the executor only ([model_query/sparql_builder.rs](../../../../rust-executor/src/perspectives/model_query/sparql_builder.rs), `proof_valid_filter`); the SDK sends the query JSON.
+- Model queries are compiled to SPARQL in the executor only ([model_query/sparql_builder.rs](../../../../rust-executor/src/perspectives/model_query/sparql_builder.rs)); the SDK sends the query JSON.
 - [core/src/perspectives/PerspectiveProxy.ts](../../../../core/src/perspectives/PerspectiveProxy.ts): `registerShapes`, `shapes`, `modelQuery`, `liveSparql`, `mutate`.
 - [core/src/perspectives/PerspectiveClient.ts](../../../../core/src/perspectives/PerspectiveClient.ts): `subscribe` opens a live query.
 - [core/src/perspectives/LiveQuery.ts](../../../../core/src/perspectives/LiveQuery.ts): one live query on the client.

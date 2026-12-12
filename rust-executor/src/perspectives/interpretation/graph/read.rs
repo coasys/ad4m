@@ -248,11 +248,20 @@ pub fn build_speaker_name_map(
 /// re-proposal of an existing item slip through and mint a duplicate subject.
 /// Callers can exclude affected classes upstream (via `interpretation_classes`)
 /// if they want a soft-skip.
+///
+/// Both interpretation loops call this before they call the model, so a requested class
+/// with a `Local` property is refused here ([`require_shared_property`]).
 pub async fn existing_instance_context(
     perspective: &PerspectiveInstance,
     shapes: &[ModelShape],
     scope: Option<&Scope>,
 ) -> anyhow::Result<ExistingInstances> {
+    for shape in shapes {
+        let class = class_label(&shape.target_class, shapes);
+        for property in &shape.properties {
+            require_shared_property(&class, property)?;
+        }
+    }
     let mut out: ExistingInstances = HashMap::new();
     for shape in shapes {
         // No declared identity property ⇒ no dedup key ⇒ skip.
@@ -505,7 +514,7 @@ mod tests {
                 predicate: Some("ns://body".into()),
                 target: envelope,
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             &ctx,
         )
@@ -554,7 +563,7 @@ mod tests {
                     predicate: Some(predicate.into()),
                     target: target.into(),
                 },
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &ctx,
             )
@@ -662,7 +671,7 @@ mod tests {
                         predicate: Some("ns://contains".into()),
                         target: task.into(),
                     },
-                    LinkStatus::Local,
+                    LinkStatus::Shared,
                     None,
                     &ctx,
                 )

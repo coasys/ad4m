@@ -231,7 +231,7 @@ mod pipeline_tests {
     use super::super::types::{ModelQueryInput, ModelQueryResult, ModelShape};
     use super::super::utils::literal_percent_encode;
     use crate::perspectives::sparql_store::SparqlStore;
-    use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
+    use crate::types::LinkExpression;
     use serde_json::{json, Value};
 
     const SHAPE_JSON: &str = r#"{
@@ -243,21 +243,7 @@ mod pipeline_tests {
     }"#;
 
     fn link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-        LinkExpression {
-            author: "did:key:zA".into(),
-            timestamp: ts.into(),
-            data: Link {
-                source: source.into(),
-                predicate: Some(predicate.into()),
-                target: target.into(),
-            },
-            proof: ExpressionProof {
-                key: "key".into(),
-                signature: "sig".into(),
-                anchor: None,
-            },
-            status: Some(LinkStatus::Shared),
-        }
+        super::super::test_helpers::signed_link(source, predicate, target, ts)
     }
 
     fn add(store: &SparqlStore, id: &str, second: u32) {
@@ -295,8 +281,7 @@ mod pipeline_tests {
     async fn run(store: &SparqlStore, query: Value) -> Result<ModelQueryResult, anyhow::Error> {
         let (resolver, shape) = StaticShapeResolver::from_json("Todo", SHAPE_JSON).unwrap();
         let shape: ModelShape = (*shape).clone();
-        let mut input: ModelQueryInput = serde_json::from_value(query).unwrap();
-        input.include_unverified = Some(true);
+        let input: ModelQueryInput = serde_json::from_value(query).unwrap();
         execute_model_query(store, &shape, &input, &resolver).await
     }
 
@@ -586,18 +571,16 @@ mod pipeline_tests {
             json!({ "subtasks": { "after": "", "limit": 1 } }),
             json!({ "subtasks": { "include": { "subtasks": { "after": "" } } } }),
         ] {
-            let mut input: ModelQueryInput =
+            let input: ModelQueryInput =
                 serde_json::from_value(json!({ "include": include })).unwrap();
-            input.include_unverified = Some(true);
             let err = execute_model_query(&store, &shape, &input, &resolver)
                 .await
                 .expect_err(&format!("refused: {include}"));
             assert!(err.to_string().contains("`include`"), "{include}: {err}");
         }
         // Without `after` the same include reads.
-        let mut input: ModelQueryInput =
+        let input: ModelQueryInput =
             serde_json::from_value(json!({ "include": { "subtasks": { "limit": 1 } } })).unwrap();
-        input.include_unverified = Some(true);
         execute_model_query(&store, &shape, &input, &resolver)
             .await
             .unwrap();

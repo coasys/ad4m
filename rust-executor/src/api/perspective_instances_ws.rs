@@ -46,7 +46,7 @@ use crate::types::RequestContext;
 
 use super::guards::Guard;
 use super::perspectives_ws::{
-    check_credits, guarded_perspective, reserve_credits, DEFAULT_LINK_WRITE,
+    check_credits, guarded_perspective_as, reserve_credits, DEFAULT_LINK_WRITE,
 };
 use super::ws_handler::{HandlerMap, WsRpcError};
 
@@ -236,7 +236,7 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
             "returns rows needs a call without batch: a caller's batch is not committed yet",
         ));
     }
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
     let done = instances::mutate(&mut perspective, &ctx.acts_as(), body.ops, body.batch)
         .await
         .map_err(mutate_error)?;

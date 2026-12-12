@@ -192,7 +192,9 @@ pub async fn execute_model_query_from_json(
     shape_json: &str,
 ) -> Result<super::types::ModelQueryResult, Error> {
     let (resolver, shape) = StaticShapeResolver::from_json(class_name, shape_json)?;
-    super::query::execute_model_query(store, shape.as_ref(), query_input, &resolver).await
+    // The links of a test are one author's: read them as that author.
+    let view = store.as_sole_private_owner();
+    super::query::execute_model_query(&view, shape.as_ref(), query_input, &resolver).await
 }
 
 /// Test wrapper for `evaluate_getters_batch` that takes shape JSON.
@@ -213,23 +215,51 @@ pub fn evaluate_getters_batch_from_json(
     )
 }
 
+/// `YYYY-MM-DDTHH:MM:SSSSZ` with a seconds field past 59 (a counter the fixtures use to order
+/// their links), as the instant that many seconds after `HH:MM:00`.
+fn over_range_seconds(ts: &str) -> Option<DateTime<Utc>> {
+    let (date, time) = ts.strip_suffix('Z')?.split_once('T')?;
+    let mut parts = time.split(':');
+    let (hour, minute, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let base = DateTime::<Utc>::from_str(&format!("{date}T{hour}:{minute}:00Z")).ok()?;
+    let seconds: i64 = seconds.parse().ok()?;
+    Some(base + chrono::Duration::seconds(seconds))
+}
+
 /// A link signed for real ([`TestSigner`]), stored with `ts` as its timestamp.
 ///
-/// Reads that count only verified links — the classifier
-/// (`subject_classes_of`), every read a `LinkGuard` joins — see a fixture's
-/// links the same way the unguarded reads always did only when their
-/// signature holds, and the signature covers the stored timestamp, so it must
+/// The store admits a link to the default graph only when its signature holds
+/// (the classifier, `subject_classes_of`, and every default read see admitted
+/// links alone), and the signature covers the stored timestamp, so it must
 /// name a date. `ts` stays verbatim when it parses (tests read the timestamp
 /// back) and maps to epoch millis for a bare number, the forms the
 /// classifier's fixtures use — different `ts` values still mint different
 /// links. Anything else stays verbatim too: signed or not its timestamp never
 /// parses, so it never counts, exactly as a fake proof never did.
 pub fn signed_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
+    signed_link_by(&TestSigner::generate(), source, predicate, target, ts)
+}
+
+/// [`signed_link`] signed by `signer`: links of one author.
+pub fn signed_link_by(
+    signer: &TestSigner,
+    source: &str,
+    predicate: &str,
+    target: &str,
+    ts: &str,
+) -> LinkExpression {
     let (at, timestamp) = match DateTime::<Utc>::from_str(ts) {
         Ok(at) => (at, ts.to_string()),
         Err(_) => match ts.parse::<i64>() {
             Ok(ms) => {
                 let at = DateTime::<Utc>::from_timestamp_millis(ms).expect("epoch millis");
+                (at, at.to_rfc3339_opts(SecondsFormat::Millis, true))
+            }
+            Err(_) if over_range_seconds(ts).is_some() => {
+                let at = over_range_seconds(ts).expect("checked");
                 (at, at.to_rfc3339_opts(SecondsFormat::Millis, true))
             }
             Err(_) => {
@@ -245,7 +275,7 @@ pub fn signed_link(source: &str, predicate: &str, target: &str, ts: &str) -> Lin
         },
     };
     let mut le = LinkExpression::from(
-        TestSigner::generate().sign_at(
+        signer.sign_at(
             Link {
                 source: source.to_string(),
                 predicate: Some(predicate.to_string()),
@@ -309,25 +339,22 @@ pub fn inst_links(source: &str, links: Vec<(&str, &str)>) -> InstanceLinks {
 /// gets its rules when a shape is installed and is left alone; a fixture store has no
 /// perspective, so its rules grow with each class it is queried for.
 ///
-/// Most fixture links carry placeholder proofs, which never verify. A fixture query that opts
-/// into them (`include_unverified`) is about what happens after selection, so its index counts
-/// them too. Which links count in a real index is `index_membership_tests` and
+/// Which links count in a real index is `index_membership_tests` and
 /// `sparql_store::type_index`.
 pub(crate) fn ensure_type_rules(
     store: &crate::perspectives::sparql_store::SparqlStore,
     roots: &[&ModelShape],
     resolver: &dyn ShapeResolver,
-    include_unverified: bool,
 ) {
     use crate::perspectives::sparql_store::type_index::TypeRules;
     use crate::perspectives::sparql_store::EvalStop;
     use crate::perspectives::subject_classes_of::{class_rules, concrete_subject_classes};
     let current = store.type_rules();
-    if current.fixture.is_none() && !current.classes.is_empty() {
+    if !current.fixture && !current.classes.is_empty() {
         return;
     }
     let mut rules: TypeRules = (*current).clone();
-    rules.fixture = Some(include_unverified);
+    rules.fixture = true;
     let mut add = |found: Vec<_>| {
         for rule in found {
             let rule: crate::perspectives::sparql_store::type_index::ClassRule = rule;

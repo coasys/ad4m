@@ -104,7 +104,7 @@ pub(super) async fn seed_flow(flow_json: serde_json::Value, initial_state: &str)
     let links = parse_flow_to_links(&flow_json.to_string(), name).expect("parse_flow_to_links");
     for link in links {
         perspective
-            .add_link(link, LinkStatus::Local, None, &ctx)
+            .add_link(link, LinkStatus::Shared, None, &ctx)
             .await
             .expect("add_link(flow definition)");
     }
@@ -354,6 +354,8 @@ impl Fixture {
     pub(super) async fn links_by_predicate(&self, source: &str) -> HashMap<String, Vec<String>> {
         let links = self
             .perspective
+            // The graph as stored, forged links included.
+            .with_unadmitted()
             .get_links(&LinkQuery {
                 source: Some(source.to_string()),
                 ..Default::default()
