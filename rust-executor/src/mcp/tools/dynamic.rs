@@ -418,6 +418,17 @@ impl Ad4mMcpHandler {
                     "Error: {refusal}"
                 ))]));
             }
+            // A create is the one generated write that runs the class's
+            // actions — every other generated write puts raw links — so only
+            // it can invoke a language interaction.
+            if operation == "create" {
+                if let Err(e) = self
+                    .admit_interaction_write(&perspective, &[(name.clone(), None)])
+                    .await
+                {
+                    return Ok(CallToolResult::error(vec![Content::text(e)]));
+                }
+            }
             name
         };
 

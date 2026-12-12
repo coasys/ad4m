@@ -44,6 +44,7 @@ use super::caller::Opened;
 use super::server::McpContext;
 use crate::agent::capabilities::{
     perspective_query_capability, perspective_update_capability, Capability, ListenerReach,
+    EXPRESSION_UPDATE_CAPABILITY,
 };
 use crate::agent::session::{AuthError, Session};
 use crate::agent::AgentContext;
@@ -216,7 +217,8 @@ impl ServerHandler for Ad4mMcpHandler {
             // (`GET /metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
             // An interaction command the tool makes needs `expression:update`, as on RPC:
-            // `acts_as` stamps that grant on the `AgentContext` it hands a tool.
+            // the write tools ask it of the session (`admit_interaction_write`)
+            // before writing.
             Ok(this) => {
                 let session = this.session().await.ok();
                 let did = session.as_ref().and_then(|s| s.acts_as_did());
@@ -733,6 +735,30 @@ impl Ad4mMcpHandler {
             .admitted_perspective(perspective_id, perspective_update_capability)
             .await?;
         Ok((perspective, session.acts_as()))
+    }
+
+    /// `Ok` if the caller may make a write that reaches `targets` — `(class, base)` pairs as
+    /// `PerspectiveInstance::write_runs_interactions` takes. A write that can invoke a
+    /// language interaction needs `expression:update`, the same capability
+    /// `expression.interact` requires on RPC: the interaction runs as the caller's agent.
+    /// Write tools call this after `get_writable_perspective`, before anything is written;
+    /// a refusal is worded as a [`method_error`] (403), a store error as plain tool text.
+    pub(crate) async fn admit_interaction_write(
+        &self,
+        perspective: &PerspectiveInstance,
+        targets: &[(String, Option<String>)],
+    ) -> Result<(), String> {
+        if !perspective.write_runs_interactions(targets).map_err(|e| {
+            instances::error_json(format!("Error reading the write's classes: {e:#}"))
+        })? {
+            return Ok(());
+        }
+        if self.session().await?.may(&EXPRESSION_UPDATE_CAPABILITY) {
+            return Ok(());
+        }
+        Err(method_error(WsRpcError::forbidden(
+            "a write that runs a language interaction needs the expression:update capability",
+        )))
     }
 
     /// Extract a required string argument from the args map (used by dynamic tools)

@@ -527,9 +527,9 @@ impl HandlerMap {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
-            // An interaction command in it runs an interaction, so it needs what
-            // `expression.interact` needs: `acts_as` stamps that grant on the
-            // `AgentContext` the handler works under.
+            // An interaction command in it runs a language interaction, so a handler that
+            // can run one (`perspective.mutate`) requires `expression:update` of the session
+            // itself before writing, as `expression.interact` does.
             Ok(()) => {
                 let did = ctx.session.acts_as_did();
                 crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await

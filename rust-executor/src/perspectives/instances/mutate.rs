@@ -27,9 +27,11 @@
 //! in that world, by refusing before the first interaction whatever would make the call
 //! fail after it:
 //!
-//! - Admission (`check_interaction_caller` (in `perspective_instance::interaction_commands`), the caller-batch refusal) runs before any
-//!   value of an interaction-bearing op is resolved, since custom resolvers can already create
-//!   expressions.
+//! - Admission (the caller-batch refusal in `perspective_instance::interaction_commands`,
+//!   and the caller's `expression:update` capability, which the API boundary requires of a
+//!   write that can invoke an interaction — `write_runs_interactions` tells it whether one
+//!   can) runs before any value of an interaction-bearing op is resolved, since custom
+//!   resolvers can already create expressions.
 //! - A constructor backed by a language interaction mints the new instance's id, so it has to
 //!   run before the op can stage, and before the parent link exists. [`preflight_parent`]
 //!   therefore checks that parent write (parent exists, relation declared,
@@ -56,7 +58,10 @@ use super::{
     InstanceRemoveFromCollection, InstanceUpdate, Pending, WriteStep,
 };
 use crate::agent::AgentContext;
-use crate::perspectives::perspective_instance::{LinksChanged, MergeOutcome, PerspectiveInstance};
+use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
+use crate::perspectives::perspective_instance::{
+    LinksChanged, MergeOutcome, PerspectiveInstance, Staged,
+};
 use crate::types::{Link, LinkStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -641,6 +646,89 @@ fn collection_targets(
         return Err(failed(anyhow::anyhow!(
             "none of the record's classes read through '{class}' has '{collection}'"
         )));
+    }
+    Ok(targets)
+}
+
+/// The `(class, base)` pairs whose shapes decide whether a `mutate` of `ops` can run
+/// language interactions, as `PerspectiveInstance::write_runs_interactions` takes them at
+/// the API boundary: each op's class with the record it writes (`base` `None` for a
+/// create), plus the class a create's `parent` writes through — the `model` of a `Relation`
+/// parent, or every class declaring `relation` when no `model` is given and the store does
+/// not show the parent (an earlier op of the call may mint it). A `Contained` parent is
+/// written through `Container`; a `Predicate` parent writes a raw link and runs no actions.
+/// `base` is in the store's link-target form.
+pub(crate) fn interaction_targets(
+    perspective: &PerspectiveInstance,
+    ops: &[MutateOp],
+) -> Result<Vec<(String, Option<String>)>, MutateError> {
+    let mut targets = Vec::new();
+    for (op_index, op) in ops.iter().enumerate() {
+        let failed = |error| MutateError {
+            op_index: Some(op_index),
+            error: InstanceError::Failed {
+                class_name: String::new(),
+                step: WriteStep::ReadShape,
+                error,
+            },
+        };
+        match op {
+            MutateOp::Create { class, parent, .. } => {
+                targets.push((class.clone(), None));
+                match parent {
+                    Some(ParentRef::Relation {
+                        id,
+                        relation,
+                        model,
+                    }) => {
+                        let base = link_target(&instance_uri("parent", id).map_err(|error| {
+                            MutateError {
+                                op_index: Some(op_index),
+                                error,
+                            }
+                        })?);
+                        match model {
+                            Some(model) => targets.push((model.clone(), Some(base))),
+                            None => {
+                                let mut classes = perspective
+                                    .classes_declaring(&base, relation, &Staged::none())
+                                    .map_err(failed)?;
+                                if classes.is_empty() {
+                                    // The parent may be minted by an earlier op of this
+                                    // call: every class declaring `relation` decides.
+                                    classes = perspective
+                                        .shape_registry()
+                                        .map_err(failed)?
+                                        .iter()
+                                        .filter(|s| {
+                                            s.shape.properties.iter().any(|p| {
+                                                p.name.as_deref() == Some(relation.as_str())
+                                            })
+                                        })
+                                        .map(|s| s.shape.target_class.clone())
+                                        .collect();
+                                }
+                                targets.extend(
+                                    classes.into_iter().map(|class| (class, Some(base.clone()))),
+                                );
+                            }
+                        }
+                    }
+                    Some(ParentRef::Contained { id }) => {
+                        targets.push((CONTAINER_URI.to_string(), Some(link_target(id.trim()))))
+                    }
+                    Some(ParentRef::Predicate { .. }) | None => {}
+                }
+            }
+            MutateOp::Update { class, id, .. } | MutateOp::Delete { class, id } => {
+                let base =
+                    link_target(&instance_uri("base_uri", id).map_err(|error| MutateError {
+                        op_index: Some(op_index),
+                        error,
+                    })?);
+                targets.push((class.clone(), Some(base)));
+            }
+        }
     }
     Ok(targets)
 }
