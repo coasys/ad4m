@@ -34,8 +34,8 @@ impl PerspectiveInstance {
         if self.registry().len() == 0 {
             return;
         }
-        let written = |link: &DecoratedLinkExpression, removal| Written {
-            removal,
+        let written = |link: &DecoratedLinkExpression, removal: bool| Written {
+            left: removal && link.proof.valid == Some(true),
             ..Written::new(&LinkExpression::from(link.clone()), &self.sparql_store)
         };
         let additions = diff.additions.iter().map(|link| written(link, false));

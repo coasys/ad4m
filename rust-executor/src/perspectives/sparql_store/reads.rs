@@ -16,8 +16,8 @@
 
 use super::type_index::{self, ClassRule, TypeRules};
 use super::{
-    current, is_link_metadata, make_direct_triple, reifier_with_key, target_to_storage_term,
-    SparqlStore, LOCAL_LINKS_GRAPH, ONT_PREFIX, RDF_REIFIES,
+    current, facts::fact_term, is_link_metadata, make_direct_triple, reifier_with_key,
+    target_to_storage_term, SparqlStore, LOCAL_LINKS_GRAPH, ONT_AUTHOR, ONT_PREFIX, RDF_REIFIES,
 };
 use crate::types::{prefixes, LinkExpression, LinkStatus};
 use anyhow::Error;
@@ -56,16 +56,18 @@ impl QueryRecord {
 /// One link a commit added or removed, as live queries see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Written {
-    /// The quads the write changes, as the read patterns see them. A `Local` link is also in the
-    /// virtual graph of `Local` links.
+    /// The quads the write changes, as the read patterns see them: the triple of the link, and
+    /// the author fact on its reifier, the one fact whose value is an IRI. A `Local` link is also
+    /// in the virtual graph of `Local` links.
     pub(crate) quads: Vec<Quad>,
     /// The reifier of the link: the subject of the facts about it.
     pub(crate) reifier: NamedNode,
     /// The only agent that reads a `Local` link: the agent that stores it, whoever signed it
     /// ([`SparqlStore::local_owner`]).
     pub(crate) only: Option<String>,
-    /// The commit removed the link; [`Written::new`] leaves it unset.
-    pub(crate) removal: bool,
+    /// The commit took the link out of the admitted links: it removed the link, and the verdict
+    /// that the removal carries is `valid`. [`Written::new`] leaves it unset.
+    pub(crate) left: bool,
 }
 
 impl Written {
@@ -73,20 +75,26 @@ impl Written {
     pub(crate) fn new(link: &LinkExpression, store: &SparqlStore) -> Self {
         let local = link.status == Some(LinkStatus::Local);
         let (s, p, o) = make_direct_triple(link);
-        let mut quads = vec![Quad::new(
-            s.clone(),
-            p.clone(),
-            o.clone(),
-            GraphName::DefaultGraph,
-        )];
+        let reifier = reifier_with_key(link).0;
+        let author = Triple::new(
+            reifier.clone(),
+            NamedNode::new_unchecked(ONT_AUTHOR),
+            fact_term(ONT_AUTHOR, &link.author),
+        );
+        let triples = [Triple::new(s, p, o), author];
+        let mut graphs = vec![GraphName::DefaultGraph];
         if local {
-            quads.push(Quad::new(s, p, o, local_graph()));
+            graphs.push(local_graph());
         }
+        let quads = graphs
+            .iter()
+            .flat_map(|g| triples.iter().map(|t| t.clone().in_graph(g.clone())))
+            .collect();
         Written {
             quads,
-            reifier: reifier_with_key(link).0,
+            reifier,
             only: local.then(|| store.local_owner(&link.author)),
-            removal: false,
+            left: false,
         }
     }
 
@@ -174,7 +182,8 @@ fn links(template: &ReadTemplate, graph: GraphName, reads: &mut ReadSet) {
         Slot::Is(_) => insert_in(template, graph, reads),
         // A variable predicate also matches the facts about links. On a reifier they come with
         // its link. On a node the query names as a reifier IRI, or with `VALUES` over the fact
-        // vocabulary, no link pattern covers them.
+        // vocabulary, no link pattern covers them. A write carries the author fact alone
+        // ([`Written`]), so an object that may be a literal can match a fact it does not carry.
         Slot::Var(_) | Slot::Any => {
             if of_a_link {
                 return;
@@ -185,7 +194,15 @@ fn links(template: &ReadTemplate, graph: GraphName, reads: &mut ReadSet) {
             });
             let names_a_reifier = matches!(&template.s, Slot::Is(Term::NamedNode(s))
                 if s.as_str().starts_with("link:"));
-            if names_a_fact || names_a_reifier {
+            let names_a_literal = match &template.o {
+                Slot::Is(object) => object.is_literal(),
+                Slot::Var(_) | Slot::Any => template
+                    .guards
+                    .iter()
+                    .any(|(position, _)| matches!(position, Position::Object)),
+            };
+            let reads_a_fact = !matches!(&template.s, Slot::Is(_));
+            if names_a_fact || names_a_reifier || (reads_a_fact && names_a_literal) {
                 reads.insert(ReadPattern::open());
             } else {
                 insert_in(template, graph, reads);

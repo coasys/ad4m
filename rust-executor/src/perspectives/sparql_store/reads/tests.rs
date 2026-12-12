@@ -117,6 +117,26 @@ fn facts_about_a_link_no_pattern_names_read_everything() {
     }
 }
 
+/// A variable predicate also reads the facts on reifiers. An object that is an IRI matches
+/// the author fact that a write carries; an object that may be a literal reads every write.
+#[test]
+fn a_variable_predicate_reads_the_facts_about_a_link() {
+    let f = Fixture::new();
+    let by_author = reads(&format!("SELECT ?r WHERE {{ ?r ?p <{}> }}", f.signer.did));
+    assert!(!is_open(&by_author), "{by_author:?}");
+    assert!(f.wakes(&by_author, "x:a", BODY, "x:other"));
+    let by_stranger = reads("SELECT ?r WHERE { ?r ?p <did:key:zStranger> }");
+    assert!(!f.wakes(&by_stranger, "x:a", BODY, "x:other"));
+    for query in [
+        "SELECT ?r WHERE { ?r ?p \"shared\" }",
+        "SELECT ?r WHERE { VALUES ?o { \"valid\" } ?r ?p ?o }",
+    ] {
+        assert!(is_open(&reads(query)), "{query}");
+    }
+    // A subject that the query fixes is no reifier.
+    assert!(!is_open(&reads("SELECT ?p WHERE { <x:a> ?p \"hi\" }")));
+}
+
 #[test]
 fn a_write_in_another_channel_does_not_wake_a_channel_query() {
     let f = Fixture::new();

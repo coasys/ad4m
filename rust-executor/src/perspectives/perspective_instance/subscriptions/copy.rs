@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Error as AnyError;
-use oxigraph::model::{GraphName, NamedNode, Term, Triple};
+use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde_json::{Map, Value};
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -67,19 +67,22 @@ pub(super) fn items(view: &SparqlStore, local: bool) -> Items {
 
 /// The change `writes` made, as `view` reads the store now: the triples of each link's
 /// reifier are replaced, and the triple the link asserts is added while the dataset holds it
-/// (another link may assert it too). Only a removal takes a triple out, so a link that never
-/// entered the dataset, as one that is not admitted, is not named.
+/// (another link may assert it too). Only a link that left the admitted links
+/// ([`Written::left`]) takes a triple or a reifier out, so a link that never entered the
+/// dataset, as one that is not admitted, is not named.
 pub(super) fn delta(
     view: &SparqlStore,
     local: bool,
     writes: &[Written],
 ) -> Result<Map<String, Value>, AnyError> {
-    let reifiers: HashSet<&NamedNode> = writes.iter().map(|w| &w.reifier).collect();
+    let mut reifiers: HashMap<&NamedNode, bool> = HashMap::new();
     let mut asserted: HashMap<Triple, bool> = HashMap::new();
     for write in writes {
+        *reifiers.entry(&write.reifier).or_default() |= write.left;
         for quad in &write.quads {
-            if quad.graph_name == GraphName::DefaultGraph {
-                *asserted.entry(Triple::from(quad.clone())).or_default() |= write.removal;
+            let a_fact = matches!(&quad.subject, NamedOrBlankNode::NamedNode(n) if n == &write.reifier);
+            if quad.graph_name == GraphName::DefaultGraph && !a_fact {
+                *asserted.entry(Triple::from(quad.clone())).or_default() |= write.left;
             }
         }
     }
@@ -92,10 +95,13 @@ pub(super) fn delta(
         }
     }
     let mut subjects = Vec::new();
-    for reifier in reifiers {
-        added.extend(view.dataset_triples_of(local, reifier)?);
-        let subject = SparqlTerm::from(&Term::NamedNode(reifier.clone()));
-        subjects.push(serde_json::to_value(subject)?);
+    for (reifier, left) in reifiers {
+        let triples = view.dataset_triples_of(local, reifier)?;
+        if left || !triples.is_empty() {
+            let subject = SparqlTerm::from(&Term::NamedNode(reifier.clone()));
+            subjects.push(serde_json::to_value(subject)?);
+        }
+        added.extend(triples);
     }
     let added = added.iter().map(json).collect::<Result<Vec<_>, _>>()?;
     Ok(Map::from_iter([
