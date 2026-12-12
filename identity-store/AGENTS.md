@@ -332,7 +332,7 @@ tests name them by these names.
   count toward the budget; their own caps bound them (2 pre-join messages per address and
   writing identity, at most 5 open offers each; 16 joined messages per address; one record
   per identity; 16 open requests per identity and 4 per posting key; the 64 kB body).
-- **A fresh database**: the store has never been deployed, and a store file from before the
+- **A fresh database**: the store has no migrations, and a store file from before the
   agent-record version ceiling, the `fork_signers` table and the key index's `keys.master` and
   `logs.next` columns is not upgraded: start such a store on an empty database. Records
   stored above the store's clock, forks recorded without their signing master and key rows
@@ -466,3 +466,10 @@ docker build -f identity-store/Dockerfile --target test .
 Releases: pushing the tag `identity-store-v<version>` (the version in `Cargo.toml`) makes
 `.github/workflows/publish-images.yml` run the tests, push `ghcr.io/coasys/identity-store:<version>`
 and write the image's digest into the tag's GitHub release. Deploy by that digest.
+
+Deploys: `.github/workflows/deploy-services.yml` runs after that workflow and calls
+`deploy/services/deploy.sh` on each environment's host, over SSH with that environment's deploy key: staging
+(`https://store.ad4m.dev`) at once, production (`https://store.coasys.id`) after the
+`production` environment's reviewers approve. The two networks share no database, head key or
+host. The container's settings are the host's env file; its `/v1/health` is the deploy's gate.
+Host setup, the head key's `keygen` and rollback by hand: `deploy/services/README.md`.

@@ -2328,8 +2328,9 @@ jobs:
           command: npm test
 
   deploy-scripts:
-    # Checks the shell scripts in deploy/staging and the release's checksum
-    # script on every pipeline (about 20 s, no build needed), in these steps:
+    # Checks the shell scripts in deploy/staging and deploy/services (for the latter,
+    # shellcheck and the forced-command test; its Docker test builds both service images) and the
+    # release's checksum script on every pipeline (about 20 s, no build needed), in these steps:
     #
     # 1. shellcheck, a static linter for shell scripts. It parses the script
     #    without running it and reports the classic shell bugs: unquoted
@@ -2378,6 +2379,8 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
+              deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
+              deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
@@ -2386,6 +2389,13 @@ jobs:
           name: update.sh test
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
+      - run:
+          # The deploy key's forced command allows only deploy, rollback and status. No Docker.
+          name: ssh-command.sh test
+          command: deploy/services/test/ssh-command.test.sh
+      - run:
+          name: http-ok.sh test
+          command: deploy/services/test/http-ok.test.sh
       - run:
           # The `.sha256` line the release workflows publish beside each executor binary
           # checks a download with `sha256sum -c` and refuses an altered one. No network.

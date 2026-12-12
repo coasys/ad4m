@@ -1,0 +1,323 @@
+# deploy/services
+
+How the identity store and the link server are deployed: from a GitHub Actions run, by image
+digest, to staging and then production. A GitHub-hosted job connects to the host over SSH with
+the environment's deploy key. On the host, that key can run only [`ssh-command.sh`](ssh-command.sh),
+which allows `deploy`, `rollback` and `status` of the two services in that one environment and
+calls the host's own copy of [`deploy.sh`](deploy.sh). It reads the host's own env file.
+
+| | Staging | Production |
+|---|---|---|
+| Identity store | `https://store.ad4m.dev` | `https://store.coasys.id` |
+| Link server | `https://link.ad4m.dev` | repository variable `PRODUCTION_LINK_SERVER_URL` |
+| GitHub environment | `staging`, branch `dev` only | `production`, branch `dev` only, required reviewers |
+| Deploy key | secret `DEPLOY_SSH_KEY` of `staging` | secret `DEPLOY_SSH_KEY` of `production` |
+| Started by | the tag's Publish images run, at once | the same run, once a reviewer approves |
+
+Who can deploy: GitHub gives an environment's secrets only to a job that names the environment,
+runs on a branch the environment allows (`dev`) and, for production, has a reviewer's approval. A
+pull request from a fork gets no secrets. With the key, the most a job can do is deploy, roll back
+or read the status of a `ghcr.io/coasys/<service>` image by digest in that environment. No GitHub
+code runs on the host: a change to `deploy.sh` or `ssh-command.sh` reaches a host only when its
+operator updates the host's checkout (step 2).
+
+The two networks share no database, head key, secret or host. A staging deploy never touches a
+production file: each environment has its own env file, state dir, container and data volume,
+named `coasys-<service>-<environment>`.
+
+The staging executor's updater (`deploy/staging/update.sh`, `sync_link_servers`) also deploys the
+link server, from source, on every staging executor update. On a host where that updater runs, the
+two deploys replace each other's link server. Turn off one of them before the first link-server
+deploy through this workflow on that host. The identity store has no other deploy.
+
+## How a deploy runs
+
+```
+tag identity-store-v1.2.3 / link-server-v1.2.3
+  -> Publish images: tests, pushes ghcr.io/coasys/<service>:<version>, writes the digest into the release
+  -> Deploy services (.github/workflows/deploy-services.yml)
+       plan        the digest from the tag's release; never a moving tag
+       staging     ssh <staging host> deploy <service> <image>@<digest>, then the public health URL
+       production  waits for the `production` environment's reviewers, then the same on the production host
+```
+
+`deploy.sh` pulls the image by digest, replaces the container (same name, the environment's
+volume and port), waits for it to run and answer its health URL (`/v1/health` for the store,
+`/health` for the link server; `COASYS_DEPLOY_GATE_SECONDS`, 90 by default) and records the result in
+`status.json`. When the new image fails, it starts the last good image again. Deploying the digest
+that already runs and answers does nothing. It refuses an image that is not `ghcr.io/coasys/<service>@sha256:…`.
+
+A deploy never takes a snapshot of the data: the stores have no migrations, and a rollback goes back
+to the previous image on the same volume. Back the volumes up yourself (step 8).
+
+By hand: Actions → Deploy services → Run workflow: the service, a version (its release must hold a
+digest) and `staging`, `production` or `staging-then-production`. An older version is a rollback by
+workflow. One deploy per service and environment runs at a time; a running one is never cancelled.
+GitHub keeps one waiting run per group, so a newer request replaces an older one still waiting.
+
+## First-time setup of a host
+
+Run these on the host (staging: the staging host; production: the production host), as a user that
+may run Docker, for the services that host serves. `<env>` is `staging` or `production`. Below,
+`deploy/services/deploy.sh` is `~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh` (step 2).
+
+### 1. Docker and tools
+
+```bash
+docker --version && curl --version | head -1 && jq --version
+```
+
+Expect `Docker version 2x…`, a curl version, `jq-1.x`. `flock` (util-linux) must exist too.
+
+### 2. A deploy user and its copy of the scripts
+
+```bash
+sudo useradd --create-home --shell /bin/bash coasys-deploy && sudo usermod -aG docker coasys-deploy
+sudo -u coasys-deploy docker ps
+sudo -u coasys-deploy git clone --depth 1 --branch dev https://github.com/coasys/ad4m ~coasys-deploy/ad4m-scripts
+```
+
+Expect an empty container list header (`CONTAINER ID   IMAGE …`), then the clone. This user owns
+the env files, the state and the deploy key's `authorized_keys`; nothing else on the host runs as
+it. The deploy runs the scripts of this checkout, never a copy from GitHub Actions. To take a new
+version of the scripts, read the change, then
+`sudo -u coasys-deploy git -C ~coasys-deploy/ad4m-scripts pull --ff-only`.
+
+### 3. The env file of each service on this host
+
+`~coasys-deploy/.config/coasys-deploy/<service>-<env>.env`, mode 600 (the script refuses a file
+others can read). `DEPLOY_*` lines are for the script and are not passed on; every other line is the
+container's environment.
+
+```bash
+sudo -u coasys-deploy install -d -m 700 ~coasys-deploy/.config/coasys-deploy
+sudo -u coasys-deploy install -m 600 /dev/null ~coasys-deploy/.config/coasys-deploy/identity-store-<env>.env
+sudo -u coasys-deploy tee -a ~coasys-deploy/.config/coasys-deploy/identity-store-<env>.env >/dev/null <<'EOF'
+DEPLOY_PORT=18080
+POW_BITS=22
+CORS_ORIGINS=*
+EOF
+```
+
+Identity store variables (the rest of the table: `identity-store/AGENTS.md`, "Configuration"):
+
+| Variable | Needed | What |
+|---|---|---|
+| `DEPLOY_PORT` | yes | host port, bound to `127.0.0.1` (staging 18080, production 18081 when both share a host) |
+| `DEPLOY_BIND` | no | host address to bind, `127.0.0.1` by default |
+| `POW_BITS`, `CORS_ORIGINS`, `IDENTITY_BURST`, `IDENTITY_REFILL_S`, `HELD_LOG_BYTES`, `LOG_FOLD_BYTES` | no | the store's own settings; the defaults are right for a launch |
+| `FEED_TOKEN` | no | **secret**; the mirror token. Without it the feed answers `401` |
+
+The script fixes `IDENTITY_STORE_LISTEN`, `IDENTITY_STORE_DB` and `IDENTITY_STORE_KEY` (the head key
+`/data/store-key` is in the data volume `coasys-identity-store-<env>-data`); a line for them in the env
+file does not take effect. The store reads no `TRUSTED_PROXIES`: it does not use the client address.
+
+Link server variables (`link-server/src/index.ts`): `DEPLOY_PORT` (staging 13456, production 13457
+when they share a host), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`,
+`OPERATOR_LABEL`. The script fixes `PORT`, `HOST` and `DATA_DIR`. The operator console's port is not
+published by this deploy. A secret file goes into the dir named by `DEPLOY_SECRETS_DIR`, mounted
+read-only at `/secrets` for the container's user (uid 1000): `OPERATOR_TOKEN_FILE=/secrets/operator-token`.
+
+### 4. The identity store's head key (once per network)
+
+The key signs every head the store serves; clients pin its public multikey. Make it before the
+first start, so the multikey is known before anything is deployed. Take any image digest of a
+published release (`gh release view identity-store-v<version>`).
+
+```bash
+sudo -u coasys-deploy ~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh keygen <env> ghcr.io/coasys/identity-store@sha256:<digest>
+```
+
+Expect one line, the public multikey: `z6Mk…`. The key itself stays in the data volume
+(`docker run --rm -v coasys-identity-store-<env>-data:/data debian:bookworm-slim ls -l /data` shows
+`store-key`); never print it. Run it again and it refuses to overwrite the key.
+
+Publish the multikey. **Production**: set the repository variables that a production release
+writes into the executor's seed (`scripts/network-seed.cjs production`, from
+[#2206](https://github.com/coasys/ad4m/pull/2206); until both are set, a production release fails
+at its first step and names them):
+
+```bash
+gh variable set PRODUCTION_IDENTITY_STORE_URL --repo coasys/ad4m --body https://store.coasys.id
+gh variable set PRODUCTION_IDENTITY_STORE_KEYS --repo coasys/ad4m --body 'z6Mk…'
+```
+
+The staging network's key is the one in the committed seed (`rust-executor/src/mainnet_seed.json`
+and `cli/mainnet_seed.json`, `identityStore.keys`): a new staging key is a change to those two files.
+Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
+
+A store file from before the current schema is not upgraded (`identity-store/AGENTS.md`, "A fresh
+database"): the first store on a host starts on an empty volume, and the hand-made store behind
+`store.ad4m.dev` does not move into it.
+
+### 5. The route to the host port
+
+Cloudflare Tunnel (the plan for Marvin), one ingress rule per service, with the port of step 3:
+
+```bash
+cloudflared tunnel route dns <tunnel> store.coasys.id
+```
+
+```yaml
+# /etc/cloudflared/config.yml
+ingress:
+  - hostname: store.coasys.id
+    service: http://127.0.0.1:18081
+  - service: http_status:404
+```
+
+Or Caddy (the hand-made setup of the old host):
+
+```
+store.ad4m.dev {
+    reverse_proxy 127.0.0.1:18080
+}
+```
+
+Check it after the first deploy (step 8): `curl -fsS https://store.coasys.id/v1/health` prints `{"ok":true}`.
+
+### 6. The environment's deploy key
+
+Make one key per environment, on an operator's machine, not on the host:
+
+```bash
+ssh-keygen -t ed25519 -N '' -C deploy-<env> -f deploy-<env>
+```
+
+Copy only the public half to the host; the private half never goes there:
+
+```bash
+scp deploy-<env>.pub <you>@<host>:/tmp/deploy-<env>.pub
+```
+
+On the host, add it with a forced command, so the key can run nothing else (no shell, no port
+forwarding, no agent). This creates `.ssh` (700) and `authorized_keys` (600) when they are missing
+and appends to an existing file:
+
+```bash
+sudo -u coasys-deploy install -d -m 700 ~coasys-deploy/.ssh
+sudo -u coasys-deploy touch ~coasys-deploy/.ssh/authorized_keys
+sudo -u coasys-deploy chmod 600 ~coasys-deploy/.ssh/authorized_keys
+echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env>\" $(cat /tmp/deploy-<env>.pub)" \
+  | sudo -u coasys-deploy tee -a ~coasys-deploy/.ssh/authorized_keys >/dev/null
+rm /tmp/deploy-<env>.pub
+```
+
+Back on the operator's machine:
+
+```bash
+ssh -i deploy-<env> coasys-deploy@<host> status identity-store
+```
+
+Expect `deploy: no deploy recorded for identity-store <env> yet` before the first deploy. Then
+`ssh -i deploy-<env> coasys-deploy@<host> id` prints `ssh-command: refused 'id': …`. The host's SSH
+port must accept connections from GitHub-hosted runners. A host that serves both environments has
+two lines, one per key, each with its own `<env>`.
+
+### 7. GitHub: the environments
+
+```bash
+dev_only=(-F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true')
+gh api -X PUT repos/coasys/ad4m/environments/staging "${dev_only[@]}"
+gh api -X PUT repos/coasys/ad4m/environments/production "${dev_only[@]}" \
+  -F 'reviewers[][type]=User' -F 'reviewers[][id]=<a reviewer'"'"'s user id>' -F prevent_self_review=false
+for env in staging production; do
+  gh api -X POST repos/coasys/ad4m/environments/$env/deployment-branch-policies -f name=dev -f type=branch
+done
+```
+
+Expect each environment's JSON; production's has `"type": "required_reviewers"`, and
+`gh api repos/coasys/ad4m/environments/<env>/deployment-branch-policies --jq '.branch_policies[].name'`
+prints `dev`. Only `dev` may deploy: the tag-started run executes on the default branch (`dev`), and
+a manual run must be started from `dev`. Add the reviewers of the launch (`gh api users/<login> --jq .id`
+gives the id).
+
+Then the environment's own secret and variables, from the files of step 6:
+
+```bash
+gh secret set DEPLOY_SSH_KEY --repo coasys/ad4m --env <env> < deploy-<env>
+gh variable set DEPLOY_SSH_TARGET --repo coasys/ad4m --env <env> --body coasys-deploy@<host>
+gh variable set DEPLOY_SSH_KNOWN_HOSTS --repo coasys/ad4m --env <env> --body "$(ssh-keyscan -t ed25519 <host> 2>/dev/null)"
+shred -u deploy-<env>
+```
+
+Check the `DEPLOY_SSH_KNOWN_HOSTS` line against the host's own `/etc/ssh/ssh_host_ed25519_key.pub`
+before you set it. Repository variables (Settings → Variables), all optional but the last:
+`STAGING_IDENTITY_STORE_URL` (default `https://store.ad4m.dev`), `PRODUCTION_IDENTITY_STORE_URL`
+(default `https://store.coasys.id`), `STAGING_LINK_SERVER_URL` (default `https://link.ad4m.dev`),
+`PRODUCTION_LINK_SERVER_URL` (no default; the production link-server deploy fails until it is set).
+
+The host pulls the images with no login, so the packages `ghcr.io/coasys/identity-store` and
+`ghcr.io/coasys/link-server` must be public (Package settings → Change visibility); they hold only
+open-source code. A host that must pull private images needs its own `docker login ghcr.io` as
+`coasys-deploy`, with a token that can only read packages.
+
+### 8. The first deploy, and a backup
+
+Actions → Deploy services → Run workflow (`identity-store`, the version of a published tag,
+`staging`). Then on the host:
+
+```bash
+sudo -u coasys-deploy deploy/services/deploy.sh status identity-store staging
+```
+
+Expect JSON with `"last_result": "deployed"`, `"deployed_image": "ghcr.io/coasys/identity-store@sha256:…"`.
+`docker ps --filter name=coasys-identity-store-staging` shows `Up … (healthy)` or `Up …` on
+`127.0.0.1:18080->8080/tcp`, and `curl -fsS http://127.0.0.1:18080/v1/health` prints `{"ok":true}`.
+
+The data volume holds the whole state. Copy it to a place only the operator reads:
+
+```bash
+docker run --rm -v coasys-identity-store-<env>-data:/data:ro -v "$PWD":/backup debian:bookworm-slim \
+  tar czf /backup/identity-store-<env>.tgz -C /data .
+tar tzf identity-store-<env>.tgz
+```
+
+Expect `./identity-store.sqlite` and `./store-key` in the listing (plus SQLite's `-wal`/`-shm` files
+while the store runs; a copy taken while it runs can miss the newest writes, so stop the container
+for a copy you rely on). The archive holds the head key: keep it as secret as the key. A lost key
+is a new network identity for every client.
+
+## Rolling back by hand
+
+The deploy rolls back by itself when the new image fails its gate. To go back after a deploy that
+passed its gate:
+
+```bash
+sudo -u coasys-deploy deploy/services/deploy.sh rollback identity-store production
+```
+
+Expect `deploy: pulling …`, `deploy: starting … as coasys-identity-store-production on 127.0.0.1:18081`,
+`deploy: rolled_back: ghcr.io/coasys/identity-store@sha256:…`. A second `rollback` goes forward
+again (the image it left is now the previous one). Or run Deploy services for an older version.
+
+When a deploy says `failed_down`, nothing runs: `status` shows `"last_result": "failed_down"` and
+`last_failed_image`. Read `docker logs coasys-<service>-<env>`; start a known image with
+`deploy.sh <service> <env> <image@digest>` (the digest is in the release of its tag). `failed_unknown`
+means Docker could not confirm that the failed container was removed: check `docker ps -a` first.
+
+A rollback, or a deploy of a digest already on the host, works while ghcr.io is down: the script
+starts the local copy of that exact digest when the pull fails.
+
+## Files and tests
+
+| File | What |
+|---|---|
+| `deploy.sh` | the deploy, `rollback`, `status` and `keygen`; the per-service table is at its top |
+| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the two services through, for the environment `authorized_keys` names |
+| `http-ok.sh` | the health check of `deploy.sh`'s gate and of the workflow's public check: a full 2xx answer, no redirect followed, no cut-off body |
+| `test/deploy.test.sh` | the script against real Docker: both service images, a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
+| `test/ssh-command.test.sh` | the forced command against a stub `deploy.sh`: the allowed commands, the environment, refusals; no Docker |
+| `test/http-ok.test.sh` | `http-ok.sh` against a local server: a full 200 passes; a redirect, a 500, a cut-off 200 and a stalled 200 fail; no Docker |
+| `../../.github/workflows/deploy-services.yml` | the workflow |
+| `../../.github/actions/deploy-service/` | the SSH deploy step and the public health check of one environment |
+
+```bash
+deploy/services/test/ssh-command.test.sh   # seconds
+deploy/services/test/http-ok.test.sh       # seconds
+deploy/services/test/deploy.test.sh        # builds identity-store and link-server images (several minutes cold)
+```
+
+Expect `all checks passed`; containers and volumes it makes are named `coasys-deploytest-*` and removed
+on exit. `DEPLOY_TEST_STORE_IMAGE` and `DEPLOY_TEST_LINK_IMAGE` name images already built. CI's
+`deploy-scripts` job runs shellcheck on these scripts, `ssh-command.test.sh` and `http-ok.test.sh`, not the Docker test.
