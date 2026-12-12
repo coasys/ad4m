@@ -71,8 +71,8 @@ use ad4m_identity_core::words::{self, Words};
 use ad4m_identity_core::{did_of, scid_of, Event, Op};
 use ad4m_identity_steps::{
     enrol_again, finish_restore, handed_over, joined, key_ids, listed, lock_out_of, record_note,
-    recover_lost_epoch, revoke_again, rotate_with_words, words_refused, MakeWords, PublishError,
-    RestoreDevice, NOT_THESE_WORDS, WRONG_CONFIRM,
+    recover_lost_epoch, revoke_again, rotate_with_words, without_denial, words_refused, MakeWords,
+    PublishError, RestoreDevice, NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 use futures_executor::block_on;
 use zeroize::Zeroizing;
@@ -660,16 +660,6 @@ fn after_publish(e: ClientError) -> String {
         },
         e => phone_error(e).to_string(),
     }
-}
-
-/// `text` without the sentences that say nothing was signed, sent or changed: they hold before a
-/// publish only.
-fn without_denial(text: &str) -> String {
-    text.split_inclusive(". ")
-        .filter(|part| !part.trim_start().starts_with("Nothing "))
-        .collect::<String>()
-        .trim_end()
-        .to_string()
 }
 
 /// Whether the same request may be answered another time: the store did not answer, was busy, or

@@ -69,8 +69,8 @@ use crate::vault::{DesktopVault, Unlocking};
 pub use ad4m_identity_steps::RestoreDevice;
 use ad4m_identity_steps::{
     enrol_again, finish_restore, joined, listed, lock_out_of, record_note, revoke_again,
-    rotate_with_words as rotate_words, words_refused, MakeWords, PublishError, NOT_THESE_WORDS,
-    WRONG_CONFIRM,
+    rotate_with_words as rotate_words, without_denial, words_refused, MakeWords, PublishError,
+    NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 
 static CLOCK: SystemClock = SystemClock;
@@ -5341,8 +5341,9 @@ fn after_publish(e: &ClientError) -> String {
             log::warn!("custody: the key log served is another branch: {e}");
             "Your key log doesn't match the one this computer saw before.".into()
         }
+        // `failed`'s sentences that say nothing changed hold before a publish only.
         e => match failed(e) {
-            Screen::Failed { message } => message,
+            Screen::Failed { message } => without_denial(&message),
             _ => unreachable!("failed() answers Failed"),
         },
     }
@@ -7750,6 +7751,25 @@ mod tests {
         let public = public_state_on(Some(&executor), &vault).await;
         assert_eq!(public.blocked.as_deref(), Some(OUTDATED_STORE));
         assert!(writes_to_store(executor.rpc().rpc()).is_empty());
+    }
+
+    /// After a publish (a restore that rotated, then failed to link this computer), a refusal keeps
+    /// what to do and drops "Nothing was changed": the rotation is published.
+    #[test]
+    fn a_refusal_after_a_publish_never_says_nothing_changed() {
+        for (code, message) in [
+            (409, "already-linked: d1"),
+            (409, "conflict: head"),
+            (400, "invalid: x"),
+        ] {
+            let e = ClientError::Rpc(RpcError {
+                code,
+                message: message.into(),
+            });
+            let after = after_publish(&e);
+            assert!(!after.contains("Nothing "), "{after}");
+            assert!(!after.is_empty());
+        }
     }
 
     #[test]

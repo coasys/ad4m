@@ -16,8 +16,8 @@ use std::sync::Arc;
 use ad4m_identity_client::flows::{master, requests, revoke};
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, ExecutorRpc, OsRandom, RpcError, StoreEndpoint, SystemClock, Vault, VaultError,
-    ViaExecutor, ViaStore,
+    ClientError, OsRandom, RpcError, StoreEndpoint, SystemClock, Vault, VaultError, ViaExecutor,
+    ViaStore,
 };
 use ad4m_identity_core::link::{match_code, may_keep_master};
 use ad4m_identity_core::record::{claims_master, DeviceEntry, DeviceKind, HoldsMaster};
@@ -710,22 +710,24 @@ impl PhoneIdentity {
         })
     }
 
-    /// Whether "Take the master key" has something to do, without doing it: a master key another
-    /// device sent waits in this phone's inbox, or the mark for the key this phone keeps is still
-    /// owed to the record ([`receipt_owed`]), which [`Self::take_master`] makes. No prompt, and a
-    /// waiting message stays for the take. Reads the store, so a key put there since the last
-    /// read is seen.
+    /// Whether a master key another device sent waits in this phone's inbox: a message of kind
+    /// `master`, nothing else. No prompt, and the message stays for [`Self::take_master`]. Reads
+    /// the store, so a key put there since the last read is seen. A mark still owed to the record
+    /// is [`Self::record_owed`], not this.
     pub fn master_waiting(&self) -> Result<bool, PhoneKeyError> {
+        self.parts.member(&self.vault)?;
+        let exec = self.parts.executor(None)?;
+        block_on(exec.waiting_masters())
+            .map(|waiting| !waiting.is_empty())
+            .map_err(rpc)
+    }
+
+    /// Whether this phone owes the record its mark for the master key it keeps ([`receipt_owed`]);
+    /// [`Self::take_master`] makes the mark. Apart from [`Self::master_waiting`]: a take whose
+    /// record write failed after the key was kept leaves both true until the next take. No prompt.
+    pub fn record_owed(&self) -> Result<bool, PhoneKeyError> {
         let (scid, _) = self.parts.member(&self.vault)?;
         let exec = self.parts.executor(None)?;
-        let listed =
-            block_on(exec.rpc().call("identity.inbox", serde_json::json!({}))).map_err(rpc)?;
-        if listed
-            .as_array()
-            .is_some_and(|messages| messages.iter().any(|m| m["kind"] == "master"))
-        {
-            return Ok(true);
-        }
         block_on(receipt_owed(&exec, self.vault.as_ref(), &scid)).map_err(phone_error)
     }
 

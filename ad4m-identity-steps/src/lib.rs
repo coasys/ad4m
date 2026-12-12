@@ -38,5 +38,5 @@ pub use restore::{
     enrol_again, finish_restore, listed, lock_out_of, record_note, revoke_again, RestoreDevice,
 };
 pub use rotate::rotate_with_words;
-pub use rpc::rpc_sentence;
+pub use rpc::{rpc_sentence, without_denial};
 pub use words::{words_refused, NOT_THESE_WORDS, WRONG_CONFIRM};

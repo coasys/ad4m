@@ -268,7 +268,7 @@ mod tests {
         let refused = refused_for_good(&e, "did:scid:coasys:1:x").expect("a 400 is for good");
         assert!(
             !refused.message.to_lowercase().contains("try again")
-                && refused.message.contains("Discard"),
+                && !refused.message.contains("Discard"),
             "{}",
             refused.message
         );

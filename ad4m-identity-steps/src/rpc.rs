@@ -44,18 +44,45 @@ pub fn rpc_sentence(e: &RpcError) -> String {
 }
 
 /// The sentence for a refusal that will not change on a second try (the identity service refuses
-/// the identity itself): it never says "try again", and points at Discard, the action the screen
-/// offers.
+/// the identity itself): it never says "try again", and names no control, because the desktop
+/// and the phone offer different ones (the desktop screen shows Discard beside it).
 pub fn refusal_sentence(e: &RpcError) -> String {
     log::warn!("custody: the identity service refused for good: {e}");
-    "The identity service won't accept this identity, and trying again won't change that. Choose \
-     Discard to start over."
+    "The identity service won't accept this identity, and trying again won't change that."
+        .to_string()
+}
+
+/// `text` without the sentences that say nothing was signed, sent or changed ("Nothing …"): they
+/// hold before a publish only, and a step that failed after its publish uses the rest.
+pub fn without_denial(text: &str) -> String {
+    text.split_inclusive(". ")
+        .filter(|part| !part.trim_start().starts_with("Nothing "))
+        .collect::<String>()
+        .trim_end()
         .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_denial_drops_only_the_nothing_sentences() {
+        assert_eq!(
+            without_denial(
+                "Another device changed your identity first. Nothing was changed. Try again."
+            ),
+            "Another device changed your identity first. Try again."
+        );
+        assert_eq!(
+            without_denial("Too many tries. Wait a minute."),
+            "Too many tries. Wait a minute."
+        );
+        assert_eq!(
+            without_denial("Something failed. Nothing was signed."),
+            "Something failed."
+        );
+    }
 
     fn rpc(code: u16, message: &str) -> RpcError {
         RpcError {
@@ -127,7 +154,7 @@ mod tests {
         for (code, message) in [(400, "invalid: malformed"), (403, "forbidden: x")] {
             let sentence = refusal_sentence(&rpc(code, message));
             assert!(
-                !sentence.to_lowercase().contains("try again") && sentence.contains("Discard"),
+                !sentence.to_lowercase().contains("try again") && !sentence.contains("Discard"),
                 "{sentence}"
             );
         }
