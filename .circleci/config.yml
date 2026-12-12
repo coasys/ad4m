@@ -451,8 +451,10 @@ commands:
           no_output_timeout: 30m
       - run:
           # The identity suite's tools: the integration runners compile no Rust.
-          # One invocation with `ad4m`: the holder reaches the executor through rust-client,
-          # whose TLS needs OpenSSL, and only `ad4m`'s graph vendors it (no system OpenSSL here).
+          # One invocation with `ad4m`: the holder reaches the executor through rust-client.
+          # There is no system OpenSSL here, so this passes `ad4m-client/vendored`,
+          # the same feature list as the identity-client test. A different list
+          # is a second registry graph and the test compiles it from scratch.
           # The JSON on stdout is the artifact list. Diagnostics stay on stderr.
           # Different features from the cli build, so this graph is recorded too.
           name: Build identity-store and the identity test holder
@@ -461,10 +463,28 @@ commands:
             units_json=$(mktemp)
             cargo build --release -p ad4m -p identity-store -p ad4m-identity-client \
               --bin identity-store --example holder \
-              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored \
               --message-format=json-render-diagnostics > "$units_json"
             bash .circleci/scripts/release-units.sh record < "$units_json"
             rm -f "$units_json"
+            # cargo test also links this crate's dev-dependencies, and that
+            # changes feature unification, so the registry hashes differ from
+            # the cargo build above. Record the test graph. It can overwrite
+            # ad4m-ldk's unhashed rlib, which the executor unit already
+            # linked. Shelter that output and put it back, and drop the ldk
+            # fingerprint this compile adds, so the archive does not pair the
+            # executor's rlib with the test graph's unit.
+            shelter=$(mktemp -d)
+            trap 'rm -rf "$shelter"' EXIT
+            bash .circleci/scripts/release-units.sh shelter "$shelter"
+            units_json=$(mktemp)
+            cargo test --release -p ad4m-identity-client \
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored \
+              --no-run \
+              --message-format=json-render-diagnostics > "$units_json"
+            bash .circleci/scripts/release-units.sh record < "$units_json"
+            rm -f "$units_json"
+            bash .circleci/scripts/release-units.sh unshelter "$shelter"
           no_output_timeout: 30m
 
   build_integration_inputs:
@@ -813,6 +833,12 @@ jobs:
           name: Test release-units.sh
           command: bash .circleci/scripts/release-units.test.sh
       - run:
+          # Tiny crate in a temp git repo, no network. Copies cli/build.rs.
+          # An edit, an empty commit, and a packed ref rerun the script; an
+          # untracked file does not, and a deleted tracked file reruns once.
+          name: Test cli/build.rs reruns when git metadata changes
+          command: bash .circleci/scripts/cli-build-rerun.test.sh
+      - run:
           # Tiny crates, no network. A function body changes between two builds
           # on one target; the stale unit must not be what the test runs.
           name: Test release-units.sh does not reuse a stale function body
@@ -1145,9 +1171,12 @@ jobs:
           name: cli and identity client tests
           when: always
           command: |
-            bash .circleci/scripts/with-release-root.sh \
+            # fingerprint=info names the dirty reason when a restored unit is rebuilt.
+            CARGO_LOG=cargo::core::compiler::fingerprint=info \
+              bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m
-            bash .circleci/scripts/with-release-root.sh \
+            CARGO_LOG=cargo::core::compiler::fingerprint=info \
+              bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m-identity-client \
               --features ad4m-identity-client/ws,ad4m-identity-client/test-vault,ad4m-identity-client/store,ad4m-client/vendored
           no_output_timeout: 30m
