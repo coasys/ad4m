@@ -25,11 +25,27 @@
 //! delta's record. (Syncs never write shapes: only the member who mounts
 //! does, with a new entry.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+
+tokio::task_local! {
+    static MOUNT_APPLY: ();
+}
+
+/// True on the task that is applying a mount's own mirror write. That task
+/// manages digests itself. Another task's removal is recorded even while
+/// this task holds the apply lock.
+pub(crate) fn mount_apply_owns_this_task() -> bool {
+    MOUNT_APPLY.try_with(|_| ()).is_ok()
+}
+
+/// Run `fut` as the mount's own mirror write.
+pub(crate) async fn within_mount_apply<F: std::future::Future>(fut: F) -> F::Output {
+    MOUNT_APPLY.scope((), fut).await
+}
 
 use crate::languages::mount_types::{MountDelta, MountState};
 
@@ -62,6 +78,10 @@ pub(crate) struct MountSlot {
     /// Entry authorising activation; None only during a local mount's preparation.
     pub(crate) entry_revision: Option<String>,
     pub(crate) observed_shapes_version: Option<String>,
+    /// Sequence of the sync that recorded `observed_shapes_version`. An
+    /// older sync does not overwrite a newer observation, even when the
+    /// newer sync failed before its snapshot was applied.
+    observed_seq: u64,
     /// The sequence number of the last applied snapshot.
     last_snapshot: u64,
     /// Per record address, the sequence number of the delta that last
@@ -81,6 +101,9 @@ pub(crate) struct MountSlot {
     /// sweeps only addresses that left the snapshot, so an unchanged
     /// snapshot reads and writes nothing.
     pub(crate) digests: HashMap<String, u64>,
+    /// Addresses that have marked links but no digest that matches them.
+    /// The incremental sweep still removes them when they leave the snapshot.
+    pub(crate) partial: HashSet<String>,
     /// First observed time for records that omit a timestamp; stable across resyncs.
     pub(crate) fallback_times: HashMap<String, String>,
 }
@@ -134,6 +157,41 @@ impl MountSlot {
         self.last_snapshot = seq;
         self.seen.retain(|_, s| *s > seq);
     }
+
+    /// Record the shapes version `seq` read, unless a newer sync already did.
+    pub(crate) fn note_observed_shapes(&mut self, seq: u64, version: &str) {
+        if seq >= self.observed_seq {
+            self.observed_shapes_version = Some(version.to_string());
+            self.observed_seq = seq;
+        }
+    }
+
+    /// `complete` stores `digest`. Anything else drops the previous digest:
+    /// a later snapshot of the old record must not treat it as current.
+    /// A partial write stays in `partial` while marked links remain.
+    pub(crate) fn remember_record(
+        &mut self,
+        address: &str,
+        digest: u64,
+        complete: bool,
+        marked_left: bool,
+    ) {
+        if complete {
+            self.partial.remove(address);
+            self.digests.insert(address.to_string(), digest);
+        } else if marked_left {
+            self.digests.remove(address);
+            self.partial.insert(address.to_string());
+        } else {
+            self.digests.remove(address);
+            self.partial.remove(address);
+        }
+    }
+
+    pub(crate) fn forget_record(&mut self, address: &str) {
+        self.digests.remove(address);
+        self.partial.remove(address);
+    }
 }
 
 /// Every mount slot of one perspective (`PerspectiveInstance::mount_lifecycles`).
@@ -151,9 +209,33 @@ pub(crate) struct MountLifecycles {
     /// Wakes the resync loop for a reconcile: a remote diff brought a mount
     /// entry (`touches_mount`), or a local change wants its peers' state.
     pub(crate) reconcile: Arc<Notify>,
+    /// Record addresses whose marked links were removed outside the mount
+    /// apply. Consumed before the next digest comparison. Not the apply lock:
+    /// a removal can land while that lock is held for a different record.
+    pending_drops: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl MountLifecycles {
+    /// Remember that a marked link of `lang://address` was removed outside
+    /// the mount's own apply. Idempotent.
+    pub(crate) fn note_digest_drop(&self, lang: &str, address: &str) {
+        self.pending_drops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(lang.to_string())
+            .or_default()
+            .insert(address.to_string());
+    }
+
+    /// Take the addresses removed outside the apply since the last call.
+    pub(crate) fn take_digest_drops(&self, lang: &str) -> HashSet<String> {
+        self.pending_drops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(lang)
+            .unwrap_or_default()
+    }
+
     /// `lang`'s slot when one already exists. Does not create a slot: a
     /// removal outside the mount must not invent lifecycle state.
     pub(crate) fn existing(&self, lang: &str) -> Option<Arc<AsyncMutex<MountSlot>>> {
@@ -173,12 +255,14 @@ impl MountLifecycles {
                     generation: 0,
                     entry_revision: None,
                     observed_shapes_version: None,
+                    observed_seq: 0,
                     last_snapshot: 0,
                     seen: HashMap::new(),
                     note: None,
                     queued: Vec::new(),
                     queue_overflowed: false,
                     digests: HashMap::new(),
+                    partial: HashSet::new(),
                     fallback_times: HashMap::new(),
                 }))
             })
@@ -227,6 +311,7 @@ impl MountLifecycles {
         slot.queued.clear();
         slot.queue_overflowed = false;
         slot.digests.clear();
+        slot.partial.clear();
         slot.fallback_times.clear();
         slot.last_snapshot = 0;
         slot.seen.clear();

@@ -1402,3 +1402,240 @@ async fn a_future_entry_refuses_shape_install() {
     assert!(p.get_shape("mounttest://MountThing").is_err());
     assert_eq!(p.purpose_of(&lang).await.unwrap().as_deref(), Some("tasks"));
 }
+
+/// A newer sync that fails its snapshot still records the shapes version it
+/// read. An older sync, resumed afterwards, must not overwrite that.
+#[tokio::test]
+async fn an_older_sync_does_not_overwrite_a_newer_shapes_observation() {
+    use super::mount_gates::{gates, MountPoint};
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let gate = gates::arm(&lang, MountPoint::SnapshotFetched);
+    let mut older = p.clone();
+    let older_lang = lang.clone();
+    let older_sync = tokio::spawn(async move { older.sync_mount(&older_lang).await });
+    gate.arrived().await;
+    interact(
+        &format!("{lang}://project"),
+        "setVersion",
+        json!({"version": "3"}),
+    )
+    .await
+    .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t1", "emit": false}),
+    )
+    .await
+    .unwrap();
+    gates::fail_next_removal();
+    let err = p.sync_mount(&lang).await.unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    gate.release();
+    older_sync.await.unwrap().unwrap();
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    // `shapesVersion` is the entry, which still names 2. `shapesBehind` stays
+    // set only while the newer observation (3) is the one the slot kept.
+    assert_eq!(listed[0]["shapesBehind"], true, "{listed}");
+    assert_eq!(listed[0]["shapesVersion"], "2", "{listed}");
+}
+
+fn removal_input(link: &DecoratedLinkExpression) -> crate::types::LinkExpressionInput {
+    crate::types::LinkExpressionInput {
+        author: link.author.clone(),
+        timestamp: link.timestamp.clone(),
+        status: link.status.clone(),
+        data: crate::types::LinkInput {
+            source: link.data.source.clone(),
+            predicate: link.data.predicate.clone(),
+            target: link.data.target.clone(),
+        },
+        proof: crate::types::ExpressionProofInput {
+            key: Some(link.proof.key.clone()),
+            signature: Some(link.proof.signature.clone()),
+            anchor: link.proof.anchor,
+            ..Default::default()
+        },
+    }
+}
+
+async fn marked_title(p: &PerspectiveInstance, lang: &str) -> Option<DecoratedLinkExpression> {
+    lang_links(p, lang).await.into_iter().find(|l| {
+        l.data.predicate.as_deref() == Some("mounttest://title")
+            && p.sparql_store.is_mount_link(l).unwrap_or(false)
+    })
+}
+
+/// `perspective.removeLinks` goes through `link_mutations`, not `remove_links`.
+#[tokio::test]
+async fn a_bulk_removal_drops_the_record_digest() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let title = marked_title(&p, &lang).await.expect("marked title");
+    p.link_mutations(
+        crate::types::LinkMutations {
+            additions: vec![],
+            removals: vec![removal_input(&title)],
+        },
+        LinkStatus::Local,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    assert!(
+        marked_title(&p, &lang).await.is_some(),
+        "the bulk removal left the digest, so the sync skipped the record"
+    );
+}
+
+/// A removal that lands while a sync holds the apply lock is still consumed
+/// before the next digest comparison.
+#[tokio::test]
+async fn a_removal_during_a_sync_drops_the_record_digest() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let title = marked_title(&p, &lang).await.expect("marked title");
+    let slot = p.mount_lifecycles.existing(&lang).expect("slot");
+    let guard = slot.lock_owned().await;
+    p.remove_link(LinkExpression::from(title), None)
+        .await
+        .unwrap();
+    drop(guard);
+    p.sync_mount(&lang).await.unwrap();
+    assert!(
+        marked_title(&p, &lang).await.is_some(),
+        "the removal was dropped because the apply lock was held"
+    );
+}
+
+/// A batched removal counts when the batch commits, not when it is staged.
+#[tokio::test]
+async fn a_batch_commit_drops_the_record_digest() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let title = marked_title(&p, &lang).await.expect("marked title");
+    let batch = p.create_batch().await;
+    p.remove_link(LinkExpression::from(title), Some(batch.clone()))
+        .await
+        .unwrap();
+    p.commit_batch(batch, &ctx).await.unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    assert!(
+        marked_title(&p, &lang).await.is_some(),
+        "the committed batch left the digest, so the sync skipped the record"
+    );
+}
+
+fn signed_title(
+    lang: &str,
+    address: &str,
+    title: &str,
+    signer: &crate::agent::signatures::TestSigner,
+    when: chrono::DateTime<chrono::Utc>,
+) -> LinkExpression {
+    use crate::perspectives::model_query::utils::literal_target;
+    let data = Link {
+        source: format!("{lang}://{address}"),
+        predicate: Some("mounttest://title".into()),
+        target: literal_target(&json!(title)).unwrap(),
+    }
+    .normalize();
+    let mut link = LinkExpression::from(signer.sign_at(data, when));
+    link.status = Some(LinkStatus::Shared);
+    link
+}
+
+/// A replacement that cannot finish clears the digest of the record it replaced.
+#[tokio::test]
+async fn an_incomplete_replacement_clears_the_old_digest() {
+    use crate::agent::signatures::TestSigner;
+    use chrono::{SecondsFormat, TimeZone};
+    let lang = load_mount_test_language().await;
+    let signer = TestSigner::generate();
+    let when = chrono::Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let timestamp = when.to_rfc3339_opts(SecondsFormat::Millis, true);
+    interact(
+        &format!("{lang}://project"),
+        "setProvenance",
+        json!({"author": signer.did, "timestamp": timestamp}),
+    )
+    .await
+    .unwrap();
+    create(&lang, json!({"title": "old"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    p.sparql_store
+        .add_link(&signed_title(&lang, "t1", "new", &signer, when))
+        .unwrap();
+    interact(&format!("{lang}://t1"), "update", json!({"title": "new"}))
+        .await
+        .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    interact(&format!("{lang}://t1"), "update", json!({"title": "old"}))
+        .await
+        .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    let title = marked_title(&p, &lang)
+        .await
+        .expect("the old title was not restored");
+    assert!(title.data.target.contains("old"), "{title:?}");
+}
+
+/// A record that was only partly mirrored is removed when it leaves the snapshot.
+#[tokio::test]
+async fn a_partial_mirror_is_swept_when_the_record_leaves() {
+    use crate::agent::signatures::TestSigner;
+    use chrono::{SecondsFormat, TimeZone};
+    let lang = load_mount_test_language().await;
+    let signer = TestSigner::generate();
+    let when = chrono::Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let timestamp = when.to_rfc3339_opts(SecondsFormat::Millis, true);
+    interact(
+        &format!("{lang}://project"),
+        "setProvenance",
+        json!({"author": signer.did, "timestamp": timestamp}),
+    )
+    .await
+    .unwrap();
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.sparql_store
+        .add_link(&signed_title(&lang, "t1", "a", &signer, when))
+        .unwrap();
+    p.mount(&lang).await.unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t1", "emit": false}),
+    )
+    .await
+    .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    let marked: Vec<_> = lang_links(&p, &lang)
+        .await
+        .into_iter()
+        .filter(|l| {
+            l.data.source == format!("{lang}://t1")
+                && p.sparql_store.is_mount_link(l).unwrap_or(false)
+        })
+        .collect();
+    assert!(
+        marked.is_empty(),
+        "the partial record was not swept: {marked:?}"
+    );
+    assert_eq!(things(&p).await.len(), 1);
+}

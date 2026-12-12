@@ -334,6 +334,9 @@ impl PerspectiveInstance {
                 "{lang_address} is no longer mounted in purpose {purpose}"
             ));
         };
+        // Taken before the read, same as a sync, so an older read cannot
+        // overwrite a newer observation.
+        let seq = next_mount_seq();
         let shapes = {
             let (l, o) = (lang_address.to_string(), owner.clone());
             crate::languages::mount_init::read_mount(lang_address, move || {
@@ -346,7 +349,8 @@ impl PerspectiveInstance {
             })
             .await?
         };
-        self.note_shapes_behind(lang_address, &shapes.version).await;
+        self.note_shapes_behind(lang_address, seq, &shapes.version)
+            .await;
         let in_force = self.purposes_in_force().await?;
         let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
         if current.map(|e| e.hash.as_str()) != Some(revision.as_str()) {
@@ -383,7 +387,7 @@ impl PerspectiveInstance {
                 "{lang_address} was unmounted while it was being mounted"
             ));
         }
-        slot.observed_shapes_version = Some(shapes.version.clone());
+        slot.note_observed_shapes(seq, &shapes.version);
         // From here the mount is in force: the entry is written.
         let entry = self
             .install_mount_shapes(lang_address, purpose, &shapes, &owner, None)
@@ -437,8 +441,16 @@ impl PerspectiveInstance {
         let written = async {
             let own = self.mount_own_classes(lang_address).await?;
             let (records, skipped) = self.stage_records(lang_address, &own, entries);
-            self.write_snapshot(lang_address, slot, records, skipped, seq)
-                .await?;
+            // The mount's own removals must not invalidate the digests this
+            // snapshot stores. A caller that already set the task local nests.
+            super::mount_lifecycle::within_mount_apply(self.write_snapshot(
+                lang_address,
+                slot,
+                records,
+                skipped,
+                seq,
+            ))
+            .await?;
             Ok::<(), AnyError>(())
         }
         .await;
@@ -455,9 +467,13 @@ impl PerspectiveInstance {
         queued.sort_by_key(|(_, seq)| *seq);
         let overflowed = std::mem::replace(&mut slot.queue_overflowed, false);
         for (delta, delta_seq) in queued {
-            if let Err(e) = self
-                .apply_delta_in(lang_address, slot, &delta, delta_seq)
-                .await
+            if let Err(e) = super::mount_lifecycle::within_mount_apply(self.apply_delta_in(
+                lang_address,
+                slot,
+                &delta,
+                delta_seq,
+            ))
+            .await
             {
                 log::warn!(
                     "perspective {}: a delta queued while {lang_address} mounted failed: {e}",
@@ -486,7 +502,7 @@ impl PerspectiveInstance {
             return Err(anyhow!("injected mirror cleanup failure"));
         }
         if !doomed.is_empty() {
-            self.remove_links(doomed, None).await?;
+            super::mount_lifecycle::within_mount_apply(self.remove_links(doomed, None)).await?;
         }
         Ok(())
     }
@@ -662,26 +678,35 @@ impl PerspectiveInstance {
         if slot.snapshot_is_stale(seq) {
             return Ok(MountSyncReport::default());
         }
-        // A sync that does not apply leaves the observed version alone, so
-        // a stale pass cannot clear `shapesBehind` a newer sync recorded.
-        slot.observed_shapes_version = Some(shapes.version.clone());
-        self.log_shapes_behind(lang_address, &shapes.version).await;
+        // A stale sync returned above and left the observation alone. A
+        // newer sync records the version it read even if the snapshot write
+        // then fails. An older sync does not overwrite that.
+        slot.note_observed_shapes(seq, &shapes.version);
+        let observed = slot.observed_shapes_version.clone().unwrap_or_default();
+        self.log_shapes_behind(lang_address, &observed).await;
         let own = self.mount_own_classes(lang_address).await?;
         let (records, skipped) = self.stage_records(lang_address, &own, &snapshot.entries);
-        self.write_snapshot(lang_address, &mut slot, records, skipped, seq)
-            .await
+        super::mount_lifecycle::within_mount_apply(self.write_snapshot(
+            lang_address,
+            &mut slot,
+            records,
+            skipped,
+            seq,
+        ))
+        .await
     }
 
     /// Log once per sync when `lang`'s language reports a shapes version
     /// the entry in force does not name (design §2.4: `shapesBehind`; a
     /// member adopts the new version with a new entry).
     #[cfg(not(target_arch = "wasm32"))]
-    async fn note_shapes_behind(&self, lang_address: &str, version: &str) {
-        self.mount_lifecycles
-            .lock(lang_address)
-            .await
-            .observed_shapes_version = Some(version.to_string());
-        self.log_shapes_behind(lang_address, version).await;
+    async fn note_shapes_behind(&self, lang_address: &str, seq: u64, version: &str) {
+        let observed = {
+            let mut slot = self.mount_lifecycles.lock(lang_address).await;
+            slot.note_observed_shapes(seq, version);
+            slot.observed_shapes_version.clone().unwrap_or_default()
+        };
+        self.log_shapes_behind(lang_address, &observed).await;
     }
 
     /// Log when `version` is not the one the entry in force names. Does not
@@ -795,9 +820,11 @@ impl PerspectiveInstance {
         // leaves it alone.
         let mut wanted: HashSet<String> = skipped.iter().map(|s| s.address.clone()).collect();
         report.skipped = skipped;
-        let first = slot.digests.is_empty();
         // The ledger is read at most once per snapshot, and only when a
         // record changed; `write_record` adds what it writes.
+        for address in self.mount_lifecycles.take_digest_drops(lang_address) {
+            slot.digests.remove(&address);
+        }
         let mut written: Option<MountWritten> = None;
         let mut changed = Vec::new();
         // Track the digests this pass will write without advancing the slot
@@ -839,9 +866,7 @@ impl PerspectiveInstance {
             let (r, complete) = self
                 .write_record(lang_address, ledger, record, current)
                 .await?;
-            if complete {
-                slot.digests.insert(address, digest);
-            }
+            slot.remember_record(&address, digest, complete, !current.is_empty());
             report.added += r.added;
             report.removed += r.removed;
         }
@@ -852,7 +877,7 @@ impl PerspectiveInstance {
         // Addresses whose marked links were removed. Their digests go only
         // after that removal commits, so a failed removal is retried.
         let mut swept = Vec::new();
-        let doomed: Vec<LinkExpression> = if first {
+        let doomed: Vec<LinkExpression> = if slot.digests.is_empty() && slot.partial.is_empty() {
             self.owned_links(lang_address)
                 .await?
                 .into_iter()
@@ -860,12 +885,15 @@ impl PerspectiveInstance {
                 .map(LinkExpression::from)
                 .collect()
         } else {
-            let gone: Vec<String> = slot
+            let mut gone: Vec<String> = slot
                 .digests
                 .keys()
+                .chain(slot.partial.iter())
                 .filter(|address| !keep(address))
                 .cloned()
                 .collect();
+            gone.sort();
+            gone.dedup();
             let mut doomed = Vec::new();
             for address in &gone {
                 let ledger = match written.as_mut() {
@@ -886,7 +914,7 @@ impl PerspectiveInstance {
                     .collect();
                 // Nothing left to restore: the address can leave the slot.
                 if marked.is_empty() {
-                    slot.digests.remove(address);
+                    slot.forget_record(address);
                     continue;
                 }
                 doomed.extend(marked);
@@ -898,7 +926,7 @@ impl PerspectiveInstance {
             report.removed += self.remove_links(doomed, None).await?.len();
         }
         for address in swept {
-            slot.digests.remove(&address);
+            slot.forget_record(&address);
         }
         slot.snapshot_applied(seq);
         Ok(report)
@@ -980,8 +1008,13 @@ impl PerspectiveInstance {
             );
             return Ok(MountSyncReport::default());
         };
-        self.apply_delta_in(lang_address, &mut slot, delta, seq)
-            .await
+        super::mount_lifecycle::within_mount_apply(self.apply_delta_in(
+            lang_address,
+            &mut slot,
+            delta,
+            seq,
+        ))
+        .await
     }
 
     /// Queue a pushed delta during mounting, or apply it if activation finished
@@ -997,9 +1030,13 @@ impl PerspectiveInstance {
         match slot.phase {
             MountPhase::Mounting => slot.queue_delta(delta, seq),
             MountPhase::Active => {
-                return self
-                    .apply_delta_in(lang_address, &mut slot, delta, seq)
-                    .await;
+                return super::mount_lifecycle::within_mount_apply(self.apply_delta_in(
+                    lang_address,
+                    &mut slot,
+                    delta,
+                    seq,
+                ))
+                .await;
             }
             MountPhase::Inactive => {}
         }
@@ -1015,6 +1052,9 @@ impl PerspectiveInstance {
         seq: u64,
     ) -> Result<MountSyncReport, AnyError> {
         let mut report = MountSyncReport::default();
+        for address in self.mount_lifecycles.take_digest_drops(lang_address) {
+            slot.digests.remove(&address);
+        }
         let own = self.mount_own_classes(lang_address).await?;
         let mut written = self.mount_written(lang_address)?;
         let (records, skipped) = self.stage_records(lang_address, &own, &delta.changed);
@@ -1040,9 +1080,7 @@ impl PerspectiveInstance {
                 .write_record(lang_address, &mut written, record, &mut current)
                 .await?;
             slot.delta_applied(&address, seq);
-            if complete {
-                slot.digests.insert(address, digest);
-            }
+            slot.remember_record(&address, digest, complete, !current.is_empty());
             report.added += r.added;
             report.removed += r.removed;
         }
@@ -1068,7 +1106,7 @@ impl PerspectiveInstance {
             // A failed removal leaves the sequence unapplied and the digest
             // in place, so the next sync removes the address again.
             slot.delta_applied(address, seq);
-            slot.digests.remove(address);
+            slot.forget_record(address);
         }
         Ok(report)
     }
@@ -1249,7 +1287,7 @@ impl PerspectiveInstance {
             // Unmounted meanwhile: that wins.
             return Ok(());
         }
-        slot.observed_shapes_version = Some(shapes.version.clone());
+        slot.note_observed_shapes(seq, &shapes.version);
         if !self
             .mount_entry_is_current(entry)
             .await
@@ -1329,25 +1367,22 @@ impl PerspectiveInstance {
         self.mount_lifecycles.reconcile.notify_one();
     }
 
-    /// Drop the remembered digest of the record at `source` (`lang://address`)
-    /// when a removal outside the mount deleted one of its marked links.
-    /// A slot the mount currently holds is left alone: that removal is the
-    /// mount's own write, and the digest it stores afterwards is the one
-    /// that counts. No slot is created for a link that was never mounted.
+    /// Remember that a marked link of `source` (`lang://address`) was removed
+    /// outside the mount's own apply. The next snapshot or delta consumes
+    /// that before it compares digests. The apply lock is not consulted:
+    /// a removal of one record can land while the lock is held for another.
+    /// The mount's own apply does not call this for its own writes.
     pub(super) fn forget_mirror_digest(&self, source: &str) {
+        if super::mount_lifecycle::mount_apply_owns_this_task() {
+            return;
+        }
         let Some((lang, address)) = source.split_once("://") else {
             return;
         };
-        if lang.is_empty() || address.is_empty() {
+        if lang.is_empty() || address.is_empty() || self.mount_lifecycles.existing(lang).is_none() {
             return;
         }
-        let Some(slot) = self.mount_lifecycles.existing(lang) else {
-            return;
-        };
-        let Ok(mut guard) = slot.try_lock_owned() else {
-            return;
-        };
-        guard.digests.remove(address);
+        self.mount_lifecycles.note_digest_drop(lang, address);
     }
 
     /// The languages of every purpose in force, sorted, each once.
@@ -1712,12 +1747,15 @@ impl PerspectiveInstance {
                     _ => std::slice::from_ref(value),
                 };
                 let mut targets = Vec::with_capacity(values.len());
+                let mut seen_targets = HashSet::new();
                 for item in values {
                     if item.is_null() {
                         continue;
                     }
                     let target = literal_target(item)?;
-                    targets.push(target.clone());
+                    if seen_targets.insert(target.clone()) {
+                        targets.push(target.clone());
+                    }
                     push(&prop.predicate, target)?;
                 }
                 // An array is a sequence, but hydration restores only an order it

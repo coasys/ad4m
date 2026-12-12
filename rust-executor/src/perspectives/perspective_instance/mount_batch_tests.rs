@@ -794,3 +794,54 @@ async fn expand_entry_keeps_scalars_whole_and_rejects_metadata() {
         "a metadata predicate must fail the record: {err}"
     );
 }
+
+/// A repeated collection target is ordered once, in first-seen order.
+#[tokio::test]
+async fn a_duplicate_collection_target_is_ordered_once() {
+    use crate::perspectives::model_query::utils::literal_target;
+    use crate::perspectives::ordering::{
+        create_strategy, parse_ordering_entries, COLLECTION_ORDER_PREDICATE,
+    };
+    use crate::perspectives::shacl_parser::SHACLShape;
+
+    let (mut perspective, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let shape: SHACLShape = serde_json::from_value(json!({
+        "target_class": "meta://Thing",
+        "properties": [
+            {"path": "meta://tag", "name": "tags", "collection": true, "ordering": "linkedList"}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![shape], &ctx)
+        .await
+        .unwrap();
+    let entry = MountEntry {
+        r#class: "meta://Thing".into(),
+        address: "t".into(),
+        data: json!({"tags": ["z", "z", "a"]}),
+        author: None,
+        timestamp: None,
+    };
+    let links = perspective
+        .expand_entry("meta://Thing", &entry, "meta://t")
+        .unwrap();
+    let z = literal_target(&json!("z")).unwrap();
+    let a = literal_target(&json!("a")).unwrap();
+    let order: Vec<String> = links
+        .iter()
+        .filter(|l| l.predicate.as_deref() == Some(COLLECTION_ORDER_PREDICATE))
+        .map(|l| l.target.clone())
+        .collect();
+    let entries = parse_ordering_entries(&order, "meta://tag");
+    let members = vec![(z.clone(), "0".into()), (a.clone(), "0".into())];
+    let got = create_strategy("linkedList")
+        .unwrap()
+        .reconstruct(&members, &entries);
+    assert_eq!(
+        got,
+        vec![z, a],
+        "duplicate target ordered itself: {entries:?}"
+    );
+}

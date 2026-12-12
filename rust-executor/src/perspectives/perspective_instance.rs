@@ -4422,6 +4422,20 @@ impl PerspectiveInstance {
         self.write_link_diff(diff, own)
     }
 
+    /// `(language, address)` when `link` is a marked mirror link, read before
+    /// the store deletes the mark with the link.
+    fn mirror_drop_of(&self, link: &LinkExpression) -> Option<(String, String)> {
+        let decorated = DecoratedLinkExpression::from((link.clone(), LinkStatus::Local));
+        if !self.sparql_store.is_mount_link(&decorated).unwrap_or(false) {
+            return None;
+        }
+        let (lang, address) = link.data.source.split_once("://")?;
+        if lang.is_empty() || address.is_empty() {
+            return None;
+        }
+        Some((lang.to_string(), address.to_string()))
+    }
+
     /// The store write of [`Self::persist_link_diff`], for a caller that holds `persist_lock`
     /// and has filled the key map for the signers of `diff`
     /// ([`crate::identity::prepare_link_signers`]). `own` as it takes it.
@@ -4475,9 +4489,22 @@ impl PerspectiveInstance {
                 .chain(additions.iter())
                 .map(|link| &link.data),
         );
+        // The mark is deleted with the link, so read it first. A mount apply
+        // manages its own digests and must not record its own removals.
+        let mirror_drops = if mount_lifecycle::mount_apply_owns_this_task() {
+            Vec::new()
+        } else {
+            removals
+                .iter()
+                .filter_map(|link| self.mirror_drop_of(link))
+                .collect::<Vec<_>>()
+        };
         // Only the links the write changed count: a link added again, or removed when the
         // store did not hold it, does not.
         let (added, removed) = self.sparql_store.apply_diff(&removals, &additions, own)?;
+        for (lang, address) in mirror_drops {
+            self.mount_lifecycles.note_digest_drop(&lang, &address);
+        }
         if touches {
             self.clear_shape_cache();
         }
