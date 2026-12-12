@@ -7660,7 +7660,7 @@ mod tests {
                 now - MANAGED_USER_ONLINE_WINDOW_S - 5,
             ),
         ];
-        let rows: Vec<serde_json::Value> = users
+        let mut rows: Vec<serde_json::Value> = users
             .iter()
             .map(|(email, did, last_seen)| {
                 serde_json::json!({
@@ -7668,7 +7668,16 @@ mod tests {
                 })
             })
             .collect();
+        // A billing import replaces the whole history and refuses a snapshot
+        // that names no existing user: carry each user the shared database
+        // holds (another test may have seeded one).
         Ad4mDb::with_global_instance(|db| {
+            rows.extend(db.list_users().unwrap().iter().map(|u| {
+                serde_json::json!({
+                    "username": u.username, "did": u.did,
+                    "last_seen": u.last_seen.map(|t| t as i64),
+                })
+            }));
             db.import_from_json(
                 serde_json::json!({ "users": rows, "unyt_settlements": [] }),
                 None,
