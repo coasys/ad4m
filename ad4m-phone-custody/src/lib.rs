@@ -144,7 +144,7 @@ pub enum PhoneKeyError {
     #[error("{key} may not keep the master key")]
     NotAKeeper { key: String },
     /// The request asks for a rotation, which needs the 12 words.
-    #[error("This request replaces the master key, which needs your recovery phrase. Answer it on a computer.")]
+    #[error("This request rotates the master key, which needs your recovery phrase. Answer it on a computer.")]
     NeedsWords,
     /// The offer, ticket or request ended (expired, cancelled, answered elsewhere).
     #[error("{reason}")]

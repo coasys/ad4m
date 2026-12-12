@@ -335,7 +335,7 @@ pub trait Vault: Send + Sync {
     /// ([`Vault::custody_epoch`], read before the caller's checks), as one atomic step: a key
     /// installed since, at any index, the same one included, is never the one forgotten
     /// ([`Forgot::Kept`] names the index kept then). None kept is [`Forgot::Forgot`]. The person
-    /// removed the key from this device, or a rotation replaced it. A caller never forgets on
+    /// removed the key from this device, or a rotation rotated it out. A caller never forgets on
     /// a `master_index` of `None`. A staged key stays: it may belong to a rotation in flight
     /// in another app sharing the vault, and only [`Vault::discard_staged`] removes it.
     fn forget_master_at(&self, scid: &str, epoch: u64) -> Result<Forgot, VaultError>;

@@ -530,7 +530,7 @@ pub(crate) fn stored_event(
 /// A key's standing at the stored head of its log, by the key index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Standing {
-    /// Revoked, unlinked, replaced (a master) or ended at or before the head: it signs nothing
+    /// Revoked, unlinked, rotated out (a master) or ended at or before the head: it signs nothing
     /// new.
     pub revoked: bool,
     /// The key carries the bot mark.
