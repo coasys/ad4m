@@ -1,0 +1,231 @@
+name: Deploy services
+
+# Deploys the identity store or the link server image that Publish images pushed for a tag,
+# by digest: staging first, then production once a reviewer of the `production` environment
+# approves. Setup of the hosts and the runners: deploy/services/README.md.
+#
+#   identity-store-v<version> / link-server-v<version> tag
+#     -> Publish images succeeds
+#     -> plan:       the digest from the tag's release (a moving tag is never deployed)
+#     -> staging:    deploy.sh on the staging runner, then a smoke test of the public URL
+#     -> production: the same, once the `production` environment's reviewers approve
+#
+# By hand (Run workflow): a service, a version (its release must hold the digest) and the
+# environments. Going back to an older version is a deploy of that version.
+#
+# No SSH key and no host secret is in GitHub: the jobs that touch a host run on a self-hosted
+# runner on that host (labels below) and call deploy/services/deploy.sh there, which reads the
+# host's own env file. The only credential a deploy job holds is this run's GITHUB_TOKEN, to
+# pull the image; it is dropped from the host when the job ends.
+
+on:
+  workflow_run:
+    workflows: ['Publish images']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service to deploy
+        required: true
+        type: choice
+        options: [identity-store, link-server]
+      version:
+        description: Version, as in the tag identity-store-v<version> / link-server-v<version>
+        required: true
+        type: string
+      environments:
+        description: Where to deploy
+        required: true
+        type: choice
+        default: staging-then-production
+        options: [staging, production, staging-then-production]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    # A tag run of Publish images that succeeded, or a manual run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    outputs:
+      service: ${{ steps.plan.outputs.service }}
+      image: ${{ steps.plan.outputs.image }}
+      version: ${{ steps.plan.outputs.version }}
+      staging: ${{ steps.plan.outputs.staging }}
+      production: ${{ steps.plan.outputs.production }}
+      staging_url: ${{ steps.plan.outputs.staging_url }}
+      production_url: ${{ steps.plan.outputs.production_url }}
+      health_path: ${{ steps.plan.outputs.health_path }}
+    steps:
+      - name: Read the digest from the tag's release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          # A tag run's head_branch is the tag.
+          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ENVIRONMENTS: ${{ inputs.environments }}
+          STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store.ad4m.dev' }}
+          PRODUCTION_IDENTITY_STORE_URL: ${{ vars.PRODUCTION_IDENTITY_STORE_URL || 'https://store.coasys.id' }}
+          STAGING_LINK_SERVER_URL: ${{ vars.STAGING_LINK_SERVER_URL || 'https://link.ad4m.dev' }}
+          PRODUCTION_LINK_SERVER_URL: ${{ vars.PRODUCTION_LINK_SERVER_URL }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            service=$INPUT_SERVICE
+            version=$INPUT_VERSION
+            environments=$INPUT_ENVIRONMENTS
+            tag="$service-v$version"
+          else
+            tag=$RUN_TAG
+            environments='staging-then-production'
+            case "$tag" in
+              identity-store-v*) service=identity-store ;;
+              link-server-v*) service=link-server ;;
+              *) echo "::error::Publish images ran for '$tag', which is no service tag"; exit 1 ;;
+            esac
+            version=${tag#"$service"-v}
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$'; then
+            echo "::error::'$version' is not a version"
+            exit 1
+          fi
+          image=ghcr.io/coasys/$service
+          # The release holds `Digest: `sha256:...``, written by the Publish images run that
+          # pushed the image (.github/actions/record-image-release).
+          body=$(gh release view "$tag" --json body --jq .body)
+          digest=$(printf '%s\n' "$body" | grep '^Digest: ' | grep -Eo 'sha256:[0-9a-f]{64}' | head -1 || true)
+          if [ -z "$digest" ]; then
+            echo "::error::the release of $tag holds no image digest; did Publish images finish for it?"
+            exit 1
+          fi
+          case "$environments" in
+            staging) staging=true; production=false ;;
+            production) staging=false; production=true ;;
+            *) staging=true; production=true ;;
+          esac
+          case "$service" in
+            identity-store)
+              staging_url=$STAGING_IDENTITY_STORE_URL
+              production_url=$PRODUCTION_IDENTITY_STORE_URL
+              health_path=/v1/health ;;
+            link-server)
+              staging_url=$STAGING_LINK_SERVER_URL
+              production_url=$PRODUCTION_LINK_SERVER_URL
+              health_path=/health ;;
+          esac
+          if [ "$production" = true ] && [ -z "$production_url" ]; then
+            echo "::error::set the repository variable PRODUCTION_$(printf '%s' "$service" | tr 'a-z-' 'A-Z_')_URL: the smoke test needs the public URL"
+            exit 1
+          fi
+          {
+            echo "service=$service"
+            echo "version=$version"
+            echo "image=$image@$digest"
+            echo "staging=$staging"
+            echo "production=$production"
+            echo "staging_url=${staging_url%/}"
+            echo "production_url=${production_url%/}"
+            echo "health_path=$health_path"
+          } >> "$GITHUB_OUTPUT"
+          echo "### $service $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$image@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  staging:
+    needs: plan
+    if: needs.plan.outputs.staging == 'true'
+    runs-on: [self-hosted, coasys-deploy, staging]
+    environment: staging
+    # One deploy per service and environment; a running deploy is never cancelled. A third
+    # request replaces the one waiting (GitHub keeps one pending run per group).
+    concurrency:
+      group: deploy-${{ needs.plan.outputs.service }}-staging
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read # pulls the image
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The script of the workflow's own commit (the default branch for a tag run), not
+          # the tag's: the tag holds the service, not the thing that deploys it.
+          sparse-checkout: deploy/services
+          persist-credentials: false
+      - name: Deploy
+        env:
+          SERVICE: ${{ needs.plan.outputs.service }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: deploy/services/with-registry-login.sh deploy/services/deploy.sh "$SERVICE" staging "$IMAGE"
+
+  smoke-staging:
+    needs: [plan, staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Public health check
+        env:
+          URL: ${{ needs.plan.outputs.staging_url }}${{ needs.plan.outputs.health_path }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS --max-time 10 "$URL"; then echo; exit 0; fi
+            echo "attempt $attempt: no answer from $URL"
+            sleep 5
+          done
+          echo "::error::$URL does not answer"
+          exit 1
+
+  production:
+    needs: [plan, staging, smoke-staging]
+    # Staging is skipped when only production was asked for; it must not have failed.
+    if: >-
+      !cancelled() && needs.plan.outputs.production == 'true' &&
+      needs.staging.result != 'failure' && needs.smoke-staging.result != 'failure'
+    runs-on: [self-hosted, coasys-deploy, production]
+    # The environment's required reviewers hold this job until one approves.
+    environment: production
+    concurrency:
+      group: deploy-${{ needs.plan.outputs.service }}-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy/services
+          persist-credentials: false
+      - name: Deploy
+        env:
+          SERVICE: ${{ needs.plan.outputs.service }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: deploy/services/with-registry-login.sh deploy/services/deploy.sh "$SERVICE" production "$IMAGE"
+
+  smoke-production:
+    needs: [plan, production]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Public health check
+        env:
+          URL: ${{ needs.plan.outputs.production_url }}${{ needs.plan.outputs.health_path }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS --max-time 10 "$URL"; then echo; exit 0; fi
+            echo "attempt $attempt: no answer from $URL"
+            sleep 5
+          done
+          echo "::error::$URL does not answer"
+          exit 1

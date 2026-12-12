@@ -2328,8 +2328,9 @@ jobs:
           command: npm test
 
   deploy-scripts:
-    # Checks the shell scripts in deploy/staging and the release's checksum
-    # script on every pipeline (about 20 s, no build needed), in these steps:
+    # Checks the shell scripts in deploy/staging and deploy/services (shellcheck
+    # only for the latter: its Docker test builds both service images) and the
+    # release's checksum script on every pipeline (about 20 s, no build needed), in these steps:
     #
     # 1. shellcheck, a static linter for shell scripts. It parses the script
     #    without running it and reports the classic shell bugs: unquoted
@@ -2378,6 +2379,7 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
+              deploy/services/deploy.sh deploy/services/with-registry-login.sh deploy/services/test/deploy.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh

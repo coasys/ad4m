@@ -1,0 +1,6 @@
+# Labels of the self-hosted runners of the deploy-services workflow (deploy/services/README.md).
+self-hosted-runner:
+  labels:
+    - coasys-deploy
+    - staging
+    - production
