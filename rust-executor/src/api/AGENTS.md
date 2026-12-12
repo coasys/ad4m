@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-253 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
+255 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 41, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 19.
 
 | Method | Guard |
 |---|---|
@@ -420,12 +420,14 @@ the guard checked:
 | `runtime.setHostRates` | `Operator` |
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
-| `runtime.setUnytMembraneProof` | `Operator` |
+| `runtime.setUnytMembraneProof` | `Operator`, local only |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
-| `runtime.unytReinstallDna` | `Operator` |
-| `runtime.unytSendHot` | `Operator` |
+| `runtime.unytJoin` | `Operator`, local only |
+| `runtime.unytReinstallDna` | `Operator`, local only |
+| `runtime.unytSendHot` | `Operator`, local only |
+| `runtime.unytStatus` | `Operator` |
 | `runtime.unytVersionInfo` | `Cap(runtime.hosting:READ)` |
 | `runtime.unytWalletBalance` | `Operator` |
 | `runtime.unytWalletHistory` | `Operator` |
