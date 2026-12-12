@@ -9,8 +9,10 @@
 //! agent on another device is another participant; a join from the same
 //! device (another browser tab) replaces the earlier session.
 
+use lru::LruCache;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -59,6 +61,11 @@ pub const MAX_DEVICES_PER_DID: usize = 4;
 /// Most replaced session keys a room remembers per DID and device: the
 /// tabs a user left behind on one device, newest kept.
 pub const MAX_SUPERSEDED_KEYS: usize = 8;
+
+/// Most devices whose replaced keys a call remembers: a full room's worth.
+/// A call that outlives more replaced devices forgets the one replaced
+/// longest ago.
+pub const MAX_SUPERSEDED_DEVICES: usize = super::MAX_ROOM_CAPACITY;
 
 impl fmt::Display for ParticipantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -344,14 +351,15 @@ pub struct RoomManager {
     departed: HashMap<(RoomId, String), BTreeSet<String>>,
     /// Per call (neighbourhood URL, room name), then per DID and device, the
     /// session keys a join with another key replaced, newest last, at most
-    /// [`MAX_SUPERSEDED_KEYS`]: a session that was replaced never comes back
-    /// by rebuilding itself, in whichever instance of the call. A call's
-    /// record goes with its last room instance.
+    /// [`MAX_SUPERSEDED_KEYS`], for at most [`MAX_SUPERSEDED_DEVICES`]
+    /// devices, the ones replaced most recently: a session that was replaced
+    /// never comes back by rebuilding itself, in whichever instance of the
+    /// call. A call's record goes with its last room instance.
     superseded: HashMap<(String, String), SupersededKeys>,
 }
 
 /// The keys of a call's replaced sessions, per DID and device.
-type SupersededKeys = HashMap<(String, String), VecDeque<String>>;
+type SupersededKeys = LruCache<(String, String), VecDeque<String>>;
 
 /// A room that [`RoomManager::stop`] ended.
 pub struct StoppedRoom {
@@ -431,9 +439,10 @@ impl RoomManager {
         let keys = self
             .superseded
             .entry(call.clone())
-            .or_default()
-            .entry(device.clone())
-            .or_default();
+            .or_insert_with(|| {
+                LruCache::new(NonZeroUsize::new(MAX_SUPERSEDED_DEVICES).expect("not zero"))
+            })
+            .get_or_insert_mut(device.clone(), VecDeque::new);
         if keys.len() >= MAX_SUPERSEDED_KEYS {
             keys.pop_front();
         }
@@ -550,7 +559,7 @@ impl RoomManager {
         if self
             .superseded
             .get(&call)
-            .and_then(|devices| devices.get(&device))
+            .and_then(|devices| devices.peek(&device))
             .is_some_and(|keys| keys.iter().any(|key| key == session_key))
         {
             return Err(RoomError::Replaced);
@@ -785,8 +794,9 @@ mod tests {
         for i in 0..=MAX_SUPERSEDED_KEYS + 1 {
             join_keyed(&mut rooms, &id, "did:a", "phone", &format!("K{i}")).unwrap();
         }
-        let kept = &rooms.superseded[&(id.neighbourhood_url.clone(), id.room_name.clone())]
-            [&("did:a".to_string(), "phone".to_string())];
+        let kept = rooms.superseded[&(id.neighbourhood_url.clone(), id.room_name.clone())]
+            .peek(&("did:a".to_string(), "phone".to_string()))
+            .unwrap();
         assert_eq!(kept.len(), MAX_SUPERSEDED_KEYS);
         assert_eq!(kept.back().unwrap(), &format!("K{}", MAX_SUPERSEDED_KEYS));
         // The oldest fell out of the record; a newer one is still refused.
@@ -795,6 +805,26 @@ mod tests {
             join_keyed(&mut rooms, &id, "did:a", "phone", "K3"),
             Err(RoomError::Replaced)
         ));
+    }
+
+    /// A call remembers the replaced keys of at most
+    /// [`MAX_SUPERSEDED_DEVICES`] devices; it forgets the device replaced
+    /// longest ago.
+    #[test]
+    fn the_devices_a_call_remembers_replaced_keys_of_are_bounded() {
+        let (mut rooms, id) = one_room(Some(8));
+        let call = (id.neighbourhood_url.clone(), id.room_name.clone());
+        let device = |i: usize| (format!("did:{i}"), "phone".to_string());
+        for i in 0..=MAX_SUPERSEDED_DEVICES {
+            rooms.supersede(&call, &device(i), "K".into());
+        }
+        let devices = &rooms.superseded[&call];
+        assert_eq!(devices.len(), MAX_SUPERSEDED_DEVICES);
+        assert!(
+            devices.peek(&device(0)).is_none(),
+            "the oldest device stayed"
+        );
+        assert!(devices.peek(&device(MAX_SUPERSEDED_DEVICES)).is_some());
     }
 
     /// A session leaves the way the service takes it out: its room is
