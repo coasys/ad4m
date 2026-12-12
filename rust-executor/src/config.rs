@@ -916,6 +916,18 @@ mod tests {
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
     }
 
+    /// The start checks the network of `data_folder()` before `prepare()` runs: with no
+    /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
+    /// one folder and the executor open another.
+    #[test]
+    fn the_data_folder_checked_before_prepare_is_the_one_prepare_picks() {
+        let mut config = Ad4mConfig::unprepared();
+        assert!(config.app_data_path.is_none());
+        let checked = config.data_folder();
+        config.prepare();
+        assert_eq!(PathBuf::from(config.app_data_path.unwrap()), checked);
+    }
+
     /// `prepare()` turns an empty credential into `None`, so every reader after
     /// it (capabilities, the MCP bind host and auth) sees the same "no
     /// credential" that `check_admin_credential` refused or let through.

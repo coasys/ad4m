@@ -326,11 +326,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     // A data folder of another network is not run, and nothing in it is opened or swept first:
     // it holds that network's identities and store. A seed file whose network cannot be read
-    // refuses the same way.
-    if let Some(app_data_path) = config.app_data_path.as_ref() {
-        if let Err(e) = init::check_data_folder_network(std::path::Path::new(app_data_path)) {
-            return failed_start(e.to_string());
-        }
+    // refuses the same way. With no `app_data_path`, the folder checked is the default that
+    // `prepare` picks later.
+    if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
+        return failed_start(e.to_string());
     }
 
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
