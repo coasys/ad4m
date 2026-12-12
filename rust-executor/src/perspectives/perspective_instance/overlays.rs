@@ -115,6 +115,20 @@ fn checkpoint_open_new_store(
     moved
 }
 
+// Keep the marker outside the directory being erased. Until it is gone
+// neither boot nor a same-process rejoin may open the old store.
+fn finish_delete(uuid:&str,path:&std::path::Path)->Result<(),AnyError>{
+let marker=path.with_extension("deleting");
+if marker.try_exists()? {
+let owner=std::fs::read_to_string(&marker)?;
+if owner_path(uuid,&owner).as_deref()!=Some(path){return Err(anyhow!("Invalid overlay deletion marker"));}
+crate::db_backend::db_backend().remove_perspective_overlay(uuid,&owner)?;
+if path.try_exists()? {std::fs::remove_dir_all(path)?;}
+std::fs::remove_file(marker)?;
+}
+Ok(())
+}
+
 impl OverlayStores {
     /// Open every record of `perspective_uuid`. A missing database is no
     /// overlay registry yet; a store a record cannot open is fatal, like the
@@ -132,6 +146,17 @@ impl OverlayStores {
                 panic!("Failed to restore the overlay registry of {perspective_uuid}: {error}")
             });
         }
+        if let Some(root)=&perspectives_dir{
+let dir=root.join(perspective_uuid).join("overlays");
+if dir.try_exists().unwrap(){
+for entry in std::fs::read_dir(dir).unwrap(){
+let path=entry.unwrap().path();
+if path.extension().is_some_and(|x|x=="deleting"){
+finish_delete(perspective_uuid,&path.with_extension("")).expect("retry overlay deletion");
+}
+}
+}
+}
         let records = crate::db_backend::db_backend()
             .get_perspective_overlays(perspective_uuid)
             .unwrap_or_else(|error| {
@@ -293,6 +318,10 @@ impl OverlayStores {
             return Ok(store.clone());
         }
         let path = owner_path(perspective_uuid, owner_did);
+        if let Some(path)=&path{
+finish_delete(perspective_uuid,path)?;
+if path.try_exists()? {return Err(anyhow!("Refusing to reuse an unregistered overlay directory"));}
+}
         let store = Arc::new(SparqlStore::new_overlay(
             path.as_deref().and_then(|p| p.to_str()),
         )?);
@@ -332,12 +361,15 @@ impl OverlayStores {
             .write()
             .map_err(|_| anyhow!("Overlay abstract-cache lock poisoned"))?
             .remove(owner_did);
-        crate::db_backend::db_backend().remove_perspective_overlay(perspective_uuid, owner_did)?;
-        if let Some(path) = owner_path(perspective_uuid, owner_did) {
-            if path.exists() {
-                std::fs::remove_dir_all(path)?;
-            }
-        }
+        if let Some(path)=owner_path(perspective_uuid,owner_did){
+if path.try_exists()?{
+let tmp=path.with_extension("pending");
+std::fs::write(&tmp,owner_did)?;
+std::fs::rename(tmp,path.with_extension("deleting"))?;
+return finish_delete(perspective_uuid,&path);
+}
+}
+crate::db_backend::db_backend().remove_perspective_overlay(perspective_uuid,owner_did)?;
         Ok(())
     }
 
@@ -1101,4 +1133,19 @@ mod tests {
         assert!(owner_path("base", old).unwrap().exists());
         assert!(owner_path("base", new).unwrap().exists());
     }
+
+#[test]
+fn interrupted_removal_does_not_resurrect_links(){
+let _data=TestDataPath::new();
+let owner="did:key:gone";
+let stores=OverlayStores::default();
+stores.ensure("base",owner,&AtomicBool::new(false)).unwrap().add_link(&link("ad4m://old")).unwrap();
+drop(stores);
+let path=owner_path("base",owner).unwrap();
+std::fs::write(path.with_extension("deleting"),owner).unwrap();
+crate::db_backend::db_backend().remove_perspective_overlay("base",owner).unwrap();
+let restarted=OverlayStores::load("base");
+assert!(!path.exists());
+assert!(sources(&restarted.ensure("base",owner,&AtomicBool::new(false)).unwrap()).is_empty());
+}
 }
