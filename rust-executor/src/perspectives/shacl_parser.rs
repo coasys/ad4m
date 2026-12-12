@@ -1283,10 +1283,7 @@ pub fn parse_flow_from_links(links: &[Link], flow_uri: &str) -> Result<SHACLFlow
     let without_suffix = flow_uri
         .strip_suffix("Flow")
         .ok_or_else(|| anyhow::anyhow!("Invalid flow URI: {flow_uri} (must end with 'Flow')"))?;
-    let split_idx = without_suffix
-        .rfind(|c: char| c == '/' || c == ':')
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let split_idx = without_suffix.rfind(['/', ':']).map(|i| i + 1).unwrap_or(0);
     let (namespace, name) = without_suffix.split_at(split_idx);
 
     let mut flow = SHACLFlow {
@@ -5098,7 +5095,12 @@ mod tests {
             Some(format!("literal:number:{payload}"))
         }
 
-        let rows: Vec<(&str, Vec<(&str, Option<String>)>, &str)> = vec![
+        type TieCase = (
+            &'static str,
+            Vec<(&'static str, Option<String>)>,
+            &'static str,
+        );
+        let rows: Vec<TieCase> = vec![
             (
                 "tie",
                 vec![("review", n("0")), ("draft", n("0")), ("done", n("1"))],

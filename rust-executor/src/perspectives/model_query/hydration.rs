@@ -272,7 +272,7 @@ pub(super) fn hydrate_one(shape: &ModelShape, inst: &InstanceLinks) -> Option<Va
             // from it on ties.
             let mut winner: Option<(&str, &str)> = None;
             for &(target, ts) in &values {
-                if winner.map_or(true, |(_, best_ts)| ts > best_ts) {
+                if winner.is_none_or(|(_, best_ts)| ts > best_ts) {
                     winner = Some((target, ts));
                 }
             }

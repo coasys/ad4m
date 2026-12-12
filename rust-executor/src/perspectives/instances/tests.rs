@@ -297,7 +297,7 @@ fn assert_concurrent_write(result: Result<Vec<super::mutate::Mutated>, super::Mu
     let failure = result.err().expect("the second commit is refused");
     assert_eq!(failure.op_index, None, "{failure:?}");
     assert!(
-        matches!(failure.error, super::InstanceError::ConcurrentWrite { .. }),
+        matches!(failure.error, super::InstanceError::ConcurrentWrite),
         "{failure:?}"
     );
 }
@@ -798,8 +798,6 @@ mod mutate_rules {
             vec!["ns://o2"]
         );
     }
-
-    ///
 
     /// A parent relation without `model` is refused when no class of the parent declares it.
     #[tokio::test(flavor = "multi_thread")]
@@ -2566,10 +2564,7 @@ mod review_round_4 {
         .err()
         .expect("the second commit is refused")
         .error;
-        assert!(
-            matches!(err, InstanceError::ConcurrentWrite { .. }),
-            "{err:?}"
-        );
+        assert!(matches!(err, InstanceError::ConcurrentWrite), "{err:?}");
         assert_eq!(
             stored_targets(&p, "ns://l", "ns://label").await,
             vec!["ns://a"]

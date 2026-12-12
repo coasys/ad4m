@@ -55,10 +55,11 @@ use crate::types::LinkStatus;
 /// hydrated model instances via a recursive `execute_model_query_inner` call
 /// (one batch per projection key, eliminating TS-side round-trips). That call
 /// inherits the parent query's `link_status` and `include_unverified`.
+#[allow(clippy::too_many_arguments)] // projection resolution carries the query context plus its own inputs
 pub(super) async fn resolve_projections(
     stop: &EvalStop,
     store: &SparqlStore,
-    instances: &mut Vec<Value>,
+    instances: &mut [Value],
     projections: &HashMap<String, ProjectionInput>,
     shape: &ModelShape,
     resolver: &dyn ShapeResolver,
@@ -182,7 +183,7 @@ pub(super) async fn resolve_projections(
             None
         };
 
-        if let Some(ref pairs) = walked.as_ref().filter(|_| proj.count) {
+        if let Some(pairs) = walked.as_ref().filter(|_| proj.count) {
             for inst in instances.iter_mut() {
                 if let Some(obj) = inst.as_object_mut() {
                     let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
