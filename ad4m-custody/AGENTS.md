@@ -6,14 +6,15 @@ here: the Tauri app links this crate into its main process, and the Electron app
 the flows, reading the identity store from the executor — for both shells.
 
 `DesktopVault` keeps master keys over the macOS keychain, or sealed under a passphrase (Argon2id,
-XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin`
+XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-staging/custody` for a staging app)
 (mode 0600) — on Linux where there is no Secret Service (`$XDG_DATA_HOME`), and on macOS where the
 build lacks the `keychain-access-groups` entitlement (`~/Library/Application Support`), which the
 data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev build is (the app
 writes and deletes a test item once at start: only a write shows the missing entitlement, a read
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
-account and both desktop apps on the computer, so each key is used wherever it already rests — a
+account and every desktop app of the same network on the computer (a staging app has its own folder,
+and its names in the keychain and the Secret Service start with `staging:`, `host::Network`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that
@@ -75,7 +76,9 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> [--custody-dir <dir>]`. It reaches the executor with the
+`ad4m-custody --executor-port <port> --network <staging|production> [--custody-dir <dir>]`. The
+network is required (exit 2 without it): a staging app keeps its master keys, pending incepts and
+Secret Service / keychain item names apart from production's (see below). It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any
 request. Never an argument (`ps` shows arguments to every user) and never the environment (a process's

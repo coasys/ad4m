@@ -324,6 +324,15 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // start it (`exit::request_shutdown`), and it exits with the reason they give.
     let shutdown_rx = exit::graceful_stop_channel();
 
+    // A data folder of another network is not run, and nothing in it is opened or swept first:
+    // it holds that network's identities and store. A seed file whose network cannot be read
+    // refuses the same way.
+    if let Some(app_data_path) = config.app_data_path.as_ref() {
+        if let Err(e) = init::check_data_folder_network(std::path::Path::new(app_data_path)) {
+            return failed_start(e.to_string());
+        }
+    }
+
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
     // It is the process's only handler for them: the executor binaries install none of their
     // own (one would replace this one). SIGHUP, a closed terminal, gets the same cleanup, unless
@@ -656,11 +665,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             &config,
             RuntimeService::seed_identity_store().as_ref(),
         );
-        // A data folder whose seed is another network's is not run: it holds that network's
-        // identities and store.
-        if let Err(e) = RuntimeService::check_loaded_seed() {
-            return failed_start(e);
-        }
         if let Err(e) = settings.check() {
             return failed_start(e);
         }

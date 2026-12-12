@@ -2378,7 +2378,8 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
-              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh
+              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
+              scripts/find-packaged-executor.sh scripts/find-packaged-executor.test.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
             rm -rf "$dir"
@@ -2396,6 +2397,10 @@ jobs:
           # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs
+      - run:
+          # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
+          name: find-packaged-executor.sh test
+          command: bash scripts/find-packaged-executor.test.sh
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register

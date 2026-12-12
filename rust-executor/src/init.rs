@@ -22,6 +22,11 @@ pub fn init(
         None => ad4m_data_directory(),
     };
 
+    // Nothing is touched before the seed and the data folder are known to be this build's
+    // network: the cleanup below deletes state.
+    let seed_file_data = read_seed(network_bootstrap_seed)?;
+    check_seed_network(&seed_file_data, &app_data_path)?;
+
     // last-seen-version file path
     let last_seen_file = app_data_path.join("last-seen-version");
 
@@ -55,41 +60,59 @@ pub fn init(
     }
 
     //Write the mainnet seed to the data directory
-    write_seed_config(&app_data_path, network_bootstrap_seed)?;
+    write_seed_config(&app_data_path, &seed_file_data)?;
 
     Ok(())
 }
 
-fn write_seed_config(
-    app_data_path: &Path,
-    network_bootstrap_seed: Option<String>,
-) -> Result<(), Box<dyn Error>> {
-    let target_seed_path = app_data_path.join("mainnet_seed.seed");
-    let seed_file_data = match network_bootstrap_seed {
+fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
+    fs::write(app_data_path.join(SEED_FILE), seed_file_data)?;
+    info!("wrote seed file");
+    Ok(())
+}
+
+const SEED_FILE: &str = "mainnet_seed.seed";
+
+/// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in one.
+fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn Error>> {
+    Ok(match network_bootstrap_seed {
         None => {
             info!("No bootstrap seed supplied... using the one found in local files");
             MAINNET_JSON.to_string()
         }
         Some(seed_path) => fs::read_to_string(PathBuf::from(seed_path))?,
-    };
-    check_seed_network(&seed_file_data, &target_seed_path)?;
-    fs::write(target_seed_path, seed_file_data)?;
-    info!("wrote seed file");
-    Ok(())
+    })
 }
 
 /// A data folder belongs to one network. Refuses a seed of another network than this build's, and
 /// a seed over a data folder whose seed file is another network's (a folder without the field is
 /// staging's): the folder holds that network's agents and store.
-fn check_seed_network(seed: &str, target_seed_path: &Path) -> Result<(), Box<dyn Error>> {
-    let parse = |text: &str| serde_json::from_str::<BootstrapSeed>(text);
-    let new = parse(seed).map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
+fn check_seed_network(seed: &str, app_data_path: &Path) -> Result<(), Box<dyn Error>> {
+    let new = serde_json::from_str::<BootstrapSeed>(seed)
+        .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
     Network::check_seed(&new, "the bootstrap seed")?;
-    if let Ok(existing) = fs::read_to_string(target_seed_path) {
-        if let Ok(existing) = parse(&existing) {
-            Network::check_seed(&existing, "the data folder's mainnet_seed.seed")?;
+    check_data_folder_network(app_data_path)
+}
+
+/// Refuses a data folder whose seed file is another network's. A folder without a seed file is
+/// new; a seed file that cannot be read or parsed leaves the folder's network unknown, which is
+/// refused too. Runs before anything is written, deleted or opened in the folder.
+pub fn check_data_folder_network(app_data_path: &Path) -> Result<(), Box<dyn Error>> {
+    let seed_path = app_data_path.join(SEED_FILE);
+    let text = match fs::read_to_string(&seed_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Cannot read the data folder's {SEED_FILE} ({e}): its network is unknown"
+            )
+            .into())
         }
-    }
+    };
+    let existing = serde_json::from_str::<BootstrapSeed>(&text).map_err(|e| {
+        format!("The data folder's {SEED_FILE} does not parse ({e}): its network is unknown")
+    })?;
+    Network::check_seed(&existing, "the data folder's mainnet_seed.seed")?;
     Ok(())
 }
 
@@ -185,31 +208,94 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_build_writes_its_own_seed_and_no_other() {
+    /// A data folder with state `init`'s cleanup deletes, a last-seen version old enough to
+    /// trigger it, and `seed_text` as its seed file (none when `None`).
+    fn folder_with_old_state(seed_text: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let seed = dir.path().join("mainnet_seed.seed");
-        write_seed_config(dir.path(), None).unwrap();
-        assert_eq!(fs::read_to_string(&seed).unwrap(), MAINNET_JSON);
+        let root = dir.path();
+        fs::write(root.join("last-seen-version"), "0.0.1").unwrap();
+        fs::create_dir_all(root.join("binary")).unwrap();
+        fs::write(root.join("binary").join("holochain"), "bin").unwrap();
+        fs::write(root.join("ad4m-host-config.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("ad4m").join("h")).unwrap();
+        fs::write(root.join("ad4m").join("h").join("conductor"), "state").unwrap();
+        fs::create_dir_all(root.join("ad4m").join("languages")).unwrap();
+        if let Some(text) = seed_text {
+            fs::write(root.join(SEED_FILE), text).unwrap();
+        }
+        dir
+    }
 
-        let foreign = dir.path().join("foreign.json");
-        fs::write(&foreign, seed_of(other_network())).unwrap();
-        let err = write_seed_config(dir.path(), Some(foreign.to_string_lossy().into_owned()))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot run another's"), "{err}");
-        assert_eq!(fs::read_to_string(&seed).unwrap(), MAINNET_JSON);
+    fn assert_untouched(dir: &Path, seed_text: Option<&str>) {
+        assert_eq!(
+            fs::read_to_string(dir.join("last-seen-version")).unwrap(),
+            "0.0.1"
+        );
+        assert!(dir.join("binary").join("holochain").exists());
+        assert!(dir.join("ad4m-host-config.json").exists());
+        assert!(dir.join("ad4m").join("h").join("conductor").exists());
+        assert!(dir.join("ad4m").join("languages").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join(SEED_FILE)).ok().as_deref(),
+            seed_text
+        );
     }
 
     #[test]
-    fn a_data_folder_of_another_network_is_not_rewritten() {
+    fn init_writes_its_own_seed() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("mainnet_seed.seed"),
-            seed_of(other_network()),
+        init(Some(dir.path().to_string_lossy().into_owned()), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            MAINNET_JSON
+        );
+    }
+
+    #[test]
+    fn init_refuses_a_seed_of_another_network_before_touching_the_folder() {
+        let dir = folder_with_old_state(None);
+        let foreign = dir.path().join("foreign.json");
+        fs::write(&foreign, seed_of(other_network())).unwrap();
+        let err = init(
+            Some(dir.path().to_string_lossy().into_owned()),
+            Some(foreign.to_string_lossy().into_owned()),
         )
-        .unwrap();
-        let err = write_seed_config(dir.path(), None).unwrap_err().to_string();
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("cannot run another's"), "{err}");
+        assert_untouched(dir.path(), None);
+    }
+
+    #[test]
+    fn init_refuses_a_data_folder_of_another_network_and_keeps_its_state() {
+        let foreign_seed = seed_of(other_network());
+        let dir = folder_with_old_state(Some(&foreign_seed));
+        let err = init(Some(dir.path().to_string_lossy().into_owned()), None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("data folder"), "{err}");
+        assert_untouched(dir.path(), Some(&foreign_seed));
+    }
+
+    #[test]
+    fn init_refuses_a_data_folder_whose_network_stamp_is_unreadable() {
+        let dir = folder_with_old_state(Some("{ not json"));
+        let err = init(Some(dir.path().to_string_lossy().into_owned()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("network is unknown"), "{err}");
+        assert_untouched(dir.path(), Some("{ not json"));
+    }
+
+    #[test]
+    fn the_run_check_refuses_another_networks_or_an_unreadable_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_data_folder_network(dir.path()).is_ok());
+        fs::write(dir.path().join(SEED_FILE), MAINNET_JSON).unwrap();
+        assert!(check_data_folder_network(dir.path()).is_ok());
+        fs::write(dir.path().join(SEED_FILE), seed_of(other_network())).unwrap();
+        assert!(check_data_folder_network(dir.path()).is_err());
+        fs::write(dir.path().join(SEED_FILE), "").unwrap();
+        assert!(check_data_folder_network(dir.path()).is_err());
     }
 }

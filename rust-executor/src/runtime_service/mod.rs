@@ -98,6 +98,20 @@ pub struct IdentityStoreSeed {
     pub keys: Vec<String>,
 }
 
+/// The store a build of `network` uses: production's is the compiled-in one, never the loaded
+/// seed's (a seed labelled production may still name another store); staging and dev builds take
+/// the loaded seed's, so a test seed can name a test store.
+fn store_for(
+    network: Network,
+    seed: Option<&IdentityStoreSeed>,
+    embedded: Option<&IdentityStoreSeed>,
+) -> Option<IdentityStoreSeed> {
+    match network {
+        Network::Production => embedded.cloned(),
+        Network::Staging => seed.or(embedded).cloned(),
+    }
+}
+
 use serde::{Deserialize, Serialize};
 
 use crate::events::Event;
@@ -169,13 +183,14 @@ impl RuntimeService {
 
     /// The seed's identity store. A seed without `identityStore` (a seed file written before the
     /// field existed, which an upgrade without `init` keeps) means the store of the network this
-    /// executor was built for: the compiled-in seed's. A seed for another network names its own
-    /// store. `None` only when neither names one.
+    /// executor was built for: the compiled-in seed's. A production build always uses the
+    /// compiled-in store, whatever the loaded seed names. `None` only when neither names one.
     pub fn identity_store(&self) -> Option<IdentityStoreSeed> {
-        self.seed
-            .identity_store
-            .clone()
-            .or_else(|| EMBEDDED_IDENTITY_STORE.clone())
+        store_for(
+            Network::built_for(),
+            self.seed.identity_store.as_ref(),
+            EMBEDDED_IDENTITY_STORE.as_ref(),
+        )
     }
 
     /// The loaded seed's identity store ([`RuntimeService::identity_store`]); `None` when no
@@ -186,20 +201,6 @@ impl RuntimeService {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|service| service.identity_store())
-    }
-
-    /// The loaded seed's network check ([`Network::check_seed`]); fine when no seed is loaded.
-    pub fn check_loaded_seed() -> Result<(), String> {
-        match RUNTIME_INSTANCE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            Some(service) => {
-                Network::check_seed(&service.seed, "the data folder's mainnet_seed.seed")
-            }
-            None => Ok(()),
-        }
     }
 
     pub fn get_language_language_bundle(&self) -> String {
@@ -380,6 +381,34 @@ mod tests {
         assert!(
             err.contains(seed.network.as_str()) && err.contains(built_for.as_str()),
             "{err}"
+        );
+    }
+
+    /// A seed labelled production that names another store does not move a production build off
+    /// its compiled-in store; a staging build takes the seed's, for test stores.
+    #[test]
+    fn a_production_build_uses_the_compiled_in_store_whatever_the_seed_names() {
+        let store = |url: &str| IdentityStoreSeed {
+            url: url.into(),
+            keys: vec!["z6MkKey".into()],
+        };
+        let embedded = store("https://store.coasys.id");
+        let other = store("https://elsewhere.example");
+        assert_eq!(
+            store_for(Network::Production, Some(&other), Some(&embedded)),
+            Some(embedded.clone())
+        );
+        assert_eq!(
+            store_for(Network::Production, None, Some(&embedded)),
+            Some(embedded.clone())
+        );
+        assert_eq!(
+            store_for(Network::Staging, Some(&other), Some(&embedded)),
+            Some(other)
+        );
+        assert_eq!(
+            store_for(Network::Staging, None, Some(&embedded)),
+            Some(embedded)
         );
     }
 
