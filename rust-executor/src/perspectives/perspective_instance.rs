@@ -78,9 +78,10 @@ mod containment;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use interaction_commands::complete_started_interaction_commands;
 pub(crate) use interaction_commands::{
-    complete_started_interaction_commands, defer_interaction_commands,
-    language_interaction_attempted, track_language_interaction_effects,
+    defer_interaction_commands, language_interaction_attempted, track_language_interaction_effects,
     with_owned_language_interaction_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
@@ -696,6 +697,10 @@ const NOTIFICATION_MIN_SPACING: Duration = Duration::from_secs(1);
 pub(crate) type MutateGapHook =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
+/// See `PerspectiveInstance::ingest_gap_hook`.
+#[cfg(test)]
+pub(crate) type IngestGapHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct PerspectiveInstance {
     pub persisted: Arc<PersistedHandle>,
@@ -808,7 +813,7 @@ pub struct PerspectiveInstance {
     /// its ingest filter and before the store write, so a test can land a
     /// concurrent local write in that gap deterministically (#1146).
     #[cfg(test)]
-    pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<IngestGapHook>>>,
     /// Test-only hook run once by `perspective.mutate` after the first op of a call, so a test
     /// can land a commit or a raw write on the caller's batch while the call is in flight.
     #[cfg(test)]
@@ -2864,7 +2869,7 @@ impl PerspectiveInstance {
             dt.to_rfc3339()
         });
 
-        Ok(self.sparql_store.query_links(
+        self.sparql_store.query_links(
             stop,
             query.source.as_deref(),
             query.predicate.as_deref(),
@@ -2872,7 +2877,7 @@ impl PerspectiveInstance {
             from_date.as_deref(),
             until_date.as_deref(),
             None, // limit is applied after sorting in get_links()
-        )?)
+        )
     }
 
     fn get_links_local(
@@ -3180,7 +3185,7 @@ impl PerspectiveInstance {
 
         // Spawn a task that logs every 10 seconds while the query is running
         let query_for_logging = query.clone();
-        let execute_start_for_logging = execute_start.clone();
+        let execute_start_for_logging = execute_start;
         let logging_handle = crate::rt::spawn(async move {
             let mut interval = crate::rt::time::interval(std::time::Duration::from_secs(10));
             interval.tick().await;
@@ -3265,9 +3270,9 @@ impl PerspectiveInstance {
         match_result
     }
 
-    /// Executes a Prolog query against the perspective's main pool
-    /// locks the prolog_update_mutex
-    /// uses run_query_smart
+    // Executes a Prolog query against the perspective's main pool
+    // locks the prolog_update_mutex
+    // uses run_query_smart
     // pub async fn prolog_query(&self, query: String) -> Result<QueryResolution, AnyError> {
     //     self.prolog_query_helper(
     //         query,
@@ -3350,11 +3355,11 @@ impl PerspectiveInstance {
             // Keep SDNA links only if authored by this user
             link.data.source == "ad4m://self"
                 && (link.author == user_did || Some(&link.author) == neighbourhood_author.as_ref())
-                || link.data.predicate.as_ref().map(|p| p.as_str()) == Some("ad4m://sdna")
+                || link.data.predicate.as_deref() == Some("ad4m://sdna")
                     && (link.author == user_did
                         || Some(&link.author) == neighbourhood_author.as_ref())
                 || (link.data.source != "ad4m://self"
-                    && link.data.predicate.as_ref().map(|p| p.as_str()) != Some("ad4m://sdna"))
+                    && link.data.predicate.as_deref() != Some("ad4m://sdna"))
         });
 
         let result = service
@@ -4853,7 +4858,7 @@ impl PerspectiveInstance {
                 //let query_start = std::time::Instant::now();
                 //log::info!("🔔 NOTIFICATIONS: not cached - Querying notification for perspective {}", uuid);
                 // One failing trigger must not silence the other notifications.
-                match {
+                let res = {
                     let query = n.trigger.clone();
                     let result_json = self.sparql_store.query(&EvalStop::none(), &query);
                     match result_json {
@@ -4861,7 +4866,8 @@ impl PerspectiveInstance {
                             .map_err(|e| anyhow::anyhow!(e)),
                         Err(e) => Err(e),
                     }
-                } {
+                };
+                match res {
                     Ok(matches) => {
                         trigger_cache.insert(cache_key, matches.clone());
                         result_map.insert(n.clone(), matches);
@@ -5596,12 +5602,12 @@ impl PerspectiveInstance {
                         if let Some(batch) = batches.get_mut(bid) {
                             let mine = |l: &Link| l.source == source && l.predicate == predicate;
                             batch.diff.additions.retain(|link_expr| {
-                                !(mine(&link_expr.data)
-                                    && !desired_set.contains(link_expr.data.target.as_str()))
+                                !mine(&link_expr.data)
+                                    || desired_set.contains(link_expr.data.target.as_str())
                             });
                             batch.diff.removals.retain(|link_expr| {
-                                !(mine(&link_expr.data)
-                                    && desired_set.contains(link_expr.data.target.as_str()))
+                                !mine(&link_expr.data)
+                                    || !desired_set.contains(link_expr.data.target.as_str())
                             });
                             already_removed = batch
                                 .diff
@@ -5808,13 +5814,13 @@ impl PerspectiveInstance {
     ///
     /// This is the sole selector of storage mode:
     ///   - `None`             → deterministic typed literal (POS-index
-    ///                          fast path — the default for a plain
-    ///                          `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`  → signed envelope on the built-in literal
-    ///                          language (per-value provenance, e.g.
-    ///                          Flux message bodies).
+    ///     language (per-value provenance, e.g.
+    ///     Flux message bodies).
     ///   - `Some(<addr>)`     → `expression_create` on that custom
-    ///                          language.
+    ///     language.
     pub async fn get_resolve_language_from_shacl(
         &self,
         class_name: &str,
@@ -6031,10 +6037,10 @@ impl PerspectiveInstance {
         > = BTreeMap::new();
 
         // Handle initial values if provided
-        if let Some(obj) = initial_values {
+        if let Some(serde_json::Value::Object(obj)) = initial_values {
             //log::info!("🎯 CREATE SUBJECT: Processing initial values...");
 
-            if let serde_json::Value::Object(obj) = obj {
+            {
                 let mut link_setters = Vec::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
@@ -6707,10 +6713,9 @@ impl PerspectiveInstance {
 
         // SPARQL subscriptions' re-checks, run on the re-check slots here, and
         // the model subscriptions', whose runs take a slot themselves.
-        let mut query_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
-        let mut model_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
+        type RecheckOutcome = Option<(Vec<String>, String)>;
+        let mut query_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
+        let mut model_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
 
         // Collect only the minimal data needed: ID, query string, predicates,
         // and model_query_params (if this is a model subscription).
@@ -7675,7 +7680,7 @@ mod tests {
             rows.extend(db.list_users().unwrap().iter().map(|u| {
                 serde_json::json!({
                     "username": u.username, "did": u.did,
-                    "last_seen": u.last_seen.map(|t| t as i64),
+                    "last_seen": u.last_seen,
                 })
             }));
             db.import_from_json(

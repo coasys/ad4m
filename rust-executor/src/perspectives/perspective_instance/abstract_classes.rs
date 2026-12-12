@@ -723,6 +723,7 @@ impl PerspectiveInstance {
     /// declared predicates, and the links its constructor writes, instead. Through an abstract class, each target class does the same,
     /// each command once; the record's other classes are left as they are. Links that point at
     /// the instance are not touched here.
+    #[cfg(test)]
     pub(crate) async fn remove_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,

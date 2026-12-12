@@ -194,6 +194,7 @@ impl FlowPassQueue {
     }
 
     /// Nothing queued and nothing running.
+    #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         !self.scheduled && self.running == 0
     }
