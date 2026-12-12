@@ -368,6 +368,64 @@ async fn a_dataset_copy_gets_each_admitted_write_of_its_caller_without_a_rerun()
     assert_eq!(set(&held_local), queried(&mine, LOCAL_COPY));
 }
 
+/// A link that was never admitted is not in the copy, so its removal names neither its
+/// triple nor its reifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_removal_of_a_link_that_was_never_admitted_leaves_a_dataset_copy_alone() {
+    let (mut p, _, ctx) = setup_perspective_no_llm(&[]).await;
+    let other = TestSigner::generate();
+    let mut forged =
+        LinkExpression::from(other.sign(link("test://forged", "test://p", "test://x")));
+    forged.proof.signature = other
+        .sign(link("test://forged", "test://p", "test://y"))
+        .proof
+        .signature;
+    let forged = p
+        .add_link_expression(forged, LinkStatus::Shared, None)
+        .await
+        .unwrap();
+    let mine = p.viewed_as(Some(&did_for_context(&ctx).unwrap()));
+    let held = whole(&mine, "never-admitted", COPY).await;
+    let mut rx = get_global_pubsub().await.subscribe_events();
+
+    p.remove_link(forged.into(), None).await.unwrap();
+    p.check_subscribed_queries().await;
+    let sentinel = link("test://sentinel", "test://p", "test://x");
+    add(&mut p, &ctx, LinkStatus::Shared, sentinel).await;
+    p.check_subscribed_queries().await;
+    let updates = updates_until(&mut rx, &p, "never-admitted", |u| {
+        u.to_string().contains("test://sentinel")
+    })
+    .await;
+    let mut held = held;
+    let mut subjects = 0;
+    for update in &updates {
+        assert!(!update.to_string().contains("test://forged"), "{update}");
+        assert_eq!(update["removed"], json!([]), "{update}");
+        subjects += array(&update["removedSubjects"]).len();
+        held = applied(&held, update);
+    }
+    assert_eq!(subjects, 1, "the sentinel's reifier alone: {updates:?}");
+    assert_eq!(set(&held), queried(&mine, COPY));
+}
+
+/// A variable predicate also matches the facts on a link's reifier: a query for what names an
+/// agent wakes on that agent's links, and its update is what the query gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_for_what_names_an_agent_wakes_on_its_links() {
+    let (mut p, _, ctx) = setup_perspective_no_llm(&[]).await;
+    let me = did_for_context(&ctx).unwrap();
+    let query = format!("CONSTRUCT {{ ?s <test://names> <{me}> }} WHERE {{ ?s ?p <{me}> }}");
+    let held = whole(&p, "names-me", &query).await;
+    let mut rx = get_global_pubsub().await.subscribe_events();
+
+    add(&mut p, &ctx, LinkStatus::Shared, link("test://a", "test://p", "test://x")).await;
+    let update = pass(&mut rx, &p, "names-me").await;
+    let held = applied(&held, &update);
+    assert_eq!(array(&held).len(), 1, "{held}");
+    assert_eq!(set(&held), queried(&p, &query));
+}
+
 /// The reply of a copy is read from the stores part by part, and is what the query gives:
 /// each triple once, without another agent's `Local` links or the unadmitted ones.
 #[tokio::test(flavor = "multi_thread")]

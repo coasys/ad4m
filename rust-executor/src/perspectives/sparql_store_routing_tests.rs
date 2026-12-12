@@ -197,10 +197,12 @@ fn file_of(links: &[LinkExpression]) -> tempfile::NamedTempFile {
 }
 
 /// An import loads its Local links as it loads the Shared ones: the whole file is one write of
-/// the store, however many Local links it holds, and each is in its owner's private store.
+/// the store, however many Local links it holds. Every Local link goes to the owner the import
+/// names, whoever signed it: the signers read the shared link alone.
 #[test]
-fn an_import_of_local_links_is_one_write() {
+fn an_import_of_local_links_is_one_write_to_the_named_owner() {
     let store = SparqlStore::new(None).unwrap();
+    let owner = TestSigner::generate();
     let signers = [TestSigner::generate(), TestSigner::generate()];
     let mut links: Vec<LinkExpression> = (0..20)
         .map(|n| link(&signers[n % 2], &format!("local-{n:02}"), LinkStatus::Local))
@@ -209,6 +211,7 @@ fn an_import_of_local_links_is_one_write() {
 
     let before = store.write_generation();
     let stats = store
+        .view_for(&owner.did)
         .import_links_file(file_of(&links).path(), &ImportSigners::default())
         .unwrap();
 
@@ -218,11 +221,40 @@ fn an_import_of_local_links_is_one_write() {
         1,
         "the import is one write, not one per Local link"
     );
+    assert_eq!(store.private_agents(), vec![owner.did.clone()]);
     assert_eq!(targets(&store.shared_only()), ["shared"]);
-    for local in &links[..20] {
-        let owner = store.local_owner(&local.author);
-        assert!(targets(&store.view_private_of(&owner).unwrap()).contains(&local.data.target));
+    assert_eq!(
+        targets(&store.view_private_of(&owner.did).unwrap()).len(),
+        20
+    );
+    for signer in &signers {
+        assert_eq!(targets(&store.view_for(&signer.did)), ["shared"]);
     }
+}
+
+/// A file does not say who stored its Local links: an import that names no owner refuses a
+/// file that holds one, and commits nothing. A file of Shared links needs no owner.
+#[test]
+fn an_import_without_an_owner_refuses_a_local_link() {
+    let store = SparqlStore::new(None).unwrap();
+    let alice = TestSigner::generate();
+    let file = file_of(&[
+        link(&alice, "shared", LinkStatus::Shared),
+        link(&alice, "local", LinkStatus::Local),
+    ]);
+    let refusal = store
+        .import_links_file(file.path(), &ImportSigners::default())
+        .unwrap_err();
+    assert!(refusal.is::<ImportRefused>(), "{refusal}");
+    assert!(refusal.to_string().contains("names no owner"), "{refusal}");
+    assert!(targets(&store.shared_only()).is_empty());
+    assert!(store.private_agents().is_empty());
+
+    let shared = file_of(&[link(&alice, "shared", LinkStatus::Shared)]);
+    let stats = store
+        .import_links_file(shared.path(), &ImportSigners::default())
+        .unwrap();
+    assert_eq!(stats.imported, 1);
 }
 
 /// A Local link its owner's store already holds is refused, as a Shared link the shared store

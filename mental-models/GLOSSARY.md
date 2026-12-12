@@ -68,7 +68,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
-**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`): The one value of a single-valued property that the executor selects from the links: the latest timestamp, then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
+**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
 
 **Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 

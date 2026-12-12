@@ -402,11 +402,37 @@ async fn a_perspective_export_carries_the_callers_local_links() {
         serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
     assert_eq!(statuses(&exported["links"]), ["LOCAL", "SHARED"]);
 
-    let stats = call(
-        "runtime.importData",
-        json!({ "type": "perspective", "filePath": path, "perspectiveUuid": into.0 }),
-    )
-    .await;
+    // The file does not name who stored its `local` link: the import must, and only an agent
+    // of this executor can own it.
+    let refused = |params: serde_json::Value| {
+        let handlers = &handlers;
+        async move {
+            handlers
+                .dispatch("runtime.importData", params, admin_ctx())
+                .await
+                .expect_err("refused")
+        }
+    };
+    let import = json!({ "type": "perspective", "filePath": path, "perspectiveUuid": into.0 });
+    let no_owner = refused(import.clone()).await;
+    assert!(
+        no_owner.message.contains("names no owner"),
+        "{}",
+        no_owner.message
+    );
+    let mut stranger = import.clone();
+    stranger["owner"] = json!(crate::agent::signatures::TestSigner::generate().did);
+    let stranger = refused(stranger).await;
+    assert!(
+        stranger.message.contains("not an agent of this executor"),
+        "{}",
+        stranger.message
+    );
+
+    let owner = crate::agent::did_for_context(&admin_ctx().acts_as()).unwrap();
+    let mut import = import;
+    import["owner"] = json!(owner);
+    let stats = call("runtime.importData", import).await;
     assert_eq!(stats, json!({ "imported": 2, "covered": 0, "skipped": 0 }));
     // The import is offline, so the links may wait for their check: read with those.
     let links = crate::perspectives::get_perspective(&into.0)
