@@ -157,7 +157,10 @@ pub(crate) fn class_rules(
             required: Vec::new(),
             single: single_valued(&shape),
         };
-        for (predicate, value) in membership_triples(&shape) {
+        let Some(triples) = required_triples(&shape) else {
+            continue;
+        };
+        for (predicate, value) in triples {
             match value {
                 Some(value) => rule.flags.push((predicate, value)),
                 None => rule.required.push(predicate),
@@ -245,8 +248,7 @@ pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option
     triples
         .iter()
         .all(|(predicate, value)| {
-            looks_like_absolute_iri(predicate)
-                && value.as_ref().map_or(true, |v| looks_like_absolute_iri(v))
+            looks_like_absolute_iri(predicate) && value.as_ref().map_or(true, |v| !v.is_empty())
         })
         .then_some(triples)
 }
@@ -488,7 +490,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
         for (class, triples) in &shapes {
             let conforms = triples.iter().all(|(pred, value)| match value {
                 Some(v) => uri_pairs
-                    .map(|p| p.contains(&(pred.clone(), v.clone())))
+                    .map(|p| p.contains(&(pred.clone(), super::sparql_store::canonical_target(v))))
                     .unwrap_or(false),
                 None => uri_present.map(|p| p.contains(pred)).unwrap_or(false),
             });

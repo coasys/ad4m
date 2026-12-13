@@ -2497,7 +2497,9 @@ fn consume_segment(
             }
         }
     }
-    for quad in quads { loader.insert(&quad?); }
+    for quad in quads {
+        loader.insert(&quad?);
+    }
     Ok(())
 }
 
@@ -2511,7 +2513,8 @@ impl SparqlStore {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
-                let version = store_path.join("AD4M_FORMAT"); let existing = store_path.try_exists()?;
+                let version = store_path.join("AD4M_FORMAT");
+                let existing = store_path.try_exists()?;
                 std::fs::create_dir_all(&store_path).map_err(|e| {
                     anyhow!(
                         "Failed to create SPARQL store directory {:?}: {}",
@@ -2519,7 +2522,13 @@ impl SparqlStore {
                         e
                     )
                 })?;
-                if existing { if std::fs::read_to_string(&version).ok().as_deref()!=Some("1") {return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; use a new data directory",store_path));} } else {std::fs::write(version,"1")?;}
+                if existing {
+                    if std::fs::read_to_string(&version).ok().as_deref() != Some("1") {
+                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; use a new data directory",store_path));
+                    }
+                } else {
+                    std::fs::write(version, "1")?;
+                }
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
                 Store::open_with_options(
                     &store_path,
@@ -2847,7 +2856,9 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
-        if *self.type_rules()==rules{return Ok(0);}
+        if *self.type_rules() == rules {
+            return Ok(0);
+        }
         let held = type_index::rebuild(&mut tx, &rules)?;
         tx.commit()?;
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
@@ -4303,7 +4314,9 @@ impl SparqlStore {
     pub fn backup(&self, target: &std::path::Path) -> Result<(), Error> {
         self.store
             .backup(target)
-            .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))?; std::fs::write(target.join("AD4M_FORMAT"),"1")?; Ok(())
+            .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))?;
+        std::fs::write(target.join("AD4M_FORMAT"), "1")?;
+        Ok(())
     }
 
     /// Replace every link in the store with `links`, except those in the
@@ -4764,6 +4777,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
+        type_index::rebuild(&mut tx, &self.type_rules())?;
         self.commit_indexed(tx, &diff_of([link]))?;
         self.note_write(WriteDelta::Other);
         Ok(())
@@ -10051,8 +10065,22 @@ mod tests {
     /// The segmented path reads any JSON layout — here a compact
     /// document — not only the pretty-printed shape the exporter writes.
     #[test]
-    fn refuses_unknown_formats(){let dir=tempfile::tempdir().unwrap();let path=dir.path().join("sparql_store");std::fs::create_dir(&path).unwrap();for version in [None,Some("0")]{if let Some(v)=version{std::fs::write(path.join("AD4M_FORMAT"),v).unwrap();}assert!(SparqlStore::new(dir.path().to_str()).err().unwrap().to_string().contains("new data directory"));}}
-#[test]
+    fn refuses_unknown_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparql_store");
+        std::fs::create_dir(&path).unwrap();
+        for version in [None, Some("0")] {
+            if let Some(v) = version {
+                std::fs::write(path.join("AD4M_FORMAT"), v).unwrap();
+            }
+            assert!(SparqlStore::new(dir.path().to_str())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("new data directory"));
+        }
+    }
+    #[test]
     fn import_reads_a_compact_export_file() {
         let signer = TestSigner::generate();
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -10066,10 +10094,24 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: "ad4m://Doc".into(),
+                flags: vec![],
+                required: vec!["ad4m://p".into()],
+                single: vec![],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
         let stats = svc
-            .import_links_file(file.path(), &ImportSigners::default())
+            .import_links_file(file.path(), &ImportSigners::unlisted(signer.multikey()))
             .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "ad4m://s"),
+            vec!["ad4m://Doc"]
+        );
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
 

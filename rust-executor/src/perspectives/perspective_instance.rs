@@ -4577,7 +4577,13 @@ impl PerspectiveInstance {
         if rewrites.is_empty() {
             return;
         }
-        if touches_shape(rewrites.iter().flat_map(|(old,new)|[&old.data,&new.data])){ self.clear_shape_cache(); }
+        if touches_shape(
+            rewrites
+                .iter()
+                .flat_map(|(old, new)| [&old.data, &new.data]),
+        ) {
+            self.clear_shape_cache();
+        }
         let diff = rewrite_diff(&rewrites);
         self.update_prolog_engines(diff.clone()).await;
         self.schedule_flow_consensus_pass(&diff);
