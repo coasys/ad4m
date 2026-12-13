@@ -71,6 +71,9 @@ struct Model {
     selected: usize,
     neighbourhoods_only: bool,
     links: Vec<LinkExpression>,
+    /// True once the open perspective has a successful links response.
+    /// An empty `links` before that is "not loaded", not "no links".
+    links_loaded: bool,
     link_selected: usize,
     open_uuid: Option<String>,
     error: Option<String>,
@@ -91,6 +94,7 @@ impl Model {
             selected: 0,
             neighbourhoods_only: false,
             links: Vec::new(),
+            links_loaded: false,
             link_selected: 0,
             open_uuid: None,
             error: None,
@@ -316,6 +320,7 @@ fn apply_outcome(model: &mut Model, outcome: RefreshOutcome) {
     }
     if let Some(links) = outcome.links {
         model.links = links;
+        model.links_loaded = true;
     }
     model.error = outcome.error;
     model.loaded_at = Some(Instant::now());
@@ -788,6 +793,7 @@ fn open_selected(model: &mut Model) {
     };
     model.open_uuid = Some(model.perspectives[index].uuid.clone());
     model.links.clear();
+    model.links_loaded = false;
     model.link_selected = 0;
     select_screen(model, Screen::Links);
 }
@@ -880,21 +886,26 @@ fn draw_perspectives(frame: &mut Frame, model: &Model, area: ratatui::layout::Re
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+fn link_rows(model: &Model) -> Vec<String> {
+    if model.open_uuid.is_none() {
+        return vec!["Open a perspective from the perspectives screen.".to_string()];
+    }
+    if !model.links_loaded {
+        return vec![if model.error.is_some() {
+            "Links unavailable.".to_string()
+        } else {
+            "Loading...".to_string()
+        }];
+    }
+    if model.links.is_empty() {
+        return vec!["No links.".to_string()];
+    }
+    model.links.iter().map(link_label).collect()
+}
+
 fn draw_links(frame: &mut Frame, model: &Model, area: ratatui::layout::Rect) {
     let title = links_title(model.open_uuid.as_deref(), model.links.len());
-    let items: Vec<ListItem> = if model.open_uuid.is_none() {
-        vec![ListItem::new(
-            "Open a perspective from the perspectives screen.",
-        )]
-    } else if model.links.is_empty() {
-        vec![ListItem::new("No links.")]
-    } else {
-        model
-            .links
-            .iter()
-            .map(|link| ListItem::new(link_label(link)))
-            .collect()
-    };
+    let items: Vec<ListItem> = link_rows(model).into_iter().map(ListItem::new).collect();
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(
@@ -1038,6 +1049,46 @@ mod tests {
             status: None,
         };
         assert_eq!(link_label(&link), "did:a  ad4m://knows  did:b");
+    }
+
+    #[test]
+    fn no_links_is_shown_only_after_a_successful_empty_response() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Links;
+        model.open_uuid = Some("p1".to_string());
+        assert_eq!(link_rows(&model), vec!["Loading...".to_string()]);
+
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: model.refresh_gen,
+                error: Some("query failed".to_string()),
+                ..RefreshOutcome::blank()
+            },
+        );
+        assert_eq!(link_rows(&model), vec!["Links unavailable.".to_string()]);
+        assert_eq!(model.error.as_deref(), Some("query failed"));
+
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: model.refresh_gen,
+                links: Some(Vec::new()),
+                ..RefreshOutcome::blank()
+            },
+        );
+        assert_eq!(link_rows(&model), vec!["No links.".to_string()]);
+        assert!(model.error.is_none());
+
+        model.perspectives = vec![perspective(Some("A"), "a", false)];
+        model.screen = Screen::Perspectives;
+        model.selected = 0;
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(!model.links_loaded);
+        assert_eq!(link_rows(&model), vec!["Loading...".to_string()]);
     }
 
     #[test]
