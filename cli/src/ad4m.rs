@@ -70,7 +70,7 @@ struct ClapApp {
     no_capability: bool,
 
     /// Override default executor URL look-up and provide custom URL
-    #[arg(short, long)]
+    #[arg(short, long, env = "AD4M_EXECUTOR_URL")]
     executor_url: Option<String>,
 
     /// Provide admin credential to gain all capabilities
@@ -131,12 +131,14 @@ enum Domain {
     /// Log in to an executor and store a token for that URL
     Login {
         /// Executor URL (`http://` or `ws://`)
-        url: String,
+        url: Option<String>,
 
         /// Email for a multi-user executor
         #[arg(long)]
         email: Option<String>,
     },
+    /// Forget the stored token and remembered target (no server-side revocation).
+    Logout { url: Option<String> },
 }
 
 /// The capability token for `domain`. `--admin-credential` wins, then
@@ -157,7 +159,7 @@ fn command_token(
         return Ok(String::new());
     }
     match domain {
-        Domain::Log | Domain::Login { .. } => Ok(String::new()),
+        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => Ok(String::new()),
         Domain::Agent {
             command:
                 AgentFunctions::Lock | AgentFunctions::Unlock { .. } | AgentFunctions::Generate { .. },
@@ -188,7 +190,7 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<Ad4mClient> 
         None
     } else {
         match domain {
-            Domain::Log | Domain::Login { .. } => None,
+            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => None,
             _ => login::stored_token(&executor_url)?,
         }
     };
@@ -240,7 +242,32 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         }
     }
 
+    if let Domain::Logout { url } = &args.domain {
+        let target = match url.as_deref().or(args.executor_url.as_deref()) {
+            Some(url) => normalize_base_url(url),
+            None => startup::get_executor_url()?,
+        };
+        ad4m_client::connect::TokenStore::new(startup::token_dir())
+            .logout(&target, login::APP_NAME)?;
+        println!("Logged out of {target}");
+        return Ok(());
+    }
     if let Domain::Login { url, email } = &args.domain {
+        if url.is_none() && email.is_none() && args.admin_credential.is_none() {
+            let target = match args.executor_url.as_deref() {
+                Some(url) => normalize_base_url(url),
+                None => startup::get_executor_url()?,
+            };
+            println!("Current target: {target}");
+            return Ok(());
+        }
+        let Some(url) = url.as_deref().or(args.executor_url.as_deref()) else {
+            if email.is_some() || args.admin_credential.is_some() {
+                bail!("login with credentials needs an executor URL");
+            }
+            println!("Current target: {}", startup::get_executor_url()?);
+            return Ok(());
+        };
         return login::login(
             url,
             email.clone(),
@@ -253,7 +280,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
     let ad4m_client = get_ad4m_client(&args, &args.domain).await?;
 
     match args.domain {
-        Domain::Login { .. } => unreachable!("login returns above"),
+        Domain::Login { .. } | Domain::Logout { .. } => unreachable!("login returns above"),
         Domain::Agent { command } => agent::run(ad4m_client, command).await?,
         Domain::Languages { command } => languages::run(ad4m_client, command).await?,
         Domain::Perspectives { command } => perspectives::run(ad4m_client, command).await?,

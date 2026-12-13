@@ -136,7 +136,50 @@ pub fn get_executor_port() -> Result<u16> {
     }
 }
 
+/// Resolve an override first, then the last login, without probing the local executor.
+pub fn resolve_executor_url(
+    explicit: Option<&str>,
+    store: &TokenStore,
+    local: impl FnOnce() -> Result<String>,
+) -> Result<(String, bool)> {
+    if let Some(url) = explicit {
+        return Ok((ad4m_client::connect::normalize_base_url(url), false));
+    }
+    if let Some(remembered) = store.last_url(CLI_APP_NAME)? {
+        return Ok((
+            ad4m_client::connect::normalize_base_url(&remembered.url),
+            true,
+        ));
+    }
+    Ok((local()?, false))
+}
+
 pub fn get_executor_url() -> Result<String> {
+    let (url, remembered) =
+        resolve_executor_url(None, &TokenStore::new(token_dir()), local_executor_url)?;
+    static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if remembered
+        && !is_loopback_url(&url)
+        && !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("→ {url}  (from `ad4m login`; use -e to override)");
+    }
+    Ok(url)
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+pub fn local_executor_url() -> Result<String> {
     let port = get_executor_port()?;
     Ok(format!("http://127.0.0.1:{}", port))
 }
@@ -144,6 +187,28 @@ pub fn get_executor_url() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_url_resolution_remembers_login_and_explicit_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let local = || Ok("http://127.0.0.1:12000".to_string());
+        assert_eq!(
+            resolve_executor_url(None, &store, local).unwrap(),
+            ("http://127.0.0.1:12000".into(), false)
+        );
+        store
+            .set_last_url(CLI_APP_NAME, "wss://STAGING.example:443/", true)
+            .unwrap();
+        assert_eq!(
+            resolve_executor_url(None, &store, || panic!("must not read local port")).unwrap(),
+            ("https://staging.example".into(), true)
+        );
+        assert_eq!(
+            resolve_executor_url(Some("http://localhost:9000/"), &store, local).unwrap(),
+            ("http://localhost:9000".into(), false)
+        );
+    }
 
     #[test]
     fn reset_clears_only_the_local_cli_session_and_older_copies() {

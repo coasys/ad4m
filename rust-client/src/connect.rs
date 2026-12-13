@@ -748,6 +748,37 @@ impl TokenStore {
         })
     }
 
+    /// Forget this URL's token and remembered target on current/older same-minor
+    /// versions, so fallback/adoption cannot resurrect a logged-out session.
+    /// Other URLs, apps and newer versions are untouched. Does not revoke remotely.
+    pub fn logout(&self, url: &str, app: &str) -> Result<()> {
+        let version = self.version.clone();
+        let url = normalize_base_url(url);
+        let app = app.to_string();
+        self.transact(move |store| {
+            let mut changed = false;
+            for (prefix, session) in &mut store.versions {
+                if prefix != &version && !adoptable_from(prefix, &version) {
+                    continue;
+                }
+                let before = session.tokens.len();
+                session
+                    .tokens
+                    .retain(|key, _| !key_matches(key, &url, &app));
+                changed |= before != session.tokens.len();
+                if session
+                    .urls
+                    .get(&app)
+                    .is_some_and(|r| normalize_base_url(&r.url) == url)
+                {
+                    session.urls.remove(&app);
+                    changed = true;
+                }
+            }
+            (changed, ())
+        })
+    }
+
     /// Remove the token for this executor + app only while it is still
     /// `token`: a refused socket drops its own token, never a newer one
     /// another session stored meanwhile. Returns whether it removed one.
@@ -2210,6 +2241,59 @@ mod tests {
     }
 
     // ── Tests ──
+
+    #[test]
+    fn logout_forgets_normalized_tokens_and_targets_without_resurrection() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = TokenStore::with_version(dir.path(), "0.13.0");
+        let store = TokenStore::with_version(dir.path(), "0.13.1");
+        let newer = TokenStore::with_version(dir.path(), "0.13.2");
+        for s in [&older, &store, &newer] {
+            s.set_token("wss://STAGING.example:443/", "cli", "jwt")
+                .unwrap();
+            s.set_last_url("cli", "https://staging.example", true)
+                .unwrap();
+            s.set_token("https://other.example", "cli", "other")
+                .unwrap();
+            s.set_token("https://staging.example", "other-app", "other-app")
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .token("https://staging.example/", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("jwt")
+        );
+        assert_eq!(
+            store
+                .token("wss://STAGING.example:443", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("jwt")
+        );
+        store.logout("wss://STAGING.example:443/", "cli").unwrap();
+        store.logout("https://staging.example", "cli").unwrap();
+        for s in [&older, &store] {
+            assert_eq!(s.token("https://staging.example", "cli").unwrap(), None);
+            assert_eq!(s.last_url("cli").unwrap(), None);
+            assert_eq!(
+                s.token("https://other.example", "cli").unwrap().as_deref(),
+                Some("other")
+            );
+            assert_eq!(
+                s.token("https://staging.example", "other-app")
+                    .unwrap()
+                    .as_deref(),
+                Some("other-app")
+            );
+        }
+        assert!(newer
+            .token("https://staging.example", "cli")
+            .unwrap()
+            .is_some());
+        assert!(newer.last_url("cli").unwrap().is_some());
+    }
 
     #[test]
     fn candidates_run_in_order() {

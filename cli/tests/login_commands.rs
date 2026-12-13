@@ -490,6 +490,14 @@ async fn admin_login_stores_one_token_per_executor_and_commands_use_it() {
     );
     assert_eq!(token_for(token_dir.path(), &first.url), "cli-1779-admin-a");
 
+    assert_ok(
+        &run_cli(token_dir.path(), &["agent", "me"]),
+        "remembered admin login target",
+    );
+    assert_ok(
+        &run_cli(token_dir.path(), &["perspectives"]),
+        "remembered perspectives target",
+    );
     main_commands(token_dir.path(), &first.url);
     // The same executor under the ws URL: one stored token.
     let ws = first.url.replacen("http://", "ws://", 1);
@@ -620,6 +628,14 @@ async fn capability_login_stores_a_token_and_commands_use_it() {
     assert!(!stored.is_empty(), "the minted token is empty");
     assert_ne!(stored, "cli-1779-admin-cap");
 
+    assert_ok(
+        &run_cli(token_dir.path(), &["agent", "me"]),
+        "remembered login target",
+    );
+    assert_ok(
+        &run_cli(token_dir.path(), &["perspectives"]),
+        "remembered perspectives target",
+    );
     main_commands(token_dir.path(), &executor.url);
     admin.close().await;
 }
@@ -664,6 +680,65 @@ async fn email_login_stores_a_token_and_commands_use_it() {
     assert!(!stored.is_empty());
     assert_ne!(stored, "cli-1779-admin-mail");
 
+    assert_ok(
+        &run_cli(token_dir.path(), &["agent", "me"]),
+        "remembered login target",
+    );
+    assert_ok(
+        &run_cli(token_dir.path(), &["perspectives"]),
+        "remembered perspectives target",
+    );
     main_commands(token_dir.path(), &executor.url);
     admin.close().await;
+}
+
+#[test]
+fn login_target_environment_override_and_logout_work_offline() {
+    use ad4m_client::connect::TokenStore;
+    let dir = tempfile::tempdir().unwrap();
+    let store = TokenStore::new(dir.path());
+    store
+        .set_token("wss://STAGING.example:443/", APP_NAME, "jwt")
+        .unwrap();
+    store
+        .set_last_url(APP_NAME, "https://staging.example", true)
+        .unwrap();
+    let run = |args: &[&str], env: Option<&str>| {
+        let mut cmd = Command::new(CLI);
+        cmd.env("AD4M_TOKEN_DIR", dir.path())
+            .env_remove("AD4M_EXECUTOR_URL")
+            .args(args);
+        if let Some(url) = env {
+            cmd.env("AD4M_EXECUTOR_URL", url);
+        }
+        cmd.output().unwrap()
+    };
+    let out = run(&["login"], None);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Current target: https://staging.example")
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("from `ad4m login`").count(), 1);
+    let out = run(&["login"], Some("https://other.example"));
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Current target: https://other.example"));
+    let out = run(&["logout"], Some("https://other.example"));
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Logged out of https://other.example"));
+    assert!(store
+        .token("https://staging.example", APP_NAME)
+        .unwrap()
+        .is_some());
+    let out = run(
+        &["-e", "wss://STAGING.example:443/", "logout"],
+        Some("https://other.example"),
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Logged out of https://staging.example"));
+    assert_eq!(
+        store.token("https://staging.example", APP_NAME).unwrap(),
+        None
+    );
+    assert_eq!(store.last_url(APP_NAME).unwrap(), None);
 }

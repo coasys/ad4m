@@ -332,7 +332,7 @@ async fn main() -> Result<()> {
     {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         // No credential: an executor started with --insecure-no-admin-credential, where the
         // empty token on loopback is the operator.
@@ -350,7 +350,7 @@ async fn main() -> Result<()> {
     if let Domain::Rekey = args.domain {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         let rekeyed = match identity::admin_credential(args.admin_credential, |name| {
             std::env::var(name).ok()
@@ -368,7 +368,7 @@ async fn main() -> Result<()> {
     if let Domain::LinkCode = args.domain {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         let shown = match identity::admin_credential(args.admin_credential, |name| {
             std::env::var(name).ok()

@@ -137,7 +137,9 @@ async fn login_with_admin(url: &str, credential: &str) -> Result<()> {
         .status()
         .await
         .with_context(|| format!("the admin credential was refused by {url}"))?;
-    TokenStore::new(token_dir()).set_token(url, APP_NAME, credential)?;
+    let store = TokenStore::new(token_dir());
+    store.set_token(url, APP_NAME, credential)?;
+    store.set_last_url(APP_NAME, url, true)?;
     println!("Logged in to {url}");
     println!(
         "Token file: {}",

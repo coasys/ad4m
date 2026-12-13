@@ -333,3 +333,9 @@ ad4m --help
 ad4m <command> --help
 ```
 
+
+### Remembered login target
+
+After `ad4m login https://staging.example --email you@example.org`, subsequent commands use that executor and its stored token, not the local executor. Admin-credential login remembers the target too. Resolution order: `-e` / `--executor-url`, then `AD4M_EXECUTOR_URL`, then the last successful login for the CLI app, then the local executor's recorded port (default 12000). A remembered remote target is printed once on stderr; `-e` overrides it.
+
+`ad4m login` without a URL or credentials prints the current target without connecting. `ad4m logout [url]` forgets that target's token and remembered URL in this and older same-minor versions; it does not revoke the token on the server. Other executors and apps remain logged in.
