@@ -1226,7 +1226,9 @@ fn remove_link_quads(
 ) -> Result<bool, Error> {
     let reifier_iri = reifier_in_store(link, reifier_prefix);
 
-    // 1. Remove all quads where reifier is subject (metadata + rdf:reifies)
+    // 1. Remove the reifier's own annotations (metadata + rdf:reifies).
+    //    Only metadata predicates: another link may use this reifier IRI as
+    //    its source, and its direct triple is data, not an annotation.
     let quads: Vec<_> = tx
         .quads_for_pattern(
             Some(reifier_iri.as_ref().into()),
@@ -1234,6 +1236,10 @@ fn remove_link_quads(
             None,
             Some(GraphNameRef::DefaultGraph),
         )
+        .filter(|q| {
+            q.as_ref()
+                .map_or(true, |q| is_link_metadata(q.predicate.as_str()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     for quad in &quads {
         tx.remove(quad);
@@ -2655,21 +2661,40 @@ impl SparqlStore {
     /// Every Store::quads_for_pattern takes its own snapshot. Hold both
     /// writers for a whole union read so those snapshots describe one state.
     /// Scoped writes never take these locks in the opposite order.
+    ///
+    /// Acquisition observes `stop`: a scoped read queued behind a long write
+    /// (a base file import) fails with the stop's error once its deadline or
+    /// cancel fires, and so releases its running-query slot instead of
+    /// waiting for the writer. Neither lock is held while waiting for the
+    /// other, so a waiting reader does not block writers of the other store.
+    /// Oxigraph 0.5 exposes no store-level snapshot, so the guards still span
+    /// evaluation; the evaluator itself observes the stop while it runs.
     fn union_read_guard(
         &self,
+        stop: &EvalStop,
     ) -> Result<Option<(std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'_, ()>)>, Error> {
+        use std::sync::TryLockError;
         let Some(overlay) = &self.overlay else {
             return Ok(None);
         };
-        let base = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let overlay = overlay
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL overlay writer lock poisoned"))?;
-        Ok(Some((base, overlay)))
+        let poisoned = |which: &str| anyhow!("SPARQL {which} writer lock poisoned");
+        loop {
+            if stop.is_stopped() {
+                return Err(stop
+                    .stopped_err("scoped read")
+                    .unwrap_or_else(|| anyhow!("{CANCELLED_MSG}")));
+            }
+            match self.writer.try_lock() {
+                Ok(base) => match overlay.writer.try_lock() {
+                    Ok(overlay) => return Ok(Some((base, overlay))),
+                    Err(TryLockError::WouldBlock) => drop(base),
+                    Err(TryLockError::Poisoned(_)) => return Err(poisoned("overlay")),
+                },
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => return Err(poisoned("store")),
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// The current write generation. Read it *before* a query whose result
@@ -3021,7 +3046,7 @@ impl SparqlStore {
         stop: &EvalStop,
         query: &str,
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
-        let _union_read = self.union_read_guard()?;
+        let _union_read = self.union_read_guard(stop)?;
         #[cfg(test)]
         let _eval_count = eval_count::one();
         let prepared = self
@@ -3423,7 +3448,7 @@ impl SparqlStore {
         F: FnMut(DecoratedLinkExpression) -> std::ops::ControlFlow<()>,
     {
         use std::ops::ControlFlow;
-        let _union_read = self.union_read_guard()?;
+        let _union_read = self.union_read_guard(stop)?;
 
         #[cfg(test)]
         let _eval_count = eval_count::one();
@@ -3447,12 +3472,15 @@ impl SparqlStore {
         });
 
         let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
-        let mut seen_links = HashSet::new();
+        let overlay_store = self.overlay.as_ref().map(|o| o.store.clone());
 
         // Search direct triples in the default graph of base and this
-        // owner's overlay. A reifier's digest identifies the signed link in
-        // either namespace, so the same link in both stores is emitted once.
-        for store in self.stores().into_iter().rev() {
+        // owner's overlay, overlay first. A reifier's digest identifies the
+        // signed link in either namespace: a base row whose link the overlay
+        // also holds is skipped by one index lookup, so no set of every match
+        // is kept and a limited read stays bounded by its page (#3628).
+        for (store_index, store) in self.stores().into_iter().enumerate().rev() {
+            let is_base_of_union = store_index == 0 && overlay_store.is_some();
             for quad_result in
                 store.quads_for_pattern(s_ref, p_ref, t_ref, Some(GraphNameRef::DefaultGraph))
             {
@@ -3503,6 +3531,27 @@ impl SparqlStore {
                         NamedOrBlankNode::NamedNode(n) => n,
                         _ => continue,
                     };
+
+                    if is_base_of_union {
+                        if let (Some(overlay), Some(digest)) =
+                            (&overlay_store, reifier_digest(&rq.subject))
+                        {
+                            let overlay_reifier =
+                                NamedNode::new_unchecked(format!("link-overlay:{digest}"));
+                            if overlay
+                                .quads_for_pattern(
+                                    Some(overlay_reifier.as_ref().into()),
+                                    Some(rdf_reifies),
+                                    Some(TermRef::Triple(&triple_term)),
+                                    Some(GraphNameRef::DefaultGraph),
+                                )
+                                .next()
+                                .is_some()
+                            {
+                                continue;
+                            }
+                        }
+                    }
 
                     let reifier_subject: NamedOrBlankNodeRef = reifier_node.as_ref().into();
 
@@ -3625,9 +3674,6 @@ impl SparqlStore {
                         by_bot,
                     };
 
-                    if !seen_links.insert(reifier_of(&link)) {
-                        continue;
-                    }
                     if let ControlFlow::Break(_) = callback(link) {
                         return Ok(());
                     }
@@ -3635,6 +3681,13 @@ impl SparqlStore {
             }
         }
 
+        // A scan whose filter matched no row never reached the per-row
+        // check: an expired deadline must still fail rather than look empty.
+        if stop.is_stopped() {
+            return Err(stop
+                .stopped_err("link scan")
+                .unwrap_or_else(|| anyhow!("query cancelled")));
+        }
         Ok(())
     }
 
@@ -3746,7 +3799,7 @@ impl SparqlStore {
     /// without a query. A link stated both Local and Shared counts as Shared, as a read
     /// takes it.
     fn count_links(&self, stop: &EvalStop) -> Result<(u64, u64), Error> {
-        let _union_read = self.union_read_guard()?;
+        let _union_read = self.union_read_guard(stop)?;
         #[cfg(test)]
         self.count_link_scan();
         let status = NamedNodeRef::new_unchecked(ONT_STATUS);
@@ -3755,8 +3808,49 @@ impl SparqlStore {
         // One atomic load per row. Merge by the reifier's link identity,
         // not by its store-private IRI.
         let stopped = || stop.stopped_err("link count").map_or(Ok(()), Err);
+        let stores = self.stores();
+        if stores.len() == 1 {
+            // One physical store: stream the count without per-link memory.
+            // Shared counts once; Local counts only without a Shared status.
+            let mut shared = 0u64;
+            let mut local_only = 0u64;
+            let store = &stores[0];
+            for quad in store.quads_for_pattern(
+                None,
+                Some(status),
+                Some(shared_status.as_ref().into()),
+                Some(GraphNameRef::DefaultGraph),
+            ) {
+                let quad = quad?;
+                stopped()?;
+                if reifier_digest(&quad.subject).is_some() {
+                    shared += 1;
+                }
+            }
+            for quad in store.quads_for_pattern(
+                None,
+                Some(status),
+                Some(local_status.as_ref().into()),
+                Some(GraphNameRef::DefaultGraph),
+            ) {
+                let quad = quad?;
+                stopped()?;
+                if reifier_digest(&quad.subject).is_none() {
+                    continue;
+                }
+                if !store.contains(QuadRef::new(
+                    quad.subject.as_ref(),
+                    status,
+                    shared_status.as_ref(),
+                    GraphNameRef::DefaultGraph,
+                ))? {
+                    local_only += 1;
+                }
+            }
+            return Ok((shared + local_only, shared));
+        }
         let mut identities: HashMap<String, (bool, bool)> = HashMap::new();
-        for store in self.stores().into_iter().rev() {
+        for store in stores.into_iter().rev() {
             let mut in_store: HashMap<String, (bool, bool)> = HashMap::new();
             for (stored_status, is_shared) in
                 [(shared_status.clone(), true), (local_status.clone(), false)]
@@ -3800,7 +3894,7 @@ impl SparqlStore {
         predicate: Option<&str>,
         limit: usize,
     ) -> Result<Option<Vec<(String, String)>>, Error> {
-        let _union_read = self.union_read_guard()?;
+        let _union_read = self.union_read_guard(&EvalStop::none())?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let as_subject = NamedNodeRef::new_unchecked(node);
@@ -3836,8 +3930,9 @@ impl SparqlStore {
                     continue;
                 };
                 // A reifier's annotations can carry the same literal; they
-                // are not links, in either store's namespace.
-                if reifier_digest(&quad.subject).is_some() {
+                // are not links. Filter them by their metadata predicate, not
+                // by the subject: `link-overlay:item` may be a data source.
+                if is_link_metadata(quad.predicate.as_str()) {
                     continue;
                 }
                 let edge = (
@@ -4000,7 +4095,7 @@ impl SparqlStore {
             return Err(err);
         }
         validate_readonly_query(query_string)?;
-        let _union_read = self.union_read_guard()?;
+        let _union_read = self.union_read_guard(stop)?;
         #[cfg(test)]
         self.query_log
             .lock()
@@ -9777,6 +9872,96 @@ mod tests {
         );
         assert_eq!(stats.imported, n);
     }
+
+    #[test]
+    fn removing_a_link_keeps_a_data_link_sourced_on_its_reifier() {
+        let signer = TestSigner::generate();
+        let overlay = SparqlStore::new_overlay(None).unwrap();
+        let first = make_link(&signer, "test://a", "test://p", "test://b");
+        overlay.add_link(&first).unwrap();
+        let reifier = overlay.reifier(&first).as_str().to_string();
+        let second = make_link(&signer, &reifier, "test://about", "test://c");
+        overlay.add_link(&second).unwrap();
+
+        assert!(overlay.remove_link(&first).unwrap());
+        let left = overlay
+            .query_links(&EvalStop::none(), Some(&reifier), None, None, None, None, None)
+            .unwrap();
+        assert_eq!(left.len(), 1, "the second link must survive: {left:?}");
+        assert_eq!(left[0].data.target, "test://c");
+    }
+
+    #[test]
+    fn a_stopped_link_scan_that_matches_nothing_fails() {
+        let base = SparqlStore::new(None).unwrap();
+        let overlay = Arc::new(SparqlStore::new_overlay(None).unwrap());
+        let scoped = base.with_overlay(overlay, "did:test:alice");
+        for store in [&base, &scoped] {
+            let none = store
+                .query_links(&EvalStop::none(), Some("test://nothing"), None, None, None, None, None)
+                .unwrap();
+            assert!(none.is_empty());
+            assert!(store
+                .query_links(
+                    &EvalStop::cancelled(),
+                    Some("test://nothing"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn a_scoped_read_emits_a_link_held_by_both_stores_once() {
+        let signer = TestSigner::generate();
+        let base = SparqlStore::new(None).unwrap();
+        let overlay = Arc::new(SparqlStore::new_overlay(None).unwrap());
+        let shared = make_link(&signer, "test://a", "test://p", "test://b");
+        let base_only = make_link(&signer, "test://a", "test://p", "test://c");
+        base.add_link(&shared).unwrap();
+        base.add_link(&base_only).unwrap();
+        overlay.add_link(&shared).unwrap();
+        let scoped = base.with_overlay(overlay, "did:test:alice");
+        for limit in [None, Some(10)] {
+            let links = scoped
+                .query_links(&EvalStop::none(), Some("test://a"), None, None, None, None, limit)
+                .unwrap();
+            let mut targets: Vec<_> = links.iter().map(|l| l.data.target.clone()).collect();
+            targets.sort();
+            assert_eq!(targets, vec!["test://b", "test://c"], "limit {limit:?}");
+        }
+    }
+
+    #[test]
+    fn a_base_only_count_streams_local_and_shared() {
+        let signer = TestSigner::generate();
+        let base = SparqlStore::new(None).unwrap();
+        base.add_link(&make_link(&signer, "test://a", "test://p", "test://b"))
+            .unwrap();
+        let mut local = make_link(&signer, "test://a", "test://p", "test://c");
+        local.status = Some(LinkStatus::Local);
+        base.add_link(&local).unwrap();
+        assert_eq!(base.count_links(&EvalStop::none()).unwrap(), (2, 1));
+    }
+
+    #[test]
+    fn neighbours_keep_a_data_link_whose_source_looks_like_an_overlay_reifier() {
+        let signer = TestSigner::generate();
+        let base = SparqlStore::new(None).unwrap();
+        base.add_link(&make_link(&signer, "link-overlay:item", "test://p", "test://t"))
+            .unwrap();
+        let found = base.neighbours("test://t", None, 10).unwrap().unwrap();
+        assert!(
+            found.contains(&("test://p".to_string(), "link-overlay:item".to_string())),
+            "{found:?}"
+        );
+        // Annotations are still not neighbours.
+        assert!(found.iter().all(|(p, _)| !is_link_metadata(p)));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -9813,5 +9998,19 @@ mod parse_literal_tests {
     #[test]
     fn string_literal_is_url_decoded() {
         assert_eq!(parsed("literal:string:hello%20world"), "hello world");
+    }
+
+    #[test]
+    fn scoped_read_guard_observes_stop_while_base_writer_is_held() {
+        let base = SparqlStore::new(None).unwrap();
+        let overlay = Arc::new(SparqlStore::new_overlay(None).unwrap());
+        let scoped = base.with_overlay(overlay, "did:test:alice");
+        let held = base.writer.lock().unwrap();
+        // A held base writer (e.g. a file import) must not trap a stopped read.
+        assert!(scoped.union_read_guard(&EvalStop::cancelled()).is_err());
+        drop(held);
+        assert!(scoped.union_read_guard(&EvalStop::none()).unwrap().is_some());
+        // Unscoped stores take no union guard at all.
+        assert!(base.union_read_guard(&EvalStop::cancelled()).unwrap().is_none());
     }
 }
