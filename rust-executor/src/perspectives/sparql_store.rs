@@ -2510,9 +2510,8 @@ impl SparqlStore {
         let store = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
-                let version = store_path.join("AD4M_FORMAT");
-                let existing = store_path.try_exists()?;
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
+                let version = store_path.join("AD4M_FORMAT"); let existing = store_path.try_exists()?;
                 std::fs::create_dir_all(&store_path).map_err(|e| {
                     anyhow!(
                         "Failed to create SPARQL store directory {:?}: {}",
@@ -2848,6 +2847,7 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
+        if *self.type_rules()==rules{return Ok(0);}
         let held = type_index::rebuild(&mut tx, &rules)?;
         tx.commit()?;
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
