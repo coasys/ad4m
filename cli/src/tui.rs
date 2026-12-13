@@ -1320,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_raw_restore_still_restores_the_other_modes() {
+    fn a_failed_early_restore_still_restores_the_later_modes() {
         let mut flags = ModeFlags {
             raw: true,
             alternate: true,
@@ -1328,14 +1328,17 @@ mod tests {
             cursor_hidden: true,
         };
         let mut ops = FakeOps {
-            fail: Some("disable_raw"),
+            fail: Some("show_cursor"),
             calls: Vec::new(),
         };
         assert!(flags.restore(&mut ops).is_err());
-        assert!(flags.raw, "a failed step stays set so Drop can retry");
+        assert!(
+            flags.cursor_hidden,
+            "a failed step stays set so Drop can retry"
+        );
+        assert!(!flags.raw);
         assert!(!flags.alternate);
         assert!(!flags.mouse);
-        assert!(!flags.cursor_hidden);
         assert_eq!(
             ops.calls,
             vec![
@@ -1345,9 +1348,11 @@ mod tests {
                 "disable_raw",
             ]
         );
+        ops.calls.clear();
         ops.fail = None;
         flags.restore(&mut ops).unwrap();
         assert!(flags.is_idle());
+        assert_eq!(ops.calls, vec!["show_cursor"]);
     }
 
     #[test]
