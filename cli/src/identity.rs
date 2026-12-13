@@ -653,14 +653,20 @@ mod tests {
             admin_credential(Some("from-flag".into()), env, loopback, &dir).unwrap(),
             "from-flag"
         );
-        assert_eq!(admin_credential(None, env, loopback, &dir).unwrap(), "from-env");
+        assert_eq!(
+            admin_credential(None, env, loopback, &dir).unwrap(),
+            "from-env"
+        );
         let only_file = |name: &str| (name == "AD4M_ADMIN_CREDENTIAL_FILE").then(|| path.clone());
         assert_eq!(
             admin_credential(None, only_file, loopback, &dir).unwrap(),
             "from-file"
         );
         let none = |_: &str| None;
-        assert_eq!(admin_credential(None, none, loopback, &dir).unwrap(), "saved");
+        assert_eq!(
+            admin_credential(None, none, loopback, &dir).unwrap(),
+            "saved"
+        );
         assert_eq!(
             admin_credential(None, none, "https://executor.example", &dir).unwrap(),
             "",

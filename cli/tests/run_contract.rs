@@ -1099,9 +1099,12 @@ async fn the_identity_commands_discover_the_saved_credential_on_loopback() {
 
     // `claim` reaches the offer check: with the discovered credential it is the offer,
     // not the caller, that is refused.
-    let output = subcommand(&["--executor-url", &url, "claim", "not-an-offer"], &folder.data())
-        .output()
-        .unwrap();
+    let output = subcommand(
+        &["--executor-url", &url, "claim", "not-an-offer"],
+        &folder.data(),
+    )
+    .output()
+    .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("the offer"), "{stderr}");
