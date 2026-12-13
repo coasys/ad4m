@@ -648,8 +648,8 @@ pub(super) fn proof_is_valid(reifier: &str) -> String {
 /// triples, so a link with no status or no verdict does not pass.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LinkGuard<'a> {
-    pub(super) status: Option<&'a LinkStatus>,
-    pub(super) include_unverified: Option<bool>,
+    pub(crate) status: Option<&'a LinkStatus>,
+    pub(crate) include_unverified: Option<bool>,
 }
 
 impl<'a> LinkGuard<'a> {
@@ -1172,7 +1172,13 @@ pub(super) fn build_query_patterns(
     // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
     let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(shape, guard, "?source", !scoped_by_parent));
+    conformance_patterns.push(class_member(
+        shape,
+        guard,
+        "?source",
+        !scoped_by_parent,
+        resolver,
+    ));
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
@@ -1242,6 +1248,7 @@ pub(super) fn class_member(
     guard: LinkGuard,
     subject: &str,
     allow_scan: bool,
+    resolver: Option<&dyn ShapeResolver>,
 ) -> String {
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
@@ -1249,6 +1256,36 @@ pub(super) fn class_member(
     }
     if membership_triples(shape).is_empty() {
         return unindexed_member(shape, guard, subject, allow_scan).unwrap_or_default();
+    }
+    if resolver.is_some_and(|r| !r.has_type_rule(&shape.target_class)) {
+        log::warn!(
+            "No usable membership rule for {}; testing links directly",
+            shape.target_class
+        );
+        let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
+            return " FILTER(false)".into();
+        };
+        let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
+        let mut body = String::new();
+        for (i, (p, v)) in triples.iter().enumerate() {
+            if !emittable_iri(p) {
+                return " FILTER(false)".into();
+            }
+            let pred = format!("<{p}>");
+            let obj = format!("?_member_{var}_{i}");
+            let join = guard.join(&format!("?_proof_{var}_{i}"), subject, &pred, &obj);
+            body.push_str(&format!(" {subject} {pred} {obj} .{join}"));
+            if let Some(value) = v {
+                let term = crate::perspectives::sparql_store::target_to_storage_term(value);
+                if let oxigraph::model::Term::NamedNode(n) = &term {
+                    if !emittable_iri(n.as_str()) {
+                        return " FILTER(false)".into();
+                    }
+                }
+                body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) "));
+            }
+        }
+        return body;
     }
     let graph = if guard.status == Some(&LinkStatus::Shared) {
         SHARED_GRAPH
@@ -2802,6 +2839,7 @@ fn compile_relation_quantifier(
             guard,
             &target_var,
             false,
+            resolver,
         ));
     }
 

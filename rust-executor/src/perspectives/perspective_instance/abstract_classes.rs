@@ -84,20 +84,25 @@ pub(super) struct AbstractWrite {
 impl PerspectiveInstance {
     /// Drop every cached shape, and what was derived from them.
     pub(crate) fn clear_shape_cache(&self) {
+        self.sparql_store.invalidate_types();
         self.shape_cache.write().unwrap().clear();
         self.forget_derived_shapes();
         self.refresh_type_index();
     }
 
     /// Give the store's type index the rules of the installed shapes, so it classifies every
-    /// subject again. A failure leaves the old rules, and is logged.
+    /// subject again. On failure readers keep using structural membership.
     pub(in crate::perspectives) fn refresh_type_index(&self) {
-        if let Err(e) = self.try_refresh_type_index() {
+        let generation = self.sparql_store.invalidate_types();
+        if let Err(e) = self
+            .sparql_store
+            .publish_types(generation, self.try_refresh_type_index())
+        {
             log::warn!("type index: not refreshed: {e}");
         }
     }
 
-    fn try_refresh_type_index(&self) -> Result<(), AnyError> {
+    fn try_refresh_type_index(&self) -> Result<TypeRules, AnyError> {
         let resolver = self.shape_resolver();
         let mut rules = TypeRules {
             classes: class_rules(
@@ -124,8 +129,7 @@ impl PerspectiveInstance {
                 .abstracts
                 .push((abstract_class, resolution.classes.clone()));
         }
-        self.sparql_store.set_type_rules(rules)?;
-        Ok(())
+        Ok(rules)
     }
 
     /// The installed shapes changed (added, refreshed or synced in): which

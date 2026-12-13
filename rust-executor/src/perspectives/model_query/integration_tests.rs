@@ -10532,3 +10532,103 @@ async fn a_stopped_getter_fails_the_call_instead_of_dropping_the_property() {
     let err = result.expect_err("a stopped getter must fail the call, not drop the property");
     assert!(err.to_string().contains("cancelled"), "{err}");
 }
+
+#[test]
+fn literal_flags_agree_and_failed_shape_refresh_uses_new_structure() {
+    use super::test_helpers::{flag, shape};
+    use crate::perspectives::{
+        sparql_store::{type_index::TypeRules, EvalStop},
+        subject_classes_of::*,
+    };
+    let store = SparqlStore::new(None).unwrap();
+    let class = "ns://models/Item";
+    store
+        .add_link(&make_link(
+            class,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+            "1",
+        ))
+        .unwrap();
+    let uris = ["ns://a".to_string(), "ns://b".to_string()];
+    let values = ["literal:string:hello", "literal:number:42"];
+    for (uri, value) in uris.iter().zip(values) {
+        store
+            .add_link(&make_link(uri, "ns://flag", value, "2"))
+            .unwrap();
+    }
+    for (i, value) in values.iter().enumerate() {
+        let resolver = StaticShapeResolver::new();
+        resolver.register("Item", shape(class, vec![flag("flag", "ns://flag", value)]));
+        let expected =
+            subject_classes_of_with_pending(&EvalStop::none(), &store, &resolver, &uris, &[])
+                .unwrap();
+        assert_eq!(expected.get(&uris[i]), Some(&vec!["Item".to_string()]));
+        let stale = store.invalidate_types();
+        let generation = store.invalidate_types();
+        assert!(store
+            .publish_types(generation, Err(anyhow::anyhow!("shape read failed")))
+            .is_err());
+        store
+            .publish_types(stale, Ok(TypeRules::default()))
+            .unwrap();
+        assert!(store.types_dirty());
+        assert_eq!(
+            indexed_subject_classes_of(&store, &resolver, &uris),
+            expected
+        );
+        store
+            .publish_types(
+                generation,
+                Ok(TypeRules {
+                    classes: class_rules(&resolver, [class.to_string()]),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(!store.types_dirty());
+        assert_eq!(
+            indexed_subject_classes_of(&store, &resolver, &uris),
+            expected
+        );
+    }
+}
+
+#[test]
+fn missing_rule_checks_flag_structurally() {
+    struct Missing;
+    impl super::types::ShapeResolver for Missing {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn get_shape(&self, _: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error> {
+            unreachable!()
+        }
+    }
+    let store = SparqlStore::new(None).unwrap();
+    store
+        .add_link(&make_link("ns://a", "ns://flag", "literal:number:42", "1"))
+        .unwrap();
+    let shape = super::test_helpers::shape(
+        "ns://Item",
+        vec![super::test_helpers::flag(
+            "flag",
+            "ns://flag",
+            "literal:number:42",
+        )],
+    );
+    let pattern = super::sparql_builder::class_member(
+        &shape,
+        LinkGuard::default(),
+        "?s",
+        true,
+        Some(&Missing),
+    );
+    let rows = store
+        .query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &format!("SELECT ?s WHERE {{ {pattern} }}"),
+        )
+        .unwrap();
+    assert!(rows.contains("ns://a"), "{rows}");
+}

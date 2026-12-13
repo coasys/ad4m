@@ -149,7 +149,10 @@ fn holder_check(edge: &ContainmentEdge, holder: &str, guard: LinkGuard) -> Strin
     let Some(h) = &edge.holder else {
         return String::new();
     };
-    format!(" {}", class_member(&h.shape, guard, holder, false).trim())
+    format!(
+        " {}",
+        class_member(&h.shape, guard, holder, false, None).trim()
+    )
 }
 
 /// "`holder` contains `child`" over every edge of `edges`: one `UNION` branch

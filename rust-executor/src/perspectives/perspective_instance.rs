@@ -897,6 +897,16 @@ struct PerspectiveShapeResolver<'a> {
 }
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
+    fn has_type_rule(&self, class: &str) -> bool {
+        !self.store.types_dirty()
+            && self
+                .store
+                .type_rules()
+                .classes
+                .iter()
+                .any(|r| r.class == class)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
         // The read guard is taken and released before the match: a scrutinee
         // temporary lives for the whole match, and the `None` arm takes the

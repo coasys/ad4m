@@ -345,6 +345,18 @@ pub(crate) fn indexed_class_iris_of(
     resolver: &dyn ShapeResolver,
     uris: &[String],
 ) -> HashMap<String, Vec<String>> {
+    if store.types_dirty() {
+        let guard = LinkGuard {
+            status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
+                .then_some(&crate::types::LinkStatus::Shared),
+            include_unverified: None,
+        };
+        return structural_classes(&EvalStop::none(), store, resolver, uris, &[], guard)
+            .unwrap_or_else(|e| {
+                log::warn!("structural classification failed: {e}");
+                HashMap::new()
+            });
+    }
     let mut out = HashMap::new();
     for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
         let mut matches: Vec<(String, usize)> = Vec::new();
@@ -371,6 +383,17 @@ pub(crate) fn subject_class_iris_of_with_pending(
     resolver: &dyn ShapeResolver,
     uris: &[String],
     pending: &[(String, String, String)],
+) -> Result<HashMap<String, Vec<String>>, Error> {
+    structural_classes(stop, store, resolver, uris, pending, LinkGuard::default())
+}
+
+fn structural_classes(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    resolver: &dyn ShapeResolver,
+    uris: &[String],
+    pending: &[(String, String, String)],
+    guard: LinkGuard,
 ) -> Result<HashMap<String, Vec<String>>, Error> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     if uris.is_empty() {
@@ -445,9 +468,9 @@ pub(crate) fn subject_class_iris_of_with_pending(
     }
 
     if !flag_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
+        let rows = fetch(stop, store, &values_clause, &flag_preds, true, guard)?;
         for row in &rows {
-            let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["o"].as_str()) {
+            let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
                 (Some(s), Some(p), Some(o)) => (s, p, o),
                 _ => continue,
             };
@@ -465,7 +488,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
     }
 
     if !presence_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &presence_preds, false)?;
+        let rows = fetch(stop, store, &values_clause, &presence_preds, false, guard)?;
         for row in &rows {
             let (s, p) = match (row["s"].as_str(), row["p"].as_str()) {
                 (Some(s), Some(p)) => (s, p),
@@ -523,6 +546,7 @@ fn fetch(
     values_clause: &str,
     preds: &HashSet<&str>,
     with_object: bool,
+    guard: LinkGuard,
 ) -> Result<Vec<Value>, Error> {
     let pred_values = preds
         .iter()
@@ -530,11 +554,11 @@ fn fetch(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let guard = LinkGuard::default();
     let query = if with_object {
         format!(
-            "SELECT DISTINCT ?s ?p ?o WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?o .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?o")
+            // ?target invokes wire hydration; ?o loses the datatype and literal prefix.
+            "SELECT DISTINCT ?s ?p ?target WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?target .{guard} }}",
+            guard = guard.join("?_r", "?s", "?p", "?target")
         )
     } else {
         format!(

@@ -544,7 +544,7 @@ const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 /// [`NamedNode`].  Failure paths (malformed percent-encoding, unparseable
 /// JSON) fall back to safe string literals rather than rejecting the input —
 /// callers expect every wire value to round-trip.
-fn target_to_storage_term(target: &str) -> Term {
+pub(crate) fn target_to_storage_term(target: &str) -> Term {
     use percent_encoding::percent_decode_str;
 
     if let Some(body) = target.strip_prefix("literal:") {
@@ -1645,6 +1645,7 @@ pub struct SparqlStore {
     scope_index: Arc<ScopeIndex>,
     /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
     /// subjects it touches with them. Empty until the perspective gives its shapes.
+    type_epoch: Arc<std::sync::Mutex<(u64, bool)>>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
@@ -2556,6 +2557,7 @@ impl SparqlStore {
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             scope_index,
+            type_epoch: Default::default(),
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -2840,6 +2842,31 @@ impl SparqlStore {
     }
 
     /// The rules the type index uses now.
+    pub(crate) fn invalidate_types(&self) -> u64 {
+        let mut state = self.type_epoch.lock().unwrap();
+        state.0 += 1;
+        state.1 = true;
+        state.0
+    }
+
+    pub(crate) fn types_dirty(&self) -> bool {
+        self.type_epoch.lock().unwrap().1
+    }
+
+    pub(crate) fn publish_types(
+        &self,
+        generation: u64,
+        rules: Result<TypeRules, Error>,
+    ) -> Result<(), Error> {
+        let rules = rules?;
+        let mut state = self.type_epoch.lock().unwrap();
+        if state.0 == generation {
+            self.set_type_rules(rules)?;
+            state.1 = false;
+        }
+        Ok(())
+    }
+
     pub(crate) fn type_rules(&self) -> Arc<TypeRules> {
         self.type_rules
             .read()
