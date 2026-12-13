@@ -160,7 +160,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Link server** (`link-server/`): A self-hosted Node.js server that stores the links of link-server rooms for the server link language, as sealed batches. Example: "The link server stores the links of 12 link-server rooms." [Link server](languages/link-languages/link-server.md)
 
-**Link verdict** (`LinkVerdict`, `proof.valid`, `ad4m:linkVerdict`): Whether a link counts: `valid`, `invalid`, `cantCheck` or `flagged`, as the executor derives it from the signature and the signer's key log. Example: "A vote counts only when its link verdict is `valid`." [Link verdicts](perspectives/links/verdicts.md)
+**Link verdict** (`LinkVerdict`, `proof.valid`, `ad4m://ontology/linkVerdict`): Whether a link counts: `valid`, `invalid`, `cantCheck` or `flagged`, as the executor derives it from the signature and the signer's key log. Example: "A vote counts only when its link verdict is `valid`." [Link verdicts](perspectives/links/verdicts.md)
 
 **Link-server operator** (`link-server/src/operator.ts`): The person who runs a link server. Example: "The link-server operator lists the rooms in the dashboard." [Link server](languages/link-languages/link-server.md)
 
