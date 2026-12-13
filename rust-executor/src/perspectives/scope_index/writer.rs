@@ -31,6 +31,7 @@ use super::{
 };
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::utils::emittable_iri;
+use crate::perspectives::sparql_store::facts::timestamp_text;
 use crate::perspectives::sparql_store::{
     is_link_metadata, ONT_PROOF_VALID, ONT_TIMESTAMP, RDF_REIFIES,
 };
@@ -590,7 +591,7 @@ fn literal_values<R: QuadReader>(
         None,
     ) {
         if let Term::Literal(l) = quad?.object {
-            out.push(l.value().to_string());
+            out.push(timestamp_text(&l));
         }
     }
     Ok(out)
@@ -598,8 +599,8 @@ fn literal_values<R: QuadReader>(
 
 /// A member's earliest verified flag time and whether any of its flag times
 /// is not canonical, from the timestamps of its verified flag links. The SPARQL
-/// path takes the least timestamp string; for canonical timestamps that is the
-/// least time.
+/// path takes the least timestamp; for canonical timestamps that is the least
+/// millisecond.
 pub(crate) fn earliest_flag_time(times: Option<Vec<String>>) -> Option<(u64, bool)> {
     let parsed: Vec<(u64, bool)> = times?.iter().map(|t| parse_timestamp(t)).collect();
     let t_ms = parsed.iter().map(|(t, _)| *t).min()?;

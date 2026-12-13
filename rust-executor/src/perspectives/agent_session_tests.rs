@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 const NOTE_SDNA: &str = r#"{
   "target_class": "ns://Note",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
   ],
   "properties": [
     {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
