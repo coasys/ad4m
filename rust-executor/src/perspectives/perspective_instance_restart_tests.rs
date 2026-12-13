@@ -223,3 +223,45 @@ async fn failed_shape_refresh_reads_new_membership() {
     assert_eq!(rows["instances"][0]["id"], "ad4m://new");
     crate::perspectives::remove_perspective(&p.uuid).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_and_full_shape_terms_give_identical_reads() {
+    use crate::perspectives::shacl_parser::SHACLShape;
+    let short=json!({"target_class":"ns://Doc","properties":[
+        {"path":"rdf:type","name":"kind","has_value":"ns://Doc","min_count":1,"max_count":1},
+        {"path":"ns://title","name":"title","datatype":"xsd:string","max_count":1},
+        {"path":"ns://copy","name":"copy","datatype":"xsd:string","max_count":1,"getter":"SELECT ?target WHERE { <Base> <ns://title> ?target . }"}
+    ]}).to_string();
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let full = short
+        .replace("rdf:type", rdf)
+        .replace("xsd:string", "http://www.w3.org/2001/XMLSchema#string");
+    assert_eq!(
+        serde_json::from_str::<SHACLShape>(&short).unwrap(),
+        serde_json::from_str::<SHACLShape>(&full).unwrap()
+    );
+    let mut results = vec![];
+    for shape in [short, full] {
+        let persisted = Persisted::new();
+        let mut p = PerspectiveInstance::new(persisted.handle.clone(), None);
+        p.register_shape_json(&shape, &AgentContext::main_agent())
+            .await
+            .unwrap();
+        for (pred, target) in [(rdf, "ns://Doc"), ("ns://title", "literal:string:hello")] {
+            p.sparql_store
+                .add_link(&signed("ns://doc1", pred, target))
+                .unwrap();
+        }
+        let read: serde_json::Value =
+            serde_json::from_str(&p.model_query("ns://Doc", "{}").await.unwrap()).unwrap();
+        let row = &read["instances"][0];
+        assert_eq!(row["title"], "hello", "{read}");
+        assert_eq!(row["copy"], "hello", "{read}");
+        let mut class = crate::mcp::shacl::load_class(&p, "ns://Doc").await.unwrap();
+        class.properties.sort_by_key(|p| p.name.clone());
+        class.all_predicates.sort();
+        results.push((row["title"].clone(), row["copy"].clone(), class));
+        crate::perspectives::remove_perspective(&p.uuid).await;
+    }
+    assert_eq!(results[0], results[1]);
+}
