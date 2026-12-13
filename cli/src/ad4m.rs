@@ -645,3 +645,27 @@ mod command_tests {
         assert!(matches!(app.domain, Domain::Tui));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Lives here, not in unyt.rs: unyt.rs is also compiled into the `ad4m-executor`
+    // binary, whose `ClapApp` has no `unyt` subcommand.
+    #[test]
+    fn unyt_help_shows_the_new_and_existing_account_flows() {
+        use clap::Parser;
+        let help = super::ClapApp::try_parse_from(["ad4m", "unyt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "New account",
+            "host-signup --email",
+            "verify-email --code",
+            "Existing account",
+            "login --email",
+            "unyt join",
+            "unyt status",
+        ] {
+            assert!(help.contains(needle), "{needle}\n{help}");
+        }
+    }
+}
