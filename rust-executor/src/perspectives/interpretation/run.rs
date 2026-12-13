@@ -912,6 +912,10 @@ pub(super) async fn run_interpretation_once(
         // An answer that named instances and then lost them in
         // `resolve_already_present` or `strip_noop_updates` is not empty.
         // Those answers are "nothing to add" and are not asked again.
+        // The debug prompt is the text the kept answer was sampled from.
+        // A retry that parses replaces it. A retry that does not parse, or
+        // that does not fit, leaves the original.
+        let mut debug_prompt = emit_debug_events.then(|| prompt.clone());
         if parsed.instances.is_empty()
             && parsed.flow_proposals.is_empty()
             && !transcript.is_empty()
@@ -966,6 +970,9 @@ pub(super) async fn run_interpretation_once(
                             retry.instances.len(),
                             retry.flow_proposals.len()
                         );
+                        if let Some(stored) = debug_prompt.as_mut() {
+                            *stored = ask.clone();
+                        }
                         parsed = retry;
                     }
                     Err(error) => {
@@ -980,10 +987,21 @@ pub(super) async fn run_interpretation_once(
                     }
                 },
                 Err(error) => {
-                    log::warn!(
-                        "interpretation: empty-answer retry found instances=0 flow_proposals=0 error={error}"
-                    );
-                    return Err(error);
+                    // The nudge is a few tokens. A prompt that just fit can
+                    // miss the output floor once that line is added. The
+                    // source still fits: the thinking-off reply came back.
+                    // Keep the empty answer. Returning this error would
+                    // retire a single item as oversized.
+                    if nudged && crate::ai_service::prompt_does_not_fit(&error) {
+                        log::warn!(
+                            "interpretation: zero-base retry does not fit the window; keeping the empty answer processor={processor} perspective={perspective_uuid}"
+                        );
+                    } else {
+                        log::warn!(
+                            "interpretation: empty-answer retry found instances=0 flow_proposals=0 error={error}"
+                        );
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1037,7 +1055,7 @@ pub(super) async fn run_interpretation_once(
                 .and_then(|slot| slot.clone())
                 .unwrap_or_default();
             Some(InterpretationDebug {
-                prompt: prompt.clone(),
+                prompt: debug_prompt.unwrap_or_else(|| prompt.clone()),
                 response,
             })
         } else {
@@ -3623,5 +3641,110 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         thinking_off_call.assert_async().await;
+    }
+
+    /// The nudged reply parses. The stored prompt is that ask, including
+    /// the line that the transcript contains items to classify, and the
+    /// stored response is the reply that parsed.
+    #[tokio::test]
+    async fn a_parsed_nudged_reply_is_stored_as_the_debug_prompt() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_on)
+            .with_body(reply("", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_plain)
+            .with_body(reply("[]", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let third = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
+            .with_body(reply(RECORD, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Please write the spec by Friday"),
+            "ad4m://empty-retry/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await;
+        let outcome = outcome.expect("the nudged reply is applied");
+        assert!(!outcome.bases.is_empty(), "{outcome:?}");
+        let debug = outcome.debug.expect("emit_debug_events keeps the capture");
+        assert!(
+            debug.prompt.contains(super::ZERO_BASE_NUDGE),
+            "the stored prompt is the nudged ask, got {}",
+            debug.prompt
+        );
+        assert!(
+            debug.response.contains("Write the spec"),
+            "the stored response is the reply that parsed, got {}",
+            debug.response
+        );
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
+    }
+
+    /// The nudged call does not fit the window. The pass keeps the empty
+    /// answer instead of failing, so a single item is not retired as
+    /// oversized. A transport error would still fail the pass.
+    #[tokio::test]
+    async fn a_nudged_call_that_does_not_fit_keeps_the_empty_answer() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_on)
+            .with_body(reply("", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_plain)
+            .with_body(reply("[]", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let third = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
+            .with_status(400)
+            .with_body("context window exceeded")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (outcome, titles) =
+            interpret(&upstream.url(), &said("Please write the spec by Friday")).await;
+        let outcome = outcome.expect("a nudge that does not fit keeps the empty answer");
+        assert!(
+            outcome.bases.is_empty(),
+            "nothing new was parsed, got {outcome:?}"
+        );
+        assert!(titles.is_empty(), "{titles:?}");
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
     }
 }
