@@ -2189,7 +2189,9 @@ fn open_import_file(path: &std::path::Path) -> Result<std::io::BufReader<std::fs
         .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
     // A single atomic transaction retains the expanded quads in memory.
     if file.metadata()?.len() > 16 * 1024 * 1024 {
-        return Err(anyhow!("Perspective import exceeds 16 MiB; split into smaller perspective exports"));
+        return Err(anyhow!(
+            "Perspective import exceeds 16 MiB; split into smaller perspective exports"
+        ));
     }
     Ok(std::io::BufReader::with_capacity(1 << 20, file))
 }
@@ -2527,9 +2529,14 @@ impl SparqlStore {
                         e
                     )
                 })?;
-                if existing {
+                if existing
+                    && std::fs::read_dir(&store_path)?
+                        .next()
+                        .transpose()?
+                        .is_some()
+                {
                     if std::fs::read_to_string(&version).ok().as_deref() != Some("1") {
-                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; use a new data directory",store_path));
+                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; export with the old executor and import into a new directory",store_path));
                     }
                 } else {
                     std::fs::write(version, "1")?;
@@ -2597,7 +2604,15 @@ impl SparqlStore {
         if FAIL_INDEX_COMMIT.with(|f| f.replace(false)) {
             return Err(anyhow!("injected index commit failure"));
         }
-        if diff.triples.iter().any(|(_,p,o)| super::perspective_instance::shape_fact(p.as_str(),match o {Term::NamedNode(n)=>n.as_str(),_=>""})) {
+        if diff.triples.iter().any(|(_, p, o)| {
+            super::perspective_instance::shape_fact(
+                p.as_str(),
+                match o {
+                    Term::NamedNode(n) => n.as_str(),
+                    _ => "",
+                },
+            )
+        }) {
             self.invalidate_types();
         }
         tx.commit()?;
@@ -2866,10 +2881,15 @@ impl SparqlStore {
         rules: Result<TypeRules, Error>,
     ) -> Result<(), Error> {
         let rules = rules?;
-        let _writer=self.writer.lock().map_err(|_|anyhow!("SPARQL store writer lock poisoned"))?;
-        if self.type_epoch.lock().unwrap().0 != generation {return Ok(());}
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        if self.type_epoch.lock().unwrap().0 != generation {
+            return Ok(());
+        }
         self.install_rules_locked(rules)?;
-        let mut state=self.type_epoch.lock().unwrap();
+        let mut state = self.type_epoch.lock().unwrap();
         if state.0 == generation {
             state.1 = false;
         }
@@ -2894,7 +2914,7 @@ impl SparqlStore {
         self.install_rules_locked(rules)
     }
 
-    fn install_rules_locked(&self,rules:TypeRules)->Result<usize,Error>{
+    fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
         let mut tx = self.store.start_transaction()?;
         if *self.type_rules() == rules {
             return Ok(0);
@@ -4497,7 +4517,11 @@ impl SparqlStore {
         // ones that were building when it came, and the ones whose entries the import
         // could not write. A class that was ready is ready again already.
         match self.scope_index.unfinished(&self.store) {
-            Ok(rules) => for rule in rules { self.spawn_scope_build(rule); },
+            Ok(rules) => {
+                for rule in rules {
+                    self.spawn_scope_build(rule);
+                }
+            }
             Err(e) => log::error!("Scope index: cannot resume builds after import: {e}"),
         }
         let stats = loaded?;
@@ -4662,7 +4686,9 @@ impl SparqlStore {
                 return Err(anyhow!("Perspective import: a worker dropped a segment"));
             }
             type_index::rebuild(&mut loader, &self.type_rules())?;
-            if stats.imported > 0 { self.invalidate_types(); }
+            if stats.imported > 0 {
+                self.invalidate_types();
+            }
             loader.commit()?;
             Ok((stats, candidates))
         })?;
@@ -10109,15 +10135,25 @@ mod tests {
     /// document — not only the pretty-printed shape the exporter writes.
     #[test]
     fn refuses_oversized_import() {
-        let f=tempfile::NamedTempFile::new().unwrap();
-        f.as_file().set_len(16*1024*1024+1).unwrap();
-        assert!(open_import_file(f.path()).unwrap_err().to_string().contains("16 MiB"));
+        let f = tempfile::NamedTempFile::new().unwrap();
+        f.as_file().set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert!(open_import_file(f.path())
+            .unwrap_err()
+            .to_string()
+            .contains("16 MiB"));
     }
     #[test]
     fn refuses_unknown_formats() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sparql_store");
         std::fs::create_dir(&path).unwrap();
+        drop(SparqlStore::new(dir.path().to_str()).unwrap());
+        drop(SparqlStore::new(dir.path().to_str()).unwrap());
+        std::fs::remove_file(path.join("AD4M_FORMAT")).unwrap();
+        let old = Store::open(&path).unwrap();
+        old.update("INSERT DATA { <urn:s> <rdf:type> <urn:t> }")
+            .unwrap();
+        drop(old);
         for version in [None, Some("0")] {
             if let Some(v) = version {
                 std::fs::write(path.join("AD4M_FORMAT"), v).unwrap();
@@ -10126,7 +10162,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("new data directory"));
+                .contains("export with the old executor and import into a new directory"));
         }
     }
     #[test]
