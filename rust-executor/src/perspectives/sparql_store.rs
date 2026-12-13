@@ -10031,6 +10031,7 @@ mod parse_literal_tests {
 
     #[test]
     fn scoped_read_guard_observes_stop_while_base_writer_is_held() {
+        use super::{Arc, EvalStop, SparqlStore};
         let base = SparqlStore::new(None).unwrap();
         let overlay = Arc::new(SparqlStore::new_overlay(None).unwrap());
         let scoped = base.with_overlay(overlay, "did:test:alice");
