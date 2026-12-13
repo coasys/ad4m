@@ -1,6 +1,5 @@
 //! A perspective after an executor restart: its store is on disk, and
-//! `initialize_from_db` opens it. The first life of each perspective runs no
-//! background tasks, so dropping it closes the store.
+//! `initialize_from_db` opens it. Scope builds can briefly retain the first store.
 //!
 //! The type index is read without a model query: a test-build one would give a
 //! store with no type rules its own and hide a missing install.
@@ -243,6 +242,8 @@ async fn short_and_full_shape_terms_give_identical_reads() {
     let mut results = vec![];
     for shape in [short, full] {
         let persisted = Persisted::new();
+        // Prefix expansion needs no disk store; avoid native teardown at process exit.
+        *APP_DATA_PATH.write().unwrap() = None;
         let mut p = PerspectiveInstance::new(persisted.handle.clone(), None);
         p.register_shape_json(&shape, &AgentContext::main_agent())
             .await
