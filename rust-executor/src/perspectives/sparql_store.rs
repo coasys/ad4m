@@ -2735,11 +2735,11 @@ impl SparqlStore {
                         .transpose()?
                         .is_some()
                 {
-                    if std::fs::read_to_string(&version).ok().as_deref() != Some("2") {
-                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; export with the old executor and import into a new directory",store_path));
+                    if std::fs::read_to_string(&version).ok().as_deref() != Some("3") {
+                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; export with the old executor and import into a new data directory",store_path));
                     }
                 } else {
-                    std::fs::write(version, "2")?;
+                    std::fs::write(version, "3")?;
                 }
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
                 // A just-finished task may still be dropping its last store clone.
@@ -4977,7 +4977,7 @@ impl SparqlStore {
         self.store
             .backup(target)
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))?;
-        std::fs::write(target.join("AD4M_FORMAT"), "2")?;
+        std::fs::write(target.join("AD4M_FORMAT"), "3")?;
         // The private stores go beside it, in the layout of a perspective's directory
         // (`private/{agent-key}/sparql_store`), so a restore brings them back.
         let Some(perspective_dir) = target.parent() else {
@@ -11195,7 +11195,7 @@ mod tests {
         old.update("INSERT DATA { <urn:s> <rdf:type> <urn:t> }")
             .unwrap();
         drop(old);
-        for version in [None, Some("0"), Some("1")] {
+        for version in [None, Some("0"), Some("1"), Some("2")] {
             if let Some(v) = version {
                 std::fs::write(path.join("AD4M_FORMAT"), v).unwrap();
             }
@@ -11203,7 +11203,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("export with the old executor and import into a new directory"));
+                .contains("export with the old executor and import into a new data directory"));
         }
     }
     #[test]
