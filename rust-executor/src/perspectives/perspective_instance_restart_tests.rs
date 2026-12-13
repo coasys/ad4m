@@ -265,3 +265,30 @@ async fn short_and_full_shape_terms_give_identical_reads() {
     }
     assert_eq!(results[0], results[1]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hardwired_string_datatypes_are_stored_as_full_iris() {
+    let persisted = Persisted::new();
+    let mut p = PerspectiveInstance::new(persisted.handle.clone(), None);
+    for shape in [
+        include_str!("hardwired_sdna/auto_processor.json"),
+        include_str!("hardwired_sdna/flow_transition_proposal.json"),
+        include_str!("hardwired_sdna/interpretation_run.json"),
+    ] {
+        p.register_shape_json(shape, &AgentContext::main_agent())
+            .await
+            .unwrap();
+    }
+    let links = p.sparql_store.get_all_links(&EvalStop::none()).unwrap();
+    assert_eq!(
+        links
+            .iter()
+            .filter(
+                |l| l.data.predicate.as_deref() == Some("http://www.w3.org/ns/shacl#datatype")
+                    && l.data.target == "http://www.w3.org/2001/XMLSchema#string"
+            )
+            .count(),
+        7
+    );
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
