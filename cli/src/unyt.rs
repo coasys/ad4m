@@ -939,21 +939,28 @@ fn remove_reset_caches(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `runtime.unytReset` is local-only and also refuses a tokenless operator. Probe with
-/// `runtime.unytJoin` and an empty provision, which has that same admission. The empty
-/// provision is refused before it is stored (`unyt_join::join` checks the shape first);
-/// that refusal means this connection would be admitted. `runtime.unytAgentKey` is not
-/// local-only, so the admin credential passes it on a network listener. With localhost
-/// off and no TLS that listener is `0.0.0.0`, and a connection to `127.0.0.1` is still
-/// `ListenerReach::Network`.
+/// `runtime.unytReset` is local-only and also refuses a tokenless operator. The preflight
+/// calls that method with `{"probe":true}`: the handler answers `true` and does not reset.
+/// An executor from before this command answers `Unknown type`. `runtime.unytJoin` is not
+/// this check: an older executor already refuses an empty provision. `runtime.unytAgentKey`
+/// is not local-only, so the admin credential passes it on a network listener. With
+/// localhost off and no TLS that listener is `0.0.0.0`, and a connection to `127.0.0.1`
+/// is still `ListenerReach::Network`.
 pub(crate) fn reset_admission(probe: Result<Value>) -> Result<()> {
     let err = match probe {
+        Ok(value) if value.as_bool() == Some(true) => return Ok(()),
         Ok(_) => {
-            bail!("unyt reset precheck installed a provision; the host account was not deleted")
+            bail!("unyt reset precheck changed the wallet; the host account was not deleted")
         }
         Err(err) => err,
     };
     let msg = err.to_string();
+    if msg.contains("Unknown type") {
+        bail!(
+            "this executor has no unyt reset (it predates the command); the host account was \
+             not deleted. Upgrade the executor, then run reset again"
+        );
+    }
     if msg.contains(rust_executor::api::guards::LOCAL_ONLY) {
         bail!(
             "unyt reset is local-only, and this executor's listener is reachable from the \
@@ -961,9 +968,6 @@ pub(crate) fn reset_admission(probe: Result<Value>) -> Result<()> {
              The host account was not deleted. Leave localhost on, or turn on TLS, and run \
              reset against that listener"
         );
-    }
-    if msg.contains("provision refused") {
-        return Ok(());
     }
     Err(err.context("unyt reset was not admitted; the host account was not deleted"))
 }
@@ -1080,7 +1084,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 || async {
                     reset_admission(
                         c.ws()
-                            .call::<Value>("runtime.unytJoin", json!({ "provision": {} }))
+                            .call::<Value>("runtime.unytReset", json!({ "probe": true }))
                             .await,
                     )
                 },
@@ -1469,11 +1473,29 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_join_refusal_means_reset_is_admitted() {
-        assert!(reset_admission(Err(anyhow!(
+    fn a_reset_probe_means_reset_is_admitted() {
+        assert!(reset_admission(Ok(json!(true))).is_ok());
+    }
+
+    #[test]
+    fn an_executor_without_reset_is_not_admitted() {
+        let err = reset_admission(Err(anyhow!(
+            "RPC error 404: Unknown type: runtime.unytReset"
+        )))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no unyt reset") && err.to_string().contains("not deleted"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_empty_join_refusal_does_not_admit_reset() {
+        let err = reset_admission(Err(anyhow!(
             "RPC error 400: provision refused: joining response has no roles.alliance.dna_modifiers"
         )))
-        .is_ok());
+        .unwrap_err();
+        assert!(err.to_string().contains("not deleted"), "{err}");
     }
 
     #[test]

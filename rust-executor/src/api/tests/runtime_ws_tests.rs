@@ -236,6 +236,22 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
     }
 }
 
+// `{"probe":true}` is the CLI's preflight. It must answer without calling the reset.
+#[tokio::test]
+async fn unyt_reset_probe_answers_without_resetting_the_wallet() {
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let result = map
+        .dispatch(
+            "runtime.unytReset",
+            json!({ "probe": true }),
+            Arc::new(RequestContext::operator_for_test()),
+        )
+        .await
+        .expect("probe is admitted and does not reset");
+    assert_eq!(result, json!(true));
+}
+
 // A1: an amount that is not a positive decimal is refused before any zome call.
 #[tokio::test]
 async fn unyt_send_hot_refuses_an_amount_that_is_not_a_positive_decimal() {

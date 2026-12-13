@@ -798,8 +798,12 @@ async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 }
 
 /// Destructive Unyt-only reset; never resets the AD4M agent.
-async fn unyt_reset(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn unyt_reset(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     require_admin_credential(&ctx)?;
+    // The CLI's preflight. Same admission as a real reset, and it does not reset.
+    if params.get("probe").and_then(Value::as_bool) == Some(true) {
+        return Ok(Value::Bool(true));
+    }
     let key = crate::unyt_service::reset().await.map_err(unyt_err)?;
     Ok(Value::String(key))
 }
