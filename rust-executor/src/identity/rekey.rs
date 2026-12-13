@@ -140,6 +140,7 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
         if !retired.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }
+        if let Err(e)=retired.iter().filter(|did|handle.is_owned_by(did)).try_for_each(|did| instance.sparql_store.move_private(did,new)){failed.push(format!("private store of {}: {e}",handle.uuid));continue;}
         let moved = crate::perspectives::update_perspective_with(&handle.uuid, |h| {
             if let Some(owners) = h.owners.as_mut() {
                 let mut moved: Vec<String> = Vec::with_capacity(owners.len());

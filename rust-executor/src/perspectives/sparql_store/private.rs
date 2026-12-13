@@ -277,3 +277,47 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
         Ok(())
     }
 }
+
+impl SparqlStore {
+    /// Reserve the destination exclusively and publish only a complete checkpoint.
+    pub(crate) fn move_private(&self, old:&str,new:&str)->Result<(),Error>{
+        let mut stores=self.private.stores.write().unwrap_or_else(|e|e.into_inner());
+        let Some(source)=stores.get(old) else{return Ok(())};
+        if stores.contains_key(new){return Err(anyhow!("destination private store exists"))}
+        let mut retired=None;
+        let target=if let Some(root)=&self.private.dir{
+            let parent=root.join(PRIVATE_DIR);
+            let dir=parent.join(agent_key(new));
+            std::fs::create_dir(&dir)?;
+            let copy=(||->Result<_,Error>{
+                source.backup(&dir.join("sparql_store"))?;
+                let opened=Self::open(Some(&dir.to_string_lossy()),Some(self.as_peer()))?;
+                *opened.type_rules.write().unwrap_or_else(|e|e.into_inner())=self.type_rules();
+                write_agent_file(&dir,new)?;
+                Ok(opened)
+            })();
+            if copy.is_err(){let _=std::fs::remove_dir_all(&dir);}
+            retired=Some(parent.join(agent_key(old)));
+            copy?
+        }else{source.clone()};
+        stores.insert(new.into(),target);
+        stores.remove(old);
+        if let Some(dir)=retired{std::fs::remove_dir_all(dir)?;}
+        Ok(())
+    }
+}
+
+#[test]
+fn rekey_preserves_private_data_and_refuses_collision(){
+let dir=tempfile::tempdir().unwrap();
+let s=SparqlStore::new(dir.path().to_str()).unwrap();
+s.private_for_write("old").unwrap().store.update("INSERT DATA { <urn:s> <urn:p> <urn:o> }").unwrap();
+s.private_for_write("taken").unwrap();
+assert!(s.move_private("old","taken").is_err());
+s.move_private("old","new").unwrap();
+drop(s);
+let s=SparqlStore::new(dir.path().to_str()).unwrap();
+assert!(s.private.get("old").is_none());
+assert!(s.private.get("taken").unwrap().store.is_empty().unwrap());
+assert!(!s.private.get("new").unwrap().store.is_empty().unwrap());
+}
