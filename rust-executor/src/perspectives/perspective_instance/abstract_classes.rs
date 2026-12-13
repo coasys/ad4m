@@ -42,6 +42,7 @@ use serde_json::Value;
 /// one) never share a generation, so a subscription or a model query run
 /// keyed by a generation from one scope never matches another scope.
 pub(super) struct AbstractCache {
+    pub(super) owner_shapes: Arc<std::sync::RwLock<HashMap<String, Arc<ModelShape>>>>,
     pub(super) generation: u64,
     index: Option<Arc<AbstractIndex>>,
     resolved: HashMap<String, Arc<Resolution>>,
@@ -65,7 +66,7 @@ fn next_generation() -> u64 {
 impl Default for AbstractCache {
     fn default() -> Self {
         Self {
-            generation: next_generation(),
+            owner_shapes: Default::default(), generation: next_generation(),
             index: None,
             resolved: HashMap::new(),
             containment: None,
@@ -78,7 +79,8 @@ impl Default for AbstractCache {
 impl AbstractCache {
     /// Drop everything derived from the shapes and move to a new generation.
     pub(super) fn forget(&mut self) {
-        *self = Self::default();
+        self.owner_shapes.write().unwrap().clear();
+        *self = Self {owner_shapes:self.owner_shapes.clone(), ..Self::default()};
     }
 }
 

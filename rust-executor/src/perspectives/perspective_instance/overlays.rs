@@ -670,7 +670,7 @@ impl PerspectiveInstance {
         scoped.overlay_metrics = Some(overlay_metrics);
         // Shape resolution and verdict memos can contain facts from an
         // overlay. Never share those caches with the base or another owner.
-        scoped.shape_cache = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        scoped.shape_cache = abstract_cache.read().unwrap().owner_shapes.clone();
         scoped.abstract_cache = abstract_cache;
         scoped.receipt_verdict_memo = Arc::new(Default::default());
         scoped
