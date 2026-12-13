@@ -38,7 +38,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 const INPUT_SLICE: Duration = Duration::from_millis(50);
 const LINK_LIMIT: i64 = 200;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Status,
     Perspectives,
@@ -1092,10 +1092,11 @@ mod tests {
         model.open_uuid = Some("p1".to_string());
         assert_eq!(link_rows(&model), vec!["Loading...".to_string()]);
 
+        let generation = model.refresh_gen;
         apply_outcome(
             &mut model,
             RefreshOutcome {
-                gen: model.refresh_gen,
+                gen: generation,
                 error: Some("query failed".to_string()),
                 ..RefreshOutcome::blank()
             },
@@ -1103,10 +1104,11 @@ mod tests {
         assert_eq!(link_rows(&model), vec!["Links unavailable.".to_string()]);
         assert_eq!(model.error.as_deref(), Some("query failed"));
 
+        let generation = model.refresh_gen;
         apply_outcome(
             &mut model,
             RefreshOutcome {
-                gen: model.refresh_gen,
+                gen: generation,
                 links: Some(Vec::new()),
                 ..RefreshOutcome::blank()
             },
@@ -1244,10 +1246,11 @@ mod tests {
             perspective(Some("C"), "c", false),
         ];
         model.selected = 1;
+        let generation = model.refresh_gen;
         apply_outcome(
             &mut model,
             RefreshOutcome {
-                gen: model.refresh_gen,
+                gen: generation,
                 perspectives: Some(vec![
                     perspective(Some("C"), "c", false),
                     perspective(Some("A"), "a", false),
@@ -1265,10 +1268,11 @@ mod tests {
             perspective(Some("Town"), "town", true),
         ];
         model.selected = 0;
+        let generation = model.refresh_gen;
         apply_outcome(
             &mut model,
             RefreshOutcome {
-                gen: model.refresh_gen,
+                gen: generation,
                 perspectives: Some(vec![
                     perspective(Some("Local"), "local", false),
                     perspective(Some("Market"), "market", true),
