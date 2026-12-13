@@ -128,6 +128,28 @@ impl Model {
             .collect()
     }
 
+    fn selected_perspective_uuid(&self) -> Option<String> {
+        let visible = self.visible();
+        visible
+            .get(self.selected)
+            .map(|index| self.perspectives[*index].uuid.clone())
+    }
+
+    /// Keep `uuid` selected in the filtered list. An unknown uuid leaves the
+    /// index for [`Self::clamp_selection`] to bound.
+    fn reselect_perspective(&mut self, uuid: Option<&str>) {
+        let Some(uuid) = uuid else {
+            return;
+        };
+        let visible = self.visible();
+        if let Some(position) = visible
+            .iter()
+            .position(|index| self.perspectives[*index].uuid == uuid)
+        {
+            self.selected = position;
+        }
+    }
+
     fn clamp_selection(&mut self) {
         let visible = self.visible();
         if visible.is_empty() {
@@ -291,7 +313,9 @@ fn apply_outcome(model: &mut Model, outcome: RefreshOutcome) {
         model.runtime = outcome.runtime;
     }
     if let Some(perspectives) = outcome.perspectives {
+        let selected = model.selected_perspective_uuid();
         model.perspectives = perspectives;
+        model.reselect_perspective(selected.as_deref());
     }
     if let Some(links) = outcome.links {
         model.links = links;
@@ -1048,6 +1072,52 @@ mod tests {
         assert!(model.loaded_at.is_none());
         assert!(should_start_refresh(&model, false));
         assert!(!should_start_refresh(&model, true));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_selected_perspective_by_uuid() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.perspectives = vec![
+            perspective(Some("A"), "a", false),
+            perspective(Some("B"), "b", false),
+            perspective(Some("C"), "c", false),
+        ];
+        model.selected = 1;
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: model.refresh_gen,
+                perspectives: Some(vec![
+                    perspective(Some("C"), "c", false),
+                    perspective(Some("A"), "a", false),
+                    perspective(Some("B"), "b", false),
+                ]),
+                ..RefreshOutcome::blank()
+            },
+        );
+        let selected = &model.perspectives[model.visible()[model.selected]].uuid;
+        assert_eq!(selected, "b");
+
+        model.neighbourhoods_only = true;
+        model.perspectives = vec![
+            perspective(Some("Local"), "local", false),
+            perspective(Some("Town"), "town", true),
+        ];
+        model.selected = 0;
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: model.refresh_gen,
+                perspectives: Some(vec![
+                    perspective(Some("Local"), "local", false),
+                    perspective(Some("Market"), "market", true),
+                    perspective(Some("Town"), "town", true),
+                ]),
+                ..RefreshOutcome::blank()
+            },
+        );
+        let selected = &model.perspectives[model.visible()[model.selected]].uuid;
+        assert_eq!(selected, "town");
     }
 
     #[test]
