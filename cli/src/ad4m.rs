@@ -23,8 +23,8 @@ mod neighbourhoods;
 mod perspectives;
 mod repl;
 mod runtime;
-mod unyt;
 mod tui;
+mod unyt;
 
 use crate::{
     agent::*, expression::*, languages::*, neighbourhoods::*, perspectives::*, runtime::*,
