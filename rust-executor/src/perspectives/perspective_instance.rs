@@ -212,10 +212,12 @@ fn notification_pool_name(uuid: &str) -> String {
 pub(super) fn touches_shape<'a>(links: impl IntoIterator<Item = &'a Link>) -> bool {
     links.into_iter().any(|link| {
         let predicate = link.predicate.as_deref().unwrap_or("");
-        [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
-            .into_iter()
-            .any(|node| is_own_link(node, predicate, &link.target))
+        shape_fact(predicate,&link.target)
     })
+}
+
+pub(super) fn shape_fact(predicate:&str,target:&str)->bool{
+    [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property].into_iter().any(|node|is_own_link(node,predicate,target))
 }
 
 /// The error a live query that is not SPARQL gets. Live queries are SPARQL or

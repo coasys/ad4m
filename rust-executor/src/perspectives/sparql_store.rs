@@ -2597,6 +2597,9 @@ impl SparqlStore {
         if FAIL_INDEX_COMMIT.with(|f| f.replace(false)) {
             return Err(anyhow!("injected index commit failure"));
         }
+        if diff.triples.iter().any(|(_,p,o)| super::perspective_instance::shape_fact(p.as_str(),match o {Term::NamedNode(n)=>n.as_str(),_=>""})) {
+            self.invalidate_types();
+        }
         tx.commit()?;
         if deltas
             .iter()
@@ -2863,9 +2866,11 @@ impl SparqlStore {
         rules: Result<TypeRules, Error>,
     ) -> Result<(), Error> {
         let rules = rules?;
-        let mut state = self.type_epoch.lock().unwrap();
+        let _writer=self.writer.lock().map_err(|_|anyhow!("SPARQL store writer lock poisoned"))?;
+        if self.type_epoch.lock().unwrap().0 != generation {return Ok(());}
+        self.install_rules_locked(rules)?;
+        let mut state=self.type_epoch.lock().unwrap();
         if state.0 == generation {
-            self.set_type_rules(rules)?;
             state.1 = false;
         }
         Ok(())
@@ -2886,6 +2891,10 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        self.install_rules_locked(rules)
+    }
+
+    fn install_rules_locked(&self,rules:TypeRules)->Result<usize,Error>{
         let mut tx = self.store.start_transaction()?;
         if *self.type_rules() == rules {
             return Ok(0);
