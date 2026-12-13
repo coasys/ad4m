@@ -74,6 +74,12 @@ pub async fn login(
     if url.is_empty() {
         bail!("login needs an executor URL");
     }
+    // Both name an account. The admin path returns before `email` is read,
+    // so accepting both would store the admin credential and print success
+    // for an account that was never used.
+    if email.is_some() && admin_credential.is_some() {
+        bail!("--email and --admin-credential cannot be used together");
+    }
     // Same function `get_ad4m_client` calls. Before either path opens a socket.
     credential_transport(&url, allow_insecure_remote)?;
     if let Some(credential) = admin_credential {
@@ -110,10 +116,22 @@ pub async fn login(
     }
 }
 
+/// How long the admin login waits for the socket to open. A listener that
+/// accepts TCP and never finishes the WebSocket upgrade would otherwise
+/// sit in `Ad4mClient::connect` with no deadline, and `agent.status` would
+/// never run.
+const ADMIN_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn login_with_admin(url: &str, credential: &str) -> Result<()> {
-    let client = Ad4mClient::connect(url.to_string(), credential.to_string())
-        .await
-        .with_context(|| format!("cannot reach {url}"))?;
+    let client = match tokio::time::timeout(
+        ADMIN_CONNECT_TIMEOUT,
+        Ad4mClient::connect(url.to_string(), credential.to_string()),
+    )
+    .await
+    {
+        Ok(result) => result.with_context(|| format!("cannot reach {url}"))?,
+        Err(_) => bail!("timed out reaching {url}"),
+    };
     client
         .agent
         .status()
@@ -237,6 +255,7 @@ impl ConnectPrompts for TermPrompts {
             ConnectStatus::EmailCodeExpired => {
                 say("That code is no longer valid. Sending a new one...");
             }
+            ConnectStatus::ResendCoolingDown { message } => say(&message),
         }
     }
 }
@@ -335,5 +354,66 @@ mod tests {
             "ada@example.com"
         );
         assert!(accept_answer("code> ", "   \n").is_err());
+    }
+
+    /// `--email` and `--admin-credential` name different accounts. The admin
+    /// path used to return before the email was read and still print success.
+    #[tokio::test]
+    async fn email_and_admin_credential_are_mutually_exclusive() {
+        let err = login(
+            "http://127.0.0.1:9",
+            Some("ada@example.com".to_string()),
+            Some("admin-secret"),
+            false,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--email") && msg.contains("--admin-credential"),
+            "{msg}"
+        );
+        assert!(!msg.contains("admin-secret"), "{msg}");
+    }
+
+    /// A listener that accepts TCP and never completes the WebSocket upgrade
+    /// must not hang the admin login. The credential is not stored.
+    #[tokio::test]
+    async fn a_stalled_admin_handshake_times_out() {
+        let _lock = transport_probe::token_dir_lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                // Hold the socket open and send nothing.
+                std::mem::forget(sock);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("AD4M_TOKEN_DIR");
+        std::env::set_var("AD4M_TOKEN_DIR", dir.path());
+        let url = format!("http://127.0.0.1:{port}");
+        let started = std::time::Instant::now();
+        let result = login(&url, None, Some("admin-secret"), false).await;
+        let elapsed = started.elapsed();
+        match previous {
+            Some(value) => std::env::set_var("AD4M_TOKEN_DIR", value),
+            None => std::env::remove_var("AD4M_TOKEN_DIR"),
+        }
+        let err = result.expect_err("a stalled handshake logged in");
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains(&url), "{msg}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "the deadline did not apply: {elapsed:?}"
+        );
+        assert!(
+            !dir.path().join("sessions.json").exists() && !dir.path().join("tokens.json").exists(),
+            "a timed-out login wrote the store"
+        );
     }
 }
