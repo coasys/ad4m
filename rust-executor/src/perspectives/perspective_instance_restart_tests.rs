@@ -135,6 +135,15 @@ async fn writes_after_a_restart_change_the_type_index() {
 /// type index took from it: the index is built from what the sweep leaves.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_type_index_of_a_restarted_perspective_follows_the_startup_sweep() {
+    sweep_case(false).await;
+}
+
+#[tokio::test]
+async fn purge_updates_types_and_current_immediately() {
+    sweep_case(true).await;
+}
+
+async fn sweep_case(direct: bool) {
     let persisted = Persisted::new();
     let bases = ["ad4m://genuine", "ad4m://forged"];
     let first = persisted.with_tasks(&bases[..1]).await;
@@ -168,9 +177,49 @@ async fn the_type_index_of_a_restarted_perspective_follows_the_startup_sweep() {
     // The index of the first life takes the forged verdict.
     first.refresh_type_index();
     assert_eq!(tasks_among(&first, &bases), bases);
+    if direct {
+        let current = || {
+            first.sparql_store.query(&EvalStop::none(),"SELECT ?v WHERE { GRAPH <ad4m://derived/current> { <ad4m://forged> <ns://title> ?v } }").unwrap()
+        };
+        assert_ne!(current(), "[]");
+        assert_eq!(first.sparql_store.purge_link_metadata_links().unwrap(), 1);
+        assert_eq!(tasks_among(&first, &bases), bases[..1]);
+        assert_eq!(current(), "[]");
+        crate::perspectives::remove_perspective(&first.uuid).await;
+        return;
+    }
     drop(first);
 
     let p = persisted.restart().await;
     assert_eq!(tasks_among(&p, &bases), bases[..1]);
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+#[tokio::test]
+async fn failed_shape_refresh_reads_new_membership() {
+    let persisted = Persisted::new();
+    let mut p = persisted.with_tasks(&["ad4m://old"]).await;
+    for (pred, obj) in [
+        ("ns://type", "ns://replacement"),
+        ("ns://title", "literal:string:t"),
+    ] {
+        p.sparql_store
+            .add_link(&signed("ad4m://new", pred, obj))
+            .unwrap();
+    }
+    super::FAIL_REFRESH.with(|v| v.set(true));
+    let result = p
+        .register_shape_json(
+            &TASK_SDNA.replace("ns://task", "ns://replacement"),
+            &AgentContext::main_agent(),
+        )
+        .await;
+    super::FAIL_REFRESH.with(|v| v.set(false));
+    result.unwrap();
+    assert!(p.sparql_store.types_dirty());
+    let rows: serde_json::Value =
+        serde_json::from_str(&p.model_query("ns://Task", "{}").await.unwrap()).unwrap();
+    assert_eq!(rows["instances"].as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows["instances"][0]["id"], "ad4m://new");
     crate::perspectives::remove_perspective(&p.uuid).await;
 }

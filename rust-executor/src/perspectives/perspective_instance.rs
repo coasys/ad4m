@@ -71,6 +71,8 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
+#[cfg(test)]
+thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 // `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 pub(crate) use abstract_classes::Staged;
@@ -212,12 +214,14 @@ fn notification_pool_name(uuid: &str) -> String {
 pub(super) fn touches_shape<'a>(links: impl IntoIterator<Item = &'a Link>) -> bool {
     links.into_iter().any(|link| {
         let predicate = link.predicate.as_deref().unwrap_or("");
-        shape_fact(predicate,&link.target)
+        shape_fact(predicate, &link.target)
     })
 }
 
-pub(super) fn shape_fact(predicate:&str,target:&str)->bool{
-    [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property].into_iter().any(|node|is_own_link(node,predicate,target))
+pub(super) fn shape_fact(predicate: &str, target: &str) -> bool {
+    [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
+        .into_iter()
+        .any(|node| is_own_link(node, predicate, target))
 }
 
 /// The error a live query that is not SPARQL gets. Live queries are SPARQL or

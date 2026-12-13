@@ -103,6 +103,10 @@ impl PerspectiveInstance {
     }
 
     fn try_refresh_type_index(&self) -> Result<TypeRules, AnyError> {
+        #[cfg(test)]
+        if super::FAIL_REFRESH.with(|v| v.get()) {
+            return Err(anyhow::anyhow!("injected refresh failure"));
+        }
         let resolver = self.shape_resolver();
         let mut rules = TypeRules {
             classes: class_rules(
