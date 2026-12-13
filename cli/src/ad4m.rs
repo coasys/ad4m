@@ -210,7 +210,16 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<Ad4mClient> 
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
-    let args = ClapApp::parse();
+    dispatch(ClapApp::parse()).await
+}
+
+async fn dispatch(args: ClapApp) -> Result<()> {
+    // `log` reads a local file. It does not open a socket, so a plaintext
+    // remote URL must not refuse it: the transport check is for a credential
+    // that is about to travel.
+    if let Domain::Log = args.domain {
+        return print_executor_log();
+    }
 
     if let Domain::Unyt { command } = &args.domain {
         command.preflight()?;
@@ -252,18 +261,21 @@ async fn main() -> Result<()> {
         Domain::Runtime { command } => runtime::run(ad4m_client, command).await?,
         Domain::Expression { command } => expression::run(ad4m_client, command).await?,
         Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
-        Domain::Log => {
-            let file = executor_data_path().join("ad4m.log");
-            let log = std::fs::read_to_string(file.clone()).with_context(|| {
-                format!(
-                    "Could not read log file `{}`!\nIs AD4M executor running?",
-                    file.display()
-                )
-            })?;
-            println!("{}", log);
-        }
+        Domain::Log => unreachable!("log returns above"),
     }
 
+    Ok(())
+}
+
+fn print_executor_log() -> Result<()> {
+    let file = executor_data_path().join("ad4m.log");
+    let log = std::fs::read_to_string(file.clone()).with_context(|| {
+        format!(
+            "Could not read log file `{}`!\nIs AD4M executor running?",
+            file.display()
+        )
+    })?;
+    println!("{}", log);
     Ok(())
 }
 
@@ -458,6 +470,37 @@ mod client_transport_tests {
             "credential leaked into the error: {msg}"
         );
         assert_shared_check(true);
+    }
+
+    /// `ad4m log` reads `~/.ad4m/ad4m.log`. A plaintext remote URL must not
+    /// refuse it, and the command must not dial.
+    #[tokio::test]
+    async fn log_reads_the_file_without_connecting() {
+        let (_lock, _dir, _guard) = hold_token_dir().await;
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        let log_dir = home.path().join(".ad4m");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("ad4m.log"), "hello-from-log\n").unwrap();
+        let app = ClapApp {
+            domain: Domain::Log,
+            no_capability: false,
+            executor_url: Some("http://203.0.113.55:9".to_string()),
+            admin_credential: Some(SECRET.to_string()),
+            allow_insecure_remote: false,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(3), dispatch(app)).await;
+        match previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => panic!("log failed: {err}"),
+            Err(_) => panic!("log blocked on a socket"),
+        }
+        assert_eq!(transport_probe::calls(), 0, "log ran the transport check");
     }
 
     #[test]
