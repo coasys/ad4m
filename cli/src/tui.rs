@@ -4,7 +4,9 @@
 //! and neighbourhoods, and the links of one perspective. Keys `1`, `2`, and
 //! `3` open those screens. Tab moves to the next screen. The open screen
 //! loads again every two seconds. A slow load does not block `q` or Ctrl-C.
-//! The links screen shows at most 200 links.
+//! A screen change or `r` drops a load that is already running, so the next
+//! loop can start the one the key asked for. The links screen shows at most
+//! 200 links.
 
 use std::future::Future;
 use std::io::{self, Stdout};
@@ -677,9 +679,19 @@ async fn drive(
         match refresh_or_quit(&mut inflight, poll_key).await? {
             DriveEvent::Quit => return Ok(()),
             DriveEvent::Refresh(outcome) => apply_outcome(model, *outcome),
-            DriveEvent::Key(key) => handle_key(model, &key),
+            DriveEvent::Key(key) => on_key(model, &mut inflight, &key),
             DriveEvent::Tick => {}
         }
+    }
+}
+
+/// Apply `key`. A key that asks for a new load drops `inflight`, so the next
+/// loop can start that load. Move keys leave the pending refresh alone.
+fn on_key<T>(model: &mut Model, inflight: &mut Option<T>, key: &KeyEvent) {
+    let generation = model.refresh_gen;
+    handle_key(model, key);
+    if model.refresh_gen != generation {
+        *inflight = None;
     }
 }
 
@@ -1036,6 +1048,39 @@ mod tests {
         assert!(model.loaded_at.is_none());
         assert!(should_start_refresh(&model, false));
         assert!(!should_start_refresh(&model, true));
+    }
+
+    #[test]
+    fn a_view_change_drops_the_pending_refresh_and_a_move_keeps_it() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Status;
+        model.loaded_at = Some(Instant::now());
+        let mut inflight = Some(());
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        );
+        assert!(inflight.is_none(), "a screen change must free the refresh slot");
+        assert_eq!(model.screen, Screen::Perspectives);
+        assert!(should_start_refresh(&model, false));
+
+        model.loaded_at = Some(Instant::now());
+        let mut inflight = Some(());
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        );
+        assert!(inflight.is_some(), "a move key leaves the refresh in flight");
+
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        );
+        assert!(inflight.is_none(), "r must free the refresh slot");
+        assert!(model.loaded_at.is_none());
     }
 
     #[test]
