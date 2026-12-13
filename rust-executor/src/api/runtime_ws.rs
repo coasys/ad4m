@@ -797,13 +797,15 @@ async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
     Ok(Value::String(key))
 }
 
-/// Destructive Unyt-only reset; never resets the AD4M agent.
-async fn unyt_reset(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// The CLI's preflight for `runtime.unytReset`. Same admission, and it does not reset.
+async fn unyt_reset_probe(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     require_admin_credential(&ctx)?;
-    // The CLI's preflight. Same admission as a real reset, and it does not reset.
-    if params.get("probe").and_then(Value::as_bool) == Some(true) {
-        return Ok(Value::Bool(true));
-    }
+    Ok(Value::Bool(true))
+}
+
+/// Destructive Unyt-only reset; never resets the AD4M agent.
+async fn unyt_reset(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
     let key = crate::unyt_service::reset().await.map_err(unyt_err)?;
     Ok(Value::String(key))
 }
@@ -1154,6 +1156,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // credential (the handlers refuse the tokenless operator).
     map.method::<UnytJoinParams, crate::unyt_join::UnytJoinResult>("runtime.unytJoin", unyt_join)
         .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, bool>("runtime.unytResetProbe", unyt_reset_probe)
         .local_only()
         .guard(Guard::Operator);
     map.method::<NoParams, String>("runtime.unytReset", unyt_reset)

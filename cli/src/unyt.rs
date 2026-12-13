@@ -940,8 +940,8 @@ fn remove_reset_caches(path: &Path) -> Result<()> {
 }
 
 /// `runtime.unytReset` is local-only and also refuses a tokenless operator. The preflight
-/// calls that method with `{"probe":true}`: the handler answers `true` and does not reset.
-/// An executor from before this command answers `Unknown type`. `runtime.unytJoin` is not
+/// calls `runtime.unytResetProbe`, which has that same admission and answers `true` without
+/// resetting. An executor from before this command answers `Unknown type`. `runtime.unytJoin` is not
 /// this check: an older executor already refuses an empty provision. `runtime.unytAgentKey`
 /// is not local-only, so the admin credential passes it on a network listener. With
 /// localhost off and no TLS that listener is `0.0.0.0`, and a connection to `127.0.0.1`
@@ -1084,7 +1084,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 || async {
                     reset_admission(
                         c.ws()
-                            .call::<Value>("runtime.unytReset", json!({ "probe": true }))
+                            .call::<Value>("runtime.unytResetProbe", json!({}))
                             .await,
                     )
                 },
@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn an_executor_without_reset_is_not_admitted() {
         let err = reset_admission(Err(anyhow!(
-            "RPC error 404: Unknown type: runtime.unytReset"
+            "RPC error 404: Unknown type: runtime.unytResetProbe"
         )))
         .unwrap_err();
         assert!(
