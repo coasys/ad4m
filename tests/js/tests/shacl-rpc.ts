@@ -177,6 +177,7 @@ export default function shaclRpcTests(testContext: TestContext) {
 
                 });
                 await withPerspective("review-interaction-commands", async p => {
+                    await p.mount(lang);
                     const action = (predicate: string, params = {}) => ({ action: "interact", source: "this", predicate, target: JSON.stringify(params) });
                     const shape: any = {
                         target_class: "mounttest://MountThing",
@@ -232,6 +233,12 @@ export default function shaclRpcTests(testContext: TestContext) {
                     await p.discardBatch(abstractBatch);
                 });
                 await withPerspective("m1e-interaction-review", async p => {
+                    // An interaction goes only to a language a purpose in force holds for the class:
+                    // have the language claim Card too, then mount it before Card is registered (a class already here blocks the mount).
+                    await interact("project", "setShapes", { version: "card", shapes: [
+                        { name: "MountThing", target: "mounttest://MountThing" }, { name: "Card", target: "test://Card" },
+                    ] });
+                    await p.mount(lang);
                     const shape: any = {
                         target_class: "test://Card",
                         constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Card" }],
@@ -273,6 +280,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     const writes = await interact("project", "calls");
                     expect(writes[writes.length - 1].params.children).to.deep.equal(["test://B"]);
                 });
+                await interact("project", "setShapes", { version: "2", shapes: [{ name: "MountThing", target: "mounttest://MountThing" }] });
                 await withPerspective("lazy-flow-registration", async p => {
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "test://Ordinary",

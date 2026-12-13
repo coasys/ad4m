@@ -420,7 +420,8 @@ async fn a_new_build_in_the_same_purpose_replaces_the_old_one() {
 #[tokio::test]
 async fn a_language_pending_approval_activates_once_its_author_is_trusted() {
     use crate::languages::mount_types::MountState;
-    // The trusted-agent list lives in the agent db.
+    // The trusted-agent list lives in the agent db. `create_test_user` needs the wallet first.
+    crate::test_utils::setup_wallet();
     crate::test_utils::create_test_user("pending-approval@mount.test");
     let lang = load_mount_test_language().await;
     create(&lang, json!({"title": "a"})).await;
