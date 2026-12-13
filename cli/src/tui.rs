@@ -724,6 +724,7 @@ fn on_key<T>(model: &mut Model, inflight: &mut Option<T>, key: &KeyEvent) {
 fn select_screen(model: &mut Model, screen: Screen) {
     if model.screen != screen {
         model.screen = screen;
+        model.error = None;
         invalidate(model);
     }
 }
@@ -784,10 +785,9 @@ fn open_selected(model: &mut Model) {
         return;
     };
     model.open_uuid = Some(model.perspectives[index].uuid.clone());
-    model.screen = Screen::Links;
     model.links.clear();
     model.link_selected = 0;
-    invalidate(model);
+    select_screen(model, Screen::Links);
 }
 
 fn draw(frame: &mut Frame, model: &Model) {
@@ -1074,6 +1074,45 @@ mod tests {
         assert!(model.loaded_at.is_none());
         assert!(should_start_refresh(&model, false));
         assert!(!should_start_refresh(&model, true));
+    }
+
+    #[test]
+    fn a_screen_change_clears_the_previous_error_and_refresh_keeps_it() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.error = Some("status down".to_string());
+        model.loaded_at = Some(Instant::now());
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        );
+        assert_eq!(model.screen, Screen::Perspectives);
+        assert!(model.error.is_none());
+
+        model.error = Some("list down".to_string());
+        model.loaded_at = Some(Instant::now());
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        );
+        assert_eq!(model.error.as_deref(), Some("list down"));
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            model.error.as_deref(),
+            Some("list down"),
+            "a same-screen key keeps the error until the next result"
+        );
+
+        model.perspectives = vec![perspective(Some("A"), "a", false)];
+        model.selected = 0;
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(model.screen, Screen::Links);
+        assert!(model.error.is_none());
     }
 
     #[test]
