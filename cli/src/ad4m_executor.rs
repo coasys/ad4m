@@ -284,6 +284,11 @@ async fn main() -> Result<()> {
     } = args.domain
     {
         let with_operator = operator.is_some();
+        let reset_port = if reset {
+            startup::reset_executor_port(data_path.as_deref())?
+        } else {
+            None
+        };
         let done = identity::init_with_operator(
             data_path,
             network_bootstrap_seed,
@@ -297,10 +302,10 @@ async fn main() -> Result<()> {
                 Ok(())
             },
             |held, session| {
-                // The `ad4m` side of the wipe: the cached capability token and the saved
-                // Unyt host session name the agent that was just deleted — cleared
-                // even when the `init` after the wipe fails.
-                startup::clear_login_state(session, held)
+                // The `ad4m` side of the wipe: the CLI login for the recorded port,
+                // the legacy capability token, and the saved Unyt host session.
+                // Cleared even when the `init` after the wipe fails.
+                startup::clear_login_state(reset_port, session, held)
             },
         );
         if let Err(e) = done {
@@ -327,7 +332,7 @@ async fn main() -> Result<()> {
     {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         // No credential: an executor started with --insecure-no-admin-credential, where the
         // empty token on loopback is the operator.
@@ -345,7 +350,7 @@ async fn main() -> Result<()> {
     if let Domain::Rekey = args.domain {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         let rekeyed = match identity::admin_credential(args.admin_credential, |name| {
             std::env::var(name).ok()
@@ -363,7 +368,7 @@ async fn main() -> Result<()> {
     if let Domain::LinkCode = args.domain {
         let executor_url = match args.executor_url {
             Some(url) => url,
-            None => startup::get_executor_url()?,
+            None => startup::local_executor_url()?,
         };
         let shown = match identity::admin_credential(args.admin_credential, |name| {
             std::env::var(name).ok()
