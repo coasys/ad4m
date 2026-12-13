@@ -34,3 +34,5 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 - SDK: `local` option in [core/src/model/decorators.ts](../../../core/src/model/decorators.ts).
 
 </details>
+
+A model in an agent's own AI session or harness sees what that agent sees (shared plus the agent's own Local links). Processes whose output becomes shared data (interpretation, flows, the auto-processor) read shared links only.
