@@ -163,7 +163,9 @@ fn command_token(
         return Ok(String::new());
     }
     match domain {
-        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => Ok(String::new()),
+        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => {
+            Ok(String::new())
+        }
         Domain::Agent {
             command:
                 AgentFunctions::Lock | AgentFunctions::Unlock { .. } | AgentFunctions::Generate { .. },
@@ -194,7 +196,9 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
         None
     } else {
         match domain {
-            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => None,
+            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => {
+                None
+            }
             _ => login::stored_token(&executor_url)?,
         }
     };
@@ -215,7 +219,11 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
 }
 
 fn inherited_admin_allowed(domain: &Domain, no_capability: bool) -> bool {
-    !no_capability && !matches!(domain, Domain::Login { .. } | Domain::Logout { .. } | Domain::Log)
+    !no_capability
+        && !matches!(
+            domain,
+            Domain::Login { .. } | Domain::Logout { .. } | Domain::Log
+        )
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -247,8 +255,10 @@ async fn dispatch(mut args: ClapApp) -> Result<()> {
             &startup::executor_data_path(),
         )?;
     }
-    if !matches!(args.domain, Domain::Login { .. } | Domain::Logout { .. } | Domain::Log)
-        && !args.no_capability
+    if !matches!(
+        args.domain,
+        Domain::Login { .. } | Domain::Logout { .. } | Domain::Log
+    ) && !args.no_capability
         && !index_only
     {
         let url = match &args.executor_url {
@@ -268,7 +278,6 @@ async fn dispatch(mut args: ClapApp) -> Result<()> {
                 &startup::executor_data_path(),
             )?;
         }
-
     }
 
     if let Domain::Unyt { command } = &args.domain {
@@ -328,7 +337,9 @@ async fn dispatch(mut args: ClapApp) -> Result<()> {
     let (ad4m_client, executor_url) = get_ad4m_client(&args, &args.domain).await?;
 
     match args.domain {
-        Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => unreachable!("login returns above"),
+        Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => {
+            unreachable!("login returns above")
+        }
         Domain::Agent { command } => agent::run(ad4m_client, command).await?,
         Domain::Languages { command } => languages::run(ad4m_client, command).await?,
         Domain::Perspectives { command } => perspectives::run(ad4m_client, command).await?,
