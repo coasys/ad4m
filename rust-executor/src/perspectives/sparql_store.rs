@@ -3813,6 +3813,10 @@ impl SparqlStore {
                 shared_additions.push(link.clone());
             }
         }
+        // Independent transactions cannot roll back a cross-store replacement.
+        if private_parts.len()+usize::from(!shared_removals.is_empty()||!shared_additions.is_empty())>1{
+        return Err(anyhow!("Mixed Shared/Local or multiple-owner batch refused before writing; submit separate batches"));
+        }
         let mut counts = (0, 0);
         for (owner, (removed, added)) in &private_parts {
             let part = self
@@ -5637,6 +5641,17 @@ mod tests {
         assert_eq!(status_from_str(""), None);
     }
 
+    #[test]
+    fn mixed_batch_is_refused_before_writing(){
+    let s=SparqlStore::new(None).unwrap().view_for("alice");
+    let signer=TestSigner::generate();
+    let mut local=make_link(&signer,"ns://s","ns://p","ns://o");
+    local.status=Some(LinkStatus::Local);
+    let mut shared=local.clone(); shared.status=Some(LinkStatus::Shared);
+    assert!(s.apply_diff(&[],&[local,shared.clone()],true).is_err());
+    assert!(s.private_agents().is_empty());
+    assert!(!holds_reifier(&s.store,&shared).unwrap());
+    }
     fn make_link(
         signer: &TestSigner,
         source: &str,
