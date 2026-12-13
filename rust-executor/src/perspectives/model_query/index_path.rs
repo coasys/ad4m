@@ -163,7 +163,9 @@ pub(super) fn index_page(
         read.extend(entries);
     }
     let mut members: Vec<(String, MemberKey)> = read.into_iter().collect();
-    if let Some(err)=stop.stopped_err("query"){return Err(err); }
+    if let Some(err) = stop.stopped_err("query") {
+        return Err(err);
+    }
     members.sort_by(|(a_id, a), (b_id, b)| {
         let by_time = if newest_first {
             b.t_ms().cmp(&a.t_ms())
@@ -251,8 +253,12 @@ fn read_scope(
     for item in reader.entries(scope.id(), None, None, newest_first) {
         if out.len() % 128 == 0 {
             #[cfg(test)]
-            if out.len()==128 && CANCEL_SCAN.with(|c| c.replace(false)){ stop.cancel(); }
-            if let Some(err)=stop.stopped_err("query"){return Err(err); }
+            if out.len() == 128 && CANCEL_SCAN.with(|c| c.replace(false)) {
+                stop.cancel();
+            }
+            if let Some(err) = stop.stopped_err("query") {
+                return Err(err);
+            }
         }
         let (member, key) = item?;
         if out.len() >= need {

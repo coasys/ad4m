@@ -1047,7 +1047,8 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
 }
 
 /// The link triples of `links`, for the scope index ([`ScopeIndex`]).
-#[cfg(test)] thread_local!{static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+#[cfg(test)]
+thread_local! {static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn diff_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> VerifiedDiff {
     let mut diff = VerifiedDiff::default();
     for link in links {
@@ -2604,7 +2605,10 @@ impl SparqlStore {
         } else {
             Vec::new()
         };
-        #[cfg(test)] if FAIL_INDEX_COMMIT.with(|f|f.replace(false)){return Err(anyhow!("injected index commit failure"));}
+        #[cfg(test)]
+        if FAIL_INDEX_COMMIT.with(|f| f.replace(false)) {
+            return Err(anyhow!("injected index commit failure"));
+        }
         tx.commit()?;
         if deltas
             .iter()
@@ -4770,9 +4774,28 @@ mod tests {
         }
     }
 
-    use crate::perspectives::scope_index::test_support::{index_view,flag_link,message_shape,T0};
-    fn ready_message(store:&SparqlStore){let(rule,_)=store.scope_index_register(&message_shape()).unwrap().unwrap();store.scope_index_build_now(&rule).unwrap();}
-    #[test]fn failed_diff_rolls_back_ready_index(){let store=new_service();ready_message(&store);let flag=flag_link(&TestSigner::generate(),"si://rollback",T0);let before=index_view(&store);let rdf=quads_of(&store);FAIL_INDEX_COMMIT.with(|f|f.set(true));assert!(store.apply_diff(&[],&[flag],true).is_err());assert_eq!(before,index_view(&store));assert_eq!(rdf,quads_of(&store));}
+    use crate::perspectives::scope_index::test_support::{
+        flag_link, index_view, message_shape, T0,
+    };
+    fn ready_message(store: &SparqlStore) {
+        let (rule, _) = store
+            .scope_index_register(&message_shape())
+            .unwrap()
+            .unwrap();
+        store.scope_index_build_now(&rule).unwrap();
+    }
+    #[test]
+    fn failed_diff_rolls_back_ready_index() {
+        let store = new_service();
+        ready_message(&store);
+        let flag = flag_link(&TestSigner::generate(), "si://rollback", T0);
+        let before = index_view(&store);
+        let rdf = quads_of(&store);
+        FAIL_INDEX_COMMIT.with(|f| f.set(true));
+        assert!(store.apply_diff(&[], &[flag], true).is_err());
+        assert_eq!(before, index_view(&store));
+        assert_eq!(rdf, quads_of(&store));
+    }
     fn new_service() -> SparqlStore {
         SparqlStore::new(None).unwrap()
     }
@@ -6308,9 +6331,10 @@ mod tests {
             only_the_writers_mention(&writer)
         );
 
-        ready_message(&svc);let snapshot=index_view(&svc);
+        ready_message(&svc);
+        let snapshot = index_view(&svc);
         assert_eq!(svc.purge_link_metadata_links().unwrap(), forged.len());
-        assert_eq!(snapshot,index_view(&svc));
+        assert_eq!(snapshot, index_view(&svc));
         assert_eq!(
             mention_rows(&svc, &me.did),
             only_the_writers_mention(&writer)
@@ -9601,14 +9625,15 @@ mod tests {
         ]);
 
         let imported = new_service();
-        ready_message(&imported);let snapshot=index_view(&imported);
+        ready_message(&imported);
+        let snapshot = index_view(&imported);
         imported.add_link(&stored).unwrap();
         let before = quads_of(&imported);
         let err = imported
             .import_links_file(file.path(), &ImportSigners::default())
             .unwrap_err()
             .to_string();
-        assert_eq!(snapshot,index_view(&imported));
+        assert_eq!(snapshot, index_view(&imported));
         assert!(err.contains("repeats a reifier"), "{err}");
         assert_eq!(
             quads_of(&imported),
