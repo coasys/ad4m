@@ -2187,6 +2187,10 @@ fn segment_elements(
 fn open_import_file(path: &std::path::Path) -> Result<std::io::BufReader<std::fs::File>, Error> {
     let file = std::fs::File::open(path)
         .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
+    // A single atomic transaction retains the expanded quads in memory.
+    if file.metadata()?.len() > 16 * 1024 * 1024 {
+        return Err(anyhow!("Perspective import exceeds 16 MiB; split into smaller perspective exports"));
+    }
     Ok(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
@@ -4422,7 +4426,8 @@ impl SparqlStore {
     /// interleaves.
     ///
     /// An import adds links that are new to the perspective: every link
-    /// that imports lands through the bulk loader's single commit, and
+    /// that imports lands through one transaction (exports limited to 16 MiB
+    /// because the expanded quads stay resident until commit), and
     /// the whole file is refused — nothing committed, the staged SSTs
     /// dropped with the loader — when
     /// - a file link's reifier already stands in the store (the pre-load
@@ -4482,8 +4487,9 @@ impl SparqlStore {
         // The classes still building build again, over the links the file added: the
         // ones that were building when it came, and the ones whose entries the import
         // could not write. A class that was ready is ready again already.
-        for rule in self.scope_index.unfinished(&self.store)? {
-            self.spawn_scope_build(rule);
+        match self.scope_index.unfinished(&self.store) {
+            Ok(rules) => for rule in rules { self.spawn_scope_build(rule); },
+            Err(e) => log::error!("Scope index: cannot resume builds after import: {e}"),
         }
         let stats = loaded?;
         if stats.imported > 0 {
@@ -4647,6 +4653,7 @@ impl SparqlStore {
                 return Err(anyhow!("Perspective import: a worker dropped a segment"));
             }
             type_index::rebuild(&mut loader, &self.type_rules())?;
+            if stats.imported > 0 { self.invalidate_types(); }
             loader.commit()?;
             Ok((stats, candidates))
         })?;
@@ -10091,6 +10098,12 @@ mod tests {
 
     /// The segmented path reads any JSON layout — here a compact
     /// document — not only the pretty-printed shape the exporter writes.
+    #[test]
+    fn refuses_oversized_import() {
+        let f=tempfile::NamedTempFile::new().unwrap();
+        f.as_file().set_len(16*1024*1024+1).unwrap();
+        assert!(open_import_file(f.path()).unwrap_err().to_string().contains("16 MiB"));
+    }
     #[test]
     fn refuses_unknown_formats() {
         let dir = tempfile::tempdir().unwrap();
