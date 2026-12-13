@@ -20,7 +20,8 @@ caller (SDK / MCP / CLI)                      other executors
    │  perspective.* / neighbourhood.* RPC            ▲
    ▼                                                  │ link language
 PerspectiveInstance (one per uuid, in PERSPECTIVES)   │ (see Languages)
-   ├─ base SparqlStore + overlays    ◀── links ──────┤
+   ├─ base SparqlStore               ◀── links ──────┤
+   ├─ owner overlays (local only)                     │
    ├─ shape cache  ◀── SHACL links                    │
    ├─ live-query subscriptions                         │
    ├─ background loops: link language, sync, commit queue, fallback sync,
