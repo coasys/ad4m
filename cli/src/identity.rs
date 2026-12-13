@@ -460,7 +460,7 @@ pub fn qr_code(text: &str) -> Result<String> {
 /// follows the claim until the holder confirms. After a ticket the person rejects it waits for
 /// the next one until the string expires.
 pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
-    if !is_loopback_url(executor_url) {
+    if !crate::local_admin::is_loopback_url(executor_url) {
         bail!(
             "link-code runs only on the executor's own machine: {executor_url} is not a \
              loopback address (use ws://127.0.0.1:<port>/api/v1/ws)"
@@ -514,33 +514,24 @@ pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// The admin credential a subcommand presents: the file `AD4M_ADMIN_CREDENTIAL_FILE` names
-/// (mode 0600 or 0400), else `flag` (`--admin-credential` or `AD4M_ADMIN_CREDENTIAL`), else
-/// none (an executor started with `--insecure-no-admin-credential`).
+/// The admin credential a subcommand presents: `flag` (`--admin-credential`) or
+/// `AD4M_ADMIN_CREDENTIAL`, then the file `AD4M_ADMIN_CREDENTIAL_FILE` names
+/// (mode 0600 or 0400), then — only when `executor_url` literally names a
+/// loopback host — the credential `run` generated into `data_folder`. Empty
+/// means an executor started with `--insecure-no-admin-credential`.
 pub fn admin_credential(
     flag: Option<String>,
     env: impl Fn(&str) -> Option<String>,
+    executor_url: &str,
+    data_folder: &Path,
 ) -> Result<String> {
-    if let Some(path) = env("AD4M_ADMIN_CREDENTIAL_FILE").filter(|p| !p.trim().is_empty()) {
-        return rust_executor::config_file::read_secret_file(Path::new(&path))
-            .map_err(|e| anyhow!("{e}"));
-    }
-    Ok(flag
-        .or_else(|| env("AD4M_ADMIN_CREDENTIAL"))
-        .unwrap_or_default())
-}
-
-/// Whether `url` names a loopback host: `identity.rekey` answers only there.
-fn is_loopback_url(url: &str) -> bool {
-    let Ok(url) = url::Url::parse(url) else {
-        return false;
-    };
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(name)) => name == "localhost",
-        None => false,
-    }
+    crate::local_admin::client_credential(
+        flag.or_else(|| env("AD4M_ADMIN_CREDENTIAL")),
+        env("AD4M_ADMIN_CREDENTIAL_FILE"),
+        crate::local_admin::is_loopback_url(executor_url),
+        data_folder,
+    )
+    .map(|credential| credential.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -552,7 +543,7 @@ struct DeviceKeys {
 /// `ad4m-executor rekey`: gives the executor at `executor_url` (a loopback address) a new main
 /// wallet key, so a revoked server can link again, and prints its new device keys.
 pub async fn rekey(executor_url: &str, token: &str) -> Result<()> {
-    if !is_loopback_url(executor_url) {
+    if !crate::local_admin::is_loopback_url(executor_url) {
         bail!(
             "rekey runs only on the executor's own machine: {executor_url} is not a loopback \
              address (use http://127.0.0.1:<port>)"
@@ -636,46 +627,48 @@ mod tests {
         assert!(none.err().unwrap().to_string().contains("expired"));
     }
 
-    #[test]
-    fn rekey_reaches_only_a_loopback_executor() {
-        assert!(is_loopback_url("http://127.0.0.1:12000"));
-        assert!(is_loopback_url("ws://127.0.0.1:12000/api/v1/ws"));
-        assert!(is_loopback_url("ws://[::1]:12000/api/v1/ws"));
-        assert!(is_loopback_url("ws://localhost:12000/api/v1/ws"));
-        assert!(!is_loopback_url("ws://10.0.0.5:12000/api/v1/ws"));
-        assert!(!is_loopback_url("wss://executor.example/api/v1/ws"));
-        assert!(!is_loopback_url("not a url"));
-    }
-
+    /// `flag`/`AD4M_ADMIN_CREDENTIAL` win over `AD4M_ADMIN_CREDENTIAL_FILE`,
+    /// which wins over the credential `run` saved in the data folder; the saved
+    /// file is read only on a literal loopback executor URL.
     #[cfg(unix)]
     #[test]
-    fn the_admin_credential_comes_from_its_file_first() {
+    fn the_admin_credential_resolves_explicit_sources_then_the_saved_file() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ad4m-cli-credential-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("credential");
         std::fs::write(&file, "from-file\n").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let saved = dir.join(crate::local_admin::FILE_NAME);
+        std::fs::write(&saved, "saved\n").unwrap();
+        std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
         let path = file.to_string_lossy().into_owned();
+        let loopback = "http://127.0.0.1:12000";
         let env = |name: &str| match name {
             "AD4M_ADMIN_CREDENTIAL_FILE" => Some(path.clone()),
             "AD4M_ADMIN_CREDENTIAL" => Some("from-env".to_string()),
             _ => None,
         };
         assert_eq!(
-            admin_credential(Some("from-flag".into()), env).unwrap(),
-            "from-file"
-        );
-        let no_file =
-            |name: &str| (name == "AD4M_ADMIN_CREDENTIAL").then(|| "from-env".to_string());
-        assert_eq!(
-            admin_credential(Some("from-flag".into()), no_file).unwrap(),
+            admin_credential(Some("from-flag".into()), env, loopback, &dir).unwrap(),
             "from-flag"
         );
-        assert_eq!(admin_credential(None, no_file).unwrap(), "from-env");
+        assert_eq!(admin_credential(None, env, loopback, &dir).unwrap(), "from-env");
+        let only_file = |name: &str| (name == "AD4M_ADMIN_CREDENTIAL_FILE").then(|| path.clone());
+        assert_eq!(
+            admin_credential(None, only_file, loopback, &dir).unwrap(),
+            "from-file"
+        );
+        let none = |_: &str| None;
+        assert_eq!(admin_credential(None, none, loopback, &dir).unwrap(), "saved");
+        assert_eq!(
+            admin_credential(None, none, "https://executor.example", &dir).unwrap(),
+            "",
+            "the saved file is never discovered for a remote URL"
+        );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
-            admin_credential(None, env).is_err(),
+            admin_credential(None, only_file, loopback, &dir).is_err(),
             "a group-readable file is refused"
         );
         let _ = std::fs::remove_dir_all(&dir);

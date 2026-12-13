@@ -1056,3 +1056,94 @@ fn local_admin_bootstrap_and_open_mode_need_no_cli_flags() {
         }
     }
 }
+
+/// The identity commands that `init --operator` advertises — `claim` and `link-code` —
+/// discover the credential `run` generated into the data folder when the executor URL is
+/// loopback, with no flag and no environment credential. A data folder without the file
+/// gives no discovery: the same claim sends no credential and is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
+async fn the_identity_commands_discover_the_saved_credential_on_loopback() {
+    let _serial = SERIAL.lock().await;
+    let folder = DataFolder::new();
+    let port = free_port();
+    let args = run_args(&folder, port, &["--generate-admin-credential"]);
+    let mut executor = spawn(&folder, port, args, Stdio::null(), "discovery.log", &[]);
+    executor.ready();
+    let saved = std::fs::read_to_string(folder.data().join("admin-credential")).unwrap();
+
+    // The device string needs the agent; generate it as the operator.
+    let admin = WsRpcClient::connect(&executor.url(), saved.trim())
+        .await
+        .unwrap();
+    let _: Value = admin
+        .call("agent.generate", json!({ "passphrase": "run-contract" }))
+        .await
+        .unwrap();
+    drop(admin);
+
+    // A subcommand of the executor binary with only AD4M_APP_DATA_PATH set: the saved
+    // credential's folder is the same data folder the executor-port lookup reads.
+    let subcommand = |args: &[&str], data_path: &std::path::Path| {
+        let mut command = Command::new(BINARY);
+        for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AD4M_")) {
+            command.env_remove(key);
+        }
+        command
+            .args(args)
+            .env("AD4M_APP_DATA_PATH", data_path)
+            .stdin(Stdio::null());
+        command
+    };
+    let url = executor.url();
+
+    // `claim` reaches the offer check: with the discovered credential it is the offer,
+    // not the caller, that is refused.
+    let output = subcommand(&["--executor-url", &url, "claim", "not-an-offer"], &folder.data())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("the offer"), "{stderr}");
+    assert!(!stderr.contains("Capability is not matched"), "{stderr}");
+
+    // A data folder without the file: nothing is found, the claim goes out with no
+    // credential and the capability guard refuses the caller before the offer is read.
+    let empty = folder.file("empty-data");
+    std::fs::create_dir_all(&empty).unwrap();
+    let output = subcommand(&["--executor-url", &url, "claim", "not-an-offer"], &empty)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("Capability is not matched"), "{stderr}");
+    assert!(!stderr.contains("the offer"), "{stderr}");
+
+    // `link-code` gets past the Operator guard of `identity.prepareDevice` and prints the
+    // device string; it then waits for an app, so the test kills it once the string is out.
+    let log = folder.file("link-code.log");
+    let out = File::create(&log).unwrap();
+    let mut link = subcommand(&["--executor-url", &url, "link-code"], &folder.data())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + EXIT;
+    let shown = loop {
+        let shown = std::fs::read_to_string(&log).unwrap_or_default();
+        if shown.contains("coasys:device:1:") {
+            break shown;
+        }
+        if let Some(status) = link.try_wait().unwrap() {
+            panic!("link-code exited ({status}) without a device string:\n{shown}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "link-code printed no device string:\n{shown}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = link.kill();
+    let _ = link.wait();
+    assert!(!shown.contains("Capability is not matched"), "{shown}");
+}

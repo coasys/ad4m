@@ -70,19 +70,24 @@ pub fn client_credential(
     }
 }
 
-/// A read-only probe: only an empty-token operator session proves open mode.
-/// Never probe a remote server or downgrade after an explicit credential fails.
-pub async fn open_loopback(url: &str) -> bool {
+/// Whether `url` literally names a loopback host (`localhost`, 127.0.0.0/8 or
+/// `::1`): the host is never resolved, so a look-alike domain never counts.
+pub fn is_loopback_url(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let loopback = match parsed.host() {
+    match parsed.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         None => false,
-    };
-    if !loopback {
+    }
+}
+
+/// A read-only probe: only an empty-token operator session proves open mode.
+/// Never probe a remote server or downgrade after an explicit credential fails.
+pub async fn open_loopback(url: &str) -> bool {
+    if !is_loopback_url(url) {
         return false;
     }
     let probe = async {
@@ -164,6 +169,27 @@ mod tests {
             serde_json::json!({"role":"app", "operatorSource":"loopback"}),
         ] {
             assert!(!is_open_session(&value));
+        }
+    }
+
+    #[test]
+    fn a_literal_loopback_url_is_recognized() {
+        for url in [
+            "http://127.0.0.1:12000",
+            "ws://127.0.0.1:12000/api/v1/ws",
+            "ws://[::1]:12000/api/v1/ws",
+            "ws://localhost:12000/api/v1/ws",
+            "http://LOCALHOST:12000",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+        for url in [
+            "ws://10.0.0.5:12000/api/v1/ws",
+            "wss://executor.example/api/v1/ws",
+            "http://localhost.example:12000",
+            "not a url",
+        ] {
+            assert!(!is_loopback_url(url), "{url}");
         }
     }
 
