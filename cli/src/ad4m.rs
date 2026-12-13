@@ -163,9 +163,7 @@ fn command_token(
         return Ok(String::new());
     }
     match domain {
-        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => {
-            Ok(String::new())
-        }
+        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => Ok(String::new()),
         Domain::Agent {
             command:
                 AgentFunctions::Lock | AgentFunctions::Unlock { .. } | AgentFunctions::Generate { .. },
@@ -196,9 +194,7 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
         None
     } else {
         match domain {
-            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => {
-                None
-            }
+            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => None,
             _ => login::stored_token(&executor_url)?,
         }
     };
@@ -337,7 +333,7 @@ async fn dispatch(mut args: ClapApp) -> Result<()> {
     let (ad4m_client, executor_url) = get_ad4m_client(&args, &args.domain).await?;
 
     match args.domain {
-        Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => {
+        Domain::Login { .. } | Domain::Logout { .. } => {
             unreachable!("login returns above")
         }
         Domain::Agent { command } => agent::run(ad4m_client, command).await?,
