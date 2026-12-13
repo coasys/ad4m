@@ -455,7 +455,23 @@ pub fn get_perspective(uuid: &str) -> Option<PerspectiveInstance> {
 /// change that wrote back a whole copy overwrote a concurrent one (users joining
 /// one neighbourhood at once lost owners; a join wrote back over the state the
 /// link language's install had just set).
+///
+/// Takes the instance's overlay revision lock first, so a handle change (and the
+/// overlay reconciliation it runs) cannot interleave with a rekey's overlay move.
+/// Lock order: overlay revision lock, then handle writer, then `persist_lock`.
 pub async fn update_perspective_with(
+    uuid: &str,
+    change: impl FnOnce(&mut PerspectiveHandle),
+) -> Result<PerspectiveHandle, String> {
+    let instance =
+        get_perspective(uuid).ok_or_else(|| format!("Perspective with uuid {} not found", uuid))?;
+    let _revision = instance.lock_overlay_revision().await;
+    update_perspective_with_revision_locked(uuid, change).await
+}
+
+/// [`update_perspective_with`] for a caller that already holds the perspective's
+/// overlay revision lock (rekey, between its overlay move and the owner change).
+pub(crate) async fn update_perspective_with_revision_locked(
     uuid: &str,
     change: impl FnOnce(&mut PerspectiveHandle),
 ) -> Result<PerspectiveHandle, String> {

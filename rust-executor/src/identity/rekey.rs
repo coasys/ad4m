@@ -153,7 +153,9 @@ fn move_handle_owners(
                 owners.push(owner.clone());
             }
         }
-        if protect_new_overlay && !owners.iter().any(|owner| owner == new) {
+        // The unowned handle belonged to the main agent; keep it visible to the
+        // new main DID while the failed retired owners keep their retry record.
+        if !owners.iter().any(|owner| owner == new) {
             owners.push(new.to_string());
         }
         handle.owners = Some(owners);
@@ -213,7 +215,7 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
             continue;
         }
         let protect_new_overlay = !failed_owners.is_empty() && instance.has_overlay(new);
-        let moved = crate::perspectives::update_perspective_with(&handle.uuid, |h| {
+        let moved = crate::perspectives::update_perspective_with_revision_locked(&handle.uuid, |h| {
             move_handle_owners(h, retired, new, &failed_owners, protect_new_overlay);
         })
         .await;
@@ -319,7 +321,19 @@ mod tests {
 
         let mut unowned = PerspectiveHandle::new_from_name("unowned".into());
         move_handle_owners(&mut unowned, &retired, &new, &failed, false);
-        assert_eq!(unowned.owners, Some(vec![old.clone()]));
+        assert_eq!(unowned.owners, Some(vec![old.clone(), new.clone()]));
+        assert!(unowned.is_owned_by(&old), "retry record kept");
+        assert!(unowned.is_owned_by(&new), "main agent keeps access");
+
+        let mut moved_unowned = PerspectiveHandle::new_from_name("moved".into());
+        move_handle_owners(
+            &mut moved_unowned,
+            &retired,
+            &new,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert!(moved_unowned.is_unowned(), "successful unowned moves stay unowned");
 
         move_handle_owners(
             &mut owned,

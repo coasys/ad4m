@@ -626,7 +626,7 @@ async fn rekey_moves_an_overlay_and_its_pending_subscription_changes() {
         .unwrap();
     let revision = p.lock_overlay_revision().await;
     p.move_overlay_owner_locked(ALICE, NEW).await.unwrap();
-    crate::perspectives::update_perspective_with(&p.uuid, |handle| {
+    crate::perspectives::update_perspective_with_revision_locked(&p.uuid, |handle| {
         handle.owners = Some(vec![NEW.to_string(), BOB.to_string()]);
     })
     .await
@@ -1040,4 +1040,30 @@ async fn clean_snapshot_restore_is_owner_scoped() {
             count
         );
     }
+}
+
+/// A handle update (e.g. a rename) waits for an in-flight rekey overlay move: it
+/// shares the overlay revision lock, so its owner reconciliation can never run
+/// between the move and rekey's owner change and delete the moved overlay.
+#[tokio::test]
+async fn a_handle_update_waits_for_the_overlay_revision_lock() {
+    let p = empty_perspective().await;
+    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+    let revision = p.lock_overlay_revision().await;
+    let uuid = p.uuid.clone();
+    let rename = tokio::spawn(async move {
+        crate::perspectives::update_perspective_with(&uuid, |h| {
+            h.name = Some("renamed-during-rekey".into())
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!rename.is_finished(), "rename ran inside the rekey barrier");
+    assert_ne!(
+        p.persisted.snapshot().name.as_deref(),
+        Some("renamed-during-rekey")
+    );
+    drop(revision);
+    let handle = rename.await.unwrap().unwrap();
+    assert_eq!(handle.name.as_deref(), Some("renamed-during-rekey"));
 }
