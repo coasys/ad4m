@@ -16,7 +16,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 const DOC_SDNA: &str = r#"{
   "target_class": "t://Doc",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"t://Doc"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"t://Doc"}
   ],
   "properties": [
     {"path":"t://doc_content","name":"content","datatype":"xsd:string","resolve_language":"literal","min_count":1,"max_count":1,"writable":true,
