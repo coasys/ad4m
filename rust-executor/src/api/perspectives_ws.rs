@@ -1093,7 +1093,7 @@ async fn evaluate_getters_handler(
 /// so the pass refuses it.
 ///
 /// [`require_shared_property`]: crate::perspectives::interpretation::require_shared_property
-fn interpretation_shapes(
+pub(crate) fn interpretation_shapes(
     perspective: &PerspectiveInstance,
     requested: Option<&[String]>,
     method: &str,

@@ -111,7 +111,7 @@ impl PerspectiveInstance {
         let mut rules = TypeRules {
             classes: class_rules(
                 &resolver,
-                concrete_subject_classes(&EvalStop::none(), &self.sparql_store)?,
+                concrete_subject_classes(&EvalStop::none(), &self.sparql_store.shared_only())?,
             ),
             ..TypeRules::default()
         };
@@ -162,7 +162,7 @@ impl PerspectiveInstance {
             }
             cache.generation
         };
-        let index = Arc::new(AbstractIndex::load(&self.sparql_store)?);
+        let index = Arc::new(AbstractIndex::load(&self.sparql_store.shared_only())?);
         let mut cache = self.abstract_cache.write().unwrap();
         // Computed against shapes that changed meanwhile: answer, don't keep.
         if cache.generation == generation {
@@ -202,7 +202,7 @@ impl PerspectiveInstance {
         let index = self.abstract_index()?;
         let (alias_key, shape) = self.abstract_shape(abstract_class)?;
         let mut resolution = abstract_classes::resolve(
-            &self.sparql_store,
+            &self.sparql_store.shared_only(),
             &self.shape_resolver(),
             &index,
             &alias_key,
