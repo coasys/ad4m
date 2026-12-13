@@ -186,11 +186,25 @@ fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 /// Remove the session only if it is still the one whose host was deleted: a `login`
-/// that saved another account meanwhile keeps its session.
-fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
+/// that saved another account meanwhile keeps its session. An unlink error is returned:
+/// the file is still readable, so a reset must not report success while it names the
+/// deleted host. A file that is already gone is success.
+fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) -> Result<()> {
     if load_session(path).ok().as_ref() == Some(deleted) {
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "could not remove the host session at {}; it still names the deleted host",
+                        path.display()
+                    )
+                })
+            }
+        }
     }
+    Ok(())
 }
 
 /// The file names of the provision caches beside `session_file`:
@@ -814,7 +828,7 @@ where
             IndexClient::new(&session.index)?
                 .delete_host(&session)
                 .await?;
-            remove_session_if_unchanged(path, &session);
+            remove_session_if_unchanged(path, &session)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -886,7 +900,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         UnytFunctions::DeleteHost => {
             let s = load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
-            remove_session_if_unchanged(&path, &s);
+            remove_session_if_unchanged(&path, &s)?;
             println!("Deleted host {} on {}.", s.host_id, s.index);
         }
         UnytFunctions::Reset { yes } => {
@@ -1130,6 +1144,51 @@ mod tests {
         })
         .await;
         assert!(result.is_err());
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    /// The session file is readable and its directory is not writable: unlink fails, and
+    /// reset must not report success or renew the wallet key.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_reports_a_session_file_that_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .match_header("authorization", "Bearer tok")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        save_session(&path, &session).unwrap();
+        let dir_path = dir.path().to_path_buf();
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir_path);
+        let renewed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = renewed.clone();
+        let err = reset_with(&path, || async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("should-not-run".into())
+        })
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not remove the host session") && msg.contains("deleted host"),
+            "{msg}"
+        );
+        assert!(!renewed.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(load_session(&path).unwrap(), session);
         deleted.assert_async().await;
     }
@@ -1475,9 +1534,9 @@ mod tests {
         let mut b = a.clone();
         b.host_id = "b".into();
         save_session(&path, &b).unwrap();
-        remove_session_if_unchanged(&path, &a);
+        remove_session_if_unchanged(&path, &a).unwrap();
         assert_eq!(load_session(&path).unwrap(), b);
-        remove_session_if_unchanged(&path, &b);
+        remove_session_if_unchanged(&path, &b).unwrap();
         assert!(!path.exists());
     }
 
