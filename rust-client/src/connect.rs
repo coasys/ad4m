@@ -1013,6 +1013,8 @@ fn read_store_file(path: &std::path::Path) -> Result<Option<StoreFile>> {
 }
 
 /// `key` is a stored `url|app` whose host is loopback and whose port is `port`.
+/// The scheme default counts: normalization omits `:80` and `:443`, and
+/// `Url::port` is then `None`.
 fn key_is_loopback_port(key: &str, port: u16, app: &str) -> bool {
     let Some(stored_url) = key.strip_suffix(&format!("|{app}")) else {
         return false;
@@ -1020,7 +1022,7 @@ fn key_is_loopback_port(key: &str, port: u16, app: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(&normalize_base_url(stored_url)) else {
         return false;
     };
-    parsed.port() == Some(port) && host_is_loopback(&parsed)
+    parsed.port_or_known_default() == Some(port) && host_is_loopback(&parsed)
 }
 
 fn host_is_loopback(parsed: &reqwest::Url) -> bool {
@@ -4071,6 +4073,68 @@ mod tests {
                 .as_deref(),
             Some("same"),
             "a newer version was removed"
+        );
+    }
+
+    /// Normalization omits `:80` and `:443`, so `Url::port` is `None` on the
+    /// stored key. Reset still has to drop that loopback login.
+    #[test]
+    fn remove_loopback_at_port_includes_scheme_default_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::with_version(dir.path(), "0.13.1");
+        store
+            .set_token("http://127.0.0.1:80", "app", "http-default")
+            .unwrap();
+        store
+            .set_token("http://localhost", "app", "localhost-default")
+            .unwrap();
+        store
+            .set_token("https://[::1]:443", "app", "https-default")
+            .unwrap();
+        store
+            .set_token("http://127.0.0.1:12000", "app", "custom")
+            .unwrap();
+        store
+            .set_token("https://remote.example", "app", "remote-https")
+            .unwrap();
+
+        store.remove_loopback_at_port(80, "app").unwrap();
+        assert_eq!(store.token("http://127.0.0.1", "app").unwrap(), None);
+        assert_eq!(store.token("http://localhost:80", "app").unwrap(), None);
+        assert_eq!(
+            store.token("https://[::1]", "app").unwrap().as_deref(),
+            Some("https-default")
+        );
+        assert_eq!(
+            store
+                .token("http://127.0.0.1:12000", "app")
+                .unwrap()
+                .as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            store
+                .token("https://remote.example:443", "app")
+                .unwrap()
+                .as_deref(),
+            Some("remote-https")
+        );
+
+        store.remove_loopback_at_port(443, "app").unwrap();
+        assert_eq!(store.token("https://[::1]", "app").unwrap(), None);
+        assert_eq!(
+            store
+                .token("https://remote.example", "app")
+                .unwrap()
+                .as_deref(),
+            Some("remote-https")
+        );
+        assert_eq!(
+            store
+                .token("http://127.0.0.1:12000", "app")
+                .unwrap()
+                .as_deref(),
+            Some("custom")
         );
     }
 
