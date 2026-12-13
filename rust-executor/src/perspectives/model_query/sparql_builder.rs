@@ -1250,10 +1250,22 @@ pub(super) fn class_member(
     allow_scan: bool,
     resolver: Option<&dyn ShapeResolver>,
 ) -> String {
-    member_pattern(shape,guard,subject,allow_scan,resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)))
+    member_pattern(
+        shape,
+        guard,
+        subject,
+        allow_scan,
+        resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
+    )
 }
 
-pub(super) fn member_pattern(shape:&ModelShape,guard:LinkGuard,subject:&str,allow_scan:bool,indexed:bool)->String {
+pub(super) fn member_pattern(
+    shape: &ModelShape,
+    guard: LinkGuard,
+    subject: &str,
+    allow_scan: bool,
+    indexed: bool,
+) -> String {
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
         return String::new();
@@ -1262,7 +1274,10 @@ pub(super) fn member_pattern(shape:&ModelShape,guard:LinkGuard,subject:&str,allo
         return unindexed_member(shape, guard, subject, allow_scan).unwrap_or_default();
     }
     if !indexed {
-        let guard=LinkGuard {status:guard.status.filter(|s| **s==LinkStatus::Shared),include_unverified:Some(false)};
+        let guard = LinkGuard {
+            status: guard.status.filter(|s| **s == LinkStatus::Shared),
+            include_unverified: Some(false),
+        };
         log::debug!(
             "No usable membership rule for {}; testing links directly",
             shape.target_class

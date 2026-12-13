@@ -28,7 +28,7 @@
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
 use super::sparql_builder::{
-    member_pattern, has_marker, link_status_filter, proof_valid_filter, LinkGuard,
+    has_marker, link_status_filter, member_pattern, proof_valid_filter, LinkGuard,
 };
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
 use super::utils::{validate_iri, values_or_str_filter};
