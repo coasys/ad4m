@@ -911,7 +911,6 @@ pub(super) fn class_member(
 ) -> String {
     member_pattern(
         shape,
-        guard,
         subject,
         allow_scan,
         resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
@@ -920,7 +919,6 @@ pub(super) fn class_member(
 
 pub(super) fn member_pattern(
     shape: &ModelShape,
-    guard: LinkGuard,
     subject: &str,
     allow_scan: bool,
     indexed: bool,
@@ -933,10 +931,6 @@ pub(super) fn member_pattern(
         return unindexed_member(shape, subject, allow_scan).unwrap_or_default();
     }
     if !indexed {
-        let guard = LinkGuard {
-            status: guard.status.filter(|s| **s == LinkStatus::Shared),
-            include_unverified: Some(false),
-        };
         log::debug!(
             "No usable membership rule for {}; testing links directly",
             shape.target_class
