@@ -1065,6 +1065,7 @@ async fn a_handle_update_waits_for_the_overlay_revision_lock() {
     );
     drop(revision);
     let handle = rename.await.unwrap().unwrap();
+    crate::perspectives::unregister_perspective(&p.uuid);
     assert_eq!(handle.name.as_deref(), Some("renamed-during-rekey"));
 }
 
