@@ -69,18 +69,22 @@ fn clear_login_state_under(
 }
 
 /// Drop only this local executor's CLI tokens (including older same-minor
-/// copies), not remote sessions or other apps. Keep files that name the held
-/// reset lock; in particular never acquire that same lock via the store's
-/// lock file.
+/// copies), not remote sessions or other apps. A `tokens.json` with no
+/// `sessions.json` is imported by the removal and left as it was. Keep files
+/// that name the held reset lock; in particular never acquire that same lock
+/// via the store's lock file. Nothing on disk yet: do not create the directory.
 fn clear_stored_login_under(
     store: &TokenStore,
     port: u16,
     held: &rust_executor::exit::DataFolderLock,
 ) -> Result<()> {
-    if !store.path().exists()
-        || held.holds_file(store.path())
-        || held.holds_file(&store.path().with_extension("json.lock"))
-    {
+    let legacy = store
+        .path()
+        .with_file_name(ad4m_client::connect::LEGACY_STORE_FILE);
+    if held.holds_file(store.path()) || held.holds_file(&store.path().with_extension("json.lock")) {
+        return Ok(());
+    }
+    if !store.path().exists() && !legacy.exists() {
         return Ok(());
     }
     store.remove_loopback_at_port(port, CLI_APP_NAME)
@@ -274,6 +278,41 @@ mod tests {
         assert_eq!(
             store.token("http://127.0.0.1:12000", CLI_APP_NAME).unwrap(),
             None
+        );
+    }
+
+    /// A login that still lives only in `tokens.json` is the store until the
+    /// next read copies it. Reset has to drop the local one before that copy.
+    #[test]
+    fn reset_clears_a_legacy_store_when_sessions_json_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(&root.path().join("data")).unwrap();
+        let dir = root.path().join("tokens");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(ad4m_client::connect::LEGACY_STORE_FILE);
+        let body = format!(
+            r#"{{"tokens":{{"http://127.0.0.1:12345|{CLI_APP_NAME}":"old-local","https://remote.example|{CLI_APP_NAME}":"remote"}}}}"#
+        );
+        std::fs::write(&legacy, &body).unwrap();
+        let store = TokenStore::with_version(&dir, "0.13.1");
+        assert!(!store.path().exists());
+
+        clear_stored_login_under(&store, 12345, &held).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), body);
+        let sessions = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!sessions.contains("old-local"), "{sessions}");
+        assert!(sessions.contains("remote"), "{sessions}");
+        assert_eq!(
+            store.token("http://127.0.0.1:12345", CLI_APP_NAME).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .token("https://remote.example", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("remote")
         );
     }
 
