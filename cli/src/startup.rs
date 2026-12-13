@@ -1,9 +1,5 @@
-use ad4m_client::{
-    agent, perspectives,
-    types::{Capability, Resource},
-};
+use ad4m_client::connect::TokenStore;
 use anyhow::{Context, Result};
-use rustyline::Editor;
 use std::path::{Path, PathBuf};
 
 pub fn data_path() -> Result<PathBuf> {
@@ -14,6 +10,36 @@ pub fn data_path() -> Result<PathBuf> {
             .with_context(|| format!("Could not create directory `{}`", data_path.display()))?;
     }
     Ok(data_path)
+}
+
+/// The CLI app identity shared by login and fresh-init cleanup.
+pub const CLI_APP_NAME: &str = "AD4M cli";
+
+pub fn token_dir() -> PathBuf {
+    match std::env::var_os("AD4M_TOKEN_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => ad4m_client::connect::default_token_dir(),
+    }
+}
+
+/// Capture the port BEFORE reset removes the old executor-port file.
+/// A custom data folder must not borrow a different executor's port file.
+/// The port recorded in the data folder, or `None` when the folder has no
+/// `executor-port` file. A missing file is not port 12000: that guess would
+/// drop a different executor's login.
+pub fn reset_executor_port(data_path: Option<&str>) -> Result<Option<u16>> {
+    let folder = data_path
+        .map(PathBuf::from)
+        .unwrap_or_else(executor_data_path);
+    match std::fs::read_to_string(folder.join("executor-port")) {
+        Ok(port) => Ok(Some(
+            port.trim()
+                .parse()
+                .context("invalid executor-port before reset")?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("cannot read executor-port before reset"),
+    }
 }
 
 pub fn executor_data_path() -> PathBuf {
@@ -42,16 +68,53 @@ fn clear_login_state_under(
     crate::unyt::remove_saved_session(session_file, held)
 }
 
-/// Removes the `ad4m` CLI's login state: `~/.ad4m-cli/cap_token` and the host
+/// Drop only this local executor's CLI tokens (including older same-minor
+/// copies), not remote sessions or other apps. A `tokens.json` with no
+/// `sessions.json` is imported by the removal and left as it was. Keep files
+/// that name the held reset lock; in particular never acquire that same lock
+/// via the store's lock file. Nothing on disk yet: do not create the directory.
+fn clear_stored_login_under(
+    store: &TokenStore,
+    port: u16,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    let legacy = store
+        .path()
+        .with_file_name(ad4m_client::connect::LEGACY_STORE_FILE);
+    if held.holds_file(store.path()) || held.holds_file(&store.path().with_extension("json.lock")) {
+        return Ok(());
+    }
+    if !store.path().exists() && !legacy.exists() {
+        return Ok(());
+    }
+    store.remove_loopback_at_port(port, CLI_APP_NAME)
+}
+
+/// Removes the `ad4m` CLI's per-URL login for the captured local executor
+/// port, its legacy `~/.ad4m-cli/cap_token`, and the host
 /// session at `session_file` with its `.proof-<hash>.json` caches. `held` is
 /// the lock the reset holds on the wiped folder: whatever names its file is
 /// skipped, never unlinked.
 /// `ad4m-executor init --reset` calls it once the data folder is wiped.
 pub fn clear_login_state(
+    executor_port: Option<u16>,
     session_file: &Path,
     held: &rust_executor::exit::DataFolderLock,
 ) -> Result<()> {
-    clear_login_state_under(&data_path()?.join("cap_token"), session_file, held)
+    clear_login_state_under(&data_path()?.join("cap_token"), session_file, held)?;
+    clear_stored_port(&TokenStore::new(token_dir()), executor_port, held)
+}
+
+/// `None` records nothing: do not guess 12000 and drop another executor.
+fn clear_stored_port(
+    store: &TokenStore,
+    port: Option<u16>,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    if let Some(port) = port {
+        clear_stored_login_under(store, port, held)?;
+    }
+    Ok(())
 }
 
 pub fn get_executor_port() -> Result<u16> {
@@ -73,68 +136,250 @@ pub fn get_executor_port() -> Result<u16> {
     }
 }
 
-pub fn get_executor_url() -> Result<String> {
-    let port = get_executor_port()?;
-    Ok(format!("http://127.0.0.1:{}", port))
+/// Resolve an override first, then the last login, without probing the local executor.
+pub fn resolve_executor_url(
+    explicit: Option<&str>,
+    store: &TokenStore,
+    local: impl FnOnce() -> Result<String>,
+) -> Result<(String, bool)> {
+    if let Some(url) = explicit {
+        return Ok((ad4m_client::connect::normalize_base_url(url), false));
+    }
+    if let Some(remembered) = store.last_url(CLI_APP_NAME)? {
+        return Ok((
+            ad4m_client::connect::normalize_base_url(&remembered.url),
+            true,
+        ));
+    }
+    Ok((local()?, false))
 }
 
-pub async fn get_cap_token(executor_url: String) -> Result<String> {
-    let cap_token;
-
-    let cap_token_file = data_path()?.join("cap_token");
-    if cap_token_file.exists() {
-        cap_token = std::fs::read_to_string(&cap_token_file)
-            .with_context(|| format!("Could not read file `{}`", cap_token_file.display()))?;
-        if (perspectives::all(executor_url.clone(), cap_token.clone()).await).is_ok() {
-            return Ok(cap_token);
-        }
+pub fn get_executor_url() -> Result<String> {
+    let (url, remembered) =
+        resolve_executor_url(None, &TokenStore::new(token_dir()), local_executor_url)?;
+    static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if remembered
+        && !is_loopback_url(&url)
+        && !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("→ {url}  (from `ad4m login`; use -e to override)");
     }
+    Ok(url)
+}
 
-    println!("No cap token found in file or token not valid. Requesting one...");
+fn is_loopback_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
 
-    let app_name = "AD4M cli".to_string();
-    let app_desc = "Command line administration tool for AD4M".to_string();
-    let app_domain = "org.perspect3vism.ad4m.cli".to_string();
-    let capabilities = Capability {
-        with: Resource {
-            domain: "*".to_string(),
-            pointers: vec!["*".to_string()],
-        },
-        can: vec!["*".to_string()],
-    };
-    let request_id = agent::request_capability(
-        executor_url.clone(),
-        app_name,
-        app_desc,
-        app_domain,
-        None,
-        None,
-        Some(vec![capabilities]),
-    )
-    .await?;
-    println!(
-        "Successfully started a new Capability Token request with id: {:#?}",
-        request_id
-    );
-    println!("Please open the AD4M UI and approve the request. And then...");
-
-    let mut rl = Editor::<()>::new()?;
-    let rand = rl.readline("Enter the 6-digit 2FA number from AD4M UI: ")?;
-    let jwt = agent::retrieve_capability(executor_url, request_id, rand)
-        .await
-        .with_context(|| "Error generating capability token!".to_string())?;
-
-    let cap_token = jwt.clone();
-    std::fs::write(&cap_token_file, jwt)
-        .with_context(|| format!("Could not write file `{}`", cap_token_file.display()))?;
-    println!("Wrote cap token to file.");
-
-    Ok(cap_token)
+pub fn local_executor_url() -> Result<String> {
+    let port = get_executor_port()?;
+    Ok(format!("http://127.0.0.1:{}", port))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_url_resolution_remembers_login_and_explicit_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        let local = || Ok("http://127.0.0.1:12000".to_string());
+        assert_eq!(
+            resolve_executor_url(None, &store, local).unwrap(),
+            ("http://127.0.0.1:12000".into(), false)
+        );
+        store
+            .set_last_url(CLI_APP_NAME, "wss://STAGING.example:443/", true)
+            .unwrap();
+        assert_eq!(
+            resolve_executor_url(None, &store, || panic!("must not read local port")).unwrap(),
+            ("https://staging.example".into(), true)
+        );
+        assert_eq!(
+            resolve_executor_url(Some("http://localhost:9000/"), &store, local).unwrap(),
+            ("http://localhost:9000".into(), false)
+        );
+    }
+
+    #[test]
+    fn reset_clears_only_the_local_cli_session_and_older_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(&root.path().join("data")).unwrap();
+        let dir = root.path().join("tokens");
+        let older = TokenStore::with_version(&dir, "0.13.0");
+        let store = TokenStore::with_version(&dir, "0.13.1");
+        let newer = TokenStore::with_version(&dir, "0.13.2");
+        let url = "http://127.0.0.1:12345";
+        older.set_token(url, CLI_APP_NAME, "old").unwrap();
+        store.set_token(url, CLI_APP_NAME, "current").unwrap();
+        store
+            .set_token("ws://localhost:12345", CLI_APP_NAME, "localhost")
+            .unwrap();
+        store
+            .set_token("http://[::1]:12345", CLI_APP_NAME, "ipv6")
+            .unwrap();
+        store
+            .set_token("http://127.0.0.2:12345", CLI_APP_NAME, "other-loopback")
+            .unwrap();
+        store
+            .set_token(url, "other app", "other-app-token")
+            .unwrap();
+        store
+            .set_token("https://remote.example", CLI_APP_NAME, "remote")
+            .unwrap();
+        store
+            .set_token("http://127.0.0.1:12346", CLI_APP_NAME, "other-port")
+            .unwrap();
+        newer.set_token(url, CLI_APP_NAME, "newer").unwrap();
+
+        clear_stored_login_under(&store, 12345, &held).unwrap();
+        for local in [
+            url,
+            "ws://localhost:12345",
+            "http://[::1]:12345",
+            "http://127.0.0.2:12345",
+        ] {
+            assert_eq!(store.token(local, CLI_APP_NAME).unwrap(), None);
+            assert_eq!(older.token(local, CLI_APP_NAME).unwrap(), None);
+        }
+        assert_eq!(
+            store.token(url, "other app").unwrap().as_deref(),
+            Some("other-app-token")
+        );
+        assert_eq!(
+            store
+                .token("https://remote.example", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("remote")
+        );
+        assert_eq!(
+            store
+                .token("http://127.0.0.1:12346", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("other-port")
+        );
+        assert_eq!(
+            newer.token(url, CLI_APP_NAME).unwrap().as_deref(),
+            Some("newer")
+        );
+    }
+
+    #[test]
+    fn reset_does_not_replace_or_relock_the_held_file_as_a_token_store() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let held = rust_executor::exit::DataFolderLock::take(&data).unwrap();
+        let store = TokenStore::new(root.path().join("tokens"));
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::hard_link(data.join("executor.lock"), store.path()).unwrap();
+        clear_stored_login_under(&store, 12000, &held).unwrap();
+        assert!(held.holds_file(store.path()));
+        std::fs::remove_file(store.path()).unwrap();
+        store
+            .set_token("http://127.0.0.1:12000", CLI_APP_NAME, "keep")
+            .unwrap();
+        let lock = store.path().with_extension("json.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::hard_link(data.join("executor.lock"), &lock).unwrap();
+        clear_stored_login_under(&store, 12000, &held).unwrap();
+        assert_eq!(
+            store
+                .token("http://127.0.0.1:12000", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("keep")
+        );
+        assert!(held.holds_file(&lock));
+    }
+
+    #[test]
+    fn reset_captures_the_custom_port_before_the_data_folder_is_wiped() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        assert_eq!(reset_executor_port(Some(path)).unwrap(), None);
+        std::fs::write(root.path().join("executor-port"), "12345\n").unwrap();
+        let port = reset_executor_port(Some(path)).unwrap();
+        std::fs::remove_file(root.path().join("executor-port")).unwrap();
+        assert_eq!(port, Some(12345));
+        assert_eq!(reset_executor_port(Some(path)).unwrap(), None);
+        std::fs::write(root.path().join("executor-port"), "not-a-port").unwrap();
+        assert!(reset_executor_port(Some(path)).is_err());
+    }
+
+    /// A data folder that never recorded a port must not be treated as the
+    /// default executor. Clearing "port 12000" would drop a different login.
+    #[test]
+    fn an_unknown_port_does_not_drop_the_default_executor_login() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let port = reset_executor_port(Some(path)).unwrap();
+        assert_eq!(port, None);
+        let held = rust_executor::exit::DataFolderLock::take(&root.path().join("data")).unwrap();
+        let dir = root.path().join("tokens");
+        let store = TokenStore::with_version(&dir, "0.13.1");
+        store
+            .set_token("http://127.0.0.1:12000", CLI_APP_NAME, "default-port")
+            .unwrap();
+        clear_stored_port(&store, port, &held).unwrap();
+        assert_eq!(
+            store
+                .token("http://127.0.0.1:12000", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("default-port")
+        );
+        clear_stored_port(&store, Some(12000), &held).unwrap();
+        assert_eq!(
+            store.token("http://127.0.0.1:12000", CLI_APP_NAME).unwrap(),
+            None
+        );
+    }
+
+    /// A login that still lives only in `tokens.json` is the store until the
+    /// next read copies it. Reset has to drop the local one before that copy.
+    #[test]
+    fn reset_clears_a_legacy_store_when_sessions_json_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(&root.path().join("data")).unwrap();
+        let dir = root.path().join("tokens");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(ad4m_client::connect::LEGACY_STORE_FILE);
+        let body = format!(
+            r#"{{"tokens":{{"http://127.0.0.1:12345|{CLI_APP_NAME}":"old-local","https://remote.example|{CLI_APP_NAME}":"remote"}}}}"#
+        );
+        std::fs::write(&legacy, &body).unwrap();
+        let store = TokenStore::with_version(&dir, "0.13.1");
+        assert!(!store.path().exists());
+
+        clear_stored_login_under(&store, 12345, &held).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), body);
+        let sessions = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!sessions.contains("old-local"), "{sessions}");
+        assert!(sessions.contains("remote"), "{sessions}");
+        assert_eq!(
+            store.token("http://127.0.0.1:12345", CLI_APP_NAME).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .token("https://remote.example", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("remote")
+        );
+    }
 
     /// `init --reset` removes only the CLI's own login files — the capability
     /// token, and the Unyt host session the resolver names (here an
