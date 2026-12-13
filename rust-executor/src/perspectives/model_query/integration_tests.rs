@@ -10551,6 +10551,10 @@ fn literal_flags_agree_and_failed_shape_refresh_uses_new_structure() {
         ))
         .unwrap();
     let uris = ["ns://a".to_string(), "ns://b".to_string()];
+    let pending_resolver=StaticShapeResolver::new();
+    pending_resolver.register("Item",shape(class,vec![flag("flag","ns://flag","literal:string:a b")]));
+    let staged=subject_classes_of_with_pending(&EvalStop::none(),&store,&pending_resolver,&uris,&[(uris[0].clone(),"ns://flag".into(),"literal:string:a b".into())]).unwrap();
+    assert_eq!(staged.get(&uris[0]),Some(&vec!["Item".to_string()]));
     let values = ["literal:string:hello", "literal:number:42"];
     for (uri, value) in uris.iter().zip(values) {
         store
