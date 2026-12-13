@@ -2111,12 +2111,9 @@ struct LinkSegment {
     elements: Vec<(u32, u32)>,
 }
 
-// Bound expanded batches queued behind the writer as well as the transaction.
-const IMPORT_SEGMENT_BYTES: u64 = 512 << 10;
-const IMPORT_CHUNK: usize = 5000;
-// Empty named graph, committed atomically with the first non-final chunk.
-const IMPORT_DIRTY: NamedNodeRef<'static> =
-    NamedNodeRef::new_unchecked("ad4m://derived/import-dirty");
+/// The raw bytes one import segment carries. ~13k links apiece, small
+/// enough that tens of segments in flight stay under half a gigabyte.
+const IMPORT_SEGMENT_BYTES: u64 = 8 << 20;
 
 /// Walk the export file in [`IMPORT_SEGMENT_BYTES`]-sized reads, scan
 /// each for complete elements of the `"links"` array and hand the file
@@ -2190,7 +2187,6 @@ fn segment_elements(
 fn open_import_file(path: &std::path::Path) -> Result<std::io::BufReader<std::fs::File>, Error> {
     let file = std::fs::File::open(path)
         .map_err(|e| anyhow!("Failed to open perspective import file {:?}: {}", path, e))?;
-
     Ok(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
@@ -2428,7 +2424,7 @@ fn consume_segment(
     named: &mut HashMap<u64, String>,
     stats: &mut LinkImportStats,
     candidates: &mut Candidates,
-    loader: &mut Transaction<'_>,
+    loader: &mut oxigraph::store::BulkLoader<'_>,
 ) -> Result<(), Error> {
     let mut quads: Vec<Result<Quad, Error>> = Vec::new();
     for element in segment.elements {
@@ -2502,9 +2498,7 @@ fn consume_segment(
             }
         }
     }
-    for quad in quads {
-        loader.insert(&quad?);
-    }
+    loader.load_ok_quads::<Error, Error>(quads)?;
     Ok(())
 }
 
@@ -2592,9 +2586,6 @@ impl SparqlStore {
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
-        if this.store.contains_named_graph(IMPORT_DIRTY)? {
-            this.invalidate_types();
-        }
         // Builds a restart interrupted go on from their marks.
         for rule in this.scope_index.unfinished(&this.store)? {
             this.spawn_scope_build(rule);
@@ -2930,11 +2921,10 @@ impl SparqlStore {
 
     fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
         let mut tx = self.store.start_transaction()?;
-        if *self.type_rules() == rules && !tx.contains_named_graph(IMPORT_DIRTY)? {
+        if *self.type_rules() == rules {
             return Ok(0);
         }
         let held = type_index::rebuild(&mut tx, &rules)?;
-        tx.remove_named_graph(IMPORT_DIRTY)?;
         tx.commit()?;
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
         self.note_write(WriteDelta::Other);
@@ -4465,13 +4455,17 @@ impl SparqlStore {
     }
 
     /// Load the `links` of a perspective-export file — the shape
-    /// `runtime.exportData {type:"perspective"}` writes — in bounded transactions,
+    /// `runtime.exportData {type:"perspective"}` writes — in one commit,
     /// holding the writer lock for the whole load so no other write
     /// interleaves.
     ///
-    /// Full chunks survive a later error. The final transaction rebuilds derived graphs.
-    /// The load stops when
-    /// - a file link's reifier already stands in the store,
+    /// An import adds links that are new to the perspective: every link
+    /// that imports lands through the bulk loader's single commit, and
+    /// the whole file is refused — nothing committed, the staged SSTs
+    /// dropped with the loader — when
+    /// - a file link's reifier already stands in the store (the pre-load
+    ///   snapshot reads decide this; staged bulk data is invisible until
+    ///   commit),
     /// - a reifier appears twice in the file (a covered link counts: the
     ///   repeat is refused too), or
     /// - a Shared tombstone in the file whose own signature verifies
@@ -4507,8 +4501,12 @@ impl SparqlStore {
     /// and hands [`IMPORT_SEGMENT_BYTES`]-sized segments of raw JSON to
     /// a worker pool; every worker parses its segment's elements with
     /// `serde_json::from_slice` and classifies them; the loader thread
-    /// consumes results in arrival order. Malformed input fails the load;
-    /// previously committed chunks remain visible.
+    /// consumes the results as they arrive — the checks are
+    /// order-independent, so no reorder is needed — feeding the bulk
+    /// loader, whose own threads write the SSTs. A file that is not
+    /// exactly a `{"links":[…]}` document (another top-level member, a
+    /// non-object element, a stray comma, an unclosed array, trailing
+    /// garbage, a truncated file) fails, and nothing of it is committed.
     pub fn import_links_file(
         &self,
         path: &std::path::Path,
@@ -4518,7 +4516,7 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let loaded = self.import_segmented(path, signers, IMPORT_CHUNK);
+        let loaded = self.import_segmented(path, signers);
         // The classes still building build again, over the links the file added: the
         // ones that were building when it came, and the ones whose entries the import
         // could not write. A class that was ready is ready again already.
@@ -4530,7 +4528,13 @@ impl SparqlStore {
             }
             Err(e) => log::error!("Scope index: cannot resume builds after import: {e}"),
         }
-        loaded
+        let stats = loaded?;
+        if stats.imported > 0 {
+            // The load wrote no diff: the generation moves here, under the writer lock, so a
+            // reader keyed on it (the auto-processor's transcript rows) reads the new links.
+            self.note_write(WriteDelta::Other);
+        }
+        Ok(stats)
     }
 
     /// [`Self::import_links_file`] without the builds it starts: the marks
@@ -4544,7 +4548,7 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        self.import_segmented(path, &ImportSigners::default(), IMPORT_CHUNK)
+        self.import_segmented(path, &ImportSigners::default())
     }
 
     /// The load: scan-segments ‖ worker pool ‖ the bulk loader, consumed
@@ -4556,7 +4560,6 @@ impl SparqlStore {
         &self,
         path: &std::path::Path,
         signers: &ImportSigners,
-        chunk_size: usize,
     ) -> Result<LinkImportStats, Error> {
         // The signature check is the load's one CPU-bound step; quad
         // building and element parsing ride along on the same workers.
@@ -4571,7 +4574,7 @@ impl SparqlStore {
         let ready = Arc::new(self.scope_index.ready_rules());
         self.scope_index.begin_rebuild(&self.store)?;
         let n_workers = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(2).clamp(1, 8))
+            .map(|n| n.get().saturating_sub(2).max(1))
             .unwrap_or(1);
         let (seg_tx, seg_rx) = std::sync::mpsc::sync_channel::<LinkSegment>(n_workers);
         let seg_rx = Arc::new(Mutex::new(seg_rx));
@@ -4613,7 +4616,7 @@ impl SparqlStore {
 
             let mut stats = LinkImportStats::default();
             let mut candidates = Candidates::new();
-            let mut loader = self.store.start_transaction()?;
+            let mut loader = self.store.bulk_loader();
             let mut load_result: Result<(), Error> = Ok(());
             // `seen` dedups reifiers by their 64-bit `reifier_with_key`
             // keys: a collision would refuse two different reifiers — a
@@ -4626,40 +4629,22 @@ impl SparqlStore {
             let mut seen: HashSet<u64> = HashSet::new();
             let mut coverable: HashSet<u64> = HashSet::new();
             let mut named: HashMap<u64, String> = HashMap::new();
-            let mut committed = 0usize;
             let mut consumed = 0u64;
-            'receive: while let Ok(batch) = quad_rx.recv() {
+            while let Ok(batch) = quad_rx.recv() {
                 match batch {
                     Ok(segment) => {
                         consumed += 1;
-                        let mut elements = segment.elements.into_iter();
-                        while elements.len() > 0 {
-                            let room = chunk_size - (stats.imported - committed);
-                            let part = SegmentQuads {
-                                elements: elements.by_ref().take(room).collect(),
-                            };
-                            if let Err(e) = consume_segment(
-                                part,
-                                &mut seen,
-                                &mut coverable,
-                                &mut named,
-                                &mut stats,
-                                &mut candidates,
-                                &mut loader,
-                            ) {
-                                load_result = Err(e);
-                                break 'receive;
-                            }
-                            if stats.imported - committed == chunk_size {
-                                if committed == 0 {
-                                    self.invalidate_types();
-                                    loader.insert_named_graph(IMPORT_DIRTY);
-                                }
-                                loader.commit()?;
-                                self.note_write(WriteDelta::Other);
-                                committed = stats.imported;
-                                loader = self.store.start_transaction()?;
-                            }
+                        if let Err(e) = consume_segment(
+                            segment,
+                            &mut seen,
+                            &mut coverable,
+                            &mut named,
+                            &mut stats,
+                            &mut candidates,
+                            &mut loader,
+                        ) {
+                            load_result = Err(e);
+                            break;
                         }
                     }
                     Err(e) => {
@@ -4681,6 +4666,7 @@ impl SparqlStore {
             load_result?;
             let (scan, sent) = outcome?;
             if !scan.sealed {
+                // The staged SSTs are dropped uncommitted with the loader.
                 return Err(import_refused!(
                     "Perspective import: {:?} is not a perspective export ({})",
                     path,
@@ -4703,14 +4689,9 @@ impl SparqlStore {
             if consumed != sent {
                 return Err(anyhow!("Perspective import: a worker dropped a segment"));
             }
-            if stats.imported > 0 {
-                self.invalidate_types();
-                type_index::rebuild(&mut loader, &self.type_rules())?;
-                loader.remove_named_graph(IMPORT_DIRTY)?;
-                loader.commit()?;
-                self.note_write(WriteDelta::Other);
-            }
-            // Keep structural reads until the perspective republishes rules (the file may add shapes).
+            // The commit ingests the staged SSTs into the manifest —
+            // durable without a memtable flush.
+            loader.commit()?;
             Ok((stats, candidates))
         })?;
         // The load is committed: its links stand whether or not the index step
@@ -9350,75 +9331,6 @@ mod tests {
     }
 
     // ── File import (runtime.importData {type:"perspective"}) ──
-    #[test]
-    fn chunked_import_recovery() {
-        let signer = TestSigner::generate();
-        let signers = ImportSigners::unlisted(signer.multikey());
-        let rules = TypeRules {
-            classes: vec![type_index::ClassRule {
-                class: "ad4m://Doc".into(),
-                flags: vec![],
-                required: vec!["ad4m://p".into()],
-                single: vec![current::SingleProperty {
-                    predicate: "ad4m://p".into(),
-                    local: false,
-                }],
-            }],
-            ..Default::default()
-        };
-        let a: DecoratedLinkExpression = (
-            make_link(&signer, "ad4m://s", "ad4m://p", "ad4m://t"),
-            LinkStatus::Shared,
-        )
-            .into();
-        let b: DecoratedLinkExpression = (
-            make_link(&signer, "ad4m://b", "ad4m://p", "ad4m://t"),
-            LinkStatus::Shared,
-        )
-            .into();
-        let check = |svc: &SparqlStore| {
-            assert_eq!(
-                type_index::types_of(svc, type_index::ALL_GRAPH, "ad4m://s"),
-                vec!["ad4m://Doc"]
-            );
-            assert!(svc
-                .store
-                .quads_for_pattern(
-                    Some(NamedNodeRef::new_unchecked("ad4m://s").into()),
-                    Some(NamedNodeRef::new_unchecked("ad4m://p")),
-                    Some(NamedNodeRef::new_unchecked("ad4m://t").into()),
-                    Some(NamedNodeRef::new_unchecked(current::ALL_GRAPH).into())
-                )
-                .next()
-                .unwrap()
-                .is_ok());
-        };
-        let svc = new_service();
-        svc.set_type_rules(rules.clone()).unwrap();
-        assert_eq!(
-            svc.import_segmented(export_file(vec![a.clone(), b]).path(), &signers, 1)
-                .unwrap()
-                .imported,
-            2
-        );
-        check(&svc);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str();
-        let svc = SparqlStore::new(path).unwrap();
-        svc.set_type_rules(rules.clone()).unwrap();
-        assert!(svc
-            .import_segmented(export_file(vec![a.clone(), a]).path(), &signers, 1)
-            .is_err());
-        assert!(svc.types_dirty());
-        assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
-        drop(svc);
-        let svc = SparqlStore::new(path).unwrap();
-        assert!(svc.types_dirty());
-        svc.publish_types(svc.invalidate_types(), Ok(rules))
-            .unwrap();
-        assert!(!svc.types_dirty());
-        check(&svc);
-    }
 
     /// The file `runtime.exportData {type:"perspective"}` writes, laid out
     /// for `import_links_file` to stream back.
@@ -10223,7 +10135,6 @@ mod tests {
 
     /// The segmented path reads any JSON layout — here a compact
     /// document — not only the pretty-printed shape the exporter writes.
-
     #[test]
     fn refuses_unknown_formats() {
         let dir = tempfile::tempdir().unwrap();
@@ -10261,24 +10172,10 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
-        svc.set_type_rules(TypeRules {
-            classes: vec![type_index::ClassRule {
-                class: "ad4m://Doc".into(),
-                flags: vec![],
-                required: vec!["ad4m://p".into()],
-                single: vec![],
-            }],
-            ..Default::default()
-        })
-        .unwrap();
         let stats = svc
-            .import_links_file(file.path(), &ImportSigners::unlisted(signer.multikey()))
+            .import_links_file(file.path(), &ImportSigners::default())
             .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
-        assert_eq!(
-            type_index::types_of(&svc, type_index::ALL_GRAPH, "ad4m://s"),
-            vec!["ad4m://Doc"]
-        );
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
 

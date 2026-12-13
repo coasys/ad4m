@@ -2,7 +2,7 @@
 //! the path `runtime.importData {type:"perspective"}` takes. Unlike the
 //! neighbourhood sync and the normal write path, an import sends no link to
 //! the link language and publishes no per-link diff or Prolog update — the
-//! store gains the file's links in chunks, then anything that derived
+//! store gains the file's links in one commit, then anything that derived
 //! state from the old graph is told to re-check once.
 
 use std::path::Path;
@@ -20,7 +20,11 @@ impl PerspectiveInstance {
     /// Load `path` — the shape `runtime.exportData {type:"perspective"}`
     /// writes — into this perspective's store, returning the counts
     /// [`SparqlStore::import_links_file`] reports. An import adds links
-    /// that are new to the perspective. Readers can see committed chunks even on error.
+    /// that are new to the perspective, in one commit; a file the store
+    /// refuses commits nothing. The store holds its writer lock for the
+    /// whole load: a concurrent `add_link` waits, and nothing sees a
+    /// half-imported graph on the write side (reads use snapshots and see
+    /// the load once committed).
     ///
     /// The import publishes nothing to the link language. In a
     /// neighbourhood perspective the imported Shared links sit in the
@@ -72,22 +76,14 @@ impl PerspectiveInstance {
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = this.sparql_store.write_generation();
-            let stats = this.sparql_store.import_links_file(&path, &signers);
+            let stats = this.sparql_store.import_links_file(&path, &signers)?;
             // In the write itself, with no await after the store write: a shape cached
             // from the old graph must not outlive the load.
-            if stats.is_ok() {
-                this.clear_shape_cache();
-            } else if before != this.sparql_store.write_generation() {
-                // Partial load: discard cached shapes without publishing clean rules.
-                this.sparql_store.invalidate_types();
-                this.shape_cache.write().unwrap().clear();
-                this.forget_derived_shapes();
-            }
-            stats
+            this.clear_shape_cache();
+            Ok::<_, Error>(stats)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("import task join: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("import task join: {}", e))??;
 
         // The load wrote no diff, so nothing downstream knows the graph
         // changed. Invalidate first — every cached or pooled view of the
@@ -124,7 +120,6 @@ impl PerspectiveInstance {
             .store(true, Ordering::Release);
         self.request_notification_check();
 
-        let stats = stats?;
         pools.map_err(|e| {
             anyhow::anyhow!(
                 "imported {} links, but a Prolog pool of the old graph was not dropped: {}",
