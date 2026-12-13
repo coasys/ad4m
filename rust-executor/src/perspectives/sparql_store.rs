@@ -3822,39 +3822,54 @@ impl SparqlStore {
             + usize::from(!shared_removals.is_empty() || !shared_additions.is_empty())
             > 1
         {
-// Copy before deleting: stage private additions, then commit the shared
-// transaction, then retire old private copies. Replaying a prefix is safe.
-let mut parts=Vec::new();
-for (owner,(removed,added)) in &private_parts {
-let store=self.private_for_write(owner)?;
-let retired:Vec<_>=removed.iter().filter(|l|!added.iter().any(|a|make_reifier_iri(a)==make_reifier_iri(l))).cloned().collect();
-parts.push((owner,store,added,retired));
-}
-let mut result=DiffResult{counts:(0,0),deltas:vec![]};
-let mut applied=Vec::new();
-for (owner,store,added,_) in &parts{
-if !added.is_empty(){
-let part=store.apply_diff_here(&[],added,own).map_err(|e|anyhow!("Private additions for {owner} failed; applied {applied:?}; retry batch: {e}"))?;
-result.counts.0+=part.counts.0;
-applied.push(format!("private additions for {owner}"));
-}
-}
-if !shared_removals.is_empty()||!shared_additions.is_empty(){
-let part=self.apply_diff_here(&shared_removals,&shared_additions,own).map_err(|e|anyhow!("Shared stage failed; applied {applied:?}; retry batch: {e}"))?;
-result.counts.0+=part.counts.0;
-result.counts.1+=part.counts.1;
-result.deltas=part.deltas;
-applied.push("shared".to_string());
-}
-for (owner,store,_,removed) in parts{
-if !removed.is_empty(){
-let part=store.apply_diff_here(&removed,&[],own).map_err(|e|anyhow!("Private removals for {owner} failed; applied {applied:?}; retry batch: {e}"))?;
-result.counts.1+=part.counts.1;
-applied.push(format!("private removals for {owner}"));
-}
-}
-return Ok(result)
-}
+            // Copy before deleting: stage private additions, then commit the shared
+            // transaction, then retire old private copies. Replaying a prefix is safe.
+            let mut parts = Vec::new();
+            for (owner, (removed, added)) in &private_parts {
+                let store = self.private_for_write(owner)?;
+                let retired: Vec<_> = removed
+                    .iter()
+                    .filter(|l| {
+                        !added
+                            .iter()
+                            .any(|a| make_reifier_iri(a) == make_reifier_iri(l))
+                    })
+                    .cloned()
+                    .collect();
+                parts.push((owner, store, added, retired));
+            }
+            let mut result = DiffResult {
+                counts: (0, 0),
+                deltas: vec![],
+            };
+            let mut applied = Vec::new();
+            for (owner, store, added, _) in &parts {
+                if !added.is_empty() {
+                    let part=store.apply_diff_here(&[],added,own).map_err(|e|anyhow!("Private additions for {owner} failed; applied {applied:?}; retry batch: {e}"))?;
+                    result.counts.0 += part.counts.0;
+                    applied.push(format!("private additions for {owner}"));
+                }
+            }
+            if !shared_removals.is_empty() || !shared_additions.is_empty() {
+                let part = self
+                    .apply_diff_here(&shared_removals, &shared_additions, own)
+                    .map_err(|e| {
+                        anyhow!("Shared stage failed; applied {applied:?}; retry batch: {e}")
+                    })?;
+                result.counts.0 += part.counts.0;
+                result.counts.1 += part.counts.1;
+                result.deltas = part.deltas;
+                applied.push("shared".to_string());
+            }
+            for (owner, store, _, removed) in parts {
+                if !removed.is_empty() {
+                    let part=store.apply_diff_here(&removed,&[],own).map_err(|e|anyhow!("Private removals for {owner} failed; applied {applied:?}; retry batch: {e}"))?;
+                    result.counts.1 += part.counts.1;
+                    applied.push(format!("private removals for {owner}"));
+                }
+            }
+            return Ok(result);
+        }
         let mut counts = (0, 0);
         for (owner, (removed, added)) in &private_parts {
             let part = self
@@ -3923,7 +3938,8 @@ return Ok(result)
             link_keys(removals).chain(link_keys(additions)),
         )?;
         let deltas = self.commit_indexed(tx, &diff_of(removals.iter().chain(additions)))?;
-        self.refresh_private_derived(link_keys(removals).chain(link_keys(additions))).map_err(|e|anyhow!("transaction committed but derived refresh failed: {e}"))?;
+        self.refresh_private_derived(link_keys(removals).chain(link_keys(additions)))
+            .map_err(|e| anyhow!("transaction committed but derived refresh failed: {e}"))?;
         self.note_write(delta);
         Ok(DiffResult { counts, deltas })
     }
@@ -5687,18 +5703,26 @@ mod tests {
         local.status = Some(LinkStatus::Local);
         let mut shared = local.clone();
         shared.status = Some(LinkStatus::Shared);
-s.add_link(&local).unwrap();
-let writer=s.writer.clone();
-let _=std::thread::spawn(move||{let _lock=writer.lock().unwrap();panic!("simulate failure")}).join();
-let err=s.apply_diff(&[local.clone()],&[shared.clone()],true).err().unwrap();
-assert!(err.to_string().contains("Shared stage failed"));
-assert!(holds_reifier(&s.private.get("alice").unwrap().store,&local).unwrap());
-assert!(!holds_reifier(&s.store,&shared).unwrap());
-s.writer.clear_poison();
-s.apply_diff(&[local.clone()],&[shared.clone()],true).unwrap();
-assert!(holds_reifier(&s.store,&shared).unwrap());
-assert!(!holds_reifier(&s.private.get("alice").unwrap().store,&local).unwrap());
-}
+        s.add_link(&local).unwrap();
+        let writer = s.writer.clone();
+        let _ = std::thread::spawn(move || {
+            let _lock = writer.lock().unwrap();
+            panic!("simulate failure")
+        })
+        .join();
+        let err = s
+            .apply_diff(&[local.clone()], &[shared.clone()], true)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("Shared stage failed"));
+        assert!(holds_reifier(&s.private.get("alice").unwrap().store, &local).unwrap());
+        assert!(!holds_reifier(&s.store, &shared).unwrap());
+        s.writer.clear_poison();
+        s.apply_diff(&[local.clone()], &[shared.clone()], true)
+            .unwrap();
+        assert!(holds_reifier(&s.store, &shared).unwrap());
+        assert!(!holds_reifier(&s.private.get("alice").unwrap().store, &local).unwrap());
+    }
     fn make_link(
         signer: &TestSigner,
         source: &str,

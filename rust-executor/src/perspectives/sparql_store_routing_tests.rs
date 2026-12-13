@@ -269,7 +269,13 @@ fn an_import_skips_a_local_link_its_owner_already_holds() {
         .import_links_file(file.path(), &ImportSigners::default())
         .unwrap();
 
-assert_eq!(alices.import_links_file(file.path(),&ImportSigners::default()).unwrap().skipped,1);
+    assert_eq!(
+        alices
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap()
+            .skipped,
+        1
+    );
     let stats = store
         .view_for(&bob.did)
         .import_links_file(file.path(), &ImportSigners::default())
