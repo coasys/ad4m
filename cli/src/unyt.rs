@@ -311,11 +311,17 @@ async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
         Some(code) => format!("{} ({code})", status.as_u16()),
         None => status.as_u16().to_string(),
     };
+    // A 404 means the index has no such route, whatever the body format.
+    let missing_route = if status.as_u16() == 404 {
+        format!(" — the hosting index has no {path}: is it an older version?")
+    } else {
+        String::new()
+    };
     let message = if let Some(msg) = body.get("error").and_then(Value::as_str) {
-        format!("{what}: index answered {status_text}: {msg}")
+        format!("{what}: index answered {status_text}: {msg}{missing_route}")
     } else if !body.is_null() {
         format!(
-            "{what}: index answered {status_text}: {}",
+            "{what}: index answered {status_text}: {}{missing_route}",
             body.to_string().chars().take(300).collect::<String>()
         )
     } else {
@@ -672,6 +678,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             index,
             accept_terms,
         } => {
+            let index_url = index.clone();
             let index = IndexClient::new(&index)?;
             let terms = index.terms().await?;
             accept_beta_terms(&terms, accept_terms)?;
@@ -681,7 +688,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 if e.downcast_ref::<IndexError>().is_some_and(|i| {
                     i.status == 409 || i.message.contains("already registered")
                 }) {
-                    anyhow!("this email already has a host account: use `ad4m unyt login --email {email}`")
+                    anyhow!("this email already has a host account: use `ad4m unyt login --email {email} --index {index_url}`")
                 } else {
                     e
                 }
@@ -1045,6 +1052,29 @@ mod tests {
         assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
     }
 
+    /// An index whose router answers 404 with a JSON body gets the same guidance.
+    #[tokio::test]
+    async fn a_json_404_also_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"Not Found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Not Found") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn a_non_json_error_body_is_never_printed_raw() {
         for status in [502, 503] {
@@ -1119,7 +1149,11 @@ mod tests {
         .to_string();
         register.assert_async().await;
         assert!(
-            err.contains("already has a host account") && err.contains("unyt login --email a@b.c"),
+            err.contains("already has a host account")
+                && err.contains(&format!(
+                    "unyt login --email a@b.c --index {}",
+                    server.url()
+                )),
             "{err}"
         );
         assert!(
