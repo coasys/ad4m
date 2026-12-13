@@ -2220,6 +2220,16 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
+        // Each save keeps its lock file. Nothing else (no temp file) remains.
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<_> = (0..8)
+            .flat_map(|i| [format!("a.{i}"), format!("a.{i}.lock")])
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
     }
 }
