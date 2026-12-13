@@ -11,25 +11,25 @@ Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on Roc
 ```
 <source> <predicate> <target> .                      # the data (target may be a typed literal)
 <link:HASH> rdf:reifies <<( <source> <predicate> <target> )>> .
-<link:HASH> ad4m://ontology/author         <did:key:…> .
-<link:HASH> ad4m://ontology/timestamp      "2026-…"^^xsd:dateTime .
-<link:HASH> ad4m://ontology/proofKey       "…" .
-<link:HASH> ad4m://ontology/proofSignature "…" .
-<link:HASH> ad4m://ontology/proofAnchor    "3" .   # only when the proof names an anchor
-<link:HASH> ad4m://ontology/proofValid     true .    # true only when the verdict is valid
-<link:HASH> ad4m://ontology/linkVerdict    "valid" .
-<link:HASH> ad4m://ontology/person         "did:scid:…" .   # only when the link has a person
-<link:HASH> ad4m://ontology/byBot          true .    # only when a bot key signed the link
-<link:HASH> ad4m://ontology/status         "Shared" .
-<link:HASH> ad4m://ontology/wireTarget     "…" .   # only when the signed target differs from the stored term
-<link:HASH> ad4m://ontology/wireTimestamp  "…" .   # only when the signed time text differs from the usual one
+<link:HASH> ad4m:author         <did:key:…> .
+<link:HASH> ad4m:timestamp      "2026-…"^^xsd:dateTime .
+<link:HASH> ad4m:proofKey       "…" .
+<link:HASH> ad4m:proofSignature "…" .
+<link:HASH> ad4m:proofAnchor    "3" .   # only when the proof names an anchor
+<link:HASH> ad4m:proofValid     true .    # true only when the verdict is valid
+<link:HASH> ad4m:linkVerdict    "valid" .
+<link:HASH> ad4m:person         "did:scid:…" .   # only when the link has a person
+<link:HASH> ad4m:byBot          true .    # only when a bot key signed the link
+<link:HASH> ad4m:status         "Shared" .
+<link:HASH> ad4m:wireTarget     "…" .   # only when the signed target differs from the stored term
+<link:HASH> ad4m:wireTimestamp  "…" .   # only when the signed time text differs from the usual one
 ```
 
 The facts have the RDF type of their value, so a query compares the time as an instant, the author as an IRI, and `proofValid` and `byBot` as booleans ([facts.rs](../../../rust-executor/src/perspectives/sparql_store/facts.rs)). The store keeps an instant, not its text: a read gives it as UTC with milliseconds (`…Z`), or gives `wireTimestamp` when the link was signed over another text.
 
 Two kinds of derived named graph hold triples that are not links: the [type index](../querying/type-index.md) and the [current values](../querying/current-values.md). A link write changes them in the same transaction.
 
-1. `HASH` is SHA-256 over author, source, predicate, normalized target and timestamp (`make_reifier_iri`). The same link written twice lands on the same reifier. The second write replaces the status and other annotations, but writes the proof (key, signature, anchor, `wireTarget`) only when none is stored or when the stored one is not `valid` and the new one is (`proof_write`). The same proof again writes the judgement (`proofValid`, verdict, person), except that `cantCheck` does not replace a stored `valid`. A `valid` proof is never replaced. A `receipt:HASH` node in the graph `ad4m://receipts` holds when the store first received a proof whose signature holds (`ad4m://ontology/receivedAt`). A removal of the link keeps it.
+1. `HASH` is SHA-256 over author, source, predicate, normalized target and timestamp (`make_reifier_iri`). The same link written twice lands on the same reifier. The second write replaces the status and other annotations, but writes the proof (key, signature, anchor, `wireTarget`) only when none is stored or when the stored one is not `valid` and the new one is (`proof_write`). The same proof again writes the judgement (`proofValid`, verdict, person), except that `cantCheck` does not replace a stored `valid`. A `valid` proof is never replaced. A `receipt:HASH` node in the graph `ad4m://receipts` holds when the store first received a proof whose signature holds (`ad4m:receivedAt`). A removal of the link keeps it.
 2. `literal:string|number|boolean|json:` targets become typed RDF literals (`target_to_storage_term`). `wireTarget` keeps the exact signed string when the stored form differs, so the signature still verifies.
 3. The store refuses a link whose predicate is `rdf:reifies` or starts with `ad4m://ontology/` or `ad4m://system/` (`is_link_metadata`): such a link would add or delete a fact on another link's reifier. Reads skip such triples as metadata.
 4. A writer mutex serializes link transactions across clones of the store; reads use snapshots. `reload` replaces all links, and the indexes derived from them, in one transaction, so a failed reload keeps the old ones.
