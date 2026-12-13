@@ -990,7 +990,10 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
         let shape = match cached {
             Some(shape) => shape,
             None => {
-                let shape = Arc::new(load_shape_from_store(&self.store.shared_only(), class_name)?);
+                let shape = Arc::new(load_shape_from_store(
+                    &self.store.shared_only(),
+                    class_name,
+                )?);
                 self.cache
                     .write()
                     .unwrap()
@@ -10457,24 +10460,34 @@ mod tests {
     /// Peers send schema this way; `signer` is a second identity so the
     /// links are not this executor's own writes.
     #[tokio::test]
-async fn local_schema_cannot_prime_shared_caches(){
-let mut alice=setup().await;
-alice.sparql_store=Arc::new(alice.sparql_store.view_for("did:key:alice"));
-let signer=TestSigner::generate();
-for l in crate::perspectives::shacl_parser::parse_shacl_to_links(VERDICT_SDNA,"Verdicted").unwrap(){
-let mut le=LinkExpression::from(signer.sign(l.normalize()));
-le.status=Some(LinkStatus::Local);
-alice.sparql_store.add_link(&le).unwrap();
-}
-assert!(load_shape_from_store(&alice.sparql_store,"Verdicted").is_ok());
-alice.refresh_type_index();
-assert!(alice.get_shape("Verdicted").is_err());
-assert!(alice.shapes(Some(vec!["Verdicted".into()])).unwrap().is_empty());
-assert!(crate::api::perspectives_ws::interpretation_shapes(&alice,Some(&["Verdicted".into()]),"test").is_err());
-let mut bob=alice.clone();
-bob.sparql_store=Arc::new(alice.sparql_store.view_for("did:key:bob"));
-assert!(bob.get_shape("Verdicted").is_err());
-}
+    async fn local_schema_cannot_prime_shared_caches() {
+        let mut alice = setup().await;
+        alice.sparql_store = Arc::new(alice.sparql_store.view_for("did:key:alice"));
+        let signer = TestSigner::generate();
+        for l in crate::perspectives::shacl_parser::parse_shacl_to_links(VERDICT_SDNA, "Verdicted")
+            .unwrap()
+        {
+            let mut le = LinkExpression::from(signer.sign(l.normalize()));
+            le.status = Some(LinkStatus::Local);
+            alice.sparql_store.add_link(&le).unwrap();
+        }
+        assert!(load_shape_from_store(&alice.sparql_store, "Verdicted").is_ok());
+        alice.refresh_type_index();
+        assert!(alice.get_shape("Verdicted").is_err());
+        assert!(alice
+            .shapes(Some(vec!["Verdicted".into()]))
+            .unwrap()
+            .is_empty());
+        assert!(crate::api::perspectives_ws::interpretation_shapes(
+            &alice,
+            Some(&["Verdicted".into()]),
+            "test"
+        )
+        .is_err());
+        let mut bob = alice.clone();
+        bob.sparql_store = Arc::new(alice.sparql_store.view_for("did:key:bob"));
+        assert!(bob.get_shape("Verdicted").is_err());
+    }
 
     fn store_shacl_links(
         perspective: &PerspectiveInstance,
