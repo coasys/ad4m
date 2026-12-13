@@ -838,12 +838,7 @@ pub(super) fn build_query_patterns(
     // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
     let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(
-        shape,
-        "?source",
-        !scoped_by_parent,
-        resolver,
-    ));
+    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent, resolver));
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query

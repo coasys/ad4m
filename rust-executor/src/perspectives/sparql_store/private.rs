@@ -236,8 +236,19 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                     let mut loader = store.store.start_transaction()?;
                     for step in taken {
                         match step {
-                            LoadStep::Quads(quads) => for quad in quads { loader.insert(&quad); },
-                            LoadStep::Commit => {super::type_index::rebuild(&mut loader, store.peer_store(), &store.type_rules())?; return Ok(loader.commit()?);},
+                            LoadStep::Quads(quads) => {
+                                for quad in quads {
+                                    loader.insert(&quad);
+                                }
+                            }
+                            LoadStep::Commit => {
+                                super::type_index::rebuild(
+                                    &mut loader,
+                                    store.peer_store(),
+                                    &store.type_rules(),
+                                )?;
+                                return Ok(loader.commit()?);
+                            }
                         }
                     }
                     Ok(())

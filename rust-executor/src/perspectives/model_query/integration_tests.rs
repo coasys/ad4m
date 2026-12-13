@@ -10589,12 +10589,7 @@ fn missing_rule_checks_flag_structurally() {
             "literal:number:42",
         )],
     );
-    let pattern = super::sparql_builder::class_member(
-        &shape,
-        "?s",
-        true,
-        Some(&Missing),
-    );
+    let pattern = super::sparql_builder::class_member(&shape, "?s", true, Some(&Missing));
     let rows = store
         .query(
             &crate::perspectives::sparql_store::EvalStop::none(),

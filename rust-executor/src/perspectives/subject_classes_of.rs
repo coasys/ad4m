@@ -318,16 +318,12 @@ pub(crate) fn indexed_class_iris_of(
     uris: &[String],
 ) -> HashMap<String, Vec<String>> {
     if store.types_dirty() {
-        let guard = LinkGuard {
-            status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
-                .then_some(&crate::types::LinkStatus::Shared),
-            include_unverified: None,
-        };
-        return structural_classes(&EvalStop::none(), store, resolver, uris, &[], guard)
-            .unwrap_or_else(|e| {
+        return structural_classes(&EvalStop::none(), store, resolver, uris, &[]).unwrap_or_else(
+            |e| {
                 log::warn!("structural classification failed: {e}");
                 HashMap::new()
-            });
+            },
+        );
     }
     let mut out = HashMap::new();
     for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
@@ -356,7 +352,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
     uris: &[String],
     pending: &[(String, String, String)],
 ) -> Result<HashMap<String, Vec<String>>, Error> {
-    structural_classes(stop, store, resolver, uris, pending, LinkGuard::default())
+    structural_classes(stop, store, resolver, uris, pending)
 }
 
 fn structural_classes(
@@ -365,7 +361,6 @@ fn structural_classes(
     resolver: &dyn ShapeResolver,
     uris: &[String],
     pending: &[(String, String, String)],
-    guard: LinkGuard,
 ) -> Result<HashMap<String, Vec<String>>, Error> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     if uris.is_empty() {
@@ -440,7 +435,7 @@ fn structural_classes(
     }
 
     if !flag_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &flag_preds, true, guard)?;
+        let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
         for row in &rows {
             let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
                 (Some(s), Some(p), Some(o)) => (s, p, o),
@@ -460,7 +455,7 @@ fn structural_classes(
     }
 
     if !presence_preds.is_empty() {
-        let rows = fetch(stop, store, &values_clause, &presence_preds, false, guard)?;
+        let rows = fetch(stop, store, &values_clause, &presence_preds, false)?;
         for row in &rows {
             let (s, p) = match (row["s"].as_str(), row["p"].as_str()) {
                 (Some(s), Some(p)) => (s, p),
@@ -518,7 +513,6 @@ fn fetch(
     values_clause: &str,
     preds: &HashSet<&str>,
     with_object: bool,
-    guard: LinkGuard,
 ) -> Result<Vec<Value>, Error> {
     let pred_values = preds
         .iter()

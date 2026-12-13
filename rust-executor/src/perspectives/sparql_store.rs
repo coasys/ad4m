@@ -5375,7 +5375,7 @@ impl SparqlStore {
                 diff.push(s.clone(), triple.predicate.clone(), triple.object.clone());
             }
         }
-        type_index::rebuild(&mut tx, &self.type_rules())?;
+        type_index::rebuild(&mut tx, self.peer_store(), &self.type_rules())?;
         self.commit_indexed(tx, &diff)?;
         self.note_write(WriteDelta::Other);
         Ok(metadata_links.len())
@@ -5431,7 +5431,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
-        type_index::rebuild(&mut tx, &self.type_rules())?;
+        type_index::rebuild(&mut tx, self.peer_store(), &self.type_rules())?;
         self.commit_indexed(tx, &diff_of([link]))?;
         self.note_write(WriteDelta::Other);
         Ok(())
@@ -11073,7 +11073,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sparql_store");
         std::fs::create_dir(&path).unwrap();
-        for version in [None, Some("0")] {
+        for version in [None, Some("0"), Some("1")] {
             if let Some(v) = version {
                 std::fs::write(path.join("AD4M_FORMAT"), v).unwrap();
             }
