@@ -2423,7 +2423,7 @@ fn consume_segment(
     named: &mut HashMap<u64, String>,
     stats: &mut LinkImportStats,
     candidates: &mut Candidates,
-    loader: &mut oxigraph::store::BulkLoader<'_>,
+    loader: &mut Transaction<'_>,
 ) -> Result<(), Error> {
     let mut quads: Vec<Result<Quad, Error>> = Vec::new();
     for element in segment.elements {
@@ -2497,7 +2497,7 @@ fn consume_segment(
             }
         }
     }
-    loader.load_ok_quads::<Error, Error>(quads)?;
+    for quad in quads { loader.insert(&quad?); }
     Ok(())
 }
 
@@ -4530,7 +4530,7 @@ impl SparqlStore {
 
             let mut stats = LinkImportStats::default();
             let mut candidates = Candidates::new();
-            let mut loader = self.store.bulk_loader();
+            let mut loader = self.store.start_transaction()?;
             let mut load_result: Result<(), Error> = Ok(());
             // `seen` dedups reifiers by their 64-bit `reifier_with_key`
             // keys: a collision would refuse two different reifiers — a
@@ -4603,8 +4603,7 @@ impl SparqlStore {
             if consumed != sent {
                 return Err(anyhow!("Perspective import: a worker dropped a segment"));
             }
-            // The commit ingests the staged SSTs into the manifest —
-            // durable without a memtable flush.
+            type_index::rebuild(&mut loader, &self.type_rules())?;
             loader.commit()?;
             Ok((stats, candidates))
         })?;
@@ -4706,6 +4705,7 @@ impl SparqlStore {
                 diff.push(s.clone(), triple.predicate.clone(), triple.object.clone());
             }
         }
+        type_index::rebuild(&mut tx, &self.type_rules())?;
         self.commit_indexed(tx, &diff)?;
         self.note_write(WriteDelta::Other);
         Ok(metadata_links.len())
