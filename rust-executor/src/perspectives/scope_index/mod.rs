@@ -288,7 +288,9 @@ pub fn parse_timestamp(ts: &str) -> (u64, bool) {
         return (0, false);
     }
     let ms = ms as u64;
-    let canonical = ms <= MAX_T_MS && utc.to_rfc3339_opts(SecondsFormat::Millis, true) == ts;
+    let canonical = utc.timestamp_subsec_nanos() < 1_000_000_000
+        && ms <= MAX_T_MS
+        && utc.to_rfc3339_opts(SecondsFormat::Millis, true) == ts;
     (ms.min(MAX_T_MS), canonical)
 }
 
@@ -587,7 +589,7 @@ impl ScopeIndex {
         self.state
             .read()
             .map(|s| s.rules.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poison|{log::error!("Scope index state poisoned; disabling indexed reads, retaining rules for upkeep");poison.into_inner().rules.clone()})
     }
 
     /// Whether `rule`'s class is indexed, under this same rule, and ready.
