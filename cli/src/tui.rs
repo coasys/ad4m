@@ -19,10 +19,7 @@ use ad4m_client::Ad4mClient;
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
-    },
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -466,7 +463,6 @@ fn poll_key() -> io::Result<Option<KeyEvent>> {
 enum SetupStep {
     Raw,
     Alternate,
-    Mouse,
     Cursor,
 }
 
@@ -476,13 +472,12 @@ enum SetupStep {
 struct ModeFlags {
     raw: bool,
     alternate: bool,
-    mouse: bool,
     cursor_hidden: bool,
 }
 
 impl ModeFlags {
     fn is_idle(&self) -> bool {
-        !self.raw && !self.alternate && !self.mouse && !self.cursor_hidden
+        !self.raw && !self.alternate && !self.cursor_hidden
     }
 
     fn restore(&mut self, ops: &mut dyn ModeOps) -> io::Result<()> {
@@ -506,12 +501,6 @@ impl ModeFlags {
                 Err(error) => note(Err(error)),
             }
         }
-        if self.mouse {
-            match ops.disable_mouse() {
-                Ok(()) => self.mouse = false,
-                Err(error) => note(Err(error)),
-            }
-        }
         if self.raw {
             match ops.disable_raw() {
                 Ok(()) => self.raw = false,
@@ -530,8 +519,6 @@ trait ModeOps {
     fn disable_raw(&mut self) -> io::Result<()>;
     fn enter_alternate(&mut self) -> io::Result<()>;
     fn leave_alternate(&mut self) -> io::Result<()>;
-    fn enable_mouse(&mut self) -> io::Result<()>;
-    fn disable_mouse(&mut self) -> io::Result<()>;
     fn hide_cursor(&mut self) -> io::Result<()>;
     fn show_cursor(&mut self) -> io::Result<()>;
 }
@@ -546,12 +533,6 @@ fn engage(flags: &mut ModeFlags, ops: &mut dyn ModeOps, step: SetupStep) -> io::
             ops.enter_alternate()?;
             flags.alternate = true;
         }
-        SetupStep::Mouse => {
-            // The enable write is several sequences. Record the mode first so
-            // a short write still gets a disable on the way out.
-            flags.mouse = true;
-            ops.enable_mouse()?;
-        }
         SetupStep::Cursor => {
             ops.hide_cursor()?;
             flags.cursor_hidden = true;
@@ -559,6 +540,11 @@ fn engage(flags: &mut ModeFlags, ops: &mut dyn ModeOps, step: SetupStep) -> io::
     }
     Ok(())
 }
+
+/// Modes turned on before the backend exists. The interface is keyboard-only,
+/// so this does not enable mouse capture: crossterm's enable reports every
+/// motion, and the input loop reads one event per slice.
+const SCREEN_STEPS: &[SetupStep] = &[SetupStep::Raw, SetupStep::Alternate];
 
 fn run_steps(flags: &mut ModeFlags, ops: &mut dyn ModeOps, steps: &[SetupStep]) -> io::Result<()> {
     for step in steps {
@@ -596,14 +582,6 @@ impl ModeOps for LiveOps<'_> {
 
     fn leave_alternate(&mut self) -> io::Result<()> {
         self.run(LeaveAlternateScreen)
-    }
-
-    fn enable_mouse(&mut self) -> io::Result<()> {
-        self.run(EnableMouseCapture)
-    }
-
-    fn disable_mouse(&mut self) -> io::Result<()> {
-        self.run(DisableMouseCapture)
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
@@ -646,11 +624,7 @@ impl TerminalSession {
         let opened = (|| {
             {
                 let mut ops = LiveOps { terminal };
-                run_steps(
-                    flags,
-                    &mut ops,
-                    &[SetupStep::Raw, SetupStep::Alternate, SetupStep::Mouse],
-                )?;
+                run_steps(flags, &mut ops, SCREEN_STEPS)?;
             }
             *terminal = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
             let mut ops = LiveOps { terminal };
@@ -1272,12 +1246,6 @@ mod tests {
         fn leave_alternate(&mut self) -> io::Result<()> {
             self.call("leave_alternate")
         }
-        fn enable_mouse(&mut self) -> io::Result<()> {
-            self.call("enable_mouse")
-        }
-        fn disable_mouse(&mut self) -> io::Result<()> {
-            self.call("disable_mouse")
-        }
         fn hide_cursor(&mut self) -> io::Result<()> {
             self.call("hide_cursor")
         }
@@ -1300,12 +1268,7 @@ mod tests {
         let error = run_steps(
             &mut flags,
             &mut ops,
-            &[
-                SetupStep::Raw,
-                SetupStep::Alternate,
-                SetupStep::Mouse,
-                SetupStep::Cursor,
-            ],
+            &[SetupStep::Raw, SetupStep::Alternate, SetupStep::Cursor],
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "enter_alternate");
@@ -1324,7 +1287,6 @@ mod tests {
         let mut flags = ModeFlags {
             raw: true,
             alternate: true,
-            mouse: true,
             cursor_hidden: true,
         };
         let mut ops = FakeOps {
@@ -1338,15 +1300,9 @@ mod tests {
         );
         assert!(!flags.raw);
         assert!(!flags.alternate);
-        assert!(!flags.mouse);
         assert_eq!(
             ops.calls,
-            vec![
-                "show_cursor",
-                "leave_alternate",
-                "disable_mouse",
-                "disable_raw",
-            ]
+            vec!["show_cursor", "leave_alternate", "disable_raw"]
         );
         ops.calls.clear();
         ops.fail = None;
@@ -1356,21 +1312,16 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_mouse_enable_is_still_disabled_on_restore() {
+    fn setup_does_not_capture_the_mouse() {
         let mut flags = ModeFlags::default();
         let mut ops = FakeOps {
-            fail: Some("enable_mouse"),
+            fail: None,
             calls: Vec::new(),
         };
-        let error = engage(&mut flags, &mut ops, SetupStep::Mouse).unwrap_err();
-        assert_eq!(error.to_string(), "enable_mouse");
-        assert!(
-            flags.mouse,
-            "cleanup must disable mouse reporting even when enable fails"
-        );
-        flags.restore(&mut ops).unwrap();
-        assert!(!flags.mouse);
-        assert!(flags.is_idle());
-        assert_eq!(ops.calls, vec!["enable_mouse", "disable_mouse"]);
+        run_steps(&mut flags, &mut ops, SCREEN_STEPS).unwrap();
+        assert_eq!(ops.calls, vec!["enable_raw", "enter_alternate"]);
+        assert!(flags.raw);
+        assert!(flags.alternate);
+        assert!(!flags.cursor_hidden);
     }
 }
