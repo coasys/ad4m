@@ -1721,6 +1721,7 @@ pub struct SparqlStore {
     write_log: Arc<Mutex<WriteLog>>,
     /// The last [`Self::link_counts`] and the write generation it was counted at. Its lock
     /// lets one count run at a time; the callers that wait for it take its result.
+    union_counts: Arc<tokio::sync::Mutex<Option<CountedLinks>>>,
     link_counts: Arc<tokio::sync::Mutex<Option<CountedLinks>>>,
     /// Test-only: every read query's text, in order, shared across clones, so a test can
     /// assert which store queries a pipeline ran (see [`SparqlStore::queries_run`]).
@@ -2600,6 +2601,7 @@ impl SparqlStore {
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
             write_log: Arc::new(Mutex::new(WriteLog::default())),
+            union_counts: Default::default(),
             link_counts: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(test)]
             query_log: Arc::new(Mutex::new(Vec::new())),
@@ -2628,7 +2630,7 @@ impl SparqlStore {
         view.overlay_owner = Some(owner.to_string());
         // Counts are scoped too: base and another owner's cache entries are
         // not valid for this union even when their generations happen to match.
-        view.link_counts = Arc::new(tokio::sync::Mutex::new(None));
+        view.link_counts = view.overlay.as_ref().unwrap().union_counts.clone();
         view
     }
 
@@ -3894,7 +3896,12 @@ impl SparqlStore {
         predicate: Option<&str>,
         limit: usize,
     ) -> Result<Option<Vec<(String, String)>>, Error> {
-        let _union_read = self.union_read_guard(&EvalStop::none())?;
+        // Trigger lookups conservatively fall back to a refresh on contention.
+        let _union_read = if let Some(overlay)=&self.overlay {
+            let Ok(base)=self.writer.try_lock() else { return Ok(None) };
+            let Ok(other)=overlay.writer.try_lock() else { return Ok(None) };
+            Some((base,other))
+        } else {None};
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let as_subject = NamedNodeRef::new_unchecked(node);
@@ -10035,7 +10042,9 @@ mod parse_literal_tests {
         let base = SparqlStore::new(None).unwrap();
         let overlay = Arc::new(SparqlStore::new_overlay(None).unwrap());
         let scoped = base.with_overlay(overlay, "did:test:alice");
+        assert!(Arc::ptr_eq(&scoped.link_counts,&base.with_overlay(scoped.overlay.clone().unwrap(),"did:test:alice").link_counts));
         let held = base.writer.lock().unwrap();
+        assert!(scoped.neighbours("test://n",None,10).unwrap().is_none());
         // A held base writer (e.g. a file import) must not trap a stopped read.
         assert!(scoped.union_read_guard(&EvalStop::cancelled()).is_err());
         drop(held);
