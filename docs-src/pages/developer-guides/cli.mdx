@@ -123,9 +123,11 @@ inputs leave the old state untouched — and a supplied
 `--network-bootstrap-seed` is staged at the wiped folder's
 `mainnet_seed.seed`, so `init` uses the captured bytes even when the
 seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
-state goes with the wipe — only the files it owns: the cached capability
-token and the saved Unyt host session and provision caches (an
-`AD4M_HOSTING_SESSION` override included) — once the wipe completes,
+state goes with the wipe — the tokens stored for the port recorded in that
+folder's `executor-port` (every loopback host), the legacy capability-token
+file, and the saved Unyt host session and provision caches (an
+`AD4M_HOSTING_SESSION` override included). A folder with no `executor-port`
+file does not clear a port's tokens. Cleanup runs once the wipe completes,
 whether or not the `init` after it succeeds. The next `run` starts from
 nothing, so `agent generate` makes a new DID — unless a shared wallet
 backend answers with the existing key, which keeps the DID.
