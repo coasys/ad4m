@@ -16,16 +16,13 @@ use ad4m_client::Ad4mClient;
 use anyhow::{anyhow, bail, Context, Result};
 
 /// The app name the capability request shows and the token store keys on.
-pub const APP_NAME: &str = "AD4M cli";
+pub const APP_NAME: &str = crate::startup::CLI_APP_NAME;
 const APP_DESC: &str = "Command line administration tool for AD4M";
 const APP_URL: &str = "org.perspect3vism.ad4m.cli";
 
 /// `AD4M_TOKEN_DIR` when set, otherwise the rust client's connect directory.
 pub fn token_dir() -> PathBuf {
-    match std::env::var_os("AD4M_TOKEN_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => ad4m_client::connect::default_token_dir(),
-    }
+    crate::startup::token_dir()
 }
 
 /// The token stored for `executor_url`, after the version rule runs.

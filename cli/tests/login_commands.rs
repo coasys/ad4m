@@ -520,6 +520,54 @@ async fn admin_login_stores_one_token_per_executor_and_commands_use_it() {
     main_commands(token_dir.path(), &second.url);
 }
 
+/// Fresh init must clear the old local per-URL login, without logging out
+/// a remote executor. Capture the old non-default port before the wipe.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
+    let _serial = SERIAL.lock().await;
+    let token_dir = tempfile::tempdir().unwrap();
+    let mut executor = Executor::start("cli-1779-admin-reset");
+    let login = run_cli(
+        token_dir.path(),
+        &[
+            "--admin-credential",
+            "cli-1779-admin-reset",
+            "login",
+            &executor.url,
+        ],
+    );
+    assert_ok(&login, "login before reset");
+    let store = ad4m_client::connect::TokenStore::new(token_dir.path());
+    store
+        .set_token("https://remote.example", APP_NAME, "remote-session")
+        .unwrap();
+    let data = executor._root.path().join("data");
+    std::fs::write(data.join("executor-port"), executor.port.to_string()).unwrap();
+    executor.child.kill().unwrap();
+    executor.child.wait().unwrap();
+    let session = executor._root.path().join("hosting-session.json");
+    let reset = Command::new(EXECUTOR)
+        .args(["init", "--reset", "--data-path"])
+        .arg(&data)
+        .env("AD4M_TOKEN_DIR", token_dir.path())
+        .env("AD4M_HOSTING_SESSION", session)
+        .output()
+        .unwrap();
+    assert!(
+        reset.status.success(),
+        "reset failed: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert_eq!(store.token(&executor.url, APP_NAME).unwrap(), None);
+    assert_eq!(
+        store
+            .token("https://remote.example", APP_NAME)
+            .unwrap()
+            .as_deref(),
+        Some("remote-session")
+    );
+}
+
 /// Capability handshake: the CLI prints `request_id`, the test approves it
 /// the way the launcher would, and the CLI stores the minted token.
 #[tokio::test(flavor = "multi_thread")]

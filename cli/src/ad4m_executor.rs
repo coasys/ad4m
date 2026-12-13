@@ -284,6 +284,11 @@ async fn main() -> Result<()> {
     } = args.domain
     {
         let with_operator = operator.is_some();
+        let reset_port = if reset {
+            startup::reset_executor_port(data_path.as_deref())?
+        } else {
+            12000
+        };
         let done = identity::init_with_operator(
             data_path,
             network_bootstrap_seed,
@@ -300,7 +305,7 @@ async fn main() -> Result<()> {
                 // The `ad4m` side of the wipe: the cached capability token and the saved
                 // Unyt host session name the agent that was just deleted — cleared
                 // even when the `init` after the wipe fails.
-                startup::clear_login_state(session, held)
+                startup::clear_login_state(reset_port, session, held)
             },
         );
         if let Err(e) = done {
