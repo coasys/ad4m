@@ -83,12 +83,14 @@ pub enum UnytFunctions {
 impl UnytFunctions {
     /// Check local prerequisites before trying to connect to the executor.
     pub fn preflight(&self) -> Result<()> {
+        // The commands that need a hosting session say so before auth and the
+        // executor connection, so a person without one gets login/signup guidance.
         if matches!(
             self,
             Self::Join {
                 provision_file: None,
                 ..
-            }
+            } | Self::RequestProof { .. }
         ) {
             load_session(&session_path())?;
         }
@@ -311,8 +313,13 @@ async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
         Some(code) => format!("{} ({code})", status.as_u16()),
         None => status.as_u16().to_string(),
     };
-    // A 404 means the index has no such route, whatever the body format.
-    let missing_route = if status.as_u16() == 404 {
+    // A 404 whose body is a router's generic "Not Found" means the index has no
+    // such route. A resource 404 (`{"error":"Host not found"}`) is not that.
+    let route_not_found = body
+        .get("error")
+        .and_then(Value::as_str)
+        .is_none_or(|e| e.trim().eq_ignore_ascii_case("not found"));
+    let missing_route = if status.as_u16() == 404 && route_not_found {
         format!(" — the hosting index has no {path}: is it an older version?")
     } else {
         String::new()
@@ -1072,6 +1079,46 @@ mod tests {
         assert!(
             err.contains("Not Found") && err.contains("/terms") && err.contains("older version"),
             "{err}"
+        );
+    }
+
+    /// A resource 404 (the account is gone) is not a missing route.
+    #[tokio::test]
+    async fn a_resource_404_is_not_called_a_missing_route() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"Host not found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host not found"), "{err}");
+        assert!(!err.contains("older version"), "{err}");
+    }
+
+    #[test]
+    fn request_proof_without_a_session_gives_guidance_in_preflight() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(SESSION_ENV, dir.path().join("missing.json"));
+        let err = UnytFunctions::RequestProof { out: None }
+            .preflight()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host-signup") && err.contains("login"),
+            "{err}"
+        );
+        assert!(
+            UnytFunctions::Status.preflight().is_ok(),
+            "status stays best-effort"
         );
     }
 
