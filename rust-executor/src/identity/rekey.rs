@@ -13,6 +13,7 @@
 //! | apps on the main agent | their grants are revoked: their tokens were signed with the old key |
 //! | apps of managed agents | with the local wallet (signing key `main`), revoked too: the old key signed their tokens |
 //! | perspective owners | each retired main DID is replaced by the new one (`update_perspective_with`); again at start-up |
+//! | perspective overlay stores | checkpointed to the new DID before its handle owner moves (`PerspectiveInstance::move_overlay_owner_locked`); again at start-up |
 //! | notification owners | from each retired main DID (`DbBackend::move_notification_owner`); again at start-up |
 //! | flow bookkeeping (`flow_replica_state`, `flow_fired_mark`) | from each retired main DID (`DbBackend::move_flow_rows`); again at start-up |
 //! | the claims the old key made (`identity.joinStatus`) | forgotten (`DbBackend::clear_joins`) |
@@ -26,7 +27,7 @@
 //! re-key repairs a place an earlier one failed to move.
 //!
 //! A process that stops after the key change but before the moves leaves those places on the
-//! retired key. So the three moves marked "again at start-up" ([`move_from_retired`]) run once
+//! retired key. So the moves marked "again at start-up" ([`move_from_retired`]) run once
 //! more when the main agent is unlocked (`agent.unlock`, or the passphrase file at start-up),
 //! after the perspectives are open: [`finish_moves_at_start`]. It revokes no grants (the old
 //! key's tokens no longer verify) and keeps the claims. It does nothing without a retired key,
@@ -131,35 +132,100 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
     super::custody::main_device_keys()
 }
 
-/// Moves the perspective owners, the notification owners and the flow bookkeeping of every DID
+/// Replace successfully moved retired owners, retaining every owner whose overlay move failed.
+/// If a destination overlay already exists, name its DID too so handle reconciliation cannot
+/// delete either side of an unresolved collision. An unowned perspective is the main agent's;
+/// a failure there must likewise become explicit before reconciliation runs.
+fn move_handle_owners(
+    handle: &mut crate::types::PerspectiveHandle,
+    retired: &[String],
+    new: &str,
+    failed: &std::collections::HashSet<String>,
+    protect_new_overlay: bool,
+) {
+    if handle.is_unowned() {
+        if failed.is_empty() {
+            return;
+        }
+        let mut owners = handle.owners.take().unwrap_or_default();
+        for owner in retired.iter().filter(|owner| failed.contains(*owner)) {
+            if !owners.contains(owner) {
+                owners.push(owner.clone());
+            }
+        }
+        // The unowned handle belonged to the main agent; keep it visible to the
+        // new main DID while the failed retired owners keep their retry record.
+        if !owners.iter().any(|owner| owner == new) {
+            owners.push(new.to_string());
+        }
+        handle.owners = Some(owners);
+        return;
+    }
+
+    if let Some(owners) = handle.owners.as_mut() {
+        let mut moved: Vec<String> = Vec::with_capacity(owners.len() + 1);
+        for owner in owners.drain(..) {
+            let owner = if retired.contains(&owner) && !failed.contains(&owner) {
+                new.to_string()
+            } else {
+                owner
+            };
+            if !moved.contains(&owner) {
+                moved.push(owner);
+            }
+        }
+        if protect_new_overlay && !moved.iter().any(|owner| owner == new) {
+            moved.push(new.to_string());
+        }
+        *owners = moved;
+    }
+}
+
+/// Moves perspective overlays and owners, notification owners and flow bookkeeping of every DID
 /// in `retired` to `new`. Returns the places that did not move; the others still move.
 async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     let mut failed: Vec<String> = Vec::new();
     for instance in crate::perspectives::all_perspectives() {
         let handle = instance.persisted.snapshot();
-        if !retired.iter().any(|did| handle.is_owned_by(did)) {
+        let moving: Vec<String> = retired
+            .iter()
+            .filter(|did| handle.is_owned_by(did) || instance.has_overlay(did))
+            .cloned()
+            .collect();
+        if moving.is_empty() {
             continue;
         }
-        let moved = crate::perspectives::update_perspective_with(&handle.uuid, |h| {
-            if let Some(owners) = h.owners.as_mut() {
-                let mut moved: Vec<String> = Vec::with_capacity(owners.len());
-                for owner in owners.drain(..) {
-                    let owner = if retired.contains(&owner) {
-                        new.to_string()
-                    } else {
-                        owner
-                    };
-                    if !moved.contains(&owner) {
-                        moved.push(owner);
-                    }
-                }
-                *owners = moved;
+
+        let mut failed_owners = std::collections::HashSet::new();
+        let revision = instance.lock_overlay_revision().await;
+        for old in moving {
+            if let Err(e) = instance.move_overlay_owner_locked(&old, new).await {
+                failed_owners.insert(old.clone());
+                failed.push(format!(
+                    "the overlay of {old} on perspective {}: {e}",
+                    handle.uuid
+                ));
             }
-        })
-        .await;
+        }
+
+        // Overlay stores move first. In particular, a failed move leaves the
+        // retired handle owner in place, so update reconciliation cannot delete
+        // the only still-registered copy of that owner's data.
+        if handle.is_unowned() && failed_owners.is_empty() {
+            continue;
+        }
+        let protect_new_overlay = !failed_owners.is_empty() && instance.has_overlay(new);
+        let moved =
+            crate::perspectives::update_perspective_with_revision_locked(&handle.uuid, |h| {
+                move_handle_owners(h, retired, new, &failed_owners, protect_new_overlay);
+            })
+            .await;
         if let Err(e) = moved {
             failed.push(format!("the owners of perspective {}: {e}", handle.uuid));
         }
+        // New-owner evaluation and delivery now see both the moved store and
+        // the new handle recipient list; neither can overtake the other.
+        drop(revision);
     }
 
     let db = db_backend();
@@ -235,6 +301,52 @@ mod tests {
 
         assert!(without_renames.is_empty(), "{without_renames:?}");
         assert_eq!(with_renames, vec!["did:key:not-retired-here".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_overlay_move_keeps_the_retired_handle_owner() {
+        let old = "did:key:old".to_string();
+        let new = "did:key:new".to_string();
+        let user = "did:key:user".to_string();
+        let retired = vec![old.clone()];
+        let failed = std::collections::HashSet::from([old.clone()]);
+
+        let mut owned = PerspectiveHandle::new_with_owner("owned".into(), old.clone());
+        owned.add_owner(&user);
+        move_handle_owners(&mut owned, &retired, &new, &failed, false);
+        assert_eq!(owned.owners, Some(vec![old.clone(), user]));
+
+        let mut collision = PerspectiveHandle::new_with_owner("collision".into(), old.clone());
+        move_handle_owners(&mut collision, &retired, &new, &failed, true);
+        assert_eq!(collision.owners, Some(vec![old.clone(), new.clone()]));
+
+        let mut unowned = PerspectiveHandle::new_from_name("unowned".into());
+        move_handle_owners(&mut unowned, &retired, &new, &failed, false);
+        assert_eq!(unowned.owners, Some(vec![old.clone(), new.clone()]));
+        assert!(unowned.is_owned_by(&old), "retry record kept");
+        assert!(unowned.is_owned_by(&new), "main agent keeps access");
+
+        let mut moved_unowned = PerspectiveHandle::new_from_name("moved".into());
+        move_handle_owners(
+            &mut moved_unowned,
+            &retired,
+            &new,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert!(
+            moved_unowned.is_unowned(),
+            "successful unowned moves stay unowned"
+        );
+
+        move_handle_owners(
+            &mut owned,
+            &retired,
+            &new,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert_eq!(owned.owners, Some(vec![new, "did:key:user".to_string()]));
     }
 
     /// After a re-key, every place of the table above holds the new DID (or let go of the

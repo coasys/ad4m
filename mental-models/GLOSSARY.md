@@ -224,6 +224,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Perspective diff sync** (`bootstrap-languages/p-diff-sync/`): The Holochain link language that syncs perspective diffs as a revision graph. Only its scribe makes merge commits. Short form: p-diff-sync. Example: "p-diff-sync syncs the neighbourhood over Holochain." [Perspective diff sync](languages/link-languages/perspective-diff-sync.md)
 
+**Perspective overlay** (`PerspectiveInstance::ensure_overlay`, `perspective_overlay`): A separate Oxigraph store of one owner's links attached to a base perspective. The owner's reads join base and that overlay, never another owner's. It is not a perspective instance or a named graph. Example: "Only Alice's live query sees Alice's overlay title beside the shared type link." [Perspective overlays](perspectives/overlays.md)
+
 **Perspective state** (`PerspectiveState`): The stage that a perspective has reached with its neighbourhood: `Private`, `NeighbourhoodCreationInitiated`, `NeighbourhoodJoinInitiated`, `LinkLanguageFailedToInstall`, `LinkLanguageInstalledButNotSynced` or `Synced`. It is not the link language sync status, which is one input to it. Example: "The perspective state is `Synced` after each good `sync()`." [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
 
 **Principal** (`Principal` in `agent/session.rs`, `anonymous_capabilities`): The kind of caller behind a session: operator, agent, custody service or anonymous. An anonymous caller can only request a capability and, in multi-user mode, sign up or log in. Example: "The principal of this session is an agent." [Sessions](agents/access/sessions.md)

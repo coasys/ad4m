@@ -56,6 +56,7 @@ pub mod sdna;
 pub mod shacl_parser;
 pub mod sparql_store;
 pub mod subject_classes_of;
+pub(crate) mod union_dataset;
 pub mod utils;
 pub(crate) mod write_log;
 use crate::types::{
@@ -83,7 +84,7 @@ lazy_static! {
 }
 
 #[cfg(test)]
-type RoutingCacheWriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+pub(crate) type RoutingCacheWriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -92,6 +93,9 @@ tokio::task_local! {
     /// change at exactly that point. Set per task, so only the task under test
     /// runs it.
     static BEFORE_ROUTING_CACHE_WRITE: RoutingCacheWriteHook;
+    /// Test seam: owner removal runs immediately after this point in the same
+    /// serialized handle update, so a competing remove/re-add order is provable.
+    pub(crate) static AFTER_OVERLAY_RECONCILE: RoutingCacheWriteHook;
 }
 
 /// Test seam: [`sweep_link_metadata`] fails for the perspectives named here,
@@ -451,7 +455,23 @@ pub fn get_perspective(uuid: &str) -> Option<PerspectiveInstance> {
 /// change that wrote back a whole copy overwrote a concurrent one (users joining
 /// one neighbourhood at once lost owners; a join wrote back over the state the
 /// link language's install had just set).
+///
+/// Takes the instance's overlay revision lock first, so a handle change (and the
+/// overlay reconciliation it runs) cannot interleave with a rekey's overlay move.
+/// Lock order: overlay revision lock, then handle writer, then `persist_lock`.
 pub async fn update_perspective_with(
+    uuid: &str,
+    change: impl FnOnce(&mut PerspectiveHandle),
+) -> Result<PerspectiveHandle, String> {
+    let instance =
+        get_perspective(uuid).ok_or_else(|| format!("Perspective with uuid {} not found", uuid))?;
+    let _revision = instance.lock_overlay_revision().await;
+    update_perspective_with_revision_locked(uuid, change).await
+}
+
+/// [`update_perspective_with`] for a caller that already holds the perspective's
+/// overlay revision lock (rekey, between its overlay move and the owner change).
+pub(crate) async fn update_perspective_with_revision_locked(
     uuid: &str,
     change: impl FnOnce(&mut PerspectiveHandle),
 ) -> Result<PerspectiveHandle, String> {
@@ -466,6 +486,7 @@ pub async fn update_perspective_with(
                     .as_ref()
                     .map(|nh| nh.data.link_language.clone())
             };
+            let previous = persisted.clone();
             let before = link_language(persisted);
             change(persisted);
             language_changed = link_language(persisted) != before;
@@ -482,9 +503,20 @@ pub async fn update_perspective_with(
                     persisted.clone(),
                 );
             }
-            Ok::<_, String>(persisted.clone())
+            // Reconcile before releasing the handle writer. A later update that
+            // re-adds an owner can then never be followed by this update's stale
+            // owner list deleting the re-added owner's live overlay.
+            let barrier = instance
+                .persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            instance.reconcile_overlay_owners(&previous, persisted);
+            #[cfg(test)]
+            let _ = AFTER_OVERLAY_RECONCILE.try_with(|hook| hook());
+            Ok::<_, String>((persisted.clone(), barrier))
         })
-        .await;
+        .await
+        .map(|(handle, _barrier)| handle);
     // Wake only after the new snapshot is visible, including on a DB error:
     // historically the in-memory change survives a failed DB write.
     if language_changed {
@@ -519,6 +551,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     // write after the delete, leaving rows for a perspective that is gone.
     if let Some(ref instance) = removed_instance {
         instance.teardown_background_tasks().await;
+        instance.remove_overlays().await;
     }
 
     if let Err(e) = crate::db_backend::db_backend().remove_perspective(uuid) {

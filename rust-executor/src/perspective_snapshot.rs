@@ -1,9 +1,9 @@
 //! Directory-level snapshots of the OxiGraph/RocksDB perspective store.
 //!
 //! Periodically archives `{data}/perspectives/` as a tar.gz and uploads it
-//! to the platform backend via HMAC-presigned URLs. On startup in shared
-//! mode, downloads and extracts the latest snapshot so OxiGraph opens with
-//! the restored data.
+//! to the platform backend via HMAC-presigned URLs. Overlay ownership manifests sit beside
+//! their checkpoints and rebuild the SQLite records on first open. On startup in shared
+//! mode, downloads and extracts the latest snapshot so OxiGraph opens with the restored data.
 //!
 //! The presign endpoint lives at `{platform_base}/internal/snapshots/presign`.
 //! Platform base URL derives from `wallet_backend_url` config.
@@ -63,6 +63,72 @@ fn internal_token(config: &Ad4mConfig) -> Result<String, AnyError> {
 }
 
 // ── Tar/Gz operations ──────────────────────────────────────────────────────────
+
+const OVERLAY_REGISTRY_FILE: &str = "registry.json";
+
+fn overlay_registry_path(perspectives_dir: &Path, uuid: &str) -> PathBuf {
+    perspectives_dir
+        .join(uuid)
+        .join("overlays")
+        .join(OVERLAY_REGISTRY_FILE)
+}
+
+/// Include the owners of one base's overlay checkpoints in its snapshot. The
+/// caller takes `owners` from the same registry snapshot as the stores.
+pub(crate) fn write_overlay_registry(
+    perspectives_dir: &Path,
+    uuid: &str,
+    owners: &[String],
+) -> Result<(), AnyError> {
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let path = overlay_registry_path(perspectives_dir, uuid);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec(owners)?;
+    std::fs::write(&path, json)
+        .map_err(|e| anyhow!("Failed to write overlay registry {:?}: {}", path, e))?;
+    Ok(())
+}
+
+/// Rebuild one base's SQLite overlay records before its stores first open after
+/// a platform restore. The manifest stays until every checkpoint is present and
+/// every store has opened, so an interrupted import is retryable.
+pub(crate) fn restore_overlay_records(perspectives_dir: &Path, uuid: &str) -> Result<(), AnyError> {
+    let path = overlay_registry_path(perspectives_dir, uuid);
+    if !path.exists() {
+        return Ok(());
+    }
+    let json = std::fs::read(&path)
+        .map_err(|e| anyhow!("Failed to read overlay registry {:?}: {}", path, e))?;
+    let owners: Vec<String> = serde_json::from_slice(&json)
+        .map_err(|e| anyhow!("Invalid overlay registry {:?}: {}", path, e))?;
+    for owner_did in owners {
+        crate::db_backend::db_backend().put_perspective_overlay(
+            &crate::db::PerspectiveOverlay {
+                perspective_uuid: uuid.to_string(),
+                owner_did,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Consume a restored registry only after its stores have all opened.
+pub(crate) fn consume_overlay_registry(
+    perspectives_dir: &Path,
+    uuid: &str,
+) -> Result<(), AnyError> {
+    let path = overlay_registry_path(perspectives_dir, uuid);
+    if !path.exists() {
+        return Ok(());
+    }
+    std::fs::remove_file(&path)
+        .map_err(|e| anyhow!("Failed to consume overlay registry {:?}: {}", path, e))?;
+    Ok(())
+}
 
 /// Create a tar.gz archive of the `perspectives/` directory.
 ///
@@ -212,8 +278,9 @@ fn download(url: &str) -> Result<Vec<u8>, AnyError> {
 
 // ── Public API ─────────────────────────────────────────────────────────────────
 
-/// Checkpoint each store into `staging/perspectives/{uuid}/sparql_store`, the
-/// layout `create_snapshot` archives and `restore_snapshot` restores. Returns
+/// Checkpoint each base store into `staging/perspectives/{uuid}/sparql_store`
+/// and each overlay into `staging/perspectives/{uuid}/overlays/{owner-hash}/sparql_store`,
+/// the layout `create_snapshot` archives and `restore_snapshot` restores. Returns
 /// the `staging/perspectives` directory.
 pub fn checkpoint_stores(
     stores: &[(String, std::sync::Arc<SparqlStore>)],
@@ -247,9 +314,9 @@ fn missing_stores(
 ///
 /// 1. Checkpoint every open SPARQL store into a staging directory next to
 ///    `perspectives/` (same filesystem, so the checkpoints hard-link).
-/// 2. Create tar.gz of the checkpoints, then remove the staging directory.
-/// 3. Presign a PUT URL from the platform backend.
-/// 4. Upload the archive.
+/// 2. Write each base's overlay owner registry beside those checkpoints.
+/// 3. Create tar.gz of the checkpoints, then remove the staging directory.
+/// 4. Presign a PUT URL from the platform backend and upload the archive.
 pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
     let did = crate::agent::did();
     let persp_dir = perspectives_dir(config)?;
@@ -259,10 +326,16 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         return Ok(());
     }
 
-    let stores: Vec<_> = crate::perspectives::all_perspectives()
-        .into_iter()
-        .map(|p| (p.uuid.clone(), p.sparql_store.clone()))
-        .collect();
+    let mut stores = Vec::new();
+    let mut registries = Vec::new();
+    for perspective in crate::perspectives::all_perspectives() {
+        stores.push((perspective.uuid.clone(), perspective.sparql_store.clone()));
+        let (overlay_stores, owners) = perspective.overlay_checkpoint_stores();
+        stores.extend(overlay_stores);
+        if !owners.is_empty() {
+            registries.push((perspective.uuid.clone(), owners));
+        }
+    }
     // Start-up opens each stored perspective in its own task. An archive taken
     // before all are open would replace the last full snapshot with a partial
     // one, so refuse until every stored perspective has its store.
@@ -282,7 +355,12 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .parent()
         .unwrap_or(&persp_dir)
         .join(format!(".snapshot-{}", uuid::Uuid::new_v4()));
-    let data = checkpoint_stores(&stores, &staging).and_then(|dir| create_snapshot(&dir));
+    let data = checkpoint_stores(&stores, &staging).and_then(|dir| {
+        for (uuid, owners) in &registries {
+            write_overlay_registry(&dir, uuid, owners)?;
+        }
+        create_snapshot(&dir)
+    });
     if let Err(e) = std::fs::remove_dir_all(&staging) {
         log::warn!("Failed to remove snapshot staging {:?}: {}", staging, e);
     }

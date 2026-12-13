@@ -29,6 +29,7 @@ mod endpoints;
 pub(crate) mod grants;
 mod identity;
 mod model_migration;
+mod overlays;
 mod rekey;
 mod tasks;
 mod unyt_settlements;
@@ -39,6 +40,7 @@ pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
+pub use overlays::PerspectiveOverlay;
 pub use unyt_settlements::UnytSettlement;
 
 #[derive(Serialize, Deserialize)]
@@ -448,6 +450,8 @@ impl Ad4mDb {
 
         // The tokens the executor issued: see agent::grants.
         Self::create_grants_table(&conn)?;
+        // Per-owner stores attached to perspectives: see db/overlays.rs.
+        Self::create_perspective_overlays_table(&conn)?;
         // The operator record and the identities local agents speak for: see identity::.
         Self::create_identity_tables(&conn)?;
 
@@ -1503,6 +1507,7 @@ impl Ad4mDb {
         )?;
 
         self.remove_flow_replica_rows(uuid)?;
+        self.remove_perspective_overlays(uuid)?;
 
         Ok(())
     }
@@ -2486,6 +2491,8 @@ impl Ad4mDb {
             serde_json::to_value(perspectives)?,
         );
 
+        // JSON excludes private overlay records and RocksDB contents; use a platform snapshot.
+
         // Export links
         let links: Vec<(LinkSchema, String, String)> = self.conn.prepare(
             "SELECT perspective, source, predicate, target, author, timestamp, signature, key, status FROM link"
@@ -3000,6 +3007,8 @@ impl Ad4mDb {
                 }
             }
         }
+
+        // Ignore legacy perspective_overlays: JSON carries no corresponding checkpoints.
 
         // Import links
         if let Some(links) = data.get("links") {
@@ -4690,6 +4699,11 @@ mod tests {
 
         db.add_perspective(&perspective1).unwrap();
         db.add_perspective(&perspective2).unwrap();
+        db.put_perspective_overlay(&crate::db::PerspectiveOverlay {
+            perspective_uuid: perspective1.uuid.clone(),
+            owner_did: "did:key:overlay-owner".to_string(),
+        })
+        .unwrap();
 
         // Add some links to the perspectives
         let link1 = construct_dummy_link_expression(LinkStatus::Shared);
@@ -4776,6 +4790,11 @@ mod tests {
         // Verify known link languages
         let languages = import_db.get_all_known_link_languages().unwrap();
         assert_eq!(languages, vec!["test-lang-1", "test-lang-2"]);
+
+        assert!(import_db
+            .get_perspective_overlays(&perspective1.uuid)
+            .unwrap()
+            .is_empty());
 
         // Verify notifications
         let notifications = import_db.get_notifications().unwrap();

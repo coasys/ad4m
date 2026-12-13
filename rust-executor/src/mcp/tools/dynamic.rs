@@ -7,7 +7,7 @@
 use super::side_effects::generated_verb_writes;
 use super::Ad4mMcpHandler;
 use crate::mcp::shacl::{self, ShaclProperty};
-use crate::perspectives::{all_perspectives, get_perspective};
+use crate::perspectives::all_perspectives;
 use crate::types::Link;
 use crate::types::{LinkQuery, LinkStatus};
 use rmcp::model::{CallToolResult, Content, Tool};
@@ -30,6 +30,7 @@ impl Ad4mMcpHandler {
             }
         };
         let mut tools = Vec::new();
+        let mut seen_writes = std::collections::HashSet::new();
         let mut seen_classes = std::collections::HashSet::new();
 
         for uuid in uuids {
@@ -37,9 +38,9 @@ impl Ad4mMcpHandler {
                 continue;
             }
 
-            let perspective = match get_perspective(&uuid) {
-                Some(p) => p,
-                None => continue,
+            let perspective = match self.get_readable_perspective(&uuid).await {
+                Ok(p) => p,
+                Err(_) => continue,
             };
 
             let classes = shacl::load_classes(&perspective).await;
@@ -54,18 +55,43 @@ impl Ad4mMcpHandler {
                 .into_iter()
                 .collect();
 
+            // Writes dispatch against the base, never the scoped view.
+            let mut writes = std::collections::HashMap::new();
+            if let Ok((base, _)) = self
+                .admitted_perspective(&uuid, super::perspective_query_capability)
+                .await
+            {
+                let keys = base.class_keys().unwrap_or_default();
+                for class in shacl::load_classes(&base).await {
+                    if keys.contains(&class.name)
+                        && !base.is_abstract_class(&class.name).unwrap_or(true)
+                    {
+                        writes.insert(class.name.clone(), class);
+                    }
+                }
+            }
+
             for class in &classes {
                 if !class_keys.contains(&class.name) {
                     continue;
                 }
-                if !seen_classes.insert(class.name_lower.clone()) {
-                    continue;
+                if seen_classes.insert(class.name_lower.clone()) {
+                    tools.extend(Self::class_tools(class, false));
                 }
-
-                // If the abstract-class index does not load, the writes are listed and
-                // refused when called.
-                let writable = !perspective.is_abstract_class(&class.name).unwrap_or(false);
-                tools.extend(Self::class_tools(class, writable));
+                if let Some(base) = writes.get(&class.name) {
+                    if base.shape_uri == class.shape_uri
+                        && !perspective.is_abstract_class(&class.name).unwrap_or(true)
+                        && seen_writes.insert(class.name_lower.clone())
+                    {
+                        tools.extend(Self::class_tools(base, true).into_iter().filter(|tool| {
+                            tool.name
+                                .strip_prefix(&format!("{}_", base.name_lower))
+                                .and_then(|rest| rest.split('_').next())
+                                .and_then(generated_verb_writes)
+                                == Some(true)
+                        }));
+                    }
+                }
             }
         }
 

@@ -179,6 +179,7 @@ async fn export_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             // perspectives: the rule `Guard::Owns` applies (a "db" export names none).
             let perspective =
                 super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            let perspective = perspective.scoped_view(ctx.user_did());
             let links = perspective
                 .get_links(&crate::types::LinkQuery {
                     source: None,

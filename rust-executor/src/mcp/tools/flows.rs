@@ -13,7 +13,6 @@ use crate::api::ws_handler::WsRpcError;
 use crate::perspectives::flow_context::{
     load_flow_instances, load_shacl_flows, FlowInstanceRecord,
 };
-use crate::perspectives::get_perspective;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::{parse_flow_to_links, SHACLFlow};
 use crate::perspectives::sparql_store::EvalStop;
@@ -522,11 +521,9 @@ impl Ad4mMcpHandler {
             return method_error(e);
         }
         // Removed after the guard: missing, as the guard would answer.
-        let Some(perspective) = get_perspective(&p.perspective_id) else {
-            return method_error(WsRpcError::not_found(format!(
-                "Perspective {} not found",
-                p.perspective_id
-            )));
+        let perspective = match self.get_readable_perspective(&p.perspective_id).await {
+            Ok(perspective) => perspective,
+            Err(error) => return error,
         };
         let (flow_uri, _) = match Self::resolve_flow(&perspective, &p.flow_name).await {
             Ok(resolved) => resolved,

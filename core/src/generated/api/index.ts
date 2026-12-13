@@ -205,6 +205,8 @@ export type { ShapeAction } from "./ShapeAction";
 export type { ShapeConformanceCondition } from "./ShapeConformanceCondition";
 export type { ShapeJson } from "./ShapeJson";
 export type { ShapeSummary } from "./ShapeSummary";
+// Per-owner overlay storage attached to a base perspective.
+export type { PerspectiveOverlayInfo } from "./PerspectiveOverlayInfo";
 // The validated instance write (perspective.mutate): its params, ops and result, and
 // the error data of a refused write (RpcError.data).
 export type { PerspectiveMutateParams } from "./PerspectiveMutateParams";

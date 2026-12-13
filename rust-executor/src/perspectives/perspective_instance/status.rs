@@ -248,7 +248,20 @@ impl PerspectiveInstance {
             ),
             None => None,
         };
-        let last_activity_at = self.metrics.last_activity_at().max(last_diff_at);
+        let mut last_activity_at = self.metrics.last_activity_at().max(last_diff_at);
+        if let Some(overlay) = &self.overlay_metrics {
+            last_activity_at = last_activity_at.max(overlay.last_activity_at());
+        }
+        let overlay_added = self
+            .overlay_metrics
+            .as_ref()
+            .map(|metrics| metrics.links_added.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let overlay_removed = self
+            .overlay_metrics
+            .as_ref()
+            .map(|metrics| metrics.links_removed.load(Ordering::Relaxed))
+            .unwrap_or(0);
         Ok(PerspectiveStatus {
             uuid: handle.uuid,
             state: handle.state,
@@ -264,8 +277,8 @@ impl PerspectiveInstance {
             store: StoreStatus {
                 links,
                 shared_links,
-                links_added: self.metrics.links_added.load(Ordering::Relaxed),
-                links_removed: self.metrics.links_removed.load(Ordering::Relaxed),
+                links_added: self.metrics.links_added.load(Ordering::Relaxed) + overlay_added,
+                links_removed: self.metrics.links_removed.load(Ordering::Relaxed) + overlay_removed,
             },
             language,
             shared_with: handle

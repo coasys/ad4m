@@ -158,6 +158,8 @@ anyhow = "1.0.95"
 thiserror = "2.0.12"
 # The SPARQL algebra oxigraph parses with (same version), for rewriting a query.
 spargebra = { version = "0.4.8", features = ["sparql-12"] }
+# QueryableDataset for union reads over base + one owner overlay (same version as oxigraph).
+spareval = { version = "=0.2.9", features = ["sparql-12"] }
 ts-rs = { version = "12.0.1", features = ["serde-compat", "no-serde-warnings", "serde-json-impl", "chrono-impl", "url-impl"] }
 tower-service = "0.3"
 

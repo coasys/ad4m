@@ -26,7 +26,7 @@ import type { PerspectiveStatus } from "../generated/api/PerspectiveStatus";
 import type { LanguageLog } from "../generated/api/LanguageLog";
 import type { LanguageLogLevel } from "../generated/api/LanguageLogLevel";
 import type {
-    MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
+    MutateOp, PerspectiveMutateResult, PerspectiveOverlayInfo, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
 import type { AddAutoProcessorConfig, InterpretationOverlayInfo, RawScope, RunInterpretationObserveOptions } from "./AutoProcessor";
 // FlowInstance.ts owns the flow-proposal result types so they sit next to the
@@ -360,6 +360,27 @@ export class PerspectiveClient {
             'perspective.removeLinks', { uuid, links: links.map(linkExpressionInputToWire), batchId }
         ))
         return removed.map(LinkExpression.fromWire)
+    }
+
+    /** Get or create this session agent's private overlay of `uuid`.
+     * The overlay is not another perspective and never enters link sync. */
+    async ensureOverlay(uuid: string): Promise<PerspectiveOverlayInfo> {
+        return this.#wrote(uuid, this.#apiClient.call('perspective.ensureOverlay', { uuid }))
+    }
+
+    /** Write directly into this session agent's overlay.
+     * `status` is preserved as link metadata only; nothing is sent to a link language. */
+    async overlayLinkMutations(
+        uuid: string,
+        mutations: LinkMutations,
+        status: LinkStatus = 'local',
+    ): Promise<LinkExpressionMutations> {
+        const diff = await this.#wrote(uuid, this.#apiClient.call(
+            'perspective.overlayLinkMutations', {
+                uuid, mutations: linkMutationsToWire(mutations), status,
+            }
+        ))
+        return LinkExpressionMutations.fromWire(diff)
     }
 
     async linkMutations(uuid: string, mutations: LinkMutations, status?: LinkStatus): Promise<LinkExpressionMutations> {

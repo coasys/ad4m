@@ -335,10 +335,12 @@ impl Drop for UnregisterOnDrop {
 pub(super) fn evaluation_key(
     query: &str,
     model: Option<&super::ModelSubscriptionParams>,
+    subscriber: Option<&str>,
 ) -> String {
+    let scope = format!("owner\0{subscriber:?}\0");
     match model {
-        Some(params) => format!("model\0{:?}\0{}", params.classes, params.query_json),
-        None => format!("sparql\0{query}"),
+        Some(params) => format!("{scope}model\0{:?}\0{}", params.classes, params.query_json),
+        None => format!("{scope}sparql\0{query}"),
     }
 }
 

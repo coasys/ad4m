@@ -307,6 +307,18 @@ pub(crate) async fn guarded_perspective(params: &Value) -> Result<PerspectiveIns
     get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(&params)?).await
 }
 
+/// The base perspective as the calling agent reads it: base links plus only
+/// that agent's overlay. Writes continue to use `guarded_perspective` or the
+/// explicit overlay-store API, never this read view.
+async fn scoped_perspective(
+    params: &Value,
+    ctx: &RequestContext,
+) -> Result<PerspectiveInstance, WsRpcError> {
+    Ok(guarded_perspective(params)
+        .await?
+        .scoped_view(ctx.user_did()))
+}
+
 async fn get_perspective_handler(
     params: Value,
     _ctx: Arc<RequestContext>,
@@ -320,7 +332,7 @@ async fn get_perspective_handler(
 /// under the read gate (a slot, the deadline, the cancel). Not a client query: reading it does
 /// not count as activity on the perspective.
 async fn get_status(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let gate = crate::perspectives::sparql_store::read_gate(&ctx).await;
     let status = perspective
         .status(&gate.stop())
@@ -347,7 +359,7 @@ async fn get_language_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Va
 }
 
 async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
         .get_links_shown_stopped(
@@ -376,7 +388,7 @@ async fn publish_snapshot(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
 }
 
 async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
 
     let query = LinkQuery {
         source: params.opt_str("source"),
@@ -543,6 +555,128 @@ async fn remove_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     Ok(serde_json::to_value(diff.removals)?)
 }
 
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PerspectiveOverlayInfo {
+    pub perspective_uuid: String,
+    pub owner_did: String,
+    pub has_overlay: bool,
+}
+
+/// Get or create the calling agent's overlay. An overlay is storage attached
+/// to this base uuid, never another perspective handle.
+async fn ensure_overlay_handler(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
+    let owner_did = crate::agent::did_for_context(&ctx.acts_as())
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    perspective
+        .ensure_overlay(&owner_did)
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    Ok(serde_json::to_value(PerspectiveOverlayInfo {
+        perspective_uuid: perspective.uuid.clone(),
+        owner_did,
+        has_overlay: true,
+    })?)
+}
+
+/// Signed link mutations directly into the caller's own overlay. Status is an
+/// annotation here: even `shared` never goes to a link language. Regular base
+/// writes and peer ingest stay on `perspective.linkMutations`.
+async fn overlay_link_mutations(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    check_credits(ctx.user_did())?;
+    let body: LinkMutationsRequest = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let perspective = guarded_perspective(&params).await?;
+    let agent_context = ctx.acts_as();
+    let owner_did = crate::agent::did_for_context(&agent_context)
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let status = parse_link_status(body.status.as_deref())?;
+    for link in &body.mutations.additions {
+        Link::from(link.clone())
+            .validate()
+            .map_err(|e| WsRpcError::bad_request(e.to_string()))?;
+    }
+
+    let overlay = perspective
+        .ensure_overlay(&owner_did)
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let anchor = crate::identity::anchor_for(&owner_did);
+    let additions = body
+        .mutations
+        .additions
+        .into_iter()
+        .map(|link| {
+            crate::agent::create_signed_expression_anchored(
+                Link::from(link).normalize(),
+                &agent_context,
+                anchor,
+            )
+            .map(LinkExpression::from)
+            .map(|mut link| {
+                link.status = Some(status.clone());
+                link
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let removals = body
+        .mutations
+        .removals
+        .into_iter()
+        .map(|input| {
+            let wanted = LinkExpression::from_input_without_proof(input);
+            overlay
+                .query_links(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    Some(&wanted.data.source),
+                    wanted.data.predicate.as_deref(),
+                    Some(&wanted.data.target),
+                    None,
+                    None,
+                    None,
+                )
+                // None is a wildcard for queries, not for mutations.
+                .map(|links| {
+                    links
+                        .into_iter()
+                        .find(|l| {
+                            l.data.predicate == wanted.data.predicate
+                                && l.author == wanted.author
+                                && l.timestamp == wanted.timestamp
+                        })
+                        .map(LinkExpression::from)
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| WsRpcError::internal(e.to_string()))?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+
+    let diff = perspective
+        .apply_overlay_diff(&owner_did, PerspectiveDiff::from(additions, removals), true)
+        .await
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let total = diff.additions.len() + diff.removals.len();
+    if total > 0 {
+        if let Err(error) = reserve_credits(ctx.user_did(), total as f64 * DEFAULT_LINK_WRITE) {
+            log::warn!("Credit deduction failed for overlay mutations: {error}");
+        }
+    }
+    Ok(serde_json::to_value(PerspectiveLinkDiff {
+        additions: diff.additions,
+        removals: diff.removals,
+        updates: vec![],
+    })?)
+}
+
 async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
 
@@ -637,7 +771,7 @@ async fn remove_link(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
 
 async fn query_prolog(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let query = params.require_str("query")?;
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let res = perspective
@@ -690,7 +824,7 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     let engine = params
         .opt_str("engine")
         .unwrap_or_else(|| "sparql".to_string());
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
 
     match engine.as_str() {
         "sparql" => {
@@ -727,10 +861,10 @@ async fn register_shapes(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(result)?)
 }
 
-async fn shapes(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn shapes(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: PerspectiveShapesParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let shapes = perspective
         .shapes(body.names)
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
@@ -790,7 +924,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED,
                 ));
             }
-            let perspective = guarded_perspective(&params).await?;
+            let perspective = scoped_perspective(&params, &ctx).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .model_subscribe_and_query(
@@ -809,7 +943,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
             if !is_sparql_query(&sparql) {
                 return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
             }
-            let perspective = guarded_perspective(&params).await?;
+            let perspective = scoped_perspective(&params, &ctx).await?;
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .subscribe_and_query(
@@ -939,7 +1073,7 @@ async fn get_subject_data(params: Value, ctx: Arc<RequestContext>) -> Result<Val
     let body: GetSubjectDataRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut perspective = guarded_perspective(&params).await?;
+    let mut perspective = scoped_perspective(&params, &ctx).await?;
     let agent_context = ctx.acts_as();
 
     let subject_class = crate::perspectives::perspective_instance::SubjectClassOption {
@@ -978,7 +1112,7 @@ async fn subject_classes_of_handler(
         })?,
     };
 
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots. Classification is
@@ -1007,7 +1141,7 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
         &query_json,
     );
 
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots.
@@ -1051,7 +1185,7 @@ async fn evaluate_getters_handler(
                 .collect()
         });
 
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
 
     // The same gate every query call gets. The eval runs on a blocking
     // thread under a clone of its stop, which the gate still owns: a
@@ -1739,7 +1873,7 @@ async fn reject_interpretation_handler(
 /// shape, or with a predicate that is not an IRI, is a 400.
 async fn interpretation_overlays_handler(
     params: Value,
-    _ctx: Arc<RequestContext>,
+    ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     use crate::perspectives::interpretation::overlay::list_overlays;
     use crate::perspectives::model_query::types::Scope;
@@ -1761,7 +1895,7 @@ async fn interpretation_overlays_handler(
             ))
         }
     }
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let overlays = list_overlays(&perspective, body.scope.as_ref())
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
@@ -1866,7 +2000,7 @@ async fn propose_flow_transition_handler(
 
 async fn verify_flow_receipt_handler(
     params: Value,
-    _ctx: Arc<RequestContext>,
+    ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     // The receipt travels as its stored JSON body. Anything that does not
     // parse as one is a bad request, not an "unverified receipt" — the
@@ -1878,7 +2012,7 @@ async fn verify_flow_receipt_handler(
             })?,
             None => return Err(WsRpcError::bad_request("`receipt` is required".to_string())),
         };
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let verdict =
         crate::perspectives::flow_instance::produced::verify_flow_receipt(&perspective, &receipt)
             .await
@@ -1904,11 +2038,11 @@ pub(crate) fn flow_valid_outputs_state(params: &Value) -> Result<Option<String>,
 
 async fn flow_valid_outputs_handler(
     params: Value,
-    _ctx: Arc<RequestContext>,
+    ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     let flow = params.require_str("flow")?;
     let state = flow_valid_outputs_state(&params)?;
-    let perspective = guarded_perspective(&params).await?;
+    let perspective = scoped_perspective(&params, &ctx).await?;
     let outputs = crate::perspectives::flow_instance::produced::flow_valid_outputs(
         &perspective,
         &flow,
@@ -2086,6 +2220,16 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<PerspectiveRemoveLinksParams, Vec<DecoratedLinkExpression>>(
         "perspective.removeLinks",
         remove_links_bulk,
+    )
+    .guard(update());
+    map.method::<PerspectiveUuidParams, PerspectiveOverlayInfo>(
+        "perspective.ensureOverlay",
+        ensure_overlay_handler,
+    )
+    .guard(update());
+    map.method::<PerspectiveLinkMutationsParams, PerspectiveLinkDiff>(
+        "perspective.overlayLinkMutations",
+        overlay_link_mutations,
     )
     .guard(update());
     map.method::<PerspectiveLinkMutationsParams, PerspectiveLinkDiff>(

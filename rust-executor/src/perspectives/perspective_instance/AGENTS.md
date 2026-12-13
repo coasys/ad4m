@@ -6,6 +6,7 @@ that module, files here can use the instance's private fields.
 
 | File | Role |
 |---|---|
+| `overlays.rs` | Independent per-owner `SparqlStore`s and their `perspective_overlay` records. The main agent's resolved DID may use an unowned perspective; other DIDs must be owners. Clones share the open-store map. Teardown refuses new stores, removal cleans records/files even when closed, and re-key installs an open RocksDB checkpoint at the new DID before moving the handle owner. Old/new collisions fail without overwriting either store, and a failed move retains the retired handle owner |
 | `subscriptions.rs` | Live query subscriptions: delta updates, resync state (`perspective.resyncSubscription`), disposal per subscription or per connection |
 | `runner.rs` | `run_model_query`: the one path of every model query (call, subscription's first run, re-check); identical in-flight runs share one store run on a `RECHECK_SLOTS` slot. See `../AGENTS.md` |
 | `status.rs` | `perspective.status` and `perspective.languageLog`: the in-memory records of the sync loop (`record_sync`), the commit path (`commit_to_language`, which every commit to the link language goes through) and the inbound path (`record_inbound_diff`); `status` reads them with the queue, the store (`SparqlStore::link_counts`, one scan per write) and the language (storage bytes kept for `STORAGE_SIZE_MAX_AGE`, under the read's stop). Tests in `status_tests.rs`; queue counts in `../perspective_instance_pending_diffs_tests.rs` |
