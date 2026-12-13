@@ -30,6 +30,7 @@ impl Ad4mMcpHandler {
             }
         };
         let mut tools = Vec::new();
+        let mut seen_writes = std::collections::HashSet::new();
         let mut seen_classes = std::collections::HashSet::new();
 
         for uuid in uuids {
@@ -74,14 +75,12 @@ impl Ad4mMcpHandler {
                 if !class_keys.contains(&class.name) {
                     continue;
                 }
-                if !seen_classes.insert(class.name_lower.clone()) {
-                    continue;
+                if seen_classes.insert(class.name_lower.clone()) {
+                    tools.extend(Self::class_tools(class, false));
                 }
-
-                tools.extend(Self::class_tools(class, false));
                 if let Some(base) = writes.get(&class.name) {
                     if base.shape_uri == class.shape_uri
-                        && !perspective.is_abstract_class(&class.name).unwrap_or(true)
+                        && !perspective.is_abstract_class(&class.name).unwrap_or(true) && seen_writes.insert(class.name_lower.clone())
                     {
                         tools.extend(Self::class_tools(base, true).into_iter().filter(|tool| {
                             tool.name
