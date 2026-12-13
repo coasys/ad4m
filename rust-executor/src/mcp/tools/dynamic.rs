@@ -56,7 +56,10 @@ impl Ad4mMcpHandler {
 
             // Writes dispatch against the base, never the scoped view.
             let mut writes = std::collections::HashMap::new();
-            if let Ok((base, _)) = self.get_writable_perspective(&uuid).await {
+            if let Ok((base, _)) = self
+                .admitted_perspective(&uuid, super::perspective_query_capability)
+                .await
+            {
                 let keys = base.class_keys().unwrap_or_default();
                 for class in shacl::load_classes(&base).await {
                     if keys.contains(&class.name)
