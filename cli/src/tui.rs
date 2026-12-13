@@ -620,6 +620,19 @@ impl TerminalSession {
     }
 
     fn setup(&mut self) -> io::Result<()> {
+        self.open_terminal(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    }
+
+    /// `stdout_is_terminal` is checked before any mode change. A redirected
+    /// `ad4m tui > out.txt` would otherwise enter raw mode on the controlling
+    /// terminal and write every frame into the file.
+    fn open_terminal(&mut self, stdout_is_terminal: bool) -> io::Result<()> {
+        if !stdout_is_terminal {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "ad4m tui needs a terminal; stdout is redirected",
+            ));
+        }
         let TerminalSession { terminal, flags } = self;
         let opened = (|| {
             {
@@ -1309,6 +1322,21 @@ mod tests {
         flags.restore(&mut ops).unwrap();
         assert!(flags.is_idle());
         assert_eq!(ops.calls, vec!["show_cursor"]);
+    }
+
+    #[test]
+    fn redirected_stdout_does_not_change_terminal_modes() {
+        let mut session = TerminalSession {
+            terminal: None,
+            flags: ModeFlags::default(),
+        };
+        let error = session.open_terminal(false).unwrap_err();
+        assert!(
+            error.to_string().contains("stdout is redirected"),
+            "{error}"
+        );
+        assert!(session.flags.is_idle());
+        assert!(session.terminal.is_none());
     }
 
     #[test]
