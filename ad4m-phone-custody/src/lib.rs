@@ -333,9 +333,12 @@ impl DeviceKeys {
     /// lists this phone) records the identity; a refusal or an offer that ended drops the pending
     /// claim.
     ///
-    /// An answer is applied only to the claim it is for: with no pending claim, or a pending
+    /// An answer is applied only to a claim on its offer: with no pending claim, or a pending
     /// claim on another offer (the one answered was cancelled and a new one prepared while the
-    /// request was in flight), it is `NoClaim` and the key file is not touched.
+    /// request was in flight), it is `NoClaim` and the key file is not touched. A new claim on
+    /// the same offer takes the old claim's late answers: both are this key's claim on that
+    /// offer, so the store's answer holds for either. Only a `404` sent before the new claim
+    /// arrived is stale, and it ends the new claim, so the person starts again.
     pub fn claim_answer(
         &self,
         offer_id: String,
@@ -363,7 +366,7 @@ impl DeviceKeys {
     /// Drops the pending claim: the person gave up on the join, or the store never answered.
     /// Nothing pending is not an error, and a joined identity is never touched. Answers still in
     /// flight for the dropped claim get `NoClaim` from [`DeviceKeys::claim_answer`], also once a
-    /// new claim is pending.
+    /// new claim on another offer is pending.
     pub fn cancel_claim(&self) -> Result<(), PhoneKeyError> {
         let mut guard = self.lock();
         let file = guard.as_mut().ok_or(PhoneKeyError::NoKeys)?;
