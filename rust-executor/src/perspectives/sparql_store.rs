@@ -2727,6 +2727,7 @@ impl SparqlStore {
                         }
                         Err(e) => {
                             log::error!("Scope index: build of {} failed: {e}", rule.class);
+                            if let Ok(mut builds)=index.builds.lock(){builds.failed(rule.clone());}
                             break;
                         }
                     }
