@@ -12,7 +12,10 @@ use super::types::{
     IncludeValue, ModelQueryInput, ModelShape, OrderDirection, ProjectionInput, Scope,
     ScopeDirection, ShapeProperty, ShapeResolver, WhereCondition, WhereOps,
 };
-use crate::perspectives::subject_classes_of::{membership_triples, single_valued};
+use crate::perspectives::sparql_store::target_to_storage_term;
+use crate::perspectives::subject_classes_of::{
+    membership_triples, required_triples, single_valued,
+};
 use crate::types::LinkStatus;
 use anyhow::Error;
 use serde::Deserialize;
@@ -55,7 +58,12 @@ pub fn read_shapes(
         found.push(shape);
     }
     Shapes::new(found.iter().map(|s| {
-        let mut read = read_shape(s, &by_name, abstracts);
+        let mut read = read_shape(
+            s,
+            &by_name,
+            abstracts,
+            resolver.has_type_rule(&s.target_class),
+        );
         read.model = Some(s.clone());
         Arc::new(read)
     }))
@@ -102,10 +110,13 @@ fn target_where(p: &ShapeProperty) -> Option<Arc<TargetWhere>> {
 }
 
 /// One class as the compiler reads it. `named` resolves the names that relations give to classes.
+/// `indexed` says that the type index holds the class's instances: when it does not (the index
+/// is out of date, or the class has no rule), membership is tested on the class's required links.
 pub fn read_shape(
     shape: &ModelShape,
     named: &HashMap<String, Arc<ModelShape>>,
     abstracts: Option<&AbstractIndex>,
+    indexed: bool,
 ) -> ReadShape {
     let singles = single_valued(shape);
     // A built-in's own rows are the nodes no stored class describes: the type index never holds
@@ -158,8 +169,25 @@ pub fn read_shape(
     }
     let member = if let Some(p) = own_rows.and_then(|m| m.properties.first()) {
         Membership::Link(p.predicate.clone())
-    } else if !triples.is_empty() {
+    } else if !triples.is_empty() && indexed {
         Membership::Type
+    } else if !triples.is_empty() {
+        log::debug!(
+            "No usable membership rule for {}; testing links directly",
+            shape.target_class
+        );
+        // A triple that cannot be written as an IRI makes the whole class unmatchable, rather
+        // than easier to match with the property left out.
+        match required_triples(shape) {
+            Some(t)
+                if t.iter().all(|(p, v)| {
+                    super::utils::emittable_iri(p) && v.as_deref().is_none_or(structural_value_ok)
+                }) =>
+            {
+                Membership::Structural(t)
+            }
+            _ => Membership::Never,
+        }
     } else {
         // A class the type index has no rule for: what the write path reads to say that an
         // instance of it is there.
@@ -199,6 +227,15 @@ pub fn read_shape(
         probe,
         fields,
         model: None,
+    }
+}
+
+/// Whether the value of a required triple can be written into a query: a value that is an IRI
+/// must be one a query can carry.
+fn structural_value_ok(value: &str) -> bool {
+    match target_to_storage_term(value) {
+        oxigraph::model::Term::NamedNode(n) => super::utils::emittable_iri(n.as_str()),
+        _ => true,
     }
 }
 

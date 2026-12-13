@@ -27,7 +27,9 @@ pub struct SHACLShape {
     /// The shape's own URI (`SHACLShape.nodeShapeUri` in the SDK). Defaults
     /// to `{namespace}{ClassName}Shape`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub node_shape_uri: Option<String>,
+    #[serde(deserialize_with = "prefixes::deserialize_term")]
     pub target_class: String,
     pub properties: Vec<PropertyShape>,
     /// Natural-language hint describing what this class represents, used to steer
@@ -88,6 +90,7 @@ pub struct ConformanceCondition {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS)]
 #[ts(export, rename = "PropertyShapeJson", optional_fields)]
 pub struct PropertyShape {
+    #[serde(deserialize_with = "prefixes::deserialize_term")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -110,6 +113,7 @@ pub struct PropertyShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordering: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub datatype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_count: Option<u32>,
@@ -126,6 +130,7 @@ pub struct PropertyShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolve_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub node_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<bool>,
@@ -152,6 +157,7 @@ pub struct PropertyShape {
     /// Target SHACL node shape URI (sh:class). When present, linked nodes
     /// must conform to this shape, enabling typed construction.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub class: Option<String>,
     /// Kind of relation this property describes. One of "hasMany", "hasOne",
     /// "belongsToOne", "belongsToMany".  Drives direction (forward/reverse)
@@ -181,6 +187,7 @@ pub struct PropertyShape {
     /// the property is interpreted as a `@Flag` — its presence + value mark
     /// the instance as belonging to the class.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub has_value: Option<String>,
     /// Transform expression (SHACL-AF Node Expression).
     /// Serialized as JSON and stored as a `literal:string:` link.

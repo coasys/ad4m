@@ -81,7 +81,7 @@ async fn import_waits_for_persist_lock() {
             .is_err(),
         "the import finished while persist_lock was held"
     );
-    assert!(!perspective.sparql_store.has_data());
+    assert_eq!(perspective.sparql_store.quad_count(), 0);
     drop(held);
     let stats = task.await.unwrap().expect("the import succeeds");
     assert_eq!(stats.imported, 1);
@@ -236,6 +236,10 @@ async fn an_imported_local_instance_is_classified_for_its_owner() {
         .await
         .unwrap();
 
+    perspective
+        .import_links_file(file.path(), Some(&owner))
+        .await
+        .expect("retry");
     let owners = perspective.sparql_store.view_for(&owner);
     assert!(types_of(&owners, ALL_GRAPH, "ad4m://task").contains(&"ns://Task".to_string()));
     assert!(types_of(&perspective.sparql_store, ALL_GRAPH, "ad4m://task").is_empty());

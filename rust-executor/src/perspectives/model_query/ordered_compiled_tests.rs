@@ -35,7 +35,7 @@ fn world(seed: u64, members: usize) -> World {
         CLASS,
     )
     .expect("the shape parses");
-    World::random_of(seed, members, shape)
+    World::random_of(seed, members, shape, None)
 }
 
 /// The read of `input` through the compiler, as a model query runs it.

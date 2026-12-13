@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-250 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 63, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 15.
+254 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 41, Owns 65, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 19.
 
 | Method | Guard |
 |---|---|
@@ -355,6 +355,7 @@ the guard checked:
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
@@ -377,6 +378,7 @@ the guard checked:
 | `perspective.runInterpretationWithHarness` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -417,12 +419,14 @@ the guard checked:
 | `runtime.setHostRates` | `Operator` |
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
-| `runtime.setUnytMembraneProof` | `Operator` |
+| `runtime.setUnytMembraneProof` | `Operator`, local only |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
-| `runtime.unytReinstallDna` | `Operator` |
-| `runtime.unytSendHot` | `Operator` |
+| `runtime.unytJoin` | `Operator`, local only |
+| `runtime.unytReinstallDna` | `Operator`, local only |
+| `runtime.unytSendHot` | `Operator`, local only |
+| `runtime.unytStatus` | `Operator` |
 | `runtime.unytVersionInfo` | `Cap(runtime.hosting:READ)` |
 | `runtime.unytWalletBalance` | `Operator` |
 | `runtime.unytWalletHistory` | `Operator` |
@@ -582,7 +586,8 @@ them against those two guards.
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
   `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
-  the calls still running are cancelled (401). A socket whose token opens no session is closed
+  calls still running are cancelled (401), except mutations that already attempted a language
+  interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client
   sends until the client's close, for up to `REPLY_GRACE`: a client writes as soon as the socket
   opens, and a connection dropped under those writes makes the client abort (1006) without

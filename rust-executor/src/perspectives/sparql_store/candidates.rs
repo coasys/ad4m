@@ -23,7 +23,7 @@
 //! alone.
 
 use super::type_index::TypeRules;
-use super::SparqlStore;
+use super::{EvalStop, SparqlStore};
 use crate::perspectives::scope_index::Scope;
 use anyhow::Error;
 use oxigraph::model::{GraphNameRef, NamedNode, Term};
@@ -150,6 +150,7 @@ impl<'a> Reader<'a> {
     /// `None` when the read cannot be exact.
     pub(crate) fn window(
         &self,
+        stop: &EvalStop,
         targets: &[Target],
         newest_first: bool,
         need: usize,
@@ -173,7 +174,7 @@ impl<'a> Reader<'a> {
                     item.as_ref()
                         .map_or(true, |(name, _)| !skip.contains(name.as_str()))
                 });
-            let Some((list, reached)) = with_ties(entries, need)? else {
+            let Some((list, reached)) = with_ties(stop, entries, need)? else {
                 return Ok(None);
             };
             if let Some(time) = reached {
@@ -371,6 +372,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Test seam: the next scan of a list cancels its query after 128 entries.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CANCEL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The entries a read of one list gives, and the time it stopped at when entries remain.
 type TiedRead = (Vec<(String, u64)>, Option<u64>);
 
@@ -378,11 +385,22 @@ type TiedRead = (Vec<(String, u64)>, Option<u64>);
 /// time the read stopped at when entries remain (`None` when `entries` ended). `None` when one
 /// instant holds more than [`MAX_TIE_READ`] entries past `need`.
 fn with_ties(
+    stop: &EvalStop,
     entries: impl Iterator<Item = Result<(String, u64), Error>>,
     need: usize,
 ) -> Result<Option<TiedRead>, Error> {
     let mut out: Vec<(String, u64)> = Vec::with_capacity(need.min(1024));
     for item in entries {
+        // A scan of a large list checks the stop every 128 entries.
+        if out.len().is_multiple_of(128) {
+            #[cfg(test)]
+            if out.len() == 128 && CANCEL_SCAN.with(|c| c.replace(false)) {
+                stop.cancel();
+            }
+            if let Some(err) = stop.stopped_err("query") {
+                return Err(err);
+            }
+        }
         let (name, time_ns) = item?;
         if out.len() >= need {
             let boundary = out.last().map(|(_, t)| *t);

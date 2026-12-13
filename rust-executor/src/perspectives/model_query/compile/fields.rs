@@ -177,9 +177,10 @@ impl Compiler<'_> {
         };
         for shape in &getters {
             let guard = if known {
-                match (&shape.member, classes.is_some_and(|c| c.len() > 1)) {
-                    (Membership::Type, true) => format!("{} ", typed(n, &shape.class_iri)),
-                    _ => String::new(),
+                if shape.member.tests_class() && classes.is_some_and(|c| c.len() > 1) {
+                    format!("{} ", self.class_test(n, &shape.class_iri))
+                } else {
+                    String::new()
                 }
             } else {
                 format!("{} ", self.member(shape, n)?)

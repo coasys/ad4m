@@ -8,7 +8,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 
 <details><summary>How it works</summary>
 
-`HandlerMap::dispatch`: method (404) → params fit the contract (400) → the guard's capability, for every guard but `Open` and `Operator` (403) → the guard's rule → for a `.local_only()` method, the operator on this machine only (403 `LOCAL_ONLY`) → the handler. A custody session meets its own method list instead ([Custody channel](../identity/person-identity/custody-channel.md)).
+`HandlerMap::dispatch`: method (404) → params fit the contract (400) → the guard's capability, for every guard but `Open` and `Operator` (403) → the guard's rule → for a `.local_only()` method, the operator on this machine only (403 `LOCAL_ONLY`) → the handler. For a custody session, its method list (`identity::custody::admit_call`, 403) takes the place of the guard and the local-only check ([Custody channel](../identity/person-identity/client-flows/custody-channel.md)).
 
 | Guard | Rule after the capability |
 |---|---|

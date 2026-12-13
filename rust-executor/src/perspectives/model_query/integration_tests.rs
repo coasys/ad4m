@@ -9987,3 +9987,152 @@ async fn a_short_page_sliced_per_anchor_keeps_the_stores_count() {
         "the page is short because of the slice, not because the scope ran out"
     );
 }
+
+#[test]
+fn literal_flags_agree_and_failed_shape_refresh_uses_new_structure() {
+    use super::test_helpers::{flag, shape};
+    use crate::perspectives::{
+        sparql_store::{type_index::TypeRules, EvalStop},
+        subject_classes_of::*,
+    };
+    let store = SparqlStore::new(None).unwrap();
+    let class = "ns://models/Item";
+    store
+        .add_link(&make_link(
+            class,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+            "1",
+        ))
+        .unwrap();
+    let uris = ["ns://a".to_string(), "ns://b".to_string()];
+    let pending_resolver = StaticShapeResolver::new();
+    pending_resolver.register(
+        "Item",
+        shape(class, vec![flag("flag", "ns://flag", "literal:string:a b")]),
+    );
+    let staged = subject_classes_of_with_pending(
+        &EvalStop::none(),
+        &store,
+        &pending_resolver,
+        &uris,
+        &[(
+            uris[0].clone(),
+            "ns://flag".into(),
+            "literal:string:a b".into(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(staged.get(&uris[0]), Some(&vec!["Item".to_string()]));
+    let values = ["literal:string:hello", "literal:number:42"];
+    for (uri, value) in uris.iter().zip(values) {
+        store
+            .add_link(&make_link(uri, "ns://flag", value, "2"))
+            .unwrap();
+    }
+    for (i, value) in values.iter().enumerate() {
+        let resolver = StaticShapeResolver::new();
+        resolver.register("Item", shape(class, vec![flag("flag", "ns://flag", value)]));
+        let expected =
+            subject_classes_of_with_pending(&EvalStop::none(), &store, &resolver, &uris, &[])
+                .unwrap();
+        assert_eq!(expected.get(&uris[i]), Some(&vec!["Item".to_string()]));
+        let stale = store.invalidate_types();
+        let generation = store.invalidate_types();
+        assert!(store
+            .publish_types(generation, Err(anyhow::anyhow!("shape read failed")))
+            .is_err());
+        store
+            .publish_types(stale, Ok(TypeRules::default()))
+            .unwrap();
+        assert!(store.types_dirty());
+        assert_eq!(
+            indexed_subject_classes_of(&store, &resolver, &uris),
+            expected
+        );
+        store
+            .publish_types(
+                generation,
+                Ok(TypeRules {
+                    classes: class_rules(&resolver, [class.to_string()]),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(!store.types_dirty());
+        assert_eq!(
+            indexed_subject_classes_of(&store, &resolver, &uris),
+            expected
+        );
+    }
+}
+
+/// A resolver whose type index holds no rule for any class, as while it is out of date.
+struct NoTypeRule(ModelShape);
+
+impl super::types::ShapeResolver for NoTypeRule {
+    fn has_type_rule(&self, _: &str) -> bool {
+        false
+    }
+    fn get_shape(&self, _: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error> {
+        Ok(std::sync::Arc::new(self.0.clone()))
+    }
+}
+
+/// The ids that the planner's read of `shape` returns on `store`, which has no type index.
+async fn ids_without_type_rule(store: &SparqlStore, shape: &ModelShape) -> Vec<String> {
+    let resolver = NoTypeRule(shape.clone());
+    let read = super::read::read_model(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        store,
+        &[std::sync::Arc::new(shape.clone())],
+        &ModelQueryInput::default(),
+        &resolver,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let mut ids: Vec<String> = read
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(String::from))
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn missing_rule_checks_flag_structurally() {
+    let store = SparqlStore::new(None).unwrap();
+    store
+        .add_link(&make_link("ns://a", "ns://flag", "literal:number:42", "1"))
+        .unwrap();
+    store
+        .add_link(&make_link("ns://b", "ns://flag", "literal:number:7", "1"))
+        .unwrap();
+    let item = super::test_helpers::shape(
+        "ns://Item",
+        vec![super::test_helpers::flag(
+            "flag",
+            "ns://flag",
+            "literal:number:42",
+        )],
+    );
+    assert_eq!(ids_without_type_rule(&store, &item).await, vec!["ns://a"]);
+}
+
+#[tokio::test]
+async fn a_class_the_query_cannot_write_matches_nothing_without_a_type_rule() {
+    let store = SparqlStore::new(None).unwrap();
+    store
+        .add_link(&make_link("ns://a", "ns://flag", "literal:number:42", "1"))
+        .unwrap();
+    // A flag with an empty value cannot be tested by a link: the class matches nothing, rather
+    // than anything with the flag's link.
+    let unwritable = super::test_helpers::shape(
+        "ns://Item",
+        vec![super::test_helpers::flag("flag", "ns://flag", "")],
+    );
+    assert!(ids_without_type_rule(&store, &unwritable).await.is_empty());
+}
