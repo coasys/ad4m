@@ -821,7 +821,7 @@ pub struct PerspectiveInstance {
     changed_private: Arc<Mutex<HashMap<String, ChangedPredicates>>>,
     /// Where the next re-check of `cantCheck` links continues (the reifier of the last link
     /// of the previous page); `None` starts from the first.
-    recheck_cursor: Arc<Mutex<HashMap<Option<String>,Option<String>>>>,
+    recheck_cursor: Arc<Mutex<HashMap<Option<String>, Option<String>>>>,
     commit_debounce_timer: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     immediate_commits_remaining: Arc<Mutex<usize>>,
     /// Held by `commit` from its pending-queue check until the diff is sent or
@@ -4617,17 +4617,25 @@ impl PerspectiveInstance {
         scope: &super::Recheck,
         page: usize,
     ) -> Result<usize, AnyError> {
-let mut total=self.viewed_as(None).recheck_store(scope,page,None).await?;
-for did in self.sparql_store.private_agents(){
-if let Some(store)=self.sparql_store.view_private_of(&did){
-let mut view=self.clone();
-view.sparql_store=Arc::new(store);
-total+=view.recheck_store(scope,page,Some(&did)).await?;
-}
-}
-Ok(total)
-}
-async fn recheck_store(&self,scope:&super::Recheck,page:usize,owner:Option<&str>)->Result<usize,AnyError>{
+        let mut total = self
+            .viewed_as(None)
+            .recheck_store(scope, page, None)
+            .await?;
+        for did in self.sparql_store.private_agents() {
+            if let Some(store) = self.sparql_store.view_private_of(&did) {
+                let mut view = self.clone();
+                view.sparql_store = Arc::new(store);
+                total += view.recheck_store(scope, page, Some(&did)).await?;
+            }
+        }
+        Ok(total)
+    }
+    async fn recheck_store(
+        &self,
+        scope: &super::Recheck,
+        page: usize,
+        owner: Option<&str>,
+    ) -> Result<usize, AnyError> {
         let mut changed = 0;
         // A stored person's log the cache could not read back: the sweep goes on (each link
         // keeps a `valid` it cannot re-judge), but answers `Err` at the end so it runs again.
@@ -4657,14 +4665,15 @@ async fn recheck_store(&self,scope:&super::Recheck,page:usize,owner:Option<&str>
                     }
                     let rewrites = self.rejudge(stored).await?;
                     changed += rewrites.len();
-                    self.publish_rewrites(rewrites,owner).await;
+                    self.publish_rewrites(rewrites, owner).await;
                     if !full {
                         break;
                     }
                 }
             }
             super::Recheck::CantCheck => {
-                let mut cursors=self.recheck_cursor.lock().await; let cursor=cursors.entry(owner.map(str::to_owned)).or_default();
+                let mut cursors = self.recheck_cursor.lock().await;
+                let cursor = cursors.entry(owner.map(str::to_owned)).or_default();
                 let stored = self.sparql_store.links_with_verdict(
                     &LinkVerdict::CantCheck,
                     cursor.as_deref(),
@@ -4682,7 +4691,7 @@ async fn recheck_store(&self,scope:&super::Recheck,page:usize,owner:Option<&str>
                 }
                 let rewrites = self.rejudge(stored).await?;
                 changed += rewrites.len();
-                self.publish_rewrites(rewrites,owner).await;
+                self.publish_rewrites(rewrites, owner).await;
             }
         }
         match unreadable {
@@ -4699,7 +4708,8 @@ async fn recheck_store(&self,scope:&super::Recheck,page:usize,owner:Option<&str>
     /// the flow vocabulary a consensus pass (a vote that now counts can complete a quorum).
     async fn publish_rewrites(
         &self,
-        rewrites: Vec<(DecoratedLinkExpression, DecoratedLinkExpression)>, owner:Option<&str>,
+        rewrites: Vec<(DecoratedLinkExpression, DecoratedLinkExpression)>,
+        owner: Option<&str>,
     ) {
         if rewrites.is_empty() {
             return;
@@ -4712,16 +4722,19 @@ async fn recheck_store(&self,scope:&super::Recheck,page:usize,owner:Option<&str>
             self.clear_shape_cache();
         }
         let diff = rewrite_diff(&rewrites);
-let handle=self.persisted.snapshot();
-let recipients=if let Some(did)=owner{
-self.viewed_as(Some(did)).record_changed_predicates(&diff).await;
-self.trigger_subscription_check.store(true,std::sync::atomic::Ordering::Relaxed);
-vec![did.to_string()]
-}else{
-self.update_prolog_engines(diff.clone()).await;
-self.schedule_flow_consensus_pass(&diff);
-super::event_recipients(&handle)
-};
+        let handle = self.persisted.snapshot();
+        let recipients = if let Some(did) = owner {
+            self.viewed_as(Some(did))
+                .record_changed_predicates(&diff)
+                .await;
+            self.trigger_subscription_check
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            vec![did.to_string()]
+        } else {
+            self.update_prolog_engines(diff.clone()).await;
+            self.schedule_flow_consensus_pass(&diff);
+            super::event_recipients(&handle)
+        };
         for (old_link, new_link) in rewrites {
             super::publish_to_owners(
                 Topic::LinkUpdated,
@@ -9182,8 +9195,13 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-let mut local=link.clone();local.status=Some(LinkStatus::Local);
-perspective.sparql_store.view_for("alice").add_link(&local).unwrap();
+        let mut local = link.clone();
+        local.status = Some(LinkStatus::Local);
+        perspective
+            .sparql_store
+            .view_for("alice")
+            .add_link(&local)
+            .unwrap();
         perspective.sparql_store.add_link(&link).unwrap();
         let stored = perspective
             .sparql_store
@@ -9233,7 +9251,16 @@ perspective.sparql_store.view_for("alice").add_link(&local).unwrap();
                 .unwrap(),
             2
         );
-assert_eq!(perspective.sparql_store.view_private_of("alice").unwrap().get_all_links(&EvalStop::none()).unwrap()[0].verdict,Some(LinkVerdict::Invalid(InvalidReason::Revoked)));
+        assert_eq!(
+            perspective
+                .sparql_store
+                .view_private_of("alice")
+                .unwrap()
+                .get_all_links(&EvalStop::none())
+                .unwrap()[0]
+                .verdict,
+            Some(LinkVerdict::Invalid(InvalidReason::Revoked))
+        );
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())

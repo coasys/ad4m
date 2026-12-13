@@ -236,7 +236,10 @@ async fn an_imported_local_instance_is_classified_for_its_owner() {
         .await
         .unwrap();
 
-    perspective.import_links_file(file.path(), Some(&owner)).await.expect("retry");
+    perspective
+        .import_links_file(file.path(), Some(&owner))
+        .await
+        .expect("retry");
     let owners = perspective.sparql_store.view_for(&owner);
     assert!(types_of(&owners, ALL_GRAPH, "ad4m://task").contains(&"ns://Task".to_string()));
     assert!(types_of(&perspective.sparql_store, ALL_GRAPH, "ad4m://task").is_empty());

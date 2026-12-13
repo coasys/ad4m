@@ -135,7 +135,8 @@ pub(crate) fn get_app_data_path() -> Option<String> {
 pub struct SerializedPerspective {
     #[serde(flatten)]
     pub handle: PerspectiveHandle,
-    #[serde(default)] pub private_links:std::collections::BTreeMap<String,Vec<LinkExpression>>,
+    #[serde(default)]
+    pub private_links: std::collections::BTreeMap<String, Vec<LinkExpression>>,
     pub links: Vec<LinkExpression>,
 }
 
@@ -798,28 +799,44 @@ pub async fn export_perspective(uuid: &str) -> Result<SerializedPerspective, Str
     let handle = perspective.persisted.snapshot();
 
     // Read each physical partition independently, even for identical reifiers.
-let read=|store:&sparql_store::SparqlStore| ->Result<Vec<LinkExpression>,String>{
-Ok(store.with_unadmitted().get_all_links(&crate::perspectives::sparql_store::EvalStop::none()).map_err(|e|e.to_string())?.into_iter().map(Into::into).collect())
-};
-let links=read(&perspective.sparql_store.shared_only())?;
-let mut private_links=std::collections::BTreeMap::new();
-for did in perspective.sparql_store.private_agents(){
-let private=perspective.sparql_store.view_private_of(&did).ok_or("Private store unavailable for export")?;
-private_links.insert(did,read(&private)?);
-}
+    let read = |store: &sparql_store::SparqlStore| -> Result<Vec<LinkExpression>, String> {
+        Ok(store
+            .with_unadmitted()
+            .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    };
+    let links = read(&perspective.sparql_store.shared_only())?;
+    let mut private_links = std::collections::BTreeMap::new();
+    for did in perspective.sparql_store.private_agents() {
+        let private = perspective
+            .sparql_store
+            .view_private_of(&did)
+            .ok_or("Private store unavailable for export")?;
+        private_links.insert(did, read(&private)?);
+    }
     Ok(SerializedPerspective {
         handle: handle.clone(),
-        links, private_links,
+        links,
+        private_links,
     })
 }
 
 pub async fn import_perspective(
     instance: SerializedPerspective,
 ) -> Result<PerspectiveHandle, String> {
-    if instance.links.iter().any(|l|l.status!=Some(LinkStatus::Shared)) ||
-instance.private_links.iter().any(|(did,links)|did.trim().is_empty()||links.iter().any(|l|l.status!=Some(LinkStatus::Local))){
-return Err("Local links require an explicit owner partition and matching status".into())
-}
+    if instance
+        .links
+        .iter()
+        .any(|l| l.status != Some(LinkStatus::Shared))
+        || instance.private_links.iter().any(|(did, links)| {
+            did.trim().is_empty() || links.iter().any(|l| l.status != Some(LinkStatus::Local))
+        })
+    {
+        return Err("Local links require an explicit owner partition and matching status".into());
+    }
     // First check if perspective exists
     let existing = get_perspective(&instance.handle.uuid);
 
@@ -834,12 +851,28 @@ return Err("Local links require an explicit owner partition and matching status"
     let perspective = get_perspective(&instance.handle.uuid)
         .ok_or_else(|| "Perspective not found after creation".to_string())?;
 
-for (owner,mut additions) in std::iter::once((None,instance.links)).chain(instance.private_links.into_iter().map(|(did,v)|(Some(did),v))){
-additions.retain(|l|!sparql_store::is_link_metadata(l.data.predicate.as_deref().unwrap_or("")));
-if !additions.is_empty(){
-perspective.viewed_as(owner.as_deref()).persist_link_diff(&crate::types::PerspectiveDiff{additions,removals:vec![]},false).await.map_err(|e|e.to_string())?;
-}
-}
+    for (owner, mut additions) in std::iter::once((None, instance.links)).chain(
+        instance
+            .private_links
+            .into_iter()
+            .map(|(did, v)| (Some(did), v)),
+    ) {
+        additions
+            .retain(|l| !sparql_store::is_link_metadata(l.data.predicate.as_deref().unwrap_or("")));
+        if !additions.is_empty() {
+            perspective
+                .viewed_as(owner.as_deref())
+                .persist_link_diff(
+                    &crate::types::PerspectiveDiff {
+                        additions,
+                        removals: vec![],
+                    },
+                    false,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(instance.handle)
 }
 
@@ -979,9 +1012,18 @@ mod tests {
         println!("exported: {:?}", exported);
         // Verify exported data
         assert_eq!(exported.handle.uuid, handle.uuid);
-assert!(exported.links.is_empty());
-assert_eq!(exported.private_links.values().next().unwrap()[0].author,test_link.author);
-assert!(import_perspective(SerializedPerspective{handle:handle.clone(),links:vec![test_link.clone()],private_links:Default::default()}).await.is_err());
+        assert!(exported.links.is_empty());
+        assert_eq!(
+            exported.private_links.values().next().unwrap()[0].author,
+            test_link.author
+        );
+        assert!(import_perspective(SerializedPerspective {
+            handle: handle.clone(),
+            links: vec![test_link.clone()],
+            private_links: Default::default()
+        })
+        .await
+        .is_err());
         // Remove original perspective
         remove_perspective(&handle.uuid).await;
         assert!(get_perspective(&handle.uuid).is_none());
@@ -1043,7 +1085,12 @@ assert!(import_perspective(SerializedPerspective{handle:handle.clone(),links:vec
 
         import_perspective(SerializedPerspective {
             handle: handle.clone(),
-            links:vec![],private_links: [(crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap(),vec![link("test://predicate"), link(metadata)])].into(),
+            links: vec![],
+            private_links: [(
+                crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap(),
+                vec![link("test://predicate"), link(metadata)],
+            )]
+            .into(),
         })
         .await
         .expect("the metadata link is skipped, not a failure");

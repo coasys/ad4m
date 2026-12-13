@@ -2503,13 +2503,12 @@ fn build_segment_quads(
                     link.author
                 ));
             } else if match &private {
-                    Some(private) => holds_reifier(&private.store, &link)?,
-                    None => false,
-                }
-            {
+                Some(private) => holds_reifier(&private.store, &link)?,
+                None => false,
+            } {
                 // A retry after a private commit may already hold this owner’s copy.
                 ImportKind::Skipped
-            } else if owner.is_none() && holds_reifier(&store.store,&link)? {
+            } else if owner.is_none() && holds_reifier(&store.store, &link)? {
                 // The reifier already stands in the store: the import
                 // adds links, it does not re-assert stored ones.
                 return Err(import_refused!(
@@ -2700,7 +2699,10 @@ impl SparqlStore {
         let this = Self::open(data_path, None)?;
         // The private stores a restart finds beside the shared one.
         for (did, dir) in this.private.on_disk() {
-            match Self::open(Some(&dir.to_string_lossy()), Some(this.as_peer())){Ok(store)=>this.private.insert(&did,store),Err(e)=>log::error!("Skipping private store {:?}: {}",dir,e)}
+            match Self::open(Some(&dir.to_string_lossy()), Some(this.as_peer())) {
+                Ok(store) => this.private.insert(&did, store),
+                Err(e) => log::error!("Skipping private store {:?}: {}", dir, e),
+            }
         }
         Ok(this)
     }
@@ -3816,8 +3818,11 @@ impl SparqlStore {
             }
         }
         // Independent transactions cannot roll back a cross-store replacement.
-        if private_parts.len()+usize::from(!shared_removals.is_empty()||!shared_additions.is_empty())>1{
-        return Err(anyhow!("Mixed Shared/Local or multiple-owner batch refused before writing; submit separate batches"));
+        if private_parts.len()
+            + usize::from(!shared_removals.is_empty() || !shared_additions.is_empty())
+            > 1
+        {
+            return Err(anyhow!("Mixed Shared/Local or multiple-owner batch refused before writing; submit separate batches"));
         }
         let mut counts = (0, 0);
         for (owner, (removed, added)) in &private_parts {
@@ -5644,15 +5649,16 @@ mod tests {
     }
 
     #[test]
-    fn mixed_batch_is_refused_before_writing(){
-    let s=SparqlStore::new(None).unwrap().view_for("alice");
-    let signer=TestSigner::generate();
-    let mut local=make_link(&signer,"ns://s","ns://p","ns://o");
-    local.status=Some(LinkStatus::Local);
-    let mut shared=local.clone(); shared.status=Some(LinkStatus::Shared);
-    assert!(s.apply_diff(&[],&[local,shared.clone()],true).is_err());
-    assert!(s.private_agents().is_empty());
-    assert!(!holds_reifier(&s.store,&shared).unwrap());
+    fn mixed_batch_is_refused_before_writing() {
+        let s = SparqlStore::new(None).unwrap().view_for("alice");
+        let signer = TestSigner::generate();
+        let mut local = make_link(&signer, "ns://s", "ns://p", "ns://o");
+        local.status = Some(LinkStatus::Local);
+        let mut shared = local.clone();
+        shared.status = Some(LinkStatus::Shared);
+        assert!(s.apply_diff(&[], &[local, shared.clone()], true).is_err());
+        assert!(s.private_agents().is_empty());
+        assert!(!holds_reifier(&s.store, &shared).unwrap());
     }
     fn make_link(
         signer: &TestSigner,
