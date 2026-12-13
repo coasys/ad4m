@@ -20,6 +20,9 @@ use crate::{invalid, Membership, PhoneKeyError};
 pub struct PreparedClaim {
     /// The identity the offer is for, `did:scid:coasys:1:…`.
     pub did: String,
+    /// The offer's id. Pass it to [`crate::DeviceKeys::claim_answer`] with every answer, so an
+    /// answer for a claim since cancelled is not applied to the claim that replaced it.
+    pub offer_id: String,
     /// The store the offer is at, as the link names it.
     pub store: String,
     /// POST `body` here.
@@ -91,6 +94,7 @@ pub fn prepare(
     let code = match_code(&offer.scid, &offer.offer_id, &key, None);
     let prepared = PreparedClaim {
         did: ad4m_identity_core::did_of(&offer.scid),
+        offer_id: offer.offer_id.clone(),
         store: store.clone(),
         claim_url: format!("{base}/claim"),
         body: serde_json::to_string(&claim).expect("a claim serialises"),

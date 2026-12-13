@@ -352,6 +352,16 @@ pub struct ImportSigners {
     /// signers than the map's bound must not drop the logs of its earlier batches.
     _hold: PendingHold,
 }
+#[cfg(test)]
+impl ImportSigners {
+    pub(crate) fn unlisted(key: String) -> Self {
+        Self {
+            no_log: HashSet::from([key]),
+            read_since: Some(0),
+            ..Default::default()
+        }
+    }
+}
 
 /// [`check_signed_with_provenance`] for the bulk import. A listed signer is admitted on a head
 /// confirmed for this import (within [`ADMIT_FRESHNESS`] of the start of `signers`' reading),

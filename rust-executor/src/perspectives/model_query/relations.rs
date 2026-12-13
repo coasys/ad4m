@@ -390,9 +390,14 @@ async fn hydrate_polymorphic(
     // `reject_pagination_on_polymorphic`. Nothing to check here.
     // By class IRI: two classes may share a name, and each target hydrates
     // through the class it conforms to.
-    let classes = crate::perspectives::subject_classes_of::subject_class_iris_of(
-        stop, store, resolver, target_ids,
-    )?;
+    let graph = if sub_query.link_status == Some(crate::types::LinkStatus::Shared) {
+        crate::perspectives::sparql_store::type_index::SHARED_GRAPH
+    } else {
+        crate::perspectives::sparql_store::type_index::ALL_GRAPH
+    };
+    let classes = crate::perspectives::subject_classes_of::indexed_class_iris_of(
+        store, graph, resolver, target_ids,
+    );
 
     // Group by class, keeping the ids of each group in the order they arrived so
     // a group's own results stay stable.
@@ -402,12 +407,10 @@ async fn hydrate_polymorphic(
     // whichever the caller asked for, falling back to the most specific.
     // The rest are not lost: they ride back on the instance below.
     //
-    // `subject_class_iris_of` reads every link, where the group query reads only
-    // the links `linkStatus` / `includeUnverified` admit. A target classified
-    // through a link the read does not admit (a Local type link under a Shared
-    // read) is not returned by its class's query; it is retried as its next
-    // candidate until a query returns it or none is left, so it is read as the
-    // class the admitted links support rather than dropped.
+    // The index graph is the one the group query's membership reads, so a target is classed
+    // by the evidence its class's query uses. A target that query still does not return (its
+    // property links are withheld) is retried as its next candidate until a query returns it
+    // or none is left.
     let preferred = sub_query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut pending: Vec<(String, Vec<String>)> = Vec::new();
     for id in target_ids {
