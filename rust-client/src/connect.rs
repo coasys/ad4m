@@ -35,6 +35,12 @@ use crate::Ad4mClient;
 
 /// The port `ad4m-executor run` listens on when nothing overrides it.
 pub const DEFAULT_PORT: u16 = 12000;
+/// Versioned sessions. A pre-version client still reads and writes
+/// [`LEGACY_STORE_FILE`]; this file is separate so that write cannot drop
+/// the sessions stored here.
+pub const SESSIONS_FILE: &str = "sessions.json";
+/// The token file a client from before the version rule reads and writes.
+pub const LEGACY_STORE_FILE: &str = "tokens.json";
 /// `checkConnection`'s budget per candidate (TS `utils.ts` `checkConnection`).
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -108,7 +114,7 @@ pub struct ConnectOptions {
     pub port: Option<u16>,
     /// A multi-user sign-in email; `None` asks through `ConnectPrompts::email`.
     pub email: Option<String>,
-    /// The directory holding `tokens.json`; `None` = `{config}/ad4m-connect`.
+    /// The directory holding [`SESSIONS_FILE`]; `None` = `{config}/ad4m-connect`.
     pub token_dir: Option<PathBuf>,
     /// `~/.ad4m/executor-port` (tests point it elsewhere).
     pub executor_port_file: Option<PathBuf>,
@@ -222,6 +228,9 @@ pub enum ConnectStatus {
     /// after [`CodeRejected`](Self::CodeRejected), which covers a code that
     /// expired by time.
     EmailCodeExpired,
+    /// `resend` was refused because the previous code is still inside the
+    /// executor's cooldown. That code still works; the prompt shows again.
+    ResendCoolingDown { message: String },
 }
 
 /// The session's auth state (TS `AuthStates`).
@@ -418,8 +427,8 @@ pub fn default_token_dir() -> PathBuf {
         .join("ad4m-connect")
 }
 
-/// `~/.ad4m/executor-port` — where the launcher-installed executor publishes
-/// its port (`cli/src/startup.rs`).
+/// `~/.ad4m/executor-port` — the cleartext API port the executor bound
+/// (`api::start_server`). The UI launcher writes the same file.
 pub fn default_executor_port_file() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -427,13 +436,17 @@ pub fn default_executor_port_file() -> PathBuf {
         .join("executor-port")
 }
 
-/// Tokens in `tokens.json`, one per executor-URL + app pair, under the
+/// Tokens in [`SESSIONS_FILE`], one per executor-URL + app pair, under the
 /// package version that stored them (`#1610`, TS `${version}/ad4m-token`).
 ///
+/// A pre-version client shares the directory and writes [`LEGACY_STORE_FILE`].
+/// That file is imported into [`SESSIONS_FILE`] and left in place, so a later
+/// write by the old client cannot drop the versioned sessions.
+///
 /// Safe across processes (F1): every change is one transaction under an
-/// advisory lock on the sibling `tokens.json.lock` (read, modify, write), and
+/// advisory lock on the sibling `sessions.json.lock` (read, modify, write), and
 /// the write goes to a temporary file in the same directory that atomically
-/// replaces `tokens.json`, so a reader sees the old file or the new one. The
+/// replaces [`SESSIONS_FILE`], so a reader sees the old file or the new one. The
 /// directory is forced to 0700 and the file is born 0600 (Unix). A store that
 /// cannot be read or parsed is an error, never an empty store; only a missing
 /// file reads as empty.
@@ -446,7 +459,7 @@ pub fn default_executor_port_file() -> PathBuf {
 /// private. On Windows the files get no ACL of their own: they are as private
 /// as the directory's inherited ACL, which matters most for a custom
 /// `token_dir`. The lock serves cooperating processes (this store, in any
-/// process); a leftover `tokens.json.lock` is normal and must not be deleted
+/// process); a leftover `sessions.json.lock` is normal and must not be deleted
 /// to "clear" it. Replacement is atomic (old file or new), but the directory
 /// is not fsynced after the rename, so a power loss may lose the latest write.
 #[derive(Clone, Debug)]
@@ -471,6 +484,11 @@ struct StoreFile {
     /// the current version in memory, so the next write persists that move.
     #[serde(skip)]
     legacy_folded: bool,
+    /// Set when this value was read from [`LEGACY_STORE_FILE`] because
+    /// [`SESSIONS_FILE`] was missing. The next write persists it there and
+    /// does not modify the legacy file.
+    #[serde(skip)]
+    imported: bool,
 }
 
 /// One package version's tokens and remembered URLs.
@@ -502,7 +520,7 @@ pub struct RememberedUrl {
 }
 
 impl TokenStore {
-    /// A store at `{dir}/tokens.json` for this package's version.
+    /// A store at `{dir}/sessions.json` for this package's version.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self::with_version(dir, env!("CARGO_PKG_VERSION"))
     }
@@ -511,7 +529,7 @@ impl TokenStore {
     /// another version; apps use [`new`](Self::new).
     pub fn with_version(dir: impl Into<PathBuf>, version: impl Into<String>) -> Self {
         Self {
-            path: dir.into().join("tokens.json"),
+            path: dir.into().join(SESSIONS_FILE),
             version: version.into(),
         }
     }
@@ -535,22 +553,21 @@ impl TokenStore {
             .unwrap_or_else(|| std::path::Path::new("."))
     }
 
-    /// The current file: missing = empty; unreadable or unparsable = error.
-    /// A pre-version file is folded into this version in memory.
+    /// The current file: missing = import [`LEGACY_STORE_FILE`] or empty.
+    /// Unreadable or unparsable = error. A pre-version map is folded into
+    /// this version in memory. The legacy file is never written.
     fn load(&self) -> Result<StoreFile> {
-        let mut store = match std::fs::read_to_string(&self.path) {
-            Ok(s) => serde_json::from_str(&s)
-                .map_err(|e| anyhow!("token store {} is corrupt: {e}", self.path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreFile::default(),
-            Err(e) => {
-                return Err(anyhow!(
-                    "cannot read token store {}: {e}",
-                    self.path.display()
-                ))
-            }
-        };
-        self.fold_legacy(&mut store);
-        Ok(store)
+        if let Some(mut store) = read_store_file(&self.path)? {
+            self.fold_legacy(&mut store);
+            return Ok(store);
+        }
+        let legacy = self.path.with_file_name(LEGACY_STORE_FILE);
+        if let Some(mut store) = read_store_file(&legacy)? {
+            self.fold_legacy(&mut store);
+            store.imported = true;
+            return Ok(store);
+        }
+        Ok(StoreFile::default())
     }
 
     /// Move a pre-version `{tokens, urls}` file into this version when no
@@ -605,15 +622,18 @@ impl TokenStore {
             .write()
             .map_err(|e| anyhow!("cannot lock {}: {e}", lock_path.display()))?;
         let mut store = self.load()?;
+        // An import or a legacy fold lives only in memory until it is written
+        // to `sessions.json`. The legacy file stays as the old client left it.
+        let carry = store.imported || store.legacy_folded;
         let (changed, out) = change(&mut store);
-        if changed {
+        if changed || carry {
             self.replace(&store)?;
         }
         Ok(out)
     }
 
-    /// Write `store` to a temporary file beside `tokens.json` (0600 from
-    /// birth), flush it to disk, then rename it over `tokens.json`.
+    /// Write `store` to a temporary file beside `sessions.json` (0600 from
+    /// birth), flush it to disk, then rename it over `sessions.json`.
     fn replace(&self, store: &StoreFile) -> Result<()> {
         use std::io::Write;
         let mut tmp = tempfile::Builder::new()
@@ -645,7 +665,7 @@ impl TokenStore {
         let loaded = self.load()?;
         let have = token_in(&loaded, &self.version, url, app);
         let will_adopt = have.is_none() && plan_adopt(&loaded, &self.version, url, app).is_some();
-        if !loaded.legacy_folded && !will_adopt {
+        if !loaded.legacy_folded && !loaded.imported && !will_adopt {
             return Ok(have);
         }
         let version = self.version.clone();
@@ -731,26 +751,81 @@ impl TokenStore {
     /// Remove the token for this executor + app only while it is still
     /// `token`: a refused socket drops its own token, never a newer one
     /// another session stored meanwhile. Returns whether it removed one.
-    /// Every spelling of the executor URL (`ws://` and `http://`) is removed.
+    /// Every spelling of the executor URL (`ws://` and `http://`) is removed,
+    /// on this version and on older same-minor versions. An older copy of
+    /// the same refused value would otherwise be adopted on the next read.
+    /// A different value stays, including one a re-login stored.
     pub fn remove_token_if(&self, url: &str, app: &str, token: &str) -> Result<bool> {
         let version = self.version.clone();
         let url = url.to_string();
         let app = app.to_string();
         let token = token.to_string();
         self.transact(move |store| {
-            let Some(session) = store.versions.get_mut(&version) else {
-                return (false, false);
-            };
+            let prefixes: Vec<String> = store
+                .versions
+                .keys()
+                .filter(|prefix| {
+                    prefix.as_str() == version || adoptable_from(prefix.as_str(), &version)
+                })
+                .cloned()
+                .collect();
             let mut removed = false;
-            session.tokens.retain(|key, value| {
-                if key_matches(key, &url, &app) && value == &token {
-                    removed = true;
-                    false
-                } else {
-                    true
-                }
-            });
+            for prefix in prefixes {
+                let Some(session) = store.versions.get_mut(&prefix) else {
+                    continue;
+                };
+                session.tokens.retain(|key, value| {
+                    if key_matches(key, &url, &app) && value == &token {
+                        removed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if removed {
+                store
+                    .versions
+                    .retain(|_, session| !session.tokens.is_empty() || !session.urls.is_empty());
+            }
             (removed, removed)
+        })
+    }
+
+    /// Drop `app`'s tokens whose URL is loopback (`localhost`, 127.0.0.0/8,
+    /// `::1`) at `port`, on this version and older same-minor versions.
+    /// Other ports, apps, and remote hosts stay.
+    pub fn remove_loopback_at_port(&self, port: u16, app: &str) -> Result<()> {
+        let version = self.version.clone();
+        let app = app.to_string();
+        self.transact(move |store| {
+            let prefixes: Vec<String> = store
+                .versions
+                .keys()
+                .filter(|prefix| {
+                    prefix.as_str() == version || adoptable_from(prefix.as_str(), &version)
+                })
+                .cloned()
+                .collect();
+            let mut changed = false;
+            for prefix in prefixes {
+                let Some(session) = store.versions.get_mut(&prefix) else {
+                    continue;
+                };
+                let before = session.tokens.len();
+                session
+                    .tokens
+                    .retain(|key, _| !key_is_loopback_port(key, port, &app));
+                if session.tokens.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                store
+                    .versions
+                    .retain(|_, session| !session.tokens.is_empty() || !session.urls.is_empty());
+            }
+            (changed, ())
         })
     }
 
@@ -925,6 +1000,39 @@ fn session_key(url: &str, app: &str) -> String {
         normalize_base_url(url).replace('|', "%7C"),
         app.replace('|', "%7C")
     )
+}
+
+fn read_store_file(path: &std::path::Path) -> Result<Option<StoreFile>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| anyhow!("token store {} is corrupt: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("cannot read token store {}: {e}", path.display())),
+    }
+}
+
+/// `key` is a stored `url|app` whose host is loopback and whose port is `port`.
+fn key_is_loopback_port(key: &str, port: u16, app: &str) -> bool {
+    let Some(stored_url) = key.strip_suffix(&format!("|{app}")) else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(&normalize_base_url(stored_url)) else {
+        return false;
+    };
+    parsed.port() == Some(port) && host_is_loopback(&parsed)
+}
+
+fn host_is_loopback(parsed: &reqwest::Url) -> bool {
+    match parsed.host_str() {
+        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(host) => {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            bare.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
 }
 
 fn key_matches(key: &str, url: &str, app: &str) -> bool {
@@ -1289,18 +1397,22 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // The anonymous socket: reads the mode and serves the auth calls.
         // On an executor without an admin credential a loopback caller is the
         // operator, so `agent.status` answers and there is nothing to mint.
+        // An explicit email is an account. That session is not it, and a
+        // single-user executor has no email sign-in to switch to.
         let anon = self.io.rpc(&url, "").await?;
-        match self.read_auth(&anon).await {
-            Reading::Authenticated => {
-                let _ = self.remember_url(&url);
-                let generation = self.adopt(anon, "").await;
-                return Ok(self.publish(generation, AuthState::Authenticated));
+        if !email_chosen {
+            match self.read_auth(&anon).await {
+                Reading::Authenticated => {
+                    let _ = self.remember_url(&url);
+                    let generation = self.adopt(anon, "").await;
+                    return Ok(self.publish(generation, AuthState::Authenticated));
+                }
+                Reading::Locked => {
+                    let generation = self.adopt(anon, "").await;
+                    return Ok(self.publish(generation, AuthState::Locked));
+                }
+                Reading::Unauthenticated { .. } => {}
             }
-            Reading::Locked => {
-                let generation = self.adopt(anon, "").await;
-                return Ok(self.publish(generation, AuthState::Locked));
-            }
-            Reading::Unauthenticated { .. } => {}
         }
 
         // TS `isMultiUser`: a failure means single-user.
@@ -1310,6 +1422,12 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        if email_chosen && !multi_user {
+            anon.close().await;
+            return Err(anyhow!(
+                "{url} has no email sign-in, so the requested account was not used"
+            ));
+        }
 
         let jwt = if multi_user {
             self.email_login(&anon, prompts).await
@@ -1672,16 +1790,28 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             // wrong code and then deleted, so the user must be able to ask
             // for a new email instead of typing guesses that cannot succeed.
             if code.eq_ignore_ascii_case("resend") {
-                prompts.status(ConnectStatus::EmailCodeExpired);
-                let refreshed = self.request_verification(rpc, &email).await?;
-                if refreshed.requires_password {
-                    return self
-                        .finish_with_password(rpc, prompts, &email, &refreshed)
-                        .await;
+                match self.request_verification(rpc, &email).await {
+                    Ok(refreshed) => {
+                        prompts.status(ConnectStatus::EmailCodeExpired);
+                        if refreshed.requires_password {
+                            return self
+                                .finish_with_password(rpc, prompts, &email, &refreshed)
+                                .await;
+                        }
+                        prompts.status(ConnectStatus::WaitingForEmailCode {
+                            email: email.clone(),
+                        });
+                    }
+                    // The executor refuses a resend inside the cooldown and
+                    // leaves the original challenge in place. The code the
+                    // user already has still works.
+                    Err(e) if resend_is_cooling_down(&e) => {
+                        prompts.status(ConnectStatus::ResendCoolingDown {
+                            message: e.to_string(),
+                        });
+                    }
+                    Err(e) => return Err(e),
                 }
-                prompts.status(ConnectStatus::WaitingForEmailCode {
-                    email: email.clone(),
-                });
                 continue;
             }
             match rpc
@@ -1784,6 +1914,13 @@ const EMAIL_CODE_GONE: &str = "Please request a new code";
 
 /// Whether `err` is an executor RPC error (not a transport failure) whose
 /// message holds `text`.
+/// The executor's rate-limit reply (`Please wait N seconds before
+/// requesting another verification code`). The original challenge is
+/// still in the store.
+fn resend_is_cooling_down(err: &anyhow::Error) -> bool {
+    error_text(err).contains("Please wait")
+}
+
 fn says_rpc(err: &anyhow::Error, text: &str) -> bool {
     err.downcast_ref::<RpcCallError>()
         .is_some_and(|e| e.message.contains(text))
@@ -2380,6 +2517,80 @@ mod tests {
         assert_eq!(s.io.opened(), vec![(URL.to_string(), "".to_string())]);
     }
 
+    /// `--email` names an account. A loopback executor that authenticates the
+    /// anonymous socket is the operator, not that account.
+    #[tokio::test]
+    async fn an_explicit_email_is_not_an_anonymous_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts();
+        o.email = Some("ada@example.com".to_string());
+        let verified = Arc::new(AtomicBool::new(false));
+        let verified2 = verified.clone();
+        let io = FakeIo::new(move |token, method, params| match (token, method) {
+            ("", "agent.status") => Ok(authed_status()),
+            (_, "agent.status") => Ok(authed_status()),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
+            (_, "user.requestVerification") => Ok(json!({
+                "success": true,
+                "message": "sent",
+                "requiresPassword": false,
+                "isExistingUser": true,
+            })),
+            (_, "user.verifyEmail") => {
+                assert_eq!(params["email"], "ada@example.com");
+                assert_eq!(params["code"], "123456");
+                verified2.store(true, Ordering::SeqCst);
+                Ok(Value::String("jwt-ada".to_string()))
+            }
+            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, o);
+        let mut prompts = ScriptedPrompts {
+            email_codes: ["123456".into()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.connect(&mut prompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert!(
+            verified.load(Ordering::SeqCst),
+            "the email was never verified"
+        );
+        assert_eq!(
+            TokenStore::new(dir.path())
+                .token(URL, "test-app")
+                .unwrap()
+                .as_deref(),
+            Some("jwt-ada")
+        );
+    }
+
+    /// A single-user executor has no email sign-in. The anonymous operator
+    /// session must not be reported as the requested account.
+    #[tokio::test]
+    async fn an_explicit_email_on_a_single_user_executor_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts();
+        o.email = Some("ada@example.com".to_string());
+        let io = FakeIo::new(|token, method, _| match (token, method) {
+            ("", "agent.status") => Ok(authed_status()),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, "user.multiUserEnabled") => Ok(Value::Bool(false)),
+            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, o);
+        let mut prompts = ScriptedPrompts::default();
+        let err = s.connect(&mut prompts).await.unwrap_err();
+        assert!(err.to_string().contains("email"), "{err}");
+        assert!(prompts.asked.is_empty(), "asked {:?}", prompts.asked);
+        assert_eq!(
+            TokenStore::new(dir.path()).token(URL, "test-app").unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn a_locked_executor_reports_locked() {
         let dir = tempfile::tempdir().unwrap();
@@ -2892,7 +3103,7 @@ mod tests {
             s.connect(&mut NoPrompts).await.unwrap(),
             AuthState::Authenticated
         );
-        std::fs::write(dir.path().join("tokens.json"), "{ corrupt").unwrap();
+        std::fs::write(dir.path().join(SESSIONS_FILE), "{ corrupt").unwrap();
         assert!(
             s.disconnect().await.is_err(),
             "the store error was swallowed"
@@ -2991,7 +3202,7 @@ mod tests {
         assert!(a.wait().unwrap().success(), "writer a failed");
         assert!(b.wait().unwrap().success(), "writer b failed");
 
-        let raw = std::fs::read_to_string(dir.path().join("tokens.json")).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap();
         let parsed: Value = serde_json::from_str(&raw).expect("the store is not JSON");
         let version = env!("CARGO_PKG_VERSION");
         let tokens = parsed["versions"][version]["tokens"]
@@ -3030,6 +3241,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "{\"tokens\": {\"http://a:1|app\": \"tok"
+        );
+        assert!(
+            !dir.path().join(SESSIONS_FILE).exists(),
+            "a corrupt legacy file was replaced by an empty sessions file"
         );
     }
 
@@ -3107,7 +3322,7 @@ mod tests {
     }
 
     fn write_store(dir: &Path, body: &str) {
-        std::fs::write(dir.join("tokens.json"), body).unwrap();
+        std::fs::write(dir.join(SESSIONS_FILE), body).unwrap();
     }
 
     /// A second executor's token stays when this version adopts another URL.
@@ -3305,13 +3520,12 @@ mod tests {
     #[test]
     fn a_pre_version_file_is_read_as_this_version() {
         let dir = tempfile::tempdir().unwrap();
-        write_store(
-            dir.path(),
-            r#"{
-                "tokens": { "http://a:1|app": "tok-a", "http://b:2|app": "tok-b" },
-                "urls": { "app": { "url": "http://b:2", "pinned": true } }
-            }"#,
-        );
+        let legacy = r#"{
+            "tokens": { "http://a:1|app": "tok-a", "http://b:2|app": "tok-b" },
+            "urls": { "app": { "url": "http://b:2", "pinned": true } }
+        }"#;
+        let legacy_path = dir.path().join(LEGACY_STORE_FILE);
+        std::fs::write(&legacy_path, legacy).unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
             store.token("http://a:1", "app").unwrap().as_deref(),
@@ -3321,12 +3535,17 @@ mod tests {
             store.token("http://b:2", "app").unwrap().as_deref(),
             Some("tok-b")
         );
+        assert_eq!(
+            std::fs::read_to_string(&legacy_path).unwrap(),
+            legacy,
+            "the legacy file was rewritten"
+        );
         let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join("tokens.json")).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap())
                 .unwrap();
         assert!(
             raw.get("tokens").is_none(),
-            "legacy tokens were written back: {raw}"
+            "legacy tokens were written into sessions.json: {raw}"
         );
         assert_eq!(
             raw["versions"]["0.13.1"]["tokens"]["http://b:2|app"],
@@ -3338,6 +3557,64 @@ mod tests {
                 url: "http://b:2".to_string(),
                 pinned: true
             })
+        );
+        // An old client that rewrites tokens.json must not drop the imported session.
+        std::fs::write(
+            &legacy_path,
+            r#"{ "tokens": { "http://b:2|app": "clobbered" } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store.token("http://b:2", "app").unwrap().as_deref(),
+            Some("tok-b")
+        );
+    }
+
+    /// A versioned `tokens.json` is imported once. A later rewrite of that
+    /// file is not read again.
+    #[test]
+    fn a_versioned_legacy_file_is_imported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "kept" } } } }"#;
+        let legacy_path = dir.path().join(LEGACY_STORE_FILE);
+        std::fs::write(&legacy_path, body).unwrap();
+        let store = TokenStore::with_version(dir.path(), "0.13.1");
+        assert_eq!(
+            store.token("http://a:1", "app").unwrap().as_deref(),
+            Some("kept")
+        );
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), body);
+        assert!(std::fs::read_to_string(dir.path().join(SESSIONS_FILE))
+            .unwrap()
+            .contains("kept"));
+        std::fs::write(
+            &legacy_path,
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "gone" } } } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store.token("http://a:1", "app").unwrap().as_deref(),
+            Some("kept")
+        );
+    }
+
+    /// `sessions.json` present, even beside a legacy file, is the store.
+    #[test]
+    fn an_existing_sessions_file_is_not_replaced_by_the_legacy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store(
+            dir.path(),
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "current" } } } }"#,
+        );
+        std::fs::write(
+            dir.path().join(LEGACY_STORE_FILE),
+            r#"{ "tokens": { "http://a:1|app": "legacy" } }"#,
+        )
+        .unwrap();
+        let store = TokenStore::with_version(dir.path(), "0.13.1");
+        assert_eq!(
+            store.token("http://a:1", "app").unwrap().as_deref(),
+            Some("current")
         );
     }
 
@@ -3530,6 +3807,114 @@ mod tests {
         assert!(prompts.statuses.contains(&ConnectStatus::CodeRejected));
     }
 
+    /// The executor refuses `resend` inside the cooldown and keeps the
+    /// original challenge. The code the user already has still verifies.
+    #[tokio::test]
+    async fn a_resend_during_cooldown_keeps_the_original_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts();
+        o.email = Some("ada@example.com".to_string());
+        let requests = Arc::new(Mutex::new(0u32));
+        let requests2 = requests.clone();
+        let io = FakeIo::new(move |token, method, params| match (token, method) {
+            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
+            (_, "agent.status") => Ok(authed_status()),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
+            (_, "user.requestVerification") => {
+                let n = {
+                    let mut guard = requests2.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                if n == 1 {
+                    Ok(json!({
+                        "success": true,
+                        "message": "sent",
+                        "requiresPassword": false,
+                        "isExistingUser": true,
+                    }))
+                } else {
+                    Ok(json!({
+                        "success": false,
+                        "message": "Please wait 30 seconds before requesting another verification code",
+                        "requiresPassword": false,
+                        "isExistingUser": true,
+                    }))
+                }
+            }
+            (_, "user.verifyEmail") => {
+                assert_eq!(params["code"], "654321");
+                Ok(Value::String("jwt-cool".to_string()))
+            }
+            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
+        });
+        let mut s = session(dir.path(), io, o);
+        let mut prompts = ScriptedPrompts {
+            email_codes: ["resend".into(), "654321".into()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.connect(&mut prompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert_eq!(*requests.lock().unwrap(), 2);
+        assert!(prompts.statuses.iter().any(|st| {
+            matches!(st, ConnectStatus::ResendCoolingDown { message } if message.contains("Please wait"))
+        }));
+        assert!(
+            !prompts.statuses.contains(&ConnectStatus::EmailCodeExpired),
+            "a cooldown was reported as an invalid code: {:?}",
+            prompts.statuses
+        );
+    }
+
+    /// A resend that fails for a reason other than the cooldown still ends
+    /// the sign-in. Another code will not help.
+    #[tokio::test]
+    async fn a_resend_transport_error_ends_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts();
+        o.email = Some("ada@example.com".to_string());
+        let requests = Arc::new(Mutex::new(0u32));
+        let requests2 = requests.clone();
+        let io = FakeIo::new(move |token, method, _| match (token, method) {
+            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
+            (_, "agent.status") => Ok(authed_status()),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
+            (_, "user.requestVerification") => {
+                let n = {
+                    let mut guard = requests2.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                if n == 1 {
+                    Ok(json!({
+                        "success": true,
+                        "message": "sent",
+                        "requiresPassword": false,
+                        "isExistingUser": true,
+                    }))
+                } else {
+                    Err(rpc_err(500, "database is down"))
+                }
+            }
+            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
+        });
+        let mut s = session(dir.path(), io, o);
+        let mut prompts = ScriptedPrompts {
+            email_codes: ["resend".into(), "654321".into()].into(),
+            ..Default::default()
+        };
+        let err = s.connect(&mut prompts).await.unwrap_err();
+        assert!(err.to_string().contains("database is down"), "{err}");
+        assert_eq!(
+            TokenStore::new(dir.path()).token(URL, "test-app").unwrap(),
+            None
+        );
+    }
+
     /// #1610's prefix is `major.minor.patch` then `-` or the end. `0.13.0.1`
     /// is not that prefix, so it is not adopted and not removed.
     #[test]
@@ -3561,7 +3946,7 @@ mod tests {
             Some("real-older"),
             "0.13.0.1 must not beat the real older prefix"
         );
-        let raw = std::fs::read_to_string(dir.path().join("tokens.json")).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap();
         assert!(
             raw.contains("\"0.13.0.1\""),
             "the malformed prefix was removed: {raw}"
@@ -3621,6 +4006,71 @@ mod tests {
                 .as_deref(),
             Some("old-session"),
             "a user who has not signed out must still adopt"
+        );
+    }
+
+    /// A refused token is removed from this version and from older same-minor
+    /// copies of that same value. A different value, and a newer version, stay.
+    /// The next read must not adopt the refused value.
+    #[test]
+    fn a_refused_token_is_dropped_from_older_same_minor_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store(
+            dir.path(),
+            r#"{
+                "versions": {
+                    "0.13.0": {
+                        "tokens": {
+                            "http://node:1|cli": "old-refused",
+                            "http://other:1|cli": "other"
+                        }
+                    },
+                    "0.13.1": { "tokens": { "http://node:1|cli": "fresh" } },
+                    "0.13.2": { "tokens": { "http://node:1|cli": "newer" } }
+                }
+            }"#,
+        );
+        let store = TokenStore::with_version(dir.path(), "0.13.1");
+        assert!(store
+            .remove_token_if("http://node:1", "cli", "old-refused")
+            .unwrap());
+        assert_eq!(
+            store.token("http://node:1", "cli").unwrap().as_deref(),
+            Some("fresh")
+        );
+        let raw = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("old-refused"), "{raw}");
+        assert!(raw.contains("fresh"), "{raw}");
+        assert!(raw.contains("other"), "{raw}");
+        assert!(raw.contains("newer"), "{raw}");
+
+        let adopted = tempfile::tempdir().unwrap();
+        write_store(
+            adopted.path(),
+            r#"{
+                "versions": {
+                    "0.13.0": { "tokens": { "http://node:1|cli": "same" } },
+                    "0.13.1": { "tokens": { "http://node:1|cli": "same" } },
+                    "0.13.2": { "tokens": { "http://node:1|cli": "same" } }
+                }
+            }"#,
+        );
+        let store = TokenStore::with_version(adopted.path(), "0.13.1");
+        assert!(store
+            .remove_token_if("http://node:1", "cli", "same")
+            .unwrap());
+        assert_eq!(
+            store.token("http://node:1", "cli").unwrap(),
+            None,
+            "the refused value was adopted from an older copy"
+        );
+        assert_eq!(
+            TokenStore::with_version(adopted.path(), "0.13.2")
+                .token("http://node:1", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("same"),
+            "a newer version was removed"
         );
     }
 

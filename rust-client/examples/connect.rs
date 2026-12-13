@@ -13,7 +13,7 @@
 
 use ad4m_client::connect::{
     default_token_dir, Ad4mConnect, AppInfo, AuthState, ConnectOptions, ConnectPrompts,
-    ConnectStatus,
+    ConnectStatus, SESSIONS_FILE,
 };
 use anyhow::{anyhow, Result};
 use std::future::Future;
@@ -112,6 +112,7 @@ impl ConnectPrompts for TermPrompts {
             ConnectStatus::EmailCodeExpired => {
                 println!("That code is no longer valid; sending a new one…")
             }
+            ConnectStatus::ResendCoolingDown { message } => println!("{message}"),
         }
     }
 }
@@ -185,7 +186,7 @@ async fn main() -> Result<()> {
         .token_dir
         .clone()
         .unwrap_or_else(default_token_dir)
-        .join("tokens.json");
+        .join(SESSIONS_FILE);
     println!("Tokens live in {}", token_file.display());
 
     let mut session = Ad4mConnect::new(opts)?;

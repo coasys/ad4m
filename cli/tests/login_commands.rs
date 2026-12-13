@@ -368,7 +368,7 @@ fn assert_ok(out: &CliOutput, what: &str) {
 }
 
 fn token_for(token_dir: &Path, url: &str) -> String {
-    let path = token_dir.join("tokens.json");
+    let path = token_dir.join(ad4m_client::connect::SESSIONS_FILE);
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let store: Value =
