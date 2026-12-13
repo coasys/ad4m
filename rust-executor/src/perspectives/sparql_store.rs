@@ -2986,7 +2986,13 @@ impl SparqlStore {
         self.apply_diff_reporting(removals, additions, own, |_| {})
     }
 
-    pub(super) fn apply_diff_reporting(&self, removals:&[LinkExpression], additions:&[LinkExpression], own:bool, mut on_remove:impl FnMut(&LinkExpression)) -> Result<(usize,usize),Error> {
+    pub(super) fn apply_diff_reporting(
+        &self,
+        removals: &[LinkExpression],
+        additions: &[LinkExpression],
+        own: bool,
+        mut on_remove: impl FnMut(&LinkExpression),
+    ) -> Result<(usize, usize), Error> {
         self.refuse_union_write()?;
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
@@ -3008,7 +3014,10 @@ impl SparqlStore {
         };
         let mut removed = 0;
         for link in removals {
-            if remove_link_quads(&mut tx, link, self.reifier_prefix)? { removed+=1; on_remove(link); }
+            if remove_link_quads(&mut tx, link, self.reifier_prefix)? {
+                removed += 1;
+                on_remove(link);
+            }
         }
         let mut added = 0;
         for link in additions {
@@ -3901,11 +3910,17 @@ impl SparqlStore {
         limit: usize,
     ) -> Result<Option<Vec<(String, String)>>, Error> {
         // Trigger lookups conservatively fall back to a refresh on contention.
-        let _union_read = if let Some(overlay)=&self.overlay {
-            let Ok(base)=self.writer.try_lock() else { return Ok(None) };
-            let Ok(other)=overlay.writer.try_lock() else { return Ok(None) };
-            Some((base,other))
-        } else {None};
+        let _union_read = if let Some(overlay) = &self.overlay {
+            let Ok(base) = self.writer.try_lock() else {
+                return Ok(None);
+            };
+            let Ok(other) = overlay.writer.try_lock() else {
+                return Ok(None);
+            };
+            Some((base, other))
+        } else {
+            None
+        };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let as_subject = NamedNodeRef::new_unchecked(node);
@@ -10046,9 +10061,14 @@ mod parse_literal_tests {
         let base = SparqlStore::new(None).unwrap();
         let overlay = Arc::new(SparqlStore::new_overlay(None).unwrap());
         let scoped = base.with_overlay(overlay, "did:test:alice");
-        assert!(Arc::ptr_eq(&scoped.link_counts,&base.with_overlay(scoped.overlay.clone().unwrap(),"did:test:alice").link_counts));
+        assert!(Arc::ptr_eq(
+            &scoped.link_counts,
+            &base
+                .with_overlay(scoped.overlay.clone().unwrap(), "did:test:alice")
+                .link_counts
+        ));
         let held = base.writer.lock().unwrap();
-        assert!(scoped.neighbours("test://n",None,10).unwrap().is_none());
+        assert!(scoped.neighbours("test://n", None, 10).unwrap().is_none());
         // A held base writer (e.g. a file import) must not trap a stopped read.
         assert!(scoped.union_read_guard(&EvalStop::cancelled()).is_err());
         drop(held);

@@ -1092,11 +1092,14 @@ async fn base_and_owner_abstract_generations_never_collide() {
 async fn base_shape_change_invalidates_owner_abstract_caches() {
     let p = perspective().await;
     p.ensure_overlay(ALICE).unwrap();
-    let retained=p.scoped_view(Some(ALICE));
+    let retained = p.scoped_view(Some(ALICE));
     let before = retained.shapes_generation();
     p.clear_shape_cache();
-    let fresh=p.scoped_view(Some(ALICE));
-    assert!(std::sync::Arc::ptr_eq(&fresh.shape_cache,&retained.shape_cache));
+    let fresh = p.scoped_view(Some(ALICE));
+    assert!(std::sync::Arc::ptr_eq(
+        &fresh.shape_cache,
+        &retained.shape_cache
+    ));
     let after = fresh.shapes_generation();
     assert_ne!(before, after);
     // An owner-only change leaves the base alone.

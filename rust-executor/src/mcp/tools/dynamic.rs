@@ -80,7 +80,8 @@ impl Ad4mMcpHandler {
                 }
                 if let Some(base) = writes.get(&class.name) {
                     if base.shape_uri == class.shape_uri
-                        && !perspective.is_abstract_class(&class.name).unwrap_or(true) && seen_writes.insert(class.name_lower.clone())
+                        && !perspective.is_abstract_class(&class.name).unwrap_or(true)
+                        && seen_writes.insert(class.name_lower.clone())
                     {
                         tools.extend(Self::class_tools(base, true).into_iter().filter(|tool| {
                             tool.name

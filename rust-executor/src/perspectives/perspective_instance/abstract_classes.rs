@@ -66,7 +66,8 @@ fn next_generation() -> u64 {
 impl Default for AbstractCache {
     fn default() -> Self {
         Self {
-            owner_shapes: Default::default(), generation: next_generation(),
+            owner_shapes: Default::default(),
+            generation: next_generation(),
             index: None,
             resolved: HashMap::new(),
             containment: None,
@@ -80,7 +81,10 @@ impl AbstractCache {
     /// Drop everything derived from the shapes and move to a new generation.
     pub(super) fn forget(&mut self) {
         self.owner_shapes.write().unwrap().clear();
-        *self = Self {owner_shapes:self.owner_shapes.clone(), ..Self::default()};
+        *self = Self {
+            owner_shapes: self.owner_shapes.clone(),
+            ..Self::default()
+        };
     }
 }
 
