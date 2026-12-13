@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use ad4m_client::connect::normalize_base_url;
 use ad4m_client::types::{AgentStatus, LinkExpression, PerspectiveHandle, RuntimeInfo};
+use ad4m_client::ws_rpc::WsRpcClient;
 use ad4m_client::Ad4mClient;
 use anyhow::{Context, Result};
 use crossterm::{
@@ -687,11 +688,30 @@ impl Drop for TerminalSession {
 }
 
 pub async fn run(client: Ad4mClient, executor_url: String) -> Result<()> {
+    // Dropped after the session, so a line during shutdown is on stderr again.
+    let _quiet = quiet_socket_diagnostics(&client);
     let mut session = TerminalSession::enter()?;
     let mut model = Model::new(executor_url);
     let outcome = drive(&client, &mut session, &mut model).await;
     let restored = session.restore();
     finish_session(outcome, restored)
+}
+
+/// Holds the socket's diagnostic lines off stderr while the terminal is owned
+/// by the TUI. Ordinary CLI commands do not install a sink.
+struct QuietSocket<'a> {
+    ws: &'a WsRpcClient,
+}
+
+impl Drop for QuietSocket<'_> {
+    fn drop(&mut self) {
+        self.ws.reset_diagnostic_sink();
+    }
+}
+
+fn quiet_socket_diagnostics(client: &Ad4mClient) -> QuietSocket<'_> {
+    client.ws().set_diagnostic_sink(|_| {});
+    QuietSocket { ws: client.ws() }
 }
 
 /// A failed draw and a failed restore both stay in the error. A normal exit
@@ -768,9 +788,7 @@ fn handle_key(model: &mut Model, key: &KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => move_selection(model, -1),
         KeyCode::Down | KeyCode::Char('j') => move_selection(model, 1),
         KeyCode::Enter if model.screen == Screen::Perspectives => open_selected(model),
-        KeyCode::Esc if model.screen == Screen::Links => {
-            select_screen(model, Screen::Perspectives)
-        }
+        KeyCode::Esc if model.screen == Screen::Links => select_screen(model, Screen::Perspectives),
         _ => {}
     }
 }
@@ -1274,7 +1292,10 @@ mod tests {
             &mut inflight,
             &KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
         );
-        assert!(inflight.is_none(), "a screen change must free the refresh slot");
+        assert!(
+            inflight.is_none(),
+            "a screen change must free the refresh slot"
+        );
         assert_eq!(model.screen, Screen::Perspectives);
         assert!(should_start_refresh(&model, false));
 
@@ -1285,7 +1306,10 @@ mod tests {
             &mut inflight,
             &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
         );
-        assert!(inflight.is_some(), "a move key leaves the refresh in flight");
+        assert!(
+            inflight.is_some(),
+            "a move key leaves the refresh in flight"
+        );
 
         on_key(
             &mut model,
@@ -1351,13 +1375,10 @@ mod tests {
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             let (tx, mut inflight) = pending_refresh();
-            let event = refresh_or_quit_after(
-                &mut inflight,
-                move || Ok(Some(key)),
-                std::future::ready(()),
-            )
-            .await
-            .unwrap();
+            let event =
+                refresh_or_quit_after(&mut inflight, move || Ok(Some(key)), std::future::ready(()))
+                    .await
+                    .unwrap();
             assert!(matches!(event, DriveEvent::Quit));
             assert!(inflight.is_none(), "quit must drop the in-flight refresh");
             assert!(tx.is_closed());
