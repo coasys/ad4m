@@ -3277,6 +3277,7 @@ impl SparqlStore {
     /// Gives every link stored before verdicts (a `proofValid` annotation and no
     /// `linkVerdict`) the verdict it had: `valid` for `proofValid "true"`, else
     /// `invalid:badSignature`. Idempotent; answers how many links it changed.
+    /// No commit_indexed needed: this migration never changes proofValid, so scope membership is unchanged.
     pub fn migrate_link_verdicts(&self) -> Result<usize, Error> {
         let _writer = self
             .writer
