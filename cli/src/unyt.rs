@@ -815,13 +815,46 @@ fn remove_reset_caches(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `runtime.unytReset` is local-only and also refuses a tokenless operator. Probe with
+/// `runtime.unytJoin` and an empty provision, which has that same admission. The empty
+/// provision is refused before it is stored (`unyt_join::join` checks the shape first);
+/// that refusal means this connection would be admitted. `runtime.unytAgentKey` is not
+/// local-only, so the admin credential passes it on a network listener. With localhost
+/// off and no TLS that listener is `0.0.0.0`, and a connection to `127.0.0.1` is still
+/// `ListenerReach::Network`.
+pub(crate) fn reset_admission(probe: Result<Value>) -> Result<()> {
+    let err = match probe {
+        Ok(_) => {
+            bail!("unyt reset precheck installed a provision; the host account was not deleted")
+        }
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    if msg.contains(rust_executor::api::guards::LOCAL_ONLY) {
+        bail!(
+            "unyt reset is local-only, and this executor's listener is reachable from the \
+             network (localhost off, and no TLS), so a connection through 127.0.0.1 is refused. \
+             The host account was not deleted. Leave localhost on, or turn on TLS, and run \
+             reset against that listener"
+        );
+    }
+    if msg.contains("provision refused") {
+        return Ok(());
+    }
+    Err(err.context("unyt reset was not admitted; the host account was not deleted"))
+}
+
 /// Delete remotely before dropping the only login credential. A failed executor reset is
 /// retryable without a session; network/auth failures retain the session and stop the reset.
-async fn reset_with<R, F>(path: &Path, reset: R) -> Result<String>
+/// `admit` runs first: a refused reset leaves the host account and the session in place.
+async fn reset_with<A, AF, R, F>(path: &Path, admit: A, reset: R) -> Result<String>
 where
+    A: FnOnce() -> AF,
+    AF: Future<Output = Result<()>>,
     R: FnOnce() -> F,
     F: Future<Output = Result<String>>,
 {
+    admit().await?;
     match std::fs::read(path) {
         Ok(bytes) => {
             let session: HostSession = serde_json::from_slice(&bytes)?;
@@ -906,11 +939,17 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         UnytFunctions::Reset { yes } => {
             confirm_reset(yes)?;
             let c = need_client()?;
-            // Fail on a bad credential/unreachable executor before deleting the account.
-            let _: String = c.ws().call("runtime.unytAgentKey", json!({})).await?;
-            let key = reset_with(&path, || async {
-                c.ws().call::<String>("runtime.unytReset", json!({})).await
-            })
+            let key = reset_with(
+                &path,
+                || async {
+                    reset_admission(
+                        c.ws()
+                            .call::<Value>("runtime.unytJoin", json!({ "provision": {} }))
+                            .await,
+                    )
+                },
+                || async { c.ws().call::<String>("runtime.unytReset", json!({})).await },
+            )
             .await?;
             println!("Unyt reset. New Unyt agent key: {key}. AD4M identity and perspectives kept. Run host-signup, verify-email, then join (no --replace needed).");
         }
@@ -1087,9 +1126,13 @@ mod tests {
             for name in keep {
                 std::fs::write(dir.path().join(name), "keep").unwrap();
             }
-            let result = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
-                .await
-                .unwrap();
+            let result = reset_with(
+                &path,
+                || async { Ok(()) },
+                || async { Ok("fresh-unyt-key".into()) },
+            )
+            .await
+            .unwrap();
             assert_eq!(result, "fresh-unyt-key");
             assert!(!path.exists());
             assert!(!proof.exists());
@@ -1112,18 +1155,20 @@ mod tests {
             .join(format!("session.json.proof-{}.json", "b".repeat(64)));
         std::fs::write(&proof, "stale").unwrap();
         assert_eq!(
-            reset_with(&path, || async { Ok("new".into()) })
+            reset_with(&path, || async { Ok(()) }, || async { Ok("new".into()) })
                 .await
                 .unwrap(),
             "new"
         );
         assert!(!proof.exists());
         // Retry after a disconnected/unavailable executor does not require the deleted login.
-        assert!(
-            reset_with(&path, || async { bail!("executor unavailable") })
-                .await
-                .is_err()
-        );
+        assert!(reset_with(
+            &path,
+            || async { Ok(()) },
+            || async { bail!("executor unavailable") }
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -1139,9 +1184,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
         save_session(&path, &session).unwrap();
-        let result = reset_with(&path, || async {
-            panic!("must not renew key after index failure")
-        })
+        let result = reset_with(
+            &path,
+            || async { Ok(()) },
+            || async { panic!("must not renew key after index failure") },
+        )
         .await;
         assert!(result.is_err());
         assert_eq!(load_session(&path).unwrap(), session);
@@ -1177,10 +1224,14 @@ mod tests {
         let _restore = Restore(dir_path);
         let renewed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = renewed.clone();
-        let err = reset_with(&path, || async move {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok("should-not-run".into())
-        })
+        let err = reset_with(
+            &path,
+            || async { Ok(()) },
+            || async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok("should-not-run".into())
+            },
+        )
         .await
         .unwrap_err();
         let msg = err.to_string();
@@ -1191,6 +1242,75 @@ mod tests {
         assert!(!renewed.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(load_session(&path).unwrap(), session);
         deleted.assert_async().await;
+    }
+
+    /// A refused admission leaves the host account and the session. The executor reset
+    /// does not run.
+    #[tokio::test]
+    async fn reset_keeps_the_host_account_when_reset_is_not_admitted() {
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        save_session(&path, &session).unwrap();
+        let err = reset_with(
+            &path,
+            || async {
+                reset_admission(Err(anyhow!(
+                    "RPC error 403: {}",
+                    rust_executor::api::guards::LOCAL_ONLY
+                )))
+            },
+            || async { panic!("must not reset the wallet") },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("local-only") && err.to_string().contains("not deleted"),
+            "{err}"
+        );
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    #[test]
+    fn an_empty_join_refusal_means_reset_is_admitted() {
+        assert!(reset_admission(Err(anyhow!(
+            "RPC error 400: provision refused: joining response has no roles.alliance.dna_modifiers"
+        )))
+        .is_ok());
+    }
+
+    #[test]
+    fn a_network_listener_is_not_admitted_for_reset() {
+        let err = reset_admission(Err(anyhow!(
+            "RPC error 403: {}",
+            rust_executor::api::guards::LOCAL_ONLY
+        )))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("127.0.0.1") && err.to_string().contains("not deleted"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_tokenless_or_unreachable_executor_is_not_admitted_for_reset() {
+        for msg in [
+            "RPC error 403: this call moves funds or replaces the wallet: it needs the admin credential",
+            "RPC error 403: Admin credential required",
+            "connection refused",
+        ] {
+            let err = reset_admission(Err(anyhow!(msg))).unwrap_err();
+            assert!(err.to_string().contains("not deleted"), "{msg}: {err}");
+        }
+        let err = reset_admission(Ok(json!({ "installed": true }))).unwrap_err();
+        assert!(err.to_string().contains("not deleted"), "{err}");
     }
 
     #[test]
