@@ -2508,7 +2508,7 @@ fn build_segment_quads(
             } {
                 // A retry after a private commit may already hold this owner’s copy.
                 ImportKind::Skipped
-            } else if owner.is_none() && holds_reifier(&store.store, &link)? {
+            } else if holds_reifier(&store.store, &link)? {
                 // The reifier already stands in the store: the import
                 // adds links, it does not re-assert stored ones.
                 return Err(import_refused!(
