@@ -832,7 +832,8 @@ pub async fn import_perspective(
         .iter()
         .any(|l| l.status != Some(LinkStatus::Shared))
         || instance.private_links.iter().any(|(did, links)| {
-            did.trim().is_empty() || links.iter().any(|l| l.status != Some(LinkStatus::Local))
+            !crate::identity::is_local_agent(did)
+                || links.iter().any(|l| l.status != Some(LinkStatus::Local))
         })
     {
         return Err("Local links require an explicit owner partition and matching status".into());
@@ -977,11 +978,16 @@ mod tests {
         add_perspective(handle.clone(), None)
             .await
             .expect("Failed to add perspective");
-        let mut perspective = get_perspective(&handle.uuid).unwrap();
-
+        let owner =
+            crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
+        let bob = crate::agent::signatures::TestSigner::generate();
+        Ad4mDb::with_global_instance(|db| db.add_user("bob-restore@test", &bob.did, "pw")).unwrap();
+        let mut perspective = get_perspective(&handle.uuid)
+            .unwrap()
+            .viewed_as(Some(&owner));
         // Add some test links to the perspective
         let test_link = LinkExpression {
-            author: "did:test:author".to_string(),
+            author: bob.did.clone(),
             timestamp: Utc::now().to_rfc3339(),
             data: Link {
                 source: "test://source".to_string(),
@@ -1040,10 +1046,13 @@ mod tests {
         let imported_perspective =
             get_perspective(&handle.uuid).expect("Failed to get imported perspective");
 
-        // The link is Local, and its author is no agent of this executor: the import files it
-        // under the main agent (under the author while there is none).
-        let owner = crate::agent::did_for_context(&crate::agent::AgentContext::main_agent())
-            .unwrap_or_else(|_| test_link.author.clone());
+        assert!(imported_perspective
+            .viewed_as(Some(&bob.did))
+            .with_unadmitted()
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap()
+            .is_empty());
         let imported_links = imported_perspective
             .viewed_as(Some(&owner))
             // The fixture's proof is not a real signature, so the store keeps the link
