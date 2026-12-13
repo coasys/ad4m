@@ -2502,12 +2502,14 @@ fn build_segment_quads(
                     link.data.target,
                     link.author
                 ));
-            } else if holds_reifier(&store.store, &link)?
-                || match &private {
+            } else if match &private {
                     Some(private) => holds_reifier(&private.store, &link)?,
                     None => false,
                 }
             {
+                // A retry after a private commit may already hold this owner’s copy.
+                ImportKind::Skipped
+            } else if owner.is_none() && holds_reifier(&store.store,&link)? {
                 // The reifier already stands in the store: the import
                 // adds links, it does not re-assert stored ones.
                 return Err(import_refused!(
@@ -5338,8 +5340,8 @@ impl SparqlStore {
                 self.rebuild_after_import
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            loader.commit()?;
             private.commit()?;
+            loader.commit()?;
             Ok((stats, candidates))
         })?;
         // The load is committed: its links stand whether or not the index step
