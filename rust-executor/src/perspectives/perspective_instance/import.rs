@@ -103,8 +103,7 @@ impl PerspectiveInstance {
         // for the lazy reload; SdnaOnly already compares SDNA links on
         // every query; Pooled drops the pools so the next query's ensure
         // step rebuilds them from the store. The SHACL shapes were
-        // flushed with the load itself (`clear_shape_cache`, as
-        // `sync_existing_links_to_sparql` does).
+        // flushed with the load itself (`clear_shape_cache`).
         self.mark_prolog_engine_dirty().await;
         // The store is committed: a failed pool removal must not skip the
         // checks below, so its error is held until they are raised.

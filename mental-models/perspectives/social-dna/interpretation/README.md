@@ -21,7 +21,7 @@
 5. Drop no-op updates; apply all writes in one batch with overlays (`apply_with_overlay`). Each `Raw` entry of `mintScopes` adds a `parent --predicate--> base` link for every base the pass creates, in that same batch.
 6. Run flow spawn and the flow evaluator ([Flow spawn and transition guards](../flows/spawn-and-guards.md)).
 
-Interpretation reads and writes shared links only, so no [local link](../../links/local-and-shared.md) in the perspective reaches the LLM. It refuses a requested class that declares a property or collection `local`, in step 1, with an error naming the class and the property (`require_shared_property`). A call without `classes` requests every class of the perspective that declares nothing `local`: the others are left out and logged at debug level (`interpretation_shapes`). An [auto-processor](auto-processor.md) always names its classes.
+A model in an agent's own AI session or harness sees what that agent sees (shared plus the agent's own Local links). Processes whose output becomes shared data (interpretation, flows, the auto-processor) read shared links only. Interpretation writes shared links only. It refuses a requested class that declares a property or collection `local`, in step 1, with an error naming the class and the property (`require_shared_property`). A call without `classes` requests every class of the perspective that declares nothing `local`: the others are left out and logged at debug level (`interpretation_shapes`). An [auto-processor](auto-processor.md) always names its classes.
 
 The RPC answers after all six steps: its handler awaits `run_interpretation_observed`, which runs `apply_ops_and_run_flow_passes`, and returns only the written base URIs.
 

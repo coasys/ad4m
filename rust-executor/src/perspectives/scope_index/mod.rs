@@ -217,7 +217,7 @@ pub(crate) fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 }
 
 /// The time of a stored timestamp in nanoseconds since the epoch, or `None`
-/// when it is no RFC 3339 instant in `[1970, 2262]`.
+/// when it is no RFC 3339 instant in `[1970, 2262]` (a leap second is none: SPARQL orders it).
 ///
 /// The store keeps a link's time as the `xsd:dateTime` of its instant, to the
 /// nanosecond ([`timestamp_text`]), so this is the instant SPARQL orders by.
@@ -225,6 +225,10 @@ pub(crate) fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 /// [`timestamp_text`]: crate::perspectives::sparql_store::facts::timestamp_text
 pub fn parse_time_ns(timestamp: &str) -> Option<u64> {
     let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+    // A leap second has no place of its own in nanoseconds since the epoch; SPARQL orders it.
+    if parsed.timestamp_subsec_nanos() >= 1_000_000_000 {
+        return None;
+    }
     u64::try_from(parsed.timestamp_nanos_opt()?).ok()
 }
 

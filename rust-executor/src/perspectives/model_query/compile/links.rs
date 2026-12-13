@@ -78,7 +78,8 @@ impl Compiler<'_> {
             }
             let mut pattern = self.getter_read(field, getter, s, o)?;
             if let Some(target) = self.shapes.member_class(field) {
-                pattern.push_str(&format!(" {}", typed(o, target)));
+                let test = self.class_test(o, target);
+                pattern.push_str(&format!(" {test}"));
             }
             return Ok(pattern);
         }
@@ -109,7 +110,8 @@ impl Compiler<'_> {
             pattern = wrap(format!("{from} {predicate} {to} ."));
         }
         if let Some(target) = self.shapes.member_class(field) {
-            pattern.push_str(&format!(" {}", typed(o, target)));
+            let test = self.class_test(o, target);
+            pattern.push_str(&format!(" {test}"));
         }
         if walk {
             pattern.push_str(&self.target_test(field, o)?);
@@ -143,7 +145,8 @@ impl Compiler<'_> {
             iri(&field.predicate)?
         );
         if let Some(target) = self.shapes.member_class(field) {
-            pattern.push_str(&format!(" {}", typed(o, target)));
+            let test = self.class_test(o, target);
+            pattern.push_str(&format!(" {test}"));
         }
         Ok(pattern)
     }
@@ -207,6 +210,38 @@ impl Compiler<'_> {
         })
     }
 
+    /// The pattern that keeps `node` to the instances of the class `class`: the type index, or
+    /// the class's required links while the index does not hold the class.
+    pub(super) fn class_test(&mut self, node: &str, class: &str) -> String {
+        match self.shapes.get(class).map(|s| s.member.clone()) {
+            Some(Membership::Structural(triples)) => self
+                .structural(node, &triples)
+                .unwrap_or_else(|_| "FILTER(false)".to_string()),
+            Some(Membership::Never) => "FILTER(false)".to_string(),
+            _ => typed(node, class),
+        }
+    }
+
+    /// The links that make `s` an instance of a class whose type index is out of date: each
+    /// required link, with its value when the class fixes one. The dataset holds the admitted
+    /// links the index rests on, so a link here counts as it does there.
+    fn structural(
+        &mut self,
+        s: &str,
+        triples: &[(String, Option<String>)],
+    ) -> Result<String, Error> {
+        let mut body = String::new();
+        for (predicate, value) in triples {
+            let o = self.fresh("o");
+            body.push_str(&format!("{s} {} {o} . ", iri(predicate)?));
+            if let Some(value) = value {
+                let term = crate::perspectives::sparql_store::target_to_storage_term(value);
+                body.push_str(&format!("FILTER(sameTerm({o}, {term})) "));
+            }
+        }
+        Ok(body)
+    }
+
     /// The pattern that binds `s` to each instance of the class.
     pub(super) fn member(&mut self, shape: &ReadShape, s: &str) -> Result<String, Error> {
         match &shape.member {
@@ -224,6 +259,8 @@ impl Compiler<'_> {
                 Ok(format!("{} {marker}", typed(s, &shape.class_iri)))
             }
             Membership::Type => Ok(typed(s, &shape.class_iri)),
+            Membership::Structural(triples) => self.structural(s, triples),
+            Membership::Never => Ok("FILTER(false)".to_string()),
             Membership::Link(predicate) => {
                 let o = self.fresh("o");
                 Ok(format!("{s} {} {o} .", iri(predicate)?))

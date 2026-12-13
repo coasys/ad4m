@@ -129,7 +129,10 @@ pub(crate) fn class_rules(
             required: Vec::new(),
             single: single_valued(&shape),
         };
-        for (predicate, value) in membership_triples(&shape) {
+        let Some(triples) = required_triples(&shape) else {
+            continue;
+        };
+        for (predicate, value) in triples {
             match value {
                 Some(value) => rule.flags.push((predicate, value)),
                 None => rule.required.push(predicate),
@@ -217,8 +220,7 @@ pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option
     triples
         .iter()
         .all(|(predicate, value)| {
-            looks_like_absolute_iri(predicate)
-                && value.as_ref().map_or(true, |v| looks_like_absolute_iri(v))
+            looks_like_absolute_iri(predicate) && value.as_ref().map_or(true, |v| !v.is_empty())
         })
         .then_some(triples)
 }
@@ -315,6 +317,14 @@ pub(crate) fn indexed_class_iris_of(
     resolver: &dyn ShapeResolver,
     uris: &[String],
 ) -> HashMap<String, Vec<String>> {
+    if store.types_dirty() {
+        return structural_classes(&EvalStop::none(), store, resolver, uris, &[]).unwrap_or_else(
+            |e| {
+                log::warn!("structural classification failed: {e}");
+                HashMap::new()
+            },
+        );
+    }
     let mut out = HashMap::new();
     for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
         let mut matches: Vec<(String, usize)> = Vec::new();
@@ -336,6 +346,16 @@ pub(crate) fn indexed_class_iris_of(
 /// [`indexed_class_iris_of`] computed from the links and `pending`: the same rule, without
 /// the index.
 pub(crate) fn subject_class_iris_of_with_pending(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    resolver: &dyn ShapeResolver,
+    uris: &[String],
+    pending: &[(String, String, String)],
+) -> Result<HashMap<String, Vec<String>>, Error> {
+    structural_classes(stop, store, resolver, uris, pending)
+}
+
+fn structural_classes(
     stop: &EvalStop,
     store: &SparqlStore,
     resolver: &dyn ShapeResolver,
@@ -410,14 +430,14 @@ pub(crate) fn subject_class_iris_of_with_pending(
         pairs
             .entry(s.clone())
             .or_default()
-            .insert((p.clone(), o.clone()));
+            .insert((p.clone(), super::sparql_store::canonical_target(o)));
         present.entry(s.clone()).or_default().insert(p.clone());
     }
 
     if !flag_preds.is_empty() {
         let rows = fetch(stop, store, &values_clause, &flag_preds, true)?;
         for row in &rows {
-            let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["o"].as_str()) {
+            let (s, p, o) = match (row["s"].as_str(), row["p"].as_str(), row["target"].as_str()) {
                 (Some(s), Some(p), Some(o)) => (s, p, o),
                 _ => continue,
             };
@@ -460,7 +480,7 @@ pub(crate) fn subject_class_iris_of_with_pending(
         for (class, triples) in &shapes {
             let conforms = triples.iter().all(|(pred, value)| match value {
                 Some(v) => uri_pairs
-                    .map(|p| p.contains(&(pred.clone(), v.clone())))
+                    .map(|p| p.contains(&(pred.clone(), super::sparql_store::canonical_target(v))))
                     .unwrap_or(false),
                 None => uri_present.map(|p| p.contains(pred)).unwrap_or(false),
             });
@@ -502,7 +522,7 @@ fn fetch(
 
     let query = if with_object {
         format!(
-            "SELECT DISTINCT ?s ?p ?o WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?o . }}"
+            "SELECT DISTINCT ?s ?p ?target WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?target . }}"
         )
     } else {
         format!(

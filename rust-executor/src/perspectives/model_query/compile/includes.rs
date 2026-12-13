@@ -61,7 +61,7 @@ impl Compiler<'_> {
                         .polymorphic
                         .unwrap_or(spec.target.is_none() && (field.polymorphic || field.untyped));
                 let guard = if holders.is_empty() {
-                    format!("{} ", typed(&chain.node, &holder.class_iri))
+                    format!("{} ", self.class_test(&chain.node, &holder.class_iri))
                 } else {
                     String::new()
                 };
@@ -144,8 +144,8 @@ impl Compiler<'_> {
                         inner_lines.push(cond);
                     }
                 } else if let Some(t) = &target {
-                    if !polymorphic && t.member == Membership::Type {
-                        inner_lines.push(typed(&member, &t.class_iri));
+                    if !polymorphic && t.member.tests_class() {
+                        inner_lines.push(self.class_test(&member, &t.class_iri));
                     }
                 }
                 let _ = members;
@@ -380,7 +380,7 @@ impl Compiler<'_> {
                     None => String::new(),
                 };
                 let guard = if holders.is_empty() {
-                    format!("{} ", typed(&chain.node, &holder.class_iri))
+                    format!("{} ", self.class_test(&chain.node, &holder.class_iri))
                 } else {
                     String::new()
                 };

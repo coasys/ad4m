@@ -53,7 +53,13 @@ pub fn agent_key(did: &str) -> String {
 
 /// Name the agent a private directory belongs to.
 pub(super) fn write_agent_file(agent_dir: &Path, did: &str) -> Result<(), Error> {
-    std::fs::write(agent_dir.join(AGENT_FILE), did)
+    let path = agent_dir.join(AGENT_FILE);
+    if std::fs::read_to_string(&path).as_deref().ok() == Some(did) {
+        return Ok(());
+    }
+    let tmp = agent_dir.join("agent.tmp");
+    std::fs::write(&tmp, did)?;
+    std::fs::rename(tmp, path)
         .map_err(|e| anyhow!("Failed to write the agent file in {:?}: {}", agent_dir, e))
 }
 
@@ -62,6 +68,7 @@ pub(super) fn write_agent_file(agent_dir: &Path, did: &str) -> Result<(), Error>
 pub(super) struct PrivateStores {
     /// The perspective's data directory; `None` for an in-memory store.
     dir: Option<PathBuf>,
+    closed: std::sync::atomic::AtomicBool,
     stores: RwLock<BTreeMap<String, SparqlStore>>,
 }
 
@@ -69,6 +76,7 @@ impl PrivateStores {
     pub(super) fn new(dir: Option<&Path>) -> Self {
         PrivateStores {
             dir: dir.map(Path::to_path_buf),
+            closed: Default::default(),
             stores: RwLock::new(BTreeMap::new()),
         }
     }
@@ -117,6 +125,9 @@ impl PrivateStores {
             return Ok(store);
         }
         let mut stores = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(anyhow!("private registry closed"));
+        }
         if let Some(store) = stores.get(did) {
             return Ok(store.clone());
         }
@@ -146,8 +157,18 @@ impl PrivateStores {
         entries
             .filter_map(|entry| {
                 let path = entry.ok()?.path();
-                let did = std::fs::read_to_string(path.join(AGENT_FILE)).ok()?;
-                (agent_key(&did) == path.file_name()?.to_str()?).then_some((did, path))
+                if let Ok(did) = std::fs::read_to_string(path.join(AGENT_FILE)) {
+                    if !did.is_empty()
+                        && Some(agent_key(&did).as_str())
+                            == path.file_name().and_then(|n| n.to_str())
+                    {
+                        return Some((did, path));
+                    }
+                }
+                if std::fs::read_dir(&path).map_or(true, |mut it| it.next().is_some()) {
+                    log::error!("Missing or damaged private agent marker at {:?}", path);
+                }
+                None
             })
             .collect()
     }
@@ -160,20 +181,15 @@ impl PrivateStores {
             .insert(did.to_string(), store);
     }
 
-    /// Forget the private store of `did` and delete its directory. The store closes when the
-    /// last clone of it drops.
-    pub(super) fn remove(&self, did: &str) -> Result<(), Error> {
-        let removed = self
-            .stores
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(did);
-        drop(removed);
+    pub(super) fn close(&self) -> Result<(), Error> {
+        let mut stores = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        stores.clear();
         if let Some(dir) = &self.dir {
-            let agent_dir = dir.join(PRIVATE_DIR).join(agent_key(did));
-            if agent_dir.exists() {
-                std::fs::remove_dir_all(&agent_dir)
-                    .map_err(|e| anyhow!("Failed to remove {:?}: {}", agent_dir, e))?;
+            let root = dir.join(PRIVATE_DIR);
+            if root.try_exists()? {
+                std::fs::remove_dir_all(root)?;
             }
         }
         Ok(())
@@ -239,10 +255,13 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                     let mut loader = store.store.bulk_loader();
                     for step in taken {
                         match step {
-                            LoadStep::Quads(quads) => loader.load_ok_quads::<Error, Error>(
-                                quads.into_iter().map(Ok::<_, Error>),
-                            )?,
-                            LoadStep::Commit => return Ok(loader.commit()?),
+                            LoadStep::Quads(quads) => {
+                                loader.load_quads(quads)?;
+                            }
+                            LoadStep::Commit => {
+                                store.invalidate_types();
+                                return Ok(loader.commit()?);
+                            }
                         }
                     }
                     Ok(())
@@ -273,4 +292,89 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
         }
         Ok(())
     }
+}
+
+impl SparqlStore {
+    /// Reserve the destination exclusively and publish only a complete checkpoint.
+    pub(crate) fn move_private(&self, old: &str, new: &str) -> Result<(), Error> {
+        let mut stores = self
+            .private
+            .stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(source) = stores.get(old) else {
+            return Ok(());
+        };
+        if stores.contains_key(new) {
+            return Err(anyhow!("destination private store exists"));
+        }
+        let (target, retired): (_, Option<PathBuf>) = match &self.private.dir {
+            // A store on disk moves by a checkpoint. The web executor has no disk: its in-memory
+            // store moves as it is.
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(root) => {
+                let parent = root.join(PRIVATE_DIR);
+                let dir = parent.join(agent_key(new));
+                std::fs::create_dir(&dir)?;
+                let copy = (|| -> Result<_, Error> {
+                    source.backup(&dir.join("sparql_store"))?;
+                    let opened = Self::open(Some(&dir.to_string_lossy()), Some(self.as_peer()))?;
+                    *opened.type_rules.write().unwrap_or_else(|e| e.into_inner()) =
+                        self.type_rules();
+                    write_agent_file(&dir, new)?;
+                    Ok(opened)
+                })();
+                if copy.is_err() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                (copy?, Some(parent.join(agent_key(old))))
+            }
+            _ => (source.clone(), None),
+        };
+        stores.insert(new.into(), target);
+        stores.remove(old);
+        if let Some(dir) = retired {
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn rekey_preserves_private_data_and_refuses_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = SparqlStore::new(dir.path().to_str()).unwrap();
+    s.private_for_write("old")
+        .unwrap()
+        .store
+        .update("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+        .unwrap();
+    s.private_for_write("taken").unwrap();
+    assert!(s.move_private("old", "taken").is_err());
+    s.move_private("old", "new").unwrap();
+    drop(s);
+    let s = SparqlStore::new(dir.path().to_str()).unwrap();
+    assert!(s.private.get("old").is_none());
+    assert!(s.private.get("taken").unwrap().store.is_empty().unwrap());
+    assert!(!s.private.get("new").unwrap().store.is_empty().unwrap());
+}
+
+#[test]
+fn registry_skips_broken_store_and_stays_closed() {
+    let d = tempfile::tempdir().unwrap();
+    let s = SparqlStore::new(d.path().to_str()).unwrap();
+    s.private_for_write("ok").unwrap();
+    drop(s);
+    let bad = d.path().join(PRIVATE_DIR).join(agent_key("bad"));
+    std::fs::create_dir_all(&bad).unwrap();
+    write_agent_file(&bad, "wrong").unwrap();
+    write_agent_file(&bad, "bad").unwrap();
+    assert!(!bad.join("agent.tmp").exists());
+    std::fs::write(bad.join("sparql_store"), "broken").unwrap();
+    let s = SparqlStore::new(d.path().to_str()).unwrap();
+    assert!(s.private.get("ok").is_some());
+    assert!(s.private.get("bad").is_none());
+    s.discard_private_stores().unwrap();
+    assert!(s.private_for_write("ok").is_err());
+    assert!(!bad.exists());
 }
