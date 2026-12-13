@@ -877,3 +877,11 @@ async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
         );
     }
 }
+
+#[test]
+fn cancel_during_single_scope_scan(){
+let world=small_world(512);
+super::index_path::CANCEL_SCAN.with(|c| c.set(true));
+let err=index_page(&EvalStop::none(),&world.indexed,&world.shape,&query(json!({"limit":512})),&newest_first(0,512)).expect_err("cancel during scan");
+assert!(err.to_string().contains("query cancelled"));
+}

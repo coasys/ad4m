@@ -157,12 +157,13 @@ pub(super) fn index_page(
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
-        let Some(entries) = read_scope(store, scope, newest_first, need)? else {
+        let Some(entries) = read_scope(stop, store, scope, newest_first, need)? else {
             return Ok(None);
         };
         read.extend(entries);
     }
     let mut members: Vec<(String, MemberKey)> = read.into_iter().collect();
+    if let Some(err)=stop.stopped_err("query"){return Err(err); }
     members.sort_by(|(a_id, a), (b_id, b)| {
         let by_time = if newest_first {
             b.t_ms().cmp(&a.t_ms())
@@ -209,6 +210,7 @@ thread_local! {
         std::cell::RefCell::new(None);
     /// Fires in [`index_page`] after the rule check and before its reads, so
     /// a test can start what a concurrent write would.
+    pub(super) static CANCEL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BEFORE_READS: std::cell::RefCell<Option<Box<dyn FnOnce(&SparqlStore)>>> =
         std::cell::RefCell::new(None);
 }
@@ -237,6 +239,7 @@ fn after_reads(store: &SparqlStore) {
 /// entry in the last one's millisecond. `None` when that millisecond holds
 /// more than [`MAX_TIE_READ`] entries past `need`.
 fn read_scope(
+    stop: &EvalStop,
     store: &SparqlStore,
     scope: &Scope,
     newest_first: bool,
@@ -246,6 +249,11 @@ fn read_scope(
     // `need` comes from the caller's limit: reserve for a page, not for it.
     let mut out: Vec<(String, MemberKey)> = Vec::with_capacity(need.min(MAX_RESERVE));
     for item in reader.entries(scope.id(), None, None, newest_first) {
+        if out.len() % 128 == 0 {
+            #[cfg(test)]
+            if out.len()==128 && CANCEL_SCAN.with(|c| c.replace(false)){ stop.cancel(); }
+            if let Some(err)=stop.stopped_err("query"){return Err(err); }
+        }
         let (member, key) = item?;
         if out.len() >= need {
             let boundary = out.last().map(|(_, k)| k.t_ms());
