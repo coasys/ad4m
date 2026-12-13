@@ -633,15 +633,18 @@ async fn overlay_link_mutations(
         .map(|input| {
             let wanted = LinkExpression::from_input_without_proof(input);
             overlay
-                .get_link(
+                .query_links(
                     &crate::perspectives::sparql_store::EvalStop::none(),
-                    &wanted.data.source,
+                    Some(&wanted.data.source),
                     wanted.data.predicate.as_deref(),
-                    &wanted.data.target,
-                    &wanted.author,
-                    &wanted.timestamp,
+                    Some(&wanted.data.target),
+                    None, None, None,
                 )
-                .map(|stored| stored.map(LinkExpression::from))
+                // None is a wildcard for queries, not for mutations.
+                .map(|links| links.into_iter().find(|l|
+                    l.data.predicate == wanted.data.predicate &&
+                    l.author == wanted.author && l.timestamp == wanted.timestamp
+                ).map(LinkExpression::from))
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| WsRpcError::internal(e.to_string()))?
