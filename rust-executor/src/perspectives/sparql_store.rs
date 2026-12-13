@@ -578,7 +578,7 @@ const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 /// [`NamedNode`].  Failure paths (malformed percent-encoding, unparseable
 /// JSON) fall back to safe string literals rather than rejecting the input —
 /// callers expect every wire value to round-trip.
-fn target_to_storage_term(target: &str) -> Term {
+pub(crate) fn target_to_storage_term(target: &str) -> Term {
     use percent_encoding::percent_decode_str;
 
     if let Some(body) = target.strip_prefix("literal:") {
@@ -1029,6 +1029,8 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
 }
 
 /// The link triples of `links`, for the scope index ([`ScopeIndex`]).
+#[cfg(test)]
+thread_local! {static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn diff_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> VerifiedDiff {
     let mut diff = VerifiedDiff::default();
     for link in links {
@@ -1764,6 +1766,7 @@ pub struct SparqlStore {
     scope_index: Arc<ScopeIndex>,
     /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
     /// subjects it touches with them. Empty until the perspective gives its shapes.
+    type_epoch: Arc<std::sync::Mutex<(u64, bool)>>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// The private stores of the agents that wrote `Local` links here ([`private`]). Empty in a
     /// private store.
@@ -2598,7 +2601,7 @@ fn consume_segment(
     stats: &mut LinkImportStats,
     candidates: &mut Candidates,
     private: &mut private::PrivateLoads<'_, '_>,
-    loader: &mut oxigraph::store::BulkLoader<'_>,
+    loader: &mut Transaction<'_>,
 ) -> Result<(), Error> {
     let mut quads: Vec<Result<Quad, Error>> = Vec::new();
     let mut owned: HashMap<String, Vec<Quad>> = HashMap::new();
@@ -2677,7 +2680,9 @@ fn consume_segment(
             }
         }
     }
-    loader.load_ok_quads::<Error, Error>(quads)?;
+    for quad in quads {
+        loader.insert(&quad?);
+    }
     for (owner, quads) in owned {
         private.load(owner, quads)?;
     }
@@ -2715,6 +2720,8 @@ impl SparqlStore {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
+                let version = store_path.join("AD4M_FORMAT");
+                let existing = store_path.try_exists()?;
                 std::fs::create_dir_all(&store_path).map_err(|e| {
                     anyhow!(
                         "Failed to create SPARQL store directory {:?}: {}",
@@ -2722,6 +2729,13 @@ impl SparqlStore {
                         e
                     )
                 })?;
+                if existing {
+                    if std::fs::read_to_string(&version).ok().as_deref() != Some("2") {
+                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; use a new data directory",store_path));
+                    }
+                } else {
+                    std::fs::write(version, "2")?;
+                }
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
                 Store::open_with_options(
                     &store_path,
@@ -2749,6 +2763,7 @@ impl SparqlStore {
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             scope_index,
+            type_epoch: Default::default(),
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             private: Arc::new(private::PrivateStores::new(
                 private_dir.as_deref().filter(|_| peer.is_none()),
@@ -2793,6 +2808,10 @@ impl SparqlStore {
         } else {
             Vec::new()
         };
+        #[cfg(test)]
+        if FAIL_INDEX_COMMIT.with(|f| f.replace(false)) {
+            return Err(anyhow!("injected index commit failure"));
+        }
         tx.commit()?;
         if deltas
             .iter()
@@ -2917,6 +2936,7 @@ impl SparqlStore {
                         }
                         Err(e) => {
                             log::error!("Scope index: build of {} failed: {e}", rule.class);
+                            if let Ok(mut builds)=index.builds.lock(){builds.failed(rule.clone());}
                             break;
                         }
                     }
@@ -3041,6 +3061,31 @@ impl SparqlStore {
     }
 
     /// The rules the type index uses now.
+    pub(crate) fn invalidate_types(&self) -> u64 {
+        let mut state = self.type_epoch.lock().unwrap();
+        state.0 += 1;
+        state.1 = true;
+        state.0
+    }
+
+    pub(crate) fn types_dirty(&self) -> bool {
+        self.type_epoch.lock().unwrap().1
+    }
+
+    pub(crate) fn publish_types(
+        &self,
+        generation: u64,
+        rules: Result<TypeRules, Error>,
+    ) -> Result<(), Error> {
+        let rules = rules?;
+        let mut state = self.type_epoch.lock().unwrap();
+        if state.0 == generation {
+            self.set_type_rules(rules)?;
+            state.1 = false;
+        }
+        Ok(())
+    }
+
     pub(crate) fn type_rules(&self) -> Arc<TypeRules> {
         self.type_rules
             .read()
@@ -3057,6 +3102,9 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
+        if *self.type_rules() == rules {
+            return Ok(0);
+        }
         let held = type_index::rebuild(&mut tx, self.peer_store(), &rules)?;
         tx.commit()?;
         for private in self.private.all() {
@@ -3904,6 +3952,7 @@ impl SparqlStore {
     /// Gives every link stored before verdicts (a `proofValid` annotation and no
     /// `linkVerdict`) the verdict it had: `valid` for `proofValid true`, else
     /// `invalid:badSignature`. Idempotent; answers how many links it changed.
+    /// No commit_indexed needed: this migration never changes proofValid, so scope membership is unchanged.
     pub fn migrate_link_verdicts(&self) -> Result<usize, Error> {
         let _writer = self
             .writer
@@ -4876,6 +4925,7 @@ impl SparqlStore {
         self.store
             .backup(target)
             .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))?;
+        std::fs::write(target.join("AD4M_FORMAT"), "2")?;
         // The private stores go beside it, in the layout of a perspective's directory
         // (`private/{agent-key}/sparql_store`), so a restore brings them back.
         let Some(perspective_dir) = target.parent() else {
@@ -5148,7 +5198,7 @@ impl SparqlStore {
             let mut stats = LinkImportStats::default();
             let mut candidates = Candidates::new();
             let mut private = private::PrivateLoads::new(scope, self);
-            let mut loader = self.store.bulk_loader();
+            let mut loader = self.store.start_transaction()?;
             let mut load_result: Result<(), Error> = Ok(());
             // `seen` dedups reifiers by their 64-bit `reifier_with_key`
             // keys: a collision would refuse two different reifiers — a
@@ -5222,8 +5272,7 @@ impl SparqlStore {
             if consumed != sent {
                 return Err(anyhow!("Perspective import: a worker dropped a segment"));
             }
-            // The commit ingests the staged SSTs into the manifest —
-            // durable without a memtable flush.
+            type_index::rebuild(&mut loader, self.peer_store(), &self.type_rules())?;
             loader.commit()?;
             private.commit()?;
             Ok((stats, candidates))
@@ -5326,6 +5375,7 @@ impl SparqlStore {
                 diff.push(s.clone(), triple.predicate.clone(), triple.object.clone());
             }
         }
+        type_index::rebuild(&mut tx, &self.type_rules())?;
         self.commit_indexed(tx, &diff)?;
         self.note_write(WriteDelta::Other);
         Ok(metadata_links.len())
@@ -5381,6 +5431,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
+        type_index::rebuild(&mut tx, &self.type_rules())?;
         self.commit_indexed(tx, &diff_of([link]))?;
         self.note_write(WriteDelta::Other);
         Ok(())
@@ -5576,6 +5627,28 @@ mod tests {
         }
     }
 
+    use crate::perspectives::scope_index::test_support::{
+        flag_link, index_view, message_shape, T0,
+    };
+    fn ready_message(store: &SparqlStore) {
+        let (rule, _) = store
+            .scope_index_register(&message_shape())
+            .unwrap()
+            .unwrap();
+        store.scope_index_build_now(&rule).unwrap();
+    }
+    #[test]
+    fn failed_diff_rolls_back_ready_index() {
+        let store = new_service();
+        ready_message(&store);
+        let flag = flag_link(&TestSigner::generate(), "si://rollback", T0);
+        let before = index_view(&store);
+        let rdf = quads_of(&store);
+        FAIL_INDEX_COMMIT.with(|f| f.set(true));
+        assert!(store.apply_diff(&[], &[flag], true).is_err());
+        assert_eq!(before, index_view(&store));
+        assert_eq!(rdf, quads_of(&store));
+    }
     fn new_service() -> SparqlStore {
         SparqlStore::new(None).unwrap()
     }
@@ -7298,7 +7371,10 @@ mod tests {
             only_the_writers_mention(&writer)
         );
 
+        ready_message(&svc);
+        let snapshot = index_view(&svc);
         assert_eq!(svc.purge_link_metadata_links().unwrap(), forged.len());
+        assert_eq!(snapshot, index_view(&svc));
         assert_eq!(
             mention_rows(&svc, &me.did),
             only_the_writers_mention(&writer)
@@ -10654,6 +10730,8 @@ mod tests {
         ]);
 
         let imported = new_service();
+        ready_message(&imported);
+        let snapshot = index_view(&imported);
         imported.add_link(&stored).unwrap();
         let before = quads_of(&imported);
         let err = imported
@@ -10661,6 +10739,7 @@ mod tests {
             .import_links_file(file.path(), &ImportSigners::default())
             .unwrap_err()
             .to_string();
+        assert_eq!(snapshot, index_view(&imported));
         assert!(err.contains("repeats a reifier"), "{err}");
         assert_eq!(
             quads_of(&imported),
@@ -10990,6 +11069,22 @@ mod tests {
     /// The segmented path reads any JSON layout — here a compact
     /// document — not only the pretty-printed shape the exporter writes.
     #[test]
+    fn refuses_unknown_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparql_store");
+        std::fs::create_dir(&path).unwrap();
+        for version in [None, Some("0")] {
+            if let Some(v) = version {
+                std::fs::write(path.join("AD4M_FORMAT"), v).unwrap();
+            }
+            assert!(SparqlStore::new(dir.path().to_str())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("new data directory"));
+        }
+    }
+    #[test]
     fn import_reads_a_compact_export_file() {
         let signer = TestSigner::generate();
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -11003,10 +11098,24 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: "ad4m://Doc".into(),
+                flags: vec![],
+                required: vec!["ad4m://p".into()],
+                single: vec![],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
         let stats = svc
-            .import_links_file(file.path(), &ImportSigners::default())
+            .import_links_file(file.path(), &ImportSigners::unlisted(signer.multikey()))
             .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "ad4m://s"),
+            vec!["ad4m://Doc"]
+        );
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
 

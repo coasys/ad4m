@@ -65,6 +65,7 @@ impl Default for BatchLimits {
 /// The builds of one store: one runs, the others wait in order.
 #[derive(Default, Debug)]
 pub struct BuildQueue {
+    failed: Vec<(ClassRule, std::time::Instant)>,
     waiting: VecDeque<ClassRule>,
     running: Option<ClassRule>,
     /// A worker thread takes builds from the queue.
@@ -72,11 +73,16 @@ pub struct BuildQueue {
 }
 
 impl BuildQueue {
+    pub(crate) fn failed(&mut self, rule: ClassRule) {
+        self.failed.push((rule, std::time::Instant::now()));
+    }
     /// Queue `rule`'s build, unless it waits or runs already. A waiting build
     /// of the same class under another rule is replaced. Returns whether the
     /// caller must start a worker.
     pub fn push(&mut self, rule: ClassRule) -> bool {
-        if self.contains(&rule) {
+        self.failed
+            .retain(|(_, t)| t.elapsed() < std::time::Duration::from_secs(30));
+        if self.failed.iter().any(|(r, _)| r == &rule) || self.contains(&rule) {
             return false;
         }
         match self.waiting.iter_mut().find(|r| r.id == rule.id) {

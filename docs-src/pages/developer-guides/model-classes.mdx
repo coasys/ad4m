@@ -100,7 +100,7 @@ A minimal shape's JSON form looks like this:
     }
   ],
   "constructor_actions": [
-    { "action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "recipe://Recipe" }
+    { "action": "addLink", "source": "this", "predicate": "rdf:type", "target": "recipe://Recipe" }
   ]
 }
 ```
@@ -117,7 +117,7 @@ The same shape in Turtle:
   sh:targetClass <recipe://Recipe> ;
   sh:property [
     sh:path <recipe://name> ;
-    sh:datatype <xsd:string> ;
+    sh:datatype xsd:string ;
     sh:minCount 1 ;
     sh:maxCount 1
   ] ;

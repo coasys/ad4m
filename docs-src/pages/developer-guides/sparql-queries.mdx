@@ -12,13 +12,13 @@ AD4M stores each link as one triple plus an [RDF 1.2 reifier](https://www.w3.org
 <user://alice> <app://follows> <user://bob> .
 
 <link:abc123> rdf:reifies <<( <user://alice> <app://follows> <user://bob> )>> ;
-    <ad4m://ontology/author>     <did:key:z6Mk...> ;
-    <ad4m://ontology/timestamp>  "2026-06-15T10:30:00.000Z"^^xsd:dateTime ;
-    <ad4m://ontology/proofValid> true ;
-    <ad4m://ontology/status>     "Shared" .
+    ad4m:author     <did:key:z6Mk...> ;
+    ad4m:timestamp  "2026-06-15T10:30:00.000Z"^^xsd:dateTime ;
+    ad4m:proofValid true ;
+    ad4m:status     "Shared" .
 ```
 
-The author is the DID as an IRI, the timestamp is an `xsd:dateTime` and `proofValid` is a boolean, so `FILTER` and `ORDER BY` compare them without a cast. The status is the string `"Shared"` or `"Local"`. A query result gives each value as a string. A timestamp reads as UTC with milliseconds (`2026-06-15T10:30:00.000Z`). When a link was signed over a different time text, its reifier also holds that text in `ad4m://ontology/wireTimestamp`.
+The author is the DID as an IRI, the timestamp is an `xsd:dateTime` and `proofValid` is a boolean, so `FILTER` and `ORDER BY` compare them without a cast. The status is the string `"Shared"` or `"Local"`. A query result gives each value as a string. A timestamp reads as UTC with milliseconds (`2026-06-15T10:30:00.000Z`). When a link was signed over a different time text, its reifier also holds that text in `ad4m:wireTimestamp`.
 
 Match the triple to read the data. Match the reifier to read who wrote it and when.
 
@@ -320,3 +320,5 @@ await perspective.remove(link);
 - [Model Classes Guide](/developer-guides/model-classes) — Using Ad4mModel with the SPARQL engine
 - [Perspectives](/perspectives) — Understanding perspectives and links
 - [Social DNA](/social-dna) — Advanced query patterns with SDNA
+
+AD4M automatically declares the standard prefixes used in these SPARQL examples.

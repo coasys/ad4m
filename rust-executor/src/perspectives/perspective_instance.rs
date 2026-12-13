@@ -966,6 +966,16 @@ struct PerspectiveShapeResolver<'a> {
 }
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
+    fn has_type_rule(&self, class: &str) -> bool {
+        !self.store.types_dirty()
+            && self
+                .store
+                .type_rules()
+                .classes
+                .iter()
+                .any(|r| r.class == class)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
         // The read guard is taken and released before the match: a scrutinee
         // temporary lives for the whole match, and the `None` arm takes the
@@ -4674,7 +4684,13 @@ impl PerspectiveInstance {
         if rewrites.is_empty() {
             return;
         }
-        self.clear_shape_cache();
+        if touches_shape(
+            rewrites
+                .iter()
+                .flat_map(|(old, new)| [&old.data, &new.data]),
+        ) {
+            self.clear_shape_cache();
+        }
         let diff = rewrite_diff(&rewrites);
         self.update_prolog_engines(diff.clone()).await;
         self.schedule_flow_consensus_pass(&diff);

@@ -123,8 +123,11 @@ impl World {
     /// authors and forged flags; channel links and `has_child` links, some
     /// forged; and removals. Half the links come before the index is built,
     /// half after.
-    fn random(seed: u64, members: usize) -> Self {
-        let world = World::empty();
+    fn random(seed: u64, members: usize, path: Option<&str>) -> Self {
+        let world = World::with_stores(
+            SparqlStore::new(path).unwrap(),
+            SparqlStore::new(None).unwrap(),
+        );
         let mut rng = StdRng::seed_from_u64(seed);
         let signers = [TestSigner::generate(), TestSigner::generate()];
         let mut adds: Vec<LinkExpression> = Vec::new();
@@ -319,7 +322,14 @@ async fn the_index_path_equals_the_sparql_path_on_random_queries() {
     let mut fast = 0;
     let mut total = 0;
     for (seed, members) in [(1u64, 240usize), (2, 120), (3, 360)] {
-        let world = World::random(seed, members);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store");
+        let path = if seed == 3 { db.to_str() } else { None };
+        let mut world = World::random(seed, members, path);
+        if path.is_some() {
+            drop(world.indexed);
+            world.indexed = SparqlStore::new(path).unwrap();
+        }
         let mut rng = StdRng::seed_from_u64(seed * 1000);
         for n in 0..334 {
             let (input, eligible, q) = random_query(&mut rng, &world);
@@ -868,7 +878,7 @@ fn a_clear_that_ends_during_the_reads_goes_to_sparql() {
 /// then, which the planner answers by one lookup per `?source`.
 #[tokio::test]
 async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
-    let world = World::random(7, 60);
+    let world = World::random(7, 60, None);
     let before = world.indexed.queries_run().len();
     let q = query(json!({"limit": 10, "order": {"timestamp": "DESC"}}));
     let used = world.compare(&q, "newest 10").await;
@@ -889,4 +899,38 @@ async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
             "the predicates filter the links of the bound sources:\n{sparql}"
         );
     }
+}
+
+#[test]
+fn cancel_during_single_scope_scan() {
+    let world = small_world(512);
+    super::index_path::CANCEL_SCAN.with(|c| c.set(true));
+    let err = index_page(
+        &EvalStop::none(),
+        &world.indexed,
+        &world.shape,
+        &query(json!({"limit":512})),
+        &newest_first(0, 512),
+    )
+    .expect_err("cancel during scan");
+    assert!(err.to_string().contains("query cancelled"));
+}
+
+#[tokio::test]
+async fn leap_second_uses_sparql_order() {
+    let world = World::empty();
+    let s = TestSigner::generate();
+    let mut leap = flag_link(&s, "si://leap", 1483228800900);
+    let status = leap.status.clone();
+    leap = LinkExpression::from(s.sign_at(leap.data, "2016-12-31T23:59:60.900Z".parse().unwrap()));
+    leap.status = status;
+    assert!(leap.compute_proof_valid());
+    world.add(&leap);
+    world.add(&flag_link(&s, "si://next", 1483228800100));
+    world.index();
+    assert!(
+        !world
+            .compare(&query(json!({"limit":2})), "leap second")
+            .await
+    );
 }
