@@ -1646,6 +1646,8 @@ pub struct SparqlStore {
     /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
     /// subjects it touches with them. Empty until the perspective gives its shapes.
     type_epoch: Arc<std::sync::Mutex<(u64, bool)>>,
+    /// Bulk loads bypass incremental maintenance. Only a committed rebuild resets this.
+    rebuild_after_import: Arc<std::sync::atomic::AtomicBool>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
@@ -2574,6 +2576,7 @@ impl SparqlStore {
             writer: Arc::new(Mutex::new(())),
             scope_index,
             type_epoch: Default::default(),
+            rebuild_after_import: Default::default(),
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -2921,11 +2924,17 @@ impl SparqlStore {
 
     fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
         let mut tx = self.store.start_transaction()?;
-        if *self.type_rules() == rules {
+        if !self
+            .rebuild_after_import
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && *self.type_rules() == rules
+        {
             return Ok(0);
         }
         let held = type_index::rebuild(&mut tx, &rules)?;
         tx.commit()?;
+        self.rebuild_after_import
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
         self.note_write(WriteDelta::Other);
         Ok(held)
@@ -4691,6 +4700,13 @@ impl SparqlStore {
             }
             // The commit ingests the staged SSTs into the manifest —
             // durable without a memtable flush.
+            // The writer lock excludes publication. Invalidate before links become visible;
+            // even a failed refresh must not let a later equal-rules retry skip the rebuild.
+            if stats.imported > 0 {
+                self.invalidate_types();
+                self.rebuild_after_import
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             loader.commit()?;
             Ok((stats, candidates))
         })?;
@@ -9415,6 +9431,56 @@ mod tests {
         expected.sort_by_key(&key);
         imported.sort_by_key(&key);
         assert_eq!(imported, expected);
+    }
+
+    #[test]
+    fn import_refreshes_members_and_current_values_with_unchanged_rules() {
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let svc = new_service();
+        let rules = TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: "t://Post".into(),
+                flags: vec![],
+                required: vec!["t://text".into()],
+                single: vec![current::SingleProperty {
+                    predicate: "t://text".into(),
+                    local: false,
+                }],
+            }],
+            ..Default::default()
+        };
+        svc.set_type_rules(rules.clone()).unwrap();
+        let signed = |s, t| make_link(&signer, s, "t://text", t);
+        svc.add_link(&signed("t://a", "t://old")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let file = export_file(vec![
+            (signed("t://a", "t://later"), LinkStatus::Shared).into(),
+            (signed("t://b", "t://first"), LinkStatus::Shared).into(),
+        ]);
+        svc.import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
+        assert!(svc.types_dirty());
+        // The perspective republishes its shapes immediately after the load.
+        svc.publish_types(svc.invalidate_types(), Ok(rules))
+            .unwrap();
+        assert!(!svc.types_dirty());
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://b"),
+            vec!["t://Post"]
+        );
+        let values = svc
+            .query(
+                &EvalStop::none(),
+                "SELECT ?value WHERE { GRAPH <ad4m://derived/current> { ?s <t://text> ?value } }",
+            )
+            .unwrap();
+        assert!(
+            values.contains("t://later")
+                && values.contains("t://first")
+                && !values.contains("t://old"),
+            "{values}"
+        );
     }
 
     /// The verdict is computed from the signature, never trusted from the
