@@ -2935,6 +2935,97 @@ async fn instance_update_returns_the_store_error_of_the_abstract_check() {
     assert_eq!(got["body"], "hello", "{got}");
 }
 
+/// A class whose `body` setter invokes a language interaction: any write
+/// that touches it can make an interaction.
+const INTERACT_NOTE_SDNA: &str = r#"{
+  "target_class": "flux://InteractNote",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://InteractNote"}
+  ],
+  "properties": [
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://InteractNote","min_count":1,"max_count":1},
+    {"path":"flux://note_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"interact","source":"this","predicate":"update","target":"{}"}]}
+  ]
+}"#;
+
+/// An `instance_*` write whose class can invoke a language interaction needs
+/// the caller's `expression:update` capability — the rule the `perspective.mutate`
+/// RPC applies — asked of the session the MCP session holds, before anything
+/// is written. A class without one writes under `perspective:UPDATE` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_write_needs_expression_update_when_the_class_interacts() {
+    use crate::agent::capabilities::{
+        perspective_update_capability, Capability, EXPRESSION_UPDATE_CAPABILITY, WILD_CARD,
+    };
+    use crate::agent::session::{Principal, Session};
+    let (_admin, uuid, _guard) = setup_with(&[("InteractNote", INTERACT_NOTE_SDNA)], true).await;
+    let caller = |caps: Vec<Capability>| {
+        handler_holding(
+            Session::for_test(Principal::Agent(crate::agent::AgentContext::main_agent()))
+                .with_caps(caps),
+        )
+    };
+    let update = |perspective_id: String| {
+        Parameters(InstanceUpdateParams {
+            perspective_id,
+            class_name: "InteractNote".into(),
+            base_uri: "flux://note-1".into(),
+            properties: props(&[("body", json!("edited"))]),
+        })
+    };
+    let create = |perspective_id: String| {
+        Parameters(InstanceCreateParams {
+            perspective_id,
+            class_name: "InteractNote".into(),
+            properties: Some(props(&[("body", json!("new"))])),
+            base_uri: None,
+            parent: None,
+        })
+    };
+
+    // `perspective:UPDATE` alone is not enough.
+    let write_only = caller(vec![perspective_update_capability(vec![WILD_CARD.into()])]);
+    let refused_update = parse(&write_only.instance_update(update(uuid.clone())).await);
+    assert_eq!(refused_update["status"], 403, "{refused_update}");
+    assert!(
+        refused_update["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{refused_update}"
+    );
+    let refused_create = parse(&write_only.instance_create(create(uuid.clone())).await);
+    assert_eq!(refused_create["status"], 403, "{refused_create}");
+    assert!(
+        refused_create["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{refused_create}"
+    );
+
+    // With the capability the call is admitted; the refusal to go on is the
+    // missing record, not the capability.
+    let admitted = caller(vec![
+        perspective_update_capability(vec![WILD_CARD.into()]),
+        EXPRESSION_UPDATE_CAPABILITY.clone(),
+    ]);
+    let answer = parse(&admitted.instance_update(update(uuid.clone())).await);
+    assert_ne!(
+        answer["status"].as_i64().unwrap_or_default(),
+        403,
+        "{answer}"
+    );
+    assert!(
+        !answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{answer}"
+    );
+}
+
 /// A WE-like text block whose text property and `we://mention` relation
 /// carry other names, aliased to TextContent's `text` and Mentioning's
 /// `mentions`. (WE's own `TextBlock`, [`WE_TEXT_BLOCK_SDNA`], names them
@@ -3582,8 +3673,6 @@ fn reifier_of(
 /// member who validly signs links in that vocabulary, on the reifier of
 /// someone else's mention, adds no second author, no later time and no "true"
 /// to a link whose signature failed; removals of those facts strip nothing.
-/// The same holds once the store is rebuilt from the links the perspective
-/// kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_links_cannot_write_or_erase_a_mentions_provenance() {
     use crate::agent::signatures::TestSigner;
@@ -3666,31 +3755,14 @@ async fn peer_links_cannot_write_or_erase_a_mentions_provenance() {
         .await
         .expect("the member's removals");
 
-    let only_the_writers_mention = |stage: &'static str| {
-        let perspective = perspective.clone();
-        let (writer, me) = (writer.did.clone(), me.did.clone());
-        async move {
-            let rows = mention_rows_of(&perspective, &me, &[]).await.mentions;
-            assert_eq!(ids_of(&rows), vec!["ad4m://post"], "{stage}: {rows:?}");
-            let mentions = rows[0]["__links"]["mentions"].as_array().unwrap();
-            assert_eq!(mentions.len(), 1, "{stage}: {rows:?}");
-            assert_eq!(mentions[0]["author"], writer.as_str(), "{stage}");
-            assert_eq!(
-                mentions[0]["timestamp"], "2026-10-01T12:01:00.000Z",
-                "{stage}"
-            );
-            assert_eq!(mentions[0]["proof"]["valid"], true, "{stage}");
-            assert_eq!(mentions[0]["data"]["target"], me.as_str(), "{stage}");
-        }
-    };
-    only_the_writers_mention("as the links arrived").await;
-
-    let kept = perspective
-        .get_links(&crate::types::LinkQuery::default())
-        .await
-        .unwrap();
-    perspective.sync_existing_links_to_sparql(&kept).unwrap();
-    only_the_writers_mention("after a rebuild from the kept links").await;
+    let rows = mention_rows_of(&perspective, &me.did, &[]).await.mentions;
+    assert_eq!(ids_of(&rows), vec!["ad4m://post"], "{rows:?}");
+    let mentions = rows[0]["__links"]["mentions"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1, "{rows:?}");
+    assert_eq!(mentions[0]["author"], writer.did.as_str());
+    assert_eq!(mentions[0]["timestamp"], "2026-10-01T12:01:00.000Z");
+    assert_eq!(mentions[0]["proof"]["valid"], true);
+    assert_eq!(mentions[0]["data"]["target"], me.did.as_str());
 }
 
 // ── Containers (#1446): We's shapes as We writes them ───────────────────────

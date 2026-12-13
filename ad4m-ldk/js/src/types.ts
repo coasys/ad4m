@@ -160,7 +160,7 @@ export interface KeyIndexEntry {
     keyId: string;
     added: number;
     /**
-     * Seq of the revoke that ended it, the rotate that replaced it (a master key), or the event
+     * Seq of the revoke that ended it, the rotate that rotated it out (a master key), or the event
      * that ended the log. `null` for a key that was only unlinked.
      */
     revoked: number | null;

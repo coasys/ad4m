@@ -418,6 +418,17 @@ impl Ad4mMcpHandler {
                     "Error: {refusal}"
                 ))]));
             }
+            // A create is the one generated write that runs the class's
+            // actions — every other generated write puts raw links — so only
+            // it can invoke a language interaction.
+            if operation == "create" {
+                if let Err(e) = self
+                    .admit_interaction_write(&perspective, &[(name.clone(), None)])
+                    .await
+                {
+                    return Ok(CallToolResult::error(vec![Content::text(e)]));
+                }
+            }
             name
         };
 
@@ -544,7 +555,8 @@ impl Ad4mMcpHandler {
         )
         .await
         {
-            Ok(_) => {
+            Ok(created) => {
+                let expression_address = created.base_uri;
                 // If parent is provided, add as child
                 if let Some(parent_addr) = parent {
                     let parent_encoded = Self::wrap_bare_as_literal(&parent_addr);

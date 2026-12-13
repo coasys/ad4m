@@ -163,12 +163,14 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             }
         })
 
-        it("setUnytMembraneProof() refuses an empty proof", async () => {
+        it("setUnytMembraneProof() needs the admin credential", async () => {
             const ad4mClient = testContext.ad4mClient!
-            // A non-empty proof starts the Unyt DNA install, so only the
-            // validation path runs here.
+            // The test executors run without an admin credential, so this client
+            // is the tokenless loopback operator. The call replaces the wallet and
+            // refuses that operator before it reads the proof. The empty-proof
+            // validation runs with an admin credential in the Rust api tests.
             const error = await ad4mClient.runtime.setUnytMembraneProof("").catch(e => e)
-            expect(error.status, error.message).to.equal(400)
+            expect(error.status, error.message).to.equal(403)
         })
 
         it("unytVersionInfo() reports the bundled version and the install state", async () => {
