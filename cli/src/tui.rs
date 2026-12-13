@@ -547,8 +547,10 @@ fn engage(flags: &mut ModeFlags, ops: &mut dyn ModeOps, step: SetupStep) -> io::
             flags.alternate = true;
         }
         SetupStep::Mouse => {
-            ops.enable_mouse()?;
+            // The enable write is several sequences. Record the mode first so
+            // a short write still gets a disable on the way out.
             flags.mouse = true;
+            ops.enable_mouse()?;
         }
         SetupStep::Cursor => {
             ops.hide_cursor()?;
@@ -1346,5 +1348,24 @@ mod tests {
         ops.fail = None;
         flags.restore(&mut ops).unwrap();
         assert!(flags.is_idle());
+    }
+
+    #[test]
+    fn a_failed_mouse_enable_is_still_disabled_on_restore() {
+        let mut flags = ModeFlags::default();
+        let mut ops = FakeOps {
+            fail: Some("enable_mouse"),
+            calls: Vec::new(),
+        };
+        let error = engage(&mut flags, &mut ops, SetupStep::Mouse).unwrap_err();
+        assert_eq!(error.to_string(), "enable_mouse");
+        assert!(
+            flags.mouse,
+            "cleanup must disable mouse reporting even when enable fails"
+        );
+        flags.restore(&mut ops).unwrap();
+        assert!(!flags.mouse);
+        assert!(flags.is_idle());
+        assert_eq!(ops.calls, vec!["enable_mouse", "disable_mouse"]);
     }
 }
