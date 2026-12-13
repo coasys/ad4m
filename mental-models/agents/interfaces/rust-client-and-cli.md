@@ -12,17 +12,19 @@
 
 A plaintext executor that is not on loopback is refused before a credential is sent, unless `--allow-insecure-remote` is set. `ad4m log` reads `~/.ad4m/ad4m.log` and does not open a socket.
 
-Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime`, `expression`, and the Unyt commands that need an executor) use the token in this order:
+Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime`, `expression`) use the token in this order:
 
 1. With `--admin-credential`, the CLI uses it as the token (operator).
 2. `--no-capability` sends no token.
 3. Otherwise the command sends the token stored for that URL. `agent lock`, `agent unlock` and `agent generate` send it when one is stored, and send none when it is not. Any other command on loopback sends none when nothing is stored. A remote command with nothing stored stops and tells the operator to run `ad4m login`.
 
+`ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` requires `--admin-credential`. `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
+
 `ad4m-executor`:
 
 | Command | Does |
 |---|---|
-| `init [--data-path] [--network-bootstrap-seed] [--operator <did:scid>] [--reset]` | prepares the data directory and seed; `--operator` records the operator ([Person identity](../identity/person-identity/README.md)); `--reset` empties the folder first under its lock (the reset conditions live in [Executor data](../executor/data.md)) and drops the `ad4m` CLI login for the port in that folder's `executor-port` (every loopback host, this version and older same-minor copies), the legacy capability-token file, and the Unyt host session. A folder with no `executor-port` file does not clear a port's tokens. The next `run` starts with no agent |
+| `init [--data-path] [--network-bootstrap-seed] [--operator <did:scid>] [--reset]` | prepares the data directory and seed; `--operator` records the operator ([Person identity](../identity/person-identity/README.md)); `--reset` empties the folder first under its lock (the reset conditions live in [Executor data](../executor/data.md)) and drops the `ad4m` CLI login for the port in that folder's `executor-port` (every loopback host, this version and older same-minor copies, including a login that is still only in `tokens.json`), the legacy capability-token file, and the Unyt host session. A folder with no `executor-port` file does not clear a port's tokens. The next `run` starts with no agent |
 | `run [flags]` | merges config file, `AD4M_*` and flags ([Executor config](../executor/config.md)), calls `rust_executor::run`, optionally `unlock_agent_at_startup`, then `exit_when_api_fails` |
 | `config print` | prints the merged config with secrets redacted |
 | `claim <offer> [--hint] [--no-wait]` | with the admin credential, claims an identity's offer (`identity.claimOffer`), prints the match code and waits for the confirmation (`identity.joinStatus`) |
