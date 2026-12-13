@@ -35,7 +35,12 @@ use serde_json::Value;
 /// What the installed shapes say about abstract classes, and how many times
 /// they have changed. A subscription over an abstract class keeps the
 /// generation it resolved at and resolves again when it moves.
-#[derive(Default)]
+///
+/// Generations are drawn from one process-wide counter, never counted per
+/// cache: a number names one shape state of one cache. Two caches (the base
+/// and an owner's overlay, or a removed overlay and the rejoined owner's new
+/// one) never share a generation, so a subscription or a model query run
+/// keyed by a generation from one scope never matches another scope.
 pub(super) struct AbstractCache {
     pub(super) generation: u64,
     index: Option<Arc<AbstractIndex>>,
@@ -49,6 +54,32 @@ pub(super) struct AbstractCache {
     /// `register_shapes` compares a registration's expected links against
     /// it instead of reading the store again.
     pub(super) own_links: Option<Arc<super::shapes::OwnLinks>>,
+}
+
+/// The next generation of any [`AbstractCache`]. Starts at 1: no cache uses 0.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for AbstractCache {
+    fn default() -> Self {
+        Self {
+            generation: next_generation(),
+            index: None,
+            resolved: HashMap::new(),
+            containment: None,
+            registry: None,
+            own_links: None,
+        }
+    }
+}
+
+impl AbstractCache {
+    /// Drop everything derived from the shapes and move to a new generation.
+    pub(super) fn forget(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// The classes a model query or subscription reads: those it names, or an
@@ -86,13 +117,13 @@ impl PerspectiveInstance {
     /// The installed shapes changed (added, refreshed or synced in): which
     /// classes are abstract, their aliases and resolutions may have too.
     pub(super) fn forget_derived_shapes(&self) {
-        let mut cache = self.abstract_cache.write().unwrap();
-        cache.generation += 1;
-        cache.index = None;
-        cache.resolved.clear();
-        cache.containment = None;
-        cache.registry = None;
-        cache.own_links = None;
+        self.abstract_cache.write().unwrap().forget();
+        // A base shape change is also a shape change of every owner's scope
+        // (base + overlay): an owner cache resolved against the old base
+        // shapes must not answer again.
+        if self.sparql_store.overlay_owner().is_none() {
+            self.overlays.forget_derived_shapes();
+        }
     }
 
     /// How many times the installed shapes have changed. Read it *before*

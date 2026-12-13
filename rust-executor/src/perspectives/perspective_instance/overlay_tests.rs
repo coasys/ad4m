@@ -1067,3 +1067,46 @@ async fn a_handle_update_waits_for_the_overlay_revision_lock() {
     let handle = rename.await.unwrap().unwrap();
     assert_eq!(handle.name.as_deref(), Some("renamed-during-rekey"));
 }
+
+/// CodeRabbit (abstract cache identity): generations are process-unique, so
+/// the base cache and an owner's cache never report the same number — a
+/// subscription that resolved against the base is always stale in a scope.
+#[tokio::test]
+async fn base_and_owner_abstract_generations_never_collide() {
+    let p = perspective().await;
+    p.ensure_overlay(ALICE).unwrap();
+    let base = p.shapes_generation();
+    let owner = p.scoped_view(Some(ALICE)).shapes_generation();
+    assert_ne!(base, owner);
+    p.scoped_view(Some(ALICE)).forget_derived_shapes();
+    assert_ne!(p.shapes_generation(), p.scoped_view(Some(ALICE)).shapes_generation());
+}
+
+/// CodeRabbit (stale owner cache): a base shape change moves every owner's
+/// abstract generation too, so owner views resolve again.
+#[tokio::test]
+async fn base_shape_change_invalidates_owner_abstract_caches() {
+    let p = perspective().await;
+    p.ensure_overlay(ALICE).unwrap();
+    let before = p.scoped_view(Some(ALICE)).shapes_generation();
+    p.clear_shape_cache();
+    let after = p.scoped_view(Some(ALICE)).shapes_generation();
+    assert_ne!(before, after);
+    // An owner-only change leaves the base alone.
+    let base = p.shapes_generation();
+    p.scoped_view(Some(ALICE)).clear_shape_cache();
+    assert_eq!(p.shapes_generation(), base);
+}
+
+/// CodeRabbit (runner key): a rejoined owner gets a new abstract cache whose
+/// generation differs from the removed one's, so a run key built against the
+/// new overlay never equals one built against the retired overlay.
+#[tokio::test]
+async fn rejoined_owner_gets_a_new_shapes_generation() {
+    let p = perspective().await;
+    p.ensure_overlay(ALICE).unwrap();
+    let first = p.scoped_view(Some(ALICE)).shapes_generation();
+    p.remove_overlays().await;
+    p.ensure_overlay(ALICE).unwrap();
+    assert_ne!(first, p.scoped_view(Some(ALICE)).shapes_generation());
+}

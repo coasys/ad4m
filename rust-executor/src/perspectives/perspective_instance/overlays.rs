@@ -231,6 +231,13 @@ impl OverlayStores {
         }
     }
 
+    /// The base shapes changed: every owner's derived abstract state is stale.
+    pub(super) fn forget_derived_shapes(&self) {
+        for cache in self.abstract_caches.read().unwrap().values() {
+            cache.write().unwrap().forget();
+        }
+    }
+
     fn get(&self, owner_did: &str) -> Option<Arc<SparqlStore>> {
         self.stores.read().unwrap().get(owner_did).cloned()
     }

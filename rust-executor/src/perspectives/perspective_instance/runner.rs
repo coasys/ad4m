@@ -46,7 +46,11 @@ pub(super) struct RunKey {
     /// The owner whose overlay the run reads. Different owners never share.
     owner: Option<String>,
     /// The installed shapes' generation: a shape change alters a result
-    /// without a link write.
+    /// without a link write. Generations are process-unique per abstract
+    /// cache, and a rejoined owner gets a new cache, so this also tells
+    /// overlay incarnations apart: a query on a rejoined owner's new store
+    /// never joins a run still reading the removed one, even at an equal
+    /// write count.
     shapes: u64,
 }
 
