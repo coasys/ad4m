@@ -124,7 +124,7 @@ inputs leave the old state untouched — and a supplied
 `mainnet_seed.seed`, so `init` uses the captured bytes even when the
 seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
 state goes with the wipe — the tokens stored for the port recorded in that
-folder's `executor-port` (every loopback host, including a login that is still only in `tokens.json`), the legacy capability-token
+folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
 file, and the saved Unyt host session and provision caches (an
 `AD4M_HOSTING_SESSION` override included). A folder with no `executor-port`
 file does not clear a port's tokens. Cleanup runs once the wipe completes,
