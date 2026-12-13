@@ -254,6 +254,10 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // reintroduce a migration keyed on SHACL property shapes, never a
             // blanket rewrite.
 
+            // Type rules are in memory only. Reinstall them after the startup
+            // sweep and migrations so the index reflects the surviving links.
+            p.refresh_type_index();
+
             // Atomically check-and-insert to prevent race condition
             // (In case multiple initializations were spawned before any completed)
             let should_start_tasks = {

@@ -192,7 +192,7 @@ async fn mirror_flag(p: &Registered, id: &str) {
         .add_link(
             crate::types::Link {
                 source: id.to_string(),
-                predicate: Some("rdf://type".into()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
                 target: "mounttest://MountThing".into(),
             },
             crate::types::LinkStatus::Local,
@@ -327,7 +327,7 @@ async fn mutate_link_constructor_dispatches_initial_collection_interactions() {
     let id = format!("{lang}://t1");
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["constructor_actions"] = json!([{
-        "action":"addLink", "source":"this", "predicate":"rdf://type", "target":"mounttest://MountThing", "local":true,
+        "action":"addLink", "source":"this", "predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target":"mounttest://MountThing", "local":true,
     }]);
     shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
     let p = mount_thing_perspective(&shape.to_string()).await;

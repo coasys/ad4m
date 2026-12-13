@@ -451,7 +451,7 @@ export interface PropertyOptions {
      * for properties with a `getter` (see `shacl-gen.ts`) because such
      * getters typically return URIs; setting `datatype` explicitly declares
      * that this getter returns literal values of the given XSD type
-     * (e.g. `"xsd://string"`) and enables the hydration decode gate.
+     * (e.g. `"http://www.w3.org/2001/XMLSchema#string"`) and enables the hydration decode gate.
      */
     datatype?: string;
 
