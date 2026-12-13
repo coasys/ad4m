@@ -2510,6 +2510,8 @@ impl SparqlStore {
         let store = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
+                let version = store_path.join("AD4M_FORMAT");
+                let existing = store_path.try_exists()?;
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
                 std::fs::create_dir_all(&store_path).map_err(|e| {
                     anyhow!(
@@ -2518,6 +2520,7 @@ impl SparqlStore {
                         e
                     )
                 })?;
+                if existing { if std::fs::read_to_string(&version).ok().as_deref()!=Some("1") {return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; use a new data directory",store_path));} } else {std::fs::write(version,"1")?;}
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
                 Store::open_with_options(
                     &store_path,
@@ -4300,7 +4303,7 @@ impl SparqlStore {
     pub fn backup(&self, target: &std::path::Path) -> Result<(), Error> {
         self.store
             .backup(target)
-            .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))
+            .map_err(|e| anyhow!("SPARQL store backup to {:?} failed: {}", target, e))?; std::fs::write(target.join("AD4M_FORMAT"),"1")?; Ok(())
     }
 
     /// Replace every link in the store with `links`, except those in the
@@ -10048,6 +10051,8 @@ mod tests {
     /// The segmented path reads any JSON layout — here a compact
     /// document — not only the pretty-printed shape the exporter writes.
     #[test]
+    fn refuses_unknown_formats(){let dir=tempfile::tempdir().unwrap();let path=dir.path().join("sparql_store");std::fs::create_dir(&path).unwrap();for version in [None,Some("0")]{if let Some(v)=version{std::fs::write(path.join("AD4M_FORMAT"),v).unwrap();}assert!(SparqlStore::new(dir.path().to_str()).err().unwrap().to_string().contains("new data directory"));}}
+#[test]
     fn import_reads_a_compact_export_file() {
         let signer = TestSigner::generate();
         let file = tempfile::NamedTempFile::new().unwrap();
