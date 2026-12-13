@@ -23,6 +23,29 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`)
 
 Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, friends, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists.
 
+`ad4m-executor init --reset` empties the folder (`init::reset_data_folder`). The sequence:
+
+1. The target is canonicalized before anything is created. A folder that does not exist yet resolves as its canonical existing ancestor plus the missing tail.
+2. The folder's entries are checked for executor state and for symlinks at marker names.
+3. `executor.lock` is taken (`exit::DataFolderLock`). It stays held through the wipe, the `init` and the operator record after it — a `run` never starts on a half-initialized folder.
+4. The locked folder is re-canonicalized. It must still resolve to the checked target.
+5. Every entry but `executor.lock` is removed. The folder itself and the lock file stay.
+6. `init` writes `last-seen-version` and `mainnet_seed.seed`. The next `run` starts with no agent. A `--network-bootstrap-seed` is read before the wipe and staged at `mainnet_seed.seed` after it, so `init` consumes the captured bytes even when the seed's path was inside the folder.
+
+The reset refuses:
+
+- a target that does not exist yet and is spelled with a `..` component;
+- a canonical target that is the filesystem root or a well-known parent directory (home, config, data);
+- a canonical target that is not valid UTF-8 — `init` would get a lossy spelling of it;
+- a non-empty folder that shows no executor state of its own — `executor.lock` alone does not count: a folder holding only it skips this check and resets; evidence is `ad4m_db.sqlite` or two of the files `init`/`run` write only at this root; a folder merely containing an `ad4m` child does not qualify;
+- a marker name held by a symlink, `executor.lock` included;
+- a folder whose lock another executor holds;
+- a locked folder that re-canonicalizes to anything but the checked target;
+- an `AD4M_HOSTING_SESSION` resolving inside the folder — the login cleanup after the wipe removes what the session names, its parent resolved before the wipe so a deleted link directory still reaches the real file; whatever resolves to the `executor.lock` the reset holds is skipped by file identity, never unlinked;
+- an `AD4M_HOSTING_SESSION` that names no file — a trailing separator or a final `.`/`..` component is refused, never normalized.
+
+A refusal before the lock is taken keeps no trace, not even an `executor.lock`; one at or past it can leave the file (a busy folder's lock is the running executor's own).
+
 Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 
 1. `SharedWallet` fetches key material from `wallet_backend_url` with `internal_api_token`.

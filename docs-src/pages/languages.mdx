@@ -347,7 +347,7 @@ instances of subject classes. The Language stays the owner of the
 records. The perspective keeps a live copy of them, so model queries,
 SPARQL, subscriptions, the MCP `instance_*` tools and apps read the
 records like any other instances. A write to a mounted instance goes
-back to the Language as an interaction call.
+back to the Language as an interaction.
 
 ### The two exports
 
@@ -413,13 +413,13 @@ use ad4m_ldk::prelude::*;
     name = "Thing",
     namespace = "things://",
     target_class = "things://Thing",
-    constructor = call("create", source = "{language}://class/Thing"),
-    destructor = call("delete"),
+    constructor = interact("create", source = "{language}://class/Thing"),
+    destructor = interact("delete"),
 )]
 struct Thing {
     #[ad4m_property(through = "rdf://type", flag = "things://Thing")]
     r#type: String,
-    #[ad4m_property(through = "things://title", setter = call("update"))]
+    #[ad4m_property(through = "things://title", setter = interact("update"))]
     title: String,
 }
 
@@ -451,7 +451,7 @@ ad4m_language! {
 The derived struct only carries the shape. The TypeScript class and the
 Rust struct above describe the same class. `mount: true` (TypeScript)
 and the derive (Rust) leave out the link writes that model classes get
-in apps: a mounted record is written through calls.
+in apps: a mounted record is written through interactions.
 
 ### Mounting
 
@@ -527,15 +527,15 @@ mark.
 - **Restart:** at startup the executor reads the mount links, waits for
   each Language to load, and syncs it.
 
-### Writing through calls
+### Writing through interactions
 
-A mounted class writes with call actions instead of link actions:
-`{ action: "call", source, predicate, target }`. `predicate` is the
+A mounted class writes with interaction commands instead of link actions:
+`{ action: "interact", source, predicate, target }`. `predicate` is the
 interaction name, and `target` is a JSON object as text. The decorators
 and the derive generate this form from setters, adders, removers,
 constructors and destructors.
 
-**How a call finds its Language.** For a setter, adder, remover or
+**How an interaction finds its Language.** For a setter, adder, remover or
 destructor, `source` defaults to `"this"`, which is the instance URL. The
 executor splits that URL into the Language address and the expression
 address. Then it runs the interaction on that Language, for that
@@ -549,15 +549,16 @@ record's address.
 Language's own address. The Language must list the constructor's
 interaction for the address `class/<ClassName>`.
 
-**The call's result.** The interaction returns a delta,
+**The interaction's result.** The interaction returns a delta,
 `{ address, changed, removed }`, in the same form as a pushed change. The
 executor applies it at once, so the new values show without waiting for
 a resync. A `create` must return the `address` of the new record, and
 `createSubject` returns the record's URL, `<language address>://<address>`.
 
-**Who the call runs as.** A call runs as the agent who made the write, and
+**Who the interaction runs as.** An interaction runs as the agent who made
+the write, and
 that agent needs the `expression:update` capability. On a multi-user
-executor, a managed user's call runs as that user. A mount reads
+executor, a managed user's interaction runs as that user. A mount reads
 `mountSnapshot()` as the perspective's owner, and only the owner can mount.
 A perspective with more than one owner can't mount a Language, and an agent
 can't join a neighbourhood whose perspective has a mount unless it already
@@ -568,15 +569,15 @@ owns that perspective.
 - The caller's values are merged over the action's JSON `target`, and the
   merged object is the single argument of the interaction. When several
   properties of one write share a source and an interaction, they share
-  one call. For a constructor, all initial values are the parameters.
-- An action list must not mix call and link actions. The executor refuses
+  one interaction. For a constructor, all initial values are the parameters.
+- An action list must not mix interact and link actions. The executor refuses
   it.
-- The calls of a write run before its link actions and are not rolled
-  back. A write that calls a Language cannot run inside a batch: it
+- The interactions of a write run before its link actions and are not rolled
+  back. A write that interacts with a Language cannot run inside a batch: it
   refuses a `batch_id`.
 - Apps write a mounted class like any other class: with `Ad4mModel`, the
   `instance*` RPCs, `createSubject` / `updateSubject` / `removeSubject`, or
-  the MCP `instance_*` tools. Each of them runs the declared calls.
+  the MCP `instance_*` tools. Each of them runs the declared interactions.
 
 The LDK READMEs describe the author's side:
 [TypeScript](https://github.com/coasys/ad4m/tree/dev/ad4m-ldk/js#mounted-classes)

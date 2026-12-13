@@ -58,6 +58,7 @@ mod perspectives;
 mod repl;
 mod run_config;
 mod runtime;
+mod unyt;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -116,6 +117,9 @@ enum Domain {
         #[command(subcommand)]
         command: DevFunctions,
     },
+    /// Prepare the data directory `run` starts from (seed, version marker). On an
+    /// existing folder this keeps its state; `--reset` empties it first for a fresh
+    /// agent (a new DID on the next `agent generate`).
     Init {
         #[arg(short, long, action)]
         data_path: Option<String>,
@@ -128,6 +132,19 @@ enum Domain {
         /// recorded in this data folder: give `init` the same --data-path that `run` uses.
         #[arg(long)]
         operator: Option<String>,
+        /// Empty the data folder first: agent file and keystore, database, perspectives,
+        /// conductor data — everything `run` wrote. Refused while an executor runs on
+        /// it, on a dangerous parent directory (the filesystem root, the home or
+        /// config/data directory), when the folder shows no executor state of its
+        /// own — a directory merely containing an `ad4m` folder does not qualify —
+        /// or while AD4M_HOSTING_SESSION resolves inside the folder.
+        /// The `ad4m` CLI's login state goes with it: the cached capability token
+        /// and the saved Unyt host session and provisions (an `AD4M_HOSTING_SESSION`
+        /// override included). The next `run` starts from nothing, so `agent
+        /// generate` makes a new DID — unless a shared wallet backend answers with
+        /// the existing key, which keeps the DID.
+        #[arg(long, action)]
+        reset: bool,
     },
     /// Join an identity: claim an offer link (or offer string) its app opened, show the match
     /// code, and wait until the app confirms. Needs the operator's admin credential
@@ -263,6 +280,7 @@ async fn main() -> Result<()> {
         data_path,
         network_bootstrap_seed,
         operator,
+        reset,
     } = args.domain
     {
         let with_operator = operator.is_some();
@@ -270,16 +288,24 @@ async fn main() -> Result<()> {
             data_path,
             network_bootstrap_seed,
             operator.as_deref(),
+            reset,
+            &crate::unyt::session_path(),
             |data_path, seed| {
                 rust_executor::init::init(data_path, seed)
                     .map_err(|e| anyhow::anyhow!("Failed to initialize AD4M executor: {e}"))?;
                 println!("Successfully initialized AD4M executor!");
                 Ok(())
             },
+            |held, session| {
+                // The `ad4m` side of the wipe: the cached capability token and the saved
+                // Unyt host session name the agent that was just deleted — cleared
+                // even when the `init` after the wipe fails.
+                startup::clear_login_state(session, held)
+            },
         );
         if let Err(e) = done {
             eprintln!("{e}");
-            std::process::exit(1);
+            std::process::exit(rust_executor::exit::exit_code_of(&e));
         }
         if with_operator {
             // The device key comes with the agent (`agent.generate`, after `run`), and only a
