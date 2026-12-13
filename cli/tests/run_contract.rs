@@ -966,3 +966,93 @@ async fn a_local_only_method_on_a_network_listener_answers_403_local_only() {
     }
     assert!(executor.running(), "{}", executor.output());
 }
+
+/// Secure bootstrap, silent restart reuse, and explicit open mode all work with
+/// the same CLI invocation: no credential arguments and no --no-capability.
+#[test]
+#[cfg(unix)]
+fn local_admin_bootstrap_and_open_mode_need_no_cli_flags() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let folder = DataFolder::new();
+    let credential = folder.data().join("admin-credential");
+    let mut previous = None;
+    for (name, flags) in [
+        ("generated", vec!["--generate-admin-credential"]),
+        ("reused", vec![]),
+        ("open", vec!["--insecure-no-admin-credential"]),
+    ] {
+        let port = free_port();
+        let mut executor = spawn(
+            &folder,
+            port,
+            run_args(&folder, port, &flags),
+            Stdio::null(),
+            &format!("{name}.log"),
+            &[],
+        );
+        executor.ready();
+        let saved = std::fs::read_to_string(&credential).unwrap();
+        assert_eq!(
+            std::fs::metadata(&credential).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        if let Some(first) = &previous {
+            assert_eq!(first, &saved);
+        }
+        previous = Some(saved.clone());
+        assert!(
+            !executor.output().contains(saved.trim()),
+            "credential must not be logged"
+        );
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ad4m"));
+        for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AD4M_")) {
+            command.env_remove(key);
+        }
+        command
+            .args(["--executor-url", &executor.url(), "agent", "status"])
+            .env("AD4M_APP_DATA_PATH", folder.data())
+            .env("AD4M_TOKEN_DIR", folder.file("cli-tokens"));
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if name == "generated" {
+            // No local file at the selected CLI data path: only the explicit
+            // environment/file source can authorize these calls.
+            command.env("AD4M_APP_DATA_PATH", folder.file("missing"));
+            let output = command
+                .env("AD4M_ADMIN_CREDENTIAL", saved.trim())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "environment credential: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = command
+                .env_remove("AD4M_ADMIN_CREDENTIAL")
+                .env("AD4M_ADMIN_CREDENTIAL_FILE", &credential)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "file credential: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = command
+                .env_remove("AD4M_ADMIN_CREDENTIAL_FILE")
+                .env("AD4M_ADMIN_CREDENTIAL", "wrong-explicit-credential")
+                .env("AD4M_APP_DATA_PATH", folder.data())
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "must not downgrade an explicit credential to local discovery"
+            );
+        }
+    }
+}

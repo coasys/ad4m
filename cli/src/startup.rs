@@ -43,6 +43,9 @@ pub fn reset_executor_port(data_path: Option<&str>) -> Result<Option<u16>> {
 }
 
 pub fn executor_data_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("AD4M_APP_DATA_PATH").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     let home_dir = dirs::home_dir().expect("Could not get home directory");
 
     home_dir.join(".ad4m")

@@ -252,6 +252,15 @@ fn settings_screen() {
 }
 
 #[test]
+fn settings_local_admin_sources() {
+    let mut model = settings_model();
+    model.cli.auth = "admin credential (flag, environment or local file)".to_string();
+    check("settings-local-admin", &model);
+    model.cli.auth = "none (tokenless loopback / --no-capability)".to_string();
+    check("settings-open-loopback", &model);
+}
+
+#[test]
 fn settings_add_form() {
     let mut model = settings_model();
     let mut form = Form::new(FormKind::AddSetting(super::admin::ListKind::TrustedAgents));

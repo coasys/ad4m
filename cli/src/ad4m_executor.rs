@@ -45,6 +45,7 @@ extern crate tokio;
 
 mod formatting;
 mod identity;
+mod local_admin;
 mod startup;
 mod util;
 
@@ -420,11 +421,19 @@ async fn main() -> Result<()> {
             eprintln!("{message}");
             exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         };
+        let generate_admin_credential = run_args.generate_admin_credential;
         let ResolvedRun {
             mut config,
             unlock_passphrase,
         } = run_args
             .resolve(process_env)
+            .unwrap_or_else(|e| refused(format!("{e:#}")));
+        use std::io::IsTerminal;
+        // Custody mode owns stdin; never consume its secret as an interactive choice.
+        let interactive = std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal()
+            && config.custody_channel != Some(true);
+        local_admin::bootstrap(&mut config, generate_admin_credential, interactive)
             .unwrap_or_else(|e| refused(format!("{e:#}")));
         let mut checked = config.clone();
         checked.prepare();

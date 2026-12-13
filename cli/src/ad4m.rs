@@ -10,6 +10,7 @@ extern crate rustyline;
 extern crate tokio;
 
 mod formatting;
+mod local_admin;
 mod login;
 mod startup;
 mod util;
@@ -32,7 +33,7 @@ use crate::{
 use ad4m_client::connect::normalize_base_url;
 use ad4m_client::Ad4mClient;
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use startup::executor_data_path;
 
 /// AD4M command line interface.
@@ -75,7 +76,7 @@ struct ClapApp {
     executor_url: Option<String>,
 
     /// Provide admin credential to gain all capabilities
-    #[arg(short, long)]
+    #[arg(short, long, env = "AD4M_ADMIN_CREDENTIAL", hide_env_values = true)]
     admin_credential: Option<String>,
 
     /// Permit a plaintext executor that is not on loopback.
@@ -162,7 +163,7 @@ fn command_token(
         return Ok(String::new());
     }
     match domain {
-        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => Ok(String::new()),
+        Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => Ok(String::new()),
         Domain::Agent {
             command:
                 AgentFunctions::Lock | AgentFunctions::Unlock { .. } | AgentFunctions::Generate { .. },
@@ -193,7 +194,7 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
         None
     } else {
         match domain {
-            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => None,
+            Domain::Log | Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => None,
             _ => login::stored_token(&executor_url)?,
         }
     };
@@ -213,17 +214,61 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
     Ok((ad4m_client, executor_url))
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<()> {
-    dispatch(ClapApp::parse()).await
+fn inherited_admin_allowed(domain: &Domain, no_capability: bool) -> bool {
+    !no_capability && !matches!(domain, Domain::Login { .. } | Domain::Logout { .. } | Domain::Log)
 }
 
-async fn dispatch(args: ClapApp) -> Result<()> {
-    // `log` reads a local file. It does not open a socket, so a plaintext
-    // remote URL must not refuse it: the transport check is for a credential
-    // that is about to travel.
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<()> {
+    let matches = ClapApp::command().get_matches();
+    let credential_from_env =
+        matches.value_source("admin_credential") == Some(clap::parser::ValueSource::EnvVariable);
+    let mut args = ClapApp::from_arg_matches(&matches)?;
+    // A login destination is not an implicit authorization to send this host's
+    // inherited admin secret there. An explicit flag remains available.
+    if credential_from_env && !inherited_admin_allowed(&args.domain, args.no_capability) {
+        args.admin_credential = None;
+    }
+    dispatch(args).await
+}
+
+async fn dispatch(mut args: ClapApp) -> Result<()> {
     if let Domain::Log = args.domain {
         return print_executor_log();
+    }
+    // Login has its own destination and handshake; do not adopt the local admin
+    // credential for an explicitly selected login server.
+    let index_only = matches!(&args.domain, Domain::Unyt { command } if command.index_only());
+    if inherited_admin_allowed(&args.domain, args.no_capability) && !index_only {
+        args.admin_credential = local_admin::client_credential(
+            args.admin_credential.take(),
+            std::env::var("AD4M_ADMIN_CREDENTIAL_FILE").ok(),
+            false,
+            &startup::executor_data_path(),
+        )?;
+    }
+    if !matches!(args.domain, Domain::Login { .. } | Domain::Logout { .. } | Domain::Log)
+        && !args.no_capability
+        && !index_only
+    {
+        let url = match &args.executor_url {
+            Some(url) => url.clone(),
+            None => startup::get_executor_url()?,
+        };
+        if args.admin_credential.is_none()
+            && local_admin::open_loopback(&normalize_base_url(&url)).await
+        {
+            args.no_capability = true;
+        }
+        if !args.no_capability {
+            args.admin_credential = local_admin::client_credential(
+                args.admin_credential.take(),
+                None,
+                login::is_loopback(&url),
+                &startup::executor_data_path(),
+            )?;
+        }
+
     }
 
     if let Domain::Unyt { command } = &args.domain {
@@ -283,7 +328,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
     let (ad4m_client, executor_url) = get_ad4m_client(&args, &args.domain).await?;
 
     match args.domain {
-        Domain::Login { .. } | Domain::Logout { .. } => unreachable!("login returns above"),
+        Domain::Login { .. } | Domain::Logout { .. } | Domain::Logout { .. } => unreachable!("login returns above"),
         Domain::Agent { command } => agent::run(ad4m_client, command).await?,
         Domain::Languages { command } => languages::run(ad4m_client, command).await?,
         Domain::Perspectives { command } => perspectives::run(ad4m_client, command).await?,
@@ -293,9 +338,9 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
         Domain::Tui => {
             let auth = if args.admin_credential.is_some() {
-                "admin credential (--admin-credential)".to_string()
+                "admin credential (flag, environment or local file)".to_string()
             } else if args.no_capability {
-                "none (--no-capability)".to_string()
+                "none (tokenless loopback / --no-capability)".to_string()
             } else if login::stored_token(&executor_url)?.is_some() {
                 "stored token (ad4m login)".to_string()
             } else {
@@ -367,6 +412,30 @@ mod client_transport_tests {
         let guard = TokenDirGuard::set(dir.path());
         transport_probe::reset();
         (lock, dir, guard)
+    }
+
+    #[test]
+    fn inherited_admin_never_changes_a_login_or_explicit_tokenless_request() {
+        let runtime = runtime_app("http://localhost:12000", None, false);
+        assert!(inherited_admin_allowed(&runtime.domain, false));
+        assert!(!inherited_admin_allowed(&runtime.domain, true));
+        let login = ClapApp::try_parse_from(["ad4m", "login", "https://example.com"]).unwrap();
+        assert!(!inherited_admin_allowed(&login.domain, false));
+    }
+
+    #[test]
+    fn admin_env_binding_includes_tui() {
+        use clap::CommandFactory;
+        let command = ClapApp::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "admin_credential")
+            .unwrap();
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("AD4M_ADMIN_CREDENTIAL"))
+        );
+        assert!(command.get_subcommands().any(|sub| sub.get_name() == "tui"));
     }
 
     fn runtime_app(url: &str, admin: Option<&str>, allow: bool) -> ClapApp {
