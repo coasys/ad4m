@@ -141,6 +141,7 @@ impl OverlayStores {
         let perspectives_dir = crate::perspectives::get_app_data_path()
             .map(PathBuf::from)
             .map(|data_path| data_path.join("perspectives"));
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(perspectives_dir) = &perspectives_dir {
             crate::perspective_snapshot::restore_overlay_records(
                 perspectives_dir,
@@ -164,6 +165,15 @@ impl OverlayStores {
         }
         let records = crate::db_backend::db_backend()
             .get_perspective_overlays(perspective_uuid)
+            .or_else(|error| {
+                // No open database means no overlay registry can exist yet
+                // (tests and code that runs before the database opens).
+                if crate::db_backend::is_db_not_open(&error) {
+                    Ok(Vec::new())
+                } else {
+                    Err(error)
+                }
+            })
             .unwrap_or_else(|error| {
                 // Continuing with an empty registry would silently expose
                 // base-only reads while all of the owner's overlay is hidden.
@@ -203,6 +213,7 @@ impl OverlayStores {
             .keys()
             .map(|owner| (owner.clone(), Arc::new(RwLock::new(Default::default()))))
             .collect();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(perspectives_dir) = &perspectives_dir {
             crate::perspective_snapshot::consume_overlay_registry(
                 perspectives_dir,

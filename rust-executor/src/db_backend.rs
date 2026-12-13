@@ -576,6 +576,11 @@ impl DbNotOpen for rusqlite::Error {
     }
 }
 
+/// True when `error` is the error `on_ad4m_db` returns because the global `Ad4mDb` is not open.
+pub fn is_db_not_open(error: &impl std::fmt::Display) -> bool {
+    error.to_string().contains("the database is not open")
+}
+
 /// Runs `f` on the global `Ad4mDb` under its lock. An error, not a panic, when the database
 /// is not open: some executor code runs before the database opens (unlock, Holochain start)
 /// and handles the error. A lock poisoned by a panic elsewhere still serves the database,
