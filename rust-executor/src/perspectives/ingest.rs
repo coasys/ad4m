@@ -136,6 +136,13 @@ impl PerspectiveInstance {
         ) {
             self.clear_shape_cache();
         }
+        // A mount entry wakes the mount loop; ingest never waits for a
+        // language (mount design §4.1).
+        if super::perspective_instance::mount_entry::touches_mount(
+            applied.additions.iter().map(|l| &l.data),
+        ) {
+            self.wake_mount_reconcile();
+        }
         Ok((applied, effects))
     }
 }

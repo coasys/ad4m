@@ -19,6 +19,7 @@
 //! ([`apply_where_filter_to_relation`]) can further narrow down relation
 //! results based on target instance properties.
 
+use super::types::VerificationPolicy;
 use anyhow::Error;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -197,12 +198,11 @@ pub(super) fn verify_relation_getter(
     getter: &str,
     predicate: &str,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> String {
+    let verification = verification.into();
     let filter = match validate_iri(predicate) {
-        Ok(pred) => {
-            verified_link_exists("<Base>", pred, "?target", link_status, include_unverified)
-        }
+        Ok(pred) => verified_link_exists("<Base>", pred, "?target", link_status, verification),
         Err(_) => return getter.to_string(),
     };
     if filter.is_empty() {
@@ -215,7 +215,7 @@ pub(super) fn verify_relation_getter(
     let rest = if is_generated_conformance(rest) {
         let guard = LinkGuard {
             status: link_status,
-            include_unverified,
+            verification,
         };
         regex::Regex::new(CONFORMANCE_CONDITION)
             .expect("static pattern")
@@ -338,8 +338,9 @@ pub(super) fn evaluate_getters(
     returned: Option<&[String]>,
     deep_query: bool,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
+    let verification = verification.into();
     let getter_props: Vec<&ShapeProperty> = shape
         .properties
         .iter()
@@ -409,7 +410,7 @@ pub(super) fn evaluate_getters(
             }
         } else if upper.starts_with("SELECT") {
             let getter = if prop.is_collection || prop.is_scalar_relation {
-                verify_relation_getter(getter, &prop.predicate, link_status, include_unverified)
+                verify_relation_getter(getter, &prop.predicate, link_status, verification)
             } else {
                 getter.clone()
             };
@@ -537,7 +538,7 @@ pub(super) fn evaluate_getters(
             wf,
             wp,
             link_status,
-            include_unverified,
+            verification,
         )?;
     }
 
@@ -590,8 +591,9 @@ pub(super) fn apply_where_filter_to_relation(
     where_filter: &BTreeMap<String, super::types::WhereCondition>,
     where_predicates: &HashMap<String, String>,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
+    let verification = verification.into();
     let all_targets: Vec<String> = instances
         .iter()
         .filter_map(|inst| {
@@ -647,13 +649,7 @@ pub(super) fn apply_where_filter_to_relation(
             "SELECT ?source ?val WHERE {{ {} ?source <{}> ?val .{} }}",
             target_constraint,
             predicate,
-            verified_link_exists(
-                "?source",
-                predicate,
-                "?val",
-                link_status,
-                include_unverified
-            )
+            verified_link_exists("?source", predicate, "?val", link_status, verification)
         );
 
         let result_json = store.query(stop, &query)?;

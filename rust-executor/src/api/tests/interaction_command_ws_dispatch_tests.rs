@@ -83,7 +83,11 @@ async fn required_collection_accepts_interaction_set_with_link_remove() {
         )
         .await
         .unwrap();
-    // Without a replacement, removing the last member still fails before any interaction.
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_interaction_purposes(&shape.to_string())
+        .await;
+    // Without a replacement, removing the last member still fails before any call.
     let refused = rpc(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[
@@ -98,7 +102,7 @@ async fn required_collection_accepts_interaction_set_with_link_remove() {
         {"op":"update","class":"MountThing","id":id,"set":{"children":["test://replacement"]},"remove":{"children":["test://sole"]}}
     ]})).await.unwrap();
     let snapshot = crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap();
     assert_eq!(
@@ -120,6 +124,7 @@ async fn changed_collection_action_cannot_silently_drop_members() {
                 .register_shape_json(&shape, &crate::agent::AgentContext::main_agent())
                 .await
                 .unwrap();
+            other.hold_interaction_purposes(&shape).await;
         })
     }));
     let result = rpc(
@@ -135,7 +140,7 @@ async fn changed_collection_action_cannot_silently_drop_members() {
     );
     assert_eq!(interaction_count(&lang).await, 1);
     let snapshot = crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap();
     assert_eq!(snapshot.entries[0].data["children"], json!(["test://sole"]));
@@ -158,7 +163,7 @@ async fn multiple_constructor_interactions_are_refused_before_minting() {
     );
     assert_eq!(interaction_count(&lang).await, 0);
     assert!(crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap()
         .entries

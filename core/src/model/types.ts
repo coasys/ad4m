@@ -442,11 +442,9 @@ export type Query = {
    * rows (see {@link Query.links}) are restricted the same way.
    *
    * Combines with {@link Query.includeUnverified}: a link must have the
-   * requested status **and** pass the signature check, both on the same link.
-   * So a Local link whose signature did not verify is withheld under
-   * `linkStatus: 'local'` too, and comes back only with
-   * `linkStatus: 'local', includeUnverified: true` (or with no `linkStatus`
-   * and `includeUnverified: true`).
+   * requested status **and** pass the provenance policy on that same link.
+   * The default admits signed links and records marked by the mount engine.
+   * Other unsigned links require `includeUnverified: true`.
    *
    * Scope: this restricts the links that hydrate an instance and the links
    * that *select* it (`where`, the class's flags, `count`/`totalCount`, `$`
@@ -458,15 +456,15 @@ export type Query = {
   /**
    * Also hydrate from links whose signature did not verify.
    *
-   * By default the executor withholds every link whose stored signature
-   * verdict is not valid, so a forged or tampered link never becomes a
-   * property value, a relation target, `author` or `updatedAt`. That
-   * includes a typed relation's generated conformance getter. A `getter` you
+   * By default the executor reads signed links and unsigned records marked by
+   * the mount engine. The latter carry language-provided author and time,
+   * without authenticating that author. Other unverified links are withheld.
+   * This includes a typed relation's generated conformance getter. A `getter` you
    * write yourself runs as written, so it reads unverified links unless it
    * joins the link's `ad4m://ontology/proofValid` itself. Set this to
    * `true` only to *display* an unverified claim, e.g. a UI that marks a value
-   * as unverified. Anything that acts on the data, such as a vote counter or a
-   * role check, must leave it off.
+   * as unverified. Flow evidence uses a signed-only query policy, which also
+   * excludes unsigned mounted records.
    *
    * Included relations inherit the setting unless their sub-query sets its own.
    *

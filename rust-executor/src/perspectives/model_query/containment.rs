@@ -31,6 +31,7 @@ use super::sparql_builder::{
     link_status_filter, proof_valid_filter, rebase_into_subquery, shape_conformance_patterns,
     LinkGuard,
 };
+use super::types::VerificationPolicy;
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
 use super::utils::{validate_iri, values_or_str_filter};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -449,7 +450,7 @@ pub async fn resolve_children_where(
     }
     let guard = LinkGuard {
         status: query.link_status.as_ref(),
-        include_unverified: query.include_unverified,
+        verification: query.verification(),
     };
     let mut replacements: Vec<Clause> = Vec::new();
     for holds in &asked {
@@ -490,8 +491,9 @@ pub async fn fill_container_rows(
     edges: &[ContainmentEdge],
     selected: bool,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
+    let verification = verification.into();
     let wants = |row: &Value| {
         selected || row.get("children").is_some() || row[LINKS_KEY].get("children").is_some()
     };
@@ -505,7 +507,7 @@ pub async fn fill_container_rows(
     }
     let guard = LinkGuard {
         status: link_status,
-        include_unverified,
+        verification,
     };
     let branches: Vec<String> = edges
         .iter()
@@ -519,7 +521,7 @@ pub async fn fill_container_rows(
         })
         .collect();
     let link_status = link_status_filter(link_status);
-    let proof_valid = proof_valid_filter(include_unverified);
+    let proof_valid = proof_valid_filter(verification);
     // Required patterns before the first OPTIONAL (see `links::attach_links`): after it,
     // oxigraph leaves the joins before the OPTIONALs unkeyed, a cartesian product.
     let sparql = format!(

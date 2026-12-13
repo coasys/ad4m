@@ -18,6 +18,7 @@
 //!    `Traverse` from the parents, cut per anchor in the store where the store
 //!    can cut it exactly ([`per_parent_query`]).
 
+use super::types::VerificationPolicy;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -42,7 +43,7 @@ use crate::types::LinkStatus;
 ///
 /// With a `link_status` (#1116), only links of that status are read, and a
 /// link whose signature did not verify is not read unless the query opted in
-/// with `include_unverified` (#1113). Both are checked on one reifier
+/// with `includeUnverified` (#1113), or the policy admits a mounted record. Both are checked on one reifier
 /// ([`verified_link_exists`]).
 pub fn resolve_reverse_relations(
     stop: &EvalStop,
@@ -50,8 +51,9 @@ pub fn resolve_reverse_relations(
     instances: &mut [Value],
     relations: &[(String, String, bool)], // (name, predicate, is_single)
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
+    let verification = verification.into();
     if relations.is_empty() || instances.is_empty() {
         return Ok(());
     }
@@ -74,13 +76,8 @@ pub fn resolve_reverse_relations(
             Err(_) => continue,
         };
 
-        let filter = verified_link_exists(
-            "?source",
-            safe_pred,
-            "?target",
-            link_status,
-            include_unverified,
-        );
+        let filter =
+            verified_link_exists("?source", safe_pred, "?target", link_status, verification);
         let sparql = format!(
             "SELECT ?source ?target WHERE {{ {} ?source <{safe_pred}> ?target .{filter} }}",
             target_constraint
@@ -132,11 +129,25 @@ pub fn resolve_reverse_relations(
 /// or [`resolve_reverse_include`].  Sub-queries within `IncludeValue::SubQuery`
 /// are passed through to the recursive call.
 ///
-/// `link_status` and `include_unverified` are the parent query's. A sub-query
+/// A sub-query inherits `parent` when it left both knobs at the default.
+/// An explicit policy stays, including `SignedOnly` under a wider parent.
+/// A signed-only parent forces every include: evidence that must be signed
+/// does not become signed-or-mounted one level down.
+fn inherit_verification(parent: VerificationPolicy, sub: &mut ModelQueryInput) {
+    if parent == VerificationPolicy::SignedOnly
+        || (sub.include_unverified.is_none()
+            && sub.verification_policy == VerificationPolicy::SignedOrMounted)
+    {
+        sub.verification_policy = parent;
+    }
+}
+
+/// `link_status` and `verification` are the parent query's. A sub-query
 /// that does not set its own inherits each of them, so a Shared-only read stays
 /// Shared-only on the included instances, and a caller that asked to see
 /// unverified rows sees them there too. A sub-query's own setting wins,
-/// including an explicit `includeUnverified: false`.
+/// including an explicit `includeUnverified: false`, except that signed-only
+/// evidence stays signed-only throughout its includes.
 pub(super) async fn resolve_includes_recursive(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -146,8 +157,9 @@ pub(super) async fn resolve_includes_recursive(
     resolver: &dyn ShapeResolver,
     depth: u8,
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
+    let verification = verification.into();
     for (rel_name, include_val) in include {
         match include_val {
             IncludeValue::Bool(false) => continue,
@@ -167,9 +179,7 @@ pub(super) async fn resolve_includes_recursive(
         if sub_query.link_status.is_none() {
             sub_query.link_status = link_status.cloned();
         }
-        if sub_query.include_unverified.is_none() {
-            sub_query.include_unverified = include_unverified;
-        }
+        inherit_verification(verification, &mut sub_query);
 
         // A relation's declared `polymorphic` (carried in its shape as
         // `ad4m://polymorphic`) is the default for its include, at every depth,
@@ -195,7 +205,7 @@ pub(super) async fn resolve_includes_recursive(
             // reach the same rows only when the sub-query keeps the parent's.
             let links = links_are_the_relation(shape, rel)
                 && sub_query.link_status.as_ref() == link_status
-                && sub_query.include_unverified == include_unverified;
+                && sub_query.verification() == verification;
             resolve_forward_include(
                 stop, store, instances, rel, links, &sub_query, resolver, depth,
             )
@@ -876,7 +886,7 @@ async fn resolve_reverse_include(
         safe_pred,
         "?target",
         sub_query.link_status.as_ref(),
-        sub_query.include_unverified,
+        sub_query.verification(),
     );
     let sparql = format!(
         "SELECT ?source ?target WHERE {{ ?source <{safe_pred}> ?target . {target_constraint}{filter} }}"
@@ -1265,5 +1275,48 @@ mod candidates_tests {
             assert_eq!(got.first(), choose(&matched, &preferred), "{preferred:?}");
         }
         assert!(candidates(&[], &s(&["Post"])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod verification_inherit_tests {
+    use super::*;
+
+    #[test]
+    fn child_keeps_signed_only_when_the_parent_is_the_default() {
+        let mut child = ModelQueryInput {
+            verification_policy: VerificationPolicy::SignedOnly,
+            ..Default::default()
+        };
+        inherit_verification(VerificationPolicy::SignedOrMounted, &mut child);
+        assert_eq!(child.verification(), VerificationPolicy::SignedOnly);
+    }
+
+    #[test]
+    fn signed_only_parent_forces_the_child() {
+        let mut child = ModelQueryInput {
+            include_unverified: Some(true),
+            verification_policy: VerificationPolicy::Any,
+            ..Default::default()
+        };
+        inherit_verification(VerificationPolicy::SignedOnly, &mut child);
+        assert_eq!(child.verification(), VerificationPolicy::SignedOnly);
+    }
+
+    #[test]
+    fn an_unset_child_inherits_a_wider_parent() {
+        let mut child = ModelQueryInput::default();
+        inherit_verification(VerificationPolicy::Any, &mut child);
+        assert_eq!(child.verification(), VerificationPolicy::Any);
+    }
+
+    #[test]
+    fn an_explicit_any_child_keeps_any_under_the_default_parent() {
+        let mut child = ModelQueryInput {
+            verification_policy: VerificationPolicy::Any,
+            ..Default::default()
+        };
+        inherit_verification(VerificationPolicy::SignedOrMounted, &mut child);
+        assert_eq!(child.verification_policy, VerificationPolicy::Any);
     }
 }

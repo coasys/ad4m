@@ -977,7 +977,7 @@ pub(super) async fn execute_model_query_inner(
                 let source_constraint = values_or_str_filter("source", &ordered_ids);
                 let local_status = local_status_filter(shape);
                 let link_status = link_status_filter(query_input.link_status.as_ref());
-                let proof_valid = proof_valid_filter(query_input.include_unverified);
+                let proof_valid = proof_valid_filter(query_input.verification());
                 let property_sparql = format!(
                     r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
     {source_constraint}
@@ -1051,7 +1051,7 @@ pub(super) async fn execute_model_query_inner(
         &mut instances,
         &reverse_before_window,
         query_input.link_status.as_ref(),
-        query_input.include_unverified,
+        query_input.verification(),
     )?;
 
     // Apply post-hydration where-clause filters
@@ -1198,7 +1198,7 @@ pub(super) async fn execute_model_query_inner(
         &mut paginated,
         &reverse_on_page,
         query_input.link_status.as_ref(),
-        query_input.include_unverified,
+        query_input.verification(),
     )?;
 
     // Evaluate property/relation getters (post-pagination), only for what the query returns: they
@@ -1213,7 +1213,7 @@ pub(super) async fn execute_model_query_inner(
             returned_keys.as_deref(),
             deep_query,
             query_input.link_status.as_ref(),
-            query_input.include_unverified,
+            query_input.verification(),
         )?;
     }
 
@@ -1229,7 +1229,7 @@ pub(super) async fn execute_model_query_inner(
                 resolver,
                 depth,
                 query_input.link_status.as_ref(),
-                query_input.include_unverified,
+                query_input.verification(),
             )
             .await?;
         }
@@ -1252,7 +1252,7 @@ pub(super) async fn execute_model_query_inner(
         shape,
         &link_keys,
         query_input.link_status.as_ref(),
-        query_input.include_unverified,
+        query_input.verification(),
         &mut final_instances,
     )
     .await?;
@@ -1268,7 +1268,7 @@ pub(super) async fn execute_model_query_inner(
             resolver,
             depth,
             query_input.link_status.as_ref(),
-            query_input.include_unverified,
+            query_input.verification(),
         )
         .await?;
     }

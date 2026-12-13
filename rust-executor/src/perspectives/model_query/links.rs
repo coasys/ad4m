@@ -44,6 +44,7 @@
 //! `createdAt`: that is the earlier date, so for role eligibility it widens
 //! the window.
 
+use super::types::VerificationPolicy;
 use anyhow::{anyhow, Error};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
@@ -164,11 +165,9 @@ pub(super) fn resolve_link_keys(
 /// reintroduced through this side door. The query's `linkStatus` (#1116)
 /// applies here too, so a Shared-only read lists only Shared links.
 ///
-/// Links whose signature did not verify are withheld by default, the same
-/// [`proof_valid_filter`] the instance query applies (#1113), so a forged
-/// annotation or member link is not reintroduced here either. With
-/// `include_unverified` they are returned, and the consumer gates on the
-/// verdict below or verifies `proof` itself.
+/// These rows use the same [`proof_valid_filter`] as the instance query:
+/// signed or mounted by default, signed-only for flow evidence, and any
+/// provenance when `includeUnverified` opts in.
 ///
 /// Each row's `proof` carries the store's signature verdict as `valid` /
 /// `invalid` (#1115), recorded at insert time from the signature itself, so a
@@ -176,8 +175,7 @@ pub(super) fn resolve_link_keys(
 /// — the shape `perspective.get` returns — and a consumer can gate on the
 /// verdict without redoing the crypto. Only a stored `"true"` reads as valid;
 /// a missing annotation reads `valid: false`, never "unsigned but valid". So
-/// under the default filter every row reads `valid: true`; only
-/// `include_unverified` surfaces `valid: false` rows. A link stored without a
+/// mounted records retain `valid: false` even when the policy admits them. A link stored without a
 /// proof comes back as `{"key": "", "signature": "", "valid": false,
 /// "invalid": true}`: `LinkExpression::compute_proof_valid` returns `false`
 /// for it.
@@ -203,9 +201,10 @@ pub(super) async fn attach_links(
     shape: &ModelShape,
     keys: &[(String, String)],
     link_status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
     instances: &mut [Value],
 ) -> Result<(), Error> {
+    let verification = verification.into();
     if keys.is_empty() || instances.is_empty() {
         return Ok(());
     }
@@ -226,7 +225,7 @@ pub(super) async fn attach_links(
         let predicate_filter = predicate_in_filter(&predicates);
         let local_status = local_status_filter(shape);
         let link_status = link_status_filter(link_status);
-        let proof_valid = proof_valid_filter(include_unverified);
+        let proof_valid = proof_valid_filter(verification);
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(

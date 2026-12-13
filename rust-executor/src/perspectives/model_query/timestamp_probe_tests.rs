@@ -76,7 +76,7 @@ fn the_guard_checks_stay_on_the_probe_reifier() {
     let shared = LinkStatus::Shared;
     let guard = LinkGuard {
         status: Some(&shared),
-        include_unverified: None,
+        verification: Default::default(),
     };
     let probe = build_timestamp_probe(&s, guard);
     assert!(

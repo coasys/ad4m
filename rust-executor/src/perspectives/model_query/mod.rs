@@ -161,3 +161,6 @@ pub use union::{execute_union_query, execute_union_query_with_views, QueryClasse
 /// storage on the same rule the SPARQL query builder uses.  See
 /// [`utils::is_safe_iri_target`] for the full contract.
 pub use utils::is_safe_iri_target;
+
+#[cfg(test)]
+mod mount_policy_tests;

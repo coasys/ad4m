@@ -591,14 +591,16 @@ pub struct ModelQueryInput {
     pub link_status: Option<crate::types::LinkStatus>,
     /// Hydrate from links whose signature did not verify as well.
     ///
-    /// By default a row whose link does not carry a stored `proofValid` of
-    /// `"true"` is withheld (see
+    /// By default, signed links and records marked by the mount engine are read (see
     /// [`proof_valid_filter`](super::sparql_builder::proof_valid_filter)). This
     /// is the opt-out for a caller that wants to *display* an unverified claim —
     /// a UI marking a value "unverified". Anything that acts on the data (a vote
-    /// counter, a role check) must leave it off.
+    /// counter, a role check) must use the signed-only verification policy.
     #[serde(default)]
     pub include_unverified: Option<bool>,
+    /// Provenance policy; signed-only cannot be widened by includeUnverified.
+    #[serde(default)]
+    pub verification_policy: VerificationPolicy,
     /// Return the individual links behind these properties, relations or
     /// predicate IRIs under the additive `__links` key — see
     /// [`super::links`]. Reaches predicates the shape does not declare
@@ -620,6 +622,38 @@ pub struct ModelQueryInput {
     /// Unset, a containment scope reads `has_child` alone. Never on the wire.
     #[serde(skip)]
     pub(crate) containment: Option<super::containment::ContainmentEdges>,
+}
+
+/// Which provenance a query accepts. Flow evidence always uses `SignedOnly`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VerificationPolicy {
+    SignedOnly,
+    #[default]
+    SignedOrMounted,
+    Any,
+}
+
+impl From<Option<bool>> for VerificationPolicy {
+    fn from(include_unverified: Option<bool>) -> Self {
+        if include_unverified == Some(true) {
+            Self::Any
+        } else {
+            Self::SignedOrMounted
+        }
+    }
+}
+
+impl ModelQueryInput {
+    pub(super) fn verification(&self) -> VerificationPolicy {
+        if self.verification_policy == VerificationPolicy::SignedOnly {
+            VerificationPolicy::SignedOnly
+        } else if self.include_unverified == Some(true) {
+            VerificationPolicy::Any
+        } else {
+            self.verification_policy
+        }
+    }
 }
 
 /// Result returned by the model query endpoint.

@@ -500,8 +500,8 @@ fn link_predicates_of(sdna: &str) -> Vec<String> {
 /// last-write-wins across authors, so a later third-party `to_state` would read
 /// as the proposer's word (#1046 §1). A row is one [`DecoratedLinkExpression`]
 /// with its own author, `status` and signature verdict, which [`signed_by`]
-/// needs. A link whose signature does not verify is in no row and selects no
-/// proposal (the `model_query` default, #1113, #1120).
+/// needs. The default `SignedOrMounted` query policy includes unsigned mounted
+/// links; [`signed_by`] still requires valid signatures for proposal fields and votes.
 ///
 /// **Executor scope.** `model_query` reads as the executor, not as a viewer,
 /// like the `get_links` it replaced: the engine sees every owner's `Local`

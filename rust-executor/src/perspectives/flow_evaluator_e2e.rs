@@ -845,3 +845,62 @@ async fn harness_propose_transition_tool_call_routes_rationale_to_graph_e2e() {
     assert_eq!(minted.len(), 1, "got {minted:?}");
     assert_eq!(f.rationale(&minted[0]).await.as_deref(), Some(reason));
 }
+
+/// Mounted records are visible to apps, but cannot supply signed flow evidence.
+#[tokio::test]
+async fn flow_requires_rejects_unsigned_mounted_records() {
+    use crate::languages::mount_tests::{interact, load_mount_test_language};
+    use serde_json::json;
+    let signer = crate::agent::signatures::TestSigner::generate();
+    let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title": "evidence"}),
+    )
+    .await
+    .unwrap();
+    let mut f = seed_fixture_with_requires(
+        json!([{ "className": "mounttest://MountThing", "where": {"title": "evidence", "author": signer.did}, "count": {"min": 1} }]),
+        None,
+    ).await;
+    // A language can claim the real signer's DID without signing anything.
+    interact(
+        &format!("{lang}://project"),
+        "setProvenance",
+        json!({"author": signer.did}),
+    )
+    .await
+    .unwrap();
+    f.perspective.mount(&lang).await.unwrap();
+    crate::perspectives::unregister_mount(&lang, &f.perspective.uuid);
+    let ordinary: serde_json::Value = serde_json::from_str(
+        &f.perspective
+            .model_query("mounttest://MountThing", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ordinary["instances"].as_array().unwrap().len(), 1);
+    assert!(
+        f.satisfied().await.is_empty(),
+        "unsigned mirror satisfied requires"
+    );
+    for (predicate, target) in [
+        ("rdf://type", "mounttest://MountThing"),
+        ("mounttest://title", "literal:string:evidence"),
+    ] {
+        let signed = crate::types::LinkExpression::from(signer.sign(Link {
+            source: "test://signed-evidence".into(),
+            predicate: Some(predicate.into()),
+            target: target.into(),
+        }));
+        f.perspective
+            .add_link_expression(signed, LinkStatus::Shared, None)
+            .await
+            .unwrap();
+    }
+    let satisfied = f.satisfied().await;
+    assert_eq!(satisfied.len(), 1);
+    assert_eq!(satisfied[0].evidence_ids, vec!["test://signed-evidence"]);
+}

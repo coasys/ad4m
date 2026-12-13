@@ -1,0 +1,200 @@
+//! Reconcile must apply the current entry, even when a language read yields.
+use super::*;
+use crate::perspectives::perspective_instance::mount_gates::{gates, MountPoint};
+
+#[tokio::test]
+async fn remote_unmount_during_activation_snapshot_never_ends_active() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut origin, _) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &origin.uuid);
+    let before = shared_links(&origin).await;
+    let peer = peer_with(before.clone()).await;
+    let gate = gates::arm(&lang, MountPoint::SnapshotReading);
+    let mut reconciling = peer.clone();
+    let run = tokio::spawn(async move { reconciling.reconcile_mounts().await });
+    gate.arrived().await;
+    origin.unmount(&lang).await.unwrap();
+    let after = shared_links(&origin).await;
+    peer.persist_remote_diff(crate::types::PerspectiveDiff {
+        additions: after
+            .iter()
+            .filter(|l| !before.contains(l))
+            .cloned()
+            .collect(),
+        // Keep the shapes to prove intent, rather than a missing shape, stops activation.
+        removals: vec![],
+    })
+    .unwrap();
+    gate.release();
+    run.await.unwrap();
+    assert!(peer.active_mount_generation(&lang).await.is_none());
+    assert!(lang_links(&peer, &lang).await.is_empty());
+    assert!(!crate::perspectives::perspectives_for_mount(&lang).contains(&peer.uuid));
+}
+
+#[tokio::test]
+async fn local_unmount_before_later_activation_in_same_pass_wins() {
+    let mut langs = vec![
+        load_mount_test_language().await,
+        load_mount_test_language().await,
+    ];
+    langs.sort();
+    let (a, b) = (&langs[0], &langs[1]);
+    interact(
+        &format!("{b}://project"),
+        "setShapes",
+        json!({"shapes": [{"name": "Other", "target": "mounttest://Other"}]}),
+    )
+    .await
+    .unwrap();
+    let (mut origin, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    origin.mount_purpose_by(a, Some("a"), &ctx).await.unwrap();
+    origin.mount_purpose_by(b, Some("b"), &ctx).await.unwrap();
+    for lang in &langs {
+        crate::perspectives::unregister_mount(lang, &origin.uuid);
+    }
+    let mut peer = peer_with(shared_links(&origin).await).await;
+    let gate = gates::arm(a, MountPoint::SnapshotReading);
+    let mut reconciling = peer.clone();
+    let run = tokio::spawn(async move { reconciling.reconcile_mounts().await });
+    gate.arrived().await;
+    peer.unmount_purpose_by("b", &ctx).await.unwrap();
+    // Restore the shape without restoring intent: a missing shape must not mask this race.
+    let shapes: Vec<_> = shared_links(&origin)
+        .await
+        .into_iter()
+        .filter(|l| {
+            l.data.predicate.as_deref() != Some(super::super::mount_entry::MOUNT_ENTRY_PREDICATE)
+        })
+        .collect();
+    peer.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(shapes))
+        .unwrap();
+    gate.release();
+    run.await.unwrap();
+    crate::perspectives::unregister_mount(a, &peer.uuid);
+    assert!(peer.active_mount_generation(b).await.is_none());
+    assert!(!crate::perspectives::perspectives_for_mount(b).contains(&peer.uuid));
+}
+
+#[tokio::test]
+async fn obsolete_mount_is_deactivated_before_replacement_snapshot() {
+    let old = load_mount_test_language().await;
+    let new = load_mount_test_language().await;
+    create(&old, json!({"title": "old"})).await;
+    let (mut origin, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    origin
+        .mount_purpose_by(&old, Some("tasks"), &ctx)
+        .await
+        .unwrap();
+    let mut peer = peer_with(shared_links(&origin).await).await;
+    peer.reconcile_mounts().await;
+    origin
+        .mount_purpose_by(&new, Some("tasks"), &ctx)
+        .await
+        .unwrap();
+    peer.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(
+        shared_links(&origin).await,
+    ))
+    .unwrap();
+    let gate = gates::arm(&new, MountPoint::SnapshotReading);
+    let mut reconciling = peer.clone();
+    let run = tokio::spawn(async move { reconciling.reconcile_mounts().await });
+    gate.arrived().await;
+    let active = peer.active_mount_generation(&old).await.is_some();
+    let links = lang_links(&peer, &old).await;
+    gate.release();
+    run.await.unwrap();
+    for lang in [&old, &new] {
+        for p in [&origin, &peer] {
+            crate::perspectives::unregister_mount(lang, &p.uuid);
+        }
+    }
+    assert!(
+        !active,
+        "obsolete mount stayed active while replacement read waited"
+    );
+    assert!(links.is_empty());
+}
+
+#[tokio::test]
+async fn remote_unmount_during_local_first_mirror_write_wins() {
+    use super::super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let gate = gates::arm(&lang, MountPoint::EntryRead);
+    let mut mounting = p.clone();
+    let l = lang.clone();
+    let run = tokio::spawn(async move { mounting.mount_purpose_by(&l, Some("tasks"), &ctx).await });
+    gate.arrived().await;
+    let empty = SharedMount::empty("tasks").to_link().unwrap();
+    let mut link = LinkExpression::from(
+        TestSigner::generate().sign_at(empty, chrono::Utc::now() + chrono::Duration::seconds(1)),
+    );
+    link.status = Some(LinkStatus::Shared);
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
+        .unwrap();
+    gate.release();
+    let _ = run.await.unwrap();
+    assert!(p.active_mount_generation(&lang).await.is_none());
+    assert!(lang_links(&p, &lang).await.is_empty());
+    assert!(!crate::perspectives::perspectives_for_mount(&lang).contains(&p.uuid));
+}
+
+/// Final review P2-1: an unmount dated before the entry in force would
+/// lose the log rule, yet remove the purpose's shapes. It is refused
+/// before it writes anything when the entry in force is dated in the
+/// future.
+#[tokio::test]
+async fn unmount_refuses_while_the_entry_in_force_is_dated_in_the_future() {
+    let lang = load_mount_test_language().await;
+    let (mut p, ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
+    let classes = p.purposes_in_force().await.unwrap()[&purpose]
+        .classes()
+        .to_vec();
+    let ahead = chrono::Utc::now() + chrono::Duration::minutes(3);
+    p.hold_purpose_at(&purpose, &lang, classes.clone(), ahead)
+        .await;
+    let before = p.get_links(&LinkQuery::default()).await.unwrap().len();
+
+    let error = p
+        .unmount_purpose_by(&purpose, &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("dated in the future"), "{error}");
+    assert_eq!(p.purpose_of(&lang).await.unwrap(), Some(purpose));
+    assert_eq!(
+        p.get_links(&LinkQuery::default()).await.unwrap().len(),
+        before,
+        "the refused unmount wrote or removed links"
+    );
+    assert!(p.get_shape(&classes[0]).is_ok(), "the shapes were removed");
+}
+
+/// An unmount right after a mount signed in the same millisecond must not
+/// tie with it (a tie goes to the greater hash).
+#[tokio::test]
+async fn unmount_in_the_millisecond_of_the_entry_in_force_wins() {
+    let lang = load_mount_test_language().await;
+    for _ in 0..8 {
+        let (mut p, ctx) = mounted(&lang).await;
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+        let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
+        let classes = p.purposes_in_force().await.unwrap()[&purpose]
+            .classes()
+            .to_vec();
+        let now = chrono::Utc::now();
+        let this_ms = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
+        p.hold_purpose_at(&purpose, &lang, classes, this_ms).await;
+        p.unmount_purpose_by(&purpose, &ctx).await.unwrap();
+        assert_eq!(p.purpose_of(&lang).await.unwrap(), None);
+    }
+}
