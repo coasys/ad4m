@@ -165,6 +165,7 @@ fn session_path_for(override_path: Option<PathBuf>) -> PathBuf {
 }
 
 pub fn save_session(path: &Path, session: &HostSession) -> Result<()> {
+    let _lock = SessionLock::acquire(path)?;
     save_private_json(path, session)
 }
 
@@ -185,11 +186,48 @@ fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Exclusive lock for one session file. `login` (which replaces the file) and
+/// `reset` / `delete-host` (which remove it only when it is still the deleted host)
+/// take this same lock, so the compare and the unlink cannot drop the replacement.
+/// The lock file stays: deleting it would let a waiter hold a removed inode while
+/// a newcomer locked a new one.
+struct SessionLock {
+    _file: std::fs::File,
+}
+
+impl SessionLock {
+    fn acquire(session: &Path) -> Result<Self> {
+        let mut name = session
+            .file_name()
+            .context("session path must name a file")?
+            .to_os_string();
+        name.push(".lock");
+        let lock_path = session.with_file_name(name);
+        if let Some(dir) = lock_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path).with_context(|| {
+            format!("could not open the session lock at {}", lock_path.display())
+        })?;
+        file.lock()
+            .with_context(|| format!("could not lock the session file {}", session.display()))?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Remove the session only if it is still the one whose host was deleted: a `login`
 /// that saved another account meanwhile keeps its session. An unlink error is returned:
 /// the file is still readable, so a reset must not report success while it names the
 /// deleted host. A file that is already gone is success.
 fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) -> Result<()> {
+    let _lock = SessionLock::acquire(path)?;
     if load_session(path).ok().as_ref() == Some(deleted) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -1658,6 +1696,72 @@ mod tests {
         assert_eq!(load_session(&path).unwrap(), b);
         remove_session_if_unchanged(&path, &b).unwrap();
         assert!(!path.exists());
+    }
+
+    fn session_pair(dir: &std::path::Path) -> (std::path::PathBuf, HostSession, HostSession) {
+        let path = dir.join("session.json");
+        let a = HostSession {
+            index: "https://hosting.ad4m.dev".into(),
+            host_id: "a".into(),
+            auth_token: "ta".into(),
+            email: "a@x".into(),
+        };
+        let mut b = a.clone();
+        b.host_id = "b".into();
+        (path, a, b)
+    }
+
+    /// `save_session` takes the same lock a holder of [`SessionLock`] already has, so it
+    /// cannot replace the file during a locked compare-and-unlink.
+    #[test]
+    fn a_session_save_waits_for_the_session_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, a, b) = session_pair(dir.path());
+        save_session(&path, &a).unwrap();
+        let lock = SessionLock::acquire(&path).unwrap();
+        let path2 = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            save_session(&path2, &b).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(400))
+                .is_err(),
+            "save_session replaced the session while its lock was held"
+        );
+        drop(lock);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("save_session finished once the session lock was released");
+        assert_eq!(load_session(&path).unwrap().host_id, "b");
+    }
+
+    /// Removal locks before it compares. A replacement written while that lock is held
+    /// is what removal observes, so the replacement stays.
+    #[test]
+    fn a_session_replaced_while_removal_waits_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, a, b) = session_pair(dir.path());
+        save_session(&path, &a).unwrap();
+        let lock = SessionLock::acquire(&path).unwrap();
+        let path2 = path.clone();
+        let deleted = a.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(remove_session_if_unchanged(&path2, &deleted))
+                .unwrap();
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&b).unwrap()).unwrap();
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(400))
+                .is_err(),
+            "removal finished while the session lock was held"
+        );
+        drop(lock);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("removal finished once the session lock was released")
+            .unwrap();
+        assert_eq!(load_session(&path).unwrap(), b);
     }
 
     #[test]
