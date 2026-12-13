@@ -3147,7 +3147,11 @@ impl SparqlStore {
             .rebuild_after_import
             .load(std::sync::atomic::Ordering::Relaxed)
             && *self.type_rules() == rules
-            && !self.private.all().iter().any(|store| store.rebuild_after_import.load(std::sync::atomic::Ordering::Relaxed))
+            && !self.private.all().iter().any(|store| {
+                store
+                    .rebuild_after_import
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
         {
             return Ok(0);
         }
