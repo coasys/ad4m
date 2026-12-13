@@ -528,7 +528,11 @@ async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
     let path = res.url().path().to_string();
     let text = res.text().await.unwrap_or_default();
-    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    index_error(status, &path, &text, what)
+}
+
+fn index_error(status: reqwest::StatusCode, path: &str, text: &str, what: &str) -> Result<Value> {
+    let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
@@ -752,8 +756,24 @@ impl IndexClient {
             .bearer_auth(&s.auth_token)
             .send()
             .await?;
-        if matches!(res.status().as_u16(), 204 | 404) {
+        if res.status().as_u16() == 204 {
             return Ok(());
+        }
+        // A repeated delete of an already-removed host is idempotent. A generic 404
+        // (no DELETE route on an older index) is not: the account is still there.
+        if res.status().as_u16() == 404 {
+            let status = res.status();
+            let path = res.url().path().to_string();
+            let text = res.text().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let missing_host = body
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case("host not found"));
+            if missing_host {
+                return Ok(());
+            }
+            return index_error(status, &path, &text, "delete host").map(|_| ());
         }
         json_or_error(res, "delete host").await.map(|_| ())
     }
@@ -1232,13 +1252,14 @@ mod tests {
 
     #[tokio::test]
     async fn reset_deletes_host_and_exact_caches_but_keeps_ad4m_files() {
-        for status in [204, 404] {
+        for (status, body) in [(204, ""), (404, r#"{"error":"Host not found"}"#)] {
             let mut server = mockito::Server::new_async().await;
             let session = session(&server);
             let deleted = server
                 .mock("DELETE", "/hosts/h1")
                 .match_header("authorization", "Bearer tok")
                 .with_status(status)
+                .with_body(body)
                 .create_async()
                 .await;
             let dir = tempfile::tempdir().unwrap();
@@ -1328,6 +1349,40 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(load_session(&path).unwrap(), session);
         deleted.assert_async().await;
+    }
+
+    /// A 404 that does not name a missing host is an older index (or a proxy), not a
+    /// deleted account. Reset stops with the session and the wallet still in place.
+    #[tokio::test]
+    async fn reset_stops_before_cleanup_on_a_generic_delete_404() {
+        for body in ["", "<html>404 Not Found</html>", r#"{"error":"Not Found"}"#] {
+            let mut server = mockito::Server::new_async().await;
+            let session = session(&server);
+            let deleted = server
+                .mock("DELETE", "/hosts/h1")
+                .with_status(404)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.json");
+            save_session(&path, &session).unwrap();
+            let err = reset_with(
+                &path,
+                || async { Ok(()) },
+                || async { panic!("must not reset the wallet") },
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("404") && msg.contains("older version"),
+                "{body}: {msg}"
+            );
+            assert_eq!(load_session(&path).unwrap(), session);
+            deleted.assert_async().await;
+        }
     }
 
     /// The session file is readable and its directory is not writable: unlink fails, and
