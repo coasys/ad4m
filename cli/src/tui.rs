@@ -669,8 +669,21 @@ pub async fn run(client: Ad4mClient, executor_url: String) -> Result<()> {
     let mut session = TerminalSession::enter()?;
     let mut model = Model::new(executor_url);
     let outcome = drive(&client, &mut session, &mut model).await;
-    session.restore()?;
-    outcome
+    let restored = session.restore();
+    finish_session(outcome, restored)
+}
+
+/// A failed draw and a failed restore both stay in the error. A normal exit
+/// that only fails to restore still returns that restore error.
+fn finish_session(ui: Result<()>, restore: Result<()>) -> Result<()> {
+    match (ui, restore) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(restore)) => Err(restore),
+        (Err(ui), Ok(())) => Err(ui),
+        (Err(ui), Err(restore)) => Err(anyhow::anyhow!(
+            "{ui:#}; also failed to restore the terminal: {restore:#}"
+        )),
+    }
 }
 
 async fn drive(
@@ -1322,6 +1335,28 @@ mod tests {
         flags.restore(&mut ops).unwrap();
         assert!(flags.is_idle());
         assert_eq!(ops.calls, vec!["show_cursor"]);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_ui_error() {
+        let both = finish_session(
+            Err(anyhow::anyhow!("draw failed")),
+            Err(anyhow::anyhow!("leave alternate failed")),
+        )
+        .unwrap_err();
+        let text = both.to_string();
+        assert!(text.contains("draw failed"), "{text}");
+        assert!(text.contains("leave alternate failed"), "{text}");
+
+        let restore_only =
+            finish_session(Ok(()), Err(anyhow::anyhow!("leave alternate failed"))).unwrap_err();
+        let text = restore_only.to_string();
+        assert!(text.contains("leave alternate failed"), "{text}");
+        assert!(!text.contains("draw failed"), "{text}");
+
+        assert!(finish_session(Ok(()), Ok(())).is_ok());
+        let ui_only = finish_session(Err(anyhow::anyhow!("draw failed")), Ok(())).unwrap_err();
+        assert!(ui_only.to_string().contains("draw failed"));
     }
 
     #[test]
