@@ -2698,8 +2698,7 @@ impl SparqlStore {
         let this = Self::open(data_path, None)?;
         // The private stores a restart finds beside the shared one.
         for (did, dir) in this.private.on_disk() {
-            let store = Self::open(Some(&dir.to_string_lossy()), Some(this.as_peer()))?;
-            this.private.insert(&did, store);
+            match Self::open(Some(&dir.to_string_lossy()), Some(this.as_peer())){Ok(store)=>this.private.insert(&did,store),Err(e)=>log::error!("Skipping private store {:?}: {}",dir,e)}
         }
         Ok(this)
     }
@@ -3392,10 +3391,7 @@ impl SparqlStore {
     /// Close every private store of this perspective and delete their directories (the
     /// perspective is removed). The shared store's directory is the caller's.
     pub fn discard_private_stores(&self) -> Result<(), Error> {
-        for did in self.private.agents() {
-            self.private.remove(&did)?;
-        }
-        Ok(())
+        self.private.close()
     }
 
     /// The private store of `did`, opened when it is not yet.
