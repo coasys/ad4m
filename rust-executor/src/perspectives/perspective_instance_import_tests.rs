@@ -127,7 +127,7 @@ async fn a_cancelled_import_still_queues_its_checks() {
     assert!(perspective
         .trigger_subscription_check
         .load(Ordering::Acquire));
-    assert!(perspective.sparql_store.quad_count() > 0);
+    assert!(perspective.sparql_store.has_data());
 }
 
 /// After an import, a notification whose trigger only the imported links

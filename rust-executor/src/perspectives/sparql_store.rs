@@ -5427,7 +5427,7 @@ mod tests {
         };
         let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
         for link in [&shared, &local, &removed] {
-            store.add_link(link).unwrap();
+            store.view_for(&local.author).add_link(link).unwrap();
         }
         assert_eq!(
             store
