@@ -421,19 +421,35 @@ type BoxedRefresh<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>
 /// `biased` polls the sleep first. When the slice has elapsed it does not poll
 /// the refresh, so that future can go back into `inflight` unharmed. A quit
 /// drops it. The key source runs only after the slice, never behind the RPC.
-async fn refresh_or_quit<F, K>(inflight: &mut Option<F>, mut next_key: K) -> Result<DriveEvent>
+async fn refresh_or_quit<F, K>(inflight: &mut Option<F>, next_key: K) -> Result<DriveEvent>
 where
     F: Future<Output = RefreshOutcome> + Unpin,
     K: FnMut() -> io::Result<Option<KeyEvent>>,
 {
+    refresh_or_quit_after(inflight, next_key, tokio::time::sleep(INPUT_SLICE)).await
+}
+
+/// `sleep` is the input slice. Tests pass a ready future so they do not wait
+/// on the real timer.
+async fn refresh_or_quit_after<F, K, S>(
+    inflight: &mut Option<F>,
+    mut next_key: K,
+    sleep: S,
+) -> Result<DriveEvent>
+where
+    F: Future<Output = RefreshOutcome> + Unpin,
+    K: FnMut() -> io::Result<Option<KeyEvent>>,
+    S: Future<Output = ()>,
+{
     let Some(mut pending) = inflight.take() else {
-        tokio::time::sleep(INPUT_SLICE).await;
+        sleep.await;
         return drive_key(next_key()?);
     };
 
+    tokio::pin!(sleep);
     tokio::select! {
         biased;
-        _ = tokio::time::sleep(INPUT_SLICE) => {
+        _ = &mut sleep => {
             match next_key()? {
                 Some(key) if key_quits(&key) => Ok(DriveEvent::Quit),
                 other => {
@@ -1335,12 +1351,12 @@ mod tests {
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             let (tx, mut inflight) = pending_refresh();
-            let event = tokio::time::timeout(
-                Duration::from_millis(500),
-                refresh_or_quit(&mut inflight, move || Ok(Some(key))),
+            let event = refresh_or_quit_after(
+                &mut inflight,
+                move || Ok(Some(key)),
+                std::future::ready(()),
             )
             .await
-            .expect("quit waited on the refresh")
             .unwrap();
             assert!(matches!(event, DriveEvent::Quit));
             assert!(inflight.is_none(), "quit must drop the in-flight refresh");
@@ -1355,13 +1371,10 @@ mod tests {
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         ] {
             let (tx, mut inflight) = pending_refresh();
-            let event = tokio::time::timeout(
-                Duration::from_millis(500),
-                refresh_or_quit(&mut inflight, move || Ok(Some(key))),
-            )
-            .await
-            .expect("input waited on the refresh")
-            .unwrap();
+            let event =
+                refresh_or_quit_after(&mut inflight, move || Ok(Some(key)), std::future::ready(()))
+                    .await
+                    .unwrap();
             assert!(matches!(event, DriveEvent::Key(_)));
             assert!(inflight.is_some());
             assert!(!tx.is_closed());
