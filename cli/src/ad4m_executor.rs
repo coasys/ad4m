@@ -287,7 +287,7 @@ async fn main() -> Result<()> {
         let reset_port = if reset {
             startup::reset_executor_port(data_path.as_deref())?
         } else {
-            12000
+            None
         };
         let done = identity::init_with_operator(
             data_path,
@@ -302,9 +302,9 @@ async fn main() -> Result<()> {
                 Ok(())
             },
             |held, session| {
-                // The `ad4m` side of the wipe: the cached capability token and the saved
-                // Unyt host session name the agent that was just deleted — cleared
-                // even when the `init` after the wipe fails.
+                // The `ad4m` side of the wipe: the CLI login for the recorded port,
+                // the legacy capability token, and the saved Unyt host session.
+                // Cleared even when the `init` after the wipe fails.
                 startup::clear_login_state(reset_port, session, held)
             },
         );

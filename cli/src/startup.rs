@@ -24,16 +24,20 @@ pub fn token_dir() -> PathBuf {
 
 /// Capture the port BEFORE reset removes the old executor-port file.
 /// A custom data folder must not borrow a different executor's port file.
-pub fn reset_executor_port(data_path: Option<&str>) -> Result<u16> {
+/// The port recorded in the data folder, or `None` when the folder has no
+/// `executor-port` file. A missing file is not port 12000: that guess would
+/// drop a different executor's login.
+pub fn reset_executor_port(data_path: Option<&str>) -> Result<Option<u16>> {
     let folder = data_path
         .map(PathBuf::from)
         .unwrap_or_else(executor_data_path);
     match std::fs::read_to_string(folder.join("executor-port")) {
-        Ok(port) => port
-            .trim()
-            .parse()
-            .context("invalid executor-port before reset"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(12000),
+        Ok(port) => Ok(Some(
+            port.trim()
+                .parse()
+                .context("invalid executor-port before reset")?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).context("cannot read executor-port before reset"),
     }
 }
@@ -66,7 +70,8 @@ fn clear_login_state_under(
 
 /// Drop only this local executor's CLI tokens (including older same-minor
 /// copies), not remote sessions or other apps. Keep files that name the held
-/// reset lock; in particular never acquire that same lock via tokens.json.lock.
+/// reset lock; in particular never acquire that same lock via the store's
+/// lock file.
 fn clear_stored_login_under(
     store: &TokenStore,
     port: u16,
@@ -78,10 +83,7 @@ fn clear_stored_login_under(
     {
         return Ok(());
     }
-    for host in ["127.0.0.1", "localhost", "[::1]"] {
-        store.remove_token(&format!("http://{host}:{port}"), CLI_APP_NAME)?;
-    }
-    Ok(())
+    store.remove_loopback_at_port(port, CLI_APP_NAME)
 }
 
 /// Removes the `ad4m` CLI's per-URL login for the captured local executor
@@ -91,12 +93,24 @@ fn clear_stored_login_under(
 /// skipped, never unlinked.
 /// `ad4m-executor init --reset` calls it once the data folder is wiped.
 pub fn clear_login_state(
-    executor_port: u16,
+    executor_port: Option<u16>,
     session_file: &Path,
     held: &rust_executor::exit::DataFolderLock,
 ) -> Result<()> {
     clear_login_state_under(&data_path()?.join("cap_token"), session_file, held)?;
-    clear_stored_login_under(&TokenStore::new(token_dir()), executor_port, held)
+    clear_stored_port(&TokenStore::new(token_dir()), executor_port, held)
+}
+
+/// `None` records nothing: do not guess 12000 and drop another executor.
+fn clear_stored_port(
+    store: &TokenStore,
+    port: Option<u16>,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    if let Some(port) = port {
+        clear_stored_login_under(store, port, held)?;
+    }
+    Ok(())
 }
 
 pub fn get_executor_port() -> Result<u16> {
@@ -145,6 +159,9 @@ mod tests {
             .set_token("http://[::1]:12345", CLI_APP_NAME, "ipv6")
             .unwrap();
         store
+            .set_token("http://127.0.0.2:12345", CLI_APP_NAME, "other-loopback")
+            .unwrap();
+        store
             .set_token(url, "other app", "other-app-token")
             .unwrap();
         store
@@ -156,7 +173,12 @@ mod tests {
         newer.set_token(url, CLI_APP_NAME, "newer").unwrap();
 
         clear_stored_login_under(&store, 12345, &held).unwrap();
-        for local in [url, "ws://localhost:12345", "http://[::1]:12345"] {
+        for local in [
+            url,
+            "ws://localhost:12345",
+            "http://[::1]:12345",
+            "http://127.0.0.2:12345",
+        ] {
             assert_eq!(store.token(local, CLI_APP_NAME).unwrap(), None);
             assert_eq!(older.token(local, CLI_APP_NAME).unwrap(), None);
         }
@@ -216,14 +238,43 @@ mod tests {
     fn reset_captures_the_custom_port_before_the_data_folder_is_wiped() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_str().unwrap();
-        assert_eq!(reset_executor_port(Some(path)).unwrap(), 12000);
+        assert_eq!(reset_executor_port(Some(path)).unwrap(), None);
         std::fs::write(root.path().join("executor-port"), "12345\n").unwrap();
         let port = reset_executor_port(Some(path)).unwrap();
         std::fs::remove_file(root.path().join("executor-port")).unwrap();
-        assert_eq!(port, 12345);
-        assert_eq!(reset_executor_port(Some(path)).unwrap(), 12000);
+        assert_eq!(port, Some(12345));
+        assert_eq!(reset_executor_port(Some(path)).unwrap(), None);
         std::fs::write(root.path().join("executor-port"), "not-a-port").unwrap();
         assert!(reset_executor_port(Some(path)).is_err());
+    }
+
+    /// A data folder that never recorded a port must not be treated as the
+    /// default executor. Clearing "port 12000" would drop a different login.
+    #[test]
+    fn an_unknown_port_does_not_drop_the_default_executor_login() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let port = reset_executor_port(Some(path)).unwrap();
+        assert_eq!(port, None);
+        let held = rust_executor::exit::DataFolderLock::take(&root.path().join("data")).unwrap();
+        let dir = root.path().join("tokens");
+        let store = TokenStore::with_version(&dir, "0.13.1");
+        store
+            .set_token("http://127.0.0.1:12000", CLI_APP_NAME, "default-port")
+            .unwrap();
+        clear_stored_port(&store, port, &held).unwrap();
+        assert_eq!(
+            store
+                .token("http://127.0.0.1:12000", CLI_APP_NAME)
+                .unwrap()
+                .as_deref(),
+            Some("default-port")
+        );
+        clear_stored_port(&store, Some(12000), &held).unwrap();
+        assert_eq!(
+            store.token("http://127.0.0.1:12000", CLI_APP_NAME).unwrap(),
+            None
+        );
     }
 
     /// `init --reset` removes only the CLI's own login files — the capability
