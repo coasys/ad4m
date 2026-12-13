@@ -308,25 +308,28 @@ impl SparqlStore {
         if stores.contains_key(new) {
             return Err(anyhow!("destination private store exists"));
         }
-        let mut retired = None;
-        let target = if let Some(root) = &self.private.dir {
-            let parent = root.join(PRIVATE_DIR);
-            let dir = parent.join(agent_key(new));
-            std::fs::create_dir(&dir)?;
-            let copy = (|| -> Result<_, Error> {
-                source.backup(&dir.join("sparql_store"))?;
-                let opened = Self::open(Some(&dir.to_string_lossy()), Some(self.as_peer()))?;
-                *opened.type_rules.write().unwrap_or_else(|e| e.into_inner()) = self.type_rules();
-                write_agent_file(&dir, new)?;
-                Ok(opened)
-            })();
-            if copy.is_err() {
-                let _ = std::fs::remove_dir_all(&dir);
+        let (target, retired): (_, Option<PathBuf>) = match &self.private.dir {
+            // A store on disk moves by a checkpoint. The web executor has no disk: its in-memory
+            // store moves as it is.
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(root) => {
+                let parent = root.join(PRIVATE_DIR);
+                let dir = parent.join(agent_key(new));
+                std::fs::create_dir(&dir)?;
+                let copy = (|| -> Result<_, Error> {
+                    source.backup(&dir.join("sparql_store"))?;
+                    let opened = Self::open(Some(&dir.to_string_lossy()), Some(self.as_peer()))?;
+                    *opened.type_rules.write().unwrap_or_else(|e| e.into_inner()) =
+                        self.type_rules();
+                    write_agent_file(&dir, new)?;
+                    Ok(opened)
+                })();
+                if copy.is_err() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                (copy?, Some(parent.join(agent_key(old))))
             }
-            retired = Some(parent.join(agent_key(old)));
-            copy?
-        } else {
-            source.clone()
+            _ => (source.clone(), None),
         };
         stores.insert(new.into(), target);
         stores.remove(old);
