@@ -3275,8 +3275,7 @@ impl SparqlStore {
         }
     }
 
-    /// The private store `did` has open, itself and not read as a view (tests of the stores).
-    #[cfg(test)]
+    /// The private store `did` has open, itself and not read as a view.
     pub(crate) fn view_private_of(&self, did: &str) -> Option<SparqlStore> {
         self.private.get(did)
     }
