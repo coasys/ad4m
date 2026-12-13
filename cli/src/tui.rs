@@ -747,7 +747,9 @@ fn handle_key(model: &mut Model, key: &KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => move_selection(model, -1),
         KeyCode::Down | KeyCode::Char('j') => move_selection(model, 1),
         KeyCode::Enter if model.screen == Screen::Perspectives => open_selected(model),
-        KeyCode::Esc if model.screen == Screen::Links => model.screen = Screen::Perspectives,
+        KeyCode::Esc if model.screen == Screen::Links => {
+            select_screen(model, Screen::Perspectives)
+        }
         _ => {}
     }
 }
@@ -1074,6 +1076,39 @@ mod tests {
         assert!(model.loaded_at.is_none());
         assert!(should_start_refresh(&model, false));
         assert!(!should_start_refresh(&model, true));
+    }
+
+    #[test]
+    fn escape_from_links_invalidates_the_open_screen() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Links;
+        model.open_uuid = Some("p1".to_string());
+        model.loaded_at = Some(Instant::now());
+        model.error = Some("links failed".to_string());
+        let generation = model.refresh_gen;
+        let mut inflight = Some(());
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        assert_eq!(model.screen, Screen::Perspectives);
+        assert_ne!(model.refresh_gen, generation);
+        assert!(model.loaded_at.is_none());
+        assert!(model.error.is_none());
+        assert!(inflight.is_none());
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: generation,
+                error: Some("late links".to_string()),
+                links: Some(Vec::new()),
+                ..RefreshOutcome::blank()
+            },
+        );
+        assert!(model.error.is_none());
+        assert!(model.loaded_at.is_none());
+        assert!(should_start_refresh(&model, false));
     }
 
     #[test]
