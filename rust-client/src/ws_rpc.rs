@@ -431,11 +431,18 @@ fn default_ws_diag_sink() -> WsDiagSink {
 
 fn publish_diag(slot: &std::sync::RwLock<WsDiagSink>, args: std::fmt::Arguments<'_>) {
     let message = args.to_string();
+    // Clone drops the read guard before the call, so a panic cannot poison
+    // the lock. Catch it here: every caller (the reader on close or read
+    // error, the supervisor on watch-restore or reconnect failure) is
+    // covered, and a panic must not skip `handle_disconnect` or the
+    // supervisor loop.
     let sink = slot
         .read()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    sink(&message);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(&message))).is_err() {
+        eprintln!("[ws-rpc] diagnostic sink panicked");
+    }
 }
 
 fn install_diag(slot: &std::sync::RwLock<WsDiagSink>, sink: WsDiagSink) {
@@ -1812,6 +1819,60 @@ mod tests {
             .expect("the close line stayed on stderr")
             .expect("diagnostic sink dropped");
         assert!(line.starts_with("[ws-rpc] "), "{line}");
+        client.close().await;
+    }
+
+    /// A sink that panics on the close line must not unwind the reader.
+    /// `handle_disconnect` still runs (`connected` goes false and the
+    /// in-flight call fails), and a call on the socket the supervisor
+    /// dials next still succeeds.
+    #[tokio::test]
+    async fn a_panicking_diagnostic_sink_still_disconnects_and_reconnects() {
+        use crate::testkit::FakeExecutor;
+        let fake = FakeExecutor::start().await;
+        let client = WsRpcClient::connect(fake.url(), "").await.unwrap();
+        client.set_diagnostic_sink(|_| panic!("diagnostic sink"));
+
+        let caller = client.handle();
+        let inflight =
+            tokio::spawn(async move { caller.call_value("x.y", serde_json::json!({})).await });
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "x.y");
+        fake.drop_connection();
+
+        // On the pre-fix reader this never arrives: the sink panic unwinds
+        // the task before `handle_disconnect` fails the call.
+        let failed = tokio::time::timeout(Duration::from_secs(5), inflight)
+            .await
+            .expect("handle_disconnect never failed the in-flight call")
+            .expect("in-flight call task panicked");
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !client.is_connected(),
+            "connected stayed true after the diagnostic sink panicked"
+        );
+
+        // The supervisor dials again only because `connected` went false.
+        // Ack the restored watch, then a call on that socket completes.
+        fake.connection(2).await;
+        let watch = fake.next_request().await;
+        assert_eq!(watch["type"], "events.watch");
+        fake.reply(&watch, Value::Bool(true)).await;
+
+        let caller = client.handle();
+        let again =
+            tokio::spawn(async move { caller.call_value("x.z", serde_json::json!({})).await });
+        let req = tokio::time::timeout(Duration::from_secs(5), fake.next_request())
+            .await
+            .expect("no call went out on the reconnected socket");
+        assert_eq!(req["type"], "x.z");
+        fake.reply(&req, Value::Bool(true)).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), again)
+            .await
+            .expect("the call after reconnect did not finish")
+            .expect("call task panicked")
+            .expect("the call after reconnect failed");
+        assert_eq!(result, Value::Bool(true));
         client.close().await;
     }
 
