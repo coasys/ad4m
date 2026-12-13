@@ -352,16 +352,19 @@ impl OverlayStores {
         let store = Arc::new(SparqlStore::new_overlay(
             path.as_deref().and_then(|p| p.to_str()),
         )?);
-        if let Err(error) = crate::db_backend::db_backend().put_perspective_overlay(&PerspectiveOverlay {
-            perspective_uuid: perspective_uuid.to_string(),
-            owner_did: owner_did.to_string(),
-        }) {
+        if let Err(error) =
+            crate::db_backend::db_backend().put_perspective_overlay(&PerspectiveOverlay {
+                perspective_uuid: perspective_uuid.to_string(),
+                owner_did: owner_did.to_string(),
+            })
+        {
             // The registry lock excludes other creators and the path was
             // absent above. Close RocksDB before undoing this failed open.
             drop(store);
             if let Some(path) = path {
-                std::fs::remove_dir_all(path).map_err(|cleanup|
-                    anyhow!("Overlay registration failed: {error}; cleanup failed: {cleanup}"))?;
+                std::fs::remove_dir_all(path).map_err(|cleanup| {
+                    anyhow!("Overlay registration failed: {error}; cleanup failed: {cleanup}")
+                })?;
             }
             return Err(error.into());
         }

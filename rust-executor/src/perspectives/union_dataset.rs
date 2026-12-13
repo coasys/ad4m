@@ -5,7 +5,8 @@
 //! stores.
 
 use oxigraph::model::{
-    GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad, Term,
+    GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad,
+    Term,
 };
 use oxigraph::store::{StorageError, Store};
 use spareval::{InternalQuad, QueryableDataset};
@@ -49,7 +50,11 @@ fn superseded(
     let Some(digest) = reifier.as_str().strip_prefix("link:") else {
         return Ok(false);
     };
-    if let Some(known) = shadows.lock().unwrap_or_else(|e| e.into_inner()).get(reifier) {
+    if let Some(known) = shadows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(reifier)
+    {
         return Ok(*known);
     }
     let shadow = NamedNode::new_unchecked(format!("link-overlay:{digest}"));
@@ -317,6 +322,9 @@ mod tests {
         );
         let shadows = point.shadows.lock().unwrap();
         assert_eq!(shadows.len(), 1);
-        assert_eq!(shadows.get(&NamedNode::new_unchecked("link:other")), Some(&false));
+        assert_eq!(
+            shadows.get(&NamedNode::new_unchecked("link:other")),
+            Some(&false)
+        );
     }
 }

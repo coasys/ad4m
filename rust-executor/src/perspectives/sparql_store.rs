@@ -9885,7 +9885,15 @@ mod tests {
 
         assert!(overlay.remove_link(&first).unwrap());
         let left = overlay
-            .query_links(&EvalStop::none(), Some(&reifier), None, None, None, None, None)
+            .query_links(
+                &EvalStop::none(),
+                Some(&reifier),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(left.len(), 1, "the second link must survive: {left:?}");
         assert_eq!(left[0].data.target, "test://c");
@@ -9898,7 +9906,15 @@ mod tests {
         let scoped = base.with_overlay(overlay, "did:test:alice");
         for store in [&base, &scoped] {
             let none = store
-                .query_links(&EvalStop::none(), Some("test://nothing"), None, None, None, None, None)
+                .query_links(
+                    &EvalStop::none(),
+                    Some("test://nothing"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             assert!(none.is_empty());
             assert!(store
@@ -9928,7 +9944,15 @@ mod tests {
         let scoped = base.with_overlay(overlay, "did:test:alice");
         for limit in [None, Some(10)] {
             let links = scoped
-                .query_links(&EvalStop::none(), Some("test://a"), None, None, None, None, limit)
+                .query_links(
+                    &EvalStop::none(),
+                    Some("test://a"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    limit,
+                )
                 .unwrap();
             let mut targets: Vec<_> = links.iter().map(|l| l.data.target.clone()).collect();
             targets.sort();
@@ -9952,8 +9976,13 @@ mod tests {
     fn neighbours_keep_a_data_link_whose_source_looks_like_an_overlay_reifier() {
         let signer = TestSigner::generate();
         let base = SparqlStore::new(None).unwrap();
-        base.add_link(&make_link(&signer, "link-overlay:item", "test://p", "test://t"))
-            .unwrap();
+        base.add_link(&make_link(
+            &signer,
+            "link-overlay:item",
+            "test://p",
+            "test://t",
+        ))
+        .unwrap();
         let found = base.neighbours("test://t", None, 10).unwrap().unwrap();
         assert!(
             found.contains(&("test://p".to_string(), "link-overlay:item".to_string())),
@@ -10009,8 +10038,14 @@ mod parse_literal_tests {
         // A held base writer (e.g. a file import) must not trap a stopped read.
         assert!(scoped.union_read_guard(&EvalStop::cancelled()).is_err());
         drop(held);
-        assert!(scoped.union_read_guard(&EvalStop::none()).unwrap().is_some());
+        assert!(scoped
+            .union_read_guard(&EvalStop::none())
+            .unwrap()
+            .is_some());
         // Unscoped stores take no union guard at all.
-        assert!(base.union_read_guard(&EvalStop::cancelled()).unwrap().is_none());
+        assert!(base
+            .union_read_guard(&EvalStop::cancelled())
+            .unwrap()
+            .is_none());
     }
 }

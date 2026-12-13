@@ -215,10 +215,11 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
             continue;
         }
         let protect_new_overlay = !failed_owners.is_empty() && instance.has_overlay(new);
-        let moved = crate::perspectives::update_perspective_with_revision_locked(&handle.uuid, |h| {
-            move_handle_owners(h, retired, new, &failed_owners, protect_new_overlay);
-        })
-        .await;
+        let moved =
+            crate::perspectives::update_perspective_with_revision_locked(&handle.uuid, |h| {
+                move_handle_owners(h, retired, new, &failed_owners, protect_new_overlay);
+            })
+            .await;
         if let Err(e) = moved {
             failed.push(format!("the owners of perspective {}: {e}", handle.uuid));
         }
@@ -333,7 +334,10 @@ mod tests {
             &std::collections::HashSet::new(),
             false,
         );
-        assert!(moved_unowned.is_unowned(), "successful unowned moves stay unowned");
+        assert!(
+            moved_unowned.is_unowned(),
+            "successful unowned moves stay unowned"
+        );
 
         move_handle_owners(
             &mut owned,

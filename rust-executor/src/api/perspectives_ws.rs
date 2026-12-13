@@ -638,13 +638,21 @@ async fn overlay_link_mutations(
                     Some(&wanted.data.source),
                     wanted.data.predicate.as_deref(),
                     Some(&wanted.data.target),
-                    None, None, None,
+                    None,
+                    None,
+                    None,
                 )
                 // None is a wildcard for queries, not for mutations.
-                .map(|links| links.into_iter().find(|l|
-                    l.data.predicate == wanted.data.predicate &&
-                    l.author == wanted.author && l.timestamp == wanted.timestamp
-                ).map(LinkExpression::from))
+                .map(|links| {
+                    links
+                        .into_iter()
+                        .find(|l| {
+                            l.data.predicate == wanted.data.predicate
+                                && l.author == wanted.author
+                                && l.timestamp == wanted.timestamp
+                        })
+                        .map(LinkExpression::from)
+                })
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| WsRpcError::internal(e.to_string()))?

@@ -1079,7 +1079,10 @@ async fn base_and_owner_abstract_generations_never_collide() {
     let owner = p.scoped_view(Some(ALICE)).shapes_generation();
     assert_ne!(base, owner);
     p.scoped_view(Some(ALICE)).forget_derived_shapes();
-    assert_ne!(p.shapes_generation(), p.scoped_view(Some(ALICE)).shapes_generation());
+    assert_ne!(
+        p.shapes_generation(),
+        p.scoped_view(Some(ALICE)).shapes_generation()
+    );
 }
 
 /// CodeRabbit (stale owner cache): a base shape change moves every owner's
