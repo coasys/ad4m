@@ -18,6 +18,10 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
+**Formatting:** run `scripts/fmt.sh` from the repo root (`--check` before a push), not
+`cargo fmt` alone. `src/lib.rs` pulls `lib_native.rs` and `lib_wasm.rs` in with `include!`,
+which rustfmt does not follow, so `cargo fmt` skips every module of this crate and exits 0.
+
 `--release` and `--test-threads=1` are required: the tests share global singletons, and some
 are time-sensitive and expect a release build.
 
@@ -40,7 +44,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `config.rs` | `Ad4mConfig` + global config accessor | — |
 | `config_file.rs` | The `run --config` JSON file shared with the launcher (`launcher-state.json` key names), secret resolution (`AD4M_*_FILE`), and the one mapping to `Ad4mConfig` | `docs-src/pages/developer-guides/executor-config.mdx` |
 | `config_rpc.rs` | The config file as RPC (`runtime.config`, `runtime.setConfig`, handlers in `api/config_ws.rs`): key classes (`restart`, `machine`), atomic 0600 writes, pinned keys, validators (`register_config_key`), `config-changed`. A value is written only when the file still maps to `Ad4mConfig` as the next start maps it (`to_ad4m_config`), else `invalid` | — |
-| `exit.rs` | The run contract a supervisor reads: `ExitReason` (0, 75, 78, 79, 80), `StartRefused`, the graceful stop (`request_shutdown`), the process end (`end_process`), `--watch-stdin` (`stop_when_closed`), the data-folder lock (`executor.lock`, taken before the log folder rotates, so a refused start leaves the running executor's log alone and reports to stdout), no core dumps on Linux | — |
+| `exit.rs` | The run contract a supervisor reads: `ExitReason` (0, 75, 78, 79, 80), `StartRefused`, the graceful stop (`request_shutdown`), the process end (`end_process`), `--watch-stdin` (`stop_when_closed`, on the process's buffered `Stdin`, after the custody line when `--custody-channel` took one), the data-folder lock (`executor.lock`, taken before the log folder rotates, so a refused start leaves the running executor's log alone and reports to stdout), no core dumps on Linux | — |
 | `log_files.rs` | `--log-dir`: one file per run (`executor-0.log`), five runs kept, 50 MiB cap per file, `tail` for `runtime.logTail` | — |
 | `api/` | axum WS RPC (`/api/v1/ws`), event stream, OpenAI-compatible `/v1` | `src/api/AGENTS.md` |
 | `mcp/` | MCP server + tools (static + SHACL-generated dynamic tools) | `src/mcp/AGENTS.md` |
@@ -52,13 +56,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `tool_bundles/` | Tool bundles: an app's JS for its agents' tools, one bare `JsRuntime` per bundle with two ops (random bytes, a log line); time limit on load and every call, memory cap on heap and ArrayBuffers. `builtin.rs` compiles in WE's template tools (`template_read` / `template_update` in `mcp/`), downloaded from a WE release by `build.rs` (version and sha256 pinned there) | `src/tool_bundles/AGENTS.md` |
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
-| `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the `identity-fork` event | `src/identity/AGENTS.md` |
+| `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
 | `db.rs`, `db/` | All SQLite access (`rusqlite`): `impl Ad4mDb` in `db.rs` plus child modules in `db/`. Executor code reaches it through `db_backend::db_backend()`, never `Ad4mDb` directly. Perspective **links** are not here (they are in `perspectives/sparql_store.rs`); `db` holds handles, diffs, agent data, AI models/tasks, users, billing, notifications. | `src/db/AGENTS.md` |
 | `db_backend.rs` | `DbBackend`: the executor's database, one domain method per `Ad4mDb` method that executor code calls (`ad4m_db_methods!`), plus key-value methods for the shared records. `LocalDb` runs on SQLite; `SharedDb` (`config.db_backend == "shared"`) serves the key-value methods from the platform Worker over HTTP and every domain method from SQLite | `src/db/AGENTS.md` |
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
 | `pubsub.rs` | Global broadcast bus: one channel of typed events (`events.rs`: `Topic`, `Audience`, `Event`) for every event (live query updates too, as `Event::for_connection`); feeds `api/events_ws.rs` | `src/api/AGENTS.md` |
 | `types/` | `core.rs` = domain types (Link, Expression, Perspective…), `domain.rs` = wire/input types; some duplicates, see spec item 5 | — |
-| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt/mHOT currency DNA + payments | — |
+| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt alliance DNA + HoloFuel (HF) payments | — |
 
 ## Cross-cutting facts you need before editing
 
@@ -75,7 +79,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
-  `--custody-channel` with multi-user mode), 79 another executor holds
+  `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
+  on stdin's first line,
+  or with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set), 79 another
+  executor holds
   `<app_data_path>/executor.lock`, 80 the API port does not bind; any other code is a crash.
   `run` returns a refused start through its handle as a `StartRefused`, and
   `exit_when_api_fails` exits with its code. Readiness: `GET /health` answers once the API
@@ -91,7 +98,11 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   executor without one, on a loopback listener). The method's guard answers first (403 "Admin
   credential required" for a caller without the credential); the admin credential on a
   network listener gets 403 `local-only`. It is on `agent.unlock`,
-  `identity.rekey`, `identity.custodyStatus`, `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
+  `agent.signSessionStatement`, `identity.rekey`, `identity.custodyStatus`,
+  `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`,
+  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.signHolderFact`,
+  `identity.acceptJoin`, `identity.cancelJoin`,
+  `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
   An operator from a key login is never on this machine, so these refuse it too; it calls
   every other method as the operator, `agent.generate`, `agent.import`, `agent.lock`,
@@ -120,8 +131,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
-  `AgentContext` (`agent/mod.rs`) is `Main` (agent #0, `is_main_agent()`) or `Managed { did }`
-  (`managed_did()`). An email is only the login name of the user account that owns a managed
+  `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
+  `managed(did)` (`managed_did()`). An email is only the login name of the user account that owns a managed
   agent: it resolves to the DID once, where a caller names an address (login, signup, email
   verification, `runtime.computeLog { userEmail }`, the language host's `*ForUser(email)` ops) via
   `AgentService::did_for_email` / `managed_agent_for_email`. Code that needs an address (SMTP,
@@ -230,8 +241,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   only while the backup holds exactly those keys. Write the agent file only through
   `AgentService::save` / `try_save`.
 - **Identity** (`identity/`): an agent's device key (the wallet key) may speak
-  for a `did:scid` whose log lists it; the master key and the 12 words never reach the executor
-  (apps hold them through `ad4m-identity-client`). The configured store's logs come through the
+  for a `did:scid` whose log lists it; the 12 words never reach the executor and the master key
+  rests in none (apps hold them through `ad4m-identity-client`; a master key sealed to the
+  desktop app's computer is sealed to its custody service's own key, which the custody service
+  reads still sealed through `identity.inboxSealed`: the executor never opens it). The configured store's logs come through the
   agent language (`Capability::Identity*`, refused on any other language); a DID URL's foreign
   `src` is read by the executor itself (`identity/src_fetch.rs`, public addresses only at
   connect). The configured store's logs are kept after `fold` in `KelCache`; a foreign `src`
@@ -248,16 +261,34 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   records a fork, keeps the history and fires `identity-fork`; a store answering a shorter log
   is behind (or an unverified conflict), records nothing, and the cache answers.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
-  replaced by `init`); `identity.claimOffer` (operator only) claims with the main wallet key and
-  refuses `already-linked` / `no-operator` / `first-link` inside
-  `ClaimService::claim_for_main`. `agent.status` and `agent.get` gain `identity`; `did` stays the
+  replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
+  (the operator for the main agent, or a managed user) and refuses `already-linked` there, and
+  `no-operator` / `first-link` for the main agent, inside `ClaimService::claim`. `agent.status` and `agent.get` gain `identity`; `did` stays the
   device `did:key`. `identity.resolve` (`identity/resolver.rs`) answers a DID Core resolution
   result for a `did:scid:coasys:1` DID URL or a device `did:key`; a URL's `src` must name a
   public HTTPS host unless `identity.allowPrivateSrc` is set. `identity.rekey` (local only, or
   `ad4m-executor rekey`) gives the main agent a new wallet key and moves the places that hold
   its DID (`identity/rekey.rs`); tokens signed with the old key stop working. A perspective
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
-  `identity.custodyStatus` is the custody channel (`identity/custody.rs`).
+  `identity.custodyStatus`, `identity.inboxSealed` and `identity.signHolderFact` are the custody channel
+  (`identity/custody.rs`): only the custody credential (a session with
+  `Principal::Custody`) on a loopback listener opens it, never the admin credential,
+  which an app's window may hold. The custody credential is no operator: off a loopback
+  listener `Session::open` answers it as any wrong token, and it reaches only `custody::CUSTODY_METHODS`. With the
+  channel on, `identity.inboxAck` is the custody service's alone too. The credential arrives as the first line of stdin
+  (`config::read_custody_credential`, read by `ad4m-executor run` before anything else reads
+  stdin; `--watch-stdin` then reads on from the same buffered `Stdin`), never from the
+  environment or a flag: both are files another process, or the admin credential's host file
+  reads, can open (`/proc/<pid>/environ`, `/proc/<pid>/cmdline`). `AD4M_CUSTODY_CREDENTIAL`
+  (or `_FILE`) set refuses the start, exit 78. Do not add another way in. The device inbox (`identity/inbox.rs`): the main agent's joined
+  inbox is read at start, unlock, binding and every 15 minutes; an executor with the custody
+  channel keeps each message, unopened, for `identity.inboxSealed` (the device key's `enc` is
+  the custody service's own key: a claim with `canKeepMaster` carries it, and only the custody
+  credential passes it); every other executor deletes each message unopened. `identity.prepareDevice` (and `ad4m-executor link-code`) shows a device string and
+  claims the ticket a holder pushes to its pre-join inbox (`link-ticket`); `identity.endPrepared`
+  ends that read and cancels its claims here (Cancel on the code screen; the store is not
+  told); the private record
+  and the request box pass through `identity/record.rs`.
 
 - **The SFU media loop has no tick** (`sfu/server.rs`, `SfuServer::event_loop`). A packet,
   a command, a due timer or written media drives only the peers it touches: the loop keeps a

@@ -22,7 +22,7 @@ Other branches report nothing (`.circleci/scripts/dev-red.sh`).
 The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
 read and write on coasys/ad4m), not a context: a job that names a context does
 not start on a fork PR. Without it the step prints the issue text and passes.
-The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+The CI step "Test paths-changed.sh, dev-red.sh and fail-fast.sh" runs the three scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
@@ -45,14 +45,74 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 - The PR pipeline has no serial groups, so two pipelines can run the same job on one host
   at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
   nightly jobs have serial groups for this reason.
+- `integration-tests-agent-harness` needs Docker. No workflow runs it now, because no
+  runner host has Docker; to run it again, put it back in `nightly-llm-e2e`. A resource class does not provide Docker:
+  every `coasys/marvin` host that can take the job must have Docker Engine, and each
+  runner user must reach the daemon without `sudo` (the `docker` group; restart the
+  runner service after the change, so the agent gets the group). The job's first step,
+  `Check Docker`, fails and names the host and user when this is not so.
 
 ## PR pipeline (`build-and-test`)
 
+- A new push to a branch cancels the branch's older pipelines: the CircleCI project
+  setting "Auto-cancel redundant workflows" is on. It does not apply to dev, the
+  default branch, so every dev commit runs to the end.
+- Fail fast on a PR branch: every job of `build-and-test` ends with the `fail_fast`
+  command, an `on_fail` step. When the job fails, it cancels the other queued and
+  running jobs of its workflow (`.circleci/scripts/fail-fast.sh`); jobs that wait on a
+  cancelled job never start. The failed job is not cancelled, so its check stays
+  "failed" and names the cause; the others show "canceled". A job that already has a
+  failed step (from the v1.1 job API) is not cancelled either, so two jobs that fail
+  at the same moment both keep their "failed" check. Nor is a job whose steps cannot
+  be read (an HTTP error, bad JSON, no steps): it may have failed. dev, staging, main, tags
+  and the nightly run every job to its end (dev red issues, publishes, nightly
+  numbers). The token is the project environment variable `CIRCLECI_API_TOKEN` (a
+  CircleCI API token that can cancel jobs in the project), not a context, for the
+  same reason as `DEV_RED_GITHUB_TOKEN`. Without it the step cancels nothing and
+  passes. A new job of `build-and-test` ends with `fail_fast` too: an `on_fail`
+  step sees only the steps before it.
 - "Build bootstrap languages" fails after 15 min without output. A normal run takes
   about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `clippy` starts with the pipeline, beside `build`, and only lints
+  (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
+  artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
+  compile-only stubs and no stamp (`.circleci/scripts/clippy-snapshot.sh`).
+  `dapp/dist` is created only when it is absent. The release tests that used
+  to run in this job are `rust-crate-tests`.
+- `rust-crate-tests` (after `build`, beside `rust-tests`) runs the release
+  tests of the cli, the identity crates and ad4m-literal, and the wasm32
+  checks. ad4m-ldk is its own workspace and runs on the test profile
+  (`cd ad4m-ldk/rust && cargo test`), not `--release`. The job restores the
+  non-test release units `build` saved (`.circleci/scripts/release-units.sh`),
+  including the registry crates those rlibs link and the host-profile crates
+  their build scripts and proc-macros link, and links them. Restore extracts
+  into `release-units/`, not `target/`, and does not rewrite the build
+  workdir's path in those files: Cargo hashes it. Each cargo command runs
+  under `.circleci/scripts/with-release-root.sh`, which bind-mounts this
+  workdir onto that path, and `release-units/target` onto the recorded
+  `target`, in a private mount namespace. This runner's `target/` is
+  unchanged. The heavy pool's workdirs are `ci-workdir` and `ci-workdir-2`
+  through `ci-workdir-6`.
+  The wrapper saves the caller's environment and sources it after `sudo`,
+  because `sudo`'s `secure_path` drops `~/.cargo/bin`. Bash sources
+  `$BASH_ENV` before that save. `setup_env` writes the cargo `PATH` there.
+  `cargo test -p ad4m` is a separate invocation from the identity-client
+  tests, so identity-core stays on the `build` feature the executor was
+  compiled with. `build` records `target/release/.release-units-since` before
+  it compiles, and `target/release/.release-units-keep`, the artifact hashes
+  Cargo reported for that build, including a unit it reused. `save` archives
+  those slots and any slot newer than the marker, then the deps those units
+  link, including a dep this build reused. A slot this build did not compile
+  and Cargo did not report is not archived, so a test whose feature set the
+  build did not compile builds that unit from this checkout. `restore`
+  still gives the archived files one mtime, after the test checkout, so the
+  units this build did produce stay fresh. It is not part of `rust-tests`: nextest
+  compiles rust-executor only as a cfg(test) harness, which these tests do
+  not link, and that job is already the long one. `draft_gate`, so a PR
+  whose base is not dev still runs them.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
@@ -93,7 +153,7 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
-`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
+`coasys-spaces`, `feed-scale`, `agent-scale`
 (see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
 wind tunnel" there; it builds its own binaries), and the two timing jobs
 (see "PR pipeline" above): `rust-tests-timing` and
@@ -190,6 +250,9 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
 - The executor, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
   `~/.cache/ad4m-ci/feed-scale`. The executor's data goes there too, not to /tmp
   (a shared tmpfs): a million messages take tens of GB.
+- The test step ends the suite after `FEED_SCALE_TEST_TIMEOUT` (60m) and exits 124; the
+  `perf`, `cleanup` and artifact steps then run. CircleCI has no maximum run time per
+  step, and `no_output_timeout` does not end a suite that is stuck but still printing.
 - It halts green when the same ad4m commit, WE commit and size were already measured
   (`~/.local/state/ad4m-ci/feed-scale/last-success`; `FEED_SCALE_FORCE=1` runs anyway).
   Results, logs and failure screenshots are under the job's artifacts, `feed-scale/`. The
@@ -212,6 +275,33 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
 
 This runs all nine nightly jobs.
 
+### Nightly suites before a merge
+
+A PR that changes code in the left column runs the jobs on its row before the
+merge (rule in the root `AGENTS.md`). Run them locally, or run the whole
+workflow on the branch with the request above. `tests/js` commands run with
+`LOCAL_MODE=true` after the preparation the command names: `prepare-test`
+(Holochain) or `prepare-test-local` (local languages). Compare the perf numbers
+with the last lines of `nightly/<job>.jsonl` in the history repository
+(`scripts/perf/AGENTS.md`).
+
+| Code the PR changes | Nightly jobs | Local commands |
+|---|---|---|
+| The SFU and the call layer: `rust-executor/src/sfu/`, `rust-executor/src/api/sfu_ws.rs`, `Session`, `MeshManager` and `SfuManager` in `core/src/neighbourhood/`, `tests/js/helpers/sfu/` | `integration-tests-sfu`, `integration-tests-sfu-browsers`, `integration-tests-sfu-capacity`, `integration-tests-sfu-e2e-timing` | in `tests/js`: `pnpm run prepare-test`, then `pnpm run test-sfu` (T21 needs Holochain); `pnpm run prepare-test-local`, then `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-browsers`, `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-capacity` and `SFU_E2E_SET=timing pnpm run test-sfu-e2e` |
+| Agents, users, identity and link verdicts, perspective storage, executor start and stop: `rust-executor/src/{agent,identity,perspectives,db}`, `rust-executor/src/db.rs` | `agent-scale` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test:agent-scale` |
+| Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | at the top level: `bash scripts/feed-scale.sh all` |
+| The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
+| The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
+| MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` (in no workflow now) | the job's commands (needs Docker) |
+| A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
+
+Two cases the table does not catch by path:
+
+- A PR that renames or removes an SDK or RPC method searches `tests/js`, `scripts/`
+  and the WE suites for its callers, nightly suites included, and runs the jobs that call it.
+- A PR that changes a hot path (executor start, the WebSocket RPC layer, the SDK
+  client) runs `agent-scale` too: its numbers move with them.
+
 
 ## K2 bootstrap server in CI (`install-hc-toolchain`)
 
@@ -228,8 +318,9 @@ Before you blame the disk, check these in order:
 1. The runner units. A paused unit looks like a hang.
 2. Unclaimed tasks per resource class:
    `runner.circleci.com/api/v3/runner/tasks?resource-class=...`.
-3. Superseded or duplicate workflows. Cancel them. Each push, including a temp
-   gate branch, starts a full pipeline, and CircleCI has no per-PR priority.
+3. Duplicate workflows. Cancel them. A new push cancels a branch's older
+   pipelines, but not on dev, and each branch, including a temp gate branch,
+   starts a full pipeline. CircleCI has no per-PR priority.
 
 ## Self-hosted runner failure signatures
 

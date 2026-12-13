@@ -22,8 +22,8 @@
 //! - "local" (default): [`LocalDb`]
 //! - "shared": [`SharedDb`]
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde_json::Value;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -33,8 +33,9 @@ use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
-    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinRow,
-    OperatorRecordRow, PaymentRequest,
+    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
+    JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest, PendingDiffCounts,
+    UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -81,8 +82,6 @@ macro_rules! ad4m_db_methods {
             // Credits, free access and hot wallets of users and agents
             fn get_user_credits(&self, email: &str) -> Ad4mDbResult<f64>;
             fn set_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
-            fn add_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
-            fn add_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<String>;
             fn deduct_agent_credits_if_available(
                 &self,
                 agent_did: &str,
@@ -126,7 +125,6 @@ macro_rules! ad4m_db_methods {
             fn set_host_rates(&self, rates: &[(String, f64)]) -> Ad4mDbResult<()>;
             fn get_host_rates(&self) -> Ad4mDbResult<Vec<(String, f64)>>;
             fn get_host_rate(&self, description: &str) -> Ad4mDbResult<Option<f64>>;
-            fn complete_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn get_payment_request_by_hash(
                 &self,
@@ -146,6 +144,33 @@ macro_rules! ad4m_db_methods {
                 proposal_hash: &str
             ) -> Ad4mDbResult<Option<(String, String, String)>>;
             fn get_pending_sends(&self) -> Ad4mDbResult<Vec<(String, String, String)>>;
+
+            // Unyt settlements (db/unyt_settlements.rs): the durable queue and dedup
+            // guard for HoloFuel (HF) Accept/Receipt payments.
+            fn record_unyt_settlement(
+                &self,
+                id: &str,
+                network_id: &str,
+                tx_json: &str
+            ) -> Ad4mDbResult<bool>;
+            fn get_unyt_settlement(&self, id: &str) -> Ad4mDbResult<Option<UnytSettlement>>;
+            fn due_unyt_settlements(&self, network_id: &str, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
+            fn settle_incoming_payment(
+                &self,
+                id: &str,
+                email: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<bool>;
+            fn settle_incoming_payment_for_did(
+                &self,
+                id: &str,
+                did: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<Option<String>>;
+            fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
+            fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;
 
             // Email verification and rate limits
             fn create_verification_code(
@@ -390,21 +415,29 @@ macro_rules! ad4m_db_methods {
                 max_bytes: usize,
                 initial_count: Option<usize>
             ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)>;
+            fn pending_diff_ids(&self, perspective_uuid: &str, max_count: usize) -> Ad4mDbResult<Vec<u64>>;
             fn get_pending_diffs_among(&self, perspective_uuid: &str, ids: &[u64]) -> Ad4mDbResult<PerspectiveDiff>;
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn pending_diff_counts(&self, perspective_uuid: &str) -> Ad4mDbResult<PendingDiffCounts>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
             // Identity: the operator record, the identity each local agent speaks for, the
             // claims this executor made (`db/identity.rs`)
             fn operator_record(&self) -> Ad4mDbResult<Option<OperatorRecordRow>>;
+            fn set_operator_record_if_empty(&self, scid: &str, set_at: u64, set_by: OperatorSetBy) -> Ad4mDbResult<OperatorRecordRow>;
             fn agent_identity(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
             fn set_agent_identity(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
+            fn set_agent_identity_of_join(&self, agent_did: &str, scid: &str, set_at: u64, offer_id: &str) -> Ad4mDbResult<()>;
+            fn set_agent_identity_and_first_run_operator(&self, agent_did: &str, scid: &str, operator_did: &str, set_at: u64, offer_id: &str) -> Ad4mDbResult<OperatorRecordRow>;
             fn agents_of_identity(&self, scid: &str) -> Ad4mDbResult<Vec<String>>;
             fn local_identities(&self) -> Ad4mDbResult<Vec<String>>;
-            fn add_join(&self, join: &JoinRow) -> Ad4mDbResult<()>;
+            fn add_join(&self, join: &JoinRow) -> Ad4mDbResult<JoinAdded>;
             fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>>;
+            fn set_join_accept(&self, offer_id: &str, accept: JoinAccept) -> Ad4mDbResult<bool>;
+            fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel>;
+            fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             // The pending unlinks of local agents' device keys (`identity.unlinkSelf`)
             fn set_unlink_intent(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
             fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
@@ -475,7 +508,7 @@ macro_rules! ad4m_db_methods {
             fn interrupt_running_ai_messages(
                 &self,
                 session_id: Option<&str>
-            ) -> Result<u64, rusqlite::Error>;
+            ) -> Result<(u64, Vec<AiSessionMessage>), rusqlite::Error>;
 
             // Expression cache
             fn _add_expression(&self, url: &str, expression: &Expression<Value>) -> Ad4mDbResult<()>;
@@ -761,6 +794,7 @@ impl DbBackend for LocalDb {
 /// method runs on the executor's SQLite database through `local`: the Worker holds only the
 /// records that executors share (users and perspective metadata, written and read through
 /// the key-value methods).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SharedDb {
     base_url: String,
     token: String,
@@ -769,6 +803,7 @@ pub struct SharedDb {
     local: LocalDb,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 
 /// Cached single-row read from the platform DB.
@@ -786,11 +821,13 @@ const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 /// or add a shared invalidation channel (Worker-side write notifications).
 /// Do not simply raise the TTL; stale-read bugs of the form "data doesn't
 /// update until the user reconnects" are the failure mode.
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedRow {
     data: Value,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedDb {
     pub fn new(base_url: String, token: String) -> Self {
         SharedDb {
@@ -814,6 +851,7 @@ impl SharedDb {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DbBackend for SharedDb {
     ad4m_db_methods!(run_on_local_db);
 
@@ -895,7 +933,7 @@ impl DbBackend for SharedDb {
                 key,
                 CachedRow {
                     data: data.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }

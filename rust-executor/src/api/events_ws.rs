@@ -47,6 +47,8 @@
 //! | `flow-state-changed`          | (inline)      | `agentDid` if it reads the perspective; else the main agent's to `Operator` | A flow instance's state moved on that agent's replica (#1424) |
 //! | `identity-fork`               | (inline)      | the local agents that speak for the identity | The key-log cache found two logs (a different valid event at a held seq) and kept its own (a store answering a shorter log raises none) |
 //! | `config-changed`              | (inline)      | the operator           | `runtime.setConfig` wrote keys to the config file; they take effect at the next start |
+//! | `link-ticket`                 | (inline)      | the operator on this machine | The executor claimed the offer a holder sent to an open `identity.prepareDevice`: the identity, the match code, and `needsAccept` (a first-run claim binds only after `identity.acceptJoin`) |
+//! | `inbox-message`               | (inline)      | the operator on this machine | A message waits in this executor's inbox (`{id}`, never a body); the custody service reads it sealed with `identity.inboxSealed` |
 //!
 //! Every session also needs the event's capability (`Event::capability`).
 
@@ -144,6 +146,8 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<FlowStateChangedEvent>(FlowStateChanged, true),
         EventSpec::of::<crate::identity::types::IdentityForkEvent>(IdentityFork, false),
         EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
+        EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
+        EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
     ]
 }
 
@@ -278,7 +282,9 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::SfuSessionReplaced
         | Topic::FlowStateChanged
         | Topic::IdentityFork
-        | Topic::ConfigChanged => None,
+        | Topic::ConfigChanged
+        | Topic::LinkTicket
+        | Topic::InboxMessage => None,
     }
 }
 
@@ -738,6 +744,62 @@ mod audience_matrix_tests {
         .await
         .unwrap_or_else(|_| panic!("the fence never arrived; got {tags:?}"));
         tags
+    }
+
+    /// `link-ticket` and `inbox-message` reach the operator on this machine and the custody
+    /// service, and neither an operator over the network nor an app. Its own sessions and
+    /// fences: the custody service gets no event for [`Audience::Everyone`].
+    #[tokio::test]
+    async fn local_operator_events_reach_the_operator_here_and_the_custody_service() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let operator = || Session::for_test(Principal::Operator);
+        let sessions: Vec<(&'static str, Arc<Session>)> = [
+            ("local operator", operator()),
+            ("custody", operator().as_custody()),
+            ("network operator", operator().on_network()),
+            ("app", app("local-app", vec![ALL_CAPABILITY.clone()])),
+        ]
+        .into_iter()
+        .map(|(name, session)| (name, Arc::new(session)))
+        .collect();
+        let streams = open_all(&sessions).await;
+        assert_eq!(streams.len(), sessions.len(), "every session has a stream");
+
+        let run = uuid::Uuid::new_v4().to_string();
+        let fence = format!("{run}:fence");
+        let topics = [
+            ("link-ticket", Topic::LinkTicket),
+            ("inbox-message", Topic::InboxMessage),
+        ];
+        let pubsub = get_global_pubsub().await;
+        for (name, topic) in topics {
+            let tag = serde_json::json!(format!("{run}:{name}"));
+            pubsub.publish_event(Event::new(topic, Audience::LocalOperator, &tag));
+        }
+        // The fence of the two that get the events under test, then the others'.
+        pubsub.publish_event(Event::new(
+            Topic::LinkTicket,
+            Audience::LocalOperator,
+            &fence,
+        ));
+        publish_fence(serde_json::json!(fence)).await;
+
+        for (name, mut stream) in streams {
+            let expected: BTreeSet<String> = if ["local operator", "custody"].contains(&name) {
+                topics
+                    .iter()
+                    .map(|(tag, _)| format!("{run}:{tag}"))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(
+                delivered(&mut stream, &run, &fence).await,
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2395,6 +2457,20 @@ mod event_spec_tests {
                     restart_pending: true,
                 }),
             ),
+            (
+                Topic::LinkTicket,
+                serde_json::to_value(crate::identity::types::LinkTicketEvent {
+                    device: "coasys:device:1:abc".into(),
+                    did: "did:scid:coasys:1:Qm".into(),
+                    offer_id: "o".into(),
+                    match_code: "ABC DEF".into(),
+                    needs_accept: true,
+                }),
+            ),
+            (
+                Topic::InboxMessage,
+                serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
+            ),
         ];
         let unscoped: BTreeSet<&str> = event_specs()
             .iter()
@@ -2407,7 +2483,14 @@ mod event_spec_tests {
             "every unscoped topic has a payload here"
         );
         for (topic, payload) in payloads {
-            let event = Event::new(topic, Audience::Everyone, payload.unwrap());
+            let payload = payload.unwrap();
+            // A payload's fields sit beside the message's `type`, the event's name: a field
+            // of that name would be overwritten on the wire.
+            assert!(
+                super::payload_key(topic).is_some() || payload.get("type").is_none(),
+                "{topic} carries a `type` field"
+            );
+            let event = Event::new(topic, Audience::Everyone, payload);
             assert_eq!(event.perspective, None, "{topic}");
         }
     }

@@ -9,7 +9,7 @@
 import { SHACLShape } from "../shacl/SHACLShape";
 import type { SHACLPropertyShape, ConformanceCondition, AD4MAction } from "../shacl/SHACLShape";
 import { propertyNameToSetterName } from "./util";
-import type { PropertyMetadataEntry, RelationMetadataEntry, Ad4mModelLike, CallActionOptions } from "./decorators";
+import type { PropertyMetadataEntry, RelationMetadataEntry, Ad4mModelLike, InteractionCommandOptions } from "./decorators";
 
 /** Signature for the conformance-filter builder injected by the caller. */
 export type ConformanceFilterFn = (
@@ -28,20 +28,20 @@ export interface ModelShapeSpec {
     /** `sh:targetClass` override — see `ModelConfig.targetClass`. */
     targetClass?: string;
     /** Language-call constructor actions — see `ModelConfig.constructorActions`. */
-    constructorActions?: CallActionOptions | CallActionOptions[];
+    constructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
     /** Language-call destructor actions — see `ModelConfig.destructorActions`. */
-    destructorActions?: CallActionOptions | CallActionOptions[];
+    destructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 }
 
 /**
- * One `call` action from a decorator spec: the wire form the executor's
- * call-action engine reads — `{ action: "call", source, predicate:
+ * One `interact` command from a decorator spec: the wire form the executor's
+ * interaction-command engine reads — `{ action: "interact", source, predicate:
  * interaction, target }`, `target` the params object JSON-stringified.
  * `defaultSource` applies when the spec names none; a falsy default with
  * no `source` (a constructor call) is an authoring error.
  */
-function toCallActions(
-    spec: CallActionOptions | CallActionOptions[],
+function toInteractionCommands(
+    spec: InteractionCommandOptions | InteractionCommandOptions[],
     defaultSource: string,
     where: string,
 ): AD4MAction[] {
@@ -49,12 +49,12 @@ function toCallActions(
         const source = s.source ?? defaultSource;
         if (!source) {
             throw new Error(
-                `call action of ${where} needs a 'source' expression URL ` +
+                `interaction command of ${where} needs a 'source' expression URL ` +
                 `("this" means nothing here — e.g. "{language}://class/${where.split('.')[0]}")`
             );
         }
         return {
-            action: "call",
+            action: "interact",
             source,
             predicate: s.interaction,
             target: JSON.stringify(s.params ?? {}),
@@ -169,7 +169,7 @@ export function buildSHACL(
 
     // ── Constructor / Destructor actions ────────────────────────────────
     // `subjectConstructor` is a hand-written link-action list. It must not
-    // share a constructor list with declared `call` actions (the executor
+    // share a constructor list with declared `interact` commands (the executor
     // refuses a mixed list), and a mounted class emits no link actions.
     let constructorActions: any[] = [];
     if (obj.subjectConstructor && obj.subjectConstructor.length) {
@@ -182,7 +182,7 @@ export function buildSHACL(
         if (modelSpec?.constructorActions) {
             throw new Error(
                 `${subjectName} sets both subjectConstructor and constructorActions — ` +
-                `a constructor list must not mix link actions with declared call actions`
+                `a constructor list must not mix link actions with declared interaction commands`
             );
         }
         constructorActions = constructorActions.concat(obj.subjectConstructor);
@@ -190,8 +190,8 @@ export function buildSHACL(
 
     let destructorActions: any[] = [];
 
-    // Declared call actions replace the per-property addLink/removeLink
-    // actions below: the executor refuses an action list that mixes `call`
+    // Declared interaction commands replace the per-property addLink/removeLink
+    // actions below: the executor refuses an action list that mixes `interact`
     // and link writes. Mount mode suppresses the link actions outright —
     // a mounted class's lifecycle belongs to the language, so its
     // constructor/destructor lists hold declared calls or stay empty.
@@ -199,12 +199,12 @@ export function buildSHACL(
     const autoLinkDestructor = !mount && !modelSpec?.destructorActions;
     if (modelSpec?.constructorActions) {
         constructorActions.push(
-            ...toCallActions(modelSpec.constructorActions, "", `${subjectName}.constructor`),
+            ...toInteractionCommands(modelSpec.constructorActions, "", `${subjectName}.constructor`),
         );
     }
     if (modelSpec?.destructorActions) {
         destructorActions.push(
-            ...toCallActions(modelSpec.destructorActions, "this", `${subjectName}.destructor`),
+            ...toInteractionCommands(modelSpec.destructorActions, "this", `${subjectName}.destructor`),
         );
     }
 
@@ -349,7 +349,7 @@ export function buildSHACL(
         // ── Setter actions ──────────────────────────────────────────────
         if (propMeta.setter) {
             // Declared language-call setter — the mount form of a write.
-            propShape.setter = toCallActions(propMeta.setter, "this", `${subjectName}.${propName}`);
+            propShape.setter = toInteractionCommands(propMeta.setter, "this", `${subjectName}.${propName}`);
         } else if (mount) {
             // A mounted class never writes links: no generated setter.
         } else if (propMeta.writable && propMeta.through) {
@@ -477,10 +477,10 @@ export function buildSHACL(
             if (!mount) relShape.writable = false;
         } else if (relMeta.adder || relMeta.remover) {
             if (relMeta.adder) {
-                relShape.adder = toCallActions(relMeta.adder, "this", `${subjectName}.${relName}`);
+                relShape.adder = toInteractionCommands(relMeta.adder, "this", `${subjectName}.${relName}`);
             }
             if (relMeta.remover) {
-                relShape.remover = toCallActions(relMeta.remover, "this", `${subjectName}.${relName}`);
+                relShape.remover = toInteractionCommands(relMeta.remover, "this", `${subjectName}.${relName}`);
             }
         } else if (!mount && relMeta.predicate) {
             relShape.adder = [{

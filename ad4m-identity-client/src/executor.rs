@@ -1,11 +1,23 @@
 //! The store client through the executor (`ViaExecutor`): every log read, append
 //! and offer goes through the executor's `identity.*` calls, so the executor checks what it
 //! passes and keeps its cache current. The transport is [`ExecutorRpc`]: the desktop custody
-//! service calls its executor over the shell's loopback channel with the admin credential;
+//! service calls its executor over the shell's loopback channel with the custody credential
+//! (which the custody service writes as the first line of its executor's stdin at start; the
+//! admin credential never opens the custody channel);
 //! `ad4m-client`'s WebSocket client serves it natively (feature `ws`).
 
+use ad4m_identity_core::inbox::InboxAddress;
+use ad4m_identity_core::record::{
+    HolderFact, RecordReceipt, SealedRecord, VaultId, RECORD_KEY_LEN,
+};
 use ad4m_identity_core::Event;
-use ad4m_ldk::identity::{OfferListing, OfferOpened, SignedHead, SignedOffer, SignedRequest};
+use ad4m_ldk::identity::{
+    DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
+    SignedHead, SignedOffer, SignedRequest,
+};
+use zeroize::Zeroize;
+
+use crate::secret::Secret;
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +35,41 @@ pub struct RpcError {
 #[async_trait(?Send)]
 pub trait ExecutorRpc {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError>;
+
+    /// The calls on this transport whose answer is a secret key. Required, so a transport
+    /// that wraps another says where they go.
+    fn keys(&self) -> &dyn KeyCalls;
+}
+
+/// The calls that answer a secret key. They answer it typed, in a [`Secret`] that wipes it,
+/// and a key the app's own enc key opens is never a `String` in a JSON value, which nothing
+/// wipes. The one key that does cross as JSON is the record key the executor's wallet opens
+/// (the default [`KeyCalls::unwrap_record_key`]): it is decoded and that string is wiped.
+/// The defaults are those of a plain executor connection.
+#[async_trait(?Send)]
+pub trait KeyCalls: ExecutorRpc {
+    /// The oldest current master key sealed to this device; `None` when none waits. No
+    /// executor answers it: [`crate::WithEncKey`] and the phone's `ViaStore` do.
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        Err(RpcError {
+            code: 404,
+            message:
+                "not-found: an executor takes no master key; the adapter with the enc key does"
+                    .into(),
+        })
+    }
+
+    /// The record key that `wrapped` seals to this device's enc key. The default is the
+    /// executor's `identity.unwrapRecordKey`, which answers it as JSON over its transport;
+    /// the string of the parsed answer is decoded and wiped, the transport's buffers are not.
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        const METHOD: &str = "identity.unwrapRecordKey";
+        let mut value = self.call(METHOD, json!({ "wrapped": wrapped })).await?;
+        take_secret(&mut value, METHOD, "key")
+    }
 }
 
 /// `identity.status`.
@@ -74,6 +121,32 @@ pub struct ForkRecord {
     pub theirs: String,
 }
 
+/// `identity.keyOwner`: the identity a key belongs to, by the store's key index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOwner {
+    pub did: String,
+    /// `m0` for master #0, `d3` for a device key.
+    pub key_id: String,
+    pub added: u64,
+    pub revoked: Option<u64>,
+}
+
+/// `identity.claimOffer`: the claim is made; the holder shows the same match code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferClaimed {
+    pub did: String,
+    pub offer_id: String,
+    pub match_code: String,
+    pub expires: u64,
+    /// A desktop executor's first claim, and every claim of a phone (`ViaStore`), is held
+    /// until the person on that device accepts it ([`ViaExecutor::accept_join`]); until then
+    /// the `add` binds nothing.
+    #[serde(default)]
+    pub needs_accept: bool,
+}
+
 /// `identity.log`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +155,72 @@ pub struct IdentityLog {
     pub events: Vec<Value>,
     pub head: Option<SignedHead>,
     pub fork: Option<ForkRecord>,
+}
+
+/// `identity.record`'s answer: the stored record with the store's receipt for it, which the
+/// reader checks before it trusts any field (`crate::record`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRecord {
+    pub record: SealedRecord,
+    pub receipt: RecordReceipt,
+}
+
+/// `identity.recordPut`: the version written, the stored envelope's `sig` (the executor signs
+/// an envelope sent with none) and the store's receipt for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordStored {
+    pub version: u64,
+    pub sig: String,
+    pub receipt: RecordReceipt,
+}
+
+/// A master key sealed to this device's enc key, opened by [`crate::WithEncKey`] (or the
+/// phone's `ViaStore`) with that key, never by the executor. The secret is wiped when this
+/// drops.
+pub struct TakenMaster {
+    /// Acknowledge it (`identity.inboxAck`) once the vault keeps the key and the record says this
+    /// device holds it.
+    pub message_id: String,
+    pub did: String,
+    pub index: u32,
+    pub secret: Secret<[u8; 32]>,
+}
+
+impl std::fmt::Debug for TakenMaster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakenMaster")
+            .field("message_id", &self.message_id)
+            .field("did", &self.did)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 32 bytes of base58btc in `value[field]`, taken out of the JSON and wiped there.
+fn take_secret(value: &mut Value, method: &str, field: &str) -> Result<Secret<[u8; 32]>, RpcError> {
+    let bad = || RpcError {
+        code: 502,
+        message: format!("{method} answered no 32-byte {field}"),
+    };
+    let Value::String(mut text) = value.get_mut(field).map(Value::take).unwrap_or_default() else {
+        return Err(bad());
+    };
+    let decoded = bs58::decode(&text).into_vec();
+    text.zeroize();
+    let mut bytes = decoded.map_err(|_| bad())?;
+    let secret = <[u8; 32]>::try_from(bytes.as_slice()).map(Secret::new);
+    bytes.zeroize();
+    secret.map_err(|_| bad())
+}
+
+/// An inbox address as the executor's calls name it: `{pre}` or `{scid, keyId}`.
+fn address_json(address: &InboxAddress) -> Value {
+    match address {
+        InboxAddress::Pre(pre) => json!({ "pre": pre }),
+        InboxAddress::Joined { scid, key_id } => json!({ "scid": scid, "keyId": key_id }),
+    }
 }
 
 /// The executor's identity calls, typed.
@@ -182,6 +321,197 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         )
         .await
     }
+
+    /// Puts `write` into an inbox with the master-signed `request` of it. The request signs the
+    /// body the store reads, so every field of `write` goes along (`bind` names the bound offer
+    /// of a pre-join address, `ttl` how long the store keeps the message).
+    pub async fn inbox_put(
+        &self,
+        address: &InboxAddress,
+        write: &InboxWrite,
+        request: &SignedRequest,
+    ) -> Result<InboxStored, RpcError> {
+        let mut params = json_of(write)?;
+        params["address"] = address_json(address);
+        params["request"] = json_of(request)?;
+        self.call("identity.inboxPut", params).await
+    }
+
+    /// The oldest current master key sealed to this device; `None` when none waits
+    /// ([`KeyCalls::take_master`]). Only [`crate::WithEncKey`] and the phone's `ViaStore`
+    /// answer it: they open the sealed inbox with the device's enc key. The executor does not.
+    pub async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        self.rpc.keys().take_master().await
+    }
+
+    /// The ids of the master-key messages in this device's inbox. Only an adapter with the
+    /// device's enc key names a message's kind (`identity.inbox`, each message opened with it):
+    /// [`crate::WithEncKey`] and a phone's `ViaStore`. A plain executor's answer names none: no
+    /// app takes a master key through it.
+    pub async fn waiting_masters(&self) -> Result<Vec<String>, RpcError> {
+        let messages: Vec<Value> = self.call("identity.inbox", json!({})).await?;
+        Ok(messages
+            .iter()
+            .filter(|message| message["kind"] == "master")
+            .filter_map(|message| message["id"].as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// Acknowledges message `id` of this device's inbox: the store deletes it.
+    pub async fn inbox_ack(&self, id: &str) -> Result<(), RpcError> {
+        let _: Value = self.call("identity.inboxAck", json!({ "id": id })).await?;
+        Ok(())
+    }
+
+    /// The sealed private record of the executor's identity, read with its device key, with
+    /// the store's receipt for it; `None` before the first write.
+    pub async fn record(&self) -> Result<Option<StoredRecord>, RpcError> {
+        self.call("identity.record", json!({})).await
+    }
+
+    /// Writes the next version of the record with the executor's device key; answers what
+    /// the executor says the store took, unchecked.
+    pub async fn record_put(&self, record: &SealedRecord) -> Result<RecordStored, RpcError> {
+        self.call("identity.recordPut", json!({ "record": json_of(record)? }))
+            .await
+    }
+
+    /// The sealed private record of an identity the executor may not speak for, read with the
+    /// signed `request` of a `GET /v1/private/{scid}` (the current master key's, on a restore),
+    /// with the store's receipt for it; `None` before the first write.
+    pub async fn record_with(
+        &self,
+        request: &SignedRequest,
+    ) -> Result<Option<StoredRecord>, RpcError> {
+        self.call("identity.record", json!({ "request": json_of(request)? }))
+            .await
+    }
+
+    /// Writes the next version of a record with the signed `request` of its
+    /// `PUT /v1/private/{scid}`; answers what the executor says the store took, unchecked.
+    pub async fn record_put_with(
+        &self,
+        record: &SealedRecord,
+        request: &SignedRequest,
+    ) -> Result<RecordStored, RpcError> {
+        self.call(
+            "identity.recordPut",
+            json!({ "record": json_of(record)?, "request": json_of(request)? }),
+        )
+        .await
+    }
+
+    /// The identity the signing multikey `key` belongs to, by the store's key index (master
+    /// keys included); `None` when it is in no log.
+    pub async fn key_owner(&self, key: &str) -> Result<Option<KeyOwner>, RpcError> {
+        self.call("identity.keyOwner", json!({ "key": key })).await
+    }
+
+    /// Claims the offer `offer` (its string or link) with this executor's device key, the
+    /// operator's call. `can_keep_master` needs an executor with the custody channel.
+    pub async fn claim_offer(
+        &self,
+        offer: &str,
+        hint: Option<&str>,
+        can_keep_master: bool,
+    ) -> Result<OfferClaimed, RpcError> {
+        let mut params = json!({ "offer": offer, "canKeepMaster": can_keep_master });
+        if let Some(hint) = hint {
+            params["hint"] = json!(hint);
+        }
+        self.call("identity.claimOffer", params).await
+    }
+
+    /// Accepts the held claim `offer_id`, the call of the person on the claiming device (a
+    /// desktop's first claim, any claim of a phone): the `add` that spends it then binds the
+    /// device (a desktop binds its main agent and records the operator).
+    pub async fn accept_join(&self, offer_id: &str) -> Result<(), RpcError> {
+        let _: Value = self
+            .call("identity.acceptJoin", json!({ "offerId": offer_id }))
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets the held claim `offer_id`, so it never binds.
+    pub async fn cancel_join(&self, offer_id: &str) -> Result<(), RpcError> {
+        let _: Value = self
+            .call("identity.cancelJoin", json!({ "offerId": offer_id }))
+            .await?;
+        Ok(())
+    }
+
+    /// The record key that `wrapped` (the executor's entry of a record's `wrapped`) seals to
+    /// the enc key the log lists for the executor's device key. Over [`crate::WithEncKey`] the
+    /// app opens it with that key.
+    pub async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        self.rpc.keys().unwrap_record_key(wrapped).await
+    }
+
+    /// The executor's device key signs its own holder fact for its record entry: it keeps
+    /// the master of index `kept.0` in the vault `kept.1`, or none, as its fact number `n`.
+    /// The executor takes the identity and the key id from the device,
+    /// and signs for the custody service only: `None` when it answers 403 (this caller is not
+    /// custody), so the entry carries no fact: a rotation does not send such a device the new
+    /// master key by itself, and it counts as no copy.
+    pub async fn sign_holder_fact(
+        &self,
+        kept: Option<(u32, VaultId)>,
+        n: u64,
+    ) -> Result<Option<HolderFact>, RpcError> {
+        match self
+            .call(
+                "identity.signHolderFact",
+                json!({
+                    "masterIndex": kept.map(|(index, _)| index),
+                    "vault": kept.map(|(_, vault)| vault),
+                    "n": n,
+                }),
+            )
+            .await
+        {
+            Ok(fact) => Ok(Some(fact)),
+            Err(RpcError { code: 403, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The request box since `since` (unix seconds), read with the executor's device key.
+    pub async fn requests(&self, since: u64) -> Result<Vec<DeviceRequest>, RpcError> {
+        self.call("identity.requests", json!({ "since": since }))
+            .await
+    }
+
+    /// Posts `body` to the request box with the executor's device key; it lives until
+    /// `expires` (default: the longest, 7 days). Answers the request's id.
+    pub async fn post_request(
+        &self,
+        body: &DeviceRequestBody,
+        expires: Option<u64>,
+    ) -> Result<String, RpcError> {
+        let mut params = json!({ "body": json_of(body)? });
+        if let Some(expires) = expires {
+            params["expires"] = json!(expires);
+        }
+        let posted: Value = self.call("identity.postRequest", params).await?;
+        posted["id"].as_str().map(str::to_string).ok_or(RpcError {
+            code: 502,
+            message: "identity.postRequest answered no id".into(),
+        })
+    }
+
+    /// Deletes request `id` with the master-signed `request`.
+    pub async fn delete_request(&self, id: &str, request: &SignedRequest) -> Result<(), RpcError> {
+        let _: Value = self
+            .call(
+                "identity.deleteRequest",
+                json!({ "id": id, "request": json_of(request)? }),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "ws")]
@@ -205,11 +535,18 @@ mod ws {
     }
 
     #[async_trait(?Send)]
+    impl KeyCalls for ad4m_client::ws_rpc::WsRpcClient {}
+
+    #[async_trait(?Send)]
     impl ExecutorRpc for ad4m_client::ws_rpc::WsRpcClient {
         async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
             ad4m_client::ws_rpc::WsRpcClient::call::<Value>(self, method, params)
                 .await
                 .map_err(|e| rpc_error(e.to_string()))
+        }
+
+        fn keys(&self) -> &dyn KeyCalls {
+            self
         }
     }
 

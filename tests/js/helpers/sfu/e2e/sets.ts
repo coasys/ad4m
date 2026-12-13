@@ -43,6 +43,14 @@ export const HOLD_SCENARIOS: readonly string[] = [
   "e21",
   // A hold of 120 s past the 90 s device stale bound.
   "e23",
+  // Media holds for one 10 s ping interval on carol's new socket.
+  "e25",
+  "e26",
+  // The call holds 45 s past a dropped answer request or reply: past the 30 s RPC timeout.
+  "e27",
+  "e29",
+  // The call holds 40 s past a dropped renegotiation offer: past the 30 s steady resend.
+  "e28",
 ];
 
 export const E2E_SETS = ["pr", "timing", "all"] as const;

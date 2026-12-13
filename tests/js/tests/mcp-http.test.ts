@@ -7,7 +7,7 @@ import chaiAsPromised from "chai-as-promised";
 import { sleep, startExecutor, stopChildProcess } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { ChildProcess } from 'node:child_process';
-import { createHash, generateKeyPairSync, sign as signBytes } from "node:crypto";
+import { testPeer } from "../utils/testPeer.js";
 import { EventSource } from 'eventsource';
 import { McpResponse, mcpHttpRequest, callMcpTool, listMcpTools, initializeMcp } from './mcp-utils';
 
@@ -1476,33 +1476,9 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
         // authored itself, so a mention has to come from someone else.
         // addLinkExpression stores a link under the author it claims, the same
         // way a synced link arrives from a neighbourhood. The peer holds a real
-        // did:key and signs like the executor (sha256 over the link's JSON and
-        // the timestamp, Ed25519): the mention query reads verified links
-        // only, as it reads a real peer's synced links.
-        const peer = (function() {
-            const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-            const base58btc = function(bytes: Buffer) {
-                let n = BigInt("0x" + bytes.toString("hex"));
-                let out = "";
-                while (n > 0n) { out = B58[Number(n % 58n)] + out; n = n / 58n; }
-                for (const byte of bytes) { if (byte !== 0) break; out = "1" + out; }
-                return out;
-            };
-            const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-            const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
-            const did = "did:key:z" + base58btc(Buffer.concat([Buffer.from([0xed, 0x01]), raw]));
-            return {
-                did,
-                link(data: { source: string, predicate: string, target: string }) {
-                    const timestamp = new Date().toISOString();
-                    // Field order of the executor's `Link`: predicate, source, target.
-                    const signed = { predicate: data.predicate, source: data.source, target: data.target };
-                    const hash = createHash("sha256").update(JSON.stringify(signed)).update(timestamp).digest();
-                    const signature = signBytes(null, hash, privateKey).toString("hex");
-                    return { author: did, timestamp, data: signed, proof: { key: did + "#" + did.slice(8), signature } };
-                },
-            };
-        })();
+        // did:key and signs like the executor: the mention query reads verified
+        // links only, as it reads a real peer's synced links.
+        const peer = testPeer();
         // The peer posts `text` into `channel`, and, as WE does for a mention,
         // links the message to each DID in `mentioning` with `we://mention`.
         async function peerSays(perspectiveId: string, channel: string, text: string, mentioning: string[] = []) {

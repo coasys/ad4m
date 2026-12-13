@@ -8,11 +8,15 @@
 # release merge; their release workflows refuse a seed whose languages are not
 # in the store (.github/actions/check-seed-published).
 #
-#   languages ─┐                       (no secrets)
+#   languages ─┐                       (no secrets, Actions cache)
 #   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish)
 #
 # - languages, executor: build with no secrets, so nothing `pnpm install` or a
-#   build script runs can read the key.
+#   build script runs can read the key. They take what earlier runs built from
+#   the Actions cache: languages the hc toolchain and wasm-bindgen, executor
+#   the compiled dependency crates. Every key holds the CI image, so a new
+#   image builds them again. A run on dev reads only entries that runs on dev
+#   wrote; entries from PR runs stay in the PR's scope.
 # - publish: the key, the built bundles and the built executor, nothing else.
 #   Publishing a language that is already in the store is a no-op, so a run
 #   whose bundles did not move writes the same seed and commits nothing.
@@ -53,6 +57,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CI_IMAGE: &ci-image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+
 # One run at a time, and a started run always finishes: cancelling would not
 # undo a publish.
 concurrency:
@@ -70,7 +77,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
+    env:
+      WASM_BINDGEN_VERSION: 0.2.118
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,22 +106,41 @@ jobs:
         with:
           deno-version: v2.x
 
+      # The binaries and the script's stamps. The script compares the stamps
+      # with Cargo.lock and builds only a tool whose pin changed, so the entry
+      # of an older Cargo.lock is a correct start. Cargo.toml: the script
+      # builds hc with the workspace's [patch.crates-io].
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .hc-toolchain/bin
+            .hc-toolchain/.installed_rev
+            .hc-toolchain/.installed_kitsune_version
+          key: hc-toolchain-${{ env.CI_IMAGE }}-${{ runner.arch }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hc-toolchain-${{ env.CI_IMAGE }}-${{ runner.arch }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}-
+
       - name: Install the pinned hc (DNAs must be packed with the Cargo.lock version)
         run: |
           bash scripts/install-hc-toolchain.sh
           # Only the binaries are needed.
           rm -rf .hc-toolchain/src
 
-      - name: wasm-bindgen 0.2.118 for the agent-language build
+      - uses: actions/cache@v4
+        with:
+          path: .wasm-bindgen
+          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ env.CI_IMAGE }}-${{ runner.arch }}
+
+      - name: wasm-bindgen for the agent-language build
         # The image has another version on PATH; this one goes in front of it.
         run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -q ' 0.2.118$'; then
-            cargo install --locked wasm-bindgen-cli --version 0.2.118 --root "$RUNNER_TEMP/wasm-bindgen"
-            echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
+          if ! grep -q " $WASM_BINDGEN_VERSION\$" <<< "$(wasm-bindgen --version 2>/dev/null)"; then
+            [ -x .wasm-bindgen/bin/wasm-bindgen ] \
+              || cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --root .wasm-bindgen
+            echo "$PWD/.wasm-bindgen/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Check the wasm-bindgen version
-        run: wasm-bindgen --version | grep ' 0.2.118$'
+        run: wasm-bindgen --version | grep " $WASM_BINDGEN_VERSION\$"
 
       - run: pnpm install --no-frozen-lockfile
 
@@ -135,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,6 +172,14 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+
+      # target/ without the workspace crates, and ~/.cargo. The key also holds
+      # the rustc version, Cargo.lock and the manifests; after a lock change
+      # the entry of the previous lock comes back and cargo rebuilds only
+      # what changed.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.CI_IMAGE }}
 
       - run: pnpm install --no-frozen-lockfile
 
@@ -165,7 +201,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
     # Holds AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE. Its
     # deployment branches are dev, staging and main.
     environment: bootstrap-publish

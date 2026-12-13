@@ -4,8 +4,7 @@
  * Same shape as T4 with 4 nodes and 40 peers (10 per node @
  * max=10).  Stresses the cascade decision under load.
  *
- * Each peer issues `sfu.callJoin` against node A and follows any
- * `redirectTo`; the wind tunnel verifies the room ends up split
+ * Each peer joins through node A and follows any `redirectTo`; the wind tunnel verifies the room ends up split
  * 10/10/10/10 across the cluster (give or take 1 due to redirect
  * decision timing).
  */
@@ -17,9 +16,10 @@ import {
   provisionClusterPeers,
   disconnectClusterPeers,
   registerClusterSfuMembers,
+  clusterJoinNode,
   ClusterPeerSession,
 } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 
 const ROOM_NAME = "s2-sfu-cascade-4node";
 const NEIGHBOURHOOD = `windtunnel://s2`;
@@ -81,7 +81,6 @@ export const s2SfuCascade4Node: Scenario = {
         sessions: clusterSessions,
       });
 
-      const nodeA = cluster.nodes[0];
       const counts: Record<string, number> = {};
       cluster.nodes.forEach((n) => (counts[n.did] = 0));
 
@@ -89,55 +88,18 @@ export const s2SfuCascade4Node: Scenario = {
         const cs = clusterSessions[i];
         const peer = new WebRtcPeer(cs.label, { audioToneHz: 440 + (i % 30) * 10 });
         await peer.attachSyntheticStream();
-        const offer = await peer.createOffer();
 
-        let landed: CascadeNode = nodeA;
-        const aClient = cs.byNode.get(nodeA.did)!.client;
-        let session = await aClient.call<{
-          sdpAnswer: string;
-          participantId: string;
-          redirectTo?: string;
-          streamMapping: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(offer),
-        });
-        let hops = 1;
-        while (session.redirectTo) {
-          const target = didToNode.get(session.redirectTo);
-          if (!target) throw new Error(`S2 peer ${i} redirectTo unknown ${session.redirectTo}`);
-          hops++;
-          if (hops > cluster.nodes.length + 1) {
-            throw new Error(`S2 peer ${i} bounced ${hops} times — cascade cycle`);
-          }
-          const targetClient = cs.byNode.get(target.did)!.client;
-          session = await targetClient.call<{
-            sdpAnswer: string;
-            participantId: string;
-            redirectTo?: string;
-            streamMapping: string[];
-          }>("sfu.callJoin", {
-            neighbourhoodUrl: NEIGHBOURHOOD,
-            roomName: ROOM_NAME,
-            sdpOffer: JSON.stringify(offer),
-          });
-          landed = target;
-        }
-        await peer.acceptAnswer(JSON.parse(session.sdpAnswer));
-        // Subscribe to server-pushed renegotiation on whichever node
-        // the peer landed on, so download bytes from co-located peers
-        // are received.
-        const landedEntry = cs.byNode.get(landed.did)!;
-        const wire = await wireRenegotiation({
-          client: landedEntry.client,
+        // `targets[0]` is node A, where every peer starts.
+        const targets = cluster.nodes.map((n) => clusterJoinNode(cs, n, n.did));
+        const joined = await joinWithRenegotiation({
           peer,
-          token: landedEntry.token,
-          port: landed.port,
+          node: targets[0],
+          redirectTargets: targets,
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
-        peers.push({ peer, node: landed, session: cs, wire });
+        const landed = didToNode.get(joined.landed.nodeDid!)!;
+        peers.push({ peer, node: landed, session: cs, wire: joined.wire });
         counts[landed.did]++;
       }
 

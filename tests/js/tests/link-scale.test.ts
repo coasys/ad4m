@@ -28,20 +28,33 @@
  * left unanswered. A diff that does not arrive in time fails the step. The ramp expects an executor that commits a large
  * diff in batches; one that sends it in a single commit can fail the ramp on a large diff.
  *
+ * Then, for each N in LINK_SCALE_LARGE (unset: none; the nightly job sets 100000), a large room
+ * over loopback with three executors: Alice publishes N links; Bob and Carol join at the same
+ * time, each until it holds all N; Bob restarts while Alice commits N/10 more and catches up
+ * from his cursor, and Carol gets them live. Per member (params {links, profile, member}): time
+ * to hold all links, Bob's catch-up from his executor's restart, each executor's peak resident
+ * memory (VmHWM) and the bytes of its directory of the room's language. The case fails when a
+ * link never arrives, an executor exits, or a language directory holds 1 MB or more: the
+ * language keeps a cursor, never the room's links, so its storage does not grow with N.
+ * 100000 is five times the largest default room and fifty times the ramp's first diff: large
+ * enough that a store holding links (some 600 bytes each, 60 MB) or a render that does not page
+ * shows, small enough for one executor to publish within the nightly job's time.
+ *
  * The link server's request log counts every commit attempt; the executors log the language's
  * console at debug, where the key ring line is.
  *
  * Writes $PERF_RESULTS_DIR/link-scale.json (when set) for the nightly history, params
  * {links, profile}; `scripts/perf/check` judges the numbers (rules `link-scale` in
  * scripts/perf/thresholds.json). The test fails only on a functional error: a link that never
- * arrives, a key that is never granted, a commit retried without end, a ramp step that hangs.
+ * arrives, a key that is never granted, a commit retried without end, a ramp step that hangs,
+ * and in the large room an executor that exits or a language directory of 1 MB or more.
  *
  * Needs the local test languages (`pnpm run prepare-test-local`) and the built link server
  * (link-server/dist); run it with `pnpm run test:link-scale`.
  */
 
 import { ChildProcess } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,7 +62,7 @@ import * as chai from "chai";
 import { Ad4mClient, Link, Perspective, PerspectiveProxy } from "@coasys/ad4m";
 import { baseUrl, executorDataPath, gracefulShutdown, pollUntil, sleep, spawnExecutor, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
-import { parseCounts, percentile, writeResultsFile, type HistoryMetric } from "../helpers/agent-scale.js";
+import { parseCounts, parseStatus, percentile, writeResultsFile, type HistoryMetric } from "../helpers/agent-scale.js";
 import { LOOPBACK, NET_PROFILES, parseProfiles, startThrottleProxy, type ThrottleProxy } from "../helpers/throttle-proxy.js";
 import { startLinkServer, type LinkServerHandle } from "../utils/linkServer";
 import { serverLinkLang, type LinkLangConfig } from "../utils/linkLangConfig";
@@ -73,6 +86,13 @@ const PASSWORD = "link-scale-password";
 const COUNTS = parseCounts(process.env.LINK_SCALE_COUNTS, "1000,5000,20000", "LINK_SCALE_COUNTS");
 const PROFILES = parseProfiles(process.env.LINK_SCALE_PROFILES, "loopback,wan", "LINK_SCALE_PROFILES");
 const RAMP = parseCounts(process.env.LINK_SCALE_RAMP, "2000,5000,10000,15000", "LINK_SCALE_RAMP");
+/** The large rooms (LINK_SCALE_LARGE): none unless set. The nightly job sets 100000. */
+const LARGE = process.env.LINK_SCALE_LARGE?.trim() ? parseCounts(process.env.LINK_SCALE_LARGE, "", "LINK_SCALE_LARGE") : [];
+/**
+ * The most bytes a member's language directory may hold, at any room size: the bundle (about
+ * 160 kB) and a store of a cursor and the entries held for a key, never a link.
+ */
+const LANGUAGE_DIR_MAX_BYTES = 1_000_000;
 const SMALL_COMMITS = 20;
 /** At most 120 small calls a minute: the link server allows 300 room requests a minute per token. */
 const SMALL_CALL_SPACING_MS = 500;
@@ -305,8 +325,8 @@ async function count(perspective: PerspectiveProxy): Promise<number> {
   return countOf(await perspective.querySparql(COUNT_QUERY));
 }
 
-/** Alice's private perspective of `n` links, published as a neighbourhood with a room of its own. */
-async function publishRoom(alice: Node, config: LinkLangConfig, name: string, n: number): Promise<{ perspective: PerspectiveProxy; url: string; roomId: string }> {
+/** Alice's private perspective of `n` links, published as a neighbourhood with a room (and a link language) of its own. */
+async function publishRoom(alice: Node, config: LinkLangConfig, name: string, n: number): Promise<{ perspective: PerspectiveProxy; url: string; roomId: string; languageAddress: string }> {
   const perspective = await alice.user.perspective.add(name);
   for (let from = 0; from < n; from += FILL_BATCH) {
     await perspective.addLinks(links("alice", from, Math.min(FILL_BATCH, n - from)));
@@ -314,8 +334,42 @@ async function publishRoom(alice: Node, config: LinkLangConfig, name: string, n:
   const templateParams = config.buildTemplateParams(name);
   const language = await alice.user.languages.applyTemplateAndPublish(config.languageHash, templateParams);
   const url = await alice.user.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective([]));
-  return { perspective, url, roomId: JSON.parse(templateParams).UID };
+  return { perspective, url, roomId: JSON.parse(templateParams).UID, languageAddress: language.address };
 }
+
+/** The peak resident memory (VmHWM, MiB) of the node's executor process since it started. */
+function peakRssMib(node: Node): number {
+  return parseStatus(readFileSync(`/proc/${node.executor.pid}/status`, "utf8")).peakRssMib;
+}
+
+/** The bytes of every file under `dir`. */
+/**
+ * The bytes of the files under `dir`, without SQLite's write-ahead log and shared-memory files
+ * (`-wal`, `-shm`): the log holds recent writes, not the store, and SQLite bounds it at its
+ * checkpoint (about 4 MB), however many links the room holds.
+ */
+function dirBytes(dir: string): number {
+  let bytes = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) bytes += dirBytes(file);
+    else if (!entry.name.endsWith("-wal") && !entry.name.endsWith("-shm")) bytes += statSync(file).size;
+  }
+  return bytes;
+}
+
+/**
+ * The node's directory of the language: its bundle, its settings and its key-value store
+ * (`language-kv.sqlite`, rust-executor/src/js_core/language_kv.rs), the language's own storage
+ * (`language_storage_directory` in rust-executor/src/utils.rs). Missing is an error: the
+ * language is not installed there.
+ */
+function languageDirBytes(node: Node, languageAddress: string): number {
+  return dirBytes(path.join(executorDataPath(node.dataPath), "ad4m", "languages", languageAddress));
+}
+
+/** True while the node's executor process has not exited. */
+const alive = (node: Node): boolean => node.executor.exitCode === null && node.executor.signalCode === null;
 
 describe("Link scale: the server link language over a growing room", function () {
   const metrics: HistoryMetric[] = [];
@@ -427,10 +481,11 @@ describe("Link scale: the server link language over a growing room", function ()
               ]);
               smallCalls.push({ start: t0, ms: now() - t0 });
             } catch (err) {
-              // A call past its bound always fails the case. Once Bob holds every link the
-              // language is installed, so any failed call does.
-              if (err === late || !Number.isNaN(allSeen)) throw err;
-              // Before, the link language may not be installed yet.
+              // A call past its bound always fails the case. Once the language answered a
+              // call it is installed, so any failed call does.
+              if (err === late || smallCalls.length > 0) throw err;
+              // Before, the link language may not be installed yet: its init() emits the
+              // links it renders, so Bob can hold every link before the executor installs it.
               lastCallError = String(err);
             } finally {
               clearTimeout(bound);
@@ -511,6 +566,66 @@ describe("Link scale: the server link language over a growing room", function ()
         put("server.commit_attempts", commits.since(caseStart, room.roomId).length, "count");
       });
     }
+  }
+
+  for (const n of LARGE) {
+    it(`holds a large room of ${n} links over loopback`, async function () {
+      const timeoutMs = signalTimeout(n, LOOPBACK);
+      this.timeout(8 * timeoutMs);
+      const put = (metric: string, member: string, value: number, unit: string) =>
+        metrics.push({ metric: `link_scale.large.${metric}`, value, unit, better: "lower", params: { links: n, profile: LOOPBACK, member } });
+      const alice = await startNode(`alice-large-${n}`);
+      const bob = await startNode(`bob-large-${n}`);
+      const carol = await startNode(`carol-large-${n}`);
+
+      // 1. Alice publishes the room.
+      const publishStart = now();
+      const room = await publishRoom(alice, configFor(LOOPBACK), `link-scale large ${n}`, n);
+      await serverHolds(publishStart, room.roomId, n, timeoutMs, `the server holds Alice's ${n} links`);
+      put("publish.accepted_ms", "alice", now() - publishStart, "ms");
+
+      // 2. Bob and Carol join at the same time; each until it holds all n.
+      const join = async (node: Node, member: string): Promise<string> => {
+        const start = now();
+        const joined = await node.user.neighbourhood.joinFromUrl(room.url);
+        const perspective = (await node.user.perspective.byUUID(joined.uuid))!;
+        expect(perspective, `${node.name} has the joined perspective`).to.not.equal(null);
+        await pollUntil(async () => (await count(perspective)) === n, { timeoutMs, intervalMs: 100, label: `${node.name} holds all ${n} links` });
+        put("join.all_links_ms", member, now() - start, "ms");
+        return joined.uuid;
+      };
+      const [bobUuid, carolUuid] = await Promise.all([join(bob, "bob"), join(carol, "carol")]);
+
+      // 3. Bob restarts while Alice commits a tenth of n more; he catches up from his cursor.
+      const diff = Math.ceil(n / 10);
+      const total = n + diff;
+      const bobPeakBefore = peakRssMib(bob);
+      const readyAt = await restartNode(bob, async () => {
+        const diffAt = now();
+        await room.perspective.addLinks(links("offline", 0, diff));
+        await serverHolds(diffAt, room.roomId, total, signalTimeout(diff, LOOPBACK), `the server holds Alice's ${diff}-link diff`);
+      });
+      let bobRoom: PerspectiveProxy | null = null;
+      await pollUntil(async () => {
+        bobRoom ??= await bob.user.perspective.byUUID(bobUuid);
+        return bobRoom !== null && (await count(bobRoom)) >= total;
+      }, { timeoutMs: signalTimeout(diff, LOOPBACK), intervalMs: 100, label: `Bob holds all ${total} links after his restart` });
+      put("catchup.all_links_ms", "bob", now() - readyAt, "ms");
+      expect(await count(bobRoom!), "Bob's links of the room after the catch-up").to.equal(total);
+      // Carol stayed online: the diff reaches her live.
+      const carolRoom = (await carol.user.perspective.byUUID(carolUuid))!;
+      await pollUntil(async () => (await count(carolRoom)) === total, { timeoutMs: signalTimeout(diff, LOOPBACK), intervalMs: 100, label: `Carol holds all ${total} links` });
+
+      // 4. What each executor needed: its peak memory, and its language directory on disk.
+      const peaks = { alice: peakRssMib(alice), bob: Math.max(bobPeakBefore, peakRssMib(bob)), carol: peakRssMib(carol) };
+      for (const [member, node] of [["alice", alice], ["bob", bob], ["carol", carol]] as const) {
+        expect(alive(node), `${member}'s executor is still running`).to.equal(true);
+        put("peak_rss_mib", member, peaks[member], "MiB");
+        const bytes = languageDirBytes(node, room.languageAddress);
+        put("language_dir_bytes", member, bytes, "bytes");
+        expect(bytes, `${member}'s language directory holds no links`).to.be.below(LANGUAGE_DIR_MAX_BYTES);
+      }
+    });
   }
 
   for (const profile of PROFILES) {

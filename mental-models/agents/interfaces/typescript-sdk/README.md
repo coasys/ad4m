@@ -28,7 +28,7 @@
 - [core/src/Ad4mClient.ts](../../../../core/src/Ad4mClient.ts): `Ad4mClient`, the sub-client getters.
 - [core/src/apiClient.ts](../../../../core/src/apiClient.ts): `ApiClient`, `RpcError`, `LONG_TIMEOUT_MS`, `onAuthFailed`, `onReconnect`.
 - [core/src/agent/AgentClient.ts](../../../../core/src/agent/AgentClient.ts): agent, auth and user calls.
-- [core/src/identity/IdentityClient.ts](../../../../core/src/identity/IdentityClient.ts): the `identity.*` calls ([Person identity](../../identity/person-identity.md)).
+- [core/src/identity/IdentityClient.ts](../../../../core/src/identity/IdentityClient.ts): the `identity.*` calls ([Person identity](../../identity/person-identity/README.md)).
 - [core/src/generated/api/](../../../../core/src/generated/api): `RpcMethods.ts` (`RpcMethods`, `READ_METHODS`, `LONG_METHODS`), `Events.ts`, one file per wire type. `generate:api-types` writes these files; [index.ts](../../../../core/src/generated/api/index.ts) is written by hand and needs an export line for each new type.
 - [core/src/perspectives/](../../../../core/src/perspectives), [core/src/model/](../../../../core/src/model), [core/src/shacl/](../../../../core/src/shacl): perspective proxy and models (see [Model classes](model-classes.md)).
 - [ad4m-hooks/](../../../../ad4m-hooks): React and Vue hooks.

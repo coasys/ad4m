@@ -47,26 +47,6 @@ export interface PerspectiveDiff {
     removals: LinkExpression[];
 }
 
-export interface Perspective {
-    links: LinkExpression[];
-}
-
-export interface QueryRequest {
-    kind: string;
-    payload: unknown;
-}
-
-export interface QueryResponse {
-    kind: string;
-    payload: unknown;
-}
-
-export interface LinkQuery {
-    source?: string;
-    target?: string;
-    predicate?: string;
-}
-
 /** Telepresence online-agent record, keyed by DID with an opaque status payload. */
 export interface OnlineAgent {
     did: DID;
@@ -108,39 +88,41 @@ export interface AuthTokenResponse {
     token: string;
 }
 
-export interface CommitResponse {
-    revision?: string;
-    sequence?: number;
-}
-
-/** One entry in the `/sync` page's `diffs[]`: a commit and its sequence in the room's log. */
-export interface SyncDiffEntry extends BatchCommit {
+/**
+ * A commit as the room's log holds it: its sequence (dense per room, from 1)
+ * and the room's revision just after it. `/sync` and the WebSocket push name
+ * in `added`/`removed` the hashes it changed; a `/render` entry names in
+ * `added` only those still live and nothing in `removed`.
+ */
+export interface Entry extends BatchCommit {
     sequence: number;
+    revision: string;
 }
 
+/** One page of the log after `since`. */
 export interface SyncResponse {
-    diffs: SyncDiffEntry[];
-    revision: string;
+    entries: Entry[];
+    /** The room's last sequence. */
     sequence: number;
     /** The `since` of the next page; null on the last page. */
     next: number | null;
 }
 
-/** A batch on a `/render` page, with the hashes of its links the room still holds. */
-export interface RenderBatch {
-    sequence: number;
-    batch: EncryptedBatch;
-    hashes: string[];
+/** One page of the room's snapshot: the entries in `(after, upto]` that still add a live link. */
+export interface RenderResponse {
+    entries: Entry[];
+    /** The sequence the snapshot is pinned at: send it back with each page, then tail `/sync` from it. */
+    upto: number;
+    /** The room's revision at `upto`. */
+    revision: string;
+    /** The `after` of the next page; null on the last page. */
+    next: number | null;
 }
 
-export interface RenderResponse {
-    batches: RenderBatch[];
-    revision: string;
+/** `POST /missing`: the asked hashes the room does not hold, at its sequence `sequence`. */
+export interface MissingResponse {
+    missing: string[];
     sequence: number;
-    /** The sequence the snapshot is pinned at: tail `/sync` from here. */
-    upto: number;
-    /** Cursor of the next page; null on the last page. */
-    next: string | null;
 }
 
 export interface PeersResponse {
@@ -181,7 +163,7 @@ export interface MissingKeysResponse {
 // ---------------------------------------------------------------------------
 
 export type ServerWsMessage =
-    | { type: "diff"; payload: BatchCommit; revision: string; sequence: number }
+    | { type: "diff"; entry: Entry }
     | { type: "telepresence-signal"; fromDid: DID; payload: unknown }
     | { type: "telepresence-broadcast"; fromDid: DID; payload: unknown }
     | { type: "online-agents"; agents: OnlineAgent[] }

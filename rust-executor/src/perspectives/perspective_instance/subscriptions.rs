@@ -4,7 +4,7 @@
 //! A child module of `perspective_instance` so it can reach the private
 //! subscription registry without widening its visibility.
 
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 use futures::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -294,6 +294,7 @@ struct UnregisterOnDrop {
     id: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
@@ -308,6 +309,23 @@ impl Drop for UnregisterOnDrop {
                 queries.lock().await.remove(&id);
             });
         }
+    }
+}
+
+/// The web executor's (wasm32) drop: the same, with the task on `crate::rt` (there is no
+/// tokio runtime to ask for).
+#[cfg(target_arch = "wasm32")]
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        if let Ok(mut queries) = self.queries.try_lock() {
+            queries.remove(&id);
+            return;
+        }
+        let queries = self.queries.clone();
+        crate::rt::spawn(async move {
+            queries.lock().await.remove(&id);
+        });
     }
 }
 
@@ -452,6 +470,7 @@ pub(super) static RECHECK_SLOTS: LazyLock<Arc<Semaphore>> =
 /// A re-check is spawned only once it holds a permit, so all passes of all
 /// perspectives together run at most `slots`' permits of re-checks; one
 /// that panics is logged and yields nothing.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn run_rechecks<T: Send + 'static>(
     checks: Vec<BoxFuture<'static, T>>,
     slots: &Arc<Semaphore>,
@@ -476,8 +495,26 @@ pub(super) async fn run_rechecks<T: Send + 'static>(
     outputs
 }
 
+/// The web executor's (wasm32) `run_rechecks`: one thread and no blocking pool, so the
+/// re-checks run here, one after another, each holding a permit of `slots` while it runs
+/// (the slots are shared with every other perspective's passes, as on native).
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn run_rechecks<T: Send + 'static>(
+    checks: Vec<BoxFuture<'static, T>>,
+    slots: &Arc<Semaphore>,
+) -> Vec<T> {
+    let mut outputs = Vec::with_capacity(checks.len());
+    for check in checks {
+        // `acquire` fails only on a closed semaphore, and this one is never closed.
+        let _permit = slots.acquire().await;
+        outputs.push(check.await);
+    }
+    outputs
+}
+
 /// One check as the closure a blocking-pool thread runs: it drives `check` on
 /// `runtime` and holds `permit` until the check ends.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn blocking_check<T: Send + 'static>(
     runtime: tokio::runtime::Handle,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -899,7 +936,7 @@ mod tests {
         );
         // The client cancels (or its connection closes) while the first
         // result is still being computed: the call future is dropped (#1595).
-        let never = std::future::pending::<Result<String, deno_core::error::AnyError>>();
+        let never = std::future::pending::<Result<String, anyhow::Error>>();
         let opening = p.open_subscription("s".into(), query, never);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), opening)

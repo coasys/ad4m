@@ -104,6 +104,31 @@ ad4m --executor-url http://localhost:14000 agent me
 ad4m-executor init
 ```
 This creates the necessary directory structure and configuration in `~/.ad4m`.
+On a folder that already holds state, `init` keeps it. To start over —
+agent, database, perspectives and conductor data deleted — use
+`ad4m-executor init --reset`. The folder's lock is held from the wipe
+through the `init` and operator record after it, so it refuses while an
+executor runs on the folder; it also refuses a folder that shows no
+executor state of its own (merely containing an `ad4m` folder does not
+qualify), a canonical target it must never empty (the filesystem root, the
+home or config/data directories), a canonical target that is not valid
+UTF-8, a target that does not exist yet spelled with a `..` component, a
+marker held by a symlink, an `AD4M_HOSTING_SESSION` override resolving
+inside the folder (the cleanup after the wipe must never remove the lock it
+holds — whatever name resolves to that file is skipped instead), or an
+`AD4M_HOSTING_SESSION` that names no file (a trailing separator or a `.`/`..`
+final component is refused, never normalized).
+`--operator` is checked and the seed is read before the wipe — unusable
+inputs leave the old state untouched — and a supplied
+`--network-bootstrap-seed` is staged at the wiped folder's
+`mainnet_seed.seed`, so `init` uses the captured bytes even when the
+seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
+state goes with the wipe — only the files it owns: the cached capability
+token and the saved Unyt host session and provision caches (an
+`AD4M_HOSTING_SESSION` override included) — once the wipe completes,
+whether or not the `init` after it succeeds. The next `run` starts from
+nothing, so `agent generate` makes a new DID — unless a shared wallet
+backend answers with the existing key, which keeps the DID.
 
 2. Start the executor with an admin credential:
 ```bash
@@ -127,15 +152,18 @@ The `ad4m` client tool provides a complete interface to interact with a running 
 
 2. For a fresh installation, generate a new agent:
 ```bash
-ad4m agent generate
+ad4m -a "$(cat <admin-credential-file>)" agent generate
 ```
 This will prompt you for a password to encrypt your agent's keys. On an agent
 that is already initialised the command is refused (409) — it never replaces the
 existing keys and DID; use `agent unlock` instead.
 
+`agent generate`, `agent unlock` and `agent lock` send no stored capability
+token, so on an executor with an admin credential they need `-a` as above.
+
 3. On subsequent starts, unlock your agent:
 ```bash
-ad4m agent unlock
+ad4m -a "$(cat <admin-credential-file>)" agent unlock
 ```
 
 4. View your agent's information:
@@ -150,10 +178,10 @@ Perspectives are semantic spaces where you can store and query linked data.
 
 1. Create a new perspective:
 ```bash
-ad4m perspectives create
+ad4m perspectives add <name>
 ```
 
-2. List all perspectives:
+2. Pick a perspective interactively:
 ```bash
 ad4m perspectives
 ```

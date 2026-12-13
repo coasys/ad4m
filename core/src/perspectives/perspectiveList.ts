@@ -5,9 +5,10 @@ import { PerspectiveHandle } from './PerspectiveHandle'
 /**
  * The one `perspective.all` entry of a client's mirror, pushed: the executor's
  * `perspective-added`, `perspective-updated` and `perspective-removed` events change
- * the list, and so do the handles an own write returns ({@link keepPerspective},
- * {@link forgetPerspective}), so a reader never asks again. A publish returns no handle: it
- * invalidates the entry (`NeighbourhoodClient.publishFromPerspective`). The handles are shared:
+ * the list, and so do the handles an own write returns ({@link keepNewPerspective},
+ * {@link keepUpdatedPerspective}, {@link forgetPerspective}), so a reader never asks again.
+ * A publish returns no handle: it invalidates the entry
+ * (`NeighbourhoodClient.publishFromPerspective`). The handles are shared:
  * do not change them.
  */
 export function perspectiveList(apiClient: ApiClient): Entry<PerspectiveHandle[]> {
@@ -104,12 +105,19 @@ export function heldPerspective(apiClient: ApiClient, uuid: string): Perspective
  */
 export function keepUpdatedPerspective(apiClient: ApiClient, handle: PerspectiveHandle, was: PerspectiveHandle | null | undefined): void {
     if (was === undefined) perspectiveList(apiClient).invalidate()
-    else if (heldPerspective(apiClient, handle.uuid) === was) keepPerspective(apiClient, handle)
+    else if (heldPerspective(apiClient, handle.uuid) === was) keep(perspectiveList(apiClient), handle)
 }
 
-/** Keeps a handle the executor returned from an own write: added, or replacing the one of its uuid. */
-export function keepPerspective(apiClient: ApiClient, handle: PerspectiveHandle): void {
-    keep(perspectiveList(apiClient), handle)
+/**
+ * Keeps the handle an add or a join returned, unless the list already holds the perspective:
+ * its `perspective-added` or `perspective-updated` event came before the reply and is newer,
+ * as the executor may change the perspective (a rename, a link language installed) while the
+ * call is still answering.
+ */
+export function keepNewPerspective(apiClient: ApiClient, handle: PerspectiveHandle): void {
+    const held = heldPerspective(apiClient, handle.uuid)
+    if (held === null) keep(perspectiveList(apiClient), handle)
+    else if (held === undefined) perspectiveList(apiClient).invalidate()
 }
 
 function keep(entry: Entry<PerspectiveHandle[]>, handle: PerspectiveHandle): void {

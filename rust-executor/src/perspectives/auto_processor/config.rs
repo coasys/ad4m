@@ -406,7 +406,7 @@ pub async fn write_processor(
                     Link {
                         source: node.clone(),
                         predicate: Some("ad4m://mint_scopes".to_string()),
-                        target: ad4m_client::literal::Literal::from_string(json).to_url()?,
+                        target: ad4m_literal::Literal::from_string(json).to_url()?,
                     },
                     LinkStatus::Shared,
                     Some(batch_id.clone()),

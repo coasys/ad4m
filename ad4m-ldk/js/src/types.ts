@@ -107,8 +107,8 @@ export interface JsonObject {
 // Shared by the store, the executor and the agent language. Events travel
 // as opaque JSON objects: the store and the executor read them with the
 // identity core, the agent language never does. Hashes, key ids and
-// multikeys are strings; a bot scope is plain JSON. Optional fields are
-// `null` when absent, as the Rust types serialise them.
+// multikeys are strings. Optional fields are `null` when absent, as the
+// Rust types serialise them.
 
 /** The store's signature over a log's head (`coasys:head`). */
 export interface SignedHead {
@@ -121,21 +121,6 @@ export interface SignedHead {
     sig: string;
 }
 
-/** A bot key's pause record: the bot's owner stops the bot without revoking its key. */
-export interface PauseRecord {
-    scid: string;
-    /** A bot key. */
-    keyId: string;
-    paused: boolean;
-    version: number;
-    /** A non-bot device key of the owner, at the head. */
-    by: SignedBy;
-    /** `coasys:pause`. */
-    sig: string;
-    /** Set by the store, outside the signature. */
-    storedAt: number;
-}
-
 /** `GET /v1/logs/{scid}?from=`. */
 export interface LogPage {
     events: JsonObject[];
@@ -144,7 +129,6 @@ export interface LogPage {
     head: SignedHead;
     note: VouchNote | null;
     vouched: boolean;
-    pauses: PauseRecord[];
 }
 
 /** A proof of work on a new log with no note (section 14, host admission policy, of `docs-src/identity/did-scid-coasys-1.md`). */
@@ -175,16 +159,15 @@ export interface KeyIndexEntry {
     /** "d3". */
     keyId: string;
     added: number;
-    /** Seq of the revoke or rotate that ended it. */
+    /**
+     * Seq of the revoke that ended it, the rotate that rotated it out (a master key), or the event
+     * that ended the log. `null` for a key that was only unlinked.
+     */
     revoked: number | null;
     /** Seq of the unlink that stopped it signing anything new. */
     unlinked?: number | null;
-    /** The bot scope in force at the head. */
-    bot: JsonObject | null;
-    /** The bot scope's expiry; null for a standing key or a master (only a bot key expires). */
-    expires: number | null;
-    /** A bot key under a pause record in force; false for every other key. */
-    paused: boolean;
+    /** The key carries the bot mark. */
+    bot: boolean;
     /** The position the answer describes. */
     head: SignedHead;
 }
@@ -255,7 +238,7 @@ export interface VouchNote {
     sig: string;
 }
 
-/** The position of the master key that signed an offer or a pause record. */
+/** The position of the master key that signed an offer. */
 export interface SignedBy {
     keyId: string;
     kelSeq: number;
@@ -276,8 +259,6 @@ export interface Offer {
     expires: number;
     /** A bound offer: only this signing key may claim. Absent on an unbound offer. */
     deviceKey?: string;
-    /** A bot offer's scope. Absent on any other offer. */
-    bot?: JsonObject;
 }
 
 /** `coasys:offer` over {offer, by}, by the current master key. */
@@ -345,6 +326,151 @@ export interface OfferProgress {
     seq?: number;
 }
 
+/** An inbox's address: before the device joins, the pre-join address of its device string; after, its key id. */
+export type InboxAddress = { pre: string } | { scid: string; keyId: string };
+
+/** The bound offer a pre-join write is for. */
+export interface InboxBind {
+    scid: string;
+    offerId: string;
+    /** The device string's signing key, the offer's bound key. No `r`: it enters the seal, never the store. */
+    sign: string;
+}
+
+/** The body of an inbox write; only a pre-join write carries `bind`. */
+export interface InboxWrite {
+    /** base64url HPKE ciphertext, at most 8 KiB. */
+    sealed: string;
+    bind?: InboxBind;
+    /** Seconds the message lives, at least 1; the store cuts a longer one to the message's normal life (pre-join: the offer's `expires`; joined: 30 days). */
+    ttl?: number;
+}
+
+export interface InboxStored {
+    id: string;
+    expires: number;
+}
+
+/** Who wrote an inbox message, as the store checked it. */
+export type InboxWriter =
+    | { kind: "offer"; scid: string; offerId: string }
+    | { kind: "master"; scid: string; keyId: string };
+
+export interface InboxMessage {
+    /** The store's order of arrival; pass the last one as `after` to read the next page. */
+    seq: number;
+    id: string;
+    sealed: string;
+    writer: InboxWriter;
+    storedAt: number;
+    expires: number;
+}
+
+/**
+ * A pre-join read or acknowledgement (header `X-Coasys-Inbox`), signed by the device
+ * string's key under `coasys:inbox-read` over every field but `sig`.
+ */
+/** A pre-join read; it carries no `r`, and the store serves only the messages bound to `sign`. */
+export interface PreInboxAuth {
+    address: string;
+    sign: string;
+    /** did:key of the store the read is for, as a `SignedRequest`'s `store`: a store refuses a read for another (`403 store`). */
+    store: string;
+    method: string;
+    path: string;
+    nonce: string;
+    expires: number;
+    sig: string;
+}
+
+/** The private details record, encrypted; the store never reads it. */
+export interface SealedRecord {
+    version: number;
+    /** Key id or "recovery" → the record key sealed to that reader. */
+    wrapped: Record<string, string>;
+    /** sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds another key. */
+    keyHash: string;
+    recoveryKey?: string;
+    /** The current master's attestation of `recoveryKey`; present exactly when it is. */
+    recoveryAttestation?: RecoveryAttestation;
+    nonce: string;
+    ciphertext: string;
+    /** The writer's key id: a device key without the bot mark, or the current master. */
+    signer: string;
+    /** That key over the envelope (`coasys:private-record`). */
+    sig: string;
+}
+
+/** A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`). */
+export interface RecoveryAttestation {
+    /** The master key's id ("m0"). */
+    keyId: string;
+    /** The master's counter for its attestations; a reader refuses a lower one than it has seen. */
+    n: number;
+    sig: string;
+}
+
+/**
+ * The store's word that it accepted a record write: its head key (`store`, a did:key) over
+ * `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`). `envelope` is
+ * the hash of the signed envelope, `seq` and `kelHash` the log's head the write was checked
+ * against, `time` the store's clock then; a reader checks that its log holds `kelHash` at `seq`
+ * and the record's writer there, so a record outlives its writer's revocation unless the revoke's
+ * `since` is at or before `time`.
+ */
+export interface RecordReceipt {
+    scid: string;
+    version: number;
+    /** sha2-256 multihash of the signed envelope, base58btc. */
+    envelope: string;
+    seq: number;
+    /** sha2-256 multihash of the log's event at `seq`, base58btc. */
+    kelHash: string;
+    /** When the store accepted the write, in seconds since the Unix epoch. */
+    time: number;
+    /** did:key of the store. */
+    store: string;
+    sig: string;
+}
+
+/** `GET /v1/private/{scid}`: the stored record with the store's receipt for it. */
+export interface StoredRecord {
+    record: SealedRecord;
+    receipt: RecordReceipt;
+}
+
+/** The answer of a record write: the version and the store's receipt for it. */
+export interface RecordStored {
+    version: number;
+    receipt: RecordReceipt;
+}
+
+export type DeviceRequestBody =
+    | { kind: "send-master" }
+    | { kind: "confirm-revoke"; keyIds: string[]; rotate: boolean };
+
+/** `POST /v1/requests/{scid}`. */
+export interface PostedRequest {
+    body: DeviceRequestBody;
+    /** At most 7 days ahead. */
+    expires: number;
+}
+
+export interface RequestPosted {
+    id: string;
+}
+
+/** One request of the box, with the signed request the device posted it with. */
+export interface DeviceRequest {
+    id: string;
+    body: DeviceRequestBody;
+    /** The posting device key's id. */
+    by: string;
+    created: number;
+    expires: number;
+    signed: SignedRequest;
+}
+
 /**
  * The agent language's identity interface (section 5.8 of
  * `docs-src/language-interface-spec.md`).
@@ -381,6 +507,26 @@ export interface IdentitySpec {
     claimOffer(did: string, offerId: string, claim: Claim): Promise<ClaimReceipt>;
     /** GET /v1/offers/{scid}/{offerId}/state?key=&wait= */
     offerState(did: string, offerId: string, key: string, waitSec?: number): Promise<OfferProgress>;
+    /** PUT /v1/inbox/pre/{pre} (with bind) or /v1/inbox/{scid}/{keyId}, signed by the current master key */
+    inboxPut(address: InboxAddress, write: InboxWrite, req: SignedRequest): Promise<InboxStored>;
+    /**
+     * GET of an inbox ?wait= (0–8 seconds)&after=: a pre-join read for {pre}, the device key's
+     * request for {scid, keyId}. One page of the messages with `seq` above `after` (default 0);
+     * ask again with the last `seq` until a page is empty.
+     */
+    inboxList(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number, after?: number): Promise<InboxMessage[]>;
+    /** DELETE of message `id` of an inbox */
+    inboxAck(address: InboxAddress, id: string, auth: SignedRequest | PreInboxAuth): Promise<void>;
+    /** GET /v1/private/{scid}: the record with the store's receipt; null before the first write */
+    getRecord(did: string, req: SignedRequest): Promise<StoredRecord | null>;
+    /** PUT /v1/private/{scid} */
+    putRecord(did: string, record: SealedRecord, req: SignedRequest): Promise<RecordStored>;
+    /** POST /v1/requests/{scid} */
+    postRequest(did: string, post: PostedRequest, req: SignedRequest): Promise<RequestPosted>;
+    /** GET /v1/requests/{scid}?since= */
+    listRequests(did: string, since: number, req: SignedRequest): Promise<DeviceRequest[]>;
+    /** DELETE /v1/requests/{scid}/{id} */
+    deleteRequest(did: string, id: string, req: SignedRequest): Promise<void>;
 }
 
 export type IdentityForbiddenReason =
@@ -392,7 +538,7 @@ export type IdentityForbiddenReason =
     | "bound"
     | "cosig"
     | "writer"
-    /** A signed request for another store. */
+    /** A signed request or a pre-join inbox read for another store. */
     | "store";
 
 /** How the identity interface refuses a call; HTTP statuses map one to one. */

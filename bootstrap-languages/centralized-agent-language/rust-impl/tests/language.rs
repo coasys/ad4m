@@ -14,13 +14,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ad4m_hash_chain::{decode_ed25519_multikey, encode_ed25519_multikey, sha256};
 use ad4m_ldk::identity::{
-    AgentRecord, AgentRecordProof, AppendRequest, IdentityErrorCode, SignedRequest,
-    LOG_PAGE_EVENTS, MAX_LOG_PAGE_BYTES,
+    AgentRecord, AgentRecordProof, AppendRequest, DeviceRequestBody, ForbiddenReason,
+    IdentityErrorCode, InboxAddress, InboxAuth, InboxBind, InboxWrite, InboxWriter, PostedRequest,
+    PreInboxAuth, SealedRecord, SignedOffer, SignedRequest, StoredRecord, LOG_PAGE_EVENTS,
+    MAX_LOG_PAGE_BYTES,
 };
 use ad4m_ldk::prelude::{Expression, ExpressionProof, LanguageError, LanguageResult};
 use centralized_agent_language::agents::{self, AgentKey};
 use centralized_agent_language::store::{
-    encode_request, Http, HttpFailure, HttpReply, Store, MAX_REPLY_BYTES, REQUEST_HEADER,
+    encode_header, Http, HttpFailure, HttpReply, Store, MAX_REPLY_BYTES, PRE_INBOX_HEADER,
+    REQUEST_HEADER,
 };
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use futures::executor::block_on;
@@ -116,6 +119,9 @@ impl StoreProcess {
             .env("IDENTITY_STORE_KEY", dir.path().join("store-key"))
             .env("IDENTITY_STORE_LISTEN", "127.0.0.1:0")
             .env("POW_BITS", "8")
+            // The identity bucket has its own store tests; here it would only stop the cases
+            // that make many writes for one person.
+            .env("IDENTITY_BURST", "1000")
             .stdout(Stdio::piped())
             .spawn()
             .expect("identity-store starts");
@@ -182,6 +188,14 @@ impl Apps {
     }
 
     fn run(&mut self, op: &str, fields: Value) -> Value {
+        match self.try_run(op, fields) {
+            Ok(value) => value,
+            Err(error) => panic!("test_agent {op}: {error}"),
+        }
+    }
+
+    /// One op: its answer, or the error text the agent returned as JSON.
+    fn try_run(&mut self, op: &str, fields: Value) -> Result<Value, String> {
         let mut request = fields;
         request["op"] = json!(op);
         writeln!(self.stdin, "{request}").unwrap();
@@ -189,8 +203,10 @@ impl Apps {
         let mut line = String::new();
         self.stdout.read_line(&mut line).unwrap();
         let answer: Value = serde_json::from_str(&line).unwrap();
-        assert!(answer.get("error").is_none(), "test_agent {op}: {answer}");
-        answer["ok"].clone()
+        match answer.get("error") {
+            Some(error) => Err(error.as_str().unwrap_or_default().to_string()),
+            None => Ok(answer["ok"].clone()),
+        }
     }
 
     /// A signed request of `name` by `signer` for `method path` with `body` sent as its JCS,
@@ -262,6 +278,9 @@ struct Host {
     remotes: Rc<RefCell<Vec<(String, HttpReply)>>>,
     /// The `storeKeys` setting.
     keys: Rc<RefCell<Vec<String>>>,
+    /// Told once each real request has been written to the store, so a test that waits for a
+    /// long poll to be on its way needs no sleep.
+    sent: Rc<RefCell<Option<std::sync::mpsc::Sender<()>>>>,
 }
 
 fn fetch_blocking(
@@ -269,6 +288,7 @@ fn fetch_blocking(
     method: &str,
     headers_json: &str,
     body: &str,
+    sent: Option<&std::sync::mpsc::Sender<()>>,
 ) -> Result<HttpReply, String> {
     let rest = url.strip_prefix("http://").ok_or("http only")?;
     let split = rest.find('/').unwrap_or(rest.len());
@@ -298,6 +318,9 @@ fn fetch_blocking(
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
@@ -359,7 +382,11 @@ impl Http for Host {
             .map(|(_, reply)| reply.clone());
         let reply = match reply {
             Some(reply) => reply,
-            None => fetch_blocking(url, method, headers_json, body).map_err(HttpFailure::Failed)?,
+            None => {
+                let sent = self.sent.borrow();
+                fetch_blocking(url, method, headers_json, body, sent.as_ref())
+                    .map_err(HttpFailure::Failed)?
+            }
         };
         if reply.body.len() > max_bytes && !self.ignores_max.get() {
             return Err(HttpFailure::TooLarge);
@@ -557,12 +584,11 @@ fn link(apps: &mut Apps, store: &Store<Host>, name: &str, did: &str, label: &str
     link_with(apps, store, name, did, label, offer, s);
 }
 
-/// Links `label` as a bot that may write, through the language.
+/// Links `label` as a bot, through the language.
 fn link_bot(apps: &mut Apps, store: &Store<Host>, name: &str, did: &str, label: &str) {
     let answer = apps.run(
         "offer",
-        json!({ "name": name, "kind": "bot", "ttl": 300, "now": now_s(),
-                "bot": { "can": ["write"], "expires": now_s() + 86_400 } }),
+        json!({ "name": name, "kind": "bot", "ttl": 300, "now": now_s() }),
     );
     let s = answer["s"].as_str().unwrap().to_string();
     link_with(apps, store, name, did, label, answer["offer"].clone(), s);
@@ -927,9 +953,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
     let body = serde_json::to_value(&record).unwrap();
     let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
     block_on(store.put_agent(&record, Some(&req))).unwrap();
-    let expression = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let expression = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert_eq!(expression.data, profile["data"]);
     assert_eq!(expression.author, did);
     assert_carries_its_record(&expression, &record);
@@ -957,9 +981,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
         )
         .unwrap();
     }
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
     // `row` as the store's row for this did.
     let store_row = |row: &Value| {
         let db = rusqlite::Connection::open(server.db()).unwrap();
@@ -970,9 +992,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
         .unwrap();
     };
     store_row(&body);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_some());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_some());
 
     // Revoke d2: the record the store took before the revocation stays valid, and still carries
     // its binding, so a reader checks it at its anchor rather than at the head.
@@ -983,9 +1003,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
         .as_u64()
         .unwrap();
     assert!(revoked_at > anchor);
-    let after_revocation = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let after_revocation = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert_carries_its_record(&after_revocation, &record);
 
     // A row signed by d2 anchored at its revocation: ignored.
@@ -995,9 +1013,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
                 "anchor": revoked_at }),
     );
     store_row(&at_revoke);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
 
     // A row anchored past the log's head, by a key valid there: ignored.
     let d1_profile = scid_profile(&mut apps, name, "d1", &did);
@@ -1007,9 +1023,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
                 "anchor": revoked_at + 1 }),
     );
     store_row(&ahead);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
     // The same key anchored at the head: kept.
     let at_head = apps.run(
         "record",
@@ -1017,9 +1031,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
     );
     assert_eq!(at_head["anchor"], json!(revoked_at));
     store_row(&at_head);
-    let kept = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let kept = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert_carries_its_record(&kept, &serde_json::from_value(at_head).unwrap());
 
     // The same shape signed by a bot key of the log, valid at the head and with its own
@@ -1032,9 +1044,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
     );
     assert_eq!(by_bot["signedBy"], bot_profile["proof"]["key"]);
     store_row(&by_bot);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
 
     // The same shape signed by the current master, valid at the head: ignored, because the
     // master never signs for the person.
@@ -1053,9 +1063,7 @@ fn put_agent_stores_a_did_scid_record_and_records_by_a_revoked_or_foreign_key_ar
         )
     );
     store_row(&by_master);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
 }
 
 #[test]
@@ -1142,9 +1150,7 @@ fn a_did_scid_record_is_ignored_when_the_store_serves_another_identitys_log() {
     assert!(block_on(agents::read_log(&store, &alice_did))
         .unwrap()
         .is_none());
-    assert!(block_on(agents::get(&store, &alice_did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &alice_did)).unwrap().is_none());
     // An untouched identity on the same store and settings still reads.
     let chain = block_on(agents::read_log(&store, &carol_did))
         .unwrap()
@@ -1221,9 +1227,7 @@ fn a_did_scid_profile_is_answered_only_when_its_record_binds_it_exactly() {
     let path = format!("/v1/agents/{did}");
     let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
     block_on(store.put_agent(&record, Some(&req))).unwrap();
-    let answered = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let answered = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert_carries_its_record(&answered, &record);
 
     // Each profile below is signed into a valid record by d1, so only its form is at fault.
@@ -1262,9 +1266,7 @@ fn a_did_scid_profile_is_answered_only_when_its_record_binds_it_exactly() {
         )
         .unwrap();
         assert!(
-            block_on(agents::get(&store, &did, now_s()))
-                .unwrap()
-                .is_none(),
+            block_on(agents::get(&store, &did)).unwrap().is_none(),
             "{case}"
         );
     }
@@ -1286,9 +1288,7 @@ fn expression_create_and_get_for_a_did_key_agent_use_the_stores_agent_route() {
         block_on(agents::create(&store, &agent, content.clone())).unwrap(),
         did
     );
-    let expression = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let expression = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert_eq!(expression.author, did);
     assert!(expression.data["perspective"]["links"][0]["proof"]
         .get("valid")
@@ -1324,9 +1324,7 @@ fn expression_create_and_get_for_a_did_key_agent_use_the_stores_agent_route() {
         )
         .unwrap();
     }
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
 
     let calls = host.calls.borrow();
     assert!(!calls.is_empty());
@@ -1362,9 +1360,7 @@ fn fixture_profile_expression_is_pinned() {
         "directMessageLanguage": "lang://dm",
     });
     block_on(agents::create(&store, &agent, content)).unwrap();
-    let expression = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let expression = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert!(executor_verifies(&expression));
     assert_eq!(serde_json::to_string(&expression).unwrap(), PROFILE_FIXTURE);
 }
@@ -1384,17 +1380,13 @@ fn a_did_key_record_carrying_another_agents_expression_is_ignored() {
     assert!(executor_verifies(&kims));
     let record = agents::did_key_record(&jo, &kims, 1).unwrap();
     block_on(store.put_agent(&record, None)).unwrap();
-    assert!(block_on(agents::get(&store, &jo_did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &jo_did)).unwrap().is_none());
 
     // Jo's signature of an Agent naming kim: authored by jo, but not jo's profile.
     let naming_kim = jo.signed_expression(&agent(&kim_did)).unwrap();
     let record = agents::did_key_record(&jo, &naming_kim, 2).unwrap();
     block_on(store.put_agent(&record, None)).unwrap();
-    assert!(block_on(agents::get(&store, &jo_did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &jo_did)).unwrap().is_none());
 
     // A plain profile with no signed expression: nothing the executor could verify.
     let mut plain = agents::did_key_record(&jo, &naming_kim, 3).unwrap();
@@ -1406,17 +1398,13 @@ fn a_did_key_record_carrying_another_agents_expression_is_ignored() {
     .unwrap();
     plain.sig = ad4m_hash_chain::encode_proof_value(&jo.0.sign(&bytes).to_bytes());
     block_on(store.put_agent(&plain, None)).unwrap();
-    assert!(block_on(agents::get(&store, &jo_did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &jo_did)).unwrap().is_none());
 
     // Jo's own signed profile: answered.
     let jos = jo.signed_expression(&agent(&jo_did)).unwrap();
     let record = agents::did_key_record(&jo, &jos, 4).unwrap();
     block_on(store.put_agent(&record, None)).unwrap();
-    let expression = block_on(agents::get(&store, &jo_did, now_s()))
-        .unwrap()
-        .unwrap();
+    let expression = block_on(agents::get(&store, &jo_did)).unwrap().unwrap();
     assert_eq!(expression.author, jo_did);
     assert_eq!(expression.data, agent(&jo_did));
     assert!(executor_verifies(&expression));
@@ -1453,10 +1441,7 @@ fn bodies_are_the_inputs_canonical_json_and_the_signed_request_travels_unchanged
     );
     block_on(store.list_offers(did, &req, 0)).unwrap();
     let listed = host.last();
-    assert_eq!(
-        listed.headers[REQUEST_HEADER],
-        encode_request(&req).unwrap()
-    );
+    assert_eq!(listed.headers[REQUEST_HEADER], encode_header(&req).unwrap());
     assert_eq!(listed.body, "");
 }
 
@@ -1563,6 +1548,455 @@ fn a_log_page_over_the_stores_limits_is_refused() {
             "https://full.example/v1/logs/{}?from=0",
             did.rsplit(':').next().unwrap()
         )
+    );
+}
+
+// ----- The device inbox, the private record and the request box -----
+
+fn joined(scid: &str, key_id: &str) -> InboxAddress {
+    InboxAddress::Joined {
+        scid: scid.to_string(),
+        key_id: key_id.to_string(),
+    }
+}
+
+/// `value` sent as the request's body, unchanged: the JCS of the call's input.
+fn assert_body_is(host: &Host, value: &impl serde::Serialize) {
+    assert_eq!(
+        host.last().body,
+        ad4m_hash_chain::canonical_json(&serde_json::to_value(value).unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn the_joined_inbox_calls_answer_and_refuse_as_the_store_does() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (host, store) = Host::on(&server.url);
+    let name = "nia inbox";
+    let p = person(&mut apps, &store, name);
+    let (did, scid) = (p["did"].as_str().unwrap(), p["scid"].as_str().unwrap());
+    link(&mut apps, &store, name, did, "nia phone");
+    let path = format!("/v1/inbox/{scid}/d2");
+
+    let sealed = apps.run("sealMaster", json!({ "name": name, "keyId": "d2" }));
+    let write = InboxWrite {
+        sealed: sealed.as_str().unwrap().to_string(),
+        bind: None,
+        ttl: None,
+    };
+    let body = serde_json::to_value(&write).unwrap();
+    let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
+    let stored = block_on(store.inbox_put(&joined(scid, "d2"), &write, &req)).unwrap();
+    assert_body_is(&host, &write);
+
+    // A device key does not write; an unknown key has no inbox.
+    let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
+    assert_eq!(
+        refusal(block_on(store.inbox_put(&joined(scid, "d2"), &write, &req))),
+        IdentityErrorCode::Forbidden {
+            reason: ForbiddenReason::Writer
+        }
+    );
+    let missing = format!("/v1/inbox/{scid}/d9");
+    let req = apps.signed(&server, name, "master", None, "PUT", &missing, Some(&body));
+    assert_eq!(
+        refusal(block_on(store.inbox_put(&joined(scid, "d9"), &write, &req))),
+        IdentityErrorCode::NotFound
+    );
+
+    // Only d2 lists and acknowledges its inbox.
+    let req = apps.signed(&server, name, "nia phone", Some("d2"), "GET", &path, None);
+    let list =
+        block_on(store.inbox_list(&joined(scid, "d2"), &InboxAuth::Request(req.clone()), 0, 0))
+            .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, stored.id);
+    assert!(!host.last().url.contains("after="));
+    assert_eq!(list[0].sealed, write.sealed);
+    assert_eq!(
+        host.last().headers[REQUEST_HEADER],
+        encode_header(&req).unwrap()
+    );
+    let req = apps.signed(&server, name, "d1", Some("d1"), "GET", &path, None);
+    assert_eq!(
+        refusal(block_on(store.inbox_list(
+            &joined(scid, "d2"),
+            &InboxAuth::Request(req),
+            0,
+            0
+        ))),
+        IdentityErrorCode::Forbidden {
+            reason: ForbiddenReason::Signer
+        }
+    );
+    let ack = format!("{path}/{}", stored.id);
+    let req = apps.signed(&server, name, "nia phone", Some("d2"), "DELETE", &ack, None);
+    block_on(store.inbox_ack(&joined(scid, "d2"), &stored.id, &InboxAuth::Request(req))).unwrap();
+    let req = apps.signed(&server, name, "nia phone", Some("d2"), "DELETE", &ack, None);
+    assert_eq!(
+        refusal(block_on(store.inbox_ack(
+            &joined(scid, "d2"),
+            &stored.id,
+            &InboxAuth::Request(req)
+        ))),
+        IdentityErrorCode::NotFound
+    );
+}
+
+#[test]
+fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (host, store) = Host::on(&server.url);
+    let name = "ola pre";
+    let p = person(&mut apps, &store, name);
+    let scid = p["scid"].as_str().unwrap();
+    let device = "ola desk";
+    let pre = apps.run("preAddress", json!({ "device": device }));
+    let answer = apps.run(
+        "offer",
+        json!({ "name": name, "kind": "device", "ttl": 300, "now": now_s(), "bound": device }),
+    );
+    let offer: SignedOffer = serde_json::from_value(answer["offer"].clone()).unwrap();
+    block_on(store.open_offer(&offer)).unwrap();
+    let sealed = apps.run(
+        "ticket",
+        json!({ "name": name, "device": device, "offer": offer, "s": answer["s"] }),
+    );
+    let a = pre["address"].as_str().unwrap().to_string();
+    let address = InboxAddress::Pre { pre: a.clone() };
+    let write = InboxWrite {
+        sealed: sealed.as_str().unwrap().to_string(),
+        bind: Some(InboxBind {
+            scid: scid.to_string(),
+            offer_id: offer.offer.offer_id.clone(),
+            sign: pre["sign"].as_str().unwrap().to_string(),
+        }),
+        ttl: None,
+    };
+    let path = format!("/v1/inbox/pre/{a}");
+    let body = serde_json::to_value(&write).unwrap();
+    let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
+    let stored = block_on(store.inbox_put(&address, &write, &req)).unwrap();
+    assert_eq!(stored.expires, offer.offer.expires);
+    assert_body_is(&host, &write);
+
+    let read_at = |apps: &mut Apps, store: &str, method: &str, path: &str| -> PreInboxAuth {
+        serde_json::from_value(apps.run(
+            "preAuth",
+            json!({
+                "device": device, "store": store, "method": method, "path": path,
+                "expires": now_s() + 60,
+            }),
+        ))
+        .unwrap()
+    };
+    let read =
+        |apps: &mut Apps, method: &str, path: &str| read_at(apps, &server.did(), method, path);
+    // A read signed for another store is refused as a signed request for one is.
+    let elsewhere = read_at(&mut apps, "did:key:z6MkAnotherStore", "GET", &path);
+    assert_eq!(elsewhere.store, "did:key:z6MkAnotherStore");
+    assert_eq!(
+        refusal(block_on(store.inbox_list(
+            &address,
+            &InboxAuth::Pre(elsewhere),
+            0,
+            0
+        ))),
+        IdentityErrorCode::Forbidden {
+            reason: ForbiddenReason::Store
+        }
+    );
+    let auth = read(&mut apps, "GET", &path);
+    assert_eq!(auth.store, server.did());
+    let list = block_on(store.inbox_list(&address, &InboxAuth::Pre(auth.clone()), 0, 0)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        list[0].writer,
+        InboxWriter::Offer {
+            scid: scid.to_string(),
+            offer_id: offer.offer.offer_id.clone()
+        }
+    );
+    assert_eq!(
+        host.last().headers[PRE_INBOX_HEADER],
+        encode_header(&auth).unwrap()
+    );
+    // The same read again is a replay.
+    assert_eq!(
+        refusal(block_on(store.inbox_list(
+            &address,
+            &InboxAuth::Pre(auth),
+            0,
+            0
+        ))),
+        IdentityErrorCode::Forbidden {
+            reason: ForbiddenReason::Signer
+        }
+    );
+    // The cursor travels as `after`: past the last message the page is empty.
+    let again = read(&mut apps, "GET", &path);
+    let past =
+        block_on(store.inbox_list(&address, &InboxAuth::Pre(again), 0, list[0].seq)).unwrap();
+    assert!(past.is_empty());
+    assert!(host
+        .last()
+        .url
+        .ends_with(&format!("?after={}", list[0].seq)));
+    let ack = format!("{path}/{}", stored.id);
+    let auth = read(&mut apps, "DELETE", &ack);
+    block_on(store.inbox_ack(&address, &stored.id, &InboxAuth::Pre(auth))).unwrap();
+
+    // A write the store refuses: an unbound offer.
+    let (unbound, _) = apps.offer(name);
+    let unbound: SignedOffer = serde_json::from_value(unbound).unwrap();
+    block_on(store.open_offer(&unbound)).unwrap();
+    let mut wrong = write.clone();
+    wrong.bind.as_mut().unwrap().offer_id = unbound.offer.offer_id.clone();
+    let body = serde_json::to_value(&wrong).unwrap();
+    let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
+    assert_eq!(
+        refusal(block_on(store.inbox_put(&address, &wrong, &req))),
+        IdentityErrorCode::Forbidden {
+            reason: ForbiddenReason::Writer
+        }
+    );
+}
+
+#[test]
+fn the_test_agent_answers_an_unknown_inbox_key_with_a_json_error() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (_host, store) = Host::on(&server.url);
+    let name = "una unknown";
+    person(&mut apps, &store, name);
+    let error = apps
+        .try_run("sealMaster", json!({ "name": name, "keyId": "d9" }))
+        .unwrap_err();
+    assert!(error.contains("no key d9"), "{error}");
+    // The agent is still answering after the error.
+    assert!(apps
+        .try_run("sealMaster", json!({ "name": name, "keyId": "d1" }))
+        .is_ok());
+}
+
+#[test]
+fn the_test_agent_answers_a_value_it_cannot_sign_or_seal_with_a_json_error() {
+    let mut apps = Apps::start();
+    let name = "vic unsignable";
+    apps.run("person", json!({ "name": name }));
+
+    // Past the largest integer canonical JSON signs.
+    let pre_auth = json!({ "device": "vic phone", "store": "did:key:zStore", "method": "GET",
+        "path": "/v1/inbox/pre/zA", "expires": 9_007_199_254_740_992_u64 });
+    apps.try_run("preAuth", pre_auth).unwrap_err();
+
+    // An offer signature past what a sealed message holds.
+    let offered = apps.run(
+        "offer",
+        json!({ "name": name, "kind": "device", "ttl": 300, "now": 1_800_000_000_u64,
+            "bound": "vic phone" }),
+    );
+    let mut offer = offered["offer"].clone();
+    offer["sig"] = json!("z".repeat(9000));
+    let ticket = json!({ "name": name, "device": "vic phone", "offer": offer, "s": offered["s"] });
+    apps.try_run("ticket", ticket).unwrap_err();
+
+    // The agent is still answering after both errors.
+    apps.run(
+        "ticket",
+        json!({ "name": name, "device": "vic phone", "offer": offered["offer"], "s": offered["s"] }),
+    );
+}
+
+#[test]
+fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (_host, store) = Host::on(&server.url);
+    let name = "pia wait";
+    let p = person(&mut apps, &store, name);
+    let scid = p["scid"].as_str().unwrap().to_string();
+    let path = format!("/v1/inbox/{scid}/d1");
+
+    // An empty inbox answers at the end of its 8 seconds, inside the host's 10.
+    let req = apps.signed(&server, name, "d1", Some("d1"), "GET", &path, None);
+    let started = Instant::now();
+    let list =
+        block_on(store.inbox_list(&joined(&scid, "d1"), &InboxAuth::Request(req), 8, 0)).unwrap();
+    assert!(list.is_empty());
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(7) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+
+    // A message that arrives during the wait answers at once.
+    let req = apps.signed(&server, name, "d1", Some("d1"), "GET", &path, None);
+    let url = server.url.clone();
+    let address = joined(&scid, "d1");
+    let (sent, request_sent) = std::sync::mpsc::channel();
+    let waiting = std::thread::spawn(move || {
+        let (host, store) = Host::on(&url);
+        host.sent.borrow_mut().replace(sent);
+        let list = block_on(store.inbox_list(&address, &InboxAuth::Request(req), 8, 0)).unwrap();
+        (list, Instant::now())
+    });
+    // The write goes once the poll's request is on its way; whichever side the store sees
+    // first, the read answers with the message, and a wake is what is timed.
+    request_sent
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the long poll sent its request");
+    let sealed = apps.run("sealMaster", json!({ "name": name, "keyId": "d1" }));
+    let write = InboxWrite {
+        sealed: sealed.as_str().unwrap().to_string(),
+        bind: None,
+        ttl: None,
+    };
+    let body = serde_json::to_value(&write).unwrap();
+    let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
+    let written = Instant::now();
+    block_on(store.inbox_put(&joined(&scid, "d1"), &write, &req)).unwrap();
+    let (list, at) = waiting.join().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(at.duration_since(written) < Duration::from_secs(1));
+}
+
+#[test]
+fn the_record_calls_keep_the_record_byte_for_byte_and_refuse_a_stale_version() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (host, store) = Host::on(&server.url);
+    let name = "quin record";
+    let p = person(&mut apps, &store, name);
+    let (did, scid) = (p["did"].as_str().unwrap(), p["scid"].as_str().unwrap());
+    let path = format!("/v1/private/{scid}");
+
+    let req = apps.signed(&server, name, "d1", Some("d1"), "GET", &path, None);
+    assert_eq!(block_on(store.get_record(did, &req)).unwrap(), None);
+
+    let record: SealedRecord =
+        serde_json::from_value(apps.run("sealedRecord", json!({ "name": name, "version": 1 })))
+            .unwrap();
+    let body = serde_json::to_value(&record).unwrap();
+    let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
+    let stored = block_on(store.put_record(did, &record, &req)).unwrap();
+    assert_eq!(stored.version, 1);
+    // The store's receipt for the write, by its head key.
+    assert_eq!(
+        (stored.receipt.scid.as_str(), stored.receipt.version),
+        (scid, 1)
+    );
+    assert_eq!(
+        stored.receipt.envelope,
+        ad4m_identity_core::record::envelope_hash(
+            scid,
+            &serde_json::from_value(body.clone()).unwrap()
+        )
+        .unwrap()
+    );
+    assert_body_is(&host, &record);
+    let req = apps.signed(&server, name, "master", None, "GET", &path, None);
+    assert_eq!(
+        block_on(store.get_record(did, &req)).unwrap(),
+        Some(StoredRecord {
+            record: record.clone(),
+            receipt: stored.receipt.clone(),
+        })
+    );
+
+    // The same envelope again (a retry): the stored receipt.
+    let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
+    assert_eq!(
+        block_on(store.put_record(did, &record, &req)).unwrap(),
+        stored
+    );
+    // Another envelope at the stored version: refused.
+    let other: SealedRecord =
+        serde_json::from_value(apps.run("sealedRecord", json!({ "name": name, "version": 1 })))
+            .unwrap();
+    assert_ne!(other, record);
+    let other_body = serde_json::to_value(&other).unwrap();
+    let req = apps.signed(
+        &server,
+        name,
+        "d1",
+        Some("d1"),
+        "PUT",
+        &path,
+        Some(&other_body),
+    );
+    assert_eq!(
+        refusal(block_on(store.put_record(did, &other, &req))),
+        IdentityErrorCode::Invalid {
+            reason: "version".into()
+        }
+    );
+    // A record changed after its writer signed it (another key set): the signature fails.
+    let mut wrong = record.clone();
+    wrong.version = 2;
+    // A wrap of the right length for a key the log does not list.
+    wrong.wrapped.insert("d9".into(), "A".repeat(107));
+    let body = serde_json::to_value(&wrong).unwrap();
+    let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
+    assert_eq!(
+        refusal(block_on(store.put_record(did, &wrong, &req))),
+        IdentityErrorCode::Invalid {
+            reason: "signature".into()
+        }
+    );
+}
+
+#[test]
+fn the_request_box_calls_post_list_and_delete() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (host, store) = Host::on(&server.url);
+    let name = "ria requests";
+    let p = person(&mut apps, &store, name);
+    let (did, scid) = (p["did"].as_str().unwrap(), p["scid"].as_str().unwrap());
+    let path = format!("/v1/requests/{scid}");
+
+    let post = PostedRequest {
+        body: DeviceRequestBody::ConfirmRevoke {
+            key_ids: vec!["d1".into()],
+            rotate: false,
+        },
+        expires: now_s() + 3600,
+    };
+    let body = serde_json::to_value(&post).unwrap();
+    let req = apps.signed(&server, name, "d1", Some("d1"), "POST", &path, Some(&body));
+    let posted = block_on(store.post_request(did, &post, &req)).unwrap();
+    assert_body_is(&host, &post);
+    // The master key posts none.
+    let req = apps.signed(&server, name, "master", None, "POST", &path, Some(&body));
+    assert_eq!(
+        refusal(block_on(store.post_request(did, &post, &req))),
+        IdentityErrorCode::Forbidden {
+            reason: ForbiddenReason::Signer
+        }
+    );
+
+    let req = apps.signed(&server, name, "master", None, "GET", &path, None);
+    let list = block_on(store.list_requests(did, 0, &req)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, posted.id);
+    assert_eq!(list[0].body, post.body);
+    assert_eq!(list[0].by, "d1");
+    assert_eq!(
+        list[0].signed.req.body_hash,
+        ad4m_hash_chain::hash_bytes(ad4m_hash_chain::canonical_json(&body).unwrap().as_bytes())
+    );
+    assert!(host.last().url.ends_with("?since=0"));
+
+    let one = format!("{path}/{}", posted.id);
+    let req = apps.signed(&server, name, "master", None, "DELETE", &one, None);
+    block_on(store.delete_request(did, &posted.id, &req)).unwrap();
+    let req = apps.signed(&server, name, "master", None, "DELETE", &one, None);
+    assert_eq!(
+        refusal(block_on(store.delete_request(did, &posted.id, &req))),
+        IdentityErrorCode::NotFound
     );
 }
 
@@ -1734,9 +2168,7 @@ fn a_record_verifies_only_on_a_log_that_ends_at_a_head_a_configured_store_key_si
     let mut apps = Apps::start();
     let (host, store) = Host::of(&server);
     let (did, scid, record) = scid_person_with_record(&mut apps, &server, &store, "una heads");
-    let kept = block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .unwrap();
+    let kept = block_on(agents::get(&store, &did)).unwrap().unwrap();
     assert_carries_its_record(&kept, &record);
     // A third event, so a log cut after #1 still holds the record's anchor.
     let revoke = apps.run("revoke", json!({ "name": "una heads", "ids": ["d2"] }));
@@ -1745,20 +2177,14 @@ fn a_record_verifies_only_on_a_log_that_ends_at_a_head_a_configured_store_key_si
     assert_eq!(record.anchor, Some(1));
     let page = block_on(store.log(&did, 0)).unwrap().unwrap();
     assert_eq!(page.events.len(), 3);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_some());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_some());
 
     // No configured store key: no head is trusted, so no did:scid record verifies.
     let trusted = host.keys.replace(Vec::new());
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
     // Another key only: the store's head does not count.
     *host.keys.borrow_mut() = vec!["z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()];
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
     *host.keys.borrow_mut() = trusted;
 
     // A host on the path serves the log; the record comes from the real store.
@@ -1775,9 +2201,7 @@ fn a_record_verifies_only_on_a_log_that_ends_at_a_head_a_configured_store_key_si
     };
     // The genuine page, served by the stand-in: kept.
     serve_log(serde_json::to_value(&page).unwrap());
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_some());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_some());
     // The log cut short under the genuine head (#0 and #1, then an empty page): the events
     // replay and hold the record's anchor, but the replayed head is not the signed one.
     let mut short = serde_json::to_value(&page).unwrap();
@@ -1797,9 +2221,7 @@ fn a_record_verifies_only_on_a_log_that_ends_at_a_head_a_configured_store_key_si
             },
         );
     }
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
     let short_reads = host
         .calls
         .borrow()
@@ -1812,9 +2234,7 @@ fn a_record_verifies_only_on_a_log_that_ends_at_a_head_a_configured_store_key_si
     short_head["head"]["seq"] = json!(1);
     short_head["head"]["hash"] = json!(ad4m_hash_chain::entry_hash_json(&page.events[1]).unwrap());
     serve_log(short_head);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
     // The genuine head of another log: refused, though the signature holds.
     let other = person(&mut apps, &store, "vic heads");
     let other_page = block_on(store.log(other["did"].as_str().unwrap(), 0))
@@ -1823,9 +2243,7 @@ fn a_record_verifies_only_on_a_log_that_ends_at_a_head_a_configured_store_key_si
     let mut foreign = serde_json::to_value(&page).unwrap();
     foreign["head"] = serde_json::to_value(&other_page.head).unwrap();
     serve_log(foreign);
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
 }
 
 #[test]
@@ -1855,15 +2273,11 @@ fn a_log_page_whose_event_names_a_member_twice_gives_no_log() {
     // The genuine page, served by the stand-in: a log, and the record verifies.
     serve_log(&text);
     assert!(block_on(agents::read_log(&store, &did)).unwrap().is_some());
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_some());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_some());
     // The same page with the doubled member: no log, so no record.
     serve_log(&doubled);
     assert!(block_on(agents::read_log(&store, &did)).unwrap().is_none());
-    assert!(block_on(agents::get(&store, &did, now_s()))
-        .unwrap()
-        .is_none());
+    assert!(block_on(agents::get(&store, &did)).unwrap().is_none());
 }
 
 #[test]
@@ -1893,10 +2307,7 @@ fn a_log_read_is_bounded_whatever_head_the_store_names() {
             body: endless.to_string(),
         },
     );
-    assert_eq!(
-        refusal(block_on(agents::get(&store, &did, now_s()))),
-        too_large
-    );
+    assert_eq!(refusal(block_on(agents::get(&store, &did))), too_large);
     let pages = host
         .calls
         .borrow()

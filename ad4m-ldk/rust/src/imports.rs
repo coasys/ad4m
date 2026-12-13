@@ -56,9 +56,10 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
 
     // ----- Runtime utilities (spec §7.7) -----
-    // Canonical AD4M content-address hash: SHA-256 -> CIDv1 -> base58btc,
-    // prefixed with "Qm". The deterministic address function used by
-    // every content-addressed Language.
+    // Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1
+    // (raw codec), base32-lower multibase — a "bafk…" string. The
+    // deterministic address function used by every content-addressed
+    // Language. (Legacy "Qmz…" addresses were `ad4m-legacy-hash-v0`.)
     #[wasm_bindgen(js_name = "hash", catch)]
     pub fn hash(data: &str) -> Result<String, JsValue>;
 
