@@ -885,3 +885,16 @@ super::index_path::CANCEL_SCAN.with(|c| c.set(true));
 let err=index_page(&EvalStop::none(),&world.indexed,&world.shape,&query(json!({"limit":512})),&newest_first(0,512)).expect_err("cancel during scan");
 assert!(err.to_string().contains("query cancelled"));
 }
+
+#[tokio::test]
+async fn leap_second_uses_sparql_order(){
+let world=World::empty();
+let s=TestSigner::generate();
+let mut leap=flag_link(&s,"si://leap",1483228800900);
+leap.timestamp="2016-12-31T23:59:60.900Z".into();
+assert!(leap.compute_proof_valid());
+world.add(&leap);
+world.add(&flag_link(&s,"si://next",1483228800100));
+world.index();
+assert!(!world.compare(&query(json!({"limit":2})),"leap second").await);
+}

@@ -285,7 +285,7 @@ pub fn parse_timestamp(ts: &str) -> (u64, bool) {
         return (0, false);
     }
     let ms = ms as u64;
-    let canonical = ms <= MAX_T_MS && utc.to_rfc3339_opts(SecondsFormat::Millis, true) == ts;
+    let canonical = utc.timestamp_subsec_nanos() < 1_000_000_000 && ms <= MAX_T_MS && utc.to_rfc3339_opts(SecondsFormat::Millis, true) == ts;
     (ms.min(MAX_T_MS), canonical)
 }
 
