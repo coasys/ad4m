@@ -4427,7 +4427,10 @@ impl PerspectiveInstance {
         );
         // Only the links the write changed count: a link added again, or removed when the
         // store did not hold it, does not.
-        let (added, removed) = self.sparql_store.apply_diff(&removals, &additions, own)?;
+        let (added, removed) = self
+            .sparql_store
+            .apply_diff(&removals, &additions, own)?
+            .counts;
         if touches {
             self.clear_shape_cache();
         }

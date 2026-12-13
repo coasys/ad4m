@@ -178,7 +178,8 @@ fn an_entry_goes_only_when_no_support_remains() {
     assert_eq!(count(&store, &under), 1);
     let deltas = store
         .apply_diff(&[flag_link(&alice, "si://m/1", T0)], &[], true)
-        .unwrap();
+        .unwrap()
+        .deltas;
     assert_eq!(
         deltas
             .iter()
