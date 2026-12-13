@@ -5,7 +5,7 @@ import { Ad4mClient, LanguageMetaInput, Perspective } from "@coasys/ad4m";
 import { startExecutor, baseUrl, gracefulShutdown } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import path from "node:path";
-import { languageAddress, SHARED_LANGUAGES_DIR } from "../utils/sharedStores";
+import { languageAddress } from "../utils/sharedStores";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,14 +24,16 @@ describe("Mount integration", () => {
     const seed = path.join(directory, "seed.json");
     const neighbourhoodBundle = readFileSync(path.resolve(__dirname,
       "../../../bootstrap-languages/local/neighbourhood-language.js"), "utf8");
-    // The executor installs the seed's neighbourhood language at startup, and gets its source from the
-    // language-language store. A bootstrap language keeps its legacy address, which `publish` does not
-    // produce, so put the bundle in the shared store under that address first.
-    mkdirSync(SHARED_LANGUAGES_DIR, { recursive: true });
-    writeFileSync(path.join(SHARED_LANGUAGES_DIR, `bundle-${languageAddress(neighbourhoodBundle)}.js`), neighbourhoodBundle);
+    // The seed names this bundle by its legacy address. `publish` assigns a
+    // different address, and with the shared store off nothing else can serve
+    // the legacy one, so the bundle has to be on disk before startup.
+    // Shared stores stay off: this file publishes the same link-language
+    // bundle the suite already published, and a shared store would replace
+    // that meta (including possibleTemplateParams) for every later test.
+    const neighbourhoodLanguage = languageAddress(neighbourhoodBundle);
     writeFileSync(seed, JSON.stringify({
       trustedAgents: [], knownLinkLanguages: [], directMessageLanguage: "",
-      agentLanguage: "", perspectiveLanguage: "", neighbourhoodLanguage: languageAddress(neighbourhoodBundle),
+      agentLanguage: "", perspectiveLanguage: "", neighbourhoodLanguage,
       languageLanguageBundle: readFileSync(path.resolve(__dirname,
         "../../../bootstrap-languages/local/language-language.js"), "utf8"),
     }));
@@ -39,7 +41,12 @@ describe("Mount integration", () => {
     registerPorts(ports);
     executor = await startExecutor(path.join(directory, "agent"), seed,
       ports[0], ports[1], ports[2], false, credential, undefined, undefined, undefined,
-      false, undefined, false, false);
+      false, undefined, false, false, false, {}, [], undefined, undefined,
+      (dataPath) => {
+        const dir = path.join(dataPath, "ad4m", "languages", neighbourhoodLanguage);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(path.join(dir, "bundle.js"), neighbourhoodBundle);
+      });
     ad4m = new Ad4mClient(baseUrl(ports[0]), credential);
     await ad4m.agent.generate("mount-test");
     const neighbourhood = await ad4m.languages.publish(path.resolve(__dirname,
