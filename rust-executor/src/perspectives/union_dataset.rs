@@ -5,62 +5,69 @@
 //! stores.
 
 use oxigraph::model::{
-    GraphName, GraphNameRef, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad, Term,
+    GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad, Term,
 };
 use oxigraph::store::{StorageError, Store};
 use spareval::{InternalQuad, QueryableDataset};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 /// The default graphs and named graphs of several stores, without named-graph
 /// overlay semantics. Only one owner's overlay store belongs in a view.
+const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+
 #[derive(Clone)]
 pub(crate) struct UnionDataset {
     stores: Vec<Arc<Store>>,
     /// Base reifiers superseded by the same signed link in the overlay. Their
     /// whole annotation sets disappear, so every SPARQL read sees one copy:
     /// the owner's overlay copy, with its status and verdict.
-    superseded_base_reifiers: Arc<HashSet<oxigraph::model::NamedNode>>,
+    ///
+    /// Resolved lazily, per candidate base reifier a pattern meets, by one
+    /// point lookup in the overlay. Building the dataset scans nothing, so a
+    /// point query never enumerates the overlay, and all work happens inside
+    /// the evaluator, which observes the eval's stop.
+    shadows: Arc<Mutex<HashMap<NamedNode, bool>>>,
 }
 
 impl UnionDataset {
     pub(crate) fn new(stores: Vec<Arc<Store>>) -> Result<Self, StorageError> {
-        fn reifiers(store: &Store) -> Result<HashSet<oxigraph::model::NamedNode>, StorageError> {
-            store
-                .quads_for_pattern(
-                    None,
-                    Some(oxigraph::model::NamedNodeRef::new_unchecked(
-                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies",
-                    )),
-                    None,
-                    Some(GraphNameRef::DefaultGraph),
-                )
-                .map(|quad| {
-                    quad.map(|quad| match quad.subject {
-                        NamedOrBlankNode::NamedNode(reifier) => Some(reifier),
-                        NamedOrBlankNode::BlankNode(_) => None,
-                    })
-                })
-                .filter_map(|reifier| reifier.transpose())
-                .collect()
-        }
-
-        let mut superseded_base_reifiers = HashSet::new();
-        if let [_, overlay] = &stores[..] {
-            superseded_base_reifiers = reifiers(overlay)?
-                .into_iter()
-                .filter_map(|r| {
-                    r.as_str().strip_prefix("link-overlay:").map(|digest| {
-                        oxigraph::model::NamedNode::new_unchecked(format!("link:{digest}"))
-                    })
-                })
-                .collect();
-        }
         Ok(Self {
             stores,
-            superseded_base_reifiers: Arc::new(superseded_base_reifiers),
+            shadows: Arc::new(Mutex::new(HashMap::new())),
         })
     }
+}
+
+/// Whether base reifier `reifier` is superseded by the overlay copy of the
+/// same link (`link:<digest>` → `link-overlay:<digest>`). Memoised per dataset.
+fn superseded(
+    overlay: &Store,
+    shadows: &Mutex<HashMap<NamedNode, bool>>,
+    reifier: &NamedNode,
+) -> Result<bool, StorageError> {
+    let Some(digest) = reifier.as_str().strip_prefix("link:") else {
+        return Ok(false);
+    };
+    if let Some(known) = shadows.lock().unwrap_or_else(|e| e.into_inner()).get(reifier) {
+        return Ok(*known);
+    }
+    let shadow = NamedNode::new_unchecked(format!("link-overlay:{digest}"));
+    let found = overlay
+        .quads_for_pattern(
+            Some(shadow.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        )
+        .next()
+        .transpose()?
+        .is_some();
+    shadows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(reifier.clone(), found);
+    Ok(found)
 }
 
 fn internal_quad(quad: Quad) -> InternalQuad<Term> {
@@ -126,22 +133,33 @@ impl<'a> QueryableDataset<'a> for UnionDataset {
             .iter()
             .map(|store| store.quads_for_pattern(subject, predicate, object, graph))
             .collect();
-        let superseded = self.superseded_base_reifiers.clone();
-        let quads = scans.into_iter().flatten().filter(move |result| {
-            let named_graph_matches = !named_graphs_only
-                || result
-                    .as_ref()
-                    .map_or(true, |quad| !quad.graph_name.is_default_graph());
-            let superseded_base_copy = result.as_ref().is_ok_and(|quad| {
-                let NamedOrBlankNode::NamedNode(subject) = &quad.subject else {
-                    return false;
-                };
-                superseded.contains(subject)
-                    && (quad.predicate.as_str()
-                        == "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"
-                        || quad.predicate.as_str().starts_with("ad4m://ontology/"))
-            });
-            named_graph_matches && !superseded_base_copy
+        let overlay = match &self.stores[..] {
+            [_, overlay] => Some(overlay.clone()),
+            _ => None,
+        };
+        let shadows = self.shadows.clone();
+        let quads = scans.into_iter().flatten().filter_map(move |result| {
+            let quad = match result {
+                Ok(quad) => quad,
+                Err(error) => return Some(Err(error)),
+            };
+            if named_graphs_only && quad.graph_name.is_default_graph() {
+                return None;
+            }
+            let candidate = match (&overlay, &quad.subject) {
+                (Some(overlay), NamedOrBlankNode::NamedNode(subject))
+                    if quad.predicate.as_str() == RDF_REIFIES
+                        || quad.predicate.as_str().starts_with("ad4m://ontology/") =>
+                {
+                    Some((overlay, subject))
+                }
+                _ => None,
+            };
+            match candidate.map(|(overlay, subject)| superseded(overlay, &shadows, subject)) {
+                Some(Ok(true)) => None,
+                Some(Err(error)) => Some(Err(error)),
+                _ => Some(Ok(quad)),
+            }
         });
         let mut seen = HashSet::new();
         Box::new(quads.filter_map(move |result| match result {
@@ -259,5 +277,46 @@ mod tests {
             .internal_quads_for_pattern(None, None, None, Some(None))
             .count();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn overlay_copy_supersedes_base_reifier_lazily() {
+        let base = store();
+        let overlay = store();
+        let reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+        let status = "ad4m://ontology/status";
+        let text = |v: &str| Term::Literal(Literal::new_simple_literal(v));
+        link(&base, "link:abc", reifies, text("t"));
+        link(&base, "link:abc", status, text("base"));
+        link(&base, "link:other", status, text("kept"));
+        link(&overlay, "link-overlay:abc", reifies, text("t"));
+        link(&overlay, "link-overlay:abc", status, text("overlay"));
+        let dataset = UnionDataset::new(vec![base, overlay]).unwrap();
+        // Building the dataset resolves nothing.
+        assert!(dataset.shadows.lock().unwrap().is_empty());
+
+        let status_term = Term::NamedNode(NamedNode::new_unchecked(status));
+        let mut values: Vec<String> = dataset
+            .internal_quads_for_pattern(None, Some(&status_term), None, Some(None))
+            .map(|quad| match quad.unwrap().object {
+                Term::Literal(l) => l.value().to_string(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, vec!["kept", "overlay"]);
+
+        // A point lookup resolves only the reifier it meets.
+        let point = UnionDataset::new(dataset.stores.clone()).unwrap();
+        let other = Term::NamedNode(NamedNode::new_unchecked("link:other"));
+        assert_eq!(
+            point
+                .internal_quads_for_pattern(Some(&other), Some(&status_term), None, Some(None))
+                .count(),
+            1
+        );
+        let shadows = point.shadows.lock().unwrap();
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(shadows.get(&NamedNode::new_unchecked("link:other")), Some(&false));
     }
 }
