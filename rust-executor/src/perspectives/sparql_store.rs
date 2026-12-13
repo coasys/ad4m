@@ -2540,17 +2540,30 @@ impl SparqlStore {
                     std::fs::write(version, "1")?;
                 }
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
-                Store::open_with_options(
-                    &store_path,
-                    StoreOptions::default().with_max_open_files(SPARQL_STORE_MAX_OPEN_FILES),
-                )
-                .map_err(|e| {
-                    anyhow!(
-                        "Failed to open persistent SPARQL store at {:?}: {}",
-                        store_path,
-                        e
-                    )
-                })?
+                // A just-finished task may still be dropping its last store clone.
+                let mut delay = 1;
+                loop {
+                    match Store::open_with_options(
+                        &store_path,
+                        StoreOptions::default().with_max_open_files(SPARQL_STORE_MAX_OPEN_FILES),
+                    ) {
+                        Ok(store) => break store,
+                        Err(e)
+                            if delay <= 512
+                                && e.to_string().contains("lock hold by current process") =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                            delay *= 2;
+                        }
+                        Err(e) => {
+                            return Err(anyhow!(
+                                "Failed to open persistent SPARQL store at {:?}: {}",
+                                store_path,
+                                e
+                            ))
+                        }
+                    }
+                }
             }
             #[cfg(target_arch = "wasm32")]
             Some(path) => {
