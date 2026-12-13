@@ -542,13 +542,30 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
         .set_token("https://remote.example", APP_NAME, "remote-session")
         .unwrap();
     let data = executor._root.path().join("data");
-    std::fs::write(data.join("executor-port"), executor.port.to_string()).unwrap();
+    let recorded = std::fs::read_to_string(data.join("executor-port")).unwrap_or_else(|e| {
+        panic!(
+            "the executor did not record its bound port: {e}\n{}",
+            tail(&executor.output())
+        )
+    });
+    assert_eq!(
+        recorded.trim(),
+        executor.port.to_string(),
+        "executor-port {recorded:?} is not the bound port"
+    );
     executor.child.kill().unwrap();
     executor.child.wait().unwrap();
     let session = executor._root.path().join("hosting-session.json");
+    // The reset child must not inherit this process's home: cleanup deletes
+    // `~/.ad4m-cli/cap_token` there.
+    let home = tempfile::tempdir().unwrap();
+    let cli_dir = home.path().join(".ad4m-cli");
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    std::fs::write(cli_dir.join("cap_token"), "legacy").unwrap();
     let reset = Command::new(EXECUTOR)
         .args(["init", "--reset", "--data-path"])
         .arg(&data)
+        .env("HOME", home.path())
         .env("AD4M_TOKEN_DIR", token_dir.path())
         .env("AD4M_HOSTING_SESSION", session)
         .output()
@@ -565,6 +582,10 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
             .unwrap()
             .as_deref(),
         Some("remote-session")
+    );
+    assert!(
+        !cli_dir.join("cap_token").exists(),
+        "reset left the legacy capability token"
     );
 }
 
