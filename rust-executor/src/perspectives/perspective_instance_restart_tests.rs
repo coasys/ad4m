@@ -1,6 +1,5 @@
 //! A perspective after an executor restart: its store is on disk, and
-//! `initialize_from_db` opens it. The first life of each perspective runs no
-//! background tasks, so dropping it closes the store.
+//! `initialize_from_db` opens it. Scope builds can briefly retain the first store.
 //!
 //! The type index is read without a model query: a test-build one would give a
 //! store with no type rules its own and hide a missing install.
@@ -193,5 +192,105 @@ async fn a_forged_verdict_admits_nothing_and_the_startup_sweep_removes_it() {
         "the sweep removed the forged one"
     );
     assert_eq!(tasks_among(&p, &bases), bases[..1]);
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+#[tokio::test]
+async fn failed_shape_refresh_reads_new_membership() {
+    let persisted = Persisted::new();
+    let mut p = persisted.with_tasks(&["ad4m://old"]).await;
+    for (pred, obj) in [
+        ("ns://type", "ns://replacement"),
+        ("ns://title", "literal:string:t"),
+    ] {
+        p.sparql_store
+            .add_link(&signed("ad4m://new", pred, obj))
+            .unwrap();
+    }
+    super::FAIL_REFRESH.with(|v| v.set(true));
+    let result = p
+        .register_shape_json(
+            &TASK_SDNA.replace("ns://task", "ns://replacement"),
+            &AgentContext::main_agent(),
+        )
+        .await;
+    super::FAIL_REFRESH.with(|v| v.set(false));
+    result.unwrap();
+    assert!(p.sparql_store.types_dirty());
+    let rows: serde_json::Value =
+        serde_json::from_str(&p.model_query("ns://Task", "{}").await.unwrap()).unwrap();
+    assert_eq!(rows["instances"].as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows["instances"][0]["id"], "ad4m://new");
+    crate::perspectives::remove_perspective(&p.uuid).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_and_full_shape_terms_give_identical_reads() {
+    use crate::perspectives::shacl_parser::SHACLShape;
+    let short=json!({"target_class":"ns://Doc","properties":[
+        {"path":"rdf:type","name":"kind","has_value":"ns://Doc","min_count":1,"max_count":1},
+        {"path":"ns://title","name":"title","datatype":"xsd:string","max_count":1},
+        {"path":"ns://copy","name":"copy","datatype":"xsd:string","max_count":1,"getter":"SELECT ?target WHERE { <Base> <ns://title> ?target . }"}
+    ]}).to_string();
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let full = short
+        .replace("rdf:type", rdf)
+        .replace("xsd:string", "http://www.w3.org/2001/XMLSchema#string");
+    assert_eq!(
+        serde_json::from_str::<SHACLShape>(&short).unwrap(),
+        serde_json::from_str::<SHACLShape>(&full).unwrap()
+    );
+    let mut results = vec![];
+    for shape in [short, full] {
+        let persisted = Persisted::new();
+        // Prefix expansion needs no disk store; avoid native teardown at process exit.
+        *APP_DATA_PATH.write().unwrap() = None;
+        let mut p = PerspectiveInstance::new(persisted.handle.clone(), None);
+        p.register_shape_json(&shape, &AgentContext::main_agent())
+            .await
+            .unwrap();
+        for (pred, target) in [(rdf, "ns://Doc"), ("ns://title", "literal:string:hello")] {
+            p.sparql_store
+                .add_link(&signed("ns://doc1", pred, target))
+                .unwrap();
+        }
+        let read: serde_json::Value =
+            serde_json::from_str(&p.model_query("ns://Doc", "{}").await.unwrap()).unwrap();
+        let row = &read["instances"][0];
+        assert_eq!(row["title"], "hello", "{read}");
+        assert_eq!(row["copy"], "hello", "{read}");
+        let mut class = crate::mcp::shacl::load_class(&p, "ns://Doc").await.unwrap();
+        class.properties.sort_by_key(|p| p.name.clone());
+        class.all_predicates.sort();
+        results.push((row["title"].clone(), row["copy"].clone(), class));
+        crate::perspectives::remove_perspective(&p.uuid).await;
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hardwired_string_datatypes_are_stored_as_full_iris() {
+    let persisted = Persisted::new();
+    let mut p = PerspectiveInstance::new(persisted.handle.clone(), None);
+    for shape in [
+        include_str!("hardwired_sdna/auto_processor.json"),
+        include_str!("hardwired_sdna/flow_transition_proposal.json"),
+        include_str!("hardwired_sdna/interpretation_run.json"),
+    ] {
+        p.register_shape_json(shape, &AgentContext::main_agent())
+            .await
+            .unwrap();
+    }
+    let links = p.sparql_store.get_all_links(&EvalStop::none()).unwrap();
+    assert_eq!(
+        links
+            .iter()
+            .filter(
+                |l| l.data.predicate.as_deref() == Some("http://www.w3.org/ns/shacl#datatype")
+                    && l.data.target == "http://www.w3.org/2001/XMLSchema#string"
+            )
+            .count(),
+        7
+    );
     crate::perspectives::remove_perspective(&p.uuid).await;
 }

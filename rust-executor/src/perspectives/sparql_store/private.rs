@@ -233,20 +233,15 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                         .writer
                         .lock()
                         .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-                    let mut loader = store.store.start_transaction()?;
+                    let mut loader = store.store.bulk_loader();
                     for step in taken {
                         match step {
                             LoadStep::Quads(quads) => {
-                                for quad in quads {
-                                    loader.insert(&quad);
-                                }
+                                loader.load_quads(quads)?;
                             }
                             LoadStep::Commit => {
-                                super::type_index::rebuild(
-                                    &mut loader,
-                                    store.peer_store(),
-                                    &store.type_rules(),
-                                )?;
+                                store.invalidate_types();
+                                store.rebuild_after_import.store(true, std::sync::atomic::Ordering::Relaxed);
                                 return Ok(loader.commit()?);
                             }
                         }

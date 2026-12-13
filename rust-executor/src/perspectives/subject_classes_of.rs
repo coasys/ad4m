@@ -430,7 +430,7 @@ fn structural_classes(
         pairs
             .entry(s.clone())
             .or_default()
-            .insert((p.clone(), o.clone()));
+            .insert((p.clone(), super::sparql_store::canonical_target(o)));
         present.entry(s.clone()).or_default().insert(p.clone());
     }
 

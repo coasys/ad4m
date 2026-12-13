@@ -1767,6 +1767,8 @@ pub struct SparqlStore {
     /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
     /// subjects it touches with them. Empty until the perspective gives its shapes.
     type_epoch: Arc<std::sync::Mutex<(u64, bool)>>,
+    /// Bulk loads bypass incremental maintenance. Only a committed rebuild resets this.
+    rebuild_after_import: Arc<std::sync::atomic::AtomicBool>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// The private stores of the agents that wrote `Local` links here ([`private`]). Empty in a
     /// private store.
@@ -2601,7 +2603,7 @@ fn consume_segment(
     stats: &mut LinkImportStats,
     candidates: &mut Candidates,
     private: &mut private::PrivateLoads<'_, '_>,
-    loader: &mut Transaction<'_>,
+    loader: &mut oxigraph::store::BulkLoader<'_>,
 ) -> Result<(), Error> {
     let mut quads: Vec<Result<Quad, Error>> = Vec::new();
     let mut owned: HashMap<String, Vec<Quad>> = HashMap::new();
@@ -2680,9 +2682,7 @@ fn consume_segment(
             }
         }
     }
-    for quad in quads {
-        loader.insert(&quad?);
-    }
+    loader.load_ok_quads::<Error, Error>(quads)?;
     for (owner, quads) in owned {
         private.load(owner, quads)?;
     }
@@ -2729,25 +2729,43 @@ impl SparqlStore {
                         e
                     )
                 })?;
-                if existing {
+                if existing
+                    && std::fs::read_dir(&store_path)?
+                        .next()
+                        .transpose()?
+                        .is_some()
+                {
                     if std::fs::read_to_string(&version).ok().as_deref() != Some("2") {
-                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; use a new data directory",store_path));
+                        return Err(anyhow!("Missing or incompatible SPARQL store format at {:?}; export with the old executor and import into a new directory",store_path));
                     }
                 } else {
                     std::fs::write(version, "2")?;
                 }
                 log::info!("Opening persistent SPARQL store at {:?}", store_path);
-                Store::open_with_options(
-                    &store_path,
-                    StoreOptions::default().with_max_open_files(SPARQL_STORE_MAX_OPEN_FILES),
-                )
-                .map_err(|e| {
-                    anyhow!(
-                        "Failed to open persistent SPARQL store at {:?}: {}",
-                        store_path,
-                        e
-                    )
-                })?
+                // A just-finished task may still be dropping its last store clone.
+                let mut delay = 1;
+                loop {
+                    match Store::open_with_options(
+                        &store_path,
+                        StoreOptions::default().with_max_open_files(SPARQL_STORE_MAX_OPEN_FILES),
+                    ) {
+                        Ok(store) => break store,
+                        Err(e)
+                            if delay <= 512
+                                && e.to_string().contains("lock hold by current process") =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                            delay *= 2;
+                        }
+                        Err(e) => {
+                            return Err(anyhow!(
+                                "Failed to open persistent SPARQL store at {:?}: {}",
+                                store_path,
+                                e
+                            ))
+                        }
+                    }
+                }
             }
             #[cfg(target_arch = "wasm32")]
             Some(path) => {
@@ -2764,6 +2782,7 @@ impl SparqlStore {
             writer: Arc::new(Mutex::new(())),
             scope_index,
             type_epoch: Default::default(),
+            rebuild_after_import: Default::default(),
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             private: Arc::new(private::PrivateStores::new(
                 private_dir.as_deref().filter(|_| peer.is_none()),
@@ -2811,6 +2830,17 @@ impl SparqlStore {
         #[cfg(test)]
         if FAIL_INDEX_COMMIT.with(|f| f.replace(false)) {
             return Err(anyhow!("injected index commit failure"));
+        }
+        if diff.triples.iter().any(|(_, p, o)| {
+            super::perspective_instance::shape_fact(
+                p.as_str(),
+                match o {
+                    Term::NamedNode(n) => n.as_str(),
+                    _ => "",
+                },
+            )
+        }) {
+            self.invalidate_types();
         }
         tx.commit()?;
         if deltas
@@ -3078,9 +3108,16 @@ impl SparqlStore {
         rules: Result<TypeRules, Error>,
     ) -> Result<(), Error> {
         let rules = rules?;
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        if self.type_epoch.lock().unwrap().0 != generation {
+            return Ok(());
+        }
+        self.install_rules_locked(rules)?;
         let mut state = self.type_epoch.lock().unwrap();
         if state.0 == generation {
-            self.set_type_rules(rules)?;
             state.1 = false;
         }
         Ok(())
@@ -3101,8 +3138,16 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        self.install_rules_locked(rules)
+    }
+
+    fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
         let mut tx = self.store.start_transaction()?;
-        if *self.type_rules() == rules {
+        if !self
+            .rebuild_after_import
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && *self.type_rules() == rules
+        {
             return Ok(0);
         }
         let held = type_index::rebuild(&mut tx, self.peer_store(), &rules)?;
@@ -3110,6 +3155,8 @@ impl SparqlStore {
         for private in self.private.all() {
             private.set_type_rules(rules.clone())?;
         }
+        self.rebuild_after_import
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
         self.note_write(WriteDelta::Other);
         Ok(held)
@@ -5106,8 +5153,13 @@ impl SparqlStore {
         // The classes still building build again, over the links the file added: the
         // ones that were building when it came, and the ones whose entries the import
         // could not write. A class that was ready is ready again already.
-        for rule in self.scope_index.unfinished(&self.store)? {
-            self.spawn_scope_build(rule);
+        match self.scope_index.unfinished(&self.store) {
+            Ok(rules) => {
+                for rule in rules {
+                    self.spawn_scope_build(rule);
+                }
+            }
+            Err(e) => log::error!("Scope index: cannot resume builds after import: {e}"),
         }
         let stats = loaded?;
         if stats.imported > 0 {
@@ -5198,7 +5250,7 @@ impl SparqlStore {
             let mut stats = LinkImportStats::default();
             let mut candidates = Candidates::new();
             let mut private = private::PrivateLoads::new(scope, self);
-            let mut loader = self.store.start_transaction()?;
+            let mut loader = self.store.bulk_loader();
             let mut load_result: Result<(), Error> = Ok(());
             // `seen` dedups reifiers by their 64-bit `reifier_with_key`
             // keys: a collision would refuse two different reifiers — a
@@ -5272,7 +5324,15 @@ impl SparqlStore {
             if consumed != sent {
                 return Err(anyhow!("Perspective import: a worker dropped a segment"));
             }
-            type_index::rebuild(&mut loader, self.peer_store(), &self.type_rules())?;
+            // The commit ingests the staged SSTs into the manifest —
+            // durable without a memtable flush.
+            // The writer lock excludes publication. Invalidate before links become visible;
+            // even a failed refresh must not let a later equal-rules retry skip the rebuild.
+            if stats.imported > 0 {
+                self.invalidate_types();
+                self.rebuild_after_import
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             loader.commit()?;
             private.commit()?;
             Ok((stats, candidates))
@@ -10348,6 +10408,56 @@ mod tests {
         assert_eq!(imported, expected);
     }
 
+    #[test]
+    fn import_refreshes_members_and_current_values_with_unchanged_rules() {
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let svc = new_service();
+        let rules = TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: "t://Post".into(),
+                flags: vec![],
+                required: vec!["t://text".into()],
+                single: vec![current::SingleProperty {
+                    predicate: "t://text".into(),
+                    local: false,
+                }],
+            }],
+            ..Default::default()
+        };
+        svc.set_type_rules(rules.clone()).unwrap();
+        let signed = |s, t| make_link(&signer, s, "t://text", t);
+        svc.add_link(&signed("t://a", "t://old")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let file = export_file(vec![
+            (signed("t://a", "t://later"), LinkStatus::Shared).into(),
+            (signed("t://b", "t://first"), LinkStatus::Shared).into(),
+        ]);
+        svc.import_links_file(file.path(), &ImportSigners::default())
+            .unwrap();
+        assert!(svc.types_dirty());
+        // The perspective republishes its shapes immediately after the load.
+        svc.publish_types(svc.invalidate_types(), Ok(rules))
+            .unwrap();
+        assert!(!svc.types_dirty());
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://b"),
+            vec!["t://Post"]
+        );
+        let values = svc
+            .query(
+                &EvalStop::none(),
+                "SELECT ?value WHERE { GRAPH <ad4m://derived/current> { ?s <t://text> ?value } }",
+            )
+            .unwrap();
+        assert!(
+            values.contains("t://later")
+                && values.contains("t://first")
+                && !values.contains("t://old"),
+            "{values}"
+        );
+    }
+
     /// The verdict is computed from the signature, never trusted from the
     /// file: a link claiming `valid: true` while carrying a signature that
     /// does not verify stores `false`.
@@ -11073,6 +11183,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sparql_store");
         std::fs::create_dir(&path).unwrap();
+        drop(SparqlStore::new(dir.path().to_str()).unwrap());
+        drop(SparqlStore::new(dir.path().to_str()).unwrap());
+        std::fs::remove_file(path.join("AD4M_FORMAT")).unwrap();
+        let old = Store::open(&path).unwrap();
+        old.update("INSERT DATA { <urn:s> <rdf:type> <urn:t> }")
+            .unwrap();
+        drop(old);
         for version in [None, Some("0"), Some("1")] {
             if let Some(v) = version {
                 std::fs::write(path.join("AD4M_FORMAT"), v).unwrap();
@@ -11081,7 +11198,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("new data directory"));
+                .contains("export with the old executor and import into a new directory"));
         }
     }
     #[test]
@@ -11098,24 +11215,10 @@ mod tests {
         std::fs::write(file.path(), serde_json::to_string(&snapshot).unwrap()).unwrap();
 
         let svc = new_service();
-        svc.set_type_rules(TypeRules {
-            classes: vec![type_index::ClassRule {
-                class: "ad4m://Doc".into(),
-                flags: vec![],
-                required: vec!["ad4m://p".into()],
-                single: vec![],
-            }],
-            ..Default::default()
-        })
-        .unwrap();
         let stats = svc
-            .import_links_file(file.path(), &ImportSigners::unlisted(signer.multikey()))
+            .import_links_file(file.path(), &ImportSigners::default())
             .unwrap();
         assert_eq!((stats.imported, stats.skipped), (1, 0));
-        assert_eq!(
-            type_index::types_of(&svc, type_index::ALL_GRAPH, "ad4m://s"),
-            vec!["ad4m://Doc"]
-        );
         assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), 1);
     }
 
