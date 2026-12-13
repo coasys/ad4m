@@ -486,6 +486,7 @@ pub(crate) async fn update_perspective_with_revision_locked(
                     .as_ref()
                     .map(|nh| nh.data.link_language.clone())
             };
+            let previous = persisted.clone();
             let before = link_language(persisted);
             change(persisted);
             language_changed = link_language(persisted) != before;
@@ -509,7 +510,7 @@ pub(crate) async fn update_perspective_with_revision_locked(
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            instance.reconcile_overlay_owners(persisted);
+            instance.reconcile_overlay_owners(&previous,persisted);
             #[cfg(test)]
             let _ = AFTER_OVERLAY_RECONCILE.try_with(|hook| hook());
             Ok::<_, String>((persisted.clone(), barrier))

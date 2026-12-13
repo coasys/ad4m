@@ -351,7 +351,16 @@ impl OverlayStores {
         }
         let store = Arc::new(SparqlStore::new_overlay(
             path.as_deref().and_then(|p| p.to_str()),
-        )?);
+        ).map_err(|error| {
+            if let Some(path) = &path {
+                if let Err(cleanup) = std::fs::remove_dir_all(path) {
+                    if cleanup.kind() != std::io::ErrorKind::NotFound {
+                        return anyhow!("Overlay open failed: {error}; cleanup failed: {cleanup}");
+                    }
+                }
+            }
+            error
+        })?);
         if let Err(error) =
             crate::db_backend::db_backend().put_perspective_overlay(&PerspectiveOverlay {
                 perspective_uuid: perspective_uuid.to_string(),
@@ -811,11 +820,13 @@ impl PerspectiveInstance {
 
     /// Remove the overlay of an owner no longer in `handle`, on every handle
     /// update (including a future owner-leave path).
-    pub(crate) fn reconcile_overlay_owners(&self, handle: &PerspectiveHandle) {
+    pub(crate) fn reconcile_overlay_owners(&self, previous: &PerspectiveHandle, handle: &PerspectiveHandle) {
         // Caller holds persist_lock through atomic handle publication.
         let main_did = did_for_context(&AgentContext::main_agent()).ok();
         for owner in self.overlays.owners() {
-            if !owner_may_access_overlay(&owner, main_did.as_deref(), handle) {
+            // A rekey interrupted before handle publication leaves an inaccessible destination.
+            // Delete only on an actual revocation, never on an unrelated rename.
+            if owner_may_access_overlay(&owner, main_did.as_deref(), previous) && !owner_may_access_overlay(&owner, main_did.as_deref(), handle) {
                 if let Err(error) = self.overlays.remove(&self.uuid, &owner) {
                     log::warn!(
                         "Could not remove overlay of {owner} from {}: {error}",
