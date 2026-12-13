@@ -2983,6 +2983,10 @@ impl SparqlStore {
         additions: &[LinkExpression],
         own: bool,
     ) -> Result<(usize, usize), Error> {
+        self.apply_diff_reporting(removals, additions, own, |_| {})
+    }
+
+    pub(super) fn apply_diff_reporting(&self, removals:&[LinkExpression], additions:&[LinkExpression], own:bool, mut on_remove:impl FnMut(&LinkExpression)) -> Result<(usize,usize),Error> {
         self.refuse_union_write()?;
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
@@ -3004,7 +3008,7 @@ impl SparqlStore {
         };
         let mut removed = 0;
         for link in removals {
-            removed += usize::from(remove_link_quads(&mut tx, link, self.reifier_prefix)?);
+            if remove_link_quads(&mut tx, link, self.reifier_prefix)? { removed+=1; on_remove(link); }
         }
         let mut added = 0;
         for link in additions {

@@ -718,7 +718,7 @@ impl PerspectiveInstance {
         };
         let mut decorated_diff = DecoratedPerspectiveDiff {
             additions: diff.additions.iter().map(decorated).collect(),
-            removals: diff.removals.iter().map(decorated).collect(),
+            removals: Vec::new(),
         };
         let overlay = self.ensure_overlay(owner_did)?;
         let signers = crate::identity::prepare_link_signers(&diff.additions).await;
@@ -739,7 +739,7 @@ impl PerspectiveInstance {
                     .chain(diff.additions.iter())
                     .map(|link| &link.data),
             );
-            let (added, removed) = overlay.apply_diff(&diff.removals, &diff.additions, own)?;
+            let (added, removed) = overlay.apply_diff_reporting(&diff.removals, &diff.additions, own, |link| decorated_diff.removals.push(decorated(link)))?;
             if touches {
                 self.scoped_view(Some(owner_did)).clear_shape_cache();
             }
