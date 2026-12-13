@@ -194,7 +194,8 @@ fn an_entry_goes_only_when_no_support_remains() {
     assert_eq!(count(&store, &under), 1);
     let deltas = store
         .apply_diff(&[flag_link(&alice, "si://m/1", T0)], &[], true)
-        .unwrap();
+        .unwrap()
+        .deltas;
     assert_eq!(
         deltas
             .iter()
@@ -216,9 +217,13 @@ fn applying_a_diff_twice_changes_nothing_the_second_time() {
         flag_link(&s, "si://m/1", T0),
         channel_link(&s, CHANNEL, "si://m/1", T0 + 1),
     ];
-    assert_eq!(store.apply_diff(&[], &links, true).unwrap().len(), 2);
+    let first = store.apply_diff(&[], &links, true).unwrap();
+    assert_eq!(first.counts, (2, 0));
+    assert_eq!(first.deltas.len(), 2);
     let before = index_view(&store);
-    assert!(store.apply_diff(&[], &links, true).unwrap().is_empty());
+    let replay = store.apply_diff(&[], &links, true).unwrap();
+    assert_eq!(replay.counts, (0, 0));
+    assert!(replay.deltas.is_empty());
     assert_eq!(index_view(&store), before);
 }
 

@@ -128,12 +128,19 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
+// `interact` commands: shape actions that invoke a language interaction (design §3).
+mod interaction_commands;
 pub(crate) use abstract_classes::Staged;
 mod containment;
 // Class registration and the registry of shapes.
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
+pub(crate) use interaction_commands::{
+    complete_started_interaction_commands, defer_interaction_commands,
+    language_interaction_attempted, track_language_interaction_effects,
+    with_owned_language_interaction_batch,
+};
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
 #[cfg(test)]
@@ -162,6 +169,9 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+// `perspective.status`: the records the loops keep, and the status read.
+mod status;
+pub use status::PerspectiveStatus;
 // A link re-check's wait for the write in progress.
 mod write_barrier;
 
@@ -176,6 +186,10 @@ mod subscription_recheck_tests;
 #[cfg(test)]
 #[path = "perspective_instance_abstract_tests.rs"]
 mod abstract_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/interaction_commands_tests.rs"]
+mod interaction_commands_tests;
 
 #[cfg(test)]
 #[path = "perspective_instance_join_tests.rs"]
@@ -513,6 +527,8 @@ pub enum Action {
     SetSingleTarget,
     #[serde(rename = "collectionSetter")]
     CollectionSetter,
+    #[serde(rename = "interact")]
+    Interact,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -848,6 +864,13 @@ pub struct PerspectiveInstance {
     /// Resource counters of this perspective (`GET /metrics`). They go with the instance:
     /// a removed perspective leaves the output.
     pub metrics: Arc<crate::metrics::PerspectiveCounters>,
+    /// The last sync, commit and inbound diff (`perspective.status`). A std mutex: held
+    /// for a field write, never across an await.
+    status_records: Arc<std::sync::Mutex<status::StatusRecords>>,
+    /// The last size of the link language's storage directory (`perspective.status`). Its
+    /// lock lets one walk run at a time.
+    #[cfg(not(target_arch = "wasm32"))]
+    language_storage: Arc<tokio::sync::Mutex<Option<status::StorageSize>>>,
     /// Test-only fault injection for [`Self::add_link_expression`] (#981).
     /// Compiled out entirely in non-test builds — see [`Self::fail_next_add_link`].
     /// `0` means the *next* call returns an error instead of writing, then
@@ -869,7 +892,7 @@ pub struct PerspectiveInstance {
     #[cfg(test)]
     pub(crate) mutate_gap_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
     /// Test-only hook run once by a validated write after it read the committed links its
-    /// decision rests on (a create's existence links, a removal's remaining members) and before
+    /// decision rests on (existence links, remaining members or collection actions) and before
     /// it decides, so a test can land a competing write between the two.
     /// A write that decided from a second read would see it; one that decides from the read it
     /// recorded does not.
@@ -1019,6 +1042,9 @@ impl PerspectiveInstance {
             flow_pass_queue: Arc::new(std::sync::Mutex::new(Default::default())),
             flow_pass_lock: Arc::new(Mutex::new(())),
             metrics: Arc::new(Default::default()),
+            status_records: Arc::new(Default::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            language_storage: Arc::new(Default::default()),
             #[cfg(test)]
             fail_add_link_after: Arc::new(AtomicI64::new(-1)),
             #[cfg(test)]
@@ -1061,7 +1087,7 @@ impl PerspectiveInstance {
     /// its bare name (`find_class`: the least IRI of that name), loading it
     /// from the perspective's SHACL triples on cache miss. The cache keeps
     /// each key as asked; every write of SHACL (`register_shapes`, a synced
-    /// diff, a reload) clears all of it, so an IRI key and a name key never
+    /// diff) clears all of it, so an IRI key and a name key never
     /// hold a stale or another class's shape. Returns an `Arc<ModelShape>`
     /// shared across query and subscription re-evaluation.
     pub fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
@@ -1375,33 +1401,6 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Sync all existing links to the SPARQL (Oxigraph) store.
-    ///
-    /// Reloading the store replaces every triple in one shot, so any
-    /// `ModelShape` warmed before the reload may now reflect stale SHACL
-    /// metadata.  Flush the entire `shape_cache` so the next query
-    /// re-parses against the freshly-loaded triples.
-    pub fn sync_existing_links_to_sparql(
-        &self,
-        links: &[DecoratedLinkExpression],
-    ) -> Result<(), anyhow::Error> {
-        let link_exprs: Vec<LinkExpression> = links
-            .iter()
-            .map(|l| {
-                let mut le = LinkExpression::from(l.clone());
-                // The rusqlite source always records a status, so `None` here
-                // is a legacy anomaly. Default it to Shared at this boundary
-                // rather than letting one odd row abort the whole boot-time
-                // rebuild (the store refuses status-less inserts).
-                le.status = le.status.or(Some(LinkStatus::Shared));
-                le
-            })
-            .collect();
-        self.sparql_store.reload(link_exprs)?;
-        self.clear_shape_cache();
-        Ok(())
-    }
-
     /// Attach this neighbourhood's link language as soon as it can be: at
     /// once for a perspective that is one, the moment a publish makes it one
     /// (`update_perspective_with` wakes this loop), and with backoff while the
@@ -1579,25 +1578,22 @@ impl PerspectiveInstance {
                         return;
                     }
                 } else {
-                    match link_language.sync().await {
-                        Ok(_) => {
-                            current_interval = BASE_INTERVAL;
-                            // Transition to Synced state on successful sync
-                            let _ = self
-                                .update_perspective_state(PerspectiveState::Synced)
-                                .await;
-                        }
+                    let result = link_language.sync().await;
+                    current_interval = match &result {
+                        Ok(()) => BASE_INTERVAL,
+                        Err(_) => std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL),
+                    };
+                    // Recorded before the state changes, so a reader woken by the state
+                    // event finds the record.
+                    self.record_sync(&result, current_interval);
+                    let state = match &result {
+                        Ok(()) => PerspectiveState::Synced,
                         Err(e) => {
                             log::error!("Error calling sync on link language: {:?}", e);
-                            current_interval =
-                                std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
-                            let _ = self
-                                .update_perspective_state(
-                                    PerspectiveState::LinkLanguageInstalledButNotSynced,
-                                )
-                                .await;
+                            PerspectiveState::LinkLanguageInstalledButNotSynced
                         }
-                    }
+                    };
+                    let _ = self.update_perspective_state(state).await;
                 }
             }
             // The first sync follows the link language attaching, not the
@@ -1712,26 +1708,27 @@ impl PerspectiveInstance {
                 // after it; if it takes neither, it is down. A failed database write
                 // is not a refusal: it returns.
                 if let [id] = pending_ids[..] {
-                    match Self::send_pending_row(&mut link_language, id, &pending_diffs).await {
+                    match self
+                        .send_pending_row(&mut link_language, id, &pending_diffs)
+                        .await
+                    {
                         Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
                         Err(failure) => {
                             let ids = crate::db_backend::db_backend().pending_diff_ids(&uuid, 2)?;
                             let Some(&next) = ids.iter().find(|&&other| other != id) else {
                                 return Err(failure);
                             };
-                            match Self::send_pending_row(&mut link_language, id, &pending_diffs)
+                            match self
+                                .send_pending_row(&mut link_language, id, &pending_diffs)
                                 .await
                             {
                                 Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
                                 Err(refusal) => {
                                     let next_diff = crate::db_backend::db_backend()
                                         .get_pending_diffs_among(&uuid, &[next])?;
-                                    let Ok(next_rest) = Self::send_pending_row(
-                                        &mut link_language,
-                                        next,
-                                        &next_diff,
-                                    )
-                                    .await
+                                    let Ok(next_rest) = self
+                                        .send_pending_row(&mut link_language, next, &next_diff)
+                                        .await
                                     else {
                                         return Err(refusal);
                                     };
@@ -1752,7 +1749,10 @@ impl PerspectiveInstance {
                     return Ok(());
                 }
                 log::debug!("💾 committing {} pending diffs...", pending_ids.len());
-                let committed_ids = match link_language.commit(pending_diffs.clone()).await {
+                let committed_ids = match self
+                    .commit_to_language(&mut link_language, pending_diffs.clone())
+                    .await
+                {
                     // Spec §5.2 splits perspective-commit (write) from
                     // perspective-sync (revision read), so a spec-compliant
                     // flat language that implements only perspective-commit
@@ -1775,7 +1775,10 @@ impl PerspectiveInstance {
                     Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
-                        match link_language.commit(oldest.clone()).await {
+                        match self
+                            .commit_to_language(&mut link_language, oldest.clone())
+                            .await
+                        {
                             Ok(_) => oldest_ids,
                             Err(refusal) => {
                                 // The batch's other rows, merged on their own: the
@@ -1788,7 +1791,11 @@ impl PerspectiveInstance {
                                     .collect();
                                 let rest = crate::db_backend::db_backend()
                                     .get_pending_diffs_among(&uuid, &rest_ids)?;
-                                if link_language.commit(rest).await.is_err() {
+                                if self
+                                    .commit_to_language(&mut link_language, rest)
+                                    .await
+                                    .is_err()
+                                {
                                     return Err(e.context(format!(
                                         "a batch of {} diffs",
                                         pending_ids.len()
@@ -1988,7 +1995,8 @@ impl PerspectiveInstance {
                     }
                 };
                 if immediate {
-                    link_language.commit(diff.clone()).await
+                    self.commit_to_language(&mut link_language, diff.clone())
+                        .await
                 } else {
                     queue_reason = Some("a commit burst is debounced");
                     Ok(None)
@@ -2126,6 +2134,8 @@ impl PerspectiveInstance {
         // SPARQL store, under `persist_lock`): on the blocking pool, so many
         // neighbourhoods catching up at once hold no runtime worker. The
         // signer hold goes with it and ends when the store has judged the links.
+        // `persist_remote_diff` counts the links the write changed.
+        self.record_inbound_diff();
         let this = self.clone();
         let (applied, effects) = tokio::task::spawn_blocking(move || {
             let persisted = this.persist_remote_diff(store_diff);
@@ -2133,14 +2143,6 @@ impl PerspectiveInstance {
             persisted
         })
         .await??;
-        // Synced links count like a local write, for no caller: the
-        // perspective's added/removed counters, no user's
-        // (`metrics::record_link_writes`).
-        crate::metrics::record_link_writes(
-            &self.metrics,
-            applied.additions.len(),
-            applied.removals.len() + effects.retracted.len(),
-        );
         let mut decorated_diff = DecoratedPerspectiveDiff {
             additions: applied
                 .additions
@@ -4546,11 +4548,16 @@ impl PerspectiveInstance {
                 .chain(additions.iter())
                 .map(|link| &link.data),
         );
-        self.sparql_store.apply_diff(&removals, &additions, own)?;
+        // Only the links the write changed count: a link added again, or removed when the
+        // store did not hold it, does not.
+        let (added, removed) = self
+            .sparql_store
+            .apply_diff(&removals, &additions, own)?
+            .counts;
         if touches {
             self.clear_shape_cache();
         }
-        crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
+        crate::metrics::record_link_writes(&self.metrics, added, removed);
 
         // EXPERIMENT: removed per-write flush. The fix-branch added a flush
         // call here to reclaim memtable memory, but flushing on EVERY single
@@ -5475,6 +5482,16 @@ impl PerspectiveInstance {
         //log::info!("⚙️ EXECUTE COMMANDS: Starting execution of {} commands for expression '{}', batch_id: {:?}",
         //    commands.len(), expression, batch_id);
 
+        // Language interactions are made by `interaction_commands` before a
+        // command list gets here. Refuse one before any command of the list
+        // writes (or stages) a link.
+        if commands.iter().any(|c| c.action == Action::Interact) {
+            return Err(anyhow!(
+                "an interaction command cannot run through executeCommands: write the instance \
+                 through its class instead"
+            ));
+        }
+
         let jsvalue_to_string = |value: &Value| -> String {
             match value {
                 serde_json::Value::String(s) => s.clone(),
@@ -5555,6 +5572,12 @@ impl PerspectiveInstance {
             };
 
             match command.action {
+                Action::Interact => {
+                    // Refused before the loop.
+                    return Err(anyhow!(
+                        "internal: interaction command reached execute_commands"
+                    ));
+                }
                 Action::AddLink => {
                     self.add_link(
                         Link {
@@ -6099,7 +6122,7 @@ impl PerspectiveInstance {
     /// Properties with no declared setter are skipped with a warning.
     ///
     /// The class-side half of a create, behind `instances::create`: it runs after that
-    /// function has validated the values. Call [`Self::create_subject`] instead.
+    /// function has validated the values. Call [`super::instances::create`] instead.
     pub(crate) async fn create_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,
@@ -6107,7 +6130,7 @@ impl PerspectiveInstance {
         initial_values: Option<serde_json::Value>,
         batch_id: Option<String>,
         context: &AgentContext,
-    ) -> Result<(), AnyError> {
+    ) -> Result<Option<String>, AnyError> {
         //let create_start = std::time::Instant::now();
         //log::info!("🎯 CREATE SUBJECT: Starting create_subject for expression '{}' - batch_id: {:?}",
         //    expression_address, batch_id);
@@ -6126,107 +6149,56 @@ impl PerspectiveInstance {
         let mut commands = self.get_constructor_actions(&class_name).await?;
         //log::info!("🎯 CREATE SUBJECT: Got {} constructor actions in {:?}",
         //    commands.len(), constructor_start.elapsed());
+        // A constructor that is a language interaction mints the record
+        // there; its answer names the instance (design §3.3).
+        if commands.iter().any(|c| c.action == Action::Interact) {
+            return self
+                .create_through_language_interaction(
+                    &class_name,
+                    commands,
+                    initial_values,
+                    batch_id,
+                    context,
+                )
+                .await;
+        }
         // Each `collectionSetter`, run after the merged commands with the
         // members as its parameters (as in `update_subject`).
         let mut collection_runs = Vec::new();
+        let mut interaction_groups: BTreeMap<
+            (String, String),
+            interaction_commands::LanguageInteractionGroup,
+        > = BTreeMap::new();
 
         // Handle initial values if provided
         if let Some(obj) = initial_values {
             //log::info!("🎯 CREATE SUBJECT: Processing initial values...");
 
             if let serde_json::Value::Object(obj) = obj {
+                let mut link_setters = Vec::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
                     if let Some(setter_commands) =
                         self.get_property_setter_actions(&class_name, prop).await?
                     {
-                        let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
-                            .into_iter()
-                            .partition(|c| c.action == Action::CollectionSetter);
-                        if !collection.is_empty() {
-                            collection_runs.extend(
-                                self.collection_setter_runs(
-                                    &class_name,
-                                    prop,
-                                    collection,
-                                    value,
-                                    context,
-                                )
-                                .await?,
-                            );
+                        // An `interact` setter is invoked, not written — as in
+                        // `update_subject`, grouped per interaction and
+                        // run before the constructor's links.
+                        let where_ = format!("{class_name}.{prop}");
+                        let (interact_commands, setter_commands) =
+                            Self::partition_actions(setter_commands, &where_)?;
+                        for command in &interact_commands {
+                            let mut one = serde_json::Map::new();
+                            one.insert(prop.clone(), value.clone());
+                            Self::group_language_interaction(
+                                &mut interaction_groups,
+                                command,
+                                Some(&expression_address),
+                                one,
+                                &where_,
+                            )?;
                         }
-                        if setter_commands.is_empty() {
-                            continue;
-                        }
-                        // An array value on a collection whose setter actions are all
-                        // `addLink` is a collection write: one setter execution per
-                        // element, accumulating N links. Everywhere else an array
-                        // stays a single `literal:json:` value (a scalar property may
-                        // legitimately hold a JSON blob): expanding over a
-                        // `setSingleTarget` setter would run last-element-wins and
-                        // silently drop the rest, and over an `addLink` setter of a
-                        // single-valued property it would write more than one value.
-                        let expand_collection = matches!(value, serde_json::Value::Array(_))
-                            && self
-                                .get_shape(&class_name)?
-                                .properties
-                                .iter()
-                                .any(|p| p.name == *prop && p.is_collection)
-                            && setter_commands.iter().all(|c| c.action == Action::AddLink);
-                        let elements: Vec<serde_json::Value> = match (expand_collection, value) {
-                            (true, serde_json::Value::Array(items)) => items.clone(),
-                            _ => vec![value.clone()],
-                        };
-
-                        for (idx, element) in elements.iter().enumerate() {
-                            let target_value = self
-                                .resolve_property_value(&class_name, prop, element, context)
-                                .await?;
-
-                            //log::info!("🎯 CREATE SUBJECT: Property '{}' setter resolved in {:?}",
-                            //    prop, prop_start.elapsed());
-
-                            // Compare predicates between setter and constructor commands.
-                            // Only the first element may overwrite a constructor
-                            // placeholder; every further collection element must append,
-                            // or they would all collapse onto the same command.
-                            for setter_cmd in setter_commands.iter() {
-                                let mut overwritten = false;
-                                if idx == 0 {
-                                    if let Some(setter_pred) = &setter_cmd.predicate {
-                                        for cmd in commands.iter_mut() {
-                                            if let Some(pred) = &cmd.predicate {
-                                                if pred == setter_pred {
-                                                    cmd.target = Some(target_value.clone());
-                                                    // The constructor command survives this
-                                                    // merge, only its target is replaced — so
-                                                    // without carrying the setter's `local`
-                                                    // across, a property whose setter writes
-                                                    // Local links would be written Shared at
-                                                    // creation and Local on every later
-                                                    // update: the same property with two
-                                                    // different statuses depending on when it
-                                                    // was written. The setter is the
-                                                    // authority for how its own predicate is
-                                                    // stored.
-                                                    if setter_cmd.local.is_some() {
-                                                        cmd.local = setter_cmd.local;
-                                                    }
-                                                    overwritten = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if !overwritten {
-                                    commands.push(Command {
-                                        target: Some(target_value.clone()),
-                                        ..setter_cmd.clone()
-                                    });
-                                }
-                            }
-                        }
+                        link_setters.push((prop, setter_commands, value));
                     } else {
                         /*
                            A value was supplied for a property with no `ad4m://setter`, and until now
@@ -6250,11 +6222,110 @@ impl PerspectiveInstance {
                         );
                     }
                 }
+                if !interaction_groups.is_empty() {
+                    Self::check_language_interaction_admission(batch_id.as_deref())?;
+                }
+                for (prop, setter_commands, value) in link_setters {
+                    let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
+                        .into_iter()
+                        .partition(|c| c.action == Action::CollectionSetter);
+                    if !collection.is_empty() {
+                        collection_runs.extend(
+                            self.collection_setter_runs(
+                                &class_name,
+                                prop,
+                                collection,
+                                value,
+                                context,
+                            )
+                            .await?,
+                        );
+                    }
+                    if setter_commands.is_empty() {
+                        continue;
+                    }
+                    // An array value on a collection whose setter actions are all
+                    // `addLink` is a collection write: one setter execution per
+                    // element, accumulating N links. Everywhere else an array
+                    // stays a single `literal:json:` value (a scalar property may
+                    // legitimately hold a JSON blob): expanding over a
+                    // `setSingleTarget` setter would run last-element-wins and
+                    // silently drop the rest, and over an `addLink` setter of a
+                    // single-valued property it would write more than one value.
+                    let expand_collection = matches!(value, serde_json::Value::Array(_))
+                        && self
+                            .get_shape(&class_name)?
+                            .properties
+                            .iter()
+                            .any(|p| p.name == *prop && p.is_collection)
+                        && setter_commands.iter().all(|c| c.action == Action::AddLink);
+                    let elements: Vec<serde_json::Value> = match (expand_collection, value) {
+                        (true, serde_json::Value::Array(items)) => items.clone(),
+                        _ => vec![value.clone()],
+                    };
+
+                    for (idx, element) in elements.iter().enumerate() {
+                        let target_value = self
+                            .resolve_property_value(&class_name, prop, element, context)
+                            .await?;
+
+                        //log::info!("🎯 CREATE SUBJECT: Property '{}' setter resolved in {:?}",
+                        //    prop, prop_start.elapsed());
+
+                        // Compare predicates between setter and constructor commands.
+                        // Only the first element may overwrite a constructor
+                        // placeholder; every further collection element must append,
+                        // or they would all collapse onto the same command.
+                        for setter_cmd in setter_commands.iter() {
+                            let mut overwritten = false;
+                            if idx == 0 {
+                                if let Some(setter_pred) = &setter_cmd.predicate {
+                                    for cmd in commands.iter_mut() {
+                                        if let Some(pred) = &cmd.predicate {
+                                            if pred == setter_pred {
+                                                cmd.target = Some(target_value.clone());
+                                                // The constructor command survives this
+                                                // merge, only its target is replaced — so
+                                                // without carrying the setter's `local`
+                                                // across, a property whose setter writes
+                                                // Local links would be written Shared at
+                                                // creation and Local on every later
+                                                // update: the same property with two
+                                                // different statuses depending on when it
+                                                // was written. The setter is the
+                                                // authority for how its own predicate is
+                                                // stored.
+                                                if setter_cmd.local.is_some() {
+                                                    cmd.local = setter_cmd.local;
+                                                }
+                                                overwritten = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !overwritten {
+                                commands.push(Command {
+                                    target: Some(target_value.clone()),
+                                    ..setter_cmd.clone()
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
         //let execute_start = std::time::Instant::now();
         //log::info!("🎯 CREATE SUBJECT: Executing {} commands...", commands.len());
+        // The interactions run before the constructor's links, outside any batch.
+        let interactions: Vec<interaction_commands::LanguageInteractionRun> = interaction_groups
+            .into_values()
+            .map(interaction_commands::LanguageInteractionGroup::into_run)
+            .collect();
+        self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
+            .await?;
         // Execute the merged commands, then each collection setter
         let mut runs = vec![abstract_classes::Run {
             commands,
@@ -6267,7 +6338,7 @@ impl PerspectiveInstance {
         //log::info!("🎯 CREATE SUBJECT: Commands executed in {:?}", execute_start.elapsed());
         //log::info!("🎯 CREATE SUBJECT: Total create_subject took {:?}", create_start.elapsed());
 
-        Ok(())
+        Ok(None)
     }
 
     /// Patch property values on an instance that already exists: runs the
@@ -6286,7 +6357,7 @@ impl PerspectiveInstance {
     /// `create_subject_raw`. An empty/absent value set is a no-op.
     ///
     /// The class-side half of an update, behind `instances::update`: it runs after that
-    /// function has validated the values. Call [`Self::update_subject`] instead.
+    /// function has validated the values. Call [`super::instances::update`] instead.
     pub(crate) async fn update_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,
@@ -6324,17 +6395,36 @@ impl PerspectiveInstance {
         // Through an abstract class (#1435): each of the record's classes it
         // reads writes the value with its own setter.
         if self.is_abstract_class(&class_name)? {
-            let runs = self
-                .update_through_abstract(&class_name, &expression_address, &values, staged, context)
+            let write = self
+                .update_through_abstract(
+                    &class_name,
+                    &expression_address,
+                    &values,
+                    staged,
+                    batch_id.as_deref(),
+                    context,
+                )
+                .await?;
+            // Its interactions run before the link runs, outside any batch.
+            self.run_interaction_commands(&write.interactions, batch_id.as_deref(), context)
                 .await?;
             return self
-                .execute_runs(runs, expression_address, batch_id, context)
+                .execute_runs(write.runs, expression_address, batch_id, context)
                 .await;
         }
 
         let mut commands: Vec<Command> = Vec::new();
         let mut runs = Vec::new();
         if let serde_json::Value::Object(obj) = values {
+            // An `interact` setter is invoked, not written: split every property's
+            // list into interaction commands and link actions first. The
+            // interactions run before any link run and outside any batch, so they
+            // are collected here and the link setters resolved after.
+            let mut interaction_groups: BTreeMap<
+                (String, String),
+                interaction_commands::LanguageInteractionGroup,
+            > = BTreeMap::new();
+            let mut link_setters: Vec<(&String, Vec<Command>, &serde_json::Value)> = Vec::new();
             for (prop, value) in obj.iter() {
                 let Some(setter_commands) =
                     self.get_property_setter_actions(&class_name, prop).await?
@@ -6350,6 +6440,32 @@ impl PerspectiveInstance {
                     );
                     continue;
                 };
+                let where_ = format!("{class_name}.{prop}");
+                let (interact_commands, setter_commands) =
+                    Self::partition_actions(setter_commands, &where_)?;
+                for command in &interact_commands {
+                    let mut one = serde_json::Map::new();
+                    one.insert(prop.clone(), value.clone());
+                    Self::group_language_interaction(
+                        &mut interaction_groups,
+                        command,
+                        Some(&expression_address),
+                        one,
+                        &where_,
+                    )?;
+                }
+                if !setter_commands.is_empty() {
+                    link_setters.push((prop, setter_commands, value));
+                }
+            }
+            let interactions: Vec<interaction_commands::LanguageInteractionRun> =
+                interaction_groups
+                    .into_values()
+                    .map(interaction_commands::LanguageInteractionGroup::into_run)
+                    .collect();
+            self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
+                .await?;
+            for (prop, setter_commands, value) in link_setters {
                 // A `collectionSetter` sets the members as its parameters, in
                 // a run of its own: with none it would set `[]`.
                 let (collection, setter): (Vec<_>, Vec<_>) = setter_commands
@@ -7435,7 +7551,7 @@ impl PerspectiveInstance {
             });
             // After writes that only added links, read what they can add to
             // the kept read (late turns with old timestamps included, see
-            // `delta_read`). Anything else (no kept read, a removal or reload
+            // `delta_read`). Anything else (no kept read, a removal
             // since, a log that no longer reaches back, a scope query a delta
             // cannot follow) reads the whole transcript.
             let delta = match &kept {
@@ -7777,7 +7893,7 @@ mod tests {
                 now - MANAGED_USER_ONLINE_WINDOW_S - 5,
             ),
         ];
-        let rows: Vec<serde_json::Value> = users
+        let mut rows: Vec<serde_json::Value> = users
             .iter()
             .map(|(email, did, last_seen)| {
                 serde_json::json!({
@@ -7785,8 +7901,20 @@ mod tests {
                 })
             })
             .collect();
+        // A billing import replaces the whole history and refuses a snapshot
+        // that names no existing user: carry each user the shared database
+        // holds (another test may have seeded one).
         Ad4mDb::with_global_instance(|db| {
-            db.import_from_json(serde_json::json!({ "users": rows }), None)
+            rows.extend(db.list_users().unwrap().iter().map(|u| {
+                serde_json::json!({
+                    "username": u.username, "did": u.did,
+                    "last_seen": u.last_seen.map(|t| t as i64),
+                })
+            }));
+            db.import_from_json(
+                serde_json::json!({ "users": rows, "unyt_settlements": [] }),
+                None,
+            )
         })
         .expect("seed users");
         perspective
@@ -9276,7 +9404,10 @@ mod tests {
                 },
                 status: Some(LinkStatus::Shared),
             };
-            assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+            assert_eq!(
+                perspective.sparql_store.add_remote_link(&link).unwrap(),
+                crate::perspectives::sparql_store::RemoteWrite::Changed
+            );
             let stored = perspective
                 .sparql_store
                 .get_all_links(&EvalStop::none())
@@ -9365,7 +9496,10 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&link).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
 
         // The log leaves the key map (an eviction, a reset) and the re-check for the key runs.
         map.forget(&log.scid());
@@ -9459,7 +9593,10 @@ mod tests {
         // links come from a peer: a link this executor writes itself is exempt (see below).
         let links = [signed(Some(0)), signed(None)];
         for link in &links {
-            assert!(perspective.sparql_store.add_remote_link(link).unwrap());
+            assert_eq!(
+                perspective.sparql_store.add_remote_link(link).unwrap(),
+                crate::perspectives::sparql_store::RemoteWrite::Changed
+            );
         }
         for stored in perspective
             .sparql_store
@@ -9572,7 +9709,10 @@ mod tests {
         let mine = signed("mine");
         let theirs = signed("theirs");
         perspective.sparql_store.add_link(&mine).unwrap();
-        assert!(perspective.sparql_store.add_remote_link(&theirs).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&theirs).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
         let verdict_of = |target: &str| {
             perspective
                 .sparql_store
@@ -10800,7 +10940,10 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&link).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
@@ -10898,7 +11041,10 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&link).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
