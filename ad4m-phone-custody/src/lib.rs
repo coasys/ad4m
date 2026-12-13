@@ -300,7 +300,8 @@ impl DeviceKeys {
 
     /// The claim on the offer in `link` (an offer link, or the `coasys:offer:1:` string), to post
     /// to the offer's store. Keeps the claim as pending until [`DeviceKeys::claim_answer`] hears
-    /// how it ended. `hint` is the name the phone suggests for itself ("Pixel 8").
+    /// how it ended, or [`DeviceKeys::cancel_claim`] drops it. `hint` is the name the phone
+    /// suggests for itself ("Pixel 8").
     pub fn prepare_claim(
         &self,
         link: String,
@@ -341,6 +342,20 @@ impl DeviceKeys {
         file::write(&self.path, &next)?;
         *file = next;
         Ok(progress)
+    }
+
+    /// Drops the pending claim: the person gave up on the join, or the store never answered.
+    /// Nothing pending is not an error, and a joined identity is never touched.
+    pub fn cancel_claim(&self) -> Result<(), PhoneKeyError> {
+        let mut guard = self.lock();
+        let file = guard.as_mut().ok_or(PhoneKeyError::NoKeys)?;
+        if file.pending.is_none() {
+            return Ok(());
+        }
+        let next = file.without_pending();
+        file::write(&self.path, &next)?;
+        *file = next;
+        Ok(())
     }
 
     /// A `coasys:session` key statement for one executor, signed by the device key: what

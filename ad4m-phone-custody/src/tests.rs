@@ -534,6 +534,42 @@ fn a_refused_claim_or_an_offer_that_ended_drops_the_claim() {
 }
 
 #[test]
+fn cancelling_a_claim_drops_it_and_a_new_claim_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealer = TestSealer::new();
+    let keys = keys(&dir, &sealer);
+    keys.create().unwrap();
+    keys.prepare_claim(offer().link(), None).unwrap();
+    assert!(keys.status().pending.is_some());
+
+    keys.cancel_claim().unwrap();
+    assert_eq!(keys.status().pending, None);
+    // Dropped on disk too, not only in memory.
+    let again =
+        DeviceKeys::open(dir.path().to_string_lossy().into_owned(), sealer.clone()).unwrap();
+    assert_eq!(again.status().pending, None);
+    assert!(matches!(
+        keys.claim_answer(200, "{}".into()),
+        Err(PhoneKeyError::NoClaim)
+    ));
+
+    keys.prepare_claim(offer().link(), None).unwrap();
+    assert!(keys.status().pending.is_some());
+}
+
+#[test]
+fn cancelling_with_no_claim_is_fine_and_needs_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealer = TestSealer::new();
+    let keys = keys(&dir, &sealer);
+    assert!(matches!(keys.cancel_claim(), Err(PhoneKeyError::NoKeys)));
+    keys.create().unwrap();
+    keys.cancel_claim().unwrap();
+    keys.cancel_claim().unwrap();
+    assert_eq!(keys.status().pending, None);
+}
+
+#[test]
 fn a_damaged_key_file_is_refused_not_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let sealer = TestSealer::new();
