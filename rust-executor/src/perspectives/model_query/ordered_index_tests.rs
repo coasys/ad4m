@@ -128,8 +128,8 @@ impl World {
     /// authors and forged flags; channel links and `has_child` links, some
     /// forged; and removals. Half the links come before the index is built,
     /// half after.
-    fn random(seed: u64, members: usize) -> Self {
-        let world = World::empty();
+    fn random(seed: u64, members: usize, path: Option<&str>) -> Self {
+        let world = World::with_store(SparqlStore::new(path).unwrap());
         let mut rng = StdRng::seed_from_u64(seed);
         let signers = [TestSigner::generate(), TestSigner::generate()];
         let mut adds: Vec<LinkExpression> = Vec::new();
@@ -326,7 +326,17 @@ async fn the_index_path_equals_the_sparql_path_on_random_queries() {
     let mut fast = 0;
     let mut total = 0;
     for (seed, members) in [(1u64, 240usize), (2, 120), (3, 360)] {
-        let world = World::random(seed, members);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store");
+        // World 3 is on disk, and queried after the store is closed and opened again: the
+        // index it reads is the one the reopened store found, given the same rules.
+        let path = if seed == 3 { db.to_str() } else { None };
+        let mut world = World::random(seed, members, path);
+        if path.is_some() {
+            drop(world.indexed);
+            world.indexed = SparqlStore::new(path).unwrap();
+            world.index();
+        }
         let mut rng = StdRng::seed_from_u64(seed * 1000);
         for n in 0..334 {
             let (input, eligible, q) = random_query(&mut rng, &world);
@@ -764,6 +774,43 @@ async fn a_stopped_query_fails_on_the_index_path() {
     assert_eq!(pages_served(), before);
 }
 
+/// A query cancelled while its scan of one list is under way fails, and the index gives no page.
+#[tokio::test]
+async fn a_query_cancelled_during_a_scan_fails() {
+    let world = small_world(512);
+    let sparql = id_sparql(&world, &query(json!({"limit": 512}))).await;
+    let before = pages_served();
+    crate::perspectives::sparql_store::candidates::CANCEL_SCAN.with(|c| c.set(true));
+    let result = world.indexed.query(&EvalStop::none(), &sparql);
+    crate::perspectives::sparql_store::candidates::CANCEL_SCAN.with(|c| c.set(false));
+    let err = result.expect_err("cancelled during the scan");
+    assert!(err.to_string().contains("query cancelled"), "{err}");
+    assert_eq!(pages_served(), before);
+}
+
+/// A leap second is no instant the index key holds: the class goes to SPARQL, which orders it.
+#[tokio::test]
+async fn a_leap_second_goes_to_sparql() {
+    let world = World::empty();
+    let s = TestSigner::generate();
+    world.add(&flag_link(&s, "si://next", 1483228800100));
+    let leap = signed_at(
+        &s,
+        "si://leap",
+        TYPE,
+        MESSAGE,
+        "2016-12-31T23:59:60.900Z".parse().unwrap(),
+    );
+    assert!(leap.compute_proof_valid());
+    world.add(&leap);
+    world.index();
+    assert!(
+        !world
+            .compare(&query(json!({"limit": 2})), "leap second")
+            .await
+    );
+}
+
 /// Type rules that do not hold `Message`.
 fn other_rules() -> TypeRules {
     TypeRules {
@@ -901,7 +948,7 @@ async fn a_clear_that_ends_during_the_reads_goes_to_sparql() {
 /// then, which the planner answers by one lookup per `?source`.
 #[tokio::test]
 async fn the_hydration_of_a_page_does_not_join_two_values_blocks() {
-    let world = World::random(7, 60);
+    let world = World::random(7, 60, None);
     let before = world.indexed.queries_run().len();
     let q = query(json!({"limit": 10, "order": {"timestamp": "DESC"}}));
     let used = world.compare(&q, "newest 10").await;
@@ -1007,7 +1054,7 @@ fn raw_sparql_equals_the_plain_path_on_random_worlds() {
     let mut served = 0;
     let mut total = 0;
     for (seed, members) in [(11u64, 240usize), (12, 120), (13, 360)] {
-        let world = World::random(seed, members);
+        let world = World::random(seed, members, None);
         let mut rng = StdRng::seed_from_u64(seed * 77);
         for n in 0..40 {
             for (sparql, must_serve) in raw_queries(&mut rng, &world) {
@@ -1082,13 +1129,20 @@ fn raw_queries_the_index_cannot_prove_fall_back_to_sparql() {
         let (fast, used) = raw(&world.indexed, &sparql, false);
         match expected {
             "0" => assert_eq!(counted_rows(&plain), 0, "{sparql}"),
-            id => assert!(plain.contains(id) && !plain.contains("si://m/a"), "{sparql}: {plain}"),
+            id => assert!(
+                plain.contains(id) && !plain.contains("si://m/a"),
+                "{sparql}: {plain}"
+            ),
         }
         if used || fast != plain {
             wrong.push(format!("{sparql}\n  index: {fast}\n  plain: {plain}"));
         }
     }
-    assert!(wrong.is_empty(), "the index answered:\n{}", wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "the index answered:\n{}",
+        wrong.join("\n")
+    );
 }
 
 /// The number a one-row `COUNT` answer holds.
@@ -1110,7 +1164,7 @@ async fn counts_from_the_counters_equal_sparql_on_random_worlds() {
     let mine = TestSigner::generate();
     let mut served = 0;
     for (seed, members) in [(41u64, 150usize), (42, 300), (43, 90)] {
-        let world = World::random(seed, members);
+        let world = World::random(seed, members, None);
         let mut rng = StdRng::seed_from_u64(seed);
         let local = |mut link: LinkExpression| {
             link.status = Some(crate::types::LinkStatus::Local);

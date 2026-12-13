@@ -811,7 +811,7 @@ fn read_page(
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
-        let Some(window) = reader.window(&page.targets, page.newest_first, need)? else {
+        let Some(window) = reader.window(stop, &page.targets, page.newest_first, need)? else {
             return Ok(None);
         };
         let restricted = select(inject(pattern, &values(&page.candidate, &window.names)));

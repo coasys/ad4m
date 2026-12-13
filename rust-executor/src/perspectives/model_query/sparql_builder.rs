@@ -885,7 +885,7 @@ fn build_patterns(
     // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
     let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent));
+    conformance_patterns.push(class_member(shape, "?source", !scoped_by_parent, resolver));
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
@@ -962,13 +962,62 @@ fn walked_pairs(pairs: &[(String, String)], path: &str, anchor_bound: bool) -> S
 /// a query-time test ([`unindexed_member`]); a class that also declares no predicate restricts
 /// nothing. A class IRI that is not an IRI matches nothing.
 /// `Container` is classless: no pattern.
-pub(super) fn class_member(shape: &ModelShape, subject: &str, allow_scan: bool) -> String {
+pub(super) fn class_member(
+    shape: &ModelShape,
+    subject: &str,
+    allow_scan: bool,
+    resolver: Option<&dyn ShapeResolver>,
+) -> String {
+    member_pattern(
+        shape,
+        subject,
+        allow_scan,
+        resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
+    )
+}
+
+pub(super) fn member_pattern(
+    shape: &ModelShape,
+    subject: &str,
+    allow_scan: bool,
+    indexed: bool,
+) -> String {
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
         return String::new();
     }
     if membership_triples(shape).is_empty() {
         return unindexed_member(shape, subject, allow_scan).unwrap_or_default();
+    }
+    if !indexed {
+        log::debug!(
+            "No usable membership rule for {}; testing links directly",
+            shape.target_class
+        );
+        let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
+            return " FILTER(false)".into();
+        };
+        let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
+        let mut body = String::new();
+        for (i, (p, v)) in triples.iter().enumerate() {
+            if !emittable_iri(p) {
+                return " FILTER(false)".into();
+            }
+            let pred = format!("<{p}>");
+            let obj = format!("?_member_{var}_{i}");
+
+            body.push_str(&format!(" {subject} {pred} {obj} ."));
+            if let Some(value) = v {
+                let term = crate::perspectives::sparql_store::target_to_storage_term(value);
+                if let oxigraph::model::Term::NamedNode(n) = &term {
+                    if !emittable_iri(n.as_str()) {
+                        return " FILTER(false)".into();
+                    }
+                }
+                body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) "));
+            }
+        }
+        return body;
     }
     let graph = ALL_GRAPH;
     match validate_iri(&shape.target_class) {
@@ -2483,7 +2532,12 @@ fn compile_relation_quantifier(
     // `comments` empty — the filter and the row disagreeing about the same
     // link.
     if let Some(ref target_shape) = target_shape {
-        body.push(class_member(target_shape.as_ref(), &target_var, false));
+        body.push(class_member(
+            target_shape.as_ref(),
+            &target_var,
+            false,
+            resolver,
+        ));
     }
 
     if !inner.is_empty() {

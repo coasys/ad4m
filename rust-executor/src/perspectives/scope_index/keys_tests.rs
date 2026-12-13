@@ -97,6 +97,11 @@ fn times_are_exact_to_the_nanosecond() {
 #[test]
 fn times_that_are_no_instant_have_no_key() {
     assert_eq!(parse_time_ns("yesterday"), None);
+    assert_eq!(
+        parse_time_ns("2016-12-31T23:59:60.900Z"),
+        None,
+        "a leap second is left to SPARQL"
+    );
     assert_eq!(parse_time_ns(""), None);
     assert_eq!(parse_time_ns("1969-12-31T23:59:59.000Z"), None);
     assert_eq!(
