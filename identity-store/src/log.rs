@@ -647,7 +647,7 @@ impl Store {
         if supersede {
             offers::supersede(&tx, scid, now)?;
         }
-        // The inboxes and requests of keys this append ended, and the messages of a replaced
+        // The inboxes and requests of keys this append ended, and the messages of a rotated-out
         // master, go with it.
         let first_seq = entries.first().map_or(head.seq, |e| e.seq);
         inbox::purge_ended(&tx, chain.state(), first_seq, head.seq)?;

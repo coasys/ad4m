@@ -19,7 +19,7 @@
 //!   [`WithEncKey`] (`enc`'s `take_from`).
 //! - [`flows::revoke`]: a `revoke` signed by the current master key, published, with an
 //!   optional `since` for a lost or stolen key; or, with the 12 words, a `rotate` to master *n*+1
-//!   first and then that `revoke` signed by *n*+1 ("Also replace my master key"; a frozen log
+//!   first and then that `revoke` signed by *n*+1 ("Also rotate my master key"; a frozen log
 //!   accepts only a `rotate`).
 //! - [`flows::unlink`]: an `unlink` signed by the key itself (it then destroys the key) or by
 //!   the current master key.
@@ -32,7 +32,7 @@
 //! - [`flows::requests`]: the holder's answer to a device's request (send the master key,
 //!   confirm a revocation, with the words when it asks for a rotation) and the device's post.
 //! - [`flows::master`] also removes the master key from a device that is not its only holder,
-//!   and gets a device whose key a rotation replaced the new one.
+//!   and gets a device holding a rotated-out key the new one.
 //! - [`record`]: the private details record, opened, merged and written in one place.
 //!
 //! No custody key: no service keeps a copy of a master key for the person. The library has no
@@ -163,11 +163,11 @@ pub enum ClientError {
     #[error("{0} may not keep the master key")]
     NotAKeeper(String),
     /// A rotation that precedes a revocation is published (master #`index` is current), and
-    /// the revoke is not: the master key is replaced but the devices are not yet revoked.
+    /// the revoke is not: the master key is rotated but the devices are not yet revoked.
     /// `pending` names what is left: [`flows::revoke::finish_revoke`] publishes only the revoke,
     /// with a `since` the caller may correct (a call that starts over would rotate again).
     #[error(
-        "the master key is replaced (master #{}) but the devices are not yet revoked: {cause}",
+        "the master key is rotated (master #{}) but the devices are not yet revoked: {cause}",
         pending.index
     )]
     RotatedNotRevoked {
@@ -202,7 +202,7 @@ pub enum ClientError {
     #[error("the store served version {served} of the record, under version {seen} read before")]
     ServedRecordVersion { served: u64, seen: u64 },
     /// Not written: the stored record's recovery key waits for the current master to re-attest
-    /// it — its attestation is by a master a rotation replaced — and a device write would seal
+    /// it — its attestation is by a master a rotation rotated out — and a device write would seal
     /// the record without it, which the store takes as no recovery key, so the words could no
     /// longer open it. A device holding the current master re-attests it with a master-signed
     /// write (`flows::master::reattest_recovery`, which `flows::master::refresh_master` makes

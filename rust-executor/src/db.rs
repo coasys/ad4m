@@ -128,6 +128,17 @@ pub struct ComputeLogEntry {
     pub credits_after: f64,
 }
 
+/// The `perspective_diff` rows of one perspective, counted without parsing a row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingDiffCounts {
+    /// Rows the commit loop still sends.
+    pub queued: u64,
+    /// The stored length of the queued rows' additions and removals.
+    pub queued_bytes: u64,
+    /// Rows taken out of the queue after a refusal, never sent again.
+    pub parked: u64,
+}
+
 /// One `flow_replica_state` row. `current_state` is `None` for a row seeded
 /// at mint and not derived yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -545,21 +556,12 @@ impl Ad4mDb {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 agent_did TEXT NOT NULL,
                 amount_hot TEXT NOT NULL,
-                proposal_action_hash TEXT UNIQUE,
+                proposal_action_hash TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 completed_at TEXT
             )",
         )?;
-        // Dedup before creating unique index to handle legacy duplicate rows
-        conn.execute_batch(
-            "DELETE FROM payment_requests WHERE id NOT IN (SELECT MIN(id) FROM payment_requests WHERE proposal_action_hash IS NOT NULL GROUP BY proposal_action_hash) AND proposal_action_hash IS NOT NULL",
-        )?;
-        // Add unique index for existing databases that already created the table without UNIQUE
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_requests_proposal_hash ON payment_requests(proposal_action_hash) WHERE proposal_action_hash IS NOT NULL",
-        )?;
-
         // Pending outgoing sends (proposals we created to send funds)
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pending_sends (
@@ -2195,6 +2197,29 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// How many rows of the perspective are queued, their stored bytes, and how many are
+    /// parked. One aggregate over the perspective's rows; none is parsed.
+    pub fn pending_diff_counts(&self, perspective_uuid: &str) -> Ad4mDbResult<PendingDiffCounts> {
+        let counts = self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(is_pending = 1), 0),
+                COALESCE(SUM(CASE WHEN is_pending = 1
+                    THEN length(CAST(additions AS BLOB)) + length(CAST(removals AS BLOB))
+                    ELSE 0 END), 0),
+                COALESCE(SUM(is_pending = 0), 0)
+             FROM perspective_diff WHERE perspective = ?1",
+            params![perspective_uuid],
+            |row| {
+                Ok(PendingDiffCounts {
+                    queued: row.get(0)?,
+                    queued_bytes: row.get(1)?,
+                    parked: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(counts)
+    }
+
     /// Take diffs out of the pending queue without deleting them: the commit
     /// loop no longer sends them, and the rows stay for inspection, export and
     /// recovery.
@@ -2659,7 +2684,7 @@ impl Ad4mDb {
                     "id": row.get::<_, i64>(0)?,
                     "agent_did": row.get::<_, String>(1)?,
                     "amount_hot": row.get::<_, String>(2)?,
-                    "proposal_action_hash": row.get::<_, Option<String>>(3)?,
+                    "proposal_action_hash": row.get::<_, String>(3)?,
                     "status": row.get::<_, String>(4)?,
                     "created_at": row.get::<_, String>(5)?,
                     "completed_at": row.get::<_, Option<String>>(6)?
@@ -2723,9 +2748,15 @@ impl Ad4mDb {
                      settlement records must come from the same snapshot"
                 )
             })?;
-        if let Some(users) = data.get("users") {
-            let users = serde_json::from_value::<Vec<serde_json::Value>>(users.clone())
-                .map_err(|e| anyhow::anyhow!("Failed to parse users: {}", e))?;
+        let users = match data.get("users") {
+            None => None,
+            Some(users) => Some(
+                serde_json::from_value::<Vec<serde_json::Value>>(users.clone())
+                    .map_err(|e| anyhow::anyhow!("Failed to parse users: {}", e))?,
+            ),
+        };
+        self.refuse_target_only_billing_users(users.as_deref())?;
+        if let Some(users) = users {
             result.users.total = users.len() as i32;
             log::debug!("Importing {} users", users.len());
             for user in users {
@@ -2774,6 +2805,46 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// Fails closed, before any billing write: the restore replaces the whole settlement
+    /// ledger and request history, so a target user that is not in the snapshot would keep
+    /// state that depended on the replaced history. Settlement rows do not name their user
+    /// (ad-hoc settlements and their dedup history are global), so per-user detection of
+    /// "has history" is impossible: a zero-balance user with no tracked request can still
+    /// own a pending ad-hoc settlement or a spent ad-hoc dedup row. Therefore ANY target
+    /// user not named in the snapshot's `users` refuses the import, whatever their
+    /// balance. A missing or empty `users` section names nobody, so it is refused whenever
+    /// the target has users. The executor's main agent is not a `users` row, so it never
+    /// blocks a restore.
+    fn refuse_target_only_billing_users(
+        &self,
+        snapshot_users: Option<&[serde_json::Value]>,
+    ) -> Ad4mDbResult<()> {
+        let named: std::collections::HashSet<&str> = snapshot_users
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|u| u.get("username").and_then(|n| n.as_str()))
+            .collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT username FROM users ORDER BY username")?;
+        let missing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|name| !named.contains(name.as_str()))
+            .collect();
+        if !missing.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Import refused: the snapshot replaces the whole billing history but does not \
+                 contain these users of this executor: {}. Settlement history is not per \
+                 user, so every user must be in the snapshot. Restore a snapshot that \
+                 includes them; nothing was changed",
+                missing.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
     /// Replaces every tracked payment request with the snapshot's rows (`None`: none).
     /// Part of the billing restore, so a request's status always matches the balance and
     /// the settlement ledger it was exported with. A row that cannot be stored fails the
@@ -2787,7 +2858,12 @@ impl Ad4mDb {
         self.conn.execute("DELETE FROM payment_requests", [])?;
         log::debug!("Importing {} payment_requests", rows.len());
         for req in rows {
-            let status = req["status"].as_str().unwrap_or("pending");
+            let field = |name: &str| {
+                req[name]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("payment_request without {} in import", name))
+            };
+            let status = field("status")?;
             if !matches!(status, "pending" | "completed" | "rejected") {
                 return Err(anyhow::anyhow!(
                     "payment_request has unknown status {:?} in import",
@@ -2795,23 +2871,15 @@ impl Ad4mDb {
                 ));
             }
             self.conn.execute(
-                // Exports from before agents were keyed by DID name the user by email;
-                // `users` was imported above, so it resolves to the agent. A row whose
-                // agent cannot be resolved has no user to credit and is not stored.
                 "INSERT INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
-                 SELECT did, ?2, ?3, ?4, ?5, ?6 FROM (
-                     SELECT ?1 AS did WHERE ?1 IS NOT NULL
-                     UNION ALL
-                     SELECT NULLIF(did, '') FROM users WHERE ?1 IS NULL AND username = ?7
-                 ) WHERE did IS NOT NULL",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
-                    req["agent_did"].as_str(),
-                    req["amount_hot"].as_str().unwrap_or("0"),
-                    req["proposal_action_hash"].as_str(),
+                    field("agent_did")?,
+                    field("amount_hot")?,
+                    field("proposal_action_hash")?,
                     status,
-                    req["created_at"].as_str().unwrap_or(""),
-                    req["completed_at"].as_str(),
-                    req["user_email"].as_str()
+                    field("created_at")?,
+                    req["completed_at"].as_str()
                 ],
             )?;
         }
@@ -5366,7 +5434,12 @@ mod tests {
             n
         };
         let data = serde_json::json!({
-            "users": [{ "username": "alice@test", "did": "did:key:alice", "password_hash": "x" }],
+            // A billing restore must name every target user (#2075), the legacy
+            // DID-less row too.
+            "users": [
+                { "username": "alice@test", "did": "did:key:alice", "password_hash": "x" },
+                { "username": "nodid@test", "did": "", "password_hash": "x" },
+            ],
             "unyt_settlements": [],
             "notifications": [
                 notification("current", serde_json::json!({ "owner_did": "did:key:bob" })),

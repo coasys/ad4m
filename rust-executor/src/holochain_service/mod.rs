@@ -105,6 +105,19 @@ impl LocalConductorConfig {
     }
 }
 
+/// A role may select a new cell while a request waits in the dispatch queue.
+fn check_selected_cell(
+    selected: &holochain::prelude::CellId,
+    expected: Option<&holochain::prelude::CellId>,
+) -> Result<(), AnyError> {
+    if expected.is_some_and(|expected| expected != selected) {
+        return Err(anyhow!(
+            "Unyt cell changed before dispatch; no zome call was sent, retry on the current cell"
+        ));
+    }
+    Ok(())
+}
+
 impl HolochainService {
     /// Formats an error with proper stacktrace formatting for readability
     fn format_error_with_stacktrace(err: &dyn std::fmt::Debug) -> String {
@@ -292,48 +305,53 @@ impl HolochainService {
         // Apply unyt space override: the unyt DNA gets its own bootstrap,
         // relay, and auth material. All other DNAs use the AD4M defaults above.
         //
-        // HC 0.7.0: SpaceNetworkOverride no longer carries signal_url — the
-        // signal-server responsibility moved to the iroh relay. We drop that
-        // field and keep bootstrap_url + relay_url + base64_auth_material.
+        // The relay credential is the same hc-auth material as the bootstrap
+        // credential, on `base64_relay_auth_material` next to this override's
+        // relay URL. The conductor applies it only when the effective relay URL
+        // is that URL and is not the conductor-wide relay. It is not copied
+        // onto the conductor-wide relay, so other DNAs do not present it.
         // The URLs come from the Unyt joining config (MainNet until a joining
         // response is stored).
         let dna_hash_opt = crate::db_backend::db_backend()
             .get_setting("unyt_dna_hash")
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|h| !h.is_empty());
         if let Some(dna_hash) = dna_hash_opt {
             // Grab the auth material stashed by setup_bootstrap_auth().
             // Without this the authenticated Unyt bootstrap will refuse the
             // connection. CodeRabbit review PR #907 finding #5.
-            let auth_material = crate::db_backend::db_backend()
-                .get_setting("unyt_auth_material")
-                .ok()
-                .flatten();
-            if auth_material.is_none() {
-                info!(
-                    "Applying unyt space override for DNA {} (no auth material \
+            // Only material made for this DNA hash and the current auth server.
+            // Fail closed: an old alliance DNA gets no override (no bootstrap, relay or auth).
+            if let Some((joining, auth_material)) =
+                crate::unyt_service::space_override_snapshot(&dna_hash)
+            {
+                if auth_material.is_none() {
+                    info!(
+                        "Applying unyt space override for DNA {} (no auth material \
                      stashed yet — first-run bootstrap; setup_bootstrap_auth \
                      will populate it)",
-                    dna_hash
-                );
+                        dna_hash
+                    );
+                } else {
+                    info!(
+                        "Applying unyt space override for DNA {} with base64 auth material",
+                        dna_hash
+                    );
+                }
+                apply_unyt_space_override(&mut config, &dna_hash, &joining, auth_material);
             } else {
-                info!(
-                    "Applying unyt space override for DNA {} with base64 auth material",
+                log::warn!(
+                    "Unyt DNA {} is not the current alliance DNA: no space override (needs reinstall)",
                     dna_hash
                 );
             }
-            let joining = crate::unyt_service::joining_config();
-            config.network.space_overrides.insert(
-                dna_hash,
-                SpaceNetworkOverride {
-                    bootstrap_url: Some(Url2::parse(&joining.bootstrap_url)),
-                    base64_auth_material: auth_material,
-                    relay_url: Some(Url2::parse(&joining.relay_url)),
-                },
-            );
         }
 
-        info!("Starting holochain conductor with config: {:#?}", config);
+        info!(
+            "Starting holochain conductor with config: {}",
+            redacted_config_for_log(&config)
+        );
         let passphrase_locked_array =
             sodoken::LockedArray::from(local_config.passphrase.as_bytes().to_vec());
         let passphrase = Arc::new(std::sync::Mutex::new(passphrase_locked_array));
@@ -376,6 +394,14 @@ impl HolochainService {
         if install_app_payload.installed_app_id.is_none() {
             return Err(anyhow!("App id is required"));
         }
+        // Held for the whole install: every caller (Unyt service, conductor extension,
+        // native paths) passes here, so none can skip the alliance generation.
+        let _alliance_mutation = AllianceMutation::begin(
+            install_app_payload
+                .installed_app_id
+                .as_deref()
+                .unwrap_or_default(),
+        );
 
         let mut app_id = install_app_payload.installed_app_id.clone().unwrap();
 
@@ -571,6 +597,19 @@ impl HolochainService {
         fn_name: String,
         payload: Option<ExternIO>,
     ) -> Result<ZomeCallResponse, AnyError> {
+        self.call_zome_function_bound(app_id, cell_name, zome_name, fn_name, payload, None)
+            .await
+    }
+
+    pub async fn call_zome_function_bound(
+        &self,
+        app_id: String,
+        cell_name: String,
+        zome_name: String,
+        fn_name: String,
+        payload: Option<ExternIO>,
+        expected_cell: Option<holochain::prelude::CellId>,
+    ) -> Result<ZomeCallResponse, AnyError> {
         // info!(
         //     "Calling zome function: {:?} {:?} {:?} {:?}",
         //     app_id, cell_name, zome_name, fn_name
@@ -620,6 +659,7 @@ impl HolochainService {
             }
         };
 
+        check_selected_cell(&cell_id, expected_cell.as_ref())?;
         let agent_pub_key = app_info.agent_pub_key;
 
         //Get the agents pub key from the conductor
@@ -673,6 +713,7 @@ impl HolochainService {
     }
 
     pub async fn remove_app(&self, app_id: String) -> Result<(), AnyError> {
+        let _alliance_mutation = AllianceMutation::begin(&app_id);
         //Check that the app exists on the conductor
         let app_info = self.conductor.get_app_info(&app_id).await?;
 
@@ -1082,8 +1123,141 @@ fn normalize_relay_scheme(url: &str) -> String {
     }
 }
 
+/// Space override for the Unyt DNA only.
+///
+/// `base64_relay_auth_material` is the same hc-auth material as
+/// `base64_auth_material`, stored next to `relay_url`. The conductor
+/// (`SpaceNetworkOverride::fill_cell_overrides`) copies that credential onto
+/// the space only when the effective relay URL equals this `relay_url` and
+/// that URL is not the conductor-wide relay. A different relay does not
+/// inherit it. Other DNA hashes are left untouched, and the conductor-wide
+/// relay credential is not set here.
+fn apply_unyt_space_override(
+    config: &mut ConductorConfig,
+    dna_hash: &str,
+    joining: &crate::unyt_service::JoiningConfig,
+    auth_material: Option<String>,
+) {
+    config.network.space_overrides.insert(
+        dna_hash.to_string(),
+        SpaceNetworkOverride {
+            bootstrap_url: Some(Url2::parse(&joining.bootstrap_url)),
+            relay_url: Some(Url2::parse(&joining.relay_url)),
+            base64_auth_material: auth_material.clone(),
+            base64_relay_auth_material: auth_material,
+        },
+    );
+}
+
+/// The conductor config as logged: every space override's auth material (the signed hc-auth
+/// credential of the wallet agent, bootstrap and relay) is replaced by `<set>`; the rest is shown as is.
+fn redacted_config_for_log(config: &ConductorConfig) -> String {
+    let mut shown = config.clone();
+    for o in shown.network.space_overrides.values_mut() {
+        if o.base64_auth_material.is_some() {
+            o.base64_auth_material = Some("<set>".to_string());
+        }
+        if o.base64_relay_auth_material.is_some() {
+            o.base64_relay_auth_material = Some("<set>".to_string());
+        }
+    }
+    format!("{shown:#?}")
+}
+
 #[cfg(test)]
 mod tests {
+    /// A3: the hc-auth credential in a space override never reaches the log line.
+    #[test]
+    fn the_logged_conductor_config_has_no_auth_material() {
+        use holochain::conductor::config::{ConductorConfig, SpaceNetworkOverride};
+        let sentinel = "SENTINEL-AUTH-MATERIAL-a1b2c3";
+        let relay_sentinel = "SENTINEL-RELAY-AUTH-MATERIAL-d4e5f6";
+        let mut config = ConductorConfig::default();
+        config.network.space_overrides.insert(
+            "uhC0kSpace".to_string(),
+            SpaceNetworkOverride {
+                bootstrap_url: None,
+                relay_url: None,
+                base64_auth_material: Some(sentinel.to_string()),
+                base64_relay_auth_material: Some(relay_sentinel.to_string()),
+            },
+        );
+        let logged = super::redacted_config_for_log(&config);
+        assert!(!logged.contains(sentinel), "{logged}");
+        assert!(!logged.contains(relay_sentinel), "{logged}");
+        // The config used to start the conductor is unchanged.
+        assert_eq!(
+            config.network.space_overrides["uhC0kSpace"]
+                .base64_auth_material
+                .as_deref(),
+            Some(sentinel)
+        );
+        assert_eq!(
+            config.network.space_overrides["uhC0kSpace"]
+                .base64_relay_auth_material
+                .as_deref(),
+            Some(relay_sentinel)
+        );
+    }
+
+    /// The Unyt DNA's override carries the bootstrap credential as its relay
+    /// credential, next to that DNA's relay URL. Another DNA is not given it,
+    /// and the conductor-wide relay credential stays unset.
+    #[test]
+    fn unyt_relay_auth_reaches_only_the_unyt_space_override() {
+        use super::apply_unyt_space_override;
+        use crate::unyt_service::JoiningConfig;
+        use holochain::conductor::config::{ConductorConfig, SpaceNetworkOverride};
+        use url2::Url2;
+
+        let mut joining = JoiningConfig::mainnet();
+        joining.bootstrap_url = "https://boot.unyt.test".into();
+        joining.relay_url = "https://relay.unyt.test".into();
+        let auth = "dGVzdC1yZWxheS1hdXRo".to_string();
+
+        let mut config = ConductorConfig::default();
+        config.network.space_overrides.insert(
+            "uhC0kOtherDna".to_string(),
+            SpaceNetworkOverride {
+                bootstrap_url: None,
+                relay_url: Some(Url2::parse("https://other.example")),
+                base64_auth_material: None,
+                base64_relay_auth_material: None,
+            },
+        );
+        apply_unyt_space_override(&mut config, "uhC0kUnytDna", &joining, Some(auth.clone()));
+
+        let unyt = &config.network.space_overrides["uhC0kUnytDna"];
+        assert_eq!(unyt.base64_auth_material.as_deref(), Some(auth.as_str()));
+        assert_eq!(
+            unyt.base64_relay_auth_material.as_deref(),
+            Some(auth.as_str())
+        );
+        assert_eq!(
+            unyt.bootstrap_url,
+            Some(Url2::parse(&joining.bootstrap_url))
+        );
+        assert_eq!(unyt.relay_url, Some(Url2::parse(&joining.relay_url)));
+
+        let other = &config.network.space_overrides["uhC0kOtherDna"];
+        assert!(other.base64_auth_material.is_none());
+        assert!(other.base64_relay_auth_material.is_none());
+        assert_eq!(config.network.space_overrides.len(), 2);
+        assert!(config.network.base64_auth_material_relay.is_none());
+        assert!(config.network.base64_auth_material_bootstrap.is_none());
+
+        let mut without_auth = ConductorConfig::default();
+        apply_unyt_space_override(&mut without_auth, "uhC0kUnytDna", &joining, None);
+        let bare = &without_auth.network.space_overrides["uhC0kUnytDna"];
+        assert!(bare.base64_auth_material.is_none());
+        assert!(bare.base64_relay_auth_material.is_none());
+        assert!(without_auth
+            .network
+            .space_overrides
+            .get("uhC0kOtherDna")
+            .is_none());
+    }
+
     /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto
     /// the relay URL as relative paths, so the URL must be the server's base
     /// with a trailing slash. A `/relay` suffix makes the probe hit
@@ -1422,5 +1596,88 @@ mod tests {
         assert_eq!(key_a3.get_raw_39().len(), 39);
 
         iface.shutdown().await.expect("Failed to shutdown");
+    }
+}
+
+/// Counts every install or removal of the alliance app (in memory). A before/after
+/// comparison of the DNA hash cannot see an A→B→A replacement spanning a role-addressed
+/// call; a changed generation can.
+static ALLIANCE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The alliance generation: read it before a role-addressed call, compare after.
+pub fn alliance_generation() -> u64 {
+    ALLIANCE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Advances the generation. Called by [`AllianceMutation`]; tests use it to simulate a switch.
+pub(crate) fn bump_alliance_generation() {
+    ALLIANCE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Brackets one install or removal of the alliance app: the generation moves when it
+/// starts and again when it ends (also on failure or cancellation), so a call overlapping
+/// any part of the mutation sees a changed generation.
+pub(crate) struct AllianceMutation(bool);
+
+impl AllianceMutation {
+    pub(crate) fn begin(app_id: &str) -> Self {
+        let alliance = app_id == crate::unyt_service::UNYT_APP_ID;
+        if alliance {
+            bump_alliance_generation();
+        }
+        AllianceMutation(alliance)
+    }
+}
+
+impl Drop for AllianceMutation {
+    fn drop(&mut self) {
+        if self.0 {
+            bump_alliance_generation();
+        }
+    }
+}
+
+#[cfg(test)]
+mod alliance_generation_tests {
+    use super::*;
+
+    #[test]
+    fn an_alliance_install_or_removal_moves_the_generation_at_start_and_end() {
+        let before = alliance_generation();
+        {
+            let _m = AllianceMutation::begin(crate::unyt_service::UNYT_APP_ID);
+            assert_eq!(alliance_generation(), before + 1);
+        }
+        assert_eq!(alliance_generation(), before + 2);
+    }
+
+    #[test]
+    fn another_app_leaves_the_generation_alone() {
+        let before = alliance_generation();
+        drop(AllianceMutation::begin("some-other-app"));
+        assert_eq!(alliance_generation(), before);
+    }
+    #[test]
+    fn bound_calls_reject_a_changed_dna_or_agent_before_any_zome_write() {
+        use holochain::prelude::{AgentPubKey, CellId, DnaHash};
+        let a = CellId::new(
+            DnaHash::from_raw_32(vec![1; 32]),
+            AgentPubKey::from_raw_32(vec![2; 32]),
+        );
+        let b = CellId::new(
+            DnaHash::from_raw_32(vec![3; 32]),
+            AgentPubKey::from_raw_32(vec![2; 32]),
+        );
+        let another_agent = CellId::new(
+            DnaHash::from_raw_32(vec![1; 32]),
+            AgentPubKey::from_raw_32(vec![4; 32]),
+        );
+        assert!(check_selected_cell(&a, Some(&a)).is_ok());
+        assert!(check_selected_cell(&b, Some(&a)).is_err());
+        assert!(check_selected_cell(&another_agent, Some(&a)).is_err());
+        assert!(
+            check_selected_cell(&b, None).is_ok(),
+            "ordinary unbound language calls are unchanged"
+        );
     }
 }

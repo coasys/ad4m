@@ -9,6 +9,7 @@ A **neighbourhood** is a perspective shared between agents through a link langua
 ## Parts
 - [Publishing and joining](publishing-and-joining.md): how a perspective becomes a neighbourhood, how an agent joins one, and co-owners on one executor.
 - [Neighbourhood sync](sync.md): the perspective's sync loops and states, the commit queue, and inbound diffs.
+- [Neighbourhood status](status.md): what one perspective's sync and link language report, and the link language's log.
 - [Presence and signals](presence-and-signals.md): telepresence: online status, other agents, signals and broadcasts.
 - [Neighbourhood calls](calls.md): audio and video calls among members, over mesh or the SFU.
 

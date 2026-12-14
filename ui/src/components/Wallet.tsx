@@ -122,12 +122,12 @@ const Wallet = () => {
 
       // Fetch balance
       try {
-        const balStr = await client.runtime.unytWalletBalance();
-        if (balStr) {
-          try {
-            setBalance(JSON.parse(balStr));
-          } catch {
-            setBalance({ wHOT: balStr });
+        const bal = await client.runtime.unytWalletBalance();
+        if (bal !== null && bal !== undefined) {
+          if (typeof bal === "object" && !Array.isArray(bal)) {
+            setBalance(bal as any);
+          } else {
+            setBalance({ wHOT: String(bal) });
           }
         }
       } catch (e: any) {
@@ -147,14 +147,9 @@ const Wallet = () => {
       // Fetch history
       {
         try {
-          const histStr = await client.runtime.unytWalletHistory(undefined, 50);
-          if (histStr) {
-            try {
-              const parsed = JSON.parse(histStr);
-              setHistory(parsed);
-            } catch {
-              setHistory([]);
-            }
+          const hist = await client.runtime.unytWalletHistory(undefined, 50);
+          if (hist !== null && hist !== undefined) {
+            setHistory(Array.isArray(hist) ? (hist as any) : []);
           }
         } catch (e: any) {
           console.error("Failed to fetch history:", e);
@@ -216,8 +211,8 @@ const Wallet = () => {
         resolved,
         sendAmount,
       );
-      setSendResult(result?.message || "Unknown result");
-      if (result?.success) {
+      setSendResult(result || "Sent");
+      if (result) {
         setSendRecipient("");
         setSendAmount("");
         fetchWalletData();
@@ -234,10 +229,10 @@ const Wallet = () => {
     setReinstalling(true);
     try {
       const result = await client.runtime.unytReinstallDna();
-      if (result?.success) {
+      if (result) {
         fetchWalletData();
       } else {
-        setError(result?.message || "Reinstall failed");
+        setError("Reinstall failed");
       }
     } catch (e: any) {
       setError(`Reinstall error: ${e.message}`);
