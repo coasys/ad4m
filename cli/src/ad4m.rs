@@ -292,7 +292,18 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         Domain::Expression { command } => expression::run(ad4m_client, command).await?,
         Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
         Domain::Tui => {
-            tui::run(ad4m_client, executor_url).await?;
+            let auth = if args.admin_credential.is_some() {
+                "admin credential (--admin-credential)".to_string()
+            } else if args.no_capability {
+                "none (--no-capability)".to_string()
+            } else if login::stored_token(&executor_url)?.is_some() {
+                "stored token (ad4m login)".to_string()
+            } else {
+                "none (loopback without a stored token)".to_string()
+            };
+            let cli =
+                tui::admin::CliSettings::collect(&executor_url, auth, args.allow_insecure_remote);
+            tui::run(ad4m_client, executor_url, cli).await?;
         }
         Domain::Log => unreachable!("log returns above"),
     }
