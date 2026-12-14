@@ -624,6 +624,7 @@ struct SubscribedQuery {
     subscriber: Option<String>,
     /// The agent whose view of the perspective the query runs on: the shared links and the
     /// agent's own `Local` links. `None` reads the shared links alone.
+    widened: bool,
     viewer: Option<String>,
 }
 
@@ -645,6 +646,7 @@ impl SubscribedQuery {
             revision: 0,
             connection,
             subscriber,
+            widened: false,
             viewer,
         }
     }
@@ -973,7 +975,8 @@ struct PerspectiveShapeResolver<'a> {
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
     fn has_type_rule(&self, class: &str) -> bool {
-        !self.store.types_dirty()
+        !self.store.reads_unadmitted()
+            && !self.store.types_dirty()
             && self
                 .store
                 .type_rules()
@@ -3057,7 +3060,7 @@ impl PerspectiveInstance {
 
     /// This perspective with the links that are not admitted (a failed signature, `cantCheck`,
     /// `flagged`) in its dataset too ([`SparqlStore::with_unadmitted`]): what an export reads.
-    /// No client read runs on it.
+    /// Also used for explicit caller opt-ins.
     pub(crate) fn with_unadmitted(&self) -> PerspectiveInstance {
         let mut view = self.clone();
         view.sparql_store = Arc::new(self.sparql_store.with_unadmitted());
@@ -6833,12 +6836,13 @@ impl PerspectiveInstance {
         if !is_sparql_query(&query) {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
-        let subscribed_query = SubscribedQuery::new(
+        let mut subscribed_query = SubscribedQuery::new(
             query.clone(),
             connection_id,
             subscriber,
             self.viewer().map(str::to_string),
         );
+        subscribed_query.widened = self.sparql_store.reads_unadmitted();
         let first_result = async { self.sparql_query_stopped(stop, &query) };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
@@ -6894,6 +6898,7 @@ impl PerspectiveInstance {
             revision: 0,
             connection: connection_id,
             subscriber,
+            widened: self.sparql_store.reads_unadmitted(),
             viewer: self.viewer().map(str::to_string),
         };
         let first_result =
@@ -6939,6 +6944,7 @@ impl PerspectiveInstance {
                         query.predicates.clone(),
                         query.model_query_params.clone(),
                         query.viewer.clone(),
+                        query.widened,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -6976,16 +6982,17 @@ impl PerspectiveInstance {
             String,
             Option<ModelSubscriptionParams>,
             Option<String>,
+            bool,
         );
         let mut groups: Vec<Group> = Vec::new();
         let mut evaluations: HashMap<String, usize> = HashMap::new();
 
         // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params, viewer) in queries {
+        for (id, query_string, sub_predicates, model_params, viewer, widened) in queries {
             // The writes this subscription's agent sees: the shared ones and its own private ones.
             let changed_predicates =
                 shared_changes.seen_by(viewer.as_ref().and_then(|v| private_changes.get(v)));
-            if reresolved.contains(&id) {
+            if widened || reresolved.contains(&id) {
                 // A subscription over an abstract class resolved again this
                 // pass: what it reads moved, so it runs whatever was written.
             }
@@ -7036,7 +7043,7 @@ impl PerspectiveInstance {
             // holding it. A client that retried a slow subscribe and left the
             // earlier ones behind then costs one evaluation, not one per retry.
             let key = format!(
-                "{}\u{0}{}",
+                "{widened}{}\u{0}{}",
                 viewer.as_deref().unwrap_or(""),
                 subscriptions::evaluation_key(&query_string, model_params.as_ref())
             );
@@ -7044,15 +7051,20 @@ impl PerspectiveInstance {
                 Some(&i) => groups[i].0.push(id),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params, viewer));
+                    groups.push((vec![id], query_string, model_params, viewer, widened));
                 }
             }
         }
 
-        for (ids, query_string, model_params, viewer) in groups {
+        for (ids, query_string, model_params, viewer, widened) in groups {
             // Each future returns Option<(ids, new_result)> instead of locking individually.
             // This avoids a lock convoy where N futures all contend on subscribed_queries.
             let self_clone = self.viewed_as(viewer.as_deref());
+            let self_clone = if widened {
+                self_clone.with_unadmitted()
+            } else {
+                self_clone
+            };
             if let Some(params) = model_params {
                 // Model subscriptions run through the runner, which puts the
                 // run on a blocking slot itself and shares it with identical

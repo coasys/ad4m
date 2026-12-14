@@ -813,6 +813,16 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 ));
             }
             let perspective = guarded_perspective_as(&params, &ctx).await?;
+            let perspective = if serde_json::from_str::<Value>(&model.query_json)?
+                .get("includeUnverified")
+                .and_then(Value::as_bool)
+                .or(body.include_unverified)
+                == Some(true)
+            {
+                perspective.with_unadmitted()
+            } else {
+                perspective
+            };
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .model_subscribe_and_query(
@@ -832,6 +842,11 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
             }
             let perspective = guarded_perspective_as(&params, &ctx).await?;
+            let perspective = if body.include_unverified == Some(true) {
+                perspective.with_unadmitted()
+            } else {
+                perspective
+            };
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .subscribe_and_query(
@@ -2394,6 +2409,8 @@ pub struct PerspectiveQueryParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveSubscribeParams {
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     pub uuid: String,
     pub subscription_id: String,
     #[ts(optional)]

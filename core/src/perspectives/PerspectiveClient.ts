@@ -44,12 +44,12 @@ function classParams(className: string | string[]): { class_name: string } | { c
     return Array.isArray(className) ? { class_names: className } : { class_name: className }
 }
 
-type LiveQueryText = { sparql: string } | { className: string | string[], queryJson: string }
+type LiveQueryText = { sparql: string, includeUnverified?: boolean } | { className: string | string[], queryJson: string }
 
 /** What a live query sends to open, besides the perspective and the subscription id: its key's params. */
 function subscribeWire(query: LiveQueryText) {
     return 'sparql' in query
-        ? { sparql: query.sparql }
+        ? { sparql: query.sparql, includeUnverified: query.includeUnverified }
         : { model: { ...(Array.isArray(query.className) ? { classNames: query.className } : { className: query.className }), queryJson: query.queryJson } }
 }
 

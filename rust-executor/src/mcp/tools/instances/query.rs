@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 /// Parameters for querying instances of a class
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceQueryParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Subject class name as listed by describe_perspective
@@ -38,6 +39,7 @@ pub struct InstanceQueryParams {
 /// Parameters for reading one instance
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceGetParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Subject class name as listed by describe_perspective
@@ -56,6 +58,11 @@ impl Ad4mMcpHandler {
         let (perspective, gate) = match self.gated_readable_perspective(&p.perspective_id).await {
             Ok(v) => v,
             Err(e) => return e,
+        };
+        let perspective = if p.include_unverified == Some(true) {
+            perspective.with_unadmitted()
+        } else {
+            perspective
         };
         let (class_name, shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
@@ -101,6 +108,11 @@ impl Ad4mMcpHandler {
         let (perspective, gate) = match self.gated_readable_perspective(&p.perspective_id).await {
             Ok(v) => v,
             Err(e) => return e,
+        };
+        let perspective = if p.include_unverified == Some(true) {
+            perspective.with_unadmitted()
+        } else {
+            perspective
         };
         let (class_name, _shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,

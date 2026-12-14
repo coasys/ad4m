@@ -1315,9 +1315,9 @@ export class PerspectiveProxy {
      *  live.dispose();
      *  ```
      */
-    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions = {}): LiveQuery<T> {
+    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions & { includeUnverified?: boolean } = {}): LiveQuery<T> {
         return this.#client.liveQuery<T>(
-            this.uuid, { sparql },
+            this.uuid, { sparql, includeUnverified: options.includeUnverified },
             // A copy: the subscription keeps the raw result to apply later diffs to.
             rows => structuredClone(rows),
             options,

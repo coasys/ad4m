@@ -497,8 +497,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `proofValid` `true`; so does the shape registry (`shape_registry`, behind `shapes`,
   `class_names`, `class_keys`, and the diff `register_shapes` makes), as `load_shape` does, so
   a class a peer sent with links that do not count is no class and a counting copy is written
-  over it. A link that is not `valid` sits in the store's unadmitted graph: no client read
-  returns it. A reader inside the executor gets it from the `with_unadmitted` handle, with its
+  over it. Caller queries can opt into the unadmitted graph with `includeUnverified` via `with_unadmitted`, retaining each link’s
   `verdict` (the perspective export does). Removal does not check the verdict.
 
 ## DID resolution (`identity.resolve`)
