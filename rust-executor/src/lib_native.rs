@@ -666,12 +666,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     if let Err(reason) =
         crate::config::refuse_multi_user_from_db(&config.admin_credential, multi_user_on)
             .and_then(|()| {
-                crate::config::refuse_custody_channel_with_multi_user(
-                    config.custody_channel == Some(true),
-                    multi_user_on,
-                )
-            })
-            .and_then(|()| {
                 crate::config::refuse_custody_channel_without_its_credential(
                     config.custody_channel == Some(true),
                     &config.custody_credential,

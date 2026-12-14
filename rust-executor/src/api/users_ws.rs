@@ -35,11 +35,8 @@ async fn set_multi_user_enabled(
             crate::config::MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR,
         ));
     }
-    crate::config::refuse_custody_channel_with_multi_user(
-        crate::config::custody_channel_on(),
-        body.enabled,
-    )
-    .map_err(WsRpcError::forbidden)?;
+    // The custody channel stays on with multi-user mode: it serves only the owner's main
+    // agent; tenants never reach custody (Nico 2026-12-14).
 
     crate::db_backend::db_backend()
         .set_multi_user_enabled(body.enabled)
@@ -639,8 +636,9 @@ mod operator_tests {
             custody_channel: Some(true),
             ..Default::default()
         });
-        let custody_refused = set(true).await.unwrap_err();
+        let custody_allowed = set(true).await;
         let custody_mode = crate::user_management::is_multi_user_enabled();
+        let _ = set(false).await;
 
         set_mode(saved_mode);
         *GLOBAL_AD4M_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = saved_config;
@@ -653,13 +651,12 @@ mod operator_tests {
         assert!(!refused_mode, "the refused call left multi-user mode on");
         assert_eq!(turned_off.unwrap(), json!(true));
         assert_eq!(credentialed.unwrap(), json!(true));
-        // An executor with the custody channel never turns multi-user mode on.
-        assert_eq!(custody_refused.code, 403, "{}", custody_refused.message);
-        assert_eq!(
-            custody_refused.message,
-            crate::config::CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
+        // The custody channel (owner's main agent only) does not stop multi-user mode.
+        assert_eq!(custody_allowed.unwrap(), json!(true));
+        assert!(
+            custody_mode,
+            "multi-user mode did not turn on with the custody channel"
         );
-        assert!(!custody_mode, "the refused call left multi-user mode on");
     }
 }
 
