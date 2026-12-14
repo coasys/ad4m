@@ -6162,3 +6162,111 @@ async fn a_users_instance_calls_count_on_its_did() {
     );
     assert_eq!(user.queries.load(Ordering::Relaxed), u_queries_before + 1);
 }
+
+#[tokio::test]
+async fn include_unverified_is_per_read() {
+    use crate::mcp::tools::{labelled, perspectives::QueryLinksParams};
+    use crate::types::{Link, LinkExpression, LinkStatus};
+    let (p, _, _) = setup_perspective_no_llm(&[("User", USER_SDNA)]).await;
+    let uuid = p.persisted.load().uuid.clone();
+    let signer = crate::agent::signatures::TestSigner::generate();
+    let pred = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    for id in ["valid", "unknown", "unsigned", "private"] {
+        for (predicate, target) in [
+            (pred, "ns://User"),
+            ("ns://user_name", "literal:string:Alice"),
+        ] {
+            let data = Link {
+                source: format!("test://{id}"),
+                predicate: Some(predicate.into()),
+                target: target.into(),
+            };
+            let mut link: LinkExpression = if id == "unknown" {
+                signer.sign_anchored(data, 0)
+            } else {
+                signer.sign(data)
+            }
+            .into();
+            if id == "unsigned" {
+                link.proof.signature.clear();
+            }
+            link.status = Some(if id == "private" {
+                LinkStatus::Local
+            } else {
+                LinkStatus::Shared
+            });
+            p.viewed_as(Some(&signer.did))
+                .sparql_store
+                .add_link(&link)
+                .unwrap();
+        }
+    }
+    register_perspective(uuid.clone(), p);
+    let _guard = PerspectiveGuard(uuid.clone());
+    let h = Ad4mMcpHandler::new(admin_context(false));
+    for flag in [None, Some(true), Some(false)] {
+        let wide = flag == Some(true);
+        let links = parse(
+            &h.query_links(Parameters(QueryLinksParams {
+                perspective_id: uuid.clone(),
+                include_unverified: flag,
+                source: None,
+                predicate: Some(pred.into()),
+                target: Some("ns://User".into()),
+            }))
+            .await,
+        );
+        let rows = links.as_array().unwrap();
+        assert_eq!(rows.len(), if wide { 3 } else { 1 }, "{links}");
+        for (id, kind) in [
+            ("valid", "valid"),
+            ("unknown", "cantCheck"),
+            ("unsigned", "invalid"),
+        ] {
+            if id != "valid" && !wide {
+                continue;
+            }
+            let row = rows
+                .iter()
+                .find(|r| r["source"] == format!("test://{id}"))
+                .unwrap();
+            assert_eq!(row["proof"]["valid"], id == "valid", "{row}");
+            assert_eq!(row["verdict"]["kind"], kind, "{row}");
+        }
+        let instances = h
+            .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: flag,
+                perspective_id: uuid.clone(),
+                class_name: "User".into(),
+                filter: None,
+                parent: None,
+                limit: None,
+                offset: None,
+            }))
+            .await;
+        let model: String = h.call(
+"perspective.modelQuery",
+json!({"uuid":uuid,"class_name":"User","query_json":json!({"includeUnverified":wide}).to_string()}),
+labelled("model")).await.unwrap();
+        let sparql: String = h.call(
+"perspective.querySparql",
+json!({"uuid":uuid,"includeUnverified":flag,"query":format!("SELECT ?s WHERE {{ ?s <{pred}> <ns://User> }}")}),
+labelled("sparql")).await.unwrap();
+        for result in [instances, model, sparql] {
+            assert!(result.contains("test://valid"), "{result}");
+            assert!(!result.contains("test://private"), "{result}");
+            for id in ["test://unknown", "test://unsigned"] {
+                assert_eq!(result.contains(id), wide, "{result}");
+            }
+        }
+        let one = h
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "User".into(),
+                base_uri: "test://unknown".into(),
+                include_unverified: flag,
+            }))
+            .await;
+        assert_eq!(parse(&one)["id"] == "test://unknown", wide, "{one}");
+    }
+}

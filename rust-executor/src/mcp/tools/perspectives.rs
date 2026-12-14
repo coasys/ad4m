@@ -320,6 +320,8 @@ impl Ad4mMcpHandler {
                     "target": l.data.target,
                     "timestamp": l.timestamp,
                     "author": l.author,
+                    "proof": {"valid": l.proof.valid},
+                    "verdict": l.verdict,
                 }));
             }
         }
