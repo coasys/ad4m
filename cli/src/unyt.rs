@@ -559,7 +559,10 @@ impl std::error::Error for IndexError {}
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
     let path = res.url().path().to_string();
-    let text = res.text().await.unwrap_or_default();
+    let text = res
+        .text()
+        .await
+        .with_context(|| format!("{what}: reading index response body"))?;
     let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
@@ -642,6 +645,14 @@ pub(crate) const INDEX_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration:
 
 impl IndexClient {
     pub fn new(base: &str) -> Result<Self> {
+        Self::with_timeouts(base, INDEX_CONNECT_TIMEOUT, INDEX_TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: &str,
+        connect: std::time::Duration,
+        total: std::time::Duration,
+    ) -> Result<Self> {
         let base = validate_index_url(base)?;
         Ok(IndexClient {
             base: base.as_str().trim_end_matches('/').to_string(),
@@ -656,8 +667,8 @@ impl IndexClient {
                 } else {
                     builder
                 }
-                .connect_timeout(INDEX_CONNECT_TIMEOUT)
-                .timeout(INDEX_TOTAL_TIMEOUT)
+                .connect_timeout(connect)
+                .timeout(total)
                 .build()?
             },
         })
@@ -1897,6 +1908,38 @@ mod tests {
         }
         let second = export_recovered_provision(&recovery, &lost.provision).unwrap();
         assert_ne!(file, second);
+    }
+
+    #[tokio::test]
+    async fn index_deadline_covers_stalled_response_body_reads() {
+        use std::time::Duration;
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/hosts/me")
+            .with_chunked_body(|writer| {
+                writer.write_all(b"{")?;
+                writer.flush()?;
+                std::thread::sleep(Duration::from_millis(300));
+                writer.write_all(b"}")
+            })
+            .create_async()
+            .await;
+        let index = IndexClient::with_timeouts(
+            &server.url(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), index.me(&session(&server)))
+            .await
+            .expect("request deadline must release the caller")
+            .unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_timeout())),
+            "{error:#}"
+        );
     }
 
     #[test]

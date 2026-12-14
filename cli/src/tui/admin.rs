@@ -434,24 +434,20 @@ pub(crate) async fn run_action(
     }
 }
 
-/// Where the TUI saves a provision the index issued but the cache could not
-/// keep: a private directory beside the session file.
-fn recovery_dir(session_file: &std::path::Path) -> PathBuf {
-    session_file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."))
+/// Keep recovery independent from a possibly broken overridden session/cache
+/// directory: exports always live under the CLI config directory.
+fn recovery_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ad4m")
         .join("unyt-recovery")
 }
 
 /// Turns a [`unyt::ProvisionNotSaved`] into a notice naming a private export,
 /// since the TUI owns the terminal and cannot print the provision.
-fn recover_unsaved_provision(
-    session_file: &std::path::Path,
-    error: anyhow::Error,
-) -> anyhow::Error {
+fn recover_unsaved_provision(export_dir: &std::path::Path, error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<unyt::ProvisionNotSaved>() {
-        Ok(lost) => match unyt::export_recovered_provision(&recovery_dir(session_file), &lost.provision) {
+        Ok(lost) => match unyt::export_recovered_provision(export_dir, &lost.provision) {
             Ok(file) => anyhow!(
                 "{lost}. The provision was saved privately at {}: run `ad4m unyt join --provision-file {}` instead of requesting another proof",
                 file.display(),
@@ -532,7 +528,7 @@ async fn perform(
                 },
             )
             .await
-            .map_err(|e| recover_unsaved_provision(&path, e))?;
+            .map_err(|e| recover_unsaved_provision(&recovery_dir(), e))?;
             ActionResult::Done("Join submitted; installing in the background.".to_string())
         }
         Action::UnytReset => {
@@ -933,6 +929,35 @@ mod tests {
             }
             _ => panic!("expected the terms step"),
         }
+    }
+
+    #[test]
+    fn tui_cache_failure_exports_the_provision_and_reports_its_private_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let provision = json!({"roles": {"alliance": {"membrane_proof": "private-proof"}}});
+        let error = unyt::ProvisionNotSaved {
+            path: dir.path().join("broken-cache.json"),
+            provision: provision.clone(),
+            cause: "storage failure".into(),
+        };
+        let message = recover_unsaved_provision(dir.path(), error.into()).to_string();
+        let files = std::fs::read_dir(dir.path()).unwrap().collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let file = files[0].as_ref().unwrap().path();
+        assert!(message.contains(file.to_str().unwrap()));
+        assert!(message.contains("--provision-file"));
+        assert!(!message.contains("private-proof"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+            provision
+        );
+        assert_eq!(
+            recovery_dir(),
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("ad4m")
+                .join("unyt-recovery")
+        );
     }
 
     #[test]
