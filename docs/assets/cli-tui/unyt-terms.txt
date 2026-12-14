@@ -10,12 +10,12 @@
  │                                                                                                │
  │Executor wallet (runtime.unytStatus)                                                            │
  │  installed: false                                                                              │
- │  networkS┌Accept the beta terms?────────────────────────────────────────────────────┐          │
+ │  networkSeed: unyt-beta                                                                        │
+ │          ┌Accept the beta terms?────────────────────────────────────────────────────┐          │
  │          │Register op@example.org. Terms version 2026-11:                           │          │
  │          │Beta service. No warranty.                                                │          │
  │          │You may be removed at any time.                                           │          │
- │          │                                                                          │          │
- │          │y yes   n/Esc no                                                          │          │
+ │          │y yes  n/Esc no  j/k/PgUp/PgDn scroll                                     │          │
  │          └──────────────────────────────────────────────────────────────────────────┘          │
  │                                                                                                │
  │                                                                                                │

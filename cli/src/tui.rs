@@ -1487,9 +1487,26 @@ mod tests {
             .backend()
             .buffer()
             .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn assert_terminal_snapshot(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/snapshots")
+            .join(name);
+        if std::env::var_os("UPDATE_TUI_SNAPSHOTS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            actual,
+            "terminal snapshot {}",
+            path.display()
+        );
     }
 
     #[test]
@@ -1560,6 +1577,7 @@ mod tests {
             },
         }));
         let first = rendered(&model, 100, 32);
+        assert_terminal_snapshot("beta-terms-top.txt", &first);
         assert!(first.contains("Scroll to end"));
         assert!(!first.contains("FINAL TERM"));
         assert!(handle_key(&mut model, &test_key(KeyCode::Char('y'))).is_none());
@@ -1568,6 +1586,7 @@ mod tests {
             rendered(&model, 100, 32);
         }
         let last = rendered(&model, 100, 32);
+        assert_terminal_snapshot("beta-terms-end.txt", &last);
         assert!(last.contains("FINAL TERM"));
         assert!(last.contains("y yes"));
         handle_key(&mut model, &test_key(KeyCode::PageUp));

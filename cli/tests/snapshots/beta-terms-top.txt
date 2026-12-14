@@ -1,0 +1,32 @@
+            ┌Accept the beta terms?────────────────────────────────────────────────────┐            
+ ┌ad4m tui  │Register alice@example.org. Terms version v1:                             │──────────┐ 
+ │Node statu│xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx│          │ 
+ └──────────│xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx│──────────┘ 
+ ┌──────────│xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx│──────────┐ 
+ │Executor: │xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx│          │ 
+ │Agent stat│xxxx                                                                      │          │ 
+ │Runtime in│A term.                                                                   │          │ 
+ │Health: ch│A term.                                                                   │          │ 
+ │Uptime: un│A term.                                                                   │          │ 
+ │Network: u│A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ │          │A term.                                                                   │          │ 
+ └──────────│A term.                                                                   │──────────┘ 
+ ┌Status────│A term.                                                                   │──────────┐ 
+ │          │A term.                                                                   │          │ 
+ └──────────│A term.                                                                   │──────────┘ 
+ ┌Keys──────│A term.                                                                   │──────────┐ 
+ │1-5/tab sc│A term.                                                                   │          │ 
+ └──────────│Scroll to end: j/k/PgUp/PgDn; n/Esc no                                    │──────────┘ 
+            └──────────────────────────────────────────────────────────────────────────┘            
