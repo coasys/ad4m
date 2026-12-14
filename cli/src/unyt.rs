@@ -37,8 +37,10 @@ pub enum UnytFunctions {
     },
     /// Enter the 6-digit code from the verification email, or send a new one.
     VerifyEmail {
-        #[arg(long, required_unless_present = "resend")]
+        /// The 6-digit code from the verification email.
+        #[arg(long)]
         code: Option<String>,
+        /// Send a new code to the account's email instead of verifying a code.
         #[arg(long)]
         resend: bool,
     },
@@ -81,12 +83,14 @@ pub enum UnytFunctions {
 impl UnytFunctions {
     /// Check local prerequisites before trying to connect to the executor.
     pub fn preflight(&self) -> Result<()> {
+        // The commands that need a hosting session say so before auth and the
+        // executor connection, so a person without one gets login/signup guidance.
         if matches!(
             self,
             Self::Join {
                 provision_file: None,
                 ..
-            }
+            } | Self::RequestProof { .. }
         ) {
             load_session(&session_path())?;
         }
@@ -139,9 +143,18 @@ pub struct HostSession {
     pub email: String,
 }
 
+/// The session file the Unyt commands use. `SESSION_ENV` is read only here;
+/// everything that decides or acts on the session takes the resolved path as
+/// an argument.
 pub fn session_path() -> PathBuf {
-    if let Ok(p) = std::env::var(SESSION_ENV) {
-        return PathBuf::from(p);
+    session_path_for(std::env::var(SESSION_ENV).ok().map(PathBuf::from))
+}
+
+/// The resolution with `AD4M_HOSTING_SESSION` already read: an override wins,
+/// else `<config dir>/ad4m/hosting-session.json`.
+fn session_path_for(override_path: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = override_path {
+        return p;
     }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -178,6 +191,163 @@ fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
     }
 }
 
+/// The file names of the provision caches beside `session_file`:
+/// `<name>.proof-<key hash>.json`, as [`proof_path`] writes them — the hash is
+/// 64 lowercase hex chars (SHA-256). The match is exact: a sibling like
+/// `<name>.proof-backup.json` is no cache of this session and stays.
+fn proof_file_name(name: &str) -> impl Fn(&std::ffi::OsStr) -> bool {
+    let prefix = format!("{name}.proof-");
+    move |file_name: &std::ffi::OsStr| {
+        let file_name = file_name.to_string_lossy();
+        let Some(hex) = file_name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            return false;
+        };
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+/// Whether the session file `session_file` — and so the provision caches
+/// beside it — resolves inside `canonical_target`, the reset's canonical
+/// target. The session resolves against the existing filesystem
+/// (`init::canonical_through_existing`, the resolution the wipe applies to
+/// its own target): a case-insensitive volume folds an equal spelling onto
+/// the same path, and a missing tail lands inside its canonical existing
+/// ancestor. `init --reset` refuses then: the cleanup after the wipe removes
+/// what the session names, and the folder's `executor.lock` is the file the
+/// reset holds.
+pub(crate) fn session_in_reset_target(
+    session_file: &Path,
+    canonical_target: &Path,
+) -> Result<bool> {
+    let resolved = rust_executor::init::canonical_through_existing(session_file)
+        .map_err(|e| anyhow!("AD4M_HOSTING_SESSION names {}: {e}", session_file.display()))?;
+    Ok(resolved.starts_with(canonical_target))
+}
+
+/// The session path the cleanup after the wipe uses: `session_file` with its
+/// parent resolved to canonical form before the wipe. The wipe may delete a
+/// directory the spelling goes through — a symlinked `session-dir` inside the
+/// data folder pointing outside — and the original spelling then resolves to
+/// nothing, so the session and the provision caches it really names would
+/// survive. The selected filename is kept, never resolved through, and a
+/// parent that cannot be resolved keeps the given spelling.
+///
+/// A `session_file` that names no file is refused, never normalized: a
+/// trailing separator (`file_name` folds it onto the directory's own name —
+/// a file the operator never meant) or a final component that is `.` or
+/// `..`, which `file_name` folds away entirely, or no final component at
+/// all (the filesystem root).
+pub(crate) fn session_path_before_wipe(session_file: &Path) -> Result<PathBuf> {
+    // `file_name` and the components see past a trailing separator and fold
+    // `.`/`..` into what came before, so the spelled final segment is
+    // checked on the raw bytes before either of them.
+    let bytes = session_file.as_os_str().as_encoded_bytes();
+    let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    if bytes.last().is_some_and(|&b| is_sep(b)) {
+        bail!(
+            "AD4M_HOSTING_SESSION names {}: it ends in a separator — point it \
+             at the session file, not a directory",
+            session_file.display()
+        );
+    }
+    let tail = bytes
+        .iter()
+        .rposition(|&b| is_sep(b))
+        .map_or(bytes, |i| &bytes[i + 1..]);
+    if matches!(tail, b"." | b"..") || session_file.file_name().is_none() {
+        bail!(
+            "AD4M_HOSTING_SESSION names {}: its final component is not a file \
+             name — point it at the session file",
+            session_file.display()
+        );
+    }
+    let name = session_file.file_name().expect("the check above passed");
+    let parent = session_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(rust_executor::init::canonical_through_existing(parent)
+        .map(|parent| parent.join(name))
+        .unwrap_or_else(|_| session_file.to_path_buf()))
+}
+
+/// Removes the saved session at `session_file` and every provision cache beside
+/// it — never the folder or anything else it holds: `AD4M_HOSTING_SESSION` may
+/// point into a directory of unrelated files, and a `--data-path` may make that
+/// directory the executor's data folder. `init --reset` calls this once the
+/// executor's agent is deleted: session and provisions name a key that is gone.
+/// Missing files are fine.
+///
+/// `held` is the lock the reset holds on the wiped folder: whatever resolves
+/// to its file — the session path under a spelling the volume folds onto it,
+/// another hard link to it, a proof cache that is it — is skipped, never
+/// unlinked. And a session file is never a data folder's `executor.lock`:
+/// spelled or resolved to that name — another folder's lock, say — it is
+/// refused outright.
+pub fn remove_saved_session(
+    session_file: &Path,
+    held: &rust_executor::exit::DataFolderLock,
+) -> Result<()> {
+    if !held.holds_file(session_file) {
+        let lock_name = std::ffi::OsStr::new(rust_executor::exit::DataFolderLock::FILE_NAME);
+        let names_lock = session_file.file_name() == Some(lock_name)
+            || session_file
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .and_then(Path::file_name)
+                == Some(lock_name);
+        if names_lock {
+            bail!(
+                "refusing to remove the session file {}: it names a data \
+                 folder's executor.lock, not a host session",
+                session_file.display()
+            );
+        }
+        if session_file.exists() {
+            std::fs::remove_file(session_file).with_context(|| {
+                format!(
+                    "could not remove the session file {}",
+                    session_file.display()
+                )
+            })?;
+        }
+    }
+    let name = session_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() {
+        return Ok(());
+    }
+    let dir = session_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let is_proof = proof_file_name(&name);
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if is_proof(&entry.file_name())
+                && entry.file_type()?.is_file()
+                && !held.holds_file(&entry.path())
+            {
+                std::fs::remove_file(entry.path()).with_context(|| {
+                    format!(
+                        "could not remove the provision cache {}",
+                        entry.path().display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Export a raw provision for `join --provision-file` without replacing any existing
 /// file, such as the session or the bound retry cache.
 fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -200,13 +370,21 @@ fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
-    let bytes = std::fs::read(path).with_context(|| {
-        format!(
-            "no host session at {} — run `ad4m unyt host-signup` or `ad4m unyt login` first",
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "not logged in (no host session at {}): run `ad4m unyt login --email \
+             <email>` (existing account) or `ad4m unyt host-signup --email \
+             <email>` (new)",
             path.display()
-        )
-    })?;
-    let session: HostSession = serde_json::from_slice(&bytes)?;
+        ),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read the host session at {}", path.display()))
+        }
+    };
+    let session: HostSession = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid host session at {}", path.display()))?;
     validate_index_url(&session.index)?;
     Ok(session)
 }
@@ -270,28 +448,82 @@ pub struct IndexClient {
     http: reqwest::Client,
 }
 
+/// A non-success index answer. `status` and the body's optional `code` stay
+/// machine-readable so a caller can add guidance for a known failure (e.g.
+/// signup on a registered email); `message` is the composed user-facing text.
+#[derive(Debug)]
+struct IndexError {
+    status: u16,
+    code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IndexError {}
+
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
+    let path = res.url().path().to_string();
     let text = res.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
-    let msg = body
+    let code = body.get("code").and_then(Value::as_str).map(str::to_string);
+    let status_text = match &code {
+        Some(code) => format!("{} ({code})", status.as_u16()),
+        None => status.as_u16().to_string(),
+    };
+    // A 404 whose body is a router's generic "Not Found" means the index has no
+    // such route. A resource 404 (`{"error":"Host not found"}`) is not that.
+    let route_not_found = body
         .get("error")
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| text.chars().take(300).collect());
-    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-    Err(anyhow!(
-        "{what}: index answered {}{}: {msg}",
-        status.as_u16(),
-        if code.is_empty() {
-            String::new()
+        .is_none_or(|e| e.trim().eq_ignore_ascii_case("not found"));
+    let missing_route = if status.as_u16() == 404 && route_not_found {
+        format!(" — the hosting index has no {path}: is it an older version?")
+    } else {
+        String::new()
+    };
+    let message = if let Some(msg) = body.get("error").and_then(Value::as_str) {
+        format!("{what}: index answered {status_text}: {msg}{missing_route}")
+    } else if !body.is_null() {
+        format!(
+            "{what}: index answered {status_text}: {}{missing_route}",
+            body.to_string().chars().take(300).collect::<String>()
+        )
+    } else {
+        // A non-JSON error body is usually a proxy's or an older index's HTML
+        // error page: report status and a hint, never the raw body.
+        let snippet: String = text
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        if status.as_u16() == 404 {
+            format!("{what}: the hosting index has no {path} (404) — is it an older version?")
+        } else if snippet.is_empty() {
+            format!("{what}: index answered {status_text} with an empty body — is it an older version or behind a proxy?")
+        } else if snippet.contains('<') {
+            format!("{what}: index answered {status_text} with an HTML error page — is it an older version or behind a proxy?")
         } else {
-            format!(" ({code})")
+            format!("{what}: index answered {status_text}: {snippet}")
         }
-    ))
+    };
+    Err(IndexError {
+        status: status.as_u16(),
+        code,
+        message,
+    }
+    .into())
 }
 
 fn validate_index_url(base: &str) -> Result<reqwest::Url> {
@@ -619,11 +851,21 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             index,
             accept_terms,
         } => {
+            let index_url = index.clone();
             let index = IndexClient::new(&index)?;
             let terms = index.terms().await?;
             accept_beta_terms(&terms, accept_terms)?;
             let password = read_password()?;
-            let s = index.register(&email, &password, &terms).await?;
+            let s = index.register(&email, &password, &terms).await.map_err(|e| {
+                // The index answers 409 {"error": "Email already registered"}.
+                if e.downcast_ref::<IndexError>().is_some_and(|i| {
+                    i.status == 409 || i.message.contains("already registered")
+                }) {
+                    anyhow!("this email already has a host account: use `ad4m unyt login --email {email} --index {index_url}`")
+                } else {
+                    e
+                }
+            })?;
             save_session(&path, &s)?;
             println!(
                 "Registered host {} on {}. A 6-digit code was sent to {}: run `ad4m unyt verify-email --code <code>`.",
@@ -645,6 +887,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             } else if let Some(code) = code {
                 index.verify_email(&s, &code).await?;
                 println!("Email verified. Next, on the executor machine: `ad4m --admin-credential <credential> unyt join`.");
+            } else {
+                bail!("no --code and no --resend: run `ad4m unyt verify-email --resend` to get a code, then `ad4m unyt verify-email --code 123456`");
             }
         }
         UnytFunctions::DeleteHost => {
@@ -711,8 +955,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             println!("Installing in the background: run `ad4m --admin-credential <credential> unyt status`.");
         }
         UnytFunctions::Status => {
-            if let Ok(s) = load_session(&path) {
-                match IndexClient::new(&s.index)?.me(&s).await {
+            match load_session(&path) {
+                Ok(s) => match IndexClient::new(&s.index)?.me(&s).await {
                     Ok(me) => println!(
                         "host: {} on {} (email verified: {})",
                         s.host_id,
@@ -720,9 +964,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                         me.get("emailVerified").unwrap_or(&Value::Null)
                     ),
                     Err(e) => println!("host: {} on {} ({e})", s.host_id, s.index),
-                }
-            } else {
-                println!("host: not logged in");
+                },
+                Err(e) => println!("host: {e:#}"),
             }
             let status = need_client()?
                 .ws()
@@ -753,6 +996,26 @@ mod tests {
             "roles": { "alliance": { "membrane_proof": "cHJvb2Y=", "dna_modifiers": { "network_seed": "prod-1-0-0" } } },
             "network_config": { "bootstrap_url": "https://bs.test" }
         })
+    }
+
+    /// `SESSION_ENV` and `PASSWORD_ENV` are process-global: a test that sets
+    /// them holds this lock and clears them on drop so a parallel test never
+    /// sees a stray override.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(SESSION_ENV);
+            std::env::remove_var(PASSWORD_ENV);
+        }
     }
 
     #[tokio::test]
@@ -834,6 +1097,66 @@ mod tests {
         m.assert_async().await;
     }
 
+    /// `verify-email` with neither flag does nothing but must say what to do.
+    #[tokio::test]
+    async fn verify_email_without_flags_explains_the_next_step() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(
+            &path,
+            &HostSession {
+                index: DEFAULT_INDEX.into(),
+                host_id: "h1".into(),
+                auth_token: "tok".into(),
+                email: "a@b.c".into(),
+            },
+        )
+        .unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        let err = run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify-email --resend") && err.contains("verify-email --code"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_email_resend_alone_requests_a_new_code() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .match_header("authorization", "Bearer tok")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true,
+            },
+        )
+        .await
+        .unwrap();
+        resend.assert_async().await;
+    }
+
     #[tokio::test]
     async fn an_index_error_carries_status_and_message() {
         let mut server = mockito::Server::new_async().await;
@@ -852,6 +1175,203 @@ mod tests {
         assert!(
             err.contains("401") && err.contains("Invalid credentials"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_json_error_prints_its_code() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(400)
+            .with_body(r#"{"error":"terms out of date","code":"terms_not_accepted"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("400")
+                && err.contains("terms out of date")
+                && err.contains("terms_not_accepted"),
+            "{err}"
+        );
+    }
+
+    /// A proxy's or an old index's HTML error page is summarized, never printed.
+    #[tokio::test]
+    async fn a_missing_endpoint_404_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body><h1>404 Not Found</h1></body></html>")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("404") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+        assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+    }
+
+    /// An index whose router answers 404 with a JSON body gets the same guidance.
+    #[tokio::test]
+    async fn a_json_404_also_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"Not Found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Not Found") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+    }
+
+    /// A resource 404 (the account is gone) is not a missing route.
+    #[tokio::test]
+    async fn a_resource_404_is_not_called_a_missing_route() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"Host not found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host not found"), "{err}");
+        assert!(!err.contains("older version"), "{err}");
+    }
+
+    #[test]
+    fn request_proof_without_a_session_gives_guidance_in_preflight() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(SESSION_ENV, dir.path().join("missing.json"));
+        let err = UnytFunctions::RequestProof { out: None }
+            .preflight()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host-signup") && err.contains("login"),
+            "{err}"
+        );
+        assert!(
+            UnytFunctions::Status.preflight().is_ok(),
+            "status stays best-effort"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_json_error_body_is_never_printed_raw() {
+        for status in [502, 503] {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/hosts/login")
+                .with_status(status)
+                .with_header("content-type", "text/html")
+                .with_body("<html><body><h1>Bad Gateway</h1></body></html>")
+                .create_async()
+                .await;
+            let err = IndexClient::new(&server.url())
+                .unwrap()
+                .login("a@b.c", "x")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+        }
+        // A short plain-text body still surfaces — it is the useful part.
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(503)
+            .with_body("upstream unavailable")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("503") && err.contains("upstream unavailable"),
+            "{err}"
+        );
+    }
+
+    /// The index answers 409 {"error": "Email already registered"}.
+    #[tokio::test]
+    async fn signup_on_a_registered_email_points_to_login() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_body(r#"{"version":"beta-v1","text":"Test beta terms"}"#)
+            .create_async()
+            .await;
+        let register = server
+            .mock("POST", "/hosts/register")
+            .with_status(409)
+            .with_body(r#"{"error":"Email already registered"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("session.json");
+        std::env::set_var(SESSION_ENV, &session_file);
+        std::env::set_var(PASSWORD_ENV, "longpassword");
+        let err = run(
+            None,
+            UnytFunctions::HostSignup {
+                email: "a@b.c".into(),
+                index: server.url(),
+                accept_terms: true,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        register.assert_async().await;
+        assert!(
+            err.contains("already has a host account")
+                && err.contains(&format!(
+                    "unyt login --email a@b.c --index {}",
+                    server.url()
+                )),
+            "{err}"
+        );
+        assert!(
+            !session_file.exists(),
+            "no session is saved on a failed signup"
         );
     }
 
@@ -960,6 +1480,32 @@ mod tests {
             err.contains("host-signup") && err.contains("login"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_missing_session_says_to_log_in_or_sign_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_session(&dir.path().join("missing.json"))
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "not logged in",
+            "unyt login --email",
+            "existing account",
+            "unyt host-signup --email",
+        ] {
+            assert!(err.contains(needle), "{needle}\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_or_parsed_is_not_a_login_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let err = load_session(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid host session"), "{err}");
+        assert!(!err.contains("not logged in"), "{err}");
     }
 
     #[tokio::test]
@@ -1240,6 +1786,26 @@ mod tests {
             help.contains("verify-email") && help.contains("saved proof"),
             "{help}"
         );
+        // Bare `verify-email` and `--resend` without --code both parse; the
+        // command itself then prints what to do.
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false
+            }
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email", "--resend"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true
+            }
+        ));
     }
     #[test]
     fn unyt_auth_rejects_app_capabilities_before_the_connect_flow() {
@@ -1324,6 +1890,243 @@ mod tests {
             .await
             .is_err());
         rejected.assert_async().await;
+    }
+
+    /// `init --reset`'s cleanup: the session file the resolver names and its
+    /// `*.proof-*.json` caches go; the folder, unrelated files and another
+    /// session's caches stay — an `AD4M_HOSTING_SESSION` override may point into
+    /// a directory of other files.
+    #[test]
+    fn remove_saved_session_drops_only_the_session_and_its_caches() {
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(held_dir.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("my-session.json");
+        save_session(
+            &session,
+            &HostSession {
+                index: "https://i".into(),
+                host_id: "h".into(),
+                auth_token: "t".into(),
+                email: "e".into(),
+            },
+        )
+        .unwrap();
+        let proof = proof_path(
+            &session,
+            &HostSession {
+                index: "https://i".into(),
+                host_id: "h".into(),
+                auth_token: "t".into(),
+                email: "e".into(),
+            },
+            "key",
+        );
+        std::fs::write(&proof, "{}").unwrap();
+        std::fs::write(dir.path().join("unrelated.txt"), "keep me").unwrap();
+        std::fs::write(dir.path().join("other.json.proof-x.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+
+        remove_saved_session(&session, &held).unwrap();
+        assert!(!session.exists());
+        assert!(!proof.exists());
+        assert!(dir.path().join("unrelated.txt").exists());
+        assert!(dir.path().join("other.json.proof-x.json").exists());
+        assert!(dir.path().join("nested").exists());
+        // Missing everything is fine.
+        remove_saved_session(&session, &held).unwrap();
+        remove_saved_session(&dir.path().join("absent").join("s.json"), &held).unwrap();
+        assert!(dir.path().exists(), "the folder itself is never removed");
+    }
+
+    /// Whatever resolves to the lock the reset holds is never unlinked: the
+    /// session path naming `<data>/executor.lock` itself, or another name for
+    /// the same file — a hard link (a case-folded spelling resolves the same
+    /// way on a case-insensitive volume). A session file that is a *different*
+    /// `executor.lock` — another data folder's, which has its own live holder
+    /// — is refused by the name it has on disk.
+    #[test]
+    fn remove_saved_session_never_removes_the_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(dir.path()).unwrap();
+        let lock = dir.path().join("executor.lock");
+        remove_saved_session(&lock, &held).unwrap();
+        assert!(lock.exists(), "the held lock is kept");
+
+        // A proof cache that is the held lock's file is skipped too.
+        let session = dir.path().join("session.json");
+        let cache = dir
+            .path()
+            .join(format!("session.json.proof-{}.json", "a".repeat(64)));
+        std::fs::hard_link(&lock, &cache).unwrap();
+        remove_saved_session(&session, &held).unwrap();
+        assert!(
+            cache.exists() && lock.exists(),
+            "the lock's cache-name stays"
+        );
+
+        // Another name for the held file, outside the folder.
+        let outside = tempfile::tempdir().unwrap();
+        let alias = outside.path().join("other-session.json");
+        std::fs::hard_link(&lock, &alias).unwrap();
+        remove_saved_session(&alias, &held).unwrap();
+        assert!(alias.exists() && lock.exists(), "the file is kept");
+
+        // Another data folder's lock, not the held file: refused by name.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_lock = other_dir.path().join("executor.lock");
+        std::fs::write(&other_lock, "").unwrap();
+        let err = remove_saved_session(&other_lock, &held)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("executor.lock"), "{err}");
+        assert!(other_lock.exists(), "another folder's lock is kept");
+    }
+
+    /// A FIFO in the cleanup's candidates — here the session path itself —
+    /// cannot hold the cleanup: the held-lock check compares file identity
+    /// from metadata and never opens the candidate, while opening a FIFO
+    /// would wait for a writer that may never come. Completion is the
+    /// assertion; the bound only keeps a regression from hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn remove_saved_session_does_not_block_on_a_fifo() {
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(held_dir.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&session)
+            .status()
+            .unwrap()
+            .success());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let session = session.clone();
+            move || {
+                let _ = done_tx.send(remove_saved_session(&session, &held));
+            }
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("the cleanup did not return")
+            .expect("the cleanup failed");
+        assert!(!session.exists(), "the FIFO the session named is removed");
+    }
+
+    /// The cache predicate matches the exact name `proof_path` writes —
+    /// `<sel>.proof-<64 lowercase hex>.json`: another session's file that merely
+    /// starts like a cache, `<sel>.proof-backup.json`, survives, as do names
+    /// with a hash that is short or not lowercase.
+    #[test]
+    fn remove_saved_session_keeps_files_named_only_like_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("sel");
+        let s = HostSession {
+            index: "https://i".into(),
+            host_id: "h".into(),
+            auth_token: "t".into(),
+            email: "e".into(),
+        };
+        save_session(&session, &s).unwrap();
+        let cache = proof_path(&session, &s, "key");
+        std::fs::write(&cache, "{}").unwrap();
+
+        // Another session saved under a name the loose prefix match would take
+        // for a cache of `sel`.
+        let backup = dir.path().join("sel.proof-backup.json");
+        save_session(
+            &backup,
+            &HostSession {
+                host_id: "h2".into(),
+                ..s.clone()
+            },
+        )
+        .unwrap();
+        let short = dir
+            .path()
+            .join(format!("sel.proof-{}.json", "a".repeat(63)));
+        let upper = dir
+            .path()
+            .join(format!("sel.proof-{}.json", "A".repeat(64)));
+        std::fs::write(&short, "{}").unwrap();
+        std::fs::write(&upper, "{}").unwrap();
+
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = rust_executor::exit::DataFolderLock::take(held_dir.path()).unwrap();
+        remove_saved_session(&session, &held).unwrap();
+        assert!(!session.exists());
+        assert!(!cache.exists(), "the real cache goes");
+        assert_eq!(
+            load_session(&backup).unwrap().host_id,
+            "h2",
+            "the other session survives"
+        );
+        assert!(short.exists());
+        assert!(upper.exists());
+    }
+
+    /// `session_path` is the one resolver — the only place
+    /// `AD4M_HOSTING_SESSION` is read: an override wins, else the config dir's
+    /// `ad4m/hosting-session.json`. `init --reset` cleans the session through
+    /// it so an override path is removed too.
+    #[test]
+    fn the_session_path_honours_ad4m_hosting_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_path = dir.path().join("custom/session.json");
+        assert_eq!(
+            session_path_for(Some(override_path.clone())),
+            override_path,
+            "an AD4M_HOSTING_SESSION-style override wins"
+        );
+        let default = session_path_for(None);
+        assert_eq!(default.file_name().unwrap(), "hosting-session.json");
+        assert_eq!(default.parent().unwrap().file_name().unwrap(), "ad4m");
+    }
+
+    /// Whether a session path resolves inside the reset's canonical target —
+    /// the check `init --reset` refuses on, so the cleanup can never remove a
+    /// file the reset keeps (the held `executor.lock` above all). Both sides
+    /// resolve against the existing filesystem, so an equal spelling — a
+    /// symlinked ancestor here; a case-folded name on a case-insensitive
+    /// volume — lands inside too, and a missing tail resolves through its
+    /// canonical ancestor.
+    #[test]
+    fn session_in_reset_target_resolves_through_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data");
+        std::fs::create_dir(&target).unwrap();
+        let canonical_target = target.canonicalize().unwrap();
+        let inside = |p: &Path| session_in_reset_target(p, &canonical_target).unwrap();
+        assert!(inside(&target.join("executor.lock")));
+        assert!(inside(&target.join("session.json")));
+        assert!(
+            inside(&target.join("missing").join("deep").join("s.json")),
+            "a missing tail inside resolves inside"
+        );
+        assert!(inside(&target), "the folder itself counts");
+        assert!(
+            !inside(&dir.path().join("s.json")),
+            "a sibling stays outside"
+        );
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            assert!(
+                inside(&alias.join("executor.lock")),
+                "a symlinked parent resolves inside"
+            );
+        }
+        // A `..` in a missing tail cannot be resolved — the check errors, so
+        // the reset is refused rather than guessed at.
+        let err = session_in_reset_target(
+            &target.join("missing").join("..").join("s"),
+            &canonical_target,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("AD4M_HOSTING_SESSION"), "{err}");
     }
 
     #[test]

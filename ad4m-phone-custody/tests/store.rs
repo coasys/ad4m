@@ -487,7 +487,11 @@ impl Phone {
         let reply = self.post(&prepared.claim_url, prepared.body.as_bytes().to_vec());
         let progress = self
             .keys
-            .claim_answer(reply.status, String::from_utf8(reply.body).unwrap())
+            .claim_answer(
+                prepared.offer_id.clone(),
+                reply.status,
+                String::from_utf8(reply.body).unwrap(),
+            )
             .unwrap();
         assert!(
             matches!(progress, ClaimProgress::Waiting { .. }),
@@ -500,7 +504,11 @@ impl Phone {
         let reply = self.get(&prepared.state_url);
         let progress = self
             .keys
-            .claim_answer(reply.status, String::from_utf8(reply.body).unwrap())
+            .claim_answer(
+                prepared.offer_id.clone(),
+                reply.status,
+                String::from_utf8(reply.body).unwrap(),
+            )
             .unwrap();
         assert!(
             matches!(progress, ClaimProgress::Joined { .. }),
@@ -2782,14 +2790,18 @@ fn a_log_that_lists_a_phone_which_never_chose_it_is_not_recorded() {
             &OsRandom,
         ))
         .unwrap();
-    phone.claim(&flow.link());
+    let prepared = phone.claim(&flow.link());
     let claimed = world.on(flow.wait_for_claim()).unwrap();
     world
         .on(flow.confirm(&claimed, entry("Pixel 8", DeviceKind::PhoneApp), false))
         .unwrap();
     let ended = phone
         .keys
-        .claim_answer(410, r#"{"state":"expired"}"#.into())
+        .claim_answer(
+            prepared.offer_id.clone(),
+            410,
+            r#"{"state":"expired"}"#.into(),
+        )
         .unwrap();
     assert!(matches!(ended, ClaimProgress::Ended { .. }), "{ended:?}");
 
