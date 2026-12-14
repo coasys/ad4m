@@ -1386,7 +1386,7 @@ jobs:
           command: cd ./tests/js && pnpm run test-perf-unit
       - fail_fast
 
-  # WE's live tests (`pnpm verify:ad4m`) from the `we` submodule, with this commit's SDK and the
+  # WE's live tests (`pnpm verify:ad4m`) from the WE commit of we.ref, with this commit's SDK and the
   # executor `build` made. Not a required check: the suite lists cases AD4M is known to fail.
   we-live:
     machine: true
@@ -1398,13 +1398,10 @@ jobs:
       - setup_env
       - restore_binaries
       - run:
-          # fix_workdir may have removed .git and with it the submodule's, leaving a we/ whose
-          # gitdir is gone.
-          name: Check out WE
-          command: |
-            if [ -e we/.git ] && ! git -C we rev-parse --git-dir >/dev/null 2>&1; then rm -rf we; fi
-            git submodule sync we
-            git submodule update --init --depth 1 --force we
+          # The workdir persists across jobs: a we/ left by an earlier run may be at another
+          # commit. scripts/build-we.sh clones the commit of we.ref into the empty folder.
+          name: Clear the WE checkout
+          command: rm -rf we
       - run:
           name: WE live tests
           command: scripts/build-we.sh verify
@@ -1412,7 +1409,7 @@ jobs:
       - run:
           # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
           name: Remove the WE checkout
-          command: git submodule deinit --force we
+          command: rm -rf we
           when: always
 
   # The regular JS integration suite: local bootstrap languages only, no

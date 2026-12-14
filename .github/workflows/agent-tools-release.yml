@@ -1,4 +1,4 @@
-# Publishes the single-file build of WE's agent tools (@we/agent-tools, from the `we` submodule) as
+# Publishes the single-file build of WE's agent tools (@we/agent-tools, from the WE commit of we.ref) as
 # a release of this repository. The executor compiles it in: rust-executor/build.rs downloads a
 # release by version and checks the files against the hashes it pins.
 #
@@ -46,7 +46,7 @@ jobs:
         run: |
           version="$(node -p "require('./we/packages/agent-tools/package.json').version")"
           if [ "$GITHUB_REF_NAME" != "agent-tools-v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match @we/agent-tools version $version. Set the version in WE, move the we submodule to it and tag agent-tools-v<version>."
+            echo "::error::Tag $GITHUB_REF_NAME does not match @we/agent-tools version $version. Set the version in WE, move the WE pin (we.ref) to it and tag agent-tools-v<version>."
             exit 1
           fi
 

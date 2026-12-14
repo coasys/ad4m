@@ -111,3 +111,6 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Multi-machine verification config (contains SSH hosts / network details)
 tests/js/helpers/sfu/multi-machine.config.json
+
+# A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
+/we/
