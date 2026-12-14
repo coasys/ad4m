@@ -169,7 +169,7 @@ pub(super) fn resolve_link_keys(
 /// — the shape `perspective.get` returns — and a consumer can gate on the
 /// verdict without redoing the crypto. Only a stored `"true"` reads as valid;
 /// a missing annotation reads `valid: false`, never "unsigned but valid". The
-/// dataset of a query holds admitted links alone, so its rows read
+/// dataset holds admitted links unless widened; only admitted rows read
 /// `valid: true`.
 ///
 /// Each row carries the link's `status` (`"SHARED"` / `"LOCAL"`), so a row is

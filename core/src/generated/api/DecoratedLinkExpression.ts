@@ -6,8 +6,7 @@ import type { LinkVerdict } from "./LinkVerdict";
 
 export type DecoratedLinkExpression = { author: string, timestamp: string, data: Link, proof: DecoratedExpressionProof, status: LinkStatus | null, 
 /**
- * The link's verdict, as this executor judged it. A query reads `valid` links only: a
- * `cantCheck`, `flagged` or `invalid` link is stored and exported, not queried.
+ * The executor verdict. Reads default to valid links unless includeUnverified or the perspective default widens them.
  */
 verdict?: LinkVerdict, 
 /**

@@ -2,6 +2,6 @@
 
 export type DecoratedExpressionProof = { key: string, signature: string, 
 /**
- * `true` only when the link counts for logic reads (its verdict is `valid`).
+ * True for admitted links. Widened reads can also return unadmitted links.
  */
 valid: boolean | null, invalid: boolean | null, anchor?: number, };

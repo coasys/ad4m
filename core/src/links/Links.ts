@@ -55,7 +55,7 @@ export class LinkExpression extends ExpressionGeneric(Link) {
         return hash;
     }
     status?: WireLinkStatus;
-    /** The executor's verdict on the link. A read returns `valid` links only. */
+    /** The executor's verdict on the link. Reads default to valid links unless includeUnverified or the perspective default widens them. */
     verdict?: LinkVerdict;
     /** The `did:scid` of the person whose device key signed the link (a bot key:
      *  its owner), derived by the executor; only on a `valid` link. `author` stays
