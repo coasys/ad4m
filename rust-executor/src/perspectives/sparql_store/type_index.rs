@@ -202,11 +202,7 @@ type CountingFacts = Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Ter
 
 /// The counting facts of `subject` on the predicates the rules read: for each predicate its
 /// targets, from all counting links and from the counting `Shared` ones.
-fn facts(
-    tx: &Transaction<'_>,
-    rules: &TypeRules,
-    subject: &NamedNode,
-) -> CountingFacts {
+fn facts(tx: &Transaction<'_>, rules: &TypeRules, subject: &NamedNode) -> CountingFacts {
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
     let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
