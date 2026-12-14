@@ -614,6 +614,10 @@ async fn a_forged_admin_authored_grant_does_not_make_a_vote_count() {
                 .await;
         } else {
             sync_forged(&mut f, &admin, TASK, "ns://owner", &literal(&voter.did)).await;
+            assert!(links_of(&f, TASK)
+                .await
+                .iter()
+                .any(|l| l.data.target == literal(&voter.did) && l.proof.valid == Some(false)));
         }
         tick().await;
         let seal = seal_for(&f, "scoped").await;

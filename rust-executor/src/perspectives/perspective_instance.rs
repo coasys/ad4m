@@ -11581,6 +11581,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn include_unverified_survives_live_query_rechecks() {
+        let p = setup().await;
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let mut ids = vec![];
+        for view in [&p, &p.with_unadmitted()] {
+            let (id, _, first) = view
+                .subscribe_and_query(
+                    &EvalStop::none(),
+                    "SELECT ?s WHERE { ?s <test://p> <test://t> }".into(),
+                    uuid::Uuid::new_v4().to_string(),
+                    "c".into(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!first.contains("test://"));
+            ids.push(id);
+        }
+        for id in ["unknown", "unsigned", "valid"] {
+            let data = Link {
+                source: format!("test://{id}"),
+                predicate: Some("test://p".into()),
+                target: "test://t".into(),
+            };
+            let mut link: LinkExpression = if id == "unknown" {
+                signer.sign_anchored(data, 0)
+            } else {
+                signer.sign(data)
+            }
+            .into();
+            if id == "unsigned" {
+                link.proof.signature.clear();
+            }
+            link.status = Some(LinkStatus::Shared);
+            p.sparql_store.add_link(&link).unwrap();
+        }
+        p.check_subscribed_queries(ChangedPredicates::CheckAll)
+            .await;
+        let queries = p.subscribed_queries.lock().await;
+        for (index, id) in ids.iter().enumerate() {
+            let result = &queries[id].last_result;
+            assert!(result.contains("test://valid"), "{result}");
+            for key in ["test://unknown", "test://unsigned"] {
+                assert_eq!(result.contains(key), index == 1, "{result}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_link_query_date_filtering() {
         let mut perspective = setup().await;
         let mut all_links = Vec::new();
