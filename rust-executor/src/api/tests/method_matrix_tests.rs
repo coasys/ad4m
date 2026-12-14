@@ -530,6 +530,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
+    (
+        "perspective.setIncludeUnverifiedByDefault",
+        || json!({"enabled":true}),
+    ),
     ("perspective.queryProlog", || json!({ "query": "true." })),
     ("perspective.querySparql", || json!({ "query": "ASK {}" })),
     (
