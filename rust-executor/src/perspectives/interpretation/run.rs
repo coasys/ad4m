@@ -1672,7 +1672,7 @@ mod pass_session_tests {
     const NOTE_SDNA: &str = r#"{
       "target_class": "pass://Note",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Note"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Note"}
       ],
       "properties": [
         {"path":"pass://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1683,7 +1683,7 @@ mod pass_session_tests {
     const DIARY_SDNA: &str = r#"{
       "target_class": "pass://Diary",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Diary"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Diary"}
       ],
       "properties": [
         {"path":"pass://diary_entry","name":"entry","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1694,7 +1694,7 @@ mod pass_session_tests {
     const LEDGER_SDNA: &str = r#"{
       "target_class": "pass://Ledger",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Ledger"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Ledger"}
       ],
       "properties": [
         {"path":"pass://ledger_sum","name":"sum","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,

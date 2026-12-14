@@ -21,7 +21,7 @@
 //!
 //! The index of the master key kept here is not one of these lists: a list beside the item can
 //! fall behind it (a write that fails after the item's), and a reader that trusts it would forget
-//! the current key for a replaced one. It lives with the item (`crate::vault`).
+//! the current key for a rotated-out one. It lives with the item (`crate::vault`).
 //!
 //! And each **signed key-log event not yet seen in a served log** (`<dir>/pending-publishes.json`,
 //! [`Vault::keep_publish`]), one per identity, so a publish whose answer was lost is sent again
@@ -1446,7 +1446,7 @@ mod tests {
 
     /// The entry is written before the metadata note. Written the other way round, a crash between
     /// the two in an identity's first `establish_epoch` (a first restore on a computer not linked
-    /// yet) would leave the identity noted with no entry: lost, and the way back it names, "Replace
+    /// yet) would leave the identity noted with no entry: lost, and the way back it names, "Rotate
     /// master key", refuses on a computer that is not linked. With the entry written first, that
     /// crash leaves nothing of the identity: a fresh start, and the restore goes on. Here the
     /// epochs file's write fails once, after whatever is written before it: its temp name is taken

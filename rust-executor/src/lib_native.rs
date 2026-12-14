@@ -26,6 +26,7 @@ pub mod rt;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod unyt_join;
 pub mod unyt_service;
 pub mod user_management;
 pub mod utils;
@@ -106,17 +107,7 @@ async fn holochain_signal_receiver() {
                     } => {
                         let dna_hash_raw = cell_id.dna_hash().get_raw_39().to_vec();
                         let agent_pubkey_raw = cell_id.agent_pubkey().get_raw_39().to_vec();
-                        let cell_id_key = format!(
-                            "{}:{}",
-                            dna_hash_raw
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>(),
-                            agent_pubkey_raw
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>()
-                        );
+                        let cell_id_key = unyt_service::cell_id_key(&cell_id);
 
                         // Decode the signal payload from msgpack to JSON using rmpv
                         // for proper Binary type handling
@@ -143,14 +134,8 @@ async fn holochain_signal_receiver() {
                                 }
                             }
                         };
-                        // Check if this signal is from the Unyt alliance DNA
-                        if unyt_service::is_alliance_cell(&cell_id_key).await {
-                            let payload_json: serde_json::Value =
-                                serde_json::from_str(&payload_str)
-                                    .unwrap_or(serde_json::Value::Null);
-                            tokio::spawn(async move {
-                                unyt_service::handle_signal(&payload_json).await;
-                            });
+                        // A signal from the Unyt alliance DNA goes to the Unyt service.
+                        if unyt_service::route_alliance_signal(&cell_id, &payload_str).await {
                             continue;
                         }
 

@@ -5103,7 +5103,7 @@ async fn a_create_whose_holder_fact_the_vault_refuses_claims_no_master() {
     assert!(opened.recovery.is_some());
 }
 
-/// An app whose push of the new master failed holds a replaced key: it forgets it and asks
+/// An app whose push of the new master failed holds a rotated-out key: it forgets it and asks
 /// for the current one with `send-master`, and the holder's answer gives it master #1.
 #[tokio::test]
 async fn a_stale_holder_gets_the_new_master_through_send_master() {
@@ -5662,9 +5662,9 @@ async fn two_holders_removing_at_once_leave_at_least_one_copy() {
 }
 
 /// `holdsMaster: true` counts as another copy only for the current master: a device whose
-/// entry names an older master index (its vault kept the key a rotation replaced) is not one.
+/// entry names an older master index (its vault kept the key a rotation rotated out) is not one.
 #[tokio::test]
-async fn a_holder_of_a_replaced_master_is_not_another_copy() {
+async fn a_holder_of_a_rotated_out_master_is_not_another_copy() {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let desk = custody(&store, 2);
@@ -6030,7 +6030,7 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     );
 }
 
-/// "Also replace my master key": a device asks for a revocation with a rotation, which the
+/// "Also rotate my master key": a device asks for a revocation with a rotation, which the
 /// holder answers with the words; the holder revokes with a rotation by itself too. Wrong
 /// words, an empty list or an unknown key are refused before anything is published.
 #[tokio::test]
@@ -6722,7 +6722,7 @@ async fn revoke_and_rotate_sends_the_new_master_to_no_revoked_device() {
     assert_eq!(key_end(&a, &did, &d2).await.1, Some(rotated.head.seq));
 }
 
-/// A rotation whose revoke fails stands: the error says the master key is replaced and the
+/// A rotation whose revoke fails stands: the error says the master key is rotated and the
 /// devices are not yet revoked, and `finish_revoke` with the error's `pending` publishes only
 /// the revoke (no second rotation), with the person's `since`. A `since` later than now is
 /// refused before the rotation, so no rotation is left without its revoke.
@@ -11523,7 +11523,7 @@ impl ExecutorRpc for InstallDuringTake<'_> {
 }
 
 /// Lal's P2-3 at 7117f0b10: `refresh_master` reads the kept index (#0, behind the log at #1),
-/// awaits `take_master`, and then forgets the replaced key. Another app sharing the vault installs
+/// awaits `take_master`, and then forgets the rotated-out key. Another app sharing the vault installs
 /// #1 while the call is in flight: the forget is for the custody read before, so it leaves #1.
 #[tokio::test]
 async fn a_refresh_forgets_only_the_key_it_decided_on() {

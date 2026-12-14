@@ -310,11 +310,19 @@ impl RequestDispatch for ConductorDispatch {
                 zome_name,
                 fn_name,
                 payload,
+                expected_cell,
                 response,
             } => {
                 match timeout(
                     std::time::Duration::from_secs(90),
-                    service.call_zome_function(app_id, cell_name, zome_name, fn_name, payload),
+                    service.call_zome_function_bound(
+                        app_id,
+                        cell_name,
+                        zome_name,
+                        fn_name,
+                        payload,
+                        expected_cell,
+                    ),
                 )
                 .await
                 .map_err(|_| anyhow!("Timeout error; Call Zome Function"))
