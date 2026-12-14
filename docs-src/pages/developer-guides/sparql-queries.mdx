@@ -300,6 +300,22 @@ const doneTodos = await Todo.findAll(perspective, {
 - The Oxigraph store maintains indexes on subjects, predicates, and objects for fast lookups
 - Use specific patterns (filter on predicate, source, or target) rather than unbounded `?s ?p ?o` for best performance
 - `LIMIT` and `OFFSET` are handled efficiently by the query engine
+- A few shapes are answered from an ordered index the store keeps for each class, each class under one parent, and each source and predicate, so their cost does not grow with the perspective. They give the rows plain evaluation gives, ties at equal times included:
+  - the newest or oldest links of one source and predicate, with `LIMIT` and any `OFFSET`:
+
+    ```sparql
+    SELECT ?link ?time WHERE {
+      ?link rdf:reifies <<( <user://alice> <app://follows> ?target )>> ;
+            ad4m:timestamp ?time .
+    }
+    ORDER BY DESC(?time) ASC(?link)
+    LIMIT 20
+    ```
+
+  - `COUNT(*)` of those links, and `COUNT(DISTINCT ?member)` of a class from the type index (`GRAPH <ad4m://derived/all>`), alone or under one parent;
+  - the id and count queries of `perspective.modelQuery()`.
+
+  Other shapes run as written.
 - For paginated model data, prefer `perspective.modelQuery()` which combines SPARQL with server-side hydration
 
 ## Security Note

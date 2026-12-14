@@ -22,7 +22,7 @@
 use serde_json::Value;
 
 use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
-use crate::perspectives::sparql_store::{timestamp_literal, LOCAL_LINKS_GRAPH};
+use crate::perspectives::sparql_store::LOCAL_LINKS_GRAPH;
 use crate::perspectives::subject_classes_of::membership_triples;
 use std::collections::BTreeMap;
 
@@ -62,6 +62,21 @@ pub(super) fn per_anchor_limit(query: &ModelQueryInput) -> Option<usize> {
     }
 }
 
+/// The per-anchor limit that the store cuts, in a `LATERAL` subquery that runs once per anchor
+/// with `?_anchor` bound. Not a walk by levels, which the executor cuts as it de-duplicates, and
+/// not a containment walk, whose rows no anchor owns.
+pub(super) fn per_anchor_cut(query: &ModelQueryInput) -> Option<usize> {
+    let owned = !matches!(
+        &query.parent,
+        Some(Scope::Traverse {
+            predicate: None,
+            transitive: true,
+            ..
+        })
+    );
+    per_anchor_limit(query).filter(|_| owned && level_limits(query).is_none())
+}
+
 /// The per-level breadth limits this query asks to walk, if any.
 ///
 /// Read off the scope for the same reason `per_anchor_limit` is: the planner needs it to choose the
@@ -93,24 +108,28 @@ fn typed_number_literal(n: f64) -> Option<String> {
 
 /// Build a targeted reifier timestamp probe for the pagination sub-query.
 ///
-/// The timestamp probe finds the earliest reifier timestamp for each source
-/// instance so that `ORDER BY ?_first_ts` can sort by creation time.  The
-/// probe tries to use a specific conformance predicate (flag or required
-/// property) for efficiency, falling back to a generic `?source ?_anyP ?_anyT`
-/// pattern if no specific predicate is available.
+/// The timestamp probe finds the time of each source instance so that
+/// `ORDER BY ?_first_ts` can sort by creation time. For a class the type index
+/// serves (`indexed`) it reads the class's derived `since`
+/// (`sparql_store::type_index`): the same value the scope index orders by, so
+/// the plain and the index path give one order. Any other class (an abstract one,
+/// one with no constraint, a read with no type rule) uses its first required
+/// property, else a generic `?source ?_anyP ?_anyT` pattern.
 ///
-/// It binds `?_first_ts_v`, one row per matching reifier, which the caller
-/// folds to one row per source with `MIN`. The fallback pattern matches every
-/// property of the source, so a source with three properties binds three
-/// timestamps; a caller that read them as rows would count one instance three
-/// times against a limit. Aggregating is therefore not an optimisation — it is
-/// what makes a row mean an instance.
+/// It binds `?_first_ts_v`, which the caller folds to one row per source with
+/// `MIN`. The `since` has one value per store (two when a private store holds
+/// the class too: the earlier counts, as in the index). The reifier patterns
+/// match one row per link, and the fallback matches every property of the
+/// source, so a source with three properties binds three timestamps; a caller
+/// that read them as rows would count one instance three times against a limit.
+/// Aggregating is therefore not an optimisation — it is what makes a row mean an
+/// instance.
 ///
-/// Only links the query's dataset holds are probed, so an unadmitted or
+/// Only links the query's dataset holds give a time, so an unadmitted or
 /// other-store earlier link cannot move an instance up the page. The probe is a
 /// required pattern, so its predicate is one that every member carries.
 ///
-/// Every branch binds the plain triple before its reifier, and the caller puts
+/// The reifier branches bind the plain triple before its reifier, and the caller puts
 /// the probe first in the id phase's `WHERE`. Oxigraph's join planner
 /// (`sparopt::reorder_joins`) starts from the cheapest pattern and takes the
 /// first one on a tie. A reifier pattern `?_r rdf:reifies <<( ?source <p> o )>>`
@@ -124,26 +143,13 @@ fn typed_number_literal(n: f64) -> Option<String> {
 /// reifier (`SparqlStore::write_link_quads_proof`,
 /// `SparqlStore::remove_link_quads`), so the triple is present exactly when
 /// some reifier of it is in the same graph.
-pub(super) fn build_timestamp_probe(shape: &ModelShape) -> String {
+pub(super) fn build_timestamp_probe(shape: &ModelShape, indexed: bool) -> String {
     let rdf_reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     let ont_ts = "ad4m://ontology/timestamp";
-    if let Some(prop) = shape.properties.iter().find(|p| {
-        // `emittable_iri` on the initial: the value is inlined as `<…>`
-        // below, so an initial that is not a parseable IRI (e.g. "true")
-        // must fall through to the variable-based probes instead of
-        // emitting a term that makes the query fail to parse.
-        p.is_flag
-            && p.initial_value
-                .as_ref()
-                .map(|v| emittable_iri(v))
-                .unwrap_or(false)
-            && validate_iri(&p.predicate).is_ok()
-    }) {
-        let initial = prop.initial_value.as_ref().unwrap();
-        return format!(
-            "?source <{0}> <{initial}> . ?_r <{rdf_reifies}> <<( ?source <{0}> <{initial}> )>> . ?_r <{ont_ts}> ?_first_ts_v .",
-            prop.predicate
-        );
+    if indexed {
+        if let Some(since) = since_triple(shape, "?source", "?_first_ts_v") {
+            return since;
+        }
     }
 
     if let Some(prop) = shape
@@ -161,6 +167,23 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape) -> String {
     format!(
         "?source ?_anyP ?_anyT . ?_r <{rdf_reifies}> <<( ?source ?_anyP ?_anyT )>> . ?_r <{ont_ts}> ?_first_ts_v ."
     )
+}
+
+/// The pattern that binds `time` to the `since` of the class of `shape` for `subject`: the time the
+/// type index gives a member of the class ([`type_index::since_predicate`]). `None` for a class the
+/// index writes no `since` for (no constraint, or a class name that is no IRI).
+fn since_triple(shape: &ModelShape, subject: &str, time: &str) -> Option<String> {
+    if shape.target_class == super::builtin_classes::CONTAINER_URI
+        || membership_triples(shape).is_empty()
+    {
+        return None;
+    }
+    // The predicate is the class under a fixed prefix, so it is an IRI even when a bare class
+    // name is not.
+    let class = validate_iri(&shape.target_class).ok()?;
+    let predicate = crate::perspectives::sparql_store::type_index::since_predicate(class);
+    emittable_iri(&predicate)
+        .then(|| format!("GRAPH <{ALL_GRAPH}> {{ {subject} <{predicate}> {time} }}"))
 }
 
 /// The predicates whose links make a record an instance of `shape`: those of the type index rule
@@ -214,27 +237,6 @@ pub(super) fn instance_link_predicates(shape: &ModelShape) -> Vec<&str> {
     unique.into_iter().collect()
 }
 
-/// Cursor mode for the timestamp order: `HAVING` keeps rows strictly after
-/// the cursor's `(first timestamp, id)`, and `?source` breaks timestamp ties
-/// so the order is total and pages neither repeat nor skip rows.
-fn keyset_suffix(direction: OrderDirection, after: &Option<super::cursor::KeysetCursor>) -> String {
-    let (dir, cmp) = match direction {
-        OrderDirection::ASC => ("ASC", ">"),
-        OrderDirection::DESC => ("DESC", "<"),
-    };
-    let having = match after {
-        None => String::new(),
-        Some(c) => {
-            let ts = timestamp_literal(&c.ts);
-            let id = escape_sparql_string(&c.id);
-            format!(
-                "\n    HAVING (MIN(?_first_ts_v) {cmp} {ts} || (MIN(?_first_ts_v) = {ts} && STR(?source) {cmp} \"{id}\"))"
-            )
-        }
-    };
-    format!("{having}\n    ORDER BY {dir}(?_first_ts) {dir}(?source)")
-}
-
 /// Build the SPARQL query (or two-phase plan) that retrieves instance rows.
 ///
 /// Returns an [`InstanceQueryPlan`]:
@@ -248,7 +250,10 @@ pub(super) fn build_instance_sparql(
     sparql_pagination: Option<&SparqlPagination>,
     resolver: Option<&dyn ShapeResolver>,
 ) -> InstanceQueryPlan {
-    let (conformance, where_extra) = build_query_patterns(shape, query, resolver);
+    // The per-anchor cut runs in the id phase, as a `LATERAL` subquery whose patterns leave
+    // `?_anchor` to the query around them.
+    let per_anchor = per_anchor_cut(query).filter(|_| sparql_pagination.is_some());
+    let (conformance, where_extra) = build_patterns(shape, query, resolver, per_anchor.is_some());
     let selection = selection_of(&conformance, &where_extra);
 
     let needed = instance_link_predicates(shape);
@@ -256,12 +261,11 @@ pub(super) fn build_instance_sparql(
     // A filter, not `VALUES`: see `predicate_in_filter`.
     let predicate_filter = super::utils::predicate_in_filter(&needed);
 
-    let pagination_suffix = if let Some(pg) = sparql_pagination {
+    // The ordering of the id phase, and the whole suffix (that ordering, the tie-breaks, the
+    // window). A per-anchor limit puts the ordering inside the `LATERAL` subquery too.
+    let (order_by, pagination_suffix) = if let Some(pg) = sparql_pagination {
         let mut suffix = String::new();
         match &pg.sort_key {
-            SortKey::Timestamp if pg.keyset.is_some() => {
-                suffix.push_str(&keyset_suffix(pg.direction, pg.keyset.as_ref().unwrap()));
-            }
             SortKey::Timestamp => match pg.direction {
                 OrderDirection::DESC => suffix.push_str("\n    ORDER BY DESC(?_first_ts)"),
                 OrderDirection::ASC => suffix.push_str("\n    ORDER BY ASC(?_first_ts)"),
@@ -300,6 +304,7 @@ pub(super) fn build_instance_sparql(
         // per-anchor grouping a source is one row per anchor, so the anchor breaks
         // the remaining tie.
         suffix.push_str(" ASC(?source)");
+        let order_by = suffix.clone();
         if per_anchor_limit(query).is_some() || level_limits(query).is_some() {
             suffix.push_str(&format!(" ASC(?{ANCHOR_VAR})"));
         }
@@ -311,9 +316,14 @@ pub(super) fn build_instance_sparql(
         if let Some(limit) = pg.limit {
             suffix.push_str(&format!("\n    LIMIT {limit}"));
         }
-        suffix
+        (order_by, suffix)
     } else {
-        String::new()
+        (String::new(), String::new())
+    };
+
+    let window_of_page = |page: String| match per_anchor {
+        Some(n) => first_of_each_anchor(query, &page, &order_by, &pagination_suffix, n),
+        None => format!("{page}{pagination_suffix}"),
     };
 
     // Carry the anchor out of the id phase when the executor will slice by it.
@@ -333,12 +343,13 @@ pub(super) fn build_instance_sparql(
             SortKey::Timestamp => {
                 // The probe goes first: see `build_timestamp_probe` for why the
                 // join planner needs its plain triple ahead of every other pattern.
-                let ts_probe = build_timestamp_probe(shape);
+                let indexed = resolver.is_none_or(|r| r.has_type_rule(&shape.target_class));
+                let ts_probe = build_timestamp_probe(shape, indexed);
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (MIN(?_first_ts_v) AS ?_first_ts) WHERE {{
             {ts_probe}
 {selection}
-        }} GROUP BY ?source{anchor_group}{pagination_suffix}"#
+        }} GROUP BY ?source{anchor_group}"#
                 )
             }
             SortKey::Property(predicate) => {
@@ -359,7 +370,7 @@ pub(super) fn build_instance_sparql(
                     r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_nv) AS ?_sort_num) (SAMPLE(?_dv) AS ?_sort_dt) (SAMPLE(?_sv) AS ?_sort_str) WHERE {{
 {selection}
             OPTIONAL {{ {link} BIND(STR(<ad4m://fn/expression_data>(?_sort_raw)) AS ?_sv) BIND(<http://www.w3.org/2001/XMLSchema#double>(?_sv) AS ?_nv) BIND(<http://www.w3.org/2001/XMLSchema#dateTime>(?_sv) AS ?_dv) }}
-        }} GROUP BY ?source{anchor_group}{pagination_suffix}"#
+        }} GROUP BY ?source{anchor_group}"#
                 )
             }
             SortKey::Projection(predicate) => {
@@ -368,7 +379,7 @@ pub(super) fn build_instance_sparql(
                     r#"SELECT DISTINCT ?source{anchor_select} (COUNT(DISTINCT ?_proj_t) AS ?_proj_sort) WHERE {{
 {selection}
             OPTIONAL {{ {link} }}
-        }} GROUP BY ?source{anchor_group}{pagination_suffix}"#
+        }} GROUP BY ?source{anchor_group}"#
                 )
             }
             SortKey::RelationProperty {
@@ -381,12 +392,12 @@ pub(super) fn build_instance_sparql(
                     r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_rp_num_v) AS ?_rp_num) (SAMPLE(?_rp_dt_v) AS ?_rp_dt) (SAMPLE(?_rp_str_v) AS ?_rp_str) WHERE {{
 {selection}
             OPTIONAL {{ {rel_link} OPTIONAL {{ {prop_link} BIND(STR(<ad4m://fn/expression_data>(?_rp_raw)) AS ?_rp_str_v) BIND(<http://www.w3.org/2001/XMLSchema#double>(?_rp_str_v) AS ?_rp_num_v) BIND(<http://www.w3.org/2001/XMLSchema#dateTime>(?_rp_str_v) AS ?_rp_dt_v) }} }}
-        }} GROUP BY ?source{anchor_group}{pagination_suffix}"#
+        }} GROUP BY ?source{anchor_group}"#
                 )
             }
         };
         InstanceQueryPlan::TwoPhase {
-            pagination_subquery: subquery_body,
+            pagination_subquery: window_of_page(subquery_body),
             predicate_filter,
         }
     } else {
@@ -407,6 +418,36 @@ pub(super) fn build_instance_sparql(
             }
         }
     }
+}
+
+/// The first `n` rows of each anchor of a traversal, in the order of `order_by`.
+///
+/// `page` is the id phase of the whole scope, grouped by source and anchor and projecting
+/// `?_anchor`. It runs once for each anchor (SPARQL 1.2 `LATERAL`) with `?_anchor` bound, and its
+/// `LIMIT` is then the limit of that anchor. `order_by` cuts each anchor, `outer` puts the rows of
+/// all anchors in one order again. An id that is not an emittable IRI binds through
+/// [`binding_values_or_str_filter`].
+fn first_of_each_anchor(
+    query: &ModelQueryInput,
+    page: &str,
+    order_by: &str,
+    outer: &str,
+    n: usize,
+) -> String {
+    let mut anchors: Vec<String> = match &query.parent {
+        Some(Scope::Traverse { ids, .. }) => ids
+            .iter()
+            .filter(|id| validate_iri(id).is_ok())
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    anchors.sort();
+    anchors.dedup();
+    let bound = binding_values_or_str_filter(ANCHOR_VAR, &anchors);
+    format!(
+        "SELECT * WHERE {{\n    {bound}\n    LATERAL {{\n        {page}{order_by}\n    LIMIT {n}\n    }}\n}}{outer}"
+    )
 }
 
 /// The ids a read selects, apart from their links: the membership check and the `where`.
@@ -609,6 +650,18 @@ pub(super) fn build_query_patterns(
     query: &ModelQueryInput,
     resolver: Option<&dyn ShapeResolver>,
 ) -> (String, String) {
+    build_patterns(shape, query, resolver, false)
+}
+
+/// [`build_query_patterns`], where `anchor_bound` says that the query around the patterns binds
+/// `?_anchor` already: the patterns of a `LATERAL` subquery, which may not define a variable of
+/// the row they run for.
+fn build_patterns(
+    shape: &ModelShape,
+    query: &ModelQueryInput,
+    resolver: Option<&dyn ShapeResolver>,
+    anchor_bound: bool,
+) -> (String, String) {
     let mut conformance_patterns = Vec::new();
 
     /// A scope the builder cannot express, as patterns that match nothing.
@@ -752,10 +805,12 @@ pub(super) fn build_query_patterns(
                             ScopeDirection::In => ("?source", anchor.as_str()),
                         };
                         conformance_patterns.push(contains_patterns(&edges, holder, child));
-                        conformance_patterns.push(format!(
-                            "    {}",
-                            values_or_str_filter(ANCHOR_VAR, &safe_ids)
-                        ));
+                        if !anchor_bound {
+                            conformance_patterns.push(format!(
+                                "    {}",
+                                values_or_str_filter(ANCHOR_VAR, &safe_ids)
+                            ));
+                        }
                     }
                     Some(predicate) => {
                         let safe_pred = match validate_iri(predicate) {
@@ -785,6 +840,7 @@ pub(super) fn build_query_patterns(
                             (Some(pairs), true) => conformance_patterns.push(walked_pairs(
                                 pairs,
                                 &format!("    {subject} <{safe_pred}>+ {object} ."),
+                                anchor_bound,
                             )),
                             _ => {
                                 conformance_patterns
@@ -795,10 +851,12 @@ pub(super) fn build_query_patterns(
                         // and answers with nothing — the right answer for "the replies
                         // to none of these", and much better than an unbound `?_anchor`
                         // walking the whole store.
-                        conformance_patterns.push(format!(
-                            "    {}",
-                            values_or_str_filter(ANCHOR_VAR, &safe_ids)
-                        ));
+                        if !anchor_bound {
+                            conformance_patterns.push(format!(
+                                "    {}",
+                                values_or_str_filter(ANCHOR_VAR, &safe_ids)
+                            ));
+                        }
 
                         // A walk excludes the anchors it started from — every one of
                         // them, not just the one a given row came through, so a caller
@@ -860,10 +918,22 @@ pub(super) fn build_query_patterns(
 /// matched as strings, and `path` (the unguarded property path) binds the two
 /// variables: every guarded pair is also a path pair, so the intersection is
 /// exactly the guarded pairs.
-fn walked_pairs(pairs: &[(String, String)], path: &str) -> String {
-    if pairs
+fn walked_pairs(pairs: &[(String, String)], path: &str, anchor_bound: bool) -> String {
+    if anchor_bound && pairs.iter().all(|(_, s)| emittable_iri(s)) {
+        // The anchor comes from the query around (`LATERAL`), and no pattern in it may define
+        // it: the pairs bind the node, and the anchor's text selects the pairs it owns.
+        let rows = pairs
+            .iter()
+            .map(|(a, s)| format!("(\"{}\" <{s}>)", escape_sparql_string(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "    VALUES (?_walkedA ?source) {{ {rows} }}\n    FILTER(STR(?{ANCHOR_VAR}) = ?_walkedA)"
+        )
+    } else if pairs
         .iter()
         .all(|(a, s)| emittable_iri(a) && emittable_iri(s))
+        && !anchor_bound
     {
         let rows = pairs
             .iter()
@@ -1836,7 +1906,6 @@ mod tests {
             direction,
             offset: None,
             limit: Some(10),
-            keyset: None,
         }
     }
 
@@ -1987,7 +2056,7 @@ mod tests {
     #[test]
     fn timestamp_probe_skips_flag_with_non_iri_initial() {
         let s = shape("Todo", vec![flag("done", "todo://done", "true")]);
-        let probe = build_timestamp_probe(&s);
+        let probe = build_timestamp_probe(&s, false);
         assert!(
             !probe.contains("<true>"),
             "must not inline a non-IRI initial: {probe}"
@@ -1996,12 +2065,12 @@ mod tests {
             probe.contains("?_cf_done"),
             "falls through to the required-property probe: {probe}"
         );
-        // A parseable initial keeps the targeted reified form.
-        let s = shape("Todo", vec![flag("done", "todo://done", "todo://yes")]);
-        let probe = build_timestamp_probe(&s);
+        // The type index reads the flag whatever its value: the class's `since` is the probe.
+        let s = shape("todo://Todo", vec![flag("done", "todo://done", "true")]);
+        let probe = build_timestamp_probe(&s, true);
         assert!(
-            probe.contains("<todo://yes>"),
-            "a parseable initial stays targeted: {probe}"
+            probe.contains("<ad4m://derived/since/todo://Todo>") && !probe.contains("<true>"),
+            "an indexed class is probed by its since: {probe}"
         );
     }
 }
@@ -3101,7 +3170,6 @@ mod traverse_scope_tests {
             direction,
             offset: None,
             limit: Some(10),
-            keyset: None,
         }
     }
     // --- Scope::Traverse ----------------------------------------------------
@@ -3159,7 +3227,7 @@ mod traverse_scope_tests {
         };
         let order = sparql
             .lines()
-            .find(|l| l.contains("ORDER BY"))
+            .rfind(|l| l.contains("ORDER BY"))
             .expect("ORDER BY");
         assert!(order.ends_with(" ASC(?source) ASC(?_anchor)"), "{order}");
     }

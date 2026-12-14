@@ -64,7 +64,7 @@ impl Compactor {
             counts.retain(|_, (_, since)| now.duration_since(*since) <= PERIOD);
             for d in deltas {
                 if d.change != ScopeChange::Removed
-                    || now_ms.saturating_sub(d.key.t_ms()) > HEAD_WINDOW_MS
+                    || now_ms.saturating_sub(d.time_ms) > HEAD_WINDOW_MS
                 {
                     continue;
                 }
