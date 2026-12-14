@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 /// What a run is the answer to. Two calls with equal keys get the same rows.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct RunKey {
+    widened: bool,
     classes: QueryClasses,
     /// The query text as the caller sent it: key order can matter (a
     /// multi-key `order` ranks by it), so no spelling is normalised. The SDK
@@ -119,6 +120,7 @@ impl PerspectiveInstance {
 
     fn run_key(&self, classes: &QueryClasses, query_json: &str, shape_wait: Duration) -> RunKey {
         RunKey {
+            widened: self.sparql_store.reads_unadmitted(),
             classes: classes.clone(),
             query: query_json.to_string(),
             viewer: self.viewer().map(str::to_string),
@@ -392,6 +394,7 @@ mod tests {
         let p = perspective().await;
         let slots = hold_slots();
         let key = p.run_key(&todos(), QUERY, Duration::ZERO);
+        assert!(key != p.with_unadmitted().run_key(&todos(), QUERY, Duration::ZERO));
         let (_, old) = p.join_run(key.clone(), &todos(), QUERY);
         // The old run settled and left the map, then a new run took its key.
         p.runs.0.lock().unwrap().runs.remove(&key);
