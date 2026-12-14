@@ -4505,6 +4505,25 @@ impl SparqlStore {
         Ok(false)
     }
 
+    /// Whether the store holds a link triple of `source` with `predicate`, whatever its target.
+    /// One index lookup, like [`Self::has_triple`].
+    pub(crate) fn has_source_link(&self, source: &str, predicate: &str) -> Result<bool, Error> {
+        for store in self.read_stores() {
+            for graph in self.read_graphs() {
+                let mut found = store.quads_for_pattern(
+                    Some(NamedNodeRef::new_unchecked(source).into()),
+                    Some(NamedNodeRef::new_unchecked(predicate)),
+                    None,
+                    Some(graph),
+                );
+                if found.next().transpose()?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the store holds `link` (by its reifier) as `Shared`. One index
     /// lookup on the reifier's status, without a query.
     pub(crate) fn holds_shared(&self, link: &LinkExpression) -> Result<bool, Error> {

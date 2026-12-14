@@ -15,7 +15,8 @@ The **type index** holds one derived `rdf:type` triple for each instance of a su
 1. The executor builds one rule for each concrete subject class from its shape, and one list of concrete classes for each abstract class.
 2. The store keeps the rules in memory only. When the executor opens a stored perspective at start-up, and after each shape change, it gives the store the rules. Each rebuild records a fingerprint of its rules, in its own transaction. The store computes every base again only when the recorded fingerprint differs from that of the given rules, or there is none: after a clear, and after a write that the store could not index (before it had rules, or a bulk load that did not finish).
 3. A link write computes the bases of that link again, in the same transaction.
-4. The same transaction keeps the [scope index](model-queries.md): each member of a class has a list entry at its earliest evidence time and a small record of that time and its author.
+4. Each member also has a **`since`** for each class: the latest, over the class's constraints (each fixed-value flag and each required property), of the earliest admitted link that satisfies that constraint. It is stored as one triple `<base> ad4m://derived/since/{class} "…"^^xsd:dateTime` beside the `rdf:type` triple. For a class with only a flag it is the time of the flag.
+5. The same transaction keeps the [scope index](model-queries.md): each member of a class has a list entry at its `since` and a small record of that time and its author. The ordered SPARQL time probe reads the same triple, so both paths give one order.
 
 The triples are not links: they are not signed, synced, exported or read by link queries.
 

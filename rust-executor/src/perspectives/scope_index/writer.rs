@@ -55,8 +55,8 @@ pub struct ScopeDelta {
 /// What the index stores about one member of one class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    /// The time of the member's earliest admitted evidence of the class's
-    /// probe triple, in nanoseconds since the epoch; 0 when it is not exact.
+    /// The member's `since` of the class, in nanoseconds since the epoch; 0 when it is
+    /// not exact.
     pub time_ns: u64,
     /// Whether the stored timestamp is an instant the key holds.
     pub exact: bool,

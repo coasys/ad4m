@@ -1,9 +1,16 @@
 //! The type index: `rdf:type` as a derived, materialised view of structural membership.
 //!
 //! Membership stays what it is in `subject_classes_of`: a subject is an instance of a class
-//! when it carries the class's flags and its required predicates. Several classes per subject
-//! are allowed. This module only keeps the answer in the store, so a reader asks one triple
-//! `?s rdf:type <Class>` and not a join over the shape.
+//! when it carries the class's fixed-value constraints and its required predicates. Several
+//! classes per subject are allowed. This module only keeps the answer in the store, so a reader
+//! asks one triple `?s rdf:type <Class>` and not a join over the shape.
+//!
+//! **Since.** Beside `rdf:type` each member gets `?s <ad4m://derived/since/Class> ?time`
+//! ([`since_predicate`]): the latest, over the class's constraints (each fixed-value constraint
+//! and each required predicate), of that constraint's earliest counting link. It is the one
+//! definition of when a subject became a member. The scope index (its time key) and the SPARQL
+//! time probe both read it, so both orders agree. A class with no constraint has no members here
+//! and no `since`.
 //!
 //! **Never written by apps.** The triples live in a named graph, [`ALL_GRAPH`]. No link read, no
 //! export, no gossip and no link query reads a named graph, so a derived triple is never signed
@@ -13,9 +20,10 @@
 //! the links it holds:
 //! - The shared store holds `Shared` links only, so its graph is the classes of the shared
 //!   evidence. Every reader sees it.
-//! - A private store holds the `Local` links of one agent. For a subject it holds a flag or
-//!   required-property link of, its graph is worked out from its links *and the shared ones*
-//!   (`peer` below): a class whose properties are some `Shared` and some `Local` still classifies. Only that agent's reads
+//! - A private store holds the `Local` links of one agent. For a subject it holds a
+//!   fixed-value or required-property link of, its graph is worked out from its links *and the
+//!   shared ones* (`peer` below): a class whose properties are some `Shared` and some `Local`
+//!   still classifies. Only that agent's reads
 //!   include the private store, so the facts that rest on a `Local` link stay with its author.
 //!   A write of the shared store works the subjects it touched out again in every private store.
 //!
@@ -43,10 +51,9 @@
 
 use super::current::{self, SingleProperty};
 use super::{
-    annotation_values, status_str, target_to_storage_term, QuadSource, ONT_AUTHOR, ONT_STATUS,
-    ONT_TIMESTAMP, RDF_REIFIES,
+    annotation_values, status_str, target_to_storage_term, timestamp_literal, QuadSource,
+    ONT_AUTHOR, ONT_STATUS, ONT_TIMESTAMP, RDF_REIFIES,
 };
-use crate::perspectives::model_query::utils::is_probe_flag;
 use crate::perspectives::scope_index::writer::{time_of, Record, Upkeep};
 use crate::perspectives::scope_index::{BUILT_FROM_KEY, LAYOUT_VERSION};
 use crate::types::LinkStatus;
@@ -63,13 +70,22 @@ pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClas
 /// The version of what [`rebuild`] writes. Raise it when a rebuild of the same links with the
 /// same rules would write something else (another membership or current-value rule, another
 /// derived triple or index key), so that every stored perspective is rebuilt once.
-const DERIVATION: u32 = 1;
+const DERIVATION: u32 = 2;
+
+/// The predicate of the derived triple that dates a member of `class`: `<subject> <predicate>
+/// "instant"^^xsd:dateTime`, written beside `rdf:type` in the graph of the type index.
+pub fn since_predicate(class: &str) -> String {
+    format!("{SINCE_PREFIX}{class}")
+}
+
+/// What every [`since_predicate`] starts with.
+pub const SINCE_PREFIX: &str = "ad4m://derived/since/";
 
 /// What a subject must carry to be an instance of `class`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassRule {
     pub class: String,
-    /// `(predicate, target)` pairs: a flag matches one fixed pair.
+    /// `(predicate, target)` pairs: each is a fixed-value constraint, met by one fixed pair.
     pub flags: Vec<(String, String)>,
     /// Predicates that must be present, with any target.
     pub required: Vec<String>,
@@ -78,11 +94,10 @@ pub struct ClassRule {
 }
 
 impl ClassRule {
-    /// The flag whose links give a member its time in the scope index: the first one the SPARQL
-    /// id phase can probe (`model_query::utils::is_probe_flag`). A class without one is not
-    /// indexed.
-    pub fn probe(&self) -> Option<&(String, String)> {
-        self.flags.iter().find(|(p, v)| is_probe_flag(p, v))
+    /// Whether the rule constrains anything: a rule with no fixed-value constraint and no
+    /// required predicate has no members in the type index.
+    pub fn constrains(&self) -> bool {
+        !self.flags.is_empty() || !self.required.is_empty()
     }
 }
 
@@ -101,22 +116,22 @@ pub struct TypeRules {
 
 impl TypeRules {
     /// What a store records as the rules its derived state was built from: a hash of a canonical
-    /// serialisation. The classes, their required and single-valued predicates and the abstract
-    /// classes are sorted, so the order a caller lists them in changes nothing. The flags keep
-    /// their order: the first probe flag dates a member ([`ClassRule::probe`]). [`DERIVATION`] and
-    /// the key layout of the scope index are part of it.
+    /// serialisation. The classes, their fixed-value and required constraints, their single-valued
+    /// predicates and the abstract classes are sorted, so the order a caller lists them in changes
+    /// nothing. [`DERIVATION`] and the key layout of the scope index are part of it.
     pub fn fingerprint(&self) -> [u8; 32] {
         let classes: BTreeSet<_> = self
             .classes
             .iter()
             .map(|rule| {
+                let flags: BTreeSet<&(String, String)> = rule.flags.iter().collect();
                 let required: BTreeSet<&String> = rule.required.iter().collect();
                 let single: BTreeSet<(&String, bool)> = rule
                     .single
                     .iter()
                     .map(|s| (&s.predicate, s.local))
                     .collect();
-                (&rule.class, &rule.flags, required, single)
+                (&rule.class, flags, required, single)
             })
             .collect();
         let abstracts: BTreeSet<_> = self
@@ -169,7 +184,7 @@ impl TypeRules {
     fn classify(&self, facts: &HashMap<String, Vec<Term>>) -> BTreeSet<String> {
         let mut types = BTreeSet::new();
         for rule in &self.classes {
-            if rule.flags.is_empty() && rule.required.is_empty() {
+            if !rule.constrains() {
                 continue;
             }
             let flags = rule.flags.iter().all(|(p, v)| {
@@ -301,44 +316,76 @@ fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
-/// The record of `subject` in the scope index of `rule`'s class: the time and author of its
-/// earliest counting link of the probe triple. `None` when the class has no probe, or no counting
-/// link of it (the class is a member by other evidence only).
-fn record_of(
+/// When a member first conformed to the class of `rule`, and by whom: the time and author of the
+/// latest, over the constraints of the rule, of the constraint's earliest counting evidence. A
+/// fixed-value constraint has the links of its predicate with its value as evidence, a required
+/// predicate the links of the predicate. A time that is no instant is later than any instant.
+/// The author is the smallest of those of the links at that time. `None` when a constraint has no
+/// evidence (the subject is no member).
+fn since_of(
+    wide: bool,
     tx: &Transaction<'_>,
     peer: Option<&Store>,
     rule: &ClassRule,
     subject: &NamedNode,
-) -> Result<Option<Record>, Error> {
-    let Some((predicate, value)) = rule.probe() else {
-        return Ok(None);
-    };
-    let want = target_to_storage_term(value);
-    let mut earliest: Option<Record> = None;
-    for link in evidence(false, tx, peer, subject, predicate)? {
-        if link.target != want {
-            continue;
-        }
-        let (time_ns, exact) = time_of(&link.timestamp);
-        let better = earliest
-            .as_ref()
-            .is_none_or(|have| (time_ns, &link.author) < (have.time_ns, &have.author));
-        if better {
-            earliest = Some(Record {
-                time_ns,
-                exact,
+) -> Result<Option<Since>, Error> {
+    let fixed = rule
+        .flags
+        .iter()
+        .map(|(p, v)| (p.as_str(), Some(target_to_storage_term(v))));
+    let required = rule.required.iter().map(|p| (p.as_str(), None));
+    let mut latest: Option<Since> = None;
+    for (predicate, want) in fixed.chain(required) {
+        let mut earliest: Option<Since> = None;
+        for link in evidence(wide, tx, peer, subject, predicate)? {
+            if want.as_ref().is_some_and(|want| &link.target != want) {
+                continue;
+            }
+            let found = Since {
+                timestamp: link.timestamp,
                 author: link.author,
-            });
+            };
+            if earliest
+                .as_ref()
+                .is_none_or(|have| found.key() < have.key())
+            {
+                earliest = Some(found);
+            }
+        }
+        let Some(earliest) = earliest else {
+            return Ok(None);
+        };
+        let later = latest.as_ref().is_none_or(|have| {
+            let (a, b) = (earliest.key(), have.key());
+            (a.0, a.1) > (b.0, b.1) || (a.0, a.1) == (b.0, b.1) && a.2 < b.2
+        });
+        if later {
+            latest = Some(earliest);
         }
     }
-    Ok(earliest)
+    Ok(latest)
+}
+
+/// The time and author of a member's `since` of a class.
+struct Since {
+    timestamp: String,
+    author: String,
+}
+
+impl Since {
+    /// The order of evidence: a time that is no instant after every instant, then the instant,
+    /// then the author.
+    fn key(&self) -> (bool, u64, &str) {
+        let (time_ns, exact) = time_of(&self.timestamp);
+        (!exact, time_ns, &self.author)
+    }
 }
 
 /// Compute the classes and the current values of `subject` again and write them in the
 /// derived graphs, and move its entries in the scope index to match. A private store (`peer` is
 /// the shared store) works them out from its links and the shared ones. It keeps current values
 /// only for a subject it holds a link of with a predicate the rules read, and classes (with their
-/// index entries) only when such a link is a flag or a required property: a `linkStatus: local`
+/// index entries) only when such a link is a constraint of a class: a `linkStatus: local`
 /// read selects a subject through such a link alone.
 fn refresh_one(
     wide: bool,
@@ -352,17 +399,20 @@ fn refresh_one(
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
     // The classes the admitted graph held: the scope index follows that graph only.
     let mut before: BTreeSet<String> = BTreeSet::new();
-    for (name, predicate) in [(members, Some(rdf_type)), (values, None)] {
+    for name in [members, values] {
         let stale: Vec<Quad> = tx
-            .quads_for_pattern(
-                Some(subject.as_ref().into()),
-                predicate,
-                None,
-                Some(graph(name)),
-            )
+            .quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph(name)))
             .collect::<Result<_, _>>()?;
         for quad in &stale {
-            if name == ALL_GRAPH {
+            // The members graph holds the classes and the `since` of each; the values graph
+            // the current values.
+            let derived = name != members
+                || quad.predicate.as_ref() == rdf_type
+                || quad.predicate.as_str().starts_with(SINCE_PREFIX);
+            if !derived {
+                continue;
+            }
+            if name == ALL_GRAPH && quad.predicate.as_ref() == rdf_type {
                 if let Term::NamedNode(class) = &quad.object {
                     before.insert(class.as_str().to_string());
                 }
@@ -371,7 +421,7 @@ fn refresh_one(
         }
     }
     // Whether the store holds a link of the subject that the rules read (current values), and
-    // whether one of them is a flag or a required property (classes).
+    // whether one of them is a constraint of a class (classes).
     let (read, keeps_classes) = match peer {
         None => (true, true),
         Some(_) => {
@@ -399,6 +449,9 @@ fn refresh_one(
     } else {
         BTreeSet::new()
     };
+    // The `since` of each member class that has constraints (`None` for one of them that no
+    // evidence supports: no member).
+    let mut since: BTreeMap<&str, Since> = BTreeMap::new();
     if keeps_classes {
         for class in &types {
             tx.insert(QuadRef::new(
@@ -407,6 +460,22 @@ fn refresh_one(
                 NamedNodeRef::new_unchecked(class),
                 graph(members),
             ));
+        }
+        for rule in rules.classes.iter().filter(|r| r.constrains()) {
+            if !types.contains(&rule.class) {
+                continue;
+            }
+            if let Some(found) = since_of(wide, tx, peer, rule, subject)? {
+                let predicate = NamedNode::new_unchecked(since_predicate(&rule.class));
+                let literal = timestamp_literal(&found.timestamp);
+                tx.insert(QuadRef::new(
+                    subject.as_ref(),
+                    predicate.as_ref(),
+                    literal.as_ref(),
+                    graph(members),
+                ));
+                since.insert(rule.class.as_str(), found);
+            }
         }
     }
     for property in rules.singles(&types) {
@@ -418,16 +487,16 @@ fn refresh_one(
         return Ok(());
     }
     for rule in &rules.classes {
-        let member = keeps_classes && types.contains(&rule.class);
-        if rule.probe().is_none() || !(member || before.contains(&rule.class)) {
+        let record = since.get(rule.class.as_str());
+        if !rule.constrains() || !(record.is_some() || before.contains(&rule.class)) {
             continue;
         }
-        let record = if member {
-            record_of(tx, peer, rule, subject)?
-        } else {
-            None
-        };
-        up.set_member(tx, subject, &rule.class, record)?;
+        up.set_member(
+            tx,
+            subject,
+            &rule.class,
+            record.map(|s| Record::of(&s.timestamp, &s.author)),
+        )?;
     }
     Ok(())
 }
@@ -886,7 +955,8 @@ mod tests {
     }
 
     /// The fingerprint is of the rules, not of the order they are listed in; every part that
-    /// changes what a rebuild writes changes it, the order of the flags included.
+    /// changes what a rebuild writes changes it. The fixed-value constraints are a set: the
+    /// `since` takes the latest of them whatever the order.
     #[test]
     fn the_fingerprint_is_of_the_rules_not_of_their_order() {
         let mut rules = rules();
@@ -903,14 +973,14 @@ mod tests {
         reordered.abstracts.reverse();
         for class in &mut reordered.classes {
             class.required.reverse();
+            class.flags.reverse();
         }
         for (_, concrete) in &mut reordered.abstracts {
             concrete.reverse();
         }
         assert_eq!(reordered.fingerprint(), of);
 
-        let changes: [fn(&mut TypeRules); 6] = [
-            |r| r.classes[0].flags.reverse(),
+        let changes: [fn(&mut TypeRules); 5] = [
             |r| r.classes[0].flags[0].1 = "t://else".into(),
             |r| r.classes[1].required.push(HAS_IMAGE.into()),
             |r| {

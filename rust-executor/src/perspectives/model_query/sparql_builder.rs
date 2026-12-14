@@ -37,7 +37,7 @@ use super::types::{
 };
 use super::utils::{
     binding_values_or_str_filter, emittable_iri, escape_sparql_string, format_literal_number,
-    is_probe_flag, looks_like_absolute_iri, not_in_filter, validate_iri, values_or_str_filter,
+    looks_like_absolute_iri, not_in_filter, validate_iri, values_or_str_filter,
 };
 
 /// The variable a [`Scope::Traverse`] binds its anchor to.
@@ -108,24 +108,28 @@ fn typed_number_literal(n: f64) -> Option<String> {
 
 /// Build a targeted reifier timestamp probe for the pagination sub-query.
 ///
-/// The timestamp probe finds the earliest reifier timestamp for each source
-/// instance so that `ORDER BY ?_first_ts` can sort by creation time.  The
-/// probe tries to use a specific conformance predicate (flag or required
-/// property) for efficiency, falling back to a generic `?source ?_anyP ?_anyT`
-/// pattern if no specific predicate is available.
+/// The timestamp probe finds the time of each source instance so that
+/// `ORDER BY ?_first_ts` can sort by creation time. For a class the type index
+/// serves (`indexed`) it reads the class's derived `since`
+/// (`sparql_store::type_index`): the same value the scope index orders by, so
+/// the plain and the index path give one order. Any other class (an abstract one,
+/// one with no constraint, a read with no type rule) uses its first required
+/// property, else a generic `?source ?_anyP ?_anyT` pattern.
 ///
-/// It binds `?_first_ts_v`, one row per matching reifier, which the caller
-/// folds to one row per source with `MIN`. The fallback pattern matches every
-/// property of the source, so a source with three properties binds three
-/// timestamps; a caller that read them as rows would count one instance three
-/// times against a limit. Aggregating is therefore not an optimisation — it is
-/// what makes a row mean an instance.
+/// It binds `?_first_ts_v`, which the caller folds to one row per source with
+/// `MIN`. The `since` has one value per store (two when a private store holds
+/// the class too: the earlier counts, as in the index). The reifier patterns
+/// match one row per link, and the fallback matches every property of the
+/// source, so a source with three properties binds three timestamps; a caller
+/// that read them as rows would count one instance three times against a limit.
+/// Aggregating is therefore not an optimisation — it is what makes a row mean an
+/// instance.
 ///
-/// Only links the query's dataset holds are probed, so an unadmitted or
+/// Only links the query's dataset holds give a time, so an unadmitted or
 /// other-store earlier link cannot move an instance up the page. The probe is a
 /// required pattern, so its predicate is one that every member carries.
 ///
-/// Every branch binds the plain triple before its reifier, and the caller puts
+/// The reifier branches bind the plain triple before its reifier, and the caller puts
 /// the probe first in the id phase's `WHERE`. Oxigraph's join planner
 /// (`sparopt::reorder_joins`) starts from the cheapest pattern and takes the
 /// first one on a tie. A reifier pattern `?_r rdf:reifies <<( ?source <p> o )>>`
@@ -139,24 +143,13 @@ fn typed_number_literal(n: f64) -> Option<String> {
 /// reifier (`SparqlStore::write_link_quads_proof`,
 /// `SparqlStore::remove_link_quads`), so the triple is present exactly when
 /// some reifier of it is in the same graph.
-pub(super) fn build_timestamp_probe(shape: &ModelShape) -> String {
+pub(super) fn build_timestamp_probe(shape: &ModelShape, indexed: bool) -> String {
     let rdf_reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     let ont_ts = "ad4m://ontology/timestamp";
-    if let Some(prop) = shape.properties.iter().find(|p| {
-        // `emittable_iri` on the initial: the value is inlined as `<…>`
-        // below, so an initial that is not a parseable IRI (e.g. "true")
-        // must fall through to the variable-based probes instead of
-        // emitting a term that makes the query fail to parse.
-        p.is_flag
-            && p.initial_value
-                .as_ref()
-                .is_some_and(|v| is_probe_flag(&p.predicate, v))
-    }) {
-        let initial = prop.initial_value.as_ref().unwrap();
-        return format!(
-            "?source <{0}> <{initial}> . ?_r <{rdf_reifies}> <<( ?source <{0}> <{initial}> )>> . ?_r <{ont_ts}> ?_first_ts_v .",
-            prop.predicate
-        );
+    if indexed {
+        if let Some(since) = since_triple(shape, "?source", "?_first_ts_v") {
+            return since;
+        }
     }
 
     if let Some(prop) = shape
@@ -174,6 +167,23 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape) -> String {
     format!(
         "?source ?_anyP ?_anyT . ?_r <{rdf_reifies}> <<( ?source ?_anyP ?_anyT )>> . ?_r <{ont_ts}> ?_first_ts_v ."
     )
+}
+
+/// The pattern that binds `time` to the `since` of the class of `shape` for `subject`: the time the
+/// type index gives a member of the class ([`type_index::since_predicate`]). `None` for a class the
+/// index writes no `since` for (no constraint, or a class name that is no IRI).
+fn since_triple(shape: &ModelShape, subject: &str, time: &str) -> Option<String> {
+    if shape.target_class == super::builtin_classes::CONTAINER_URI
+        || membership_triples(shape).is_empty()
+    {
+        return None;
+    }
+    // The predicate is the class under a fixed prefix, so it is an IRI even when a bare class
+    // name is not.
+    let class = validate_iri(&shape.target_class).ok()?;
+    let predicate = crate::perspectives::sparql_store::type_index::since_predicate(class);
+    emittable_iri(&predicate)
+        .then(|| format!("GRAPH <{ALL_GRAPH}> {{ {subject} <{predicate}> {time} }}"))
 }
 
 /// The predicates whose links make a record an instance of `shape`: those of the type index rule
@@ -333,7 +343,8 @@ pub(super) fn build_instance_sparql(
             SortKey::Timestamp => {
                 // The probe goes first: see `build_timestamp_probe` for why the
                 // join planner needs its plain triple ahead of every other pattern.
-                let ts_probe = build_timestamp_probe(shape);
+                let indexed = resolver.is_none_or(|r| r.has_type_rule(&shape.target_class));
+                let ts_probe = build_timestamp_probe(shape, indexed);
                 format!(
                     r#"SELECT DISTINCT ?source{anchor_select} (MIN(?_first_ts_v) AS ?_first_ts) WHERE {{
             {ts_probe}
@@ -2045,7 +2056,7 @@ mod tests {
     #[test]
     fn timestamp_probe_skips_flag_with_non_iri_initial() {
         let s = shape("Todo", vec![flag("done", "todo://done", "true")]);
-        let probe = build_timestamp_probe(&s);
+        let probe = build_timestamp_probe(&s, false);
         assert!(
             !probe.contains("<true>"),
             "must not inline a non-IRI initial: {probe}"
@@ -2054,12 +2065,12 @@ mod tests {
             probe.contains("?_cf_done"),
             "falls through to the required-property probe: {probe}"
         );
-        // A parseable initial keeps the targeted reified form.
-        let s = shape("Todo", vec![flag("done", "todo://done", "todo://yes")]);
-        let probe = build_timestamp_probe(&s);
+        // The type index reads the flag whatever its value: the class's `since` is the probe.
+        let s = shape("todo://Todo", vec![flag("done", "todo://done", "true")]);
+        let probe = build_timestamp_probe(&s, true);
         assert!(
-            probe.contains("<todo://yes>"),
-            "a parseable initial stays targeted: {probe}"
+            probe.contains("<ad4m://derived/since/todo://Todo>") && !probe.contains("<true>"),
+            "an indexed class is probed by its since: {probe}"
         );
     }
 }
