@@ -1,5 +1,7 @@
 # Link verdicts
 
+Admission is not visibility. A widened read includes all four verdicts without changing them. Provenance checks, role grants, flow transitions and governance always use admitted evidence, even when `includeUnverifiedByDefault` is on.
+
 A **link verdict** says whether a link counts: `valid`, `invalid` (with a reason), `cantCheck` or `flagged`. The executor derives it from the link's signature and from the key log that lists the signer, if one does.
 
 **Why:** A signature shows which key signed a link. Only a key log shows whether that key is a person's device key at the point of the log that the link names. A verdict that the executor derives and can change lets it keep a link that it cannot judge yet and judge it again later.

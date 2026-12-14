@@ -706,3 +706,11 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 - Do not trust a store's hash or head: `import`/`fold` and `verify_head` decide.
 - Do not pass a `src` to the backend (the agent language reads only its store), and do not
   read a foreign host with another client than `SrcFetch`.
+
+## Evidence selection
+
+Caller queries inherit `includeUnverifiedByDefault` (initially false) unless
+`includeUnverified` explicitly overrides it. Keep the admitted and all-evidence
+membership/current graphs separate. Use `processing_view()` for interpretation
+and processor inputs: shared only, following the perspective setting, never
+a caller override. Keep provenance checks, flows and governance admitted-only.
