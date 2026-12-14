@@ -372,16 +372,17 @@ fn write_seed_config(
     network_bootstrap_seed: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
     let target_seed_path = app_data_path.join("mainnet_seed.seed");
-    if network_bootstrap_seed.is_none() {
-        info!("No bootstrap seed supplied... using the one found in local files");
-        let seed_file_data = MAINNET_JSON;
-        fs::write(target_seed_path, seed_file_data)?;
-        info!("wrote seed file");
-    } else {
-        let seed_path = PathBuf::from(network_bootstrap_seed.unwrap());
-        let seed_file_data = fs::read_to_string(seed_path)?;
-        fs::write(target_seed_path, seed_file_data)?;
-    };
+    match network_bootstrap_seed {
+        None => {
+            info!("No bootstrap seed supplied... using the one found in local files");
+            fs::write(target_seed_path, MAINNET_JSON)?;
+            info!("wrote seed file");
+        }
+        Some(seed_path) => {
+            let seed_file_data = fs::read_to_string(PathBuf::from(seed_path))?;
+            fs::write(target_seed_path, seed_file_data)?;
+        }
+    }
     Ok(())
 }
 

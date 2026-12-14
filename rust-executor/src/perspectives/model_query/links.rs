@@ -313,7 +313,7 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     // The anchor is part of the signed bytes when present (`ExpressionProof::anchor`): a row
     // read here and signed again, or forwarded, verifies only with it. Absent when the proof
     // has none, as the typed expression serialises it.
-    if let Some(anchor) = s("proofAnchor").parse::<u64>().ok() {
+    if let Ok(anchor) = s("proofAnchor").parse::<u64>() {
         row["proof"]["anchor"] = json!(anchor);
     }
     // The person the store derived for the signing key and the bot mark, as

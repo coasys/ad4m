@@ -680,6 +680,7 @@ pub struct InterpretationOutcome {
 ///
 /// A batch whose prompt does not fit the model window is split in half and
 /// each half is run on its own. See [`super::overflow`].
+#[allow(clippy::too_many_arguments)] // interpretation run wires every pipeline knob from the caller
 pub async fn run_interpretation_with_strategy_and_model(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],

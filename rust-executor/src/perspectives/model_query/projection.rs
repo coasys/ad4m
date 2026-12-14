@@ -57,7 +57,7 @@ use crate::perspectives::sparql_store::{timestamp_literal, EvalStop, SparqlStore
 pub(super) async fn resolve_projections(
     stop: &EvalStop,
     store: &SparqlStore,
-    instances: &mut Vec<Value>,
+    instances: &mut [Value],
     projections: &HashMap<String, ProjectionInput>,
     shape: &ModelShape,
     resolver: &dyn ShapeResolver,

@@ -326,7 +326,8 @@ mod tests {
     #[tokio::test]
     #[rustfmt::skip]
     async fn both_role_query_shapes_resolve_per_candidate() {
-        let cases: Vec<(&str, Value, Vec<&str>, Vec<&str>, Vec<&str>, Option<usize>)> = vec![
+        type Case = (&'static str, Value, Vec<&'static str>, Vec<&'static str>, Vec<&'static str>, Option<usize>);
+        let cases: Vec<Case> = vec![
             ("shape 1: didProperty filters candidates",
              json!({ "className": "ns://Reviewer", "didProperty": "agent" }),
              vec![ALICE()], vec![ALICE(), BOB()], vec![ALICE()], Some(2)),

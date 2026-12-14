@@ -35,6 +35,7 @@ mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
@@ -808,9 +809,7 @@ impl Ad4mDb {
                 let mut escaped = false;
                 let mut string_char: u8 = 0;
 
-                for i in 0..absolute_pos {
-                    let byte = query_bytes[i];
-
+                for &byte in &query_bytes[..absolute_pos] {
                     match byte {
                         b'\\' if in_string => {
                             escaped = !escaped;

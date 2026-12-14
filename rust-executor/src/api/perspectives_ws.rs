@@ -305,7 +305,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
 /// `Guard::Owns` has already checked the caller's capability and access, so this only fetches
 /// it: 404 if it went away since (`null` for a method flagged `.or_null()`).
 pub(crate) async fn guarded_perspective(params: &Value) -> Result<PerspectiveInstance, WsRpcError> {
-    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(&params)?).await
+    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(params)?).await
 }
 
 /// [`guarded_perspective`] as the caller sees it ([`PerspectiveInstance::for_caller`]): the
@@ -469,7 +469,7 @@ async fn create_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<V
 
     add_perspective(handle.clone(), None)
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
 
     Ok(serde_json::to_value(handle)?)
 }
@@ -484,7 +484,7 @@ async fn update_perspective_handler(
     let perspective = guarded_perspective(&params).await?;
     let handle = update_perspective_with(&perspective.uuid, |h| h.name = Some(body.name))
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
 
     Ok(serde_json::to_value(handle)?)
 }

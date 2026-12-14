@@ -387,7 +387,7 @@ async fn check_notification_perspectives(
 ) -> Result<(), WsRpcError> {
     for uuid in perspective_ids {
         ctx.require(&perspective_query_capability(vec![uuid.clone()]))
-            .map_err(|e| WsRpcError::forbidden(e))?;
+            .map_err(WsRpcError::forbidden)?;
 
         let perspective = match get_perspective_or_404(uuid).await {
             Ok(perspective) => perspective,
@@ -816,9 +816,8 @@ async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
             let msg = e.to_string();
             if e.downcast_ref::<crate::unyt_join::ReplaceNeeded>()
                 .is_some()
+                || msg.contains("Holochain")
             {
-                WsRpcError::conflict(msg)
-            } else if msg.contains("Holochain") {
                 WsRpcError::conflict(msg)
             } else {
                 WsRpcError::bad_request(format!("provision refused: {msg}"))
@@ -1355,7 +1354,7 @@ pub struct RuntimeSetFreeHostingEnabledParams {
 #[serde(untagged)]
 #[ts(export)]
 pub enum RuntimeImportResult {
-    Db(ImportResult),
+    Db(Box<ImportResult>),
     Perspective(RuntimeImportPerspectiveResult),
 }
 

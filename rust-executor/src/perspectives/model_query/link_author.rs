@@ -181,7 +181,7 @@ pub(super) fn split_leaf(
     let rest = WhereOps {
         eq: None,
         author: None,
-        ..ops.clone()
+        ..ops.as_ref().clone()
     };
     let rest_has_ops = rest.not.is_some()
         || rest.between.is_some()
@@ -206,7 +206,7 @@ pub(super) fn split_leaf(
             | WhereCondition::NumberArray(_)),
         ) => Some(Cow::Borrowed(eq)),
         Some(_) => return Err("`eq` takes a value or an array of values".to_string()),
-        None if rest_has_ops => Some(Cow::Owned(WhereCondition::Ops(rest))),
+        None if rest_has_ops => Some(Cow::Owned(WhereCondition::Ops(Box::new(rest)))),
         None => None,
     };
     Ok((value, author))
@@ -440,10 +440,10 @@ mod tests {
             "false"
         );
 
-        let not = WhereCondition::Ops(WhereOps {
+        let not = WhereCondition::Ops(Box::new(WhereOps {
             not: Some(json!(["did:a"])),
             ..Default::default()
-        });
+        }));
         assert_eq!(
             author_expr("?v", &not).unwrap(),
             r#"!(STR(?v) IN ("did:a"))"#
@@ -452,15 +452,15 @@ mod tests {
 
     #[test]
     fn author_expr_declines_what_it_cannot_express() {
-        let gt = WhereCondition::Ops(WhereOps {
+        let gt = WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(1.0),
             ..Default::default()
-        });
+        }));
         assert!(author_expr("?v", &gt).is_none());
-        let empty_not = WhereCondition::Ops(WhereOps {
+        let empty_not = WhereCondition::Ops(Box::new(WhereOps {
             not: Some(json!([])),
             ..Default::default()
-        });
+        }));
         assert!(author_expr("?v", &empty_not).is_none());
         assert!(author_expr("?v", &WhereCondition::Number(1.0)).is_none());
         assert!(author_expr("?v", &cond(json!({ "eq": "did:a" }))).is_none());

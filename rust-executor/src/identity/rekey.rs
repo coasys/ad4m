@@ -454,8 +454,8 @@ mod tests {
 
     async fn owners_of(uuid: &str) -> Option<Vec<String>> {
         let instance = crate::perspectives::get_perspective(uuid).unwrap();
-        let owners = instance.persisted.load().owners.clone();
-        owners
+
+        instance.persisted.load().owners.clone()
     }
 
     /// A second re-key waits until the first has moved every place, so the owners end on the

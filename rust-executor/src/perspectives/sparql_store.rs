@@ -2418,7 +2418,7 @@ enum ImportKind {
     ///
     /// [`EndsKey`]: crate::perspectives::monotonic::EndsKey
     Bulk {
-        link: LinkExpression,
+        link: Box<LinkExpression>,
         quads: Vec<Quad>,
         owner: Option<String>,
         names_key: Option<u64>,
@@ -2576,7 +2576,7 @@ fn build_segment_quads(
                 ImportKind::Bulk {
                     names_key: crate::perspectives::monotonic::named_ends_key(&link)
                         .map(|key| crate::perspectives::monotonic::ends_key_hash(&key)),
-                    link,
+                    link: Box::new(link),
                     quads: write.quads,
                     owner,
                     candidates,
@@ -4368,8 +4368,8 @@ impl SparqlStore {
     {
         use std::ops::ControlFlow;
 
-        let source_node = source.map(|s| NamedNode::new_unchecked(s));
-        let predicate_node = predicate.map(|p| NamedNode::new_unchecked(p));
+        let source_node = source.map(NamedNode::new_unchecked);
+        let predicate_node = predicate.map(NamedNode::new_unchecked);
         // Targets pass through the same wire→Term translation used at write
         // time so a wildcard query for a typed-literal target hits the same
         // POS index entry the write created.

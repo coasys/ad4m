@@ -876,11 +876,9 @@ mod tests {
         db.complete_payment_request("uhCkkC").unwrap();
         db.record_unyt_settlement("net:uhCkkC", "net", "{}")
             .unwrap();
-        assert_eq!(
-            db.settle_incoming_payment("net:uhCkkC", "payer@t", 4.0, Some("uhCkkC"))
-                .unwrap(),
-            false
-        );
+        assert!(!db
+            .settle_incoming_payment("net:uhCkkC", "payer@t", 4.0, Some("uhCkkC"))
+            .unwrap());
         assert_eq!(db.get_user_credits("payer@t").unwrap(), 0.0);
         assert_eq!(settlement(&db, "net:uhCkkC").status, "settled");
     }

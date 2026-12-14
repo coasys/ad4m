@@ -513,13 +513,9 @@ impl TryFrom<String> for ExpressionRef {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         // Handle both legacy literal:// and new literal: prefix
-        let literal_content = if let Some(stripped) = value.strip_prefix("literal://") {
-            Some(stripped)
-        } else if let Some(stripped) = value.strip_prefix("literal:") {
-            Some(stripped)
-        } else {
-            None
-        };
+        let literal_content = value
+            .strip_prefix("literal://")
+            .or_else(|| value.strip_prefix("literal:"));
         if let Some(content) = literal_content {
             let language_ref = LanguageRef {
                 address: "literal".to_string(),

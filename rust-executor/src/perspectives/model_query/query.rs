@@ -216,12 +216,13 @@ pub(super) fn order_fully_pushable(
         Some(order) => {
             order.len() == 1 && {
                 let name = &order[0].0;
-                if name == "timestamp" || name == "createdAt" || name == "updatedAt" {
-                    true
-                } else if shape
-                    .properties
-                    .iter()
-                    .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
+                if name == "timestamp"
+                    || name == "createdAt"
+                    || name == "updatedAt"
+                    || shape
+                        .properties
+                        .iter()
+                        .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
                 {
                     true
                 } else if name.starts_with('$') {
@@ -1331,6 +1332,7 @@ fn read_before_window(query: &ModelQueryInput) -> HashSet<String> {
 /// property with a non-`None` `resolve_language` falls in this bucket:
 ///   - `Some("literal")` → signed-envelope literal (per-value provenance).
 ///   - `Some(<addr>)`    → expression on that custom language.
+///
 /// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
 /// None`) are left untouched by the per-value check below.
 ///
