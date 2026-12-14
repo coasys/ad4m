@@ -138,9 +138,10 @@ mod containment;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use interaction_commands::complete_started_interaction_commands;
 pub(crate) use interaction_commands::{
-    complete_started_interaction_commands, defer_interaction_commands,
-    language_interaction_attempted, track_language_interaction_effects,
+    defer_interaction_commands, language_interaction_attempted, track_language_interaction_effects,
     with_owned_language_interaction_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
@@ -604,6 +605,9 @@ struct SubscribedQuery {
     /// main agent. Its updates go to that agent's sessions only, and only while
     /// it owns the perspective (`send_delta_update`).
     subscriber: Option<String>,
+    /// The subscriber's `includeUnverified` ([`PerspectiveInstance::admitting`]). `None`
+    /// follows `includeUnverifiedByDefault` on every run.
+    include_unverified: Option<bool>,
     /// The agent whose view of the perspective the query runs on: the shared links and the
     /// agent's own `Local` links. `None` reads the shared links alone.
     viewer: Option<String>,
@@ -627,6 +631,7 @@ impl SubscribedQuery {
             revision: 0,
             connection,
             subscriber,
+            include_unverified: None,
             viewer,
         }
     }
@@ -759,6 +764,10 @@ const NOTIFICATION_MIN_SPACING: Duration = Duration::from_secs(1);
 pub(crate) type MutateGapHook =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
+/// See `PerspectiveInstance::ingest_gap_hook`.
+#[cfg(test)]
+pub(crate) type IngestGapHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct PerspectiveInstance {
     pub persisted: Arc<PersistedHandle>,
@@ -874,7 +883,7 @@ pub struct PerspectiveInstance {
     /// its ingest filter and before the store write, so a test can land a
     /// concurrent local write in that gap deterministically (#1146).
     #[cfg(test)]
-    pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<IngestGapHook>>>,
     /// Test-only hook run once by `perspective.mutate` after the first op of a call, so a test
     /// can land a commit or a raw write on the caller's batch while the call is in flight.
     #[cfg(test)]
@@ -973,7 +982,7 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
             Some(shape) => shape,
             None => {
                 let shape = Arc::new(load_shape_from_store(
-                    &self.store.shared_only(),
+                    &self.store.admitted_shared(),
                     class_name,
                 )?);
                 self.cache
@@ -3030,13 +3039,44 @@ impl PerspectiveInstance {
         view
     }
 
+    pub(super) fn processing_view(&self) -> Self {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.processing_view());
+        view
+    }
+
     /// This perspective with the links that are not admitted (a failed signature, `cantCheck`,
     /// `flagged`) in its dataset too ([`SparqlStore::with_unadmitted`]): what an export reads.
-    /// No client read runs on it.
+    /// Also used for explicit caller opt-ins.
     pub(crate) fn with_unadmitted(&self) -> PerspectiveInstance {
         let mut view = self.clone();
         view.sparql_store = Arc::new(self.sparql_store.with_unadmitted());
         view
+    }
+
+    /// The handle for a caller's choice of `includeUnverified`: `Some(true)` adds the links
+    /// that are not admitted, `Some(false)` reads the admitted links alone, and `None` follows
+    /// the perspective's setting `includeUnverifiedByDefault` as it is now.
+    pub(crate) fn admitting(&self, include_unverified: Option<bool>) -> PerspectiveInstance {
+        if include_unverified.unwrap_or_else(|| self.sparql_store.include_unverified_by_default()) {
+            self.with_unadmitted()
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Set `includeUnverifiedByDefault`. The subscriptions that follow it run again, so every
+    /// client sees the results of the new setting.
+    pub(crate) async fn set_include_unverified_by_default(
+        &self,
+        enabled: bool,
+    ) -> Result<(), AnyError> {
+        self.sparql_store
+            .set_include_unverified_by_default(enabled)?;
+        self.changed_predicates.lock().await.record(None);
+        self.trigger_subscription_check
+            .store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The agent a read of this handle is made for, if any.
@@ -3290,7 +3330,7 @@ impl PerspectiveInstance {
 
         // Spawn a task that logs every 10 seconds while the query is running
         let query_for_logging = query.clone();
-        let execute_start_for_logging = execute_start.clone();
+        let execute_start_for_logging = execute_start;
         let logging_handle = crate::rt::spawn(async move {
             let mut interval = crate::rt::time::interval(std::time::Duration::from_secs(10));
             interval.tick().await;
@@ -3375,9 +3415,9 @@ impl PerspectiveInstance {
         match_result
     }
 
-    /// Executes a Prolog query against the perspective's main pool
-    /// locks the prolog_update_mutex
-    /// uses run_query_smart
+    // Executes a Prolog query against the perspective's main pool
+    // locks the prolog_update_mutex
+    // uses run_query_smart
     // pub async fn prolog_query(&self, query: String) -> Result<QueryResolution, AnyError> {
     //     self.prolog_query_helper(
     //         query,
@@ -3460,11 +3500,11 @@ impl PerspectiveInstance {
             // Keep SDNA links only if authored by this user
             link.data.source == "ad4m://self"
                 && (link.author == user_did || Some(&link.author) == neighbourhood_author.as_ref())
-                || link.data.predicate.as_ref().map(|p| p.as_str()) == Some("ad4m://sdna")
+                || link.data.predicate.as_deref() == Some("ad4m://sdna")
                     && (link.author == user_did
                         || Some(&link.author) == neighbourhood_author.as_ref())
                 || (link.data.source != "ad4m://self"
-                    && link.data.predicate.as_ref().map(|p| p.as_str()) != Some("ad4m://sdna"))
+                    && link.data.predicate.as_deref() != Some("ad4m://sdna"))
         });
 
         let result = service
@@ -5012,7 +5052,7 @@ impl PerspectiveInstance {
                 //let query_start = std::time::Instant::now();
                 //log::info!("🔔 NOTIFICATIONS: not cached - Querying notification for perspective {}", uuid);
                 // One failing trigger must not silence the other notifications.
-                match {
+                let res = {
                     let query = n.trigger.clone();
                     let result_json = self.sparql_store.query(&EvalStop::none(), &query);
                     match result_json {
@@ -5020,7 +5060,8 @@ impl PerspectiveInstance {
                             .map_err(|e| anyhow::anyhow!(e)),
                         Err(e) => Err(e),
                     }
-                } {
+                };
+                match res {
                     Ok(matches) => {
                         trigger_cache.insert(cache_key, matches.clone());
                         result_map.insert(n.clone(), matches);
@@ -5752,12 +5793,12 @@ impl PerspectiveInstance {
                         if let Some(batch) = batches.get_mut(bid) {
                             let mine = |l: &Link| l.source == source && l.predicate == predicate;
                             batch.diff.additions.retain(|link_expr| {
-                                !(mine(&link_expr.data)
-                                    && !desired_set.contains(link_expr.data.target.as_str()))
+                                !mine(&link_expr.data)
+                                    || desired_set.contains(link_expr.data.target.as_str())
                             });
                             batch.diff.removals.retain(|link_expr| {
-                                !(mine(&link_expr.data)
-                                    && desired_set.contains(link_expr.data.target.as_str()))
+                                !mine(&link_expr.data)
+                                    || !desired_set.contains(link_expr.data.target.as_str())
                             });
                             already_removed = batch
                                 .diff
@@ -5964,13 +6005,13 @@ impl PerspectiveInstance {
     ///
     /// This is the sole selector of storage mode:
     ///   - `None`             → deterministic typed literal (POS-index
-    ///                          fast path — the default for a plain
-    ///                          `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`  → signed envelope on the built-in literal
-    ///                          language (per-value provenance, e.g.
-    ///                          Flux message bodies).
+    ///     language (per-value provenance, e.g.
+    ///     Flux message bodies).
     ///   - `Some(<addr>)`     → `expression_create` on that custom
-    ///                          language.
+    ///     language.
     pub async fn get_resolve_language_from_shacl(
         &self,
         class_name: &str,
@@ -6187,10 +6228,10 @@ impl PerspectiveInstance {
         > = BTreeMap::new();
 
         // Handle initial values if provided
-        if let Some(obj) = initial_values {
+        if let Some(serde_json::Value::Object(obj)) = initial_values {
             //log::info!("🎯 CREATE SUBJECT: Processing initial values...");
 
-            if let serde_json::Value::Object(obj) = obj {
+            {
                 let mut link_setters = Vec::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
@@ -6783,6 +6824,8 @@ impl PerspectiveInstance {
     /// a delta update (`send_delta_update`). Each call makes a new
     /// subscription, so every subscriber counts revisions from 0. A query that
     /// is not SPARQL fails with [`PROLOG_LIVE_QUERY_UNSUPPORTED`].
+    /// `include_unverified` is the subscriber's choice ([`Self::admitting`]): `None` follows
+    /// `includeUnverifiedByDefault` on every run, so a change of the setting reaches it.
     pub async fn subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6790,17 +6833,20 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<(String, u64, String), AnyError> {
         if !is_sparql_query(&query) {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
-        let subscribed_query = SubscribedQuery::new(
+        let mut subscribed_query = SubscribedQuery::new(
             query.clone(),
             connection_id,
             subscriber,
             self.viewer().map(str::to_string),
         );
-        let first_result = async { self.sparql_query_stopped(stop, &query) };
+        subscribed_query.include_unverified = include_unverified;
+        let view = self.admitting(include_unverified);
+        let first_result = async { view.sparql_query_stopped(stop, &query) };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6814,6 +6860,8 @@ impl PerspectiveInstance {
     ///
     /// `classes` is one class or a union (#1238). A union is one subscription:
     /// it re-runs when a diff touches the trigger set of any class it names.
+    /// `include_unverified` is as for [`Self::subscribe_and_query`].
+    #[allow(clippy::too_many_arguments)] // the subscription's identity plus the query and its dataset
     pub async fn model_subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6822,6 +6870,7 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<(String, u64, String), AnyError> {
         // An abstract class (#1435) is watched through the classes it reads
         // now; `refresh_abstract_subscriptions` resolves it again when the
@@ -6850,10 +6899,12 @@ impl PerspectiveInstance {
             revision: 0,
             connection: connection_id,
             subscriber,
+            include_unverified,
             viewer: self.viewer().map(str::to_string),
         };
+        let view = self.admitting(include_unverified);
         let first_result =
-            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+            view.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6876,15 +6927,15 @@ impl PerspectiveInstance {
 
         // SPARQL subscriptions' re-checks, run on the re-check slots here, and
         // the model subscriptions', whose runs take a slot themselves.
-        let mut query_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
-        let mut model_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
+        type RecheckOutcome = Option<(Vec<String>, String)>;
+        let mut query_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
+        let mut model_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
 
         // Collect only the minimal data needed: ID, query string, predicates,
         // and model_query_params (if this is a model subscription).
         // DON'T clone the potentially huge last_result string
         let queries = {
+            let default = self.sparql_store.include_unverified_by_default();
             let queries = self.subscribed_queries.lock().await;
             queries
                 .iter()
@@ -6895,6 +6946,7 @@ impl PerspectiveInstance {
                         query.predicates.clone(),
                         query.model_query_params.clone(),
                         query.viewer.clone(),
+                        query.include_unverified.unwrap_or(default),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -6932,16 +6984,17 @@ impl PerspectiveInstance {
             String,
             Option<ModelSubscriptionParams>,
             Option<String>,
+            bool,
         );
         let mut groups: Vec<Group> = Vec::new();
         let mut evaluations: HashMap<String, usize> = HashMap::new();
 
         // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params, viewer) in queries {
+        for (id, query_string, sub_predicates, model_params, viewer, widened) in queries {
             // The writes this subscription's agent sees: the shared ones and its own private ones.
             let changed_predicates =
                 shared_changes.seen_by(viewer.as_ref().and_then(|v| private_changes.get(v)));
-            if reresolved.contains(&id) {
+            if widened || reresolved.contains(&id) {
                 // A subscription over an abstract class resolved again this
                 // pass: what it reads moved, so it runs whatever was written.
             }
@@ -6992,7 +7045,7 @@ impl PerspectiveInstance {
             // holding it. A client that retried a slow subscribe and left the
             // earlier ones behind then costs one evaluation, not one per retry.
             let key = format!(
-                "{}\u{0}{}",
+                "{widened}{}\u{0}{}",
                 viewer.as_deref().unwrap_or(""),
                 subscriptions::evaluation_key(&query_string, model_params.as_ref())
             );
@@ -7000,15 +7053,20 @@ impl PerspectiveInstance {
                 Some(&i) => groups[i].0.push(id),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params, viewer));
+                    groups.push((vec![id], query_string, model_params, viewer, widened));
                 }
             }
         }
 
-        for (ids, query_string, model_params, viewer) in groups {
+        for (ids, query_string, model_params, viewer, widened) in groups {
             // Each future returns Option<(ids, new_result)> instead of locking individually.
             // This avoids a lock convoy where N futures all contend on subscribed_queries.
             let self_clone = self.viewed_as(viewer.as_deref());
+            let self_clone = if widened {
+                self_clone.with_unadmitted()
+            } else {
+                self_clone
+            };
             if let Some(params) = model_params {
                 // Model subscriptions run through the runner, which puts the
                 // run on a blocking slot itself and shares it with identical
@@ -7890,7 +7948,7 @@ mod tests {
             rows.extend(db.list_users().unwrap().iter().map(|u| {
                 serde_json::json!({
                     "username": u.username, "did": u.did,
-                    "last_seen": u.last_seen.map(|t| t as i64),
+                    "last_seen": u.last_seen,
                 })
             }));
             db.import_from_json(
@@ -10490,7 +10548,7 @@ mod tests {
     /// does not name it, exactly as if the definition had never arrived.
     #[tokio::test]
     async fn a_class_whose_type_or_shape_link_does_not_count_has_no_shape() {
-        let perspective = setup().await;
+        let perspective = setup().await.with_unadmitted();
         let signer = TestSigner::generate();
         store_shacl_links(
             &perspective,
@@ -10524,7 +10582,7 @@ mod tests {
 
         let names = crate::perspectives::subject_classes_of::all_subject_class_names(
             &EvalStop::none(),
-            &perspective.sparql_store,
+            &perspective.sparql_store.admitted_shared(),
         )
         .unwrap();
         assert!(
@@ -11385,6 +11443,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -11493,6 +11552,62 @@ mod tests {
             1,
             "the valid link stays"
         );
+    }
+
+    #[tokio::test]
+    async fn include_unverified_survives_live_query_rechecks() {
+        let p = setup().await;
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let choices = [Some(false), Some(true), None];
+        let mut ids = vec![];
+        for choice in choices {
+            let (id, _, first) = p
+                .subscribe_and_query(
+                    &EvalStop::none(),
+                    "SELECT ?s WHERE { ?s <test://p> <test://t> }".into(),
+                    uuid::Uuid::new_v4().to_string(),
+                    "c".into(),
+                    None,
+                    choice,
+                )
+                .await
+                .unwrap();
+            assert!(!first.contains("test://"));
+            ids.push(id);
+        }
+        for id in ["unknown", "unsigned", "valid"] {
+            let data = Link {
+                source: format!("test://{id}"),
+                predicate: Some("test://p".into()),
+                target: "test://t".into(),
+            };
+            let mut link: LinkExpression = if id == "unknown" {
+                signer.sign_anchored(data, 0)
+            } else {
+                signer.sign(data)
+            }
+            .into();
+            if id == "unsigned" {
+                link.proof.signature.clear();
+            }
+            link.status = Some(LinkStatus::Shared);
+            p.sparql_store.add_link(&link).unwrap();
+        }
+        // A subscription without a choice follows the setting: first false, then true.
+        for default in [false, true] {
+            p.set_include_unverified_by_default(default).await.unwrap();
+            assert!(p.trigger_subscription_check.load(Ordering::Acquire));
+            p.check_subscribed_queries(ChangedPredicates::CheckAll)
+                .await;
+            let queries = p.subscribed_queries.lock().await;
+            for (id, choice) in ids.iter().zip(choices) {
+                let result = &queries[id].last_result;
+                assert!(result.contains("test://valid"), "{result}");
+                for key in ["test://unknown", "test://unsigned"] {
+                    assert_eq!(result.contains(key), choice.unwrap_or(default), "{result}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -12856,6 +12971,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("subscribe to Board");
@@ -12865,6 +12981,7 @@ mod tests {
                 "SELECT ?s ?o WHERE { ?s <ns://title> ?o . }".into(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await

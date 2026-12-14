@@ -754,7 +754,7 @@ async fn pv_withheld_after_read_back_with(
         let inst = &result.instances[0];
         let missing: Vec<String> = cases
             .iter()
-            .filter(|(name, _)| inst.get(*name).map_or(true, |v| v.is_null()))
+            .filter(|(name, _)| inst.get(*name).is_none_or(|v| v.is_null()))
             .map(|(name, target)| format!("{name} ({target})"))
             .collect();
         if label == "a" {

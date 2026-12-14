@@ -202,59 +202,77 @@ pub(super) struct Evidence {
     pub(super) author: String,
 }
 
+pub(super) const WIDE_TYPES: &str = "ad4m://internal/types";
+pub(super) const WIDE_CURRENT: &str = "ad4m://internal/current";
+fn outputs(wide: bool) -> (&'static str, &'static str) {
+    if wide {
+        (WIDE_TYPES, WIDE_CURRENT)
+    } else {
+        (ALL_GRAPH, current::ALL_GRAPH)
+    }
+}
+fn inputs(wide: bool) -> impl Iterator<Item = GraphNameRef<'static>> {
+    super::link_graphs()
+        .into_iter()
+        .take(if wide { 2 } else { 1 })
+}
 /// The counting reifiers of `subject` and `predicate` in `tx`, and in `peer` when the store is
 /// a private store reading the shared links of the subject too.
 fn evidence(
+    wide: bool,
     tx: &Transaction<'_>,
     peer: Option<&Store>,
     subject: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<Evidence>, Error> {
     let mut out = Vec::new();
-    evidence_in(tx, subject, predicate, &mut out)?;
+    evidence_in(wide, tx, subject, predicate, &mut out)?;
     if let Some(peer) = peer {
-        evidence_in(peer, subject, predicate, &mut out)?;
+        evidence_in(wide, peer, subject, predicate, &mut out)?;
     }
     Ok(out)
 }
 
 fn evidence_in<Q: QuadSource + ?Sized>(
+    wide: bool,
     src: &Q,
     subject: &NamedNode,
     predicate: &str,
     out: &mut Vec<Evidence>,
 ) -> Result<(), Error> {
     let p = NamedNode::new_unchecked(predicate);
-    for quad in src.find(
-        Some(subject.as_ref().into()),
-        Some(p.as_ref()),
-        None,
-        Some(GraphNameRef::DefaultGraph),
-    ) {
-        let target = quad?.object;
-        let triple = Triple::new(subject.clone(), p.clone(), target.clone());
-        for reifier in src.find(
+    for g in inputs(wide) {
+        for quad in src.find(
+            Some(subject.as_ref().into()),
+            Some(p.as_ref()),
             None,
-            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-            Some(Term::Triple(Box::new(triple)).as_ref()),
-            Some(GraphNameRef::DefaultGraph),
+            Some(g),
         ) {
-            let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
-                continue;
-            };
-            let status = annotation_values(src, &reifier, ONT_STATUS)?;
-            out.push(Evidence {
-                target: target.clone(),
-                timestamp: annotation_values(src, &reifier, ONT_TIMESTAMP)?
-                    .into_iter()
-                    .max()
-                    .unwrap_or_default(),
-                local: status.iter().any(|v| v == status_str(&LinkStatus::Local)),
-                author: annotation_values(src, &reifier, ONT_AUTHOR)?
-                    .into_iter()
-                    .min()
-                    .unwrap_or_default(),
-            });
+            let target = quad?.object;
+            let triple = Triple::new(subject.clone(), p.clone(), target.clone());
+            for reifier in src.find(
+                None,
+                Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+                Some(Term::Triple(Box::new(triple)).as_ref()),
+                Some(g),
+            ) {
+                let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
+                    continue;
+                };
+                let status = annotation_values(src, &reifier, ONT_STATUS)?;
+                out.push(Evidence {
+                    target: target.clone(),
+                    timestamp: annotation_values(src, &reifier, ONT_TIMESTAMP)?
+                        .into_iter()
+                        .max()
+                        .unwrap_or_default(),
+                    local: status.iter().any(|v| v == status_str(&LinkStatus::Local)),
+                    author: annotation_values(src, &reifier, ONT_AUTHOR)?
+                        .into_iter()
+                        .min()
+                        .unwrap_or_default(),
+                });
+            }
         }
     }
     Ok(())
@@ -262,6 +280,7 @@ fn evidence_in<Q: QuadSource + ?Sized>(
 
 /// The facts of `subject` the rules read: predicate to the targets of its counting links.
 fn facts(
+    wide: bool,
     tx: &Transaction<'_>,
     peer: Option<&Store>,
     rules: &TypeRules,
@@ -269,7 +288,7 @@ fn facts(
 ) -> Result<HashMap<String, Vec<Term>>, Error> {
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
-        for link in evidence(tx, peer, subject, predicate)? {
+        for link in evidence(wide, tx, peer, subject, predicate)? {
             all.entry(predicate.to_string())
                 .or_default()
                 .push(link.target);
@@ -296,7 +315,7 @@ fn record_of(
     };
     let want = target_to_storage_term(value);
     let mut earliest: Option<Record> = None;
-    for link in evidence(tx, peer, subject, predicate)? {
+    for link in evidence(false, tx, peer, subject, predicate)? {
         if link.target != want {
             continue;
         }
@@ -322,15 +341,18 @@ fn record_of(
 /// index entries) only when such a link is a flag or a required property: a `linkStatus: local`
 /// read selects a subject through such a link alone.
 fn refresh_one(
+    wide: bool,
     tx: &mut Transaction<'_>,
     up: &mut Upkeep,
     peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<(), Error> {
+    let (members, values) = outputs(wide);
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+    // The classes the admitted graph held: the scope index follows that graph only.
     let mut before: BTreeSet<String> = BTreeSet::new();
-    for (name, predicate) in [(ALL_GRAPH, Some(rdf_type)), (current::ALL_GRAPH, None)] {
+    for (name, predicate) in [(members, Some(rdf_type)), (values, None)] {
         let stale: Vec<Quad> = tx
             .quads_for_pattern(
                 Some(subject.as_ref().into()),
@@ -355,15 +377,16 @@ fn refresh_one(
         Some(_) => {
             let membership = rules.predicates();
             let (mut read, mut member) = (false, false);
-            for quad in tx.quads_for_pattern(
-                Some(subject.as_ref().into()),
-                None,
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            ) {
-                let predicate = quad?.predicate;
-                member = membership.contains(predicate.as_str());
-                read |= member || rules.reads(predicate.as_str());
+            for g in inputs(wide) {
+                for quad in tx.quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(g))
+                {
+                    let predicate = quad?.predicate;
+                    member = membership.contains(predicate.as_str());
+                    read |= member || rules.reads(predicate.as_str());
+                    if member {
+                        break;
+                    }
+                }
                 if member {
                     break;
                 }
@@ -372,7 +395,7 @@ fn refresh_one(
         }
     };
     let types = if read {
-        rules.classify(&facts(tx, peer, rules, subject)?)
+        rules.classify(&facts(wide, tx, peer, rules, subject)?)
     } else {
         BTreeSet::new()
     };
@@ -382,15 +405,18 @@ fn refresh_one(
                 subject.as_ref(),
                 rdf_type,
                 NamedNodeRef::new_unchecked(class),
-                graph(ALL_GRAPH),
+                graph(members),
             ));
         }
     }
     for property in rules.singles(&types) {
-        let evidence = evidence(tx, peer, subject, &property.predicate)?;
-        current::write(tx, current::ALL_GRAPH, subject, &property, &evidence);
+        let evidence = evidence(wide, tx, peer, subject, &property.predicate)?;
+        current::write(tx, values, subject, &property, &evidence);
     }
     // The index lists the members the derived graph holds, no others.
+    if wide {
+        return Ok(());
+    }
     for rule in &rules.classes {
         let member = keeps_classes && types.contains(&rule.class);
         if rule.probe().is_none() || !(member || before.contains(&rule.class)) {
@@ -425,7 +451,9 @@ pub fn refresh<'a>(
     // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
     // does not parse as an IRI and is a subject all the same.
     for source in subjects {
-        refresh_one(tx, up, peer, rules, &NamedNode::new_unchecked(source))?;
+        for wide in [false, true] {
+            refresh_one(wide, tx, up, peer, rules, &NamedNode::new_unchecked(source))?;
+        }
     }
     Ok(())
 }
@@ -445,7 +473,24 @@ pub fn rebuild(
 ) -> Result<(usize, Upkeep), Error> {
     let mut up = Upkeep::default();
     crate::perspectives::scope_index::writer::wipe(store, tx)?;
-    for name in [ALL_GRAPH, current::ALL_GRAPH] {
+    let held = rebuild_view(false, tx, &mut up, peer, rules)?;
+    rebuild_view(true, tx, &mut up, peer, rules)?;
+    up.fill_links(store, tx)?;
+    tx.aux_put(&BUILT_FROM_KEY, &rules.fingerprint());
+    Ok((held, up))
+}
+
+/// [`rebuild`] of one set of derived graphs: the admitted ones, or with `wide` the ones that
+/// count all evidence. Returns how many `rdf:type` triples its graph holds.
+fn rebuild_view(
+    wide: bool,
+    tx: &mut Transaction<'_>,
+    up: &mut Upkeep,
+    peer: Option<&Store>,
+    rules: &TypeRules,
+) -> Result<usize, Error> {
+    let (members, values) = outputs(wide);
+    for name in [members, values] {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
             .collect::<Result<_, _>>()?;
@@ -478,21 +523,17 @@ pub fn rebuild(
     }
     for predicate in predicates {
         let p = NamedNode::new_unchecked(predicate);
-        for quad in tx.quads_for_pattern(
-            None,
-            Some(p.as_ref()),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
-                subjects.insert(s);
+        for g in inputs(wide) {
+            for quad in tx.quads_for_pattern(None, Some(p.as_ref()), None, Some(g)) {
+                if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
+                    subjects.insert(s);
+                }
             }
         }
     }
     for subject in &subjects {
-        refresh_one(tx, &mut up, peer, rules, subject)?;
+        refresh_one(wide, tx, up, peer, rules, subject)?;
     }
-    up.fill_links(store, tx)?;
     if peer.is_none() {
         let sub = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
         for (abstract_class, concrete) in &rules.abstracts {
@@ -503,21 +544,24 @@ pub fn rebuild(
                 let Ok(c) = NamedNode::new(class) else {
                     continue;
                 };
-                tx.insert(QuadRef::new(c.as_ref(), sub, a.as_ref(), graph(ALL_GRAPH)));
+                tx.insert(QuadRef::new(c.as_ref(), sub, a.as_ref(), graph(members)));
             }
         }
     }
-    tx.aux_put(&BUILT_FROM_KEY, &rules.fingerprint());
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    let held = tx
-        .quads_for_pattern(None, Some(rdf_type), None, Some(graph(ALL_GRAPH)))
-        .count();
-    Ok((held, up))
+    Ok(tx
+        .quads_for_pattern(None, Some(rdf_type), None, Some(graph(members)))
+        .count())
 }
 
 /// The classes of `subject` in the derived graph `graph_name`, as the viewer of `store` reads
 /// them: the shared store's, and the viewer's private store's.
 pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
+    let graph_name = if store.reads_unadmitted() && graph_name == ALL_GRAPH {
+        WIDE_TYPES
+    } else {
+        graph_name
+    };
     let private = store.view_private();
     let mut out: Vec<String> = std::iter::once(&store.store)
         .chain(private.as_ref().map(|p| &p.store))

@@ -26,7 +26,7 @@ fn unavailable() -> anyhow::Error {
 /// Copy of native `graph::class_local_name`.
 pub(crate) fn class_local_name(target_class: &str) -> &str {
     target_class
-        .rsplit(|c| c == '/' || c == ':' || c == '#')
+        .rsplit(['/', ':', '#'])
         .find(|seg| !seg.is_empty())
         .unwrap_or(target_class)
 }

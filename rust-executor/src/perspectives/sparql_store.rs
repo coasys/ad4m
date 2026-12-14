@@ -1814,6 +1814,8 @@ pub struct SparqlStore {
     /// A read through this handle also reads the links that are not admitted
     /// ([`UNADMITTED_GRAPH`]) as part of the default graph ([`Self::with_unadmitted`]).
     unadmitted: bool,
+    default_path: Option<std::path::PathBuf>,
+    include_default: Arc<std::sync::atomic::AtomicBool>,
     /// A read through this handle leaves the shared store out and reads the viewer's private
     /// store alone: `linkStatus: local` ([`Self::private_only`]).
     private_only: bool,
@@ -2451,7 +2453,7 @@ enum ImportKind {
     ///
     /// [`EndsKey`]: crate::perspectives::monotonic::EndsKey
     Bulk {
-        link: LinkExpression,
+        link: Box<LinkExpression>,
         quads: Vec<Quad>,
         owner: Option<String>,
         names_key: Option<u64>,
@@ -2599,7 +2601,7 @@ fn build_segment_quads(
                 ImportKind::Bulk {
                     names_key: crate::perspectives::monotonic::named_ends_key(&link)
                         .map(|key| crate::perspectives::monotonic::ends_key_hash(&key)),
-                    link,
+                    link: Box::new(link),
                     quads: write.quads,
                     owner,
                 }
@@ -2799,7 +2801,16 @@ impl SparqlStore {
             None => Store::new()?,
         };
         let scope_index = Arc::new(ScopeIndex::open(&store)?);
+        let default_path = private_dir
+            .as_ref()
+            .map(|dir| dir.join("include-unverified"));
+        let enabled = match &default_path {
+            Some(path) => path.try_exists()?,
+            None => false,
+        };
         let this = SparqlStore {
+            default_path,
+            include_default: Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             scope_index,
@@ -3126,6 +3137,13 @@ impl SparqlStore {
             ..self.clone()
         }
     }
+    /// Schema and consensus must never inherit either a viewer or a widened read.
+    pub(crate) fn admitted_shared(&self) -> Self {
+        Self {
+            unadmitted: false,
+            ..self.shared_only()
+        }
+    }
 
     /// A handle that reads the links that are not admitted too, as part of the default graph:
     /// what a re-check, a removal and an export read. Every other handle reads the admitted
@@ -3137,8 +3155,50 @@ impl SparqlStore {
         }
     }
 
-    /// Whether a read through this handle includes the links that are not admitted
-    /// ([`Self::with_unadmitted`]).
+    /// Background computation has no caller and cannot inherit a query override.
+    pub(super) fn processing_view(&self) -> Self {
+        Self {
+            unadmitted: self.include_unverified_by_default(),
+            ..self.shared_only()
+        }
+    }
+
+    pub(crate) fn include_unverified_by_default(&self) -> bool {
+        self.include_default
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_include_unverified_by_default(&self, enabled: bool) -> Result<(), Error> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        if enabled == self.include_unverified_by_default() {
+            return Ok(());
+        }
+        // Rebuild the derived state of every store: forget what it was built from.
+        self.forget_built_from()?;
+        for p in self.private.all().iter() {
+            let _writer = p
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            p.forget_built_from()?;
+        }
+        self.install_type_rules(self.type_rules())?;
+        if let Some(path) = &self.default_path {
+            if enabled {
+                std::fs::File::create_new(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+        }
+        self.include_default
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        self.note_write(WriteDelta::Other);
+        Ok(())
+    }
+
     pub(crate) fn reads_unadmitted(&self) -> bool {
         self.unadmitted
     }
@@ -4177,8 +4237,8 @@ impl SparqlStore {
     {
         use std::ops::ControlFlow;
 
-        let source_node = source.map(|s| NamedNode::new_unchecked(s));
-        let predicate_node = predicate.map(|p| NamedNode::new_unchecked(p));
+        let source_node = source.map(NamedNode::new_unchecked);
+        let predicate_node = predicate.map(NamedNode::new_unchecked);
         // Targets pass through the same wire→Term translation used at write
         // time so a wildcard query for a typed-literal target hits the same
         // POS index entry the write created.
@@ -4866,12 +4926,18 @@ impl SparqlStore {
         // index is emptied after it, under the same writer lock.
         let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
         // The classes and current values are derived from the links: no link, neither.
-        let derived = [type_index::ALL_GRAPH, current::ALL_GRAPH, UNADMITTED_GRAPH]
-            .iter()
-            .try_for_each(|g| {
-                self.store
-                    .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
-            });
+        let derived = [
+            type_index::ALL_GRAPH,
+            current::ALL_GRAPH,
+            type_index::WIDE_TYPES,
+            type_index::WIDE_CURRENT,
+            UNADMITTED_GRAPH,
+        ]
+        .iter()
+        .try_for_each(|g| {
+            self.store
+                .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
+        });
         // The private stores hold links too.
         let privates: Result<(), Error> = self.private.all().iter().try_for_each(|p| p.clear());
         self.note_write(WriteDelta::Other);
@@ -5847,6 +5913,19 @@ mod tests {
     #[test]
     fn a_refused_link_leaves_no_quads() {
         assert_refused_link_leaves_no_quads(new_service());
+    }
+
+    #[test]
+    fn inclusion_default_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+        for enabled in [true, false] {
+            let store = open();
+            assert_ne!(store.include_unverified_by_default(), enabled);
+            store.set_include_unverified_by_default(enabled).unwrap();
+            drop(store);
+            assert_eq!(open().include_unverified_by_default(), enabled);
+        }
     }
 
     #[test]
@@ -6926,7 +7005,10 @@ mod tests {
                 class: MESSAGE.into(),
                 flags: vec![],
                 required: vec![BODY.into()],
-                single: vec![],
+                single: vec![current::SingleProperty {
+                    predicate: BODY.into(),
+                    local: false,
+                }],
             }],
             ..TypeRules::default()
         })
@@ -6963,6 +7045,20 @@ mod tests {
         assert!(!sparql_sees(&svc));
         assert_eq!(links_seen(&svc), 0);
         assert!(classes().is_empty());
+        let visible = |flag: Option<bool>| {
+            let view = if flag.unwrap_or_else(|| svc.include_unverified_by_default()) {
+                svc.with_unadmitted()
+            } else {
+                svc.clone()
+            };
+            view.query_arbitrary(&EvalStop::none(),"ASK { GRAPH <ad4m://derived/all> { <t://m/1> a <t://Message> } GRAPH <ad4m://derived/current> { <t://m/1> <t://body> ?v } }").unwrap().contains("true")
+        };
+        assert!(visible(Some(true)));
+        svc.set_include_unverified_by_default(true).unwrap();
+        assert!(visible(None));
+        assert!(!visible(Some(false)));
+        svc.set_include_unverified_by_default(false).unwrap();
+        assert!(!visible(None));
         assert!(sparql_sees(&unadmitted));
         assert_eq!(links_seen(&unadmitted), 1);
         assert!(!sparql_sees(&svc.shared_only()));

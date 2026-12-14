@@ -196,6 +196,7 @@ fn tools() -> Vec<Tool> {
             |h, uuid| {
                 Box::pin(async move {
                     h.query_links(Parameters(perspectives::QueryLinksParams {
+                        include_unverified: None,
                         perspective_id: uuid,
                         source: Some("matrix://s".into()),
                         predicate: None,
@@ -626,7 +627,7 @@ fn session(caller: Caller, caps: &[Capability]) -> Arc<Session> {
     Arc::new(match caller {
         Caller::Operator => Session::for_test(Principal::Operator),
         Caller::OperatorOnNetwork => Session::for_test(Principal::Operator).on_network(),
-        Caller::OperatorFromKeyLogin => Session::for_test(Principal::Operator).from_key_login(),
+        Caller::OperatorFromKeyLogin => Session::for_test(Principal::Operator).with_key_login(),
         Caller::AppWithout => app(vec![]),
         Caller::AppWith => app(caps.to_vec()),
         Caller::User => user(USER_DID),
@@ -876,6 +877,7 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
         tool("instance_query", Read, |h, uuid| {
             Box::pin(async move {
                 h.instance_query(Parameters(instances::InstanceQueryParams {
+                    include_unverified: None,
                     perspective_id: uuid,
                     class_name: CLASS.into(),
                     filter: None,
@@ -889,6 +891,7 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
         tool("instance_get", Read, |h, uuid| {
             Box::pin(async move {
                 h.instance_get(Parameters(instances::InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid,
                     class_name: CLASS.into(),
                     base_uri: "matrix://e".into(),

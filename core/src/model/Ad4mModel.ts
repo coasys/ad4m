@@ -1163,6 +1163,7 @@ export class Ad4mModel {
       queryInput.order = Object.entries(query.order).map(([k, v]) => [k, v]);
     }
     if (query.offset !== undefined) queryInput.offset = query.offset;
+    if (query.includeUnverified !== undefined) queryInput.includeUnverified = query.includeUnverified;
     if (query.limit !== undefined) queryInput.limit = query.limit;
     if (query.count !== undefined) queryInput.count = query.count;
     if (query.links) queryInput.links = query.links;

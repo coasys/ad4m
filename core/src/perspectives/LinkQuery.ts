@@ -1,5 +1,6 @@
 import { Link } from "../links/Links"
 export class LinkQuery {
+    includeUnverified?: boolean;
     source?: string;
     target?: string;
     predicate?: string;
@@ -9,6 +10,7 @@ export class LinkQuery {
 
     constructor(obj: object) {
         if(obj) {
+            this.includeUnverified = (obj as Partial<LinkQuery>).includeUnverified;
             // @ts-ignore
             this.source = obj.source
             // @ts-ignore

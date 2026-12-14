@@ -1179,7 +1179,7 @@ pub struct QuerySubscription {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(untagged)]
 pub enum QuerySubscriptionUpdateEvent {
-    Update(QuerySubscriptionUpdate),
+    Update(Box<QuerySubscriptionUpdate>),
     Lagged(QueryUpdatesLagged),
 }
 

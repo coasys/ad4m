@@ -32,7 +32,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **AI task** (`AITask`, `ai.addTask`, `tasks` table): A stored system prompt with examples, bound to one AI model. `ai.prompt` sends a prompt through a task. Example: "The AI task `summarise` holds the system prompt for summaries." [AI service](agents/executor/services/ai.md)
 
-**Admitted link** (`proofValid` true, the store's default graph): A link whose verdict is `valid`. The store keeps it in its default graph and every other link in the graph `ad4m://graph/unadmitted`, so a client's read sees only admitted links. Example: "A link with the verdict `cantCheck` is not admitted until a re-check judges it `valid`." [Oxigraph store](perspectives/links/oxigraph-store.md)
+**Admitted link** (`proofValid` true, the store's default graph): A link whose verdict is `valid`. The store keeps it in its default graph and every other link in the graph `ad4m://graph/unadmitted`, so a client sees only admitted links unless the read is widened. Example: "A link with the verdict `cantCheck` is not admitted until a re-check judges it `valid`." [Oxigraph store](perspectives/links/oxigraph-store.md)
 
 **ALDK** (`ad4m-ldk/`, `defineLanguage`, `ad4m_language!`): The AD4M Language Development Kit. Developers use it to write languages in TypeScript or in Rust compiled to WASM. Example: "This link language uses the ALDK `defineLanguage`." [Language interface](languages/runtime/interface.md)
 

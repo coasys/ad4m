@@ -379,6 +379,7 @@ export function isIncludeProjection(val: unknown): val is IncludeProjection {
 }
 
 export type Query = {
+  includeUnverified?: boolean;
   /** Filter to instances that are the target of a link from a given parent. */
   parent?: Scope;
   properties?: string[];

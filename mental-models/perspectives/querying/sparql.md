@@ -1,5 +1,7 @@
 # SPARQL queries
 
+Omitting `includeUnverified` inherits the perspective default (initially false). True includes unadmitted evidence within the same visibility scope; false requires admission. Schema, provenance and consensus always require admission.
+
 A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 1.2 query on the perspective's Oxigraph store and returns the result as JSON. The query sees the raw data: the direct link triples and the reifier nodes with author, timestamp, proof, verdict and status ([Oxigraph store](../links/oxigraph-store.md)).
 
 **Why:** SPARQL is the standard query language for RDF, the data model the store already uses. It gives apps every graph pattern that model queries do not cover. Writes stay on the signed link API, so a query can never create an unsigned link.
@@ -17,7 +19,7 @@ A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 
 7. The prefixes of the [prefix table](../links/link-expressions.md) are declared in each query.
 8. The default graph holds the links. A query names a derived graph to read the [type index](type-index.md) or the [current values](current-values.md).
 
-Read a link with its metadata. SPARQL reads the admitted links, those with a `valid` verdict ([Link verdicts](../links/verdicts.md)); no pattern needs to test `ad4m:proofValid`.
+Read a link with its metadata. SPARQL reads admitted links by default, those with a `valid` verdict ([Link verdicts](../links/verdicts.md)).
 
 ```sparql
 SELECT ?s ?p ?o ?author WHERE {

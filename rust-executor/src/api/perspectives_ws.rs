@@ -304,7 +304,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
 /// `Guard::Owns` has already checked the caller's capability and access, so this only fetches
 /// it: 404 if it went away since (`null` for a method flagged `.or_null()`).
 pub(crate) async fn guarded_perspective(params: &Value) -> Result<PerspectiveInstance, WsRpcError> {
-    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(&params)?).await
+    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(params)?).await
 }
 
 /// [`guarded_perspective`] as the caller sees it ([`PerspectiveInstance::for_caller`]): the
@@ -387,8 +387,41 @@ async fn publish_snapshot(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
     ))
 }
 
+async fn inclusion_default(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p = guarded_perspective(&params).await?;
+    if !ctx.is_operator()
+        && !ctx.user_did().is_some_and(|did| {
+            p.persisted
+                .snapshot()
+                .owners
+                .unwrap_or_default()
+                .iter()
+                .any(|o| o == did)
+        })
+    {
+        return Err(WsRpcError::forbidden("Perspective owner required"));
+    }
+    Ok(Value::Bool(p.sparql_store.include_unverified_by_default()))
+}
+
+async fn set_inclusion_default(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    inclusion_default(params.clone(), ctx).await?;
+    let body: PerspectiveInclusionParams = serde_json::from_value(params.clone())?;
+    guarded_perspective(&params)
+        .await?
+        .set_include_unverified_by_default(body.enabled)
+        .await
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    Ok(Value::Bool(true))
+}
+
 async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let perspective =
+        perspective.admitting(params.get("includeUnverified").and_then(Value::as_bool));
 
     let query = LinkQuery {
         source: params.opt_str("source"),
@@ -428,7 +461,7 @@ async fn create_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<V
 
     add_perspective(handle.clone(), None)
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
 
     Ok(serde_json::to_value(handle)?)
 }
@@ -443,7 +476,7 @@ async fn update_perspective_handler(
     let perspective = guarded_perspective(&params).await?;
     let handle = update_perspective_with(&perspective.uuid, |h| h.name = Some(body.name))
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
 
     Ok(serde_json::to_value(handle)?)
 }
@@ -702,6 +735,8 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
         .opt_str("engine")
         .unwrap_or_else(|| "sparql".to_string());
     let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let perspective =
+        perspective.admitting(params.get("includeUnverified").and_then(Value::as_bool));
 
     match engine.as_str() {
         "sparql" => {
@@ -796,6 +831,10 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
             let classes = classes_of(model.class_name, model.class_names)?;
             crate::call_diag::model::query(&body.uuid, classes.names(), &model.query_json);
             let perspective = guarded_perspective_as(&params, &ctx).await?;
+            let include_unverified = serde_json::from_str::<Value>(&model.query_json)?
+                .get("includeUnverified")
+                .and_then(Value::as_bool)
+                .or(body.include_unverified);
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .model_subscribe_and_query(
@@ -805,6 +844,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     subscription_id,
                     connection_id.clone(),
                     subscriber(&ctx),
+                    include_unverified,
                 )
                 .await;
             subscribed(&perspective, &ctx, &connection_id, opened).await
@@ -823,6 +863,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     subscription_id,
                     connection_id.clone(),
                     subscriber(&ctx),
+                    body.include_unverified,
                 )
                 .await;
             subscribed(&perspective, &ctx, &connection_id, opened).await
@@ -1013,6 +1054,11 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
     );
 
     let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let perspective = perspective.admitting(
+        serde_json::from_str::<Value>(&query_json)?
+            .get("includeUnverified")
+            .and_then(Value::as_bool),
+    );
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots.
@@ -2093,6 +2139,17 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<PerspectiveQueryParams, String>("perspective.queryProlog", query_prolog)
         .read()
         .guard(query());
+    map.method::<PerspectiveUuidParams, bool>(
+        "perspective.getIncludeUnverifiedByDefault",
+        inclusion_default,
+    )
+    .read()
+    .guard(query());
+    map.method::<PerspectiveInclusionParams, bool>(
+        "perspective.setIncludeUnverifiedByDefault",
+        set_inclusion_default,
+    )
+    .guard(update());
     map.method::<PerspectiveSparqlParams, String>("perspective.querySparql", query_sparql)
         .read()
         .guard(query());
@@ -2238,6 +2295,13 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 
 #[derive(Deserialize, TS)]
 #[ts(export)]
+pub struct PerspectiveInclusionParams {
+    pub uuid: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
 pub struct PerspectiveUuidParams {
     pub uuid: String,
 }
@@ -2269,6 +2333,9 @@ pub struct PerspectiveUpdateParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PerspectiveQueryLinksParams {
+    #[serde(rename = "includeUnverified")]
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     pub uuid: String,
     #[ts(optional)]
     pub source: Option<String>,
@@ -2365,6 +2432,8 @@ pub struct PerspectiveQueryParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct PerspectiveSubscribeParams {
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     pub uuid: String,
     pub subscription_id: String,
     #[ts(optional)]
@@ -2389,6 +2458,9 @@ pub struct ModelLiveParams {
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveSparqlParams {
+    #[serde(rename = "includeUnverified")]
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     pub uuid: String,
     pub query: String,
     /// Only `"sparql"` (the default) is accepted.

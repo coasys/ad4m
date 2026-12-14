@@ -1,5 +1,7 @@
 # Model queries
 
+Omitting `includeUnverified` inherits the perspective default (initially false). True includes unadmitted evidence within the same visibility scope; false requires admission. Schema, provenance and consensus always require admission.
+
 A **model query** asks for instances of one or more subject classes: `perspective.modelQuery(className, queryJson)`. The executor loads each class's SHACL shape, builds SPARQL from it, runs that on the store, and returns JSON instances with their properties, relations and a total count.
 
 **Why:** The executor builds and filters the queries of the SDK's model classes (`Ad4mModel`), so only instances cross the socket and no client repeats the logic. With the engine in the executor, MCP tools, live queries, flows and interpretation use the same reader. The shape comes from SHACL stored in the perspective, so the executor needs no client code to read a class.
@@ -20,7 +22,7 @@ Every model query goes through `run_model_query` ([perspective_instance/runner.r
 7. **Projections**: counts and lists over relation edges.
 
 Query input (`ModelQueryInput`): `where`, `order`, `limit`, `offset`, `count`, `properties`, `include`, `projections`, `parent` scope, `deepQuery`, `polymorphic`, `preferClasses`, `linkStatus`, `links` (the links behind named properties or predicates, under `__links`).
-Only admitted (`valid`) links are read ([Link verdicts](../links/verdicts.md)). Class membership is one triple on the [type index](type-index.md) (`ad4m://derived/all`, read over the caller's dataset: the shared store plus the caller's private store; `linkStatus: shared` reads the shared store only), and `linkStatus: local` reads the private store only: its members are those the caller holds a `local` flag or required-property link of, classed with the shared links too. Several classes in one query go through `execute_union_query`. Abstract classes (for example the built-ins `ad4m://TextContent` and `ad4m://Mentioning`) resolve to the concrete classes that implement them.
+By default queries read admitted (`valid`) links ([Link verdicts](../links/verdicts.md)). Class membership is one triple on the [type index](type-index.md) (`ad4m://derived/all`, read over the caller's dataset: the shared store plus the caller's private store; `linkStatus: shared` reads the shared store only), and `linkStatus: local` reads the private store only: its members are those the caller holds a `local` flag or required-property link of, classed with the shared links too. Several classes in one query go through `execute_union_query`. Abstract classes (for example the built-ins `ad4m://TextContent` and `ad4m://Mentioning`) resolve to the concrete classes that implement them.
 
 </details>
 

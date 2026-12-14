@@ -11,6 +11,7 @@ function setup() {
     const listeners = new Set<(u: QueryUpdate | QueryLagged) => void>()
     const reconnects = new Set<() => void>()
     const call = jest.fn(async (type: string, params: any): Promise<any> => {
+        if (type === "perspective.setIncludeUnverifiedByDefault") return true
         if (type === 'perspective.subscribe') {
             return {
                 subscriptionId: params.subscriptionId,
@@ -322,6 +323,34 @@ describe('live entries of the mirror', () => {
     })
 
     describe('one-shot reads', () => {
+        it("does not reuse snapshots across a default change", async () => {
+            const { client, calls } = setup()
+            await client.liveQuery("p1", model, project).first
+            await client.liveQuery("p1", { sparql: "SELECT * WHERE {}" }, rows => rows).first
+            await client.setIncludeUnverifiedByDefault("p1", true)
+            await client.modelQuery("p1", model.className, model.queryJson)
+            await client.querySparql("p1", "SELECT * WHERE {}")
+            expect(calls("perspective.modelQuery")).toBe(1)
+            expect(calls("perspective.querySparql")).toBe(1)
+        })
+        it('a one-shot after a default change settled does not join one sent before it', async () => {
+            const { client, call, calls } = setup()
+            const base = call.getMockImplementation()!
+            let answer: ((raw: string) => void) | undefined
+            call.mockImplementation((type: string, params: any) =>
+                type === 'perspective.querySparql' && !answer
+                    ? new Promise(resolve => { answer = resolve })
+                    : base(type, params))
+            const before = client.querySparql('p1', 'SELECT * WHERE {}')
+            await flush()
+            await client.setIncludeUnverifiedByDefault('p1', true)
+            const after = client.querySparql('p1', 'SELECT * WHERE {}')
+            await flush()
+            expect(calls('perspective.querySparql')).toBe(2)
+            answer!(JSON.stringify([]))
+            await expect(after).resolves.toEqual([{ s: 'one-shot' }])
+            await before
+        })
         it('a model query with the key of a ready live query answers from it, with no request', async () => {
             const { client, calls } = setup()
             const live = client.liveQuery('p1', model, project)

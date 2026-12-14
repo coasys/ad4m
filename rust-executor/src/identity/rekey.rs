@@ -46,6 +46,35 @@ use super::types::DeviceKeys;
 /// Held across a whole re-key: the key change and every move that follows it.
 static REKEY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// A request authorized before re-key can resolve the main DID after the switch.
+// REKEY serializes publishers. Reserve the destination before releasing AgentService;
+// no registry lock is taken while holding the agent lock.
+static MOVING_TO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+struct Destination;
+
+impl Destination {
+    fn reserve(did: &str) -> Self {
+        *MOVING_TO.lock().unwrap() = Some(did.to_owned());
+        Self
+    }
+}
+
+impl Drop for Destination {
+    fn drop(&mut self) {
+        *MOVING_TO.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reserve_for_test(did: &str) -> impl Drop {
+    Destination::reserve(did)
+}
+
+pub(crate) fn destination_reserved(did: &str) -> bool {
+    MOVING_TO.lock().unwrap().as_deref() == Some(did)
+}
+
 /// Re-keys the main agent and moves every place that holds its DID (the table above). Waits
 /// for a re-key already running. The work runs in a spawned task, so it completes even when
 /// the caller's future is dropped.
@@ -81,8 +110,13 @@ fn retired_main_dids_in(backend: &dyn WalletBackend) -> Vec<String> {
 /// The key changes first; a place that then fails to move is logged and named in a 500, the
 /// others still move.
 async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
-    let rekeyed = AgentService::with_mutable_global_instance(|svc| svc.rekey_main_key())
-        .map_err(|e| WsRpcError::conflict(format!("cannot re-key: {e}")))?;
+    let (rekeyed, destination) = AgentService::with_mutable_global_instance(|svc| {
+        svc.rekey_main_key().map(|keys| {
+            let reservation = Destination::reserve(&keys.new_did);
+            (keys, reservation)
+        })
+    })
+    .map_err(|e| WsRpcError::conflict(format!("cannot re-key: {e}")))?;
     let (old, new) = (rekeyed.old_did.as_str(), rekeyed.new_did.as_str());
     log::warn!("identity.rekey: the main agent's key is now {new}; {old} is kept for history");
     let retired = retired_main_dids();
@@ -100,6 +134,7 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
     }
 
     failed.extend(move_from_retired(&retired, new).await);
+    drop(destination);
 
     let db = db_backend();
     if let Err(e) = db.clear_joins() {
@@ -193,6 +228,7 @@ pub async fn finish_moves() -> Vec<String> {
     }
     let _one_at_a_time = REKEY.lock().await;
     let new = crate::agent::did();
+    let _reservation = Destination::reserve(&new);
     move_from_retired(&retired_main_dids(), &new).await
 }
 
@@ -418,8 +454,8 @@ mod tests {
 
     async fn owners_of(uuid: &str) -> Option<Vec<String>> {
         let instance = crate::perspectives::get_perspective(uuid).unwrap();
-        let owners = instance.persisted.load().owners.clone();
-        owners
+
+        instance.persisted.load().owners.clone()
     }
 
     /// A second re-key waits until the first has moved every place, so the owners end on the

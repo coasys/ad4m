@@ -5,6 +5,9 @@
 //! Stubbed: `RuntimeService` without a seed. Trusted agents are the agent itself plus the
 //! ones stored in the database (native adds the seed's); there is no direct message language.
 
+// The native file's helpers that only the native runtime_service calls stay
+// compiled but uncalled here.
+#[allow(dead_code)]
 #[path = "../../runtime_service/notification_access.rs"]
 pub(crate) mod notification_access;
 

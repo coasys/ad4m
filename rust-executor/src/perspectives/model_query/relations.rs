@@ -124,6 +124,7 @@ pub fn resolve_reverse_relations(
 /// `link_status` is the parent query's. A sub-query that does not set its own
 /// inherits it, so a Shared-only read stays Shared-only on the included
 /// instances. A sub-query's own setting wins.
+#[allow(clippy::too_many_arguments)] // relation recursion carries the query context plus its own inputs
 pub(super) async fn resolve_includes_recursive(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -135,9 +136,8 @@ pub(super) async fn resolve_includes_recursive(
     link_status: Option<&LinkStatus>,
 ) -> Result<(), Error> {
     for (rel_name, include_val) in include {
-        match include_val {
-            IncludeValue::Bool(false) => continue,
-            _ => {}
+        if let IncludeValue::Bool(false) = include_val {
+            continue;
         }
 
         let rel = match shape.include_relations.iter().find(|r| r.name == *rel_name) {
@@ -362,6 +362,7 @@ fn candidates(matched: &[String], preferred: &[String]) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_arguments)] // polymorphic hydration carries the query context plus its own inputs
 async fn hydrate_polymorphic(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -662,6 +663,7 @@ fn per_parent_query(
 /// to hydrate them, and replaces the raw ID arrays with hydrated JSON objects.
 /// If the sub-query specifies an `order`, the result order is preserved.
 /// A `limit` / `offset` pages each instance's targets ([`PerParentPage`]).
+#[allow(clippy::too_many_arguments)] // forward include carries the query context plus its own inputs
 async fn resolve_forward_include(
     stop: &EvalStop,
     store: &SparqlStore,

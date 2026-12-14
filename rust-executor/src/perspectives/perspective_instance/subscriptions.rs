@@ -657,6 +657,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -721,6 +722,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -752,6 +754,7 @@ mod tests {
                 "client-minted".into(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -765,6 +768,7 @@ mod tests {
                 "{}".into(),
                 "client-minted-model".into(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -786,6 +790,7 @@ mod tests {
             "taken".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -797,6 +802,7 @@ mod tests {
                     "SELECT ?s WHERE { ?s <test://q> ?o }".into(),
                     "taken".into(),
                     connection.into(),
+                    None,
                     None,
                 )
                 .await
@@ -812,6 +818,7 @@ mod tests {
                     "{}".into(),
                     "taken".into(),
                     connection.into(),
+                    None,
                     None,
                 )
                 .await
@@ -844,6 +851,7 @@ mod tests {
             "mine".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -857,6 +865,7 @@ mod tests {
             q,
             "mine".into(),
             "c".into(),
+            None,
             None,
         )
         .await
@@ -899,6 +908,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -914,6 +924,7 @@ mod tests {
                 q,
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -931,6 +942,7 @@ mod tests {
                 r#"triple(X, _, "test://b")."#.into(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
