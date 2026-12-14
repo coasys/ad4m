@@ -225,7 +225,7 @@ pub async fn run(ad4m_client: Ad4mClient, command: Option<PerspectiveFunctions>)
                 )
                 .await?;
             for link in result {
-                print_link(link.into());
+                print_link(link);
             }
         }
         PerspectiveFunctions::Infer { id, query } => {
@@ -250,7 +250,7 @@ pub async fn run(ad4m_client: Ad4mClient, command: Option<PerspectiveFunctions>)
                             >(change.link.clone())
                             {
                                 print!("{}\x1b[0m ", label);
-                                print_link(link.into());
+                                print_link(link);
                             } else {
                                 println!("{}\x1b[0m {}", label, change.link);
                             }
@@ -419,8 +419,7 @@ async fn interactive_perspective_selector(ad4m_client: Ad4mClient) -> Result<()>
             // Perspective list
             let items: Vec<ListItem> = all_perspectives
                 .iter()
-                .enumerate()
-                .map(|(_i, perspective)| {
+                .map(|perspective| {
                     let name = perspective
                         .name
                         .clone()

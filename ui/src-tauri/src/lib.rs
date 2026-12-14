@@ -11,7 +11,6 @@ use rust_executor::config_file::ExecutorSecrets;
 use rust_executor::logging::{get_default_log_config, init_launcher_logging};
 use rust_executor::utils::find_port;
 use rust_executor::Ad4mConfig;
-use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;

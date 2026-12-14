@@ -1360,11 +1360,10 @@ mod tests {
         hardware.available_ram_bytes = hardware.ram_bytes;
         crate::ai_service::local::hardware::finish(&mut hardware, &data.classes);
         assert_eq!(hardware.hardware_class, fixture["expected"]);
-        assert!(data
+        assert!(!data
             .recommendations
             .classes
-            .get(&hardware.hardware_class)
-            .is_none());
+            .contains_key(&hardware.hardware_class));
 
         let expected = vec![
             "qwen3.5-0.8b-q8_0",

@@ -227,26 +227,108 @@ impl SessionLock {
 }
 
 /// Remove the session only if it is still the one whose host was deleted: a `login`
-/// that saved another account meanwhile keeps its session. An unlink error is returned:
-/// the file is still readable, so a reset must not report success while it names the
-/// deleted host. A file that is already gone is success.
-fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) -> Result<()> {
-    let _lock = SessionLock::acquire(path)?;
-    if load_session(path).ok().as_ref() == Some(deleted) {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "could not remove the host session at {}; it still names the deleted host",
-                        path.display()
-                    )
-                })
+/// that saved another account meanwhile keeps its session. The compare and the
+/// unlink hold [`SessionLock`], the same lock `save_session` takes. An unlink or
+/// lock error is [`SessionRemoval::Failed`]: the file may still name the deleted
+/// host, so a reset must not report success.
+pub(crate) fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) -> SessionRemoval {
+    let _lock = match SessionLock::acquire(path) {
+        Ok(lock) => lock,
+        Err(e) => return SessionRemoval::Failed(format!("{e:#}")),
+    };
+    match load_session(path) {
+        Ok(current) if &current == deleted => match std::fs::remove_file(path) {
+            Ok(()) => SessionRemoval::Removed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SessionRemoval::Removed,
+            Err(e) => SessionRemoval::Failed(format!("{}: {e}", path.display())),
+        },
+        Ok(_) => SessionRemoval::Replaced,
+        Err(e) => {
+            if matches!(std::fs::symlink_metadata(path), Err(m) if m.kind() == std::io::ErrorKind::NotFound)
+            {
+                SessionRemoval::Removed
+            } else {
+                SessionRemoval::Failed(format!("{e:#}"))
             }
         }
     }
-    Ok(())
+}
+
+/// What [`remove_session_if_unchanged`] did with the local session file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionRemoval {
+    /// The deleted host's session is gone (or was already gone).
+    Removed,
+    /// Another account's session was saved meanwhile; it was kept.
+    Replaced,
+    /// The session could not be read or removed; it may still be on disk.
+    Failed(String),
+}
+
+impl SessionRemoval {
+    /// A user-facing sentence for the delete-host notice.
+    pub(crate) fn notice(&self, host_id: &str) -> String {
+        match self {
+            SessionRemoval::Removed => format!("Deleted host {host_id} and the local session."),
+            SessionRemoval::Replaced => format!(
+                "Deleted host {host_id}; the local session now belongs to another login and was kept."
+            ),
+            SessionRemoval::Failed(e) => format!(
+                "Deleted host {host_id}, but the local session could not be removed ({e}); remove it by hand."
+            ),
+        }
+    }
+}
+
+/// A proof the index issued but that could not be cached. The provision is the
+/// only copy; the caller must hand it to the user (print or private export)
+/// so they can run `join --provision-file` instead of requesting another proof.
+#[derive(Debug)]
+pub struct ProvisionNotSaved {
+    pub path: PathBuf,
+    pub provision: Value,
+    pub cause: String,
+}
+
+impl std::fmt::Display for ProvisionNotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not save the fetched provision at {} ({})",
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for ProvisionNotSaved {}
+
+/// Writes a recovered provision to a new private (0600) file inside a private
+/// (0700) directory `dir`, never replacing an existing file. Returns its path.
+pub(crate) fn export_recovered_provision(dir: &Path, provision: &Value) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for n in 0..100u32 {
+        let path = dir.join(format!("recovered-provision-{stamp}-{n}.json"));
+        if path.exists() {
+            continue;
+        }
+        // NamedTempFile is 0600; persist_noclobber keeps the mode.
+        export_no_clobber(&path, provision)?;
+        return Ok(path);
+    }
+    bail!(
+        "no free file name for the recovered provision in {}",
+        dir.display()
+    )
 }
 
 /// The file names of the provision caches beside `session_file`:
@@ -494,7 +576,7 @@ fn proof_path(session_file: &Path, session: &HostSession, key: &str) -> PathBuf 
     session_file.with_file_name(format!("{name}.proof-{key_hex}.json"))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct BetaTerms {
     pub version: String,
     pub text: String,
@@ -527,7 +609,10 @@ impl std::error::Error for IndexError {}
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
     let path = res.url().path().to_string();
-    let text = res.text().await.unwrap_or_default();
+    let text = res
+        .text()
+        .await
+        .with_context(|| format!("{what}: reading index response body"))?;
     index_error(status, &path, &text, what)
 }
 
@@ -608,8 +693,20 @@ fn validate_index_url(base: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// A dead or slow index must not hang a join or a TUI action.
+pub(crate) const INDEX_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const INDEX_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl IndexClient {
     pub fn new(base: &str) -> Result<Self> {
+        Self::with_timeouts(base, INDEX_CONNECT_TIMEOUT, INDEX_TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: &str,
+        connect: std::time::Duration,
+        total: std::time::Duration,
+    ) -> Result<Self> {
         let base = validate_index_url(base)?;
         Ok(IndexClient {
             base: base.as_str().trim_end_matches('/').to_string(),
@@ -624,6 +721,8 @@ impl IndexClient {
                 } else {
                     builder
                 }
+                .connect_timeout(connect)
+                .timeout(total)
                 .build()?
             },
         })
@@ -841,6 +940,7 @@ async fn proof_for_key(
     session: &HostSession,
     session_file: &Path,
     key: &str,
+    progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value> {
     let path = proof_path(session_file, session, key);
     match std::fs::read(&path) {
@@ -854,7 +954,7 @@ async fn proof_for_key(
             {
                 bail!("saved proof at {} belongs to another account or index; preserve it and select the original session before retrying", path.display());
             }
-            eprintln!("Reusing saved provision at {}.", path.display());
+            progress(&format!("Reusing saved provision at {}.", path.display()));
             return Ok(saved.provision);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -872,7 +972,7 @@ async fn proof_for_key(
             dir.display()
         )
     })?;
-    eprintln!("Requesting a provision from the hosting index for this agent key...");
+    progress("Requesting a provision from the hosting index for this agent key...");
     let provision = index.request_proof(session, key).await?;
     let saved = SavedProof {
         index: session.index.clone(),
@@ -881,16 +981,44 @@ async fn proof_for_key(
         provision: provision.clone(),
     };
     if let Err(e) = save_private_json(&path, &saved) {
-        // Keep the only copy: print it so it can be used with `join --provision-file`.
-        println!("{}", serde_json::to_string_pretty(&provision)?);
-        bail!("could not save the fetched provision at {} ({e}); it was printed above. Save it to a private file and run `join --provision-file <file>` instead of requesting another proof", path.display());
+        // Keep the only copy: the caller decides how to hand it to the user.
+        return Err(ProvisionNotSaved {
+            path,
+            provision,
+            cause: e.to_string(),
+        }
+        .into());
     }
-    eprintln!("Saved provision at {} before installation.", path.display());
+    progress(&format!(
+        "Saved provision at {} before installation.",
+        path.display()
+    ));
     Ok(provision)
 }
 
-async fn require_verified(index: &IndexClient, session: &HostSession) -> Result<()> {
-    eprintln!("Checking host email verification...");
+/// CLI recovery for [`ProvisionNotSaved`]: print the only copy to stdout.
+fn print_unsaved_provision(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast::<ProvisionNotSaved>() {
+        Ok(lost) => {
+            if let Ok(text) = serde_json::to_string_pretty(&lost.provision) {
+                println!("{text}");
+            }
+            anyhow!("{lost}; it was printed above. Save it to a private file and run `join --provision-file <file>` instead of requesting another proof")
+        }
+        Err(e) => e,
+    }
+}
+
+fn eprint_progress(message: &str) {
+    eprintln!("{message}");
+}
+
+async fn require_verified(
+    index: &IndexClient,
+    session: &HostSession,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<()> {
+    progress("Checking host email verification...");
     let me = index.me(session).await?;
     if me.get("emailVerified").and_then(Value::as_bool) != Some(true) {
         bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m --admin-credential <credential> unyt join`");
@@ -899,7 +1027,15 @@ async fn require_verified(index: &IndexClient, session: &HostSession) -> Result<
 }
 
 /// Save the proof before handing it to the executor; installation failure keeps it for retry.
-pub async fn join_with<A, AF, J, JF>(session_file: &Path, agent_key: A, join: J) -> Result<Value>
+/// `progress` receives each step as a line (the CLI prints to stderr, the TUI
+/// shows it in its status line). A proof that cannot be cached fails with a
+/// [`ProvisionNotSaved`] carrying the provision.
+pub async fn join_with<A, AF, J, JF>(
+    session_file: &Path,
+    agent_key: A,
+    join: J,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value>
 where
     A: FnOnce() -> AF,
     AF: Future<Output = Result<String>>,
@@ -908,11 +1044,11 @@ where
 {
     let session = load_session(session_file)?;
     let index = IndexClient::new(&session.index)?;
-    require_verified(&index, &session).await?;
-    eprintln!("Reading the executor Unyt agent key...");
+    require_verified(&index, &session, progress).await?;
+    progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
-    let provision = proof_for_key(&index, &session, session_file, &key).await?;
-    eprintln!("Submitting the provision to the executor for verification and installation...");
+    let provision = proof_for_key(&index, &session, session_file, &key, progress).await?;
+    progress("Submitting the provision to the executor for verification and installation...");
     join(provision).await
 }
 
@@ -989,7 +1125,14 @@ where
             IndexClient::new(&session.index)?
                 .delete_host(&session)
                 .await?;
-            remove_session_if_unchanged(path, &session)?;
+            // Failed removal is not success: the file still names the deleted host,
+            // so the wallet reset must not run.
+            if let SessionRemoval::Failed(detail) = remove_session_if_unchanged(path, &session) {
+                bail!(
+                    "could not remove the host session at {}; it still names the deleted host ({detail})",
+                    path.display()
+                );
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -1073,8 +1216,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
         UnytFunctions::DeleteHost => {
             let s = load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
-            remove_session_if_unchanged(&path, &s)?;
-            println!("Deleted host {} on {}.", s.host_id, s.index);
+            let removal = remove_session_if_unchanged(&path, &s);
+            println!("{} (index {})", removal.notice(&s.host_id), s.index);
         }
         UnytFunctions::Reset { yes } => {
             confirm_reset(yes)?;
@@ -1107,8 +1250,10 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .call("runtime.unytAgentKey", json!({}))
                 .await?;
             let index = IndexClient::new(&s.index)?;
-            require_verified(&index, &s).await?;
-            let provision = proof_for_key(&index, &s, &path, &key).await?;
+            require_verified(&index, &s, &eprint_progress).await?;
+            let provision = proof_for_key(&index, &s, &path, &key, &eprint_progress)
+                .await
+                .map_err(print_unsaved_provision)?;
             let text = serde_json::to_string_pretty(&provision)?;
             if let Some(out) = out {
                 export_no_clobber(&out, &provision)?;
@@ -1144,8 +1289,10 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                             )
                             .await
                     },
+                    &eprint_progress,
                 )
-                .await?
+                .await
+                .map_err(print_unsaved_provision)?
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
             println!("Installing in the background: run `ad4m --admin-credential <credential> unyt status`.");
@@ -1937,6 +2084,7 @@ mod tests {
                 *seen2.lock().unwrap() = Some(p);
                 Ok(json!({ "dnaHash": "uhC0k" }))
             },
+            &|_| {},
         )
         .await
         .unwrap();
@@ -1950,6 +2098,7 @@ mod tests {
             &dir.path().join("missing.json"),
             || async { panic!("must not contact the executor") },
             |_| async { panic!("must not install") },
+            &|_| {},
         )
         .await
         .unwrap_err()
@@ -2001,6 +2150,7 @@ mod tests {
             &path,
             || async { panic!("must not request a key") },
             |_| async { panic!("must not install") },
+            &|_| {},
         )
         .await
         .unwrap_err()
@@ -2042,6 +2192,7 @@ mod tests {
                 assert_eq!(saved.provision, provision());
                 bail!("executor unavailable")
             },
+            &|_| {},
         )
         .await
         .unwrap_err();
@@ -2053,6 +2204,7 @@ mod tests {
                 assert_eq!(p, provision());
                 Ok(json!({"installed":true}))
             },
+            &|_| {},
         )
         .await
         .unwrap();
@@ -2093,7 +2245,9 @@ mod tests {
         .unwrap();
         let index = IndexClient::new(&s.index).unwrap();
         assert_eq!(
-            proof_for_key(&index, &s, &path, "key-b").await.unwrap(),
+            proof_for_key(&index, &s, &path, "key-b", &|_| {})
+                .await
+                .unwrap(),
             provision()
         );
         let mut other = s.clone();
@@ -2109,7 +2263,7 @@ mod tests {
             proof_path(&path, &other, "key-b"),
         )
         .unwrap();
-        let err = proof_for_key(&index, &other, &path, "key-b")
+        let err = proof_for_key(&index, &other, &path, "key-b", &|_| {})
             .await
             .unwrap_err()
             .to_string();
@@ -2149,10 +2303,126 @@ mod tests {
         let mut b = a.clone();
         b.host_id = "b".into();
         save_session(&path, &b).unwrap();
-        remove_session_if_unchanged(&path, &a).unwrap();
+        assert_eq!(
+            remove_session_if_unchanged(&path, &a),
+            SessionRemoval::Replaced
+        );
         assert_eq!(load_session(&path).unwrap(), b);
-        remove_session_if_unchanged(&path, &b).unwrap();
+        assert_eq!(
+            remove_session_if_unchanged(&path, &b),
+            SessionRemoval::Removed
+        );
         assert!(!path.exists());
+        // Already gone counts as removed, not as a failure.
+        assert_eq!(
+            remove_session_if_unchanged(&path, &b),
+            SessionRemoval::Removed
+        );
+        // An unreadable session is reported, not silently claimed removed.
+        std::fs::write(&path, "not json").unwrap();
+        assert!(matches!(
+            remove_session_if_unchanged(&path, &b),
+            SessionRemoval::Failed(_)
+        ));
+        assert!(path.exists());
+        assert!(SessionRemoval::Replaced.notice("a").contains("kept"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn join_reports_progress_and_hands_back_an_uncached_proof() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("sessions");
+        std::fs::create_dir(&cache_dir).unwrap();
+        let locked = cache_dir.clone();
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body_from_request(move |_| {
+                // Storage breaks after the precheck, while the index issues the proof.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+                provision().to_string().into()
+            })
+            .create_async()
+            .await;
+        let path = cache_dir.join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".into()) },
+            |_| async { panic!("must not install an uncached proof") },
+            &|m| lines.lock().unwrap().push(m.to_string()),
+        )
+        .await
+        .unwrap_err();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lost = err.downcast::<ProvisionNotSaved>().unwrap();
+        assert_eq!(lost.provision, provision());
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.iter().any(|l| l.contains("Checking host email")));
+        assert!(lines.iter().any(|l| l.contains("Requesting a provision")));
+        // The TUI exports it privately.
+        let recovery = dir.path().join("recovery");
+        let file = export_recovered_provision(&recovery, &lost.provision).unwrap();
+        let back: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(back, provision());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(&recovery), 0o700);
+        }
+        let second = export_recovered_provision(&recovery, &lost.provision).unwrap();
+        assert_ne!(file, second);
+    }
+
+    #[tokio::test]
+    async fn index_deadline_covers_stalled_response_body_reads() {
+        use std::time::Duration;
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/hosts/me")
+            .with_chunked_body(|writer| {
+                writer.write_all(b"{")?;
+                writer.flush()?;
+                std::thread::sleep(Duration::from_millis(300));
+                writer.write_all(b"}")
+            })
+            .create_async()
+            .await;
+        let index = IndexClient::with_timeouts(
+            &server.url(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), index.me(&session(&server)))
+            .await
+            .expect("request deadline must release the caller")
+            .unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_timeout())),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn index_requests_have_connect_and_total_timeouts() {
+        assert_eq!(INDEX_CONNECT_TIMEOUT, std::time::Duration::from_secs(15));
+        assert_eq!(INDEX_TOTAL_TIMEOUT, std::time::Duration::from_secs(30));
     }
 
     fn session_pair(dir: &std::path::Path) -> (std::path::PathBuf, HostSession, HostSession) {
@@ -2215,9 +2485,11 @@ mod tests {
             "removal finished while the session lock was held"
         );
         drop(lock);
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("removal finished once the session lock was released")
-            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("removal finished once the session lock was released"),
+            SessionRemoval::Replaced
+        );
         assert_eq!(load_session(&path).unwrap(), b);
     }
 

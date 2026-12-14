@@ -461,10 +461,10 @@ fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
 #[derive(Debug, PartialEq, Eq)]
 enum FailedInstallState {
     /// The previous provision's DNA is the new one: the cell was kept, only network setup failed.
-    KeptCell,
-    PreviousCell,
-    NewCell,
-    NoCell,
+    Kept,
+    Previous,
+    New,
+    Missing,
 }
 
 fn failed_install_state(
@@ -474,13 +474,13 @@ fn failed_install_state(
 ) -> Result<FailedInstallState, AnyError> {
     match live {
         Some(hash) if hash == new_hash && previous.is_some_and(|p| p.dna_hash == new_hash) => {
-            Ok(FailedInstallState::KeptCell)
+            Ok(FailedInstallState::Kept)
         }
-        Some(hash) if hash == new_hash => Ok(FailedInstallState::NewCell),
+        Some(hash) if hash == new_hash => Ok(FailedInstallState::New),
         Some(hash) if previous.is_some_and(|p| p.dna_hash == hash) => {
-            Ok(FailedInstallState::PreviousCell)
+            Ok(FailedInstallState::Previous)
         }
-        None => Ok(FailedInstallState::NoCell),
+        None => Ok(FailedInstallState::Missing),
         Some(_) => Err(anyhow!(
             "failed install left an unknown alliance cell; refusing to restore mismatched settings"
         )),
@@ -511,11 +511,11 @@ async fn reconcile_failed_install(
         .map(serde_json::from_str::<StoredProvision>)
         .transpose()?;
     match failed_install_state(previous_provision.as_ref(), new_hash, live.as_deref())? {
-        FailedInstallState::PreviousCell => restore_provision(previous),
+        FailedInstallState::Previous => restore_provision(previous),
         state => {
             // Do not remove a kept or partially enabled wallet: it may have a source chain.
             // Keep its authenticated provision and capture its actual override key for retry.
-            if state != FailedInstallState::NoCell {
+            if state != FailedInstallState::Missing {
                 crate::unyt_service::capture_dna_hash().await?;
             }
             Err(anyhow!(failed_install_error(&state)))
@@ -526,10 +526,10 @@ async fn reconcile_failed_install(
 /// The error a failed install reports for a state that does not restore the previous provision.
 fn failed_install_error(state: &FailedInstallState) -> &'static str {
     match state {
-        FailedInstallState::KeptCell => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
-        FailedInstallState::NewCell => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
-        FailedInstallState::NoCell => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
-        FailedInstallState::PreviousCell => "previous wallet cell is installed; its provision was restored",
+        FailedInstallState::Kept => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
+        FailedInstallState::New => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
+        FailedInstallState::Missing => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
+        FailedInstallState::Previous => "previous wallet cell is installed; its provision was restored",
     }
 }
 
@@ -743,7 +743,9 @@ mod tests {
             "relay_url": "https://elsewhere.example/relay",
             "auth_server_url": "https://1-0-0-auth.unyt.co"
         });
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.config.bootstrap_url, "https://1-0-0-bootstrap.unyt.co");
         assert_eq!(p.config.relay_url, "https://elsewhere.example/relay");
         assert_eq!(p.config.auth_server_url, "https://1-0-0-auth.unyt.co");
@@ -751,13 +753,17 @@ mod tests {
         // Left out: the signer's URLs fill the gap.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp.as_object_mut().unwrap().remove("network_config");
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.config.auth_server_url, "https://auth.test");
 
         // Plain http to a public host is refused.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp["network_config"]["relay_url"] = json!("http://relay.unyt.co");
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("relay_url"), "{err}");
     }
 
@@ -837,7 +843,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.membrane_proof, proof);
         assert_eq!(p.dna_hash, f.dna.to_string());
         assert_eq!(p.config.network_seed, "prod-1-0-0");
@@ -861,7 +869,9 @@ mod tests {
         let other = SigningKey::from_bytes(&[8u8; 32]);
         let proof = make_proof(&other, &f.agent, &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another key"), "{err}");
     }
 
@@ -891,7 +901,9 @@ mod tests {
         rmpv::encode::write_value(&mut out, &env).unwrap();
         let tampered = base64::engine::general_purpose::STANDARD.encode(out);
         let resp = index_response(&f, &tampered, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("does not verify"), "{err}");
     }
 
@@ -900,7 +912,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &agent_from_core([1u8; 32]), &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another agent"), "{err}");
     }
 
@@ -909,7 +923,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &dna_from_core([6u8; 32]));
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another DNA"), "{err}");
     }
 
@@ -918,7 +934,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let resp = json!({ "membrane_proofs": { f.dna.to_string(): proof } });
-        assert!(auth(&f, &resp, &[f.signer.clone()]).await.is_err());
+        assert!(auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -932,7 +950,7 @@ mod tests {
         let p = auth(
             &f,
             &index_response(&f, &proof, &f.signer),
-            &[f.signer.clone()],
+            std::slice::from_ref(&f.signer),
         )
         .await
         .unwrap();
@@ -1012,7 +1030,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let response = index_response(&f, &format!(" {proof}\n"), &f.signer);
-        let stored = auth(&f, &response, &[f.signer.clone()]).await.unwrap();
+        let stored = auth(&f, &response, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(stored.membrane_proof, proof);
         assert!(base64::engine::general_purpose::STANDARD
             .decode(&stored.membrane_proof)
@@ -1029,15 +1049,15 @@ mod tests {
         };
         assert_eq!(
             failed_install_state(Some(&previous), "B", Some("B")).unwrap(),
-            FailedInstallState::NewCell
+            FailedInstallState::New
         );
         assert_eq!(
             failed_install_state(Some(&previous), "B", Some("A")).unwrap(),
-            FailedInstallState::PreviousCell
+            FailedInstallState::Previous
         );
         assert_eq!(
             failed_install_state(Some(&previous), "B", None).unwrap(),
-            FailedInstallState::NoCell
+            FailedInstallState::Missing
         );
         assert!(failed_install_state(Some(&previous), "B", Some("unknown")).is_err());
     }
@@ -1052,7 +1072,7 @@ mod tests {
             agent_key: "agent".into(),
         };
         let state = failed_install_state(Some(&previous), "A", Some("A")).unwrap();
-        assert_eq!(state, FailedInstallState::KeptCell);
+        assert_eq!(state, FailedInstallState::Kept);
         let error = failed_install_error(&state);
         assert!(error.starts_with("network configuration of the kept wallet cell failed"));
         assert!(error.contains("source chain is intact"));

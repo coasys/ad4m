@@ -14,7 +14,7 @@ use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 /// An id or predicate that cannot be written as an IRI term matches nothing,
 /// so it is left out. With no usable root the query matches nothing.
 pub fn construct_roots(roots: &[String], predicates: &[String]) -> String {
-    fn term(s: &String) -> Option<&str> {
+    fn term(s: &str) -> Option<&str> {
         validate_iri(s).ok().filter(|s| emittable_iri(s))
     }
     let values = |list: Vec<&str>| {

@@ -709,7 +709,7 @@ pub async fn feed_transcription_stream(
 ) -> Result<Json<String>, ApiError> {
     context
         .require(&AI_TRANSCRIBE_CAPABILITY)
-        .map_err(|e| ApiError::Forbidden(e))?;
+        .map_err(ApiError::Forbidden)?;
     check_credits(context.user_did()).map_err(|e| ApiError::Forbidden(e.message))?;
 
     let stream_ids_header = headers
@@ -741,7 +741,7 @@ pub async fn feed_transcription_stream(
         )));
     }
 
-    if body.len() % 4 != 0 {
+    if !body.len().is_multiple_of(4) {
         return Err(ApiError::BadRequest(
             "Body length must be a multiple of 4 (Float32 samples)".into(),
         ));

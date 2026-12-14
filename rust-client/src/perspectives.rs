@@ -64,6 +64,7 @@ impl PerspectivesClient {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)] // one filter parameter per link query field; bundling them into a struct is a pub-client API change
     pub async fn query_links(
         &self,
         uuid: String,

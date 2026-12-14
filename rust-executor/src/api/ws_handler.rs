@@ -418,6 +418,12 @@ pub struct HandlerMap {
     specs: Vec<MethodSpec>,
 }
 
+impl Default for HandlerMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandlerMap {
     pub fn new() -> Self {
         Self {
@@ -600,6 +606,11 @@ impl HandlerMap {
     /// Number of registered handlers (useful for logging at startup).
     pub fn len(&self) -> usize {
         self.handlers.len()
+    }
+
+    /// Whether no handler is registered.
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
     }
 
     /// Panics, naming them, if any dispatched method has no guard. The API thread builds the
