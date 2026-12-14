@@ -14,6 +14,7 @@ use ad4m_client::Ad4mClient;
 use anyhow::{anyhow, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::unyt::{self, BetaTerms, HostSession, IndexClient};
 
@@ -409,6 +410,8 @@ impl Action {
 pub(crate) enum ActionResult {
     Done(String),
     Failed(String),
+    /// An intermediate step of a running action (e.g. join); more results follow.
+    Progress(String),
     /// Signup step two: the user must accept these terms first.
     Terms {
         email: String,
@@ -417,18 +420,57 @@ pub(crate) enum ActionResult {
     },
 }
 
+/// Runs `action`. Intermediate steps go to `sender` as
+/// [`ActionResult::Progress`]; the returned value is the final result.
 pub(crate) async fn run_action(
     client: Arc<Ad4mClient>,
     executor_url: String,
     action: Action,
+    sender: UnboundedSender<ActionResult>,
 ) -> ActionResult {
-    match perform(&client, &executor_url, action).await {
+    match perform(&client, &executor_url, action, &sender).await {
         Ok(result) => result,
         Err(error) => ActionResult::Failed(format!("{error:#}")),
     }
 }
 
-async fn perform(client: &Ad4mClient, executor_url: &str, action: Action) -> Result<ActionResult> {
+/// Where the TUI saves a provision the index issued but the cache could not
+/// keep: a private directory beside the session file.
+fn recovery_dir(session_file: &std::path::Path) -> PathBuf {
+    session_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+        .join("unyt-recovery")
+}
+
+/// Turns a [`unyt::ProvisionNotSaved`] into a notice naming a private export,
+/// since the TUI owns the terminal and cannot print the provision.
+fn recover_unsaved_provision(
+    session_file: &std::path::Path,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match error.downcast::<unyt::ProvisionNotSaved>() {
+        Ok(lost) => match unyt::export_recovered_provision(&recovery_dir(session_file), &lost.provision) {
+            Ok(file) => anyhow!(
+                "{lost}. The provision was saved privately at {}: run `ad4m unyt join --provision-file {}` instead of requesting another proof",
+                file.display(),
+                file.display()
+            ),
+            Err(e) => anyhow!(
+                "{lost}, and the private export also failed ({e:#}). Fix local storage; the index may need to reissue the proof"
+            ),
+        },
+        Err(e) => e,
+    }
+}
+
+async fn perform(
+    client: &Ad4mClient,
+    executor_url: &str,
+    action: Action,
+    sender: &UnboundedSender<ActionResult>,
+) -> Result<ActionResult> {
     let path: PathBuf = unyt::session_path();
     Ok(match action {
         Action::UnytFetchTerms { email, password } => {
@@ -485,15 +527,23 @@ async fn perform(client: &Ad4mClient, executor_url: &str, action: Action) -> Res
                     )
                     .await
                 },
+                &|message: &str| {
+                    let _ = sender.send(ActionResult::Progress(message.to_string()));
+                },
             )
-            .await?;
+            .await
+            .map_err(|e| recover_unsaved_provision(&path, e))?;
             ActionResult::Done("Join submitted; installing in the background.".to_string())
         }
         Action::UnytReset => {
             let s = unyt::load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
-            unyt::remove_session_if_unchanged(&path, &s);
-            ActionResult::Done(format!("Deleted host {} and the local session.", s.host_id))
+            match unyt::remove_session_if_unchanged(&path, &s) {
+                failed @ unyt::SessionRemoval::Failed(_) => {
+                    ActionResult::Failed(failed.notice(&s.host_id))
+                }
+                other => ActionResult::Done(other.notice(&s.host_id)),
+            }
         }
         Action::AddSetting { kind, value } => {
             let value = value.trim().to_string();
@@ -662,6 +712,10 @@ pub(crate) struct Confirm {
     pub title: String,
     pub body: Vec<String>,
     pub action: Action,
+    pub scroll: std::cell::Cell<usize>,
+    pub max_scroll: std::cell::Cell<usize>,
+    pub page_rows: std::cell::Cell<usize>,
+    pub read_to_end: std::cell::Cell<bool>,
 }
 
 impl Confirm {
@@ -715,6 +769,10 @@ impl Confirm {
         Self {
             title: title.to_string(),
             body,
+            read_to_end: std::cell::Cell::new(!matches!(action, Action::UnytRegister { .. })),
+            scroll: std::cell::Cell::new(0),
+            max_scroll: std::cell::Cell::new(0),
+            page_rows: std::cell::Cell::new(1),
             action,
         }
     }
@@ -752,7 +810,35 @@ pub(crate) fn modal_key(mode: &mut Mode, key: &KeyEvent) -> ModalOutcome {
             _ => ModalOutcome::Stay,
         },
         Mode::Confirm(confirm) => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => ModalOutcome::Run(confirm.action.clone()),
+            KeyCode::Char('y') | KeyCode::Char('Y') if confirm.read_to_end.get() => {
+                ModalOutcome::Run(confirm.action.clone())
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+                let step = if key.code == KeyCode::PageDown {
+                    confirm.page_rows.get()
+                } else {
+                    1
+                };
+                confirm.scroll.set(
+                    confirm
+                        .scroll
+                        .get()
+                        .saturating_add(step)
+                        .min(confirm.max_scroll.get()),
+                );
+                ModalOutcome::Stay
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+                let step = if key.code == KeyCode::PageUp {
+                    confirm.page_rows.get()
+                } else {
+                    1
+                };
+                confirm
+                    .scroll
+                    .set(confirm.scroll.get().saturating_sub(step));
+                ModalOutcome::Stay
+            }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => ModalOutcome::Close,
             _ => ModalOutcome::Stay,
         },
