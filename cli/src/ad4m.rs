@@ -23,6 +23,7 @@ mod neighbourhoods;
 mod perspectives;
 mod repl;
 mod runtime;
+mod tui;
 mod unyt;
 
 use crate::{
@@ -139,6 +140,8 @@ enum Domain {
     },
     /// Forget the stored token and remembered target (no server-side revocation).
     Logout { url: Option<String> },
+    /// Admin and debug screens: executor status, perspectives, and links
+    Tui,
 }
 
 /// The capability token for `domain`. `--admin-credential` wins, then
@@ -174,7 +177,7 @@ fn command_token(
     }
 }
 
-async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<Ad4mClient> {
+async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient, String)> {
     let executor_url = normalize_base_url(&if let Some(custom_url) = args.executor_url.clone() {
         custom_url
     } else {
@@ -207,7 +210,7 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<Ad4mClient> 
         .await
         .with_context(|| format!("cannot connect to {executor_url}"))?;
 
-    Ok(ad4m_client)
+    Ok((ad4m_client, executor_url))
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -277,7 +280,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         .await;
     }
 
-    let ad4m_client = get_ad4m_client(&args, &args.domain).await?;
+    let (ad4m_client, executor_url) = get_ad4m_client(&args, &args.domain).await?;
 
     match args.domain {
         Domain::Login { .. } | Domain::Logout { .. } => unreachable!("login returns above"),
@@ -288,6 +291,9 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         Domain::Runtime { command } => runtime::run(ad4m_client, command).await?,
         Domain::Expression { command } => expression::run(ad4m_client, command).await?,
         Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
+        Domain::Tui => {
+            tui::run(ad4m_client, executor_url).await?;
+        }
         Domain::Log => unreachable!("log returns above"),
     }
 
@@ -614,6 +620,29 @@ mod client_transport_tests {
             err.to_string().contains("No token stored"),
             "a remote command with no token still refuses: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn allow_insecure_remote_reaches_tui() {
+        for argv in [
+            ["ad4m", "--allow-insecure-remote", "tui"],
+            ["ad4m", "tui", "--allow-insecure-remote"],
+        ] {
+            let app = ClapApp::try_parse_from(argv).unwrap();
+            assert!(app.allow_insecure_remote);
+            assert!(matches!(app.domain, Domain::Tui));
+        }
+    }
+
+    #[test]
+    fn tui_is_a_command() {
+        let app = ClapApp::try_parse_from(["ad4m", "tui"]).unwrap();
+        assert!(matches!(app.domain, Domain::Tui));
     }
 }
 
