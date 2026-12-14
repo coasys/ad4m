@@ -1217,7 +1217,14 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let s = load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
             let removal = remove_session_if_unchanged(&path, &s);
-            println!("{} (index {})", removal.notice(&s.host_id), s.index);
+            let notice = format!("{} (index {})", removal.notice(&s.host_id), s.index);
+            // A replaced login is kept and is success. A session that still names the
+            // deleted host is not: the remote account is gone, and the command must
+            // not exit 0 while that file remains.
+            if matches!(removal, SessionRemoval::Failed(_)) {
+                bail!("{notice}");
+            }
+            println!("{notice}");
         }
         UnytFunctions::Reset { yes } => {
             confirm_reset(yes)?;
@@ -2288,6 +2295,49 @@ mod tests {
             p,
             proof_path(Path::new("/tmp/hosting-session.json"), &other, &key)
         );
+    }
+
+    /// The index accepted the delete and the session directory is not writable.
+    /// The command reports dev's removal notice and exits with an error; the file stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_host_fails_when_the_local_session_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .match_header("authorization", "Bearer tok")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        let s = session(&server);
+        save_session(&path, &s).unwrap();
+        let dir_path = dir.path().to_path_buf();
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir_path);
+        std::env::set_var(SESSION_ENV, &path);
+        let err = run(None, UnytFunctions::DeleteHost)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("could not be removed")
+                && err.contains(&s.host_id)
+                && err.contains(&s.index),
+            "{err}"
+        );
+        assert_eq!(load_session(&path).unwrap(), s);
+        deleted.assert_async().await;
     }
 
     #[test]
