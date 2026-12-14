@@ -266,6 +266,7 @@ pub async fn active_claimants(
     key: &str,
     now_ms: i64,
 ) -> anyhow::Result<Vec<String>> {
+    let perspective = &perspective.processing_view();
     // Nothing has ever claimed on this perspective ⇒ no class, no claims.
     if !subject_class_registered(perspective, PROCESSING_CLAIM_CLASS).await? {
         return Ok(Vec::new());

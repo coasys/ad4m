@@ -3216,8 +3216,14 @@ impl SparqlStore {
         }
     }
 
-    /// Whether a read through this handle includes the links that are not admitted
-    /// ([`Self::with_unadmitted`]).
+    /// Background computation has no caller and cannot inherit a query override.
+    pub(super) fn processing_view(&self) -> Self {
+        Self {
+            unadmitted: self.include_unverified_by_default(),
+            ..self.shared_only()
+        }
+    }
+
     pub(crate) fn include_unverified_by_default(&self) -> bool {
         self.include_default
             .load(std::sync::atomic::Ordering::Acquire)

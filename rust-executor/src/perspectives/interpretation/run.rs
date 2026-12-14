@@ -176,6 +176,7 @@ pub async fn strip_noop_updates(
     shapes: &[ModelShape],
     ops: Vec<InterpretationOp>,
 ) -> anyhow::Result<Vec<InterpretationOp>> {
+    let perspective = &perspective.processing_view();
     let mut kept = Vec::with_capacity(ops.len());
     for op in ops {
         let InterpretationOp::Update {

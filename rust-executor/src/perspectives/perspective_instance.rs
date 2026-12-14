@@ -3057,6 +3057,12 @@ impl PerspectiveInstance {
         view
     }
 
+    pub(super) fn processing_view(&self) -> Self {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.processing_view());
+        view
+    }
+
     /// This perspective with the links that are not admitted (a failed signature, `cantCheck`,
     /// `flagged`) in its dataset too ([`SparqlStore::with_unadmitted`]): what an export reads.
     /// Also used for explicit caller opt-ins.
