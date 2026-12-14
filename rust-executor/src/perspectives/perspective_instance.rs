@@ -10614,7 +10614,7 @@ mod tests {
 
         let names = crate::perspectives::subject_classes_of::all_subject_class_names(
             &EvalStop::none(),
-            &perspective.sparql_store,
+            &perspective.sparql_store.admitted_shared(),
         )
         .unwrap();
         assert!(
