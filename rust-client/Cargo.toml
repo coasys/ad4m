@@ -45,3 +45,6 @@ rpassword = "7"
 [target.'cfg(unix)'.dev-dependencies]
 # The connect example restores the terminal on ^C.
 libc = "0.2"
+
+[lints]
+workspace = true
