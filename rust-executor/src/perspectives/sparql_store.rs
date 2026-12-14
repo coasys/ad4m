@@ -1779,6 +1779,8 @@ pub struct SparqlStore {
     /// A read through this handle also reads the links that are not admitted
     /// ([`UNADMITTED_GRAPH`]) as part of the default graph ([`Self::with_unadmitted`]).
     unadmitted: bool,
+    default_path: Option<std::path::PathBuf>,
+    include_default: Arc<std::sync::atomic::AtomicBool>,
     /// A read through this handle leaves the shared store out and reads the viewer's private
     /// store alone: `linkStatus: local` ([`Self::private_only`]).
     private_only: bool,
@@ -2780,7 +2782,16 @@ impl SparqlStore {
             None => Store::new()?,
         };
         let scope_index = Arc::new(ScopeIndex::open(&store)?);
+        let default_path = private_dir
+            .as_ref()
+            .map(|dir| dir.join("include-unverified"));
+        let enabled = match &default_path {
+            Some(path) => path.try_exists()?,
+            None => false,
+        };
         let this = SparqlStore {
+            default_path,
+            include_default: Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             scope_index,
@@ -3207,6 +3218,32 @@ impl SparqlStore {
 
     /// Whether a read through this handle includes the links that are not admitted
     /// ([`Self::with_unadmitted`]).
+    pub(crate) fn include_unverified_by_default(&self) -> bool {
+        self.include_default
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_include_unverified_by_default(&self, enabled: bool) -> Result<(), Error> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        if enabled == self.include_unverified_by_default() {
+            return Ok(());
+        }
+        if let Some(path) = &self.default_path {
+            if enabled {
+                std::fs::File::create_new(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+        }
+        self.include_default
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        self.note_write(WriteDelta::Other);
+        Ok(())
+    }
+
     pub(crate) fn reads_unadmitted(&self) -> bool {
         self.unadmitted
     }
@@ -5986,6 +6023,19 @@ mod tests {
     #[test]
     fn a_refused_link_leaves_no_quads() {
         assert_refused_link_leaves_no_quads(new_service());
+    }
+
+    #[test]
+    fn inclusion_default_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+        for enabled in [true, false] {
+            let store = open();
+            assert_ne!(store.include_unverified_by_default(), enabled);
+            store.set_include_unverified_by_default(enabled).unwrap();
+            drop(store);
+            assert_eq!(open().include_unverified_by_default(), enabled);
+        }
     }
 
     #[test]

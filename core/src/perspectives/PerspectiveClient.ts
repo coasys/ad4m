@@ -174,6 +174,14 @@ export class PerspectiveClient {
      * a new RPC. So does a call made after a write through this client settled: the shared
      * RPC may have been answered before the write (see `#wrote`).
      */
+    async getIncludeUnverifiedByDefault(uuid: string): Promise<boolean> {
+        return this.#apiClient.call('perspective.getIncludeUnverifiedByDefault', { uuid });
+    }
+
+    async setIncludeUnverifiedByDefault(uuid: string, enabled: boolean): Promise<boolean> {
+        return this.#apiClient.call('perspective.setIncludeUnverifiedByDefault', { uuid, enabled });
+    }
+
     async querySparql<T = any>(uuid: string, query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
         const live = options?.includeUnverified !== undefined || options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { sparql: query })
         if (live) return live.result as T

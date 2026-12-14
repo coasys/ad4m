@@ -59,7 +59,10 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let perspective = if p.include_unverified == Some(true) {
+        let perspective = if p
+            .include_unverified
+            .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
+        {
             perspective.with_unadmitted()
         } else {
             perspective
@@ -109,7 +112,10 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let perspective = if p.include_unverified == Some(true) {
+        let perspective = if p
+            .include_unverified
+            .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
+        {
             perspective.with_unadmitted()
         } else {
             perspective
