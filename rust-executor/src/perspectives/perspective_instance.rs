@@ -993,7 +993,7 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
             Some(shape) => shape,
             None => {
                 let shape = Arc::new(load_shape_from_store(
-                    &self.store.shared_only(),
+                    &self.store.admitted_shared(),
                     class_name,
                 )?);
                 self.cache
@@ -10580,7 +10580,7 @@ mod tests {
     /// does not name it, exactly as if the definition had never arrived.
     #[tokio::test]
     async fn a_class_whose_type_or_shape_link_does_not_count_has_no_shape() {
-        let perspective = setup().await;
+        let perspective = setup().await.with_unadmitted();
         let signer = TestSigner::generate();
         store_shacl_links(
             &perspective,

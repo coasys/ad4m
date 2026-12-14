@@ -3205,6 +3205,11 @@ impl SparqlStore {
             ..self.clone()
         }
     }
+    /// Schema and consensus must never inherit either a viewer or a widened read.
+    pub(crate) fn admitted_shared(&self) -> Self {
+        Self { unadmitted: false, ..self.shared_only() }
+    }
+
 
     /// A handle that reads the links that are not admitted too, as part of the default graph:
     /// what a re-check, a removal and an export read. Every other handle reads the admitted
