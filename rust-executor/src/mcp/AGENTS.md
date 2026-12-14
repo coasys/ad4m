@@ -52,10 +52,11 @@ causes no side effect.
 | Tool | RPC method |
 |---|---|
 | `list_perspectives`, `add_perspective` | `perspective.all`, `perspective.create` |
-| `add_link` | `perspective.addLink` |
+| `add_link` | `perspective.mutate` |
 | `query_links`, `get_flows` | `perspective.queryLinks` |
 | `add_model` | `perspective.registerShapes` |
-| `add_flow` | `perspective.addLinks` (the flow's links and its `ad4m://has_flow` name link) |
+| `add_flow` | `perspective.mutate` (the flow's links and its `ad4m://has_flow` name link) |
+| `flow_actions`, `flow_propose` | `perspective.flowActions`, `.proposeFlowTransition` |
 | `flow_proposal_accept`, `flow_proposal_reject`, `flow_valid_outputs` | `perspective.acceptFlowProposal`, `.rejectFlowProposal`, `.flowValidOutputs` |
 | `language_meta` | `language.meta` |
 | `list_link_language_templates` | `runtime.linkLanguageTemplates` |
@@ -89,7 +90,7 @@ causes no side effect.
   (`PerspectiveInstance::execute_commands` after the `get_writable_perspective` guard),
   `instance_query` /
   `instance_get`, `sparql_query`, `instance_transcript`, `add_child` and `get_children` (the built-in `Container`),
-  `flow_state`, `flow_actions`, `generate_waker_query`, `get_mention_waker_config`, `get_documentation`, `auth_status`, and the dynamic per-class
+  `flow_state`, `generate_waker_query`, `get_mention_waker_config`, `get_documentation`, `auth_status`, and the dynamic per-class
   tools. Those that take a perspective get it through `get_readable_perspective` /
   `get_writable_perspective`, which run the guard of the perspective RPC methods,
   `Guard::perspective(perspective_query_capability | perspective_update_capability)`, on the

@@ -6,7 +6,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Access check** (`Guard` in `api/guards.rs`, `get_perspective_with_access`): The code that applies a session's grant to one RPC call or MCP tool call. It checks a capability, an ownership, or both. Example: "The access check refuses a call on a perspective that the session's agent does not own." [Access checks](agents/access/checks.md). Event delivery: [Events](agents/interfaces/events.md). Language calls: [Signing and verification](agents/identity/signing-and-verification.md)
 
-**Action** (`AD4MAction`, `Command`): A JSON list of commands that a subject class stores for its constructor, its destructor, or the setter, adder or remover of a property. Example: "The constructor action of the class writes one `ad4m://type` link." [Subject classes](perspectives/social-dna/subject-classes.md)
+**Action** (`AD4MAction`, `Command`): One command of a JSON command list: a link write, or a `call` to a Language method. The executor derives link commands from a subject class; a class stores only the `call` ones of a mounted Language. Example: "The constructor action of the mounted class calls `create`." [Subject classes](perspectives/social-dna/subject-classes.md)
 
 **ad4m-connect** (`@coasys/ad4m-connect`, `connect/`): The browser and Node library that finds an executor, runs a login flow and gives an app an authenticated `Ad4mClient`. Example: "The app gets its `Ad4mClient` from ad4m-connect." [ad4m-connect](agents/interfaces/typescript-sdk/ad4m-connect.md)
 

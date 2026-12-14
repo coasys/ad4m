@@ -199,6 +199,8 @@ fn the_generated_contract_is_fresh_enough_to_name_new_methods() {
         "perspective.acceptFlowProposal",
         "perspective.rejectFlowProposal",
         "perspective.flowStates",
+        "perspective.flowActions",
+        "perspective.getShacl",
         "perspective.flowFired",
         "perspective.verifyFlowReceipt",
         "perspective.flowValidOutputs",

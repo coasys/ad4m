@@ -6,11 +6,11 @@
 use super::facts;
 use oxigraph::model::vocab::{rdf, xsd};
 use oxigraph::model::{NamedOrBlankNode, Term, Triple};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// One binding of a `SELECT` row.
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "lowercase")]
 #[ts(export)]
 pub enum SparqlTerm {
@@ -36,7 +36,7 @@ pub enum SparqlTerm {
 }
 
 /// The value of a triple term, and one triple of a result graph.
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SparqlTriple {
     pub subject: SparqlTerm,

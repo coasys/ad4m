@@ -1442,7 +1442,7 @@ fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
 /// `own`: this executor created the link's proof during the call that writes it, so its
 /// verdict needs no head the store confirmed within the window
 /// ([`crate::identity::check_signed_own`]). A link that arrives already signed — a peer's,
-/// one a caller hands in (`perspective.addLinkExpression`, an import), or a stored link
+/// one a caller hands in (an `addLinkExpression` op, an import), or a stored link
 /// judged again — is not `own`, whichever key signed them.
 fn write_link_quads(
     tx: &mut Transaction<'_>,
@@ -3535,7 +3535,7 @@ impl SparqlStore {
     }
 
     /// [`Self::add_link`] for a link that arrives already signed
-    /// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild
+    /// (an `addLinkExpression` op, `import_perspective`, a store rebuild
     /// or migration): the proof is the caller's, not one this executor created
     /// now, so the link is judged as a peer's is — no fresh-head exemption,
     /// whichever key signed it.
@@ -3681,13 +3681,14 @@ impl SparqlStore {
     /// is skipped, as `add_link` refuses it; a link in the store's metadata
     /// vocabulary fails the whole diff, as `add_link` and `remove_link` refuse it.
     ///
-    /// `own`: as [`write_link_quads`] takes it — true only for proofs this executor
-    /// created during the call that writes the diff (`add_link` vs `add_link_supplied`).
+    /// `own`: for each addition, as [`write_link_quads`] takes it — true only for proofs this
+    /// executor created during the call that writes the diff (`add_link` vs
+    /// `add_link_supplied`). One diff may hold both kinds.
     pub fn apply_diff(
         &self,
         removals: &[LinkExpression],
         additions: &[LinkExpression],
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<DiffResult, Error> {
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
@@ -3800,7 +3801,7 @@ impl SparqlStore {
         &self,
         removals: &[LinkExpression],
         additions: &[LinkExpression],
-        own: bool,
+        own: &(dyn Fn(&LinkExpression) -> bool + Sync),
     ) -> Result<DiffResult, Error> {
         let _writer = self
             .writer
@@ -3833,7 +3834,7 @@ impl SparqlStore {
                 continue;
             };
             counts.0 += usize::from(!tx_holds(&tx, link)?);
-            write_link_quads(&mut tx, link, status, own)?;
+            write_link_quads(&mut tx, link, status, own(link))?;
         }
         let links: Vec<LinkExpression> = removals.iter().chain(additions).cloned().collect();
         let deltas = self.commit_indexed(tx, &links)?;
@@ -5408,16 +5409,19 @@ mod tests {
             "ad4m://x",
         );
         assert_eq!(
-            svc.apply_diff(&[], &[about_b], false).unwrap().counts,
+            svc.apply_diff(&[], &[about_b], &|_| false).unwrap().counts,
             (1, 0)
         );
         assert_eq!(
-            svc.apply_diff(&[], std::slice::from_ref(&b), false)
+            svc.apply_diff(&[], std::slice::from_ref(&b), &|_| false)
                 .unwrap()
                 .counts,
             (1, 0)
         );
-        assert_eq!(svc.apply_diff(&[], &[b], false).unwrap().counts, (0, 0));
+        assert_eq!(
+            svc.apply_diff(&[], &[b], &|_| false).unwrap().counts,
+            (0, 0)
+        );
     }
 
     #[tokio::test]
@@ -5547,14 +5551,14 @@ mod tests {
         })
         .join();
         let err = s
-            .apply_diff(&[local.clone()], &[shared.clone()], true)
+            .apply_diff(&[local.clone()], &[shared.clone()], &|_| true)
             .err()
             .unwrap();
         assert!(err.to_string().contains("Shared stage failed"));
         assert!(holds_reifier(&s.private.get("alice").unwrap().store, &local).unwrap());
         assert!(!holds_reifier(&s.store, &shared).unwrap());
         s.writer.clear_poison();
-        s.apply_diff(&[local.clone()], &[shared.clone()], true)
+        s.apply_diff(&[local.clone()], &[shared.clone()], &|_| true)
             .unwrap();
         assert!(holds_reifier(&s.store, &shared).unwrap());
         assert!(!holds_reifier(&s.private.get("alice").unwrap().store, &local).unwrap());
@@ -5624,7 +5628,7 @@ mod tests {
         let before = index_view(&store);
         let rdf = quads_of(&store);
         FAIL_INDEX_COMMIT.with(|f| f.set(true));
-        assert!(store.apply_diff(&[], &[flag], true).is_err());
+        assert!(store.apply_diff(&[], &[flag], &|_| true).is_err());
         assert_eq!(before, index_view(&store));
         assert_eq!(rdf, quads_of(&store));
     }
@@ -5689,7 +5693,7 @@ mod tests {
         svc.apply_diff(
             &[kept.clone(), old],
             &[kept_again, new, kept.clone(), no_status],
-            false,
+            &|_| false,
         )
         .unwrap();
 
@@ -6777,7 +6781,7 @@ mod tests {
                 assert_ne!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Local);
             } else {
                 let one = std::slice::from_ref(&link);
-                svc.apply_diff(one, one, false).unwrap();
+                svc.apply_diff(one, one, &|_| false).unwrap();
             }
             assert_eq!(
                 svc.received_at(&link).unwrap(),

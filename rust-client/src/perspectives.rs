@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::instances::{self, MutateOp};
 use crate::perspective_proxy::PerspectiveProxy;
 use crate::types::*;
 use crate::ws_rpc::WsRpcClient;
@@ -46,22 +47,13 @@ impl PerspectivesClient {
     }
 
     pub async fn add_link(&self, uuid: String, link: LinkInput) -> Result<LinkExpression> {
-        self.ws
-            .call(
-                "perspective.addLink",
-                serde_json::json!({ "uuid": uuid, "link": link }),
-            )
-            .await
+        instances::add_link(&self.ws, &uuid, link, None).await
     }
 
-    pub async fn remove_link(&self, uuid: String, link: LinkExpression) -> Result<bool> {
-        let link_input: LinkExpressionInput = link.into();
-        self.ws
-            .call(
-                "perspective.removeLink",
-                serde_json::json!({ "uuid": uuid, "link": link_input }),
-            )
-            .await
+    pub async fn remove_link(&self, uuid: String, link: LinkExpression) -> Result<()> {
+        let op = MutateOp::RemoveLink { link: link.into() };
+        self.mutate(&uuid, vec![op], None, None).await?;
+        Ok(())
     }
 
     pub async fn query_links(

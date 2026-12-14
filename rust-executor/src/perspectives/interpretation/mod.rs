@@ -35,9 +35,9 @@
 //!   5. Drop updates that would write what's already there (`strip_noop_updates`),
 //!      then apply everything in one batch (`apply_interpretation_ops`) through
 //!      `create_subject` / `update_subject` / `add_links` — the same
-//!      constructor+setter pipeline app code uses. Scalar values are
-//!      literal-encoded by the class's `ad4m://setter` actions; link status
-//!      derives from those actions, not a caller choice.
+//!      derived-write pipeline app code uses. Scalar values are
+//!      literal-encoded as the class's shape declares; link status
+//!      comes from the shape too, not a caller choice.
 //!
 //! The pure parse/DB-only units (`parse_interpretation_response`,
 //! `filter_already_present`, `plan_interpretation_ops_with_context`,

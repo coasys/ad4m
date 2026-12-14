@@ -411,10 +411,9 @@ async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
 /// a predicate `Task` does not: `ns://body`.
 const NOTE_SDNA: &str = r#"{
   "target_class":"ns://Note",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://note"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://note","min_count":1,"max_count":1},
-    {"path":"ns://body","name":"body","min_count":0,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://body","target":"value"}]}
+    {"path":"ns://body","name":"body","min_count":0,"max_count":1,"resolve_language":"literal"}
   ]
 }"#;
 

@@ -284,7 +284,7 @@ async fn a_local_write_counts_only_the_links_it_changed() {
     let removal = PerspectiveDiff::from_removals(vec![held]);
     for _ in 0..2 {
         perspective
-            .persist_link_diff(&removal, false)
+            .persist_link_diff(&removal, &|_| false)
             .await
             .unwrap();
     }

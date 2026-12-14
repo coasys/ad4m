@@ -985,7 +985,7 @@ mod tests {
             "literal:string:new",
             LinkStatus::Shared,
         );
-        store.apply_diff(&[old], &[new], true).unwrap();
+        store.apply_diff(&[old], &[new], &|_| true).unwrap();
         assert_eq!(all(&store, s), vec!["ad4m://TextContent", MESSAGE]);
     }
 

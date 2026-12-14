@@ -64,7 +64,7 @@ const steps = [
     uuid = r.uuid;
     return r.uuid;
   }],
-  ['perspective.addLink', () => ({ uuid, link: { source: SRC, predicate: PRED, target: TGT } }), (r) => {
+  ['perspective.mutate', () => ({ uuid, ops: [{ op: 'addLink', link: { source: SRC, predicate: PRED, target: TGT } }] }), ({ links: [r] }) => {
     const d = r.data;
     if (d?.source !== SRC || d?.predicate !== PRED || d?.target !== TGT) fail(JSON.stringify(r));
     if (!r.author?.startsWith('did:key:')) fail(`author ${r.author}`);

@@ -720,10 +720,9 @@ async fn e2e_updates_existing_instance_via_id() {
 const TOPIC_SDNA: &str = r#"{
   "target_class":"ns://Topic",
   "interpretation_hint":"A distinct subject or theme the participants discuss.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://topic"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://topic","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Short topic label.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Short topic label."}
   ]
 }"#;
 
@@ -734,10 +733,9 @@ const TOPIC_SDNA: &str = r#"{
 const SEMANTIC_RELATIONSHIP_SDNA: &str = r#"{
   "target_class":"ns://SemanticRelationship",
   "interpretation_hint":"An edge that tags a discussion point with a Topic and a relevance score.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://semrel"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://semrel","min_count":1,"max_count":1},
-    {"path":"ns://relevance","name":"relevance","min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"A number from 0 to 1: how strongly the tag applies.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://relevance","target":"value"}]},
+    {"path":"ns://relevance","name":"relevance","min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"A number from 0 to 1: how strongly the tag applies."},
     {"path":"ns://tag","name":"tag","relation_kind":"hasOne","target_class_name":"Topic","class":"ns://TopicShape","interpretation_hint":"The Topic this edge tags. Reference an existing Topic id or a new:Topic:<n> sibling."}
   ]
 }"#;

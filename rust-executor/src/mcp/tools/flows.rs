@@ -1,10 +1,9 @@
 //! Flow (state machine) tools
 //!
 //! Tools for managing flows — finite state machines that track expression state transitions.
-//! `add_flow`, `get_flows`, `flow_proposal_accept`, `flow_proposal_reject` and
-//! `flow_valid_outputs` call the RPC method that does their job through the handler map, so
-//! its guard applies. `flow_state` and `flow_actions` have no RPC method: they read the
-//! perspective through [`Ad4mMcpHandler::get_readable_perspective`].
+//! Every tool but `flow_state` calls the RPC method that does its job through the handler
+//! map, so its guard applies. `flow_state` has no RPC method: it reads the perspective
+//! through [`Ad4mMcpHandler::get_readable_perspective`].
 
 use super::instances::pretty;
 use super::{labelled, method_error, Ad4mMcpHandler};
@@ -95,6 +94,30 @@ pub struct FlowValidOutputsParams {
     pub state: Option<String>,
 }
 
+/// Parameters for listing the moves open to this agent
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FlowActionsParams {
+    /// Perspective UUID
+    pub perspective_id: String,
+    /// Only the flow instances about this expression
+    pub base: Option<String>,
+}
+
+/// Parameters for proposing a flow transition
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FlowProposeParams {
+    /// Perspective UUID
+    pub perspective_id: String,
+    /// `instance` of a `flow_actions` entry
+    pub instance_uri: String,
+    /// `toState` of a `flow_actions` entry
+    pub to_state: String,
+    /// Why, stored on the proposal
+    pub rationale: Option<String>,
+    /// The run's outputs as `{ "className", "id" }` objects, for a terminal move only
+    pub outputs: Option<Vec<std::collections::BTreeMap<String, String>>>,
+}
+
 /// The links of the flow `flow_json` named `flow_name`, with the index links
 /// `getFlow` and `sdnaFlows` read: `ad4m://self ad4m://has_flow <name>` and
 /// `<name> ad4m://flow_uri <flow>`.
@@ -137,8 +160,8 @@ impl Ad4mMcpHandler {
         // perspective the caller may not write is refused, not parsed against.
         if let Err(e) = self
             .admit_method(
-                "perspective.addLinks",
-                &json!({ "uuid": p.perspective_id, "links": [], "status": "shared" }),
+                "perspective.mutate",
+                &json!({ "uuid": p.perspective_id, "ops": [] }),
             )
             .await
         {
@@ -149,15 +172,14 @@ impl Ad4mMcpHandler {
             Ok(links) => links,
             Err(e) => return format!("Error adding flow: {e:#}"),
         };
-        let params = json!({
-            "uuid": p.perspective_id,
-            "links": links,
-            "status": "shared",
-        });
+        let ops: Vec<Value> = links
+            .iter()
+            .map(|link| json!({ "op": "addLink", "link": link }))
+            .collect();
         let added = self
             .call::<Value>(
-                "perspective.addLinks",
-                params,
+                "perspective.mutate",
+                json!({ "uuid": p.perspective_id, "ops": ops }),
                 labelled("Error adding flow"),
             )
             .await;
@@ -293,28 +315,6 @@ impl Ad4mMcpHandler {
         }
     }
 
-    /// The transitions an instance in `current_state` may actually take.
-    ///
-    /// Pure so the filtering contract — the thing the old implementation got
-    /// wrong by returning every transition in the flow — is testable without
-    /// a live perspective. Matches `reachable_next_states`' predicate
-    /// (`from_state == current_state`, state *names*, not URIs); this one
-    /// projects the transition rather than the target state because callers
-    /// need the action name to invoke it.
-    fn available_transitions(flow: &SHACLFlow, current_state: &str) -> Vec<serde_json::Value> {
-        flow.transitions
-            .iter()
-            .filter(|t| t.from_state == current_state)
-            .map(|t| {
-                json!({
-                    "action": t.action_name,
-                    "from_state": t.from_state,
-                    "to_state": t.to_state,
-                })
-            })
-            .collect()
-    }
-
     /// The agent a read tool answers for: the agent the caller's session acts
     /// as (the operator acts as the main agent).
     async fn reading_agent(&self) -> Result<AgentContext, String> {
@@ -326,8 +326,7 @@ impl Ad4mMcpHandler {
 
     /// Find the live `FlowInstance` binding `expression` to `flow_uri`, if any.
     ///
-    /// Shared by [`Self::flow_state`] and [`Self::flow_actions`] so both read
-    /// state from exactly one place. Scoped to the single expression URI, so
+    /// Scoped to the single expression URI, so
     /// the loader pushes the filter down to `model_query` instead of sweeping
     /// every instance on the perspective (Model C scope discipline).
     ///
@@ -383,78 +382,50 @@ impl Ad4mMcpHandler {
         ))
     }
 
-    /// Get available actions for an expression in a flow
-    ///
-    /// "Available" means *leaving the state the expression is actually in*.
-    /// The previous implementation queried `ad4m://flow_transition` links and
-    /// returned every transition target in the flow, unfiltered — so the
-    /// answer was identical for an instance in the first state and one in the
-    /// last, and identical for an expression with no flow instance at all.
-    /// It also read a predicate the SHACL flow serializer never emits
-    /// (transitions hang off `ad4m://hasTransition` with `ad4m://fromState` /
-    /// `ad4m://toState` children), so in practice the list was always empty.
     #[tool(
-        description = "Get the available transition actions for an expression in its current flow state. Returns only transitions whose fromState matches the expression's current state."
+        description = "List the transitions out of the current state of each flow instance (of those about `base`, when given). An entry with `refusal: null` is a move this agent may make now with `flow_propose`; a `refusal` says why the executor would refuse it, by `kind` (guard-unmet, contested, ...). A move that is not listed is refused as not-reachable."
     )]
-    pub async fn flow_actions(&self, params: Parameters<FlowExprParams>) -> String {
+    pub async fn flow_actions(&self, params: Parameters<FlowActionsParams>) -> String {
         let p = &params.0;
 
-        let perspective = match self.get_readable_perspective(&p.perspective_id).await {
-            Ok(perspective) => perspective,
-            Err(e) => return e,
-        };
+        let params = json!({ "uuid": p.perspective_id, "base": p.base });
+        let actions = self
+            .call::<Value>(
+                "perspective.flowActions",
+                params,
+                labelled("Error querying flow actions"),
+            )
+            .await;
+        match actions {
+            Ok(actions) => pretty(&json!({ "actions": actions })),
+            Err(e) => e,
+        }
+    }
 
-        // Same reference resolution as `flow_state`, and it hands back the
-        // parsed definition, so the transition list costs no second read of
-        // the flow catalogue.
-        let (flow_uri, flow) = match Self::resolve_flow(&perspective, &p.flow_name).await {
-            Ok(resolved) => resolved,
-            Err(e) => return format!("Error querying flow actions: {:#}", e),
-        };
+    #[tool(
+        description = "Move a flow instance: propose the transition to `to_state` and count this agent's vote on it. Fires at once when the flow's consensus rule needs one vote, otherwise waits for more. Take `instance_uri` and `to_state` from `flow_actions`. A refused move writes nothing and reads 'Error proposing transition (<kind>): <reason>'."
+    )]
+    pub async fn flow_propose(&self, params: Parameters<FlowProposeParams>) -> String {
+        let p = &params.0;
 
-        let context = match self.reading_agent().await {
-            Ok(context) => context,
-            Err(e) => return e,
-        };
-        let instance =
-            match Self::flow_instance_for(&perspective, &context, &p.expression_address, &flow_uri)
-                .await
-            {
-                Err(e) => return format!("Error querying flow actions: {:#}", e),
-                Ok(None) => {
-                    return format!(
-                        "Expression {} is not in any state of flow {}",
-                        p.expression_address, p.flow_name
-                    )
-                }
-                Ok(Some(instance)) => instance,
-            };
-
-        // An instance can outlive its definition (flow removed from the
-        // perspective's SDNA while instances remain). Report that as "no
-        // actions from the current state" rather than an error — the same
-        // silent-degradation policy the loaders use.
-        let Some(flow) = flow else {
-            return serde_json::to_string_pretty(&json!({
-                "expression": p.expression_address,
-                "flow": flow_uri,
-                "current_state": instance.current_state,
-                "available_actions": Vec::<serde_json::Value>::new(),
-                "note": "flow definition not found on this perspective",
-            }))
-            .unwrap_or_else(|e| format!("Error: {}", e));
-        };
-
-        let actions = Self::available_transitions(&flow, &instance.current_state);
-
-        serde_json::to_string_pretty(&json!({
-            "expression": p.expression_address,
-            "flow": flow_uri,
-            "instance": instance.instance_uri,
-            "current_state": instance.current_state,
-            "available_actions": actions,
-        }))
-        .unwrap_or_else(|e| format!("Error: {}", e))
+        let params = json!({
+            "uuid": p.perspective_id,
+            "instanceUri": p.instance_uri,
+            "toState": p.to_state,
+            "rationale": p.rationale,
+            "outputs": p.outputs,
+        });
+        let outcome = self
+            .call::<Value>(
+                "perspective.proposeFlowTransition",
+                params,
+                refusal_labelled("Error proposing transition"),
+            )
+            .await;
+        match outcome {
+            Ok(outcome) => pretty(&outcome),
+            Err(e) => e,
+        }
     }
 
     #[tool(
@@ -610,10 +581,6 @@ mod tests {
         .to_string()
     }
 
-    fn delivery_flow() -> SHACLFlow {
-        serde_json::from_str(&delivery_flow_json()).expect("SHACLFlow deserializes from its JSON")
-    }
-
     /// `add_flow` writes the flow's definition and the name index `getFlow`
     /// and `get_flows` read, and the flow then resolves by name.
     #[tokio::test(flavor = "multi_thread")]
@@ -647,33 +614,6 @@ mod tests {
         assert_eq!(uri, "delivery://DeliveryFlow");
         assert!(flow.is_some());
         assert!(flow_registration_links("{", "Delivery").is_err());
-    }
-
-    #[test]
-    fn available_transitions_only_leave_the_current_state() {
-        let flow = delivery_flow();
-
-        let from_identified = Ad4mMcpHandler::available_transitions(&flow, "identified");
-        assert_eq!(
-            from_identified.len(),
-            1,
-            "identified has exactly one outgoing transition, got {from_identified:?}"
-        );
-        assert_eq!(from_identified[0]["action"], "Scope");
-        assert_eq!(from_identified[0]["to_state"], "scoped");
-
-        // The regression lock: `scoped` is terminal in this fixture, so an
-        // instance sitting there has nothing available. The pre-fix code
-        // returned the whole transition list here — identical output for
-        // every state of every instance.
-        assert!(
-            Ad4mMcpHandler::available_transitions(&flow, "scoped").is_empty(),
-            "terminal state must offer no actions"
-        );
-        assert!(
-            Ad4mMcpHandler::available_transitions(&flow, "no-such-state").is_empty(),
-            "unknown state must offer no actions"
-        );
     }
 
     /// A bare name that two namespaces both claim must be rejected, not

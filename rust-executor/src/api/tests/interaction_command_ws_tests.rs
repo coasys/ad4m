@@ -330,9 +330,8 @@ async fn mutate_link_constructor_dispatches_initial_collection_interactions() {
     .unwrap();
     let id = format!("{lang}://t1");
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
-    shape["constructor_actions"] = json!([{
-        "action":"addLink", "source":"this", "predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target":"mounttest://MountThing", "local":true,
-    }]);
+    // No declared constructor: the executor derives a link constructor.
+    shape.as_object_mut().unwrap().remove("constructor_actions");
     shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
     let p = mount_thing_perspective(&shape.to_string()).await;
     let result = rpc(
@@ -396,9 +395,10 @@ async fn the_shared_validated_create_returns_the_interaction_minted_id() {
 async fn m1b_conflict_after_an_interaction_is_not_safe_to_repeat() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
-    shape["properties"][2]["setter"] = json!([{
-        "action":"setSingleTarget", "source":"this", "predicate":"mounttest://done", "target":"value"
-    }]);
+    shape["properties"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("setter");
     let p = mount_thing_perspective(&shape.to_string()).await;
     let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
     let mut other = perspective.clone();
@@ -612,16 +612,19 @@ async fn m1b_malformed_adder_precedes_remover_interaction() {
         {"action": "interact","source":"this","predicate":"update","target":"{}"},
         {"action":"addLink","source":"this","predicate":"mounttest://child","target":"value"}
     ]);
-    crate::perspectives::get_perspective(&p.0)
+    let err = crate::perspectives::get_perspective(&p.0)
         .unwrap()
         .register_shape_json(
             &shape.to_string(),
             &crate::agent::AgentContext::main_agent(),
         )
         .await
-        .unwrap();
-    let err = rpc("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap_err();
-    assert!(err.1.contains("mixes interaction and link"), "{err:?}");
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("declares a `addLink` action"),
+        "{err:?}"
+    );
+    let _ = id;
     assert_eq!(interaction_count(&lang).await, 1);
 }
 

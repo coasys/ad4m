@@ -942,7 +942,13 @@ pub struct ShapeProperty {
     pub(crate) is_collection: bool,
     pub(crate) is_flag: bool,
     pub(crate) is_required: bool,
+    /// The target a new instance gets: a flag's `sh:hasValue`, else the property's
+    /// `sh:defaultValue`.
     pub(crate) initial_value: Option<String>,
+    /// Whether a write may name this property. `false` for one the shape declares read-only
+    /// (`ad4m://writable false`), a flag, a reverse relation (its links live on the other
+    /// node) and one a language writes (a declared `call` action).
+    pub(crate) writable: bool,
     /// Language address used to resolve property values, and the sole
     /// selector of storage mode:
     ///   - `None`              → deterministic typed literal (POS-index

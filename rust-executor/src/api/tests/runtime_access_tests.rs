@@ -15,14 +15,17 @@ async fn only_the_operator_exports_a_users_perspective() {
     let main_agents = RegisteredPerspective::private(Some(vec![executor.main_agent_did()]));
     executor
         .call(
-            "perspective.addLink",
+            "perspective.mutate",
             json!({
                 "uuid": hers.uuid,
-                "link": {
-                    "source": "ad4m://self",
-                    "predicate": "ad4m://has_note",
-                    "target": "literal:string:alices-private-note",
-                },
+                "ops": [{
+                    "op": "addLink",
+                    "link": {
+                        "source": "ad4m://self",
+                        "predicate": "ad4m://has_note",
+                        "target": "literal:string:alices-private-note",
+                    },
+                }],
             }),
             &alice.session,
         )

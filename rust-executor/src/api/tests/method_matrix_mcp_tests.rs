@@ -107,8 +107,10 @@ const COMMANDS: &str =
 fn link_params(uuid: &str) -> Value {
     json!({
         "uuid": uuid,
-        "link": { "source": "matrix://s", "predicate": "matrix://p", "target": "matrix://t" },
-        "status": "shared",
+        "ops": [{
+            "op": "addLink",
+            "link": { "source": "matrix://s", "predicate": "matrix://p", "target": "matrix://t" },
+        }],
     })
 }
 
@@ -176,7 +178,7 @@ fn tools() -> Vec<Tool> {
         tool(
             "add_link",
             AsCaller,
-            vec![m("perspective.addLink", link_params)],
+            vec![m("perspective.mutate", link_params)],
             |h, uuid| {
                 Box::pin(async move {
                     h.add_link(Parameters(perspectives::AddLinkParams {
@@ -227,8 +229,8 @@ fn tools() -> Vec<Tool> {
             "add_flow",
             AsCaller,
             vec![m(
-                "perspective.addLinks",
-                |uuid| json!({ "uuid": uuid, "links": [], "status": "shared" }),
+                "perspective.mutate",
+                |uuid| json!({ "uuid": uuid, "ops": [] }),
             )],
             |h, uuid| {
                 Box::pin(async move {
@@ -249,6 +251,43 @@ fn tools() -> Vec<Tool> {
                 Box::pin(async move {
                     h.get_flows(Parameters(flows::GetFlowsParams {
                         perspective_id: uuid,
+                    }))
+                    .await
+                })
+            },
+        ),
+        tool(
+            "flow_actions",
+            AsCaller,
+            vec![m(
+                "perspective.flowActions",
+                |uuid| json!({ "uuid": uuid, "base": "matrix://e" }),
+            )],
+            |h, uuid| {
+                Box::pin(async move {
+                    h.flow_actions(Parameters(flows::FlowActionsParams {
+                        perspective_id: uuid,
+                        base: Some("matrix://e".into()),
+                    }))
+                    .await
+                })
+            },
+        ),
+        tool(
+            "flow_propose",
+            AsCaller,
+            vec![m(
+                "perspective.proposeFlowTransition",
+                |uuid| json!({ "uuid": uuid, "instanceUri": "matrix://i", "toState": "s" }),
+            )],
+            |h, uuid| {
+                Box::pin(async move {
+                    h.flow_propose(Parameters(flows::FlowProposeParams {
+                        perspective_id: uuid,
+                        instance_uri: "matrix://i".into(),
+                        to_state: "s".into(),
+                        rationale: None,
+                        outputs: None,
                     }))
                     .await
                 })
@@ -593,7 +632,6 @@ const NOT_WRAPPED: &[&str] = &[
     "auth_status",
     "describe_perspective",
     "execute_commands",
-    "flow_actions",
     "flow_state",
     "generate_waker_query",
     "get_children",
@@ -1009,16 +1047,6 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
         tool("flow_state", Read, |h, uuid| {
             Box::pin(async move {
                 h.flow_state(Parameters(flows::FlowExprParams {
-                    perspective_id: uuid,
-                    flow_name: "F".into(),
-                    expression_address: "matrix://e".into(),
-                }))
-                .await
-            })
-        }),
-        tool("flow_actions", Read, |h, uuid| {
-            Box::pin(async move {
-                h.flow_actions(Parameters(flows::FlowExprParams {
                     perspective_id: uuid,
                     flow_name: "F".into(),
                     expression_address: "matrix://e".into(),

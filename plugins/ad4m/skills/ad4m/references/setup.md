@@ -235,13 +235,13 @@ message without it (`{"error":{"code":400,"message":"Missing 'type' field"}}`):
 ```json
 {"type": "agent.status", "params": {}, "id": "1"}
 
-{"type": "perspective.addLink", "params": {"uuid": "<perspective-uuid>", "link": {"source": "ad4m://self", "predicate": "has_name", "target": "literal:string:Data"}}, "id": "2"}
+{"type": "perspective.mutate", "params": {"uuid": "<perspective-uuid>", "ops": [{"op": "addLink", "link": {"source": "ad4m://self", "predicate": "has_name", "target": "literal:string:Data"}}]}, "id": "2"}
 
 {"type": "agent.unlock", "params": {"passphrase": "<agent-passphrase>"}, "id": "3"}
 ```
 
 Method names are the registered handler names (`agent.status`,
-`agent.generate`, `agent.unlock`, `perspective.addLink`,
+`agent.generate`, `agent.unlock`, `perspective.mutate`,
 `perspective.queryLinks`, …) — camelCase after the dot, and `perspective.`
 singular. There is no `perspectives.add_link`.
 

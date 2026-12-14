@@ -465,8 +465,9 @@ async fn a_role_gate_with_an_unknown_key_refuses_the_edge() {
 
 /// #1144, the write side. A flow definition whose `consensusRule` the reader
 /// would refuse (an unknown key, or a key written twice) is refused by the
-/// write paths `addFlow` (`link_mutations`) and `addLinks` (`add_links`) use,
-/// with an error naming the state and the key, and nothing of it is stored.
+/// bulk write paths (`link_mutations`, `add_links`) and by the `addLink` ops of
+/// `mutate` that `addFlow` sends, with an error naming the state and the key,
+/// and nothing of it is stored.
 /// The same definition with the rule spelt right adds through the same path.
 ///
 /// The definition is built as `SHACLFlow.toLinks` / `parse_flow_to_links`
@@ -541,7 +542,7 @@ async fn a_flow_definition_with_an_unreadable_role_gate_is_refused_before_it_is_
         ("a duplicate key", DUPLICATE_KEY_GATE, "duplicate key `n`"),
     ] {
         let links = definition(rule);
-        let via_add_flow = perspective
+        let via_link_mutations = perspective
             .link_mutations(as_mutations(&links), LinkStatus::Local, &ctx)
             .await
             .map(|_| ());
@@ -549,9 +550,21 @@ async fn a_flow_definition_with_an_unreadable_role_gate_is_refused_before_it_is_
             .add_links(links.clone(), LinkStatus::Local, None, &ctx)
             .await
             .map(|_| ());
+        let ops = links
+            .iter()
+            .map(|l| {
+                serde_json::from_value(serde_json::json!({ "op": "addLink", "link": l }))
+                    .expect("an addLink op")
+            })
+            .collect();
+        let via_mutate = crate::perspectives::instances::mutate(&mut perspective, &ctx, ops, None)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{}", serde_json::json!(e.error)));
         for (path, result) in [
-            ("link_mutations", via_add_flow),
+            ("link_mutations", via_link_mutations),
             ("add_links", via_add_links),
+            ("mutate", via_mutate),
         ] {
             let err = result
                 .err()

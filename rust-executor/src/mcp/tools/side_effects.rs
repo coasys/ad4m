@@ -108,6 +108,7 @@ pub(crate) const STATIC_TOOL_SIDE_EFFECTS: &[(&str, SideEffect)] = &[
     // no mutation.
     ("flow_state", SideEffect::Read),
     ("flow_actions", SideEffect::Read),
+    ("flow_propose", SideEffect::Write),
     ("flow_proposal_accept", SideEffect::Write),
     ("flow_proposal_reject", SideEffect::Write),
     // Enumerates receipt-verified outputs; verification writes nothing.

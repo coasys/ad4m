@@ -19,201 +19,89 @@
       "name": "kind",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://kind",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://mode",
       "name": "mode",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://mode",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://title",
       "name": "title",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://title",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://description",
       "name": "description",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://description",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://slug",
       "name": "slug",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://slug",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://editor_state",
       "name": "editorState",
       "max_count": 1,
       "writable": true,
-      "resolve_language": "QmzSYwdFileStorageLanguagePlaceholder",
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://editor_state",
-          "target": "value"
-        }
-      ]
+      "resolve_language": "QmzSYwdFileStorageLanguagePlaceholder"
     },
     {
       "path": "we://text_content",
       "name": "textContent",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://text_content",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://version",
       "name": "version",
       "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://version",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://source_ref",
       "name": "sourceRef",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://source_ref",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://source_name",
       "name": "sourceName",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://source_name",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://auto_extract",
       "name": "autoExtract",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://auto_extract",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://extraction_targets",
       "name": "extractionTargets",
       "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
-      "writable": true,
-      "setter": [
-        {
-          "action": "setSingleTarget",
-          "source": "this",
-          "predicate": "we://extraction_targets",
-          "target": "value"
-        }
-      ]
+      "writable": true
     },
     {
       "path": "we://response",
       "name": "responses",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://response",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://response",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true
     },
@@ -222,44 +110,12 @@
       "name": "respondsTo",
       "node_kind": "IRI",
       "max_count": 1,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://response",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://response",
-          "target": "value"
-        }
-      ],
       "relation_kind": "belongsToOne"
     },
     {
       "path": "we://thread",
       "name": "thread",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://thread",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://thread",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true
     },
@@ -268,22 +124,6 @@
       "name": "inThread",
       "node_kind": "IRI",
       "max_count": 1,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://thread",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://thread",
-          "target": "value"
-        }
-      ],
       "relation_kind": "belongsToOne"
     },
     {
@@ -291,22 +131,6 @@
       "name": "partOf",
       "node_kind": "IRI",
       "max_count": 1,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://child",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://child",
-          "target": "value"
-        }
-      ],
       "relation_kind": "belongsToOne"
     },
     {
@@ -314,44 +138,12 @@
       "name": "extractedFrom",
       "node_kind": "IRI",
       "max_count": 1,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://extracted",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://extracted",
-          "target": "value"
-        }
-      ],
       "relation_kind": "belongsToOne"
     },
     {
       "path": "we://signal",
       "name": "signals",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://signal",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://signal",
-          "target": "value"
-        }
-      ],
       "class": "ad4m://SignalShape",
       "relation_kind": "hasMany",
       "collection": true,
@@ -361,22 +153,6 @@
       "path": "we://participant",
       "name": "participants",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://participant",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://participant",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true
     },
@@ -384,22 +160,6 @@
       "path": "we://mention",
       "name": "mentions",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://mention",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://mention",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true
     },
@@ -407,22 +167,6 @@
       "path": "we://child",
       "name": "children",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://child",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://child",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true,
       "ordering": "linkedList"
@@ -431,22 +175,6 @@
       "path": "we://arranges",
       "name": "arranges",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://arranges",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://arranges",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true,
       "ordering": "linkedList"
@@ -456,22 +184,6 @@
       "name": "gathers",
       "node_kind": "IRI",
       "max_count": 1,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://gathers",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://gathers",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasOne"
     },
     {
@@ -479,22 +191,6 @@
       "name": "board",
       "node_kind": "IRI",
       "max_count": 1,
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://board",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://board",
-          "target": "value"
-        }
-      ],
       "getter": "SELECT ?target WHERE { <Base> <we://board> ?target . ?target <we://flag> <we://collection_block> . }",
       "conformance_conditions": [
         {
@@ -511,22 +207,6 @@
       "path": "we://extraction_pass_record",
       "name": "extractionPasses",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://extraction_pass_record",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://extraction_pass_record",
-          "target": "value"
-        }
-      ],
       "class": "ad4m://ExtractionPassShape",
       "relation_kind": "hasMany",
       "collection": true,
@@ -536,22 +216,6 @@
       "path": "we://extracted",
       "name": "extracted",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://extracted",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://extracted",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true
     },
@@ -559,22 +223,6 @@
       "path": "we://recognised",
       "name": "recognised",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://recognised",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://recognised",
-          "target": "value"
-        }
-      ],
       "relation_kind": "hasMany",
       "collection": true
     },
@@ -582,22 +230,6 @@
       "path": "we://extraction_amendment",
       "name": "amendments",
       "node_kind": "IRI",
-      "adder": [
-        {
-          "action": "addLink",
-          "source": "this",
-          "predicate": "we://extraction_amendment",
-          "target": "value"
-        }
-      ],
-      "remover": [
-        {
-          "action": "removeLink",
-          "source": "this",
-          "predicate": "we://extraction_amendment",
-          "target": "value"
-        }
-      ],
       "class": "ad4m://ExtractionAmendmentShape",
       "relation_kind": "hasMany",
       "collection": true,
@@ -607,22 +239,6 @@
       "path": "ad4m://collection_order",
       "name": "_collectionOrder",
       "node_kind": "IRI"
-    }
-  ],
-  "constructor_actions": [
-    {
-      "action": "addLink",
-      "source": "this",
-      "predicate": "we://flag",
-      "target": "we://collection_block"
-    }
-  ],
-  "destructor_actions": [
-    {
-      "action": "removeLink",
-      "source": "this",
-      "predicate": "we://flag",
-      "target": "*"
     }
   ]
 }

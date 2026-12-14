@@ -216,10 +216,7 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
             "flow_state",
             json!({"flow_name": "f", "expression_address": base}),
         ),
-        (
-            "flow_actions",
-            json!({"flow_name": "f", "expression_address": base}),
-        ),
+        ("flow_actions", json!({"base": base})),
         ("flow_valid_outputs", json!({"flow_name": "f"})),
         ("generate_waker_query", json!({"class_name": class})),
         ("template_read", json!({"base_uri": base})),
@@ -272,6 +269,10 @@ fn perspective_calls(p: &str, class: &str, name: &str) -> Vec<(String, Value)> {
         (
             "add_flow",
             json!({"flow_name": "planted", "shacl_json": "{}"}),
+        ),
+        (
+            "flow_propose",
+            json!({"instance_uri": base, "to_state": "s"}),
         ),
         ("flow_proposal_accept", json!({"proposal_uri": base})),
         ("flow_proposal_reject", json!({"proposal_uri": base})),
@@ -709,38 +710,19 @@ async fn a_session_scoped_to_one_perspective_lists_only_it() {
 fn note_shape() -> String {
     json!({
         "target_class": "attack://Note",
-        "constructor_actions": [{
-            "action": "addLink", "source": "this",
-            "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "attack://Note",
-        }],
         "properties": [
+          {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"attack://Note","max_count":1,"writable":false},
             {
                 "path": "attack://title", "name": "title", "datatype": "xsd:string",
                 "min_count": 0, "max_count": 1, "writable": true,
-                "setter": [{
-                    "action": "setSingleTarget", "source": "this",
-                    "predicate": "attack://title", "target": "value",
-                }],
             },
             {
                 "path": "attack://body", "name": "body", "datatype": "xsd:string",
                 "min_count": 1, "max_count": 1, "writable": true,
-                "setter": [{
-                    "action": "setSingleTarget", "source": "this",
-                    "predicate": "attack://body", "target": "value",
-                }],
             },
             {
                 "path": "ad4m://has_child", "name": "items", "collection": true,
                 "writable": true,
-                "adder": [{
-                    "action": "addLink", "source": "this",
-                    "predicate": "ad4m://has_child", "target": "value",
-                }],
-                "remover": [{
-                    "action": "removeLink", "source": "this",
-                    "predicate": "ad4m://has_child", "target": "value",
-                }],
             },
         ],
     })

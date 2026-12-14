@@ -358,12 +358,11 @@ mod tests {
         let usage = DocTopic::Usage.text();
         for field in [
             "target_class",
-            "constructor_actions",
+            "default_value",
             "min_count",
             "relation_kind",
             "target_class_name",
             "has_value",
-            "setter",
         ] {
             assert!(
                 models.contains(field),

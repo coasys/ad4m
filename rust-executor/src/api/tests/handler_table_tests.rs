@@ -357,7 +357,7 @@ fn the_guard_table_names_the_param_an_owner_guard_reads() {
             .to_string()
     };
     for (method, param) in [
-        ("perspective.addLink", "Perspective uuid"),
+        ("perspective.mutate", "Perspective uuid"),
         ("ai.updateTask", "Task task.taskId"),
         ("ai.prompt", "Task taskId"),
         ("ai.removeTask", "Task id"),
@@ -460,8 +460,8 @@ async fn interpretation_overlays_scope_is_raw_only_and_filters() {
         async move {
             handlers
                 .dispatch(
-                    "perspective.addLink",
-                    json!({ "uuid": uuid, "link": { "source": source, "predicate": predicate, "target": target } }),
+                    "perspective.mutate",
+                    json!({ "uuid": uuid, "ops": [{ "op": "addLink", "link": { "source": source, "predicate": predicate, "target": target } }] }),
                     crate::api::tests::support::admin_ctx(),
                 )
                 .await

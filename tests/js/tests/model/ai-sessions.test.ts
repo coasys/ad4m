@@ -497,9 +497,6 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
           datatype: "http://www.w3.org/2001/XMLSchema#string",
           maxCount: 1,
           writable: true,
-          setter: [
-            { action: "setSingleTarget", source: "this", predicate: `${ns}property${j}`, target: "value" },
-          ],
         });
       }
       shape.addProperty({
@@ -507,8 +504,6 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
         path: `${ns}member`,
         collection: true,
         writable: true,
-        adder: [{ action: "addLink", source: "this", predicate: `${ns}member`, target: "value" }],
-        remover: [{ action: "removeLink", source: "this", predicate: `${ns}member`, target: "value" }],
       });
       await p.registerShapes([shape]);
     }

@@ -455,9 +455,7 @@ pub struct LinkQuery {
     pub until_date: Option<DateTime>,
 }
 
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[derive(Default, Debug, Clone)]
 pub struct LinkMutations {
     pub additions: Vec<LinkInput>,
     pub removals: Vec<LinkExpressionInput>,

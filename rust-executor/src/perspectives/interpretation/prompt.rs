@@ -1354,10 +1354,9 @@ mod tests {
         const REVIEW_WITH_HAS_ONE_SDNA: &str = r#"{
           "target_class":"ns://Review",
           "interpretation_hint":"A review of one task.",
-          "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://review"}],
           "properties":[
             {"path":"ns://type","name":"type","has_value":"ns://review","min_count":1,"max_count":1},
-            {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+            {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal"},
             {"path":"ns://subject","name":"subject","relation_kind":"hasOne","target_class_name":"Task","class":"ns://TaskShape","interpretation_hint":"The task under review."}
           ]
         }"#;

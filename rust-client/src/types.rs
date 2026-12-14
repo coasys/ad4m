@@ -1,21 +1,25 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Link {
     pub predicate: Option<String>,
     pub source: String,
     pub target: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ExpressionProof {
     pub invalid: Option<bool>,
     pub key: Option<String>,
     pub signature: Option<String>,
     pub valid: Option<bool>,
+    /// The seq of the signer's key log the signature covers; a link stored again without it
+    /// does not verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkExpression {
     pub author: String,
@@ -174,7 +178,7 @@ pub struct LanguageRef {
 
 // Input types for REST requests
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkInput {
     pub predicate: Option<String>,
@@ -188,7 +192,7 @@ pub struct PerspectiveInput {
     pub links: Vec<LinkInput>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkExpressionInput {
     pub author: String,
@@ -198,7 +202,7 @@ pub struct LinkExpressionInput {
     pub status: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpressionProofInput {
     pub invalid: Option<bool>,

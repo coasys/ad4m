@@ -358,7 +358,7 @@ const isTodo = await perspective.isSubjectInstance("expression://123", "Todo");
 // Get subject data
 const todoData = await perspective.getSubjectData("Todo", "expression://123");
 
-// Remove a subject (runs destructor if defined)
+// Remove a subject: the links of its class's predicates and every link to it
 await perspective.mutate([
   { op: "delete", class: "Todo", id: "expression://123" },
 ]);
@@ -371,6 +371,10 @@ const todo = await perspective.getSubjectProxy("expression://123", "Todo");
 ```
 
 While these methods are available, we recommend using the `Ad4mModel` system for most use cases. It provides a more maintainable and type-safe way to work with Subject Classes while handling all the low-level details automatically.
+
+#### Reading the definitions as RDF
+
+Shapes and flows are links of the perspective. `perspective.getShacl { uuid }` returns them as RDF: one `{ subject, predicate, object }` per link of a definition, with the typed terms a SPARQL `CONSTRUCT` answers with. The Rust client has `get_shacl`.
 
 ## Flows: Defining Actions
 
