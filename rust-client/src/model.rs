@@ -61,6 +61,7 @@ impl Classes {
 /// defaults to `true`.
 #[derive(Debug, Clone, Default)]
 pub struct ModelQuery {
+    pub include_unverified: Option<bool>,
     pub where_: Option<Value>,
     /// Property → direction pairs (`"ASC"` / `"DESC"`), in order.
     pub order: Option<Vec<(String, String)>>,
@@ -139,6 +140,9 @@ impl ModelQuery {
         }
         if let Some(offset) = self.offset {
             q.insert("offset".into(), Value::from(offset));
+        }
+        if let Some(include) = self.include_unverified {
+            q.insert("includeUnverified".into(), Value::from(include));
         }
         if let Some(limit) = self.limit {
             q.insert("limit".into(), Value::from(limit));

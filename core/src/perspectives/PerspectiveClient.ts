@@ -162,6 +162,7 @@ export class PerspectiveClient {
         if (query.fromDate) params.fromDate = query.fromDate instanceof Date ? query.fromDate.toISOString() : String(query.fromDate)
         if (query.untilDate) params.untilDate = query.untilDate instanceof Date ? query.untilDate.toISOString() : String(query.untilDate)
         if (query.limit !== undefined) params.limit = query.limit
+        if (query.includeUnverified !== undefined) params.includeUnverified = query.includeUnverified
         const links = await this.#apiClient.call('perspective.queryLinks', params, options)
         return links.map(LinkExpression.fromWire)
     }
@@ -173,10 +174,10 @@ export class PerspectiveClient {
      * a new RPC. So does a call made after a write through this client settled: the shared
      * RPC may have been answered before the write (see `#wrote`).
      */
-    async querySparql<T = any>(uuid: string, query: string, options?: CallOptions): Promise<T> {
-        const live = options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { sparql: query })
+    async querySparql<T = any>(uuid: string, query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
+        const live = options?.includeUnverified !== undefined || options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { sparql: query })
         if (live) return live.result as T
-        const params = { uuid, engine: 'sparql' as const, query }
+        const params = { uuid, engine: 'sparql' as const, query, includeUnverified: options?.includeUnverified }
         if (options) return JSON.parse(await this.#apiClient.call('perspective.querySparql', params, options)) as T
         return JSON.parse(await this.#apiClient.mirror.oneShot({
             perspective: uuid,

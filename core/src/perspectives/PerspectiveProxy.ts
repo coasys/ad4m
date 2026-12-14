@@ -513,7 +513,7 @@ export class PerspectiveProxy {
      * @param options - Optional call options (e.g. AbortSignal for cancellation)
      * @returns Query results as parsed JSON
      */
-    async querySparql<T = any>(query: string, options?: CallOptions): Promise<T> {
+    async querySparql<T = any>(query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
         return this.#client.querySparql<T>(this.#handle.uuid, query, options);
     }
 

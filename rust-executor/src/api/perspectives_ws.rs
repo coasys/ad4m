@@ -390,6 +390,11 @@ async fn publish_snapshot(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
 
 async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let perspective = if params.get("includeUnverified").and_then(Value::as_bool) == Some(true) {
+        perspective.with_unadmitted()
+    } else {
+        perspective
+    };
 
     let query = LinkQuery {
         source: params.opt_str("source"),
@@ -703,6 +708,11 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
         .opt_str("engine")
         .unwrap_or_else(|| "sparql".to_string());
     let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let perspective = if params.get("includeUnverified").and_then(Value::as_bool) == Some(true) {
+        perspective.with_unadmitted()
+    } else {
+        perspective
+    };
 
     match engine.as_str() {
         "sparql" => {
@@ -1020,6 +1030,15 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
     );
 
     let perspective = guarded_perspective_as(&params, &ctx).await?;
+    let perspective = if serde_json::from_str::<Value>(&query_json)?
+        .get("includeUnverified")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        perspective.with_unadmitted()
+    } else {
+        perspective
+    };
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots.
@@ -2276,6 +2295,9 @@ pub struct PerspectiveUpdateParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PerspectiveQueryLinksParams {
+    #[serde(rename = "includeUnverified")]
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     pub uuid: String,
     #[ts(optional)]
     pub source: Option<String>,
@@ -2396,6 +2418,9 @@ pub struct ModelLiveParams {
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveSparqlParams {
+    #[serde(rename = "includeUnverified")]
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     pub uuid: String,
     pub query: String,
     /// Only `"sparql"` (the default) is accepted.

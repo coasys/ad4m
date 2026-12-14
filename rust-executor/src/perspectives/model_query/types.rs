@@ -514,6 +514,7 @@ pub struct ProjectionInput {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQueryInput {
+    pub include_unverified: Option<bool>,
     #[serde(default)]
     pub parent: Option<Scope>,
     #[serde(default)]
