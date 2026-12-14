@@ -23,6 +23,9 @@ import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQu
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
 import type { LinkStatus as WireLinkStatus } from "../generated/api/LinkStatus";
+import type { PerspectiveStatus } from "../generated/api/PerspectiveStatus";
+import type { LanguageLog } from "../generated/api/LanguageLog";
+import type { LanguageLogLevel } from "../generated/api/LanguageLogLevel";
 import type {
     MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
@@ -142,6 +145,27 @@ export class PerspectiveClient {
     async snapshotByUUID(uuid: string): Promise<Perspective|null> {
         const snapshot = await this.#apiClient.call('perspective.snapshot', { uuid })
         return snapshot ? new Perspective(snapshot.links.map(LinkExpression.fromWire)) : null
+    }
+
+    /**
+     * The state of the perspective and what its neighbourhood costs: sync, outbound queue,
+     * the last inbound diff, the store (its links, and the links added and removed since the
+     * executor started), link language. For the perspective's owners and the operator;
+     * another agent gets a 404. Reads what the executor holds: no network wait.
+     */
+    async status(uuid: string): Promise<PerspectiveStatus> {
+        return this.#apiClient.call('perspective.status', { uuid })
+    }
+
+    /**
+     * The newest log lines of the perspective's link language, oldest first. `after` is the
+     * last `seq` the caller has (pass the previous result's `next` to follow); `minLevel`
+     * keeps that level and the more severe ones. `dropped` is true when lines after `after`
+     * left the ring (at most 2,000 lines or 512 KB) or the runtime restarted. Same access as
+     * `status`.
+     */
+    async languageLog(uuid: string, options: { after?: number, minLevel?: LanguageLogLevel } = {}): Promise<LanguageLog> {
+        return this.#apiClient.call('perspective.languageLog', { uuid, ...options })
     }
 
     async queryLinks(uuid: string, query: LinkQuery, options?: CallOptions): Promise<LinkExpression[]> {
@@ -644,13 +668,15 @@ export class PerspectiveClient {
     /**
      * Validated writes (`perspective.mutate`): an ordered list of create, update and delete
      * ops. The executor checks each against the class's SHACL shape (each property's type,
-     * which are required, which take a single value, `sh:in`) and applies all of them or
+     * which are required, which take a single value, `sh:in`) and applies all graph writes or
      * none. A later op sees what an earlier op of the same call wrote. A refused call rejects
      * with an `RpcError` whose `data` is an `InstanceError` plus the `opIndex` of the failing
      * op, and stages nothing; a shape violation is status 422 with `data.kind === 'validation'`.
      *
      * With `batch` the ops are staged into that open batch and land on its commit; a refused
      * call leaves the batch as it was.
+     * Interaction commands run as the writer and also require `expression:update`. Their language
+     * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      */
     async mutate(
         uuid: string,

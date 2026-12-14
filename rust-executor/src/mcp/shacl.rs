@@ -14,7 +14,7 @@ use crate::types::LinkStatus;
 ///
 /// Contains enough information to construct SPARQL subscription queries
 /// and generate dynamic MCP tools without hardcoding type-specific predicates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaclClass {
     /// Class name (e.g., "Channel", "Message", "Task")
     pub name: String,
@@ -30,7 +30,7 @@ pub struct ShaclClass {
 }
 
 /// A property on a SHACL subject class
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaclProperty {
     /// Property name (e.g., "name", "content", "status")
     pub name: String,

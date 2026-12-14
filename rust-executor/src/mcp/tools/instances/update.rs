@@ -1,7 +1,7 @@
 //! `instance_update` + `instance_remove` — mutate or delete an existing
 //! instance of any subject class.
 
-use super::{common_error, error_json, pretty, Ad4mMcpHandler};
+use super::{common_error, error_json, link_target, pretty, Ad4mMcpHandler};
 use crate::perspectives::instances::{self as shared, CascadeStep, InstanceError, WriteStep};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
@@ -45,6 +45,10 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        let targets = [(p.class_name.clone(), Some(link_target(p.base_uri.trim())))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match shared::update(
             &mut perspective,
             &agent_context,
@@ -78,6 +82,10 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        let targets = [(p.class_name.clone(), Some(link_target(p.base_uri.trim())))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match shared::remove(
             &mut perspective,
             &agent_context,
@@ -153,12 +161,11 @@ fn remove_error(error: &InstanceError) -> String {
         } => read_failure(class_name, step, error).unwrap_or_else(|| {
             error_json(format!("Error removing {class_name} instance: {error:#}"))
         }),
-        // The cascade is not batched, so on failure the links already removed stay removed:
-        // say so, with the count, instead of reporting a deletion that did not fully happen.
+        // Mutate discards the private graph batch if the cascade fails.
         InstanceError::PartiallyRemoved {
             class_name,
             base_uri,
-            removed,
+            removed: _,
             step,
             error,
         } => {
@@ -180,14 +187,12 @@ fn remove_error(error: &InstanceError) -> String {
             };
             pretty(&json!({
                 "error": format!(
-                    "Error removing {} instance at '{}': {}. {} link(s) had already been \
-                     removed, so the instance may be partially deleted — inspect what is \
-                     left with query_links (source or target = '{}') and retry.",
-                    class_name, base_uri, failure, removed, base_uri
+                    "Error removing {} instance at '{}': {}. No staged graph writes were published.",
+                    class_name, base_uri, failure
                 ),
                 "class_name": class_name,
                 "base_uri": base_uri,
-                "links_removed": removed,
+                "links_removed": 0,
             }))
         }
         other => error_json(format!("{other:?}")),

@@ -702,7 +702,8 @@ mod tests {
                         "did": did,
                         "password_hash": "x",
                         "last_seen": t0,
-                    }]
+                    }],
+                    "unyt_settlements": [],
                 }),
                 None,
             )

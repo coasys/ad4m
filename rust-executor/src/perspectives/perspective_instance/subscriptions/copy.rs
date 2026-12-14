@@ -80,7 +80,8 @@ pub(super) fn delta(
     for write in writes {
         *reifiers.entry(&write.reifier).or_default() |= write.left;
         for quad in &write.quads {
-            let a_fact = matches!(&quad.subject, NamedOrBlankNode::NamedNode(n) if n == &write.reifier);
+            let a_fact =
+                matches!(&quad.subject, NamedOrBlankNode::NamedNode(n) if n == &write.reifier);
             if quad.graph_name == GraphName::DefaultGraph && !a_fact {
                 *asserted.entry(Triple::from(quad.clone())).or_default() |= write.left;
             }

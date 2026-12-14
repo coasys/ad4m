@@ -256,9 +256,18 @@ fn an_entry_goes_only_when_no_support_remains() {
     // A member that leaves the class leaves every scope of it.
     store.add_link(&edge_a).unwrap();
     assert_eq!(count(&store, &scope), 1);
-    store
+    let deltas = store
         .apply_diff(&[flag_link(&alice, "si://m/1", T0)], &[], &|_| true)
-        .unwrap();
+        .unwrap()
+        .deltas;
+    assert_eq!(
+        deltas
+            .iter()
+            .filter(|d| d.change == ScopeChange::Removed)
+            .count(),
+        3,
+        "the class scope, the channel, and the link scope of the flag"
+    );
     assert_eq!(count(&store, &scope), 0);
     assert_eq!(count(&store, &class_scope()), 0);
     assert_consistent(&store);
@@ -272,10 +281,18 @@ fn applying_a_diff_twice_changes_nothing_the_second_time() {
         flag_link(&s, "si://m/1", T0),
         channel_link(&s, CHANNEL, "si://m/1", T0 + 1),
     ];
-    store.apply_diff(&[], &links, &|_| true).unwrap();
+    let first = store.apply_diff(&[], &links, &|_| true).unwrap();
+    assert_eq!(first.counts, (2, 0));
+    assert_eq!(
+        first.deltas.len(),
+        4,
+        "the class scope, the channel, and the link scope of each link"
+    );
     let before = index_view(&store);
     assert_eq!(count(&store, &under(CHANNEL)), 1);
-    store.apply_diff(&[], &links, &|_| true).unwrap();
+    let replay = store.apply_diff(&[], &links, &|_| true).unwrap();
+    assert_eq!(replay.counts, (0, 0));
+    assert!(replay.deltas.is_empty());
     assert_eq!(index_view(&store), before);
 }
 

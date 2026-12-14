@@ -181,7 +181,9 @@ fn a_local_link_belongs_to_the_agent_that_stores_it() {
     alices
         .apply_diff(&[], std::slice::from_ref(&signed), &|_| false)
         .unwrap();
-    alices.apply_diff(&[signed], &[replacement], &|_| false).unwrap();
+    alices
+        .apply_diff(&[signed], &[replacement], &|_| false)
+        .unwrap();
     assert_eq!(targets(&alices), ["replacement"]);
     assert_eq!(store.private_agents(), vec![alice.did]);
 }
@@ -260,7 +262,7 @@ fn an_import_without_an_owner_refuses_a_local_link() {
 /// A Local link its owner's store already holds is refused, as a Shared link the shared store
 /// holds is; another agent can store the same statement.
 #[test]
-fn an_import_refuses_a_local_link_its_owner_already_holds() {
+fn an_import_skips_a_local_link_its_owner_already_holds() {
     let store = SparqlStore::new(None).unwrap();
     let (alice, bob) = (TestSigner::generate(), TestSigner::generate());
     let alices = store.view_for(&alice.did);
@@ -269,12 +271,12 @@ fn an_import_refuses_a_local_link_its_owner_already_holds() {
         .import_links_file(file.path(), &ImportSigners::default())
         .unwrap();
 
-    let refusal = alices
-        .import_links_file(file.path(), &ImportSigners::default())
-        .unwrap_err();
-    assert!(
-        refusal.to_string().contains("the store already holds"),
-        "{refusal}"
+    assert_eq!(
+        alices
+            .import_links_file(file.path(), &ImportSigners::default())
+            .unwrap()
+            .skipped,
+        1
     );
     let stats = store
         .view_for(&bob.did)

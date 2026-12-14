@@ -130,7 +130,7 @@ agents never see it, and it is not recoverable from the network:
   {
     "path": "flow://current_state",
     "name": "currentState",
-    "datatype": "http://www.w3.org/2001/XMLSchema#string",
+    "datatype": "xsd:string",
     "max_count": 1,
     "writable": true,
     "local": true
@@ -162,7 +162,7 @@ add_model(perspective_id, class_name="User", shacl_json='{
   "properties": [
     {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type",
      "has_value":"ns://User","min_count":1,"max_count":1},
-    {"path":"ns://user_name","name":"name","datatype":"http://www.w3.org/2001/XMLSchema#string",
+    {"path":"ns://user_name","name":"name","datatype":"xsd:string",
      "min_count":1,"max_count":1,"identity":true,
      "interpretation_hint":"The name this person is known by."}
   ]
@@ -176,12 +176,12 @@ add_model(perspective_id, class_name="Post", shacl_json='{
   "properties": [
     {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type",
      "has_value":"ns://Post","min_count":1,"max_count":1},
-    {"path":"ns://post_title","name":"title","datatype":"http://www.w3.org/2001/XMLSchema#string",
+    {"path":"ns://post_title","name":"title","datatype":"xsd:string",
      "min_count":1,"max_count":1,"identity":true},
-    {"path":"ns://post_body","name":"body","datatype":"http://www.w3.org/2001/XMLSchema#string","max_count":1},
+    {"path":"ns://post_body","name":"body","datatype":"xsd:string","max_count":1},
     {"path":"ns://post_author","name":"writer","node_kind":"IRI",
      "relation_kind":"hasOne","target_class_name":"User","max_count":1},
-    {"path":"ns://post_tag","name":"tags","datatype":"http://www.w3.org/2001/XMLSchema#string","collection":true}
+    {"path":"ns://post_tag","name":"tags","datatype":"xsd:string","collection":true}
   ]
 }')
 ```

@@ -8,7 +8,7 @@
  */
 import { SHACLShape } from "../shacl/SHACLShape";
 import type { SHACLPropertyShape, ConformanceCondition, AD4MAction } from "../shacl/SHACLShape";
-import type { PropertyMetadataEntry, RelationMetadataEntry, Ad4mModelLike, CallActionOptions } from "./decorators";
+import type { PropertyMetadataEntry, RelationMetadataEntry, Ad4mModelLike, InteractionCommandOptions } from "./decorators";
 
 /** Signature for the conformance-filter builder injected by the caller. */
 export type ConformanceFilterFn = (
@@ -27,20 +27,20 @@ export interface ModelShapeSpec {
     /** `sh:targetClass` override — see `ModelConfig.targetClass`. */
     targetClass?: string;
     /** Language-call constructor actions — see `ModelConfig.constructorActions`. */
-    constructorActions?: CallActionOptions | CallActionOptions[];
+    constructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
     /** Language-call destructor actions — see `ModelConfig.destructorActions`. */
-    destructorActions?: CallActionOptions | CallActionOptions[];
+    destructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 }
 
 /**
- * One `call` action from a decorator spec: the wire form the executor's
- * call-action engine reads — `{ action: "call", source, predicate:
+ * One `interact` command from a decorator spec: the wire form the executor's
+ * interaction-command engine reads — `{ action: "interact", source, predicate:
  * interaction, target }`, `target` the params object JSON-stringified.
  * `defaultSource` applies when the spec names none; a falsy default with
  * no `source` (a constructor call) is an authoring error.
  */
-function toCallActions(
-    spec: CallActionOptions | CallActionOptions[],
+function toInteractionCommands(
+    spec: InteractionCommandOptions | InteractionCommandOptions[],
     defaultSource: string,
     where: string,
 ): AD4MAction[] {
@@ -48,12 +48,12 @@ function toCallActions(
         const source = s.source ?? defaultSource;
         if (!source) {
             throw new Error(
-                `call action of ${where} needs a 'source' expression URL ` +
+                `interaction command of ${where} needs a 'source' expression URL ` +
                 `("this" means nothing here — e.g. "{language}://class/${where.split('.')[0]}")`
             );
         }
         return {
-            action: "call",
+            action: "interact",
             source,
             predicate: s.interaction,
             target: JSON.stringify(s.params ?? {}),
@@ -166,17 +166,17 @@ export function buildSHACL(
         }
     }
 
-    // ── Language calls ──────────────────────────────────────────────────
+    // ── Language interactions ───────────────────────────────────────────
     // A shape holds no link write programs: the executor derives them. What
     // it can declare is a create or remove the class's language makes itself.
     if (modelSpec?.constructorActions) {
         shape.setConstructorActions(
-            toCallActions(modelSpec.constructorActions, "", `${subjectName}.constructor`),
+            toInteractionCommands(modelSpec.constructorActions, "", `${subjectName}.constructor`),
         );
     }
     if (modelSpec?.destructorActions) {
         shape.setDestructorActions(
-            toCallActions(modelSpec.destructorActions, "this", `${subjectName}.destructor`),
+            toInteractionCommands(modelSpec.destructorActions, "this", `${subjectName}.destructor`),
         );
     }
 
@@ -320,7 +320,7 @@ export function buildSHACL(
 
         // Declared language-call setter — the mount form of a write.
         if (propMeta.setter) {
-            propShape.setter = toCallActions(propMeta.setter, "this", `${subjectName}.${propName}`);
+            propShape.setter = toInteractionCommands(propMeta.setter, "this", `${subjectName}.${propName}`);
         }
 
         // The value a new instance gets when the create names none. A flag's
@@ -409,13 +409,13 @@ export function buildSHACL(
         }
 
         // A relation is written through its link predicate, or by a declared
-        // call. A getter-only one has no predicate to write, and a `readOnly`
+        // interaction. A getter-only one has no predicate to write, and a `readOnly`
         // one keeps its predicate as the shape's path but offers no write.
         if (relMeta.adder) {
-            relShape.adder = toCallActions(relMeta.adder, "this", `${subjectName}.${relName}`);
+            relShape.adder = toInteractionCommands(relMeta.adder, "this", `${subjectName}.${relName}`);
         }
         if (relMeta.remover) {
-            relShape.remover = toCallActions(relMeta.remover, "this", `${subjectName}.${relName}`);
+            relShape.remover = toInteractionCommands(relMeta.remover, "this", `${subjectName}.${relName}`);
         }
         if ((relMeta.readOnly || !relMeta.predicate) && !mount) {
             relShape.writable = false;

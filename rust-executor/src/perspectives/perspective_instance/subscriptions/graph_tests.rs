@@ -419,7 +419,13 @@ async fn a_query_for_what_names_an_agent_wakes_on_its_links() {
     let held = whole(&p, "names-me", &query).await;
     let mut rx = get_global_pubsub().await.subscribe_events();
 
-    add(&mut p, &ctx, LinkStatus::Shared, link("test://a", "test://p", "test://x")).await;
+    add(
+        &mut p,
+        &ctx,
+        LinkStatus::Shared,
+        link("test://a", "test://p", "test://x"),
+    )
+    .await;
     let update = pass(&mut rx, &p, "names-me").await;
     let held = applied(&held, &update);
     assert_eq!(array(&held).len(), 1, "{held}");

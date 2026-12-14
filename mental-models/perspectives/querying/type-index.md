@@ -33,3 +33,12 @@ A class with no flag value and no required property has no rule. A model query f
 - [model_query/compile/links.rs](../../../rust-executor/src/perspectives/model_query/compile/links.rs): `member`, the membership pattern of each kind of class ([read_shape.rs](../../../rust-executor/src/perspectives/model_query/read_shape.rs): `Membership`).
 
 </details>
+
+## Bulk import readiness
+
+The streaming loader bypasses per-link maintenance. Before a nonempty load commits,
+the store marks derived data dirty. Readers use structural membership instead of
+trusting stale types or current values. The perspective refreshes its shapes after
+the load and rebuilds both graphs even when the rules are unchanged. Only a
+successful publication for the latest generation restores readiness. If refresh
+fails, readers keep using the fallback and the next refresh retries the rebuild.

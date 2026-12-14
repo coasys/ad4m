@@ -848,6 +848,7 @@ async fn an_imported_extra_own_link_is_removed_not_read_as_unchanged() {
     crate::perspectives::register_perspective(handle.uuid.clone(), perspective.clone());
     let extra = "literal://string:extra";
     let imported = crate::perspectives::SerializedPerspective {
+        private_links: Default::default(),
         handle,
         links: vec![peer_copy(&Link {
             source: "ns://NoteShape".into(),

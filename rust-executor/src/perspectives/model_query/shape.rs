@@ -307,10 +307,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         };
         let writable = parse_bool_literal_target(first["writable"].as_str()) != Some(false)
             && !is_flag
-            && direction.as_deref() != Some("reverse")
-            && !["setter", "adder", "remover"]
-                .iter()
-                .any(|field| first[*field].as_str().is_some_and(declares_call));
+            && direction.as_deref() != Some("reverse");
 
         let _ = filter_enabled;
 
@@ -605,13 +602,6 @@ pub(super) fn property_rows(store: &SparqlStore, shape_uri: &str) -> Result<Vec<
         }
     }
     Ok(rows)
-}
-
-/// Whether a stored action list (`literal:string:` JSON) declares a `call`: a write a
-/// language makes, which the executor derives no link write for.
-pub(crate) fn declares_call(target: &str) -> bool {
-    serde_json::from_str::<Vec<Value>>(&decode_literal_string_target(target))
-        .is_ok_and(|actions| actions.iter().any(|a| a["action"] == "call"))
 }
 
 /// Decode `literal:5^^xsd:integer` or `literal:number:5` into a `u32`.

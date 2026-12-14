@@ -135,6 +135,8 @@ pub(crate) fn get_app_data_path() -> Option<String> {
 pub struct SerializedPerspective {
     #[serde(flatten)]
     pub handle: PerspectiveHandle,
+    #[serde(default)]
+    pub private_links: std::collections::BTreeMap<String, Vec<LinkExpression>>,
     pub links: Vec<LinkExpression>,
 }
 
@@ -254,45 +256,11 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // reintroduce a migration keyed on SHACL property shapes, never a
             // blanket rewrite.
 
-            // Rebuild SPARQL index from existing links
-            // Skip SPARQL rebuild if persistent store already has data
-            if p.sparql_store.has_data() {
-                log::info!(
-                    "✅ SPARQL store for perspective {} already has data, skipping rebuild",
-                    handle_clone.uuid
-                );
-                // The type rules are not stored: without them a write classifies
-                // nothing. A store built from these rules only takes them; else the
-                // index is built here, after the sweep and the migrations, from what
-                // they leave (a rebuild below installs them itself).
-                p.refresh_type_index();
-            } else {
-                match p.get_links(&LinkQuery::default()).await {
-                    Ok(links) => {
-                        if !links.is_empty() {
-                            log::info!(
-                                "🔄 SPARQL REBUILD: Syncing {} links for perspective {}",
-                                links.len(),
-                                handle_clone.uuid
-                            );
-                            if let Err(e) = p.sync_existing_links_to_sparql(&links) {
-                                log::error!(
-                                    "Failed to sync links to SPARQL for perspective {}: {}",
-                                    handle_clone.uuid,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Failed to get links for SPARQL sync in perspective {}: {}",
-                            handle_clone.uuid,
-                            e
-                        );
-                    }
-                }
-            }
+            // The type rules are not stored: without them a write classifies
+            // nothing. A store built from these rules only takes them; else the
+            // index is built here, after the sweep and the migrations, from what
+            // they leave.
+            p.refresh_type_index();
 
             // Atomically check-and-insert to prevent race condition
             // (In case multiple initializations were spawned before any completed)
@@ -832,51 +800,46 @@ pub async fn export_perspective(uuid: &str) -> Result<SerializedPerspective, Str
         get_perspective(uuid).ok_or_else(|| format!("Perspective not found: {}", uuid))?;
     let handle = perspective.persisted.snapshot();
 
-    // The export is the operator's: the shared links and every agent's `Local` ones, each with
-    // its status. The file does not name who stored a `Local` link, so an import files it as a
-    // write for no caller (`SparqlStore::local_owner`). A link that is not admitted yet (it
-    // waits for a re-check) goes too: the import judges it again.
-    let mut viewers: Vec<Option<String>> = vec![None];
-    viewers.extend(
-        perspective
-            .sparql_store
-            .private_agents()
-            .into_iter()
-            .map(Some),
-    );
-    let mut seen = std::collections::HashSet::new();
-    let mut links: Vec<crate::types::LinkExpression> = Vec::new();
-    for viewer in viewers {
-        let decorated_links = perspective
-            .viewed_as(viewer.as_deref())
+    // Read each physical partition independently, even for identical reifiers.
+    let read = |store: &sparql_store::SparqlStore| -> Result<Vec<LinkExpression>, String> {
+        Ok(store
             .with_unadmitted()
-            .get_links(&LinkQuery::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        for link in decorated_links {
-            let link: crate::types::LinkExpression = link.into();
-            let key = (
-                link.author.clone(),
-                link.timestamp.clone(),
-                link.data.source.clone(),
-                link.data.predicate.clone(),
-                link.data.target.clone(),
-            );
-            if seen.insert(key) {
-                links.push(link);
-            }
-        }
+            .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    };
+    let links = read(&perspective.sparql_store.shared_only())?;
+    let mut private_links = std::collections::BTreeMap::new();
+    for did in perspective.sparql_store.private_agents() {
+        let private = perspective
+            .sparql_store
+            .view_private_of(&did)
+            .ok_or("Private store unavailable for export")?;
+        private_links.insert(did, read(&private)?);
     }
-
     Ok(SerializedPerspective {
         handle: handle.clone(),
         links,
+        private_links,
     })
 }
 
 pub async fn import_perspective(
     instance: SerializedPerspective,
 ) -> Result<PerspectiveHandle, String> {
+    if instance
+        .links
+        .iter()
+        .any(|l| l.status != Some(LinkStatus::Shared))
+        || instance.private_links.iter().any(|(did, links)| {
+            !crate::identity::is_local_agent(did)
+                || links.iter().any(|l| l.status != Some(LinkStatus::Local))
+        })
+    {
+        return Err("Local links require an explicit owner partition and matching status".into());
+    }
     // First check if perspective exists
     let existing = get_perspective(&instance.handle.uuid);
 
@@ -891,39 +854,30 @@ pub async fn import_perspective(
     let perspective = get_perspective(&instance.handle.uuid)
         .ok_or_else(|| "Perspective not found after creation".to_string())?;
 
-    // `instance.links` is already `LinkExpression`. Decorating just to persist
-    // would convert back at the store boundary. Missing status defaults to
-    // Local, matching the previous decorate path (not Shared).
-    // A link in the store's own metadata vocabulary is skipped, as
-    // `SparqlStore::reload` and `import_links_file` skip it: no store keeps
-    // one, and the write path refuses it, which would fail the whole import.
-    let additions: Vec<crate::types::LinkExpression> = instance
-        .links
-        .into_iter()
-        .filter(|link| {
-            !sparql_store::is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
-        })
-        .map(|mut link| {
-            if link.status.is_none() {
-                link.status = Some(LinkStatus::Local);
-            }
-            link
-        })
-        .collect();
-
     // The proofs arrive with the file: the links are judged as a peer's are,
     // not as this executor's own write.
-    perspective
-        .persist_link_diff(
-            &crate::types::PerspectiveDiff {
-                additions,
-                removals: vec![],
-            },
-            &|_| false,
-        )
-        .await
-        .map_err(|e| format!("Failed to persist link diff to SPARQL store: {}", e))?;
-
+    for (owner, mut additions) in std::iter::once((None, instance.links)).chain(
+        instance
+            .private_links
+            .into_iter()
+            .map(|(did, v)| (Some(did), v)),
+    ) {
+        additions
+            .retain(|l| !sparql_store::is_link_metadata(l.data.predicate.as_deref().unwrap_or("")));
+        if !additions.is_empty() {
+            perspective
+                .viewed_as(owner.as_deref())
+                .persist_link_diff(
+                    &crate::types::PerspectiveDiff {
+                        additions,
+                        removals: vec![],
+                    },
+                    &|_| false,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(instance.handle)
 }
 
@@ -1028,11 +982,16 @@ mod tests {
         add_perspective(handle.clone(), None)
             .await
             .expect("Failed to add perspective");
-        let mut perspective = get_perspective(&handle.uuid).unwrap();
-
+        let owner =
+            crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
+        let bob = crate::agent::signatures::TestSigner::generate();
+        Ad4mDb::with_global_instance(|db| db.add_user("bob-restore@test", &bob.did, "pw")).unwrap();
+        let mut perspective = get_perspective(&handle.uuid)
+            .unwrap()
+            .viewed_as(Some(&owner));
         // Add some test links to the perspective
         let test_link = LinkExpression {
-            author: "did:test:author".to_string(),
+            author: bob.did.clone(),
             timestamp: Utc::now().to_rfc3339(),
             data: Link {
                 source: "test://source".to_string(),
@@ -1063,10 +1022,18 @@ mod tests {
         println!("exported: {:?}", exported);
         // Verify exported data
         assert_eq!(exported.handle.uuid, handle.uuid);
-        assert_eq!(exported.links.len(), 1);
-        assert_eq!(exported.links[0].author, test_link.author);
-        assert_eq!(exported.links[0].data.source, test_link.data.source);
-
+        assert!(exported.links.is_empty());
+        assert_eq!(
+            exported.private_links.values().next().unwrap()[0].author,
+            test_link.author
+        );
+        assert!(import_perspective(SerializedPerspective {
+            handle: handle.clone(),
+            links: vec![test_link.clone()],
+            private_links: Default::default()
+        })
+        .await
+        .is_err());
         // Remove original perspective
         remove_perspective(&handle.uuid).await;
         assert!(get_perspective(&handle.uuid).is_none());
@@ -1083,10 +1050,13 @@ mod tests {
         let imported_perspective =
             get_perspective(&handle.uuid).expect("Failed to get imported perspective");
 
-        // The link is Local, and its author is no agent of this executor: the import files it
-        // under the main agent (under the author while there is none).
-        let owner = crate::agent::did_for_context(&crate::agent::AgentContext::main_agent())
-            .unwrap_or_else(|_| test_link.author.clone());
+        assert!(imported_perspective
+            .viewed_as(Some(&bob.did))
+            .with_unadmitted()
+            .get_links(&LinkQuery::default())
+            .await
+            .unwrap()
+            .is_empty());
         let imported_links = imported_perspective
             .viewed_as(Some(&owner))
             // The fixture's proof is not a real signature, so the store keeps the link
@@ -1128,7 +1098,12 @@ mod tests {
 
         import_perspective(SerializedPerspective {
             handle: handle.clone(),
-            links: vec![link("test://predicate"), link(metadata)],
+            links: vec![],
+            private_links: [(
+                crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap(),
+                vec![link("test://predicate"), link(metadata)],
+            )]
+            .into(),
         })
         .await
         .expect("the metadata link is skipped, not a failure");

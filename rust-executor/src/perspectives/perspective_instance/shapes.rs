@@ -131,6 +131,7 @@ impl PerspectiveInstance {
         let own_of = |node: ShapeNode, source: &str| -> Result<_, AnyError> {
             Ok(self
                 .sparql_store
+                .shared_only()
                 .get_links_by_source(&EvalStop::none(), source)?
                 .into_iter()
                 .filter(|l| {
@@ -212,6 +213,7 @@ impl PerspectiveInstance {
         };
         let classes: BTreeSet<String> = self
             .sparql_store
+            .shared_only()
             .query_links(
                 &EvalStop::none(),
                 None,

@@ -47,7 +47,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
   and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
   instead, which writes link by link and publishes only the links it wrote.
-- `SparqlStore::reload` (the boot rebuild, `sync_existing_links_to_sparql`) clears and rewrites
+- `SparqlStore::reload` clears and rewrites
   the links, with the type index and the scope index, in one transaction under the writer lock
   (the receipts stay): a read in one SPARQL
   query or one store call never sees the store empty or half written, and a failed reload leaves
@@ -68,13 +68,24 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   only (what it built from them is stored; see "Built-from fingerprint" below). A start-up that keeps the stored data calls it itself (`initialize_from_db`), after the
   sweep and the migrations and before the perspective is registered.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
-- A shape holds no write program: the executor derives the links from its declarations
+- A shape holds no link-write program: the executor derives the links from its declarations
   (`perspective_instance/derived_writes.rs`). A create writes each flag (`sh:hasValue` with
   `sh:minCount` 1) and each default (`sh:defaultValue`; left out when the caller gives that
   writable property a value), a set replaces a property's link or a collection's members, and a
   delete removes the links on every declared predicate that is not a reverse relation. The only
-  action a shape may hold is `call` (a mounted Language's write); registration refuses any
-  other (`refuse_write_programs`).
+  action a shape may hold is `interact` (alias `call`: a language interaction); registration
+  refuses any other (`refuse_write_programs`).
+- An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
+  `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
+  array of `interact` `Command`s (read by `parse_actions_from_literal`): `action`, `source`,
+  `predicate`, `target`, optional `local`. A declared list takes the place of the derived write:
+  no link is derived for that operation. `execute_commands` puts the instance address in
+  place of `this` and each parameter's value in place of its name (`value`).
+  They run through `interaction_commands.rs` as the writer; a write that can
+  invoke one needs the caller's `expression:update` capability, required at the API boundary
+  (`perspective.mutate`, the MCP write tools) when `write_runs_interactions` says the write
+  reaches an `interact` command — executor-internal writes are never refused. Constructor
+  interactions return the new instance URL. Caller-owned batches refuse them.
 - `register_shapes` compares the own links a shape gives with the own links stored, as
   triples. Equal sets write nothing (`unchanged`); otherwise one Shared diff adds what is
   missing and removes every copy of each stale own link. Copies of an expected triple stay
@@ -264,7 +275,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `auto_processor/delta_read.rs`: the scope query with one triple pattern at a time restricted
   by `VALUES` to the added terms) and merges it where a fresh read puts each turn (`ORDER BY
   ?timestamp` transcripts are kept sorted by timestamp, then turn id; any other `ORDER BY` is read
-  whole: `delta_read::transcript_order`); a removal, a reload, a log that no longer reaches
+  whole: `delta_read::transcript_order`); a removal, a log that no longer reaches
   back (1024 links or 1024 writes; an `Other` write drops everything before it), or a scope query that is not monotone (`OPTIONAL`, `MINUS`, `EXISTS`,
   `LIMIT`, aggregates, paths) reads it whole. A new store write path must call
   `note_write(WriteDelta)`, `Added` only when it removed nothing and every reifier is new, or the

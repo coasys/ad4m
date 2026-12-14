@@ -206,11 +206,13 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "perspective.get"
         | "perspective.shapes"
         | "perspective.interpretationOverlays"
+        | "perspective.languageLog"
         | "perspective.queryLinks"
         | "perspective.snapshot"
         | "perspective.flowStates"
         | "perspective.flowActions"
         | "perspective.getShacl"
+        | "perspective.status"
         | "perspective.subjectClassesOf" => json!({ "uuid": uuid }),
         "perspective.flowFired" => json!({ "uuid": uuid, "instances": ["test://leak"] }),
         "perspective.getSubjectData" => {

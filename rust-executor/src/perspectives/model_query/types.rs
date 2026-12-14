@@ -1109,6 +1109,11 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
+    /// Store-backed resolvers check that this shape has a usable membership rule.
+    fn has_type_rule(&self, _class: &str) -> bool {
+        true
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

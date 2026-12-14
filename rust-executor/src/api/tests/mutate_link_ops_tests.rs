@@ -7,8 +7,8 @@ use super::protocol_tests::{admin_ctx, call, registered_perspective};
 use crate::agent::signatures::TestSigner;
 use crate::agent::AgentService;
 use crate::billing::test_seam;
-use crate::pubsub::get_global_pubsub;
 use crate::perspectives::instances::{self, MutateOp};
+use crate::pubsub::get_global_pubsub;
 use crate::types::Link;
 
 fn link(source: &str, target: &str) -> Value {
@@ -286,9 +286,7 @@ async fn a_link_is_replaced_once() {
     )
     .await;
     let old = added["links"][0].clone();
-    let update = |target: &str| {
-        json!({ "op": "updateLink", "oldLink": old, "newLink": link("test://s", target) })
-    };
+    let update = |target: &str| json!({ "op": "updateLink", "oldLink": old, "newLink": link("test://s", target) });
     call(
         "perspective.mutate",
         json!({ "uuid": p.0, "ops": [update("test://b"), update("test://c")] }),

@@ -1,7 +1,7 @@
 //! A shape holds no write programs: the executor derives every write from what the shape
 //! declares about each property.
 
-use super::write::{
+use super::{
     add_to_collection, create, remove, remove_from_collection, update, InstanceAddToCollection,
     InstanceCreate, InstanceRemove, InstanceRemoveFromCollection, InstanceUpdate,
 };

@@ -29,7 +29,9 @@ pub struct SHACLShape {
     /// The shape's own URI (`SHACLShape.nodeShapeUri` in the SDK). Defaults
     /// to `{namespace}{ClassName}Shape`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub node_shape_uri: Option<String>,
+    #[serde(deserialize_with = "prefixes::deserialize_term")]
     pub target_class: String,
     pub properties: Vec<PropertyShape>,
     /// Natural-language hint describing what this class represents, used to steer
@@ -90,6 +92,7 @@ pub struct ConformanceCondition {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS)]
 #[ts(export, rename = "PropertyShapeJson", optional_fields)]
 pub struct PropertyShape {
+    #[serde(deserialize_with = "prefixes::deserialize_term")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -112,6 +115,7 @@ pub struct PropertyShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordering: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub datatype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_count: Option<u32>,
@@ -128,6 +132,7 @@ pub struct PropertyShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolve_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub node_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<bool>,
@@ -154,6 +159,7 @@ pub struct PropertyShape {
     /// Target SHACL node shape URI (sh:class). When present, linked nodes
     /// must conform to this shape, enabling typed construction.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub class: Option<String>,
     /// Kind of relation this property describes. One of "hasMany", "hasOne",
     /// "belongsToOne", "belongsToMany".  Drives direction (forward/reverse)
@@ -183,6 +189,7 @@ pub struct PropertyShape {
     /// the property is interpreted as a `@Flag` — its presence + value mark
     /// the instance as belonging to the class.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub has_value: Option<String>,
     /// `sh:defaultValue`: the link target a new instance gets for this property when the
     /// create names none.
@@ -1620,6 +1627,12 @@ fn refuse_abstract_misuse(shape: &SHACLShape, class_name: &str) -> Result<(), Er
 /// A shape holds no write programs: the executor derives every link write from what the shape
 /// declares about each property. The one action a shape may declare is `call`, a write its
 /// language makes itself.
+/// Whether a stored action name is a language interaction: `interact`, or `call`, the name
+/// older shapes carry.
+pub(crate) fn is_interaction_action(action: &str) -> bool {
+    matches!(action, "interact" | "call")
+}
+
 fn refuse_write_programs(shape: &SHACLShape, class_name: &str) -> Result<(), Error> {
     let mut actions = shape
         .constructor_actions
@@ -1631,7 +1644,7 @@ fn refuse_write_programs(shape: &SHACLShape, class_name: &str) -> Result<(), Err
                 .iter()
                 .flat_map(|p| p.setter.iter().chain(&p.adder).chain(&p.remover)),
         );
-    match actions.find(|a| a.action != "call") {
+    match actions.find(|a| !is_interaction_action(&a.action)) {
         Some(program) => Err(anyhow::anyhow!(
             "Class '{class_name}' declares a `{}` action. The executor derives every link write \
              from the shape: declare `default_value`, `has_value`, `writable`, `collection` and \
@@ -2394,7 +2407,7 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
     // A stored link write program writes nothing, so a read shape holds `call` actions only.
     let calls = |source: &str, predicate: &str| -> Vec<AD4MAction> {
         let mut actions: Vec<AD4MAction> = json(text(source, predicate)).unwrap_or_default();
-        actions.retain(|a| a.action == "call");
+        actions.retain(|a| is_interaction_action(&a.action));
         actions
     };
 
