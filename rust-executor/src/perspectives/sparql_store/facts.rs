@@ -51,7 +51,7 @@ pub(crate) fn timestamp_literal(timestamp: &str) -> Literal {
 /// An instant as links write a time: UTC, `Z`, milliseconds (more digits when the instant has
 /// them).
 fn utc_text(time: DateTime<FixedOffset>) -> String {
-    let precision = if time.nanosecond() % 1_000_000 == 0 {
+    let precision = if time.nanosecond().is_multiple_of(1_000_000) {
         SecondsFormat::Millis
     } else {
         SecondsFormat::AutoSi
