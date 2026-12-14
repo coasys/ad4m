@@ -65,6 +65,11 @@ function mintSubscriptionId(): string {
 }
 
 export class PerspectiveClient {
+    // Subscriptions retain their original admission mode. Rotate only the local mirror key.
+    #admissionEpoch = new Map<string, number>()
+    #liveKey(uuid: string, query: LiveQueryText) {
+        return { ...subscribeWire(query), admissionEpoch: this.#admissionEpoch.get(uuid) ?? 0 }
+    }
     #apiClient: ApiClient
     #expressionClient?: ExpressionClient
     #neighbourhoodClient?: NeighbourhoodClient
@@ -179,7 +184,11 @@ export class PerspectiveClient {
     }
 
     async setIncludeUnverifiedByDefault(uuid: string, enabled: boolean): Promise<boolean> {
-        return this.#apiClient.call('perspective.setIncludeUnverifiedByDefault', { uuid, enabled });
+        try {
+            return await this.#apiClient.call('perspective.setIncludeUnverifiedByDefault', { uuid, enabled });
+        } finally {
+            this.#admissionEpoch.set(uuid, (this.#admissionEpoch.get(uuid) ?? 0) + 1)
+        }
     }
 
     async querySparql<T = any>(uuid: string, query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
@@ -220,7 +229,7 @@ export class PerspectiveClient {
         return this.#apiClient.mirror.live<T>({
             perspective: uuid,
             method: 'perspective.subscribe',
-            params: subscribeWire(query),
+            params: this.#liveKey(uuid, query),
             keepAliveMs: options.keepAliveMs,
             open: () => new LiveSubscription(
                 this, uuid,
@@ -239,7 +248,7 @@ export class PerspectiveClient {
      */
     #liveAnswer(uuid: string, query: LiveQueryText): { result: any } | undefined {
         return this.#apiClient.mirror.liveResult({
-            perspective: uuid, method: 'perspective.subscribe', params: subscribeWire(query),
+            perspective: uuid, method: 'perspective.subscribe', params: this.#liveKey(uuid, query),
         })
     }
 
