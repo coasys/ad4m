@@ -1555,6 +1555,19 @@ mod tests {
     }
 
     #[test]
+    fn recovery_path_is_visible_in_the_status_bar() {
+        let mut model = Model::new("http://127.0.0.1:1".into());
+        let path = "/home/data/.config/ad4m/unyt-recovery/recovered-provision-1797266700-0.json";
+        apply_action_result(
+            &mut model,
+            ActionResult::Failed(format!(
+                "Saved provision: {path}. Run join --provision-file"
+            )),
+        );
+        assert!(rendered(&model, 100, 32).contains(path));
+    }
+
+    #[test]
     fn progress_updates_status_without_freeing_write_slot() {
         let mut model = Model::new("http://127.0.0.1:1".to_string());
         model.busy = Some("joining");

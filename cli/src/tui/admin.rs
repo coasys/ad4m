@@ -449,7 +449,7 @@ fn recover_unsaved_provision(export_dir: &std::path::Path, error: anyhow::Error)
     match error.downcast::<unyt::ProvisionNotSaved>() {
         Ok(lost) => match unyt::export_recovered_provision(export_dir, &lost.provision) {
             Ok(file) => anyhow!(
-                "{lost}. The provision was saved privately at {}: run `ad4m unyt join --provision-file {}` instead of requesting another proof",
+                "Saved provision: {}. Run `ad4m unyt join --provision-file {}` instead of requesting another proof. Cache error: {lost}",
                 file.display(),
                 file.display()
             ),
