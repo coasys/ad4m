@@ -101,13 +101,81 @@ async fn get_hosting_wallet_history(
     Ok(history)
 }
 
-async fn request_payment(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    request_payment_with(params, ctx, |amount, wallet, note| async move {
+        crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
+            .await
+            .map_err(|e| {
+                let error = e.to_string();
+                let message = if error.contains("membrane proof") || error.contains("not installed") {
+                    "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.".to_string()
+                } else if error.contains("No Global Definition found") {
+                    "The host is still syncing the Unyt currency network. Please try again in a few minutes.".to_string()
+                } else {
+                    format!("Failed to create HoloFuel payment proposal: {error}")
+                };
+                WsRpcError::internal(message)
+            })
+    })
+    .await
+}
+
+// Keep the external proposal call replaceable in tests; validation and durable tracking are
+// the same path as the real handler, not a second implementation of the payment flow.
+async fn request_payment_with<F, Fut>(
+    params: Value,
+    ctx: Arc<RequestContext>,
+    create_proposal: F,
+) -> Result<Value, WsRpcError>
+where
+    F: FnOnce(String, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, WsRpcError>>,
+{
     let body: RequestPaymentRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
+    let db = crate::db_backend::db_backend();
+    if db
+        .get_free_hosting_enabled()
+        .map_err(|e| WsRpcError::internal(e.to_string()))?
+    {
+        return Err(WsRpcError::bad_request(
+            "Payments are disabled — this host is configured for free access.",
+        ));
+    }
+    let did = ctx.user_did().ok_or_else(|| {
+        WsRpcError::forbidden("Payment requests require multi-user authentication")
+    })?;
+    let email = crate::agent::AgentService::email_for_did(did)
+        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let amount = body.amount_hot.trim();
+    let parsed = amount
+        .parse::<f64>()
+        .map_err(|_| WsRpcError::bad_request("amountHOT must be a finite positive number"))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(WsRpcError::bad_request(
+            "amountHOT must be a finite positive number",
+        ));
+    }
+    let wallet = db
+        .get_user_hot_wallet(&email)
+        .map_err(|e| WsRpcError::internal(e.to_string()))?
+        .map(|address| address.trim().to_string())
+        .filter(|address| !address.is_empty())
+        .ok_or_else(|| {
+            WsRpcError::bad_request("Set your HoloFuel wallet address before requesting a payment.")
+        })?;
+    let note = format!("AD4M hosting top-up: {amount} HF for {email}");
+    let hash = create_proposal(amount.to_string(), wallet, note).await?;
+    // Current settlement resolves the account by DID, not by the email used in the
+    // original GraphQL implementation. Never report success for an untracked proposal.
+    db.create_payment_request(did, amount, &hash).map_err(|e| {
+        WsRpcError::internal(format!(
+            "Payment proposal created but failed to persist: {e}"
+        ))
+    })?;
     Ok(serde_json::to_value(HostingRequestPaymentResult {
         success: true,
-        amount_hot: body.amount_hot,
+        amount_hot: amount.to_string(),
     })?)
 }
 
@@ -141,7 +209,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, Value>("hosting.walletHistory", get_hosting_wallet_history)
         .read()
         .guard(Guard::Executor(RUNTIME_HOSTING_READ_CAPABILITY.clone()));
-    // Echoes the amount: nothing is paid yet.
+    // Requests a proposal in the caller's wallet; credit follows settlement, not creation.
     map.method::<RequestPaymentRequest, HostingRequestPaymentResult>(
         "hosting.requestPayment",
         request_payment,
@@ -209,6 +277,166 @@ mod tests {
     use super::*;
     use crate::db::Ad4mDb;
     use serde_json::json;
+
+    fn payment_context() -> Arc<RequestContext> {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        db.set_free_hosting_enabled(false).unwrap();
+        if db
+            .get_username_by_did("did:key:hosting-payment-test")
+            .unwrap()
+            .is_none()
+        {
+            db.add_user(
+                "hosting-payment@test",
+                "did:key:hosting-payment-test",
+                "hash",
+            )
+            .unwrap();
+        }
+        db.set_user_hot_wallet("hosting-payment@test", " payer-wallet ")
+            .unwrap();
+        Arc::new(RequestContext::user_for_test(
+            "did:key:hosting-payment-test",
+            vec![AGENT_UPDATE_CAPABILITY.clone()],
+        ))
+    }
+
+    async fn proposal_must_not_run(_: String, _: String, _: String) -> Result<String, WsRpcError> {
+        panic!("validation must precede the zome call")
+    }
+
+    #[tokio::test]
+    async fn payment_validation_refuses_free_host_missing_identity_invalid_amount_and_wallet() {
+        let ctx = payment_context();
+        let db = crate::db_backend::db_backend();
+        db.set_free_hosting_enabled(true).unwrap();
+        let err =
+            request_payment_with(json!({"amountHOT":"1"}), ctx.clone(), proposal_must_not_run)
+                .await
+                .unwrap_err();
+        assert!(err.message.contains("free access"));
+        db.set_free_hosting_enabled(false).unwrap();
+        let err = request_payment_with(
+            json!({"amountHOT":"1"}),
+            Arc::new(RequestContext::operator_for_test()),
+            proposal_must_not_run,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 403);
+        for amount in ["", "oops", "0", "-1", "NaN", "inf", "-inf", "1e999"] {
+            let err = request_payment_with(
+                json!({"amountHOT":amount}),
+                ctx.clone(),
+                proposal_must_not_run,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.message.contains("finite positive"), "{}", err.message);
+        }
+        db.set_user_hot_wallet("hosting-payment@test", " ").unwrap();
+        let err = request_payment_with(json!({"amountHOT":"1"}), ctx, proposal_must_not_run)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("wallet address"));
+    }
+
+    #[tokio::test]
+    async fn payment_proposal_is_tracked_by_did_and_settles_exactly_once() {
+        let ctx = payment_context();
+        let result = request_payment_with(
+            json!({"amountHOT":" 12.5 "}),
+            ctx,
+            |amount, wallet, note| async move {
+                assert_eq!(amount, "12.5");
+                assert_eq!(wallet, "payer-wallet");
+                assert!(note.contains("hosting-payment@test"));
+                Ok("hosting-test-proposal".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"success":true,"amountHOT":"12.5"}));
+        let db = crate::db_backend::db_backend();
+        let request = db
+            .get_payment_request_by_hash("hosting-test-proposal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.agent_did, "did:key:hosting-payment-test");
+        assert_eq!(request.amount_hot, "12.5");
+        assert_eq!(request.status, "pending");
+        db.set_user_credits("hosting-payment@test", 0.0).unwrap();
+        db.record_unyt_settlement("test-net:hosting-test-proposal", "test-net", "{}")
+            .unwrap();
+        for _ in 0..2 {
+            db.settle_incoming_payment_for_did(
+                "test-net:hosting-test-proposal",
+                &request.agent_did,
+                12.5,
+                Some("hosting-test-proposal"),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.get_user_credits("hosting-payment@test").unwrap(), 12.5);
+        assert_eq!(
+            db.get_payment_request_by_hash("hosting-test-proposal")
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn payment_proposal_failure_is_not_reported_as_success() {
+        let err = request_payment_with(
+            json!({"amountHOT":"1"}),
+            payment_context(),
+            |_, _, _| async { Err(WsRpcError::internal("Unyt unavailable")) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("Unyt unavailable"));
+    }
+
+    #[tokio::test]
+    async fn payment_requires_agent_update_capability() {
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let err = map
+            .dispatch(
+                "hosting.requestPayment",
+                json!({"amountHOT":"1"}),
+                Arc::new(RequestContext::user_for_test(
+                    "did:key:hosting-payment-test",
+                    vec![],
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 403);
+    }
+
+    #[tokio::test]
+    async fn payment_without_a_conductor_returns_a_clear_error() {
+        let ctx = payment_context();
+        let running = crate::holochain_service::interface::take_holochain_service().await;
+        let err = request_payment(json!({"amountHOT":"1"}), ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("Holochain is not running")
+                || err.message.contains("has not joined"),
+            "{}",
+            err.message
+        );
+        if let Some(service) = running {
+            crate::holochain_service::interface::set_holochain_service(service).await;
+        }
+    }
 
     // A wallet read answers 503 at once when the Holochain conductor does not run, even
     // with a membrane proof stored: the request does not wait for the conductor.
