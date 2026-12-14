@@ -40,7 +40,7 @@ function setup() {
         call,
         calls: (type: string) => call.mock.calls.filter(c => c[0] === type).length,
         /** The id the first subscribe call minted: the one an update names. */
-        subscriptionId: () => call.mock.calls.find(c => c[0] === 'perspective.subscribe')![1].subscriptionId as string,
+        subscriptionId: (n = 0) => call.mock.calls.filter(c => c[0] === 'perspective.subscribe')[n][1].subscriptionId as string,
         push: (update: Partial<QueryUpdate> | QueryLagged) => listeners.forEach(cb => cb(update as any)),
         reconnect: () => reconnects.forEach(cb => cb()),
         socketListeners: () => listeners.size,
@@ -332,6 +332,27 @@ describe('live entries of the mirror', () => {
             await client.querySparql("p1", "SELECT * WHERE {}")
             expect(calls("perspective.modelQuery")).toBe(1)
             expect(calls("perspective.querySparql")).toBe(1)
+        })
+        it('an update computed before a default change answers no read after it', async () => {
+            for (const enabled of [true, false]) {
+                const { client, calls, push, subscriptionId } = setup()
+                const sparql = client.liveQuery('p1', { sparql: 'SELECT * WHERE {}' }, rows => rows)
+                await sparql.first
+                const models = client.liveQuery('p1', model, project)
+                await models.first
+                const [sparqlId, modelId] = [0, 1].map(i => subscriptionId(i))
+                await client.setIncludeUnverifiedByDefault('p1', enabled)
+                // A re-check that began under the old setting publishes after the change settled.
+                push({ subscriptionId: sparqlId, perspectiveUuid: 'p1', revision: 1, result: [{ s: 'old mode' }] } as any)
+                push({ subscriptionId: modelId, perspectiveUuid: 'p1', revision: 1, result: { instances: [{ id: 'old mode' }], totalCount: 1 } } as any)
+                await flush()
+                await expect(client.querySparql('p1', 'SELECT * WHERE {}')).resolves.toEqual([{ s: 'one-shot' }])
+                expect((await client.modelQuery('p1', model.className, model.queryJson)).instances).toEqual([{ id: 'one-shot' }])
+                expect(calls('perspective.querySparql')).toBe(1)
+                expect(calls('perspective.modelQuery')).toBe(1)
+                sparql.dispose()
+                models.dispose()
+            }
         })
         it('a one-shot after a default change settled does not join one sent before it', async () => {
             const { client, call, calls } = setup()
