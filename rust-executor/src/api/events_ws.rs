@@ -2006,13 +2006,12 @@ mod audience_matrix_tests {
         let mut writes = Vec::new();
         for (name, instance, subscriber) in &perspectives {
             instance
-                .send_delta_update(
+                .send_delta_update(crate::perspectives::perspective_instance::Update::for_test(
                     tag(name),
                     MATRIX_CONNECTION.into(),
                     subscriber.clone(),
-                    1,
                     Default::default(),
-                )
+                ))
                 .await;
             // A write holds the handle from here until every stream has its updates.
             writes.push(instance.persisted.hold_writer().await);

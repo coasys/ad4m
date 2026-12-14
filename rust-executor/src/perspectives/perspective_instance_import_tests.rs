@@ -1,7 +1,7 @@
 //! What `PerspectiveInstance::import_links_file` leaves behind after the
 //! store write: the import publishes no diff, so the instance flags every
 //! derived state a real write would have invalidated — the notification
-//! and subscription checks and the whole-predicate rescan. Prolog engines
+//! check and every live query. Prolog engines
 //! rebuild lazily (`mark_prolog_engine_dirty` / dropping the pools), which
 //! leaves nothing observable in the `Disabled` mode these tests run under.
 
@@ -87,12 +87,38 @@ async fn import_waits_for_persist_lock() {
     assert_eq!(stats.imported, 1);
 }
 
+/// A live query that reads the imported links, and none yet.
+async fn watch_imported(perspective: &PerspectiveInstance, source: &str) -> String {
+    let id = Uuid::new_v4().to_string();
+    perspective
+        .subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            format!("SELECT ?o WHERE {{ <{source}> <ad4m://p> ?o }}"),
+            id.clone(),
+            "c".into(),
+            None,
+        )
+        .await
+        .expect("subscribe");
+    id
+}
+
+/// Run what the import woke, and require `target` in the live query's result.
+async fn assert_live_query_sees(perspective: &PerspectiveInstance, id: &str, target: &str) {
+    perspective.check_subscribed_queries().await;
+    let (revision, result) = perspective.held_result(id).expect("subscribed");
+    assert_eq!(revision, 1, "the live query did not run again");
+    assert!(result.to_string().contains(target), "{result}");
+}
+
 /// A caller that gives up (the socket drops the RPC's future) does not stop a load that
 /// already started: it still clears the caches and queues the checks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_import_still_queues_its_checks() {
     let perspective = import_test_perspective();
     let signer = TestSigner::generate();
+    crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+    let watched = watch_imported(&perspective, "ad4m://s").await;
     let file = export_file(vec![(
         link(&signer, "ad4m://s", "ad4m://p", "ad4m://t"),
         LinkStatus::Shared,
@@ -108,9 +134,6 @@ async fn a_cancelled_import_still_queues_its_checks() {
         let mut call = Box::pin(perspective.import_links_file(file.path(), None));
         assert!(futures::poll!(&mut call).is_pending());
     }
-    assert!(!perspective
-        .trigger_subscription_check
-        .load(Ordering::Acquire));
     drop(held);
 
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -124,14 +147,12 @@ async fn a_cancelled_import_still_queues_its_checks() {
     })
     .await
     .expect("the cancelled import never queued its checks");
-    assert!(perspective
-        .trigger_subscription_check
-        .load(Ordering::Acquire));
     assert!(perspective.sparql_store.has_data());
+    assert_live_query_sees(&perspective, &watched, "ad4m://t").await;
 }
 
 /// After an import, a notification whose trigger only the imported links
-/// satisfy is queued for evaluation, subscriptions re-check every query,
+/// satisfy is queued for evaluation, live queries run again,
 /// and the imported link answers the trigger — all without a published
 /// diff.
 #[tokio::test(flavor = "multi_thread")]
@@ -163,6 +184,7 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
         "nothing matches before the import"
     );
 
+    let watched = watch_imported(&perspective, "ad4m://notify/s").await;
     let signer = TestSigner::generate();
     // An import judges a link of a signer the executor holds nothing about as `cantCheck`, and a
     // notification trigger reads admitted links only: the signer has no key log.
@@ -183,19 +205,7 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
             .load(Ordering::Acquire),
         "the notification check was not queued"
     );
-    assert!(
-        perspective
-            .trigger_subscription_check
-            .load(Ordering::Acquire),
-        "the subscription check was not queued"
-    );
-    assert!(
-        matches!(
-            *perspective.changed_predicates.lock().await,
-            ChangedPredicates::CheckAll
-        ),
-        "a diff-less load must mark every predicate changed"
-    );
+    assert_live_query_sees(&perspective, &watched, "ad4m://notify/t").await;
 
     let after = perspective
         .calc_notification_trigger_matches()

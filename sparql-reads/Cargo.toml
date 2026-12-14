@@ -1,0 +1,10 @@
+[package]
+name = "sparql-reads"
+version = "0.1.0"
+edition = "2021"
+license = "CAL-1.0"
+description = "The quad patterns a SPARQL query reads, and an index that finds the queries a changed quad can affect"
+
+[dependencies]
+oxrdf = { workspace = true }
+spargebra = { workspace = true }

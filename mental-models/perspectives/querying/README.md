@@ -1,6 +1,6 @@
 # Querying
 
-The executor answers four kinds of read over one perspective's Oxigraph store. **Link queries** match source, predicate, target and a time range. **SPARQL queries** are read-only and take any graph pattern. **Model queries** return instances of subject classes, built from their SHACL shapes. **Live queries** re-run a SPARQL or model query and push the changes to the caller.
+The executor answers four kinds of read over one perspective's Oxigraph store. **Link queries** match source, predicate, target and a time range. **SPARQL queries** are read-only and take any graph pattern. **Model queries** return instances of subject classes, built from their SHACL shapes. **Live queries** keep the result of a SPARQL or model query current and push the changes to the caller.
 
 **Why:** Because queries run in the executor, one implementation serves the SDK, MCP tools, the CLI and languages, and only results cross the socket. Model queries run there too, not in the TypeScript SDK, so filtering, relations and paging run next to the data.
 
@@ -9,7 +9,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 ## Parts
 - [SPARQL queries](sparql.md): the read-only SPARQL method, its limits, and how to read link metadata.
 - [Model queries](model-queries.md): the pipeline that turns a subject class's shape into SPARQL and JSON instances.
-- [Live queries](live-queries.md): when a subscription re-runs, how deltas reach the caller, and notifications.
+- [Live queries](live-queries.md): which writes re-run a query, how deltas reach the caller, and notifications.
 - [Ordered index](ordered-index.md): how a page or a count in time order is read from the scope index, for raw SPARQL and model queries alike.
 - [Type index](type-index.md): the derived `rdf:type` triples that answer class membership.
 - [Current values](current-values.md): the derived graphs that hold the one current value of each single-valued property.

@@ -1168,12 +1168,6 @@ impl ImportResult {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-pub struct QuerySubscription {
-    pub subscription_id: String,
-    pub result: String,
-}
-
 /// `query-subscription-update`: one change to a live query, delivered only
 /// to the connection that opened it, or [`QueryUpdatesLagged`].
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
@@ -1184,10 +1178,11 @@ pub enum QuerySubscriptionUpdateEvent {
 }
 
 /// The change from revision `revision - 1` to `revision` (see
-/// `perspective_instance::subscriptions::result_delta`): model results
-/// carry `ids`, `upsert` and `totalCount`; query results carry `added` and
-/// `removed` rows; a result that could not be diffed comes whole as
-/// `result`.
+/// `perspective_instance::subscriptions::delta`): model results carry `ids`,
+/// `upsert` and `totalCount`; row results carry `added` and `removed` rows,
+/// and result graphs `added` and `removed` triples; a result that could not
+/// be diffed comes whole as `result`. A dataset copy also carries
+/// `removedSubjects`.
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QuerySubscriptionUpdate {
@@ -1214,6 +1209,12 @@ pub struct QuerySubscriptionUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "any")]
     pub result: Option<serde_json::Value>,
+    /// Set on the update of a dataset copy, whose result is a set: drop every
+    /// triple of these subjects and every triple of `removed`, then hold each
+    /// triple of `added` once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Array<any>")]
+    pub removed_subjects: Option<Vec<serde_json::Value>>,
 }
 
 /// The socket dropped updates, maybe for any of its live queries: every

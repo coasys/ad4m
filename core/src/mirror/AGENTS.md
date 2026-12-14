@@ -152,7 +152,8 @@ Each of these values has this one getter.
 - Live queries (`core/src/mirror/live.ts`). `mirror.live` keeps one
   `LiveSubscription` per perspective + RPC + canonical params; each caller gets its own
   `LiveQuery` view (own `first`, own projection, own listeners; `dispose()` releases only that
-  view). A `LiveQuery` is not a `Live` and cannot be awaited: its owner must dispose it, and
+  view). The result is the whole one: model instances, rows, or the triples of a graph; the
+  subscription reads every part of a result sent in parts and applies `added` / `removed` to it. A `LiveQuery` is not a `Live` and cannot be awaited: its owner must dispose it, and
   `first` is the promise of its result. The subscription holds the executor's raw result; each view applies its own `project`
   (model hydration) to it, so views with one key and different projections share one executor
   subscription. A `project` that throws fails only its view: before the view had data its
@@ -168,7 +169,7 @@ Each of these values has this one getter.
   executor until the resync delivers a result.
   `PerspectiveClient.modelQuery` / `querySparql` answer from a ready live handle with the
   same key. After an own write (`mirror.wrote`) they ask the executor
-  until an update changes the result, because the executor sends updates 250 ms or more
+  until an update changes the result, because the executor sends updates 100 ms or more
   after the write's reply. A write made while a result is on its way (a resync, an open) also
   keeps them closed past the updates already buffered behind it: those came before the write,
   so the updates replayed behind a resync's result do not count in `changes`. A loss notice

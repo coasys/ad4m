@@ -130,6 +130,19 @@ pub(crate) fn results(json: &str) {
     });
 }
 
+/// [`results`] for a result that is already parsed.
+pub(crate) fn parsed_results(result: &serde_json::Value) {
+    let Some(instances) = result.get("instances").and_then(|i| i.as_array()) else {
+        return;
+    };
+    let _ = FIELDS.try_with(|slot| {
+        let mut fields = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !fields.is_empty() {
+            fields.push(("results", instances.len().to_string()));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

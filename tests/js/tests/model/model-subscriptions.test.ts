@@ -81,8 +81,8 @@ function producedFlow(): SHACLFlow {
 
 const PRODUCED_FLOW_URI = "sub-produced://SubProducedDeliveryFlow";
 
-/** Long enough for a write's subscription check (250 ms batch window plus
- *  the 200 ms check interval) to have run before the next step. */
+/** Long enough for the run that a write wakes (100 ms debounce) to have
+ *  finished before the next step. */
 const settle = () => new Promise((r) => setTimeout(r, 1000));
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

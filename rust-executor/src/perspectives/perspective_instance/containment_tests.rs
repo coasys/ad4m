@@ -384,33 +384,26 @@ pub(super) struct Sub {
 impl Sub {
     pub(super) async fn open(p: &PerspectiveInstance, class: &str, q: Value) -> (Sub, String) {
         let rx = crate::pubsub::get_global_pubsub().await.subscribe_events();
-        let (id, _, initial) = p
+        let id = uuid::Uuid::new_v4().to_string();
+        let subscribed = p
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 QueryClasses::One(class.into()),
                 wire(q.to_string()),
-                uuid::Uuid::new_v4().to_string(),
+                id.clone(),
                 "c".into(),
                 None,
             )
             .await
             .expect("subscribe");
+        let initial = subscribed.result.expect("first result").to_string();
         (Sub { id, rx }, initial)
     }
 
-    /// One pass over `links` written; the update it pushed, if any, within
-    /// 5 s.
-    pub(super) async fn pass(
-        &mut self,
-        p: &PerspectiveInstance,
-        links: &[(&str, &str, &str)],
-    ) -> Option<String> {
-        let mut writes = super::super::subscription_triggers::Writes::new();
-        for (s, pr, t) in links {
-            writes.record(s, pr, t);
-        }
-        p.check_subscribed_queries(ChangedPredicates::Specific(writes))
-            .await;
+    /// One pass over what the writes since the last one woke; the update it
+    /// pushed, if any, within 5 s.
+    pub(super) async fn pass(&mut self, p: &PerspectiveInstance) -> Option<String> {
+        p.check_subscribed_queries().await;
         let wait = async {
             loop {
                 let event = match self.rx.recv().await {
@@ -436,8 +429,8 @@ impl Sub {
 
 /// Test 8: a subscription on `Message` with `parent: { id: P }`. `Block` is
 /// installed after it opened; then P gets Block's flag, then
-/// `P we://child m3` alone in its pass: the subscription fires with m3, so its
-/// trigger follows the new edge. A second subscription: the `has_child` link
+/// `P we://child m3` alone in its pass: the subscription fires with m3, so what
+/// it reads follows the new edge. A second subscription: the `has_child` link
 /// is removed and the row leaves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_containment_subscription_follows_new_edges_and_removals() {
@@ -448,20 +441,12 @@ async fn a_containment_subscription_follows_new_edges_and_removals() {
     assert!(initial.contains("\"instances\":[]"), "{initial}");
 
     p.register_shape_json(BLOCK_SDNA, &ctx).await.unwrap();
-    sub.pass(
-        &p,
-        &[(
-            "ns://BlockShape",
-            "http://www.w3.org/ns/shacl#property",
-            "ns://Block.blocks",
-        )],
-    )
-    .await;
+    sub.pass(&p).await;
     create(&mut p, &ctx, "Block", parent).await;
-    sub.pass(&p, &[(parent, "ns://type", "ns://block")]).await;
+    sub.pass(&p).await;
     link(&mut p, &ctx, parent, "we://child", "ad4m://m3").await;
     let update = sub
-        .pass(&p, &[(parent, "we://child", "ad4m://m3")])
+        .pass(&p)
         .await
         .expect("the new edge's write re-runs the subscription");
     assert!(update.contains("ad4m://m3"), "{update}");
@@ -486,7 +471,7 @@ async fn a_containment_subscription_follows_new_edges_and_removals() {
     assert!(initial.contains("ad4m://m4"), "{initial}");
     p.remove_link(held.into(), None).await.unwrap();
     let update = sub2
-        .pass(&p, &[(p2, HAS_CHILD, "ad4m://m4")])
+        .pass(&p)
         .await
         .expect("a removed containment link re-runs the subscription");
     assert!(
@@ -1013,20 +998,17 @@ async fn a_containment_step_in_sees_a_holder_become_a_container() {
     let other = "ad4m://other/r";
     link(&mut p, &ctx, other, "we://child", "ad4m://elsewhere/r").await;
     link(&mut p, &ctx, other, "ns://type", "ns://block").await;
-    let before = super::super::subscription_triggers::reruns::count(&sub.id);
-    let mut writes = super::super::subscription_triggers::Writes::new();
-    writes.record(other, "ns://type", "ns://block");
-    p.check_subscribed_queries(ChangedPredicates::Specific(writes))
-        .await;
+    let before = super::super::subscriptions::reruns::count(&sub.id);
+    p.check_subscribed_queries().await;
     assert_eq!(
-        super::super::subscription_triggers::reruns::count(&sub.id),
+        super::super::subscriptions::reruns::count(&sub.id),
         before,
         "a holder of no anchor"
     );
 
     link(&mut p, &ctx, h, "ns://type", "ns://block").await;
     let update = sub
-        .pass(&p, &[(h, "ns://type", "ns://block")])
+        .pass(&p)
         .await
         .expect("the holder's flag re-runs the subscription");
     assert!(update.contains(h), "{update}");
