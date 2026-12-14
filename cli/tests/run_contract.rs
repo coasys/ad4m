@@ -532,7 +532,11 @@ async fn the_custody_channel_answers_only_the_custody_credential_on_loopback_wit
     let credential = [("AD4M_ADMIN_CREDENTIAL", ADMIN)];
 
     let port = free_port();
-    let args = run_args(&folder, port, &["--custody-channel"]);
+    let args = run_args(
+        &folder,
+        port,
+        &["--custody-channel", "--enable-multi-user", "true"],
+    );
     let mut on = spawn_with_stdin(
         &folder,
         port,
@@ -547,6 +551,19 @@ async fn the_custody_channel_answers_only_the_custody_credential_on_loopback_wit
         .call("agent.generate", json!({ "passphrase": "run-contract" }))
         .await
         .unwrap();
+    // Both flags start together; the live hosting switch works while owner's custody is on.
+    for enabled in [false, true] {
+        let set: bool = admin
+            .call("user.setMultiUserEnabled", json!({"enabled": enabled}))
+            .await
+            .unwrap();
+        assert!(set);
+        let mode: bool = admin
+            .call("user.multiUserEnabled", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(mode, enabled);
+    }
     for method in ["identity.custodyStatus", "identity.inboxSealed"] {
         let refused = refusal(admin.call::<Value>(method, json!({})).await);
         assert!(
@@ -577,6 +594,11 @@ async fn the_custody_channel_answers_only_the_custody_credential_on_loopback_wit
             .await,
     );
     assert_eq!(refused, "RPC error 403: Admin credential required");
+    // The following no-admin case must not inherit multi-user mode in its database.
+    let _: bool = admin
+        .call("user.setMultiUserEnabled", json!({"enabled": false}))
+        .await
+        .unwrap();
     drop((admin, custody, app, anonymous));
     drop(on);
 
