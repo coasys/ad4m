@@ -3004,10 +3004,11 @@ impl PerspectiveInstance {
         let mut reverse = false;
         let mut query = q.clone();
         // A query names links by the same short forms as a write.
-        for term in [&mut query.source, &mut query.predicate, &mut query.target] {
-            if let Some(term) = term {
-                *term = prefixes::expand(term).into_owned();
-            }
+        for term in [&mut query.source, &mut query.predicate, &mut query.target]
+            .into_iter()
+            .flatten()
+        {
+            *term = prefixes::expand(term).into_owned();
         }
 
         if let Some(until_date) = query.until_date.as_ref() {

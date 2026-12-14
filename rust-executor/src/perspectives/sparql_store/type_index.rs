@@ -198,13 +198,15 @@ fn evidence(
     Ok(out)
 }
 
+type CountingFacts = Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Term>>), Error>;
+
 /// The counting facts of `subject` on the predicates the rules read: for each predicate its
 /// targets, from all counting links and from the counting `Shared` ones.
 fn facts(
     tx: &Transaction<'_>,
     rules: &TypeRules,
     subject: &NamedNode,
-) -> Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Term>>), Error> {
+) -> CountingFacts {
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
     let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
