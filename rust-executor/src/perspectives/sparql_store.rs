@@ -3231,6 +3231,13 @@ impl SparqlStore {
         if enabled == self.include_unverified_by_default() {
             return Ok(());
         }
+        self.rebuild_after_import
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for p in self.private.all() {
+            p.rebuild_after_import
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.install_rules_locked((*self.type_rules()).clone())?;
         if let Some(path) = &self.default_path {
             if enabled {
                 std::fs::File::create_new(path)?;
@@ -5006,12 +5013,18 @@ impl SparqlStore {
         self.scope_index.begin_rebuild(&self.store)?;
         let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
         // The classes and current values are derived from the links: no link, neither.
-        let derived = [type_index::ALL_GRAPH, current::ALL_GRAPH, UNADMITTED_GRAPH]
-            .iter()
-            .try_for_each(|g| {
-                self.store
-                    .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
-            });
+        let derived = [
+            type_index::ALL_GRAPH,
+            current::ALL_GRAPH,
+            type_index::WIDE_TYPES,
+            type_index::WIDE_CURRENT,
+            UNADMITTED_GRAPH,
+        ]
+        .iter()
+        .try_for_each(|g| {
+            self.store
+                .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
+        });
         // The private stores hold links too.
         let privates: Result<(), Error> = self.private.all().iter().try_for_each(|p| p.clear());
         self.note_write(WriteDelta::Other);
@@ -7101,7 +7114,10 @@ mod tests {
                 class: MESSAGE.into(),
                 flags: vec![],
                 required: vec![BODY.into()],
-                single: vec![],
+                single: vec![current::SingleProperty {
+                    predicate: BODY.into(),
+                    local: false,
+                }],
             }],
             ..TypeRules::default()
         })
@@ -7138,6 +7154,20 @@ mod tests {
         assert!(!sparql_sees(&svc));
         assert_eq!(links_seen(&svc), 0);
         assert!(classes().is_empty());
+        let visible = |flag: Option<bool>| {
+            let view = if flag.unwrap_or_else(|| svc.include_unverified_by_default()) {
+                svc.with_unadmitted()
+            } else {
+                svc.clone()
+            };
+            view.query_arbitrary(&EvalStop::none(),"ASK { GRAPH <ad4m://derived/all> { <t://m/1> a <t://Message> } GRAPH <ad4m://derived/current> { <t://m/1> <t://body> ?v } }").unwrap().contains("true")
+        };
+        assert!(visible(Some(true)));
+        svc.set_include_unverified_by_default(true).unwrap();
+        assert!(visible(None));
+        assert!(!visible(Some(false)));
+        svc.set_include_unverified_by_default(false).unwrap();
+        assert!(!visible(None));
         assert!(sparql_sees(&unadmitted));
         assert_eq!(links_seen(&unadmitted), 1);
         assert!(!sparql_sees(&svc.shared_only()));

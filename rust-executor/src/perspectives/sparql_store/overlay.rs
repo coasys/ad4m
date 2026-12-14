@@ -36,6 +36,24 @@ use spareval::{InternalQuad, QueryableDataset};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::type_index::{WIDE_CURRENT, WIDE_TYPES};
+fn hidden(g: &GraphName) -> bool {
+    matches!(g,GraphName::NamedNode(n) if matches!(n.as_str(),WIDE_TYPES|WIDE_CURRENT))
+}
+fn translate(g: &mut GraphName, wide: bool) -> bool {
+    if let GraphName::NamedNode(n) = g {
+        let name = match (wide, n.as_str()) {
+            (true, WIDE_TYPES) | (false, type_index::ALL_GRAPH) => type_index::ALL_GRAPH,
+            (true, WIDE_CURRENT) | (false, current::ALL_GRAPH) => current::ALL_GRAPH,
+            (_, WIDE_TYPES | WIDE_CURRENT | type_index::ALL_GRAPH | current::ALL_GRAPH) => {
+                return false
+            }
+            _ => return true,
+        };
+        *n = NamedNode::new_unchecked(name);
+    }
+    true
+}
 /// Sets on a query the dataset of a read that needs no [`Overlay`] (the shared store's admitted
 /// links): the store without [`UNADMITTED_GRAPH`]. The graph is left out of what a `FROM` or
 /// `FROM NAMED` clause asks for, and a query with no `FROM NAMED` gets the named graphs a store
@@ -45,7 +63,7 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
         let unadmitted = GraphName::NamedNode(NamedNode::new_unchecked(UNADMITTED_GRAPH));
         let kept = asked
             .iter()
-            .filter(|g| **g != unadmitted)
+            .filter(|g| **g != unadmitted && !hidden(g))
             .cloned()
             .collect();
         dataset.set_default_graph(kept);
@@ -54,7 +72,7 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
         Some(asked) => asked
             .iter()
             .filter(
-                |g| !matches!(g, NamedOrBlankNode::NamedNode(n) if n.as_str() == UNADMITTED_GRAPH),
+                |g| !matches!(g, NamedOrBlankNode::NamedNode(n) if matches!(n.as_str(),UNADMITTED_GRAPH|WIDE_TYPES|WIDE_CURRENT)),
             )
             .cloned()
             .collect(),
@@ -240,7 +258,25 @@ impl QueryableDataset<'static> for Overlay {
             }));
         }
 
-        let shared_current = GraphName::NamedNode(NamedNode::new_unchecked(current::ALL_GRAPH));
+        let wide = self.unadmitted;
+        if pattern.graph.as_ref().is_some_and(hidden) {
+            return Box::new(std::iter::empty());
+        }
+        if wide {
+            if let Some(GraphName::NamedNode(n)) = &mut pattern.graph {
+                match n.as_str() {
+                    type_index::ALL_GRAPH => *n = NamedNode::new_unchecked(WIDE_TYPES),
+                    current::ALL_GRAPH => *n = NamedNode::new_unchecked(WIDE_CURRENT),
+                    _ => (),
+                }
+            }
+        }
+        let shared_current = GraphName::NamedNode(NamedNode::new_unchecked(if wide {
+            WIDE_CURRENT
+        } else {
+            current::ALL_GRAPH
+        }));
+        let current_graph = shared_current.clone();
         let from_shared: Quads = match &self.shared {
             None => Box::new(std::iter::empty()),
             Some(shared) => {
@@ -267,7 +303,7 @@ impl QueryableDataset<'static> for Overlay {
                 )
             }
         };
-        let current_graph = GraphName::NamedNode(NamedNode::new_unchecked(current::ALL_GRAPH));
+
         let from_private: Quads = match &self.private {
             None => Box::new(std::iter::empty()),
             Some(private) => {
@@ -288,11 +324,14 @@ impl QueryableDataset<'static> for Overlay {
                 }))
             }
         };
-        Box::new(
-            from_shared
-                .chain(from_private)
-                .map(|quad| quad.map(internal)),
-        )
+        Box::new(from_shared.chain(from_private).filter_map(move |mut quad| {
+            if let Ok(q) = &mut quad {
+                if !translate(&mut q.graph_name, wide) {
+                    return None;
+                }
+            }
+            Some(quad.map(internal))
+        }))
     }
 
     fn internal_named_graphs(&self) -> impl Iterator<Item = Result<Term, StorageError>> + use<> {
@@ -306,7 +345,15 @@ impl QueryableDataset<'static> for Overlay {
                         if GraphName::from(graph.clone()) == unadmitted {
                             continue;
                         }
-                        let term = Term::from(graph);
+                        let mut g = GraphName::from(graph);
+                        if !translate(&mut g, self.unadmitted) {
+                            continue;
+                        }
+                        let term = match g {
+                            GraphName::NamedNode(n) => Term::NamedNode(n),
+                            GraphName::BlankNode(n) => Term::BlankNode(n),
+                            _ => continue,
+                        };
                         if seen.insert(term.clone()) {
                             out.push(Ok(term));
                         }

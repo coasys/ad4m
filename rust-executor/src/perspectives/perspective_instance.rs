@@ -975,8 +975,7 @@ struct PerspectiveShapeResolver<'a> {
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
     fn has_type_rule(&self, class: &str) -> bool {
-        !self.store.reads_unadmitted()
-            && !self.store.types_dirty()
+        !self.store.types_dirty()
             && self
                 .store
                 .type_rules()

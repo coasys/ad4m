@@ -613,6 +613,10 @@ async fn a_forged_admin_authored_grant_does_not_make_a_vote_count() {
             f.link(TASK, "ns://owner", &literal(&voter.did), LinkStatus::Shared)
                 .await;
         } else {
+            f.perspective
+                .sparql_store
+                .set_include_unverified_by_default(true)
+                .unwrap();
             sync_forged(&mut f, &admin, TASK, "ns://owner", &literal(&voter.did)).await;
             assert!(links_of(&f, TASK)
                 .await
