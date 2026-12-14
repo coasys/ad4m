@@ -199,7 +199,11 @@ fn did_document_without_secrets(did_document: &str) -> Option<String> {
                 map.values_mut().fold(removed, |acc, v| strip(v) || acc)
             }
             serde_json::Value::Array(items) => {
-                items.iter_mut().fold(false, |acc, v| strip(v) || acc)
+                let mut stripped = false;
+                for v in items.iter_mut() {
+                    stripped |= strip(v);
+                }
+                stripped
             }
             _ => false,
         }
@@ -658,7 +662,7 @@ impl AgentService {
             did_document: None,
             file: agent_path,
             file_profile: agent_profile_path,
-            users_dir: users_dir,
+            users_dir,
             agent: None,
             signing_key_id: None,
             passphrase: None,

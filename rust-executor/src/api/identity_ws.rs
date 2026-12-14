@@ -765,7 +765,7 @@ mod tests {
         };
         let key_login = || {
             Arc::new(RequestContext::for_session(
-                Session::for_test(Principal::Operator).from_key_login(),
+                Session::for_test(Principal::Operator).with_key_login(),
             ))
         };
         for (method, params) in [
@@ -891,7 +891,7 @@ mod tests {
             ..Default::default()
         });
         for session in [
-            Session::for_test(Principal::Operator).from_key_login(),
+            Session::for_test(Principal::Operator).with_key_login(),
             Session::for_test(Principal::Operator).on_network(),
             Session::for_test(Principal::Operator).without_credential(),
             Session::for_test(Principal::Operator),

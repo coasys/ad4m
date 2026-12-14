@@ -203,7 +203,7 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
         ),
         (
             "key login",
-            Session::for_test(Principal::Operator).from_key_login(),
+            Session::for_test(Principal::Operator).with_key_login(),
         ),
     ];
     for (who, session) in callers {
