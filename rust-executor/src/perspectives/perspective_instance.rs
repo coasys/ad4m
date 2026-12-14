@@ -623,9 +623,11 @@ struct SubscribedQuery {
     /// main agent. Its updates go to that agent's sessions only, and only while
     /// it owns the perspective (`send_delta_update`).
     subscriber: Option<String>,
+    /// The subscriber's `includeUnverified` ([`PerspectiveInstance::admitting`]). `None`
+    /// follows `includeUnverifiedByDefault` on every run.
+    include_unverified: Option<bool>,
     /// The agent whose view of the perspective the query runs on: the shared links and the
     /// agent's own `Local` links. `None` reads the shared links alone.
-    widened: bool,
     viewer: Option<String>,
 }
 
@@ -647,7 +649,7 @@ impl SubscribedQuery {
             revision: 0,
             connection,
             subscriber,
-            widened: false,
+            include_unverified: None,
             viewer,
         }
     }
@@ -3075,6 +3077,31 @@ impl PerspectiveInstance {
         let mut view = self.clone();
         view.sparql_store = Arc::new(self.sparql_store.with_unadmitted());
         view
+    }
+
+    /// The handle for a caller's choice of `includeUnverified`: `Some(true)` adds the links
+    /// that are not admitted, `Some(false)` reads the admitted links alone, and `None` follows
+    /// the perspective's setting `includeUnverifiedByDefault` as it is now.
+    pub(crate) fn admitting(&self, include_unverified: Option<bool>) -> PerspectiveInstance {
+        if include_unverified.unwrap_or_else(|| self.sparql_store.include_unverified_by_default()) {
+            self.with_unadmitted()
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Set `includeUnverifiedByDefault`. The subscriptions that follow it run again, so every
+    /// client sees the results of the new setting.
+    pub(crate) async fn set_include_unverified_by_default(
+        &self,
+        enabled: bool,
+    ) -> Result<(), AnyError> {
+        self.sparql_store
+            .set_include_unverified_by_default(enabled)?;
+        self.changed_predicates.lock().await.record(None);
+        self.trigger_subscription_check
+            .store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The agent a read of this handle is made for, if any.
@@ -6836,6 +6863,8 @@ impl PerspectiveInstance {
     /// a delta update (`send_delta_update`). Each call makes a new
     /// subscription, so every subscriber counts revisions from 0. A query that
     /// is not SPARQL fails with [`PROLOG_LIVE_QUERY_UNSUPPORTED`].
+    /// `include_unverified` is the subscriber's choice ([`Self::admitting`]): `None` follows
+    /// `includeUnverifiedByDefault` on every run, so a change of the setting reaches it.
     pub async fn subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6843,6 +6872,7 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<(String, u64, String), AnyError> {
         if !is_sparql_query(&query) {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
@@ -6853,8 +6883,9 @@ impl PerspectiveInstance {
             subscriber,
             self.viewer().map(str::to_string),
         );
-        subscribed_query.widened = self.sparql_store.reads_unadmitted();
-        let first_result = async { self.sparql_query_stopped(stop, &query) };
+        subscribed_query.include_unverified = include_unverified;
+        let view = self.admitting(include_unverified);
+        let first_result = async { view.sparql_query_stopped(stop, &query) };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6869,7 +6900,9 @@ impl PerspectiveInstance {
     /// `classes` is one class or a union (#1238). A union is one subscription:
     /// it re-runs when a diff touches the trigger set of any class it names.
     /// A query that sends `after` fails with
-    /// [`MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED`].
+    /// [`MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED`]. `include_unverified` is as for
+    /// [`Self::subscribe_and_query`].
+    #[allow(clippy::too_many_arguments)] // the subscription's identity plus the query and its dataset
     pub async fn model_subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6878,6 +6911,7 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<(String, u64, String), AnyError> {
         if model_query_sends_cursor(&query_json) {
             return Err(anyhow!(MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED));
@@ -6909,11 +6943,12 @@ impl PerspectiveInstance {
             revision: 0,
             connection: connection_id,
             subscriber,
-            widened: self.sparql_store.reads_unadmitted(),
+            include_unverified,
             viewer: self.viewer().map(str::to_string),
         };
+        let view = self.admitting(include_unverified);
         let first_result =
-            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+            view.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6944,6 +6979,7 @@ impl PerspectiveInstance {
         // and model_query_params (if this is a model subscription).
         // DON'T clone the potentially huge last_result string
         let queries = {
+            let default = self.sparql_store.include_unverified_by_default();
             let queries = self.subscribed_queries.lock().await;
             queries
                 .iter()
@@ -6954,7 +6990,7 @@ impl PerspectiveInstance {
                         query.predicates.clone(),
                         query.model_query_params.clone(),
                         query.viewer.clone(),
-                        query.widened,
+                        query.include_unverified.unwrap_or(default),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -11480,6 +11516,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -11594,15 +11631,17 @@ mod tests {
     async fn include_unverified_survives_live_query_rechecks() {
         let p = setup().await;
         let signer = crate::agent::signatures::TestSigner::generate();
+        let choices = [Some(false), Some(true), None];
         let mut ids = vec![];
-        for view in [&p, &p.with_unadmitted()] {
-            let (id, _, first) = view
+        for choice in choices {
+            let (id, _, first) = p
                 .subscribe_and_query(
                     &EvalStop::none(),
                     "SELECT ?s WHERE { ?s <test://p> <test://t> }".into(),
                     uuid::Uuid::new_v4().to_string(),
                     "c".into(),
                     None,
+                    choice,
                 )
                 .await
                 .unwrap();
@@ -11627,14 +11666,19 @@ mod tests {
             link.status = Some(LinkStatus::Shared);
             p.sparql_store.add_link(&link).unwrap();
         }
-        p.check_subscribed_queries(ChangedPredicates::CheckAll)
-            .await;
-        let queries = p.subscribed_queries.lock().await;
-        for (index, id) in ids.iter().enumerate() {
-            let result = &queries[id].last_result;
-            assert!(result.contains("test://valid"), "{result}");
-            for key in ["test://unknown", "test://unsigned"] {
-                assert_eq!(result.contains(key), index == 1, "{result}");
+        // A subscription without a choice follows the setting: first false, then true.
+        for default in [false, true] {
+            p.set_include_unverified_by_default(default).await.unwrap();
+            assert!(p.trigger_subscription_check.load(Ordering::Acquire));
+            p.check_subscribed_queries(ChangedPredicates::CheckAll)
+                .await;
+            let queries = p.subscribed_queries.lock().await;
+            for (id, choice) in ids.iter().zip(choices) {
+                let result = &queries[id].last_result;
+                assert!(result.contains("test://valid"), "{result}");
+                for key in ["test://unknown", "test://unsigned"] {
+                    assert_eq!(result.contains(key), choice.unwrap_or(default), "{result}");
+                }
             }
         }
     }
@@ -13086,6 +13130,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("subscribe to Board");
@@ -13095,6 +13140,7 @@ mod tests {
                 "SELECT ?s ?o WHERE { ?s <ns://title> ?o . }".into(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await

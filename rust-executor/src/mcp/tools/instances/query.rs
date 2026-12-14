@@ -59,14 +59,7 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let perspective = if p
-            .include_unverified
-            .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-        {
-            perspective.with_unadmitted()
-        } else {
-            perspective
-        };
+        let perspective = perspective.admitting(p.include_unverified);
         let (class_name, shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
             Err(e) => return e,
@@ -112,14 +105,7 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let perspective = if p
-            .include_unverified
-            .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-        {
-            perspective.with_unadmitted()
-        } else {
-            perspective
-        };
+        let perspective = perspective.admitting(p.include_unverified);
         let (class_name, _shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
             Err(e) => return e,

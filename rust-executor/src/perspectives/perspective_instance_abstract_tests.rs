@@ -569,6 +569,7 @@ impl Sub {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("subscribe");

@@ -661,6 +661,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 format!("c{n}"),
                 subscriber.map(String::from),
+                None,
             )
             .await
             .unwrap();

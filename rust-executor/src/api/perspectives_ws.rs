@@ -413,23 +413,16 @@ async fn set_inclusion_default(
     let body: PerspectiveInclusionParams = serde_json::from_value(params.clone())?;
     guarded_perspective(&params)
         .await?
-        .sparql_store
         .set_include_unverified_by_default(body.enabled)
+        .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(Value::Bool(true))
 }
 
 async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective_as(&params, &ctx).await?;
-    let perspective = if params
-        .get("includeUnverified")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-    {
-        perspective.with_unadmitted()
-    } else {
-        perspective
-    };
+    let perspective =
+        perspective.admitting(params.get("includeUnverified").and_then(Value::as_bool));
 
     let query = LinkQuery {
         source: params.opt_str("source"),
@@ -743,15 +736,8 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
         .opt_str("engine")
         .unwrap_or_else(|| "sparql".to_string());
     let perspective = guarded_perspective_as(&params, &ctx).await?;
-    let perspective = if params
-        .get("includeUnverified")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-    {
-        perspective.with_unadmitted()
-    } else {
-        perspective
-    };
+    let perspective =
+        perspective.admitting(params.get("includeUnverified").and_then(Value::as_bool));
 
     match engine.as_str() {
         "sparql" => {
@@ -852,16 +838,10 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 ));
             }
             let perspective = guarded_perspective_as(&params, &ctx).await?;
-            let perspective = if serde_json::from_str::<Value>(&model.query_json)?
+            let include_unverified = serde_json::from_str::<Value>(&model.query_json)?
                 .get("includeUnverified")
                 .and_then(Value::as_bool)
-                .or(body.include_unverified)
-                .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-            {
-                perspective.with_unadmitted()
-            } else {
-                perspective
-            };
+                .or(body.include_unverified);
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .model_subscribe_and_query(
@@ -871,6 +851,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     subscription_id,
                     connection_id.clone(),
                     subscriber(&ctx),
+                    include_unverified,
                 )
                 .await;
             subscribed(&perspective, &ctx, &connection_id, opened).await
@@ -881,14 +862,6 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                 return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
             }
             let perspective = guarded_perspective_as(&params, &ctx).await?;
-            let perspective = if body
-                .include_unverified
-                .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-            {
-                perspective.with_unadmitted()
-            } else {
-                perspective
-            };
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             let opened = perspective
                 .subscribe_and_query(
@@ -897,6 +870,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     subscription_id,
                     connection_id.clone(),
                     subscriber(&ctx),
+                    body.include_unverified,
                 )
                 .await;
             subscribed(&perspective, &ctx, &connection_id, opened).await
@@ -1087,15 +1061,11 @@ async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<
     );
 
     let perspective = guarded_perspective_as(&params, &ctx).await?;
-    let perspective = if serde_json::from_str::<Value>(&query_json)?
-        .get("includeUnverified")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| perspective.sparql_store.include_unverified_by_default())
-    {
-        perspective.with_unadmitted()
-    } else {
-        perspective
-    };
+    let perspective = perspective.admitting(
+        serde_json::from_str::<Value>(&query_json)?
+            .get("includeUnverified")
+            .and_then(Value::as_bool),
+    );
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots.

@@ -331,7 +331,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 ## Evidence selection
 
 Caller queries inherit `includeUnverifiedByDefault` (initially false) unless
-`includeUnverified` explicitly overrides it. Keep the admitted and all-evidence
+`includeUnverified` explicitly overrides it (`PerspectiveInstance::admitting`).
+A subscription stores the caller's choice, not the resolved one, so it follows
+a change of the setting. Change the setting through
+`PerspectiveInstance::set_include_unverified_by_default`, which runs the
+subscriptions again. Keep the admitted and all-evidence
 membership/current graphs separate. Use `processing_view()` for interpretation
 and processor inputs: shared only, following the perspective setting, never
 a caller override. Keep provenance checks, flows and governance admitted-only.

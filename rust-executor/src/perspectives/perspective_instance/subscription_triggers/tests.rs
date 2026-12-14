@@ -163,6 +163,7 @@ async fn subscribe(p: &PerspectiveInstance, class: &str, query: Value) -> (Strin
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
+            None,
         )
         .await
         .expect("model subscribe");

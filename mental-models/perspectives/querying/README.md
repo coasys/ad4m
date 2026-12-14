@@ -1,6 +1,6 @@
 # Querying
 
-Link, model and SPARQL queries default to admitted links. Omit `includeUnverified` to inherit the persisted perspective setting `includeUnverifiedByDefault` (initially false); pass true to include all evidence or false to require admission. Subscriptions select their dataset when opened. Interpretation and auto-processing follow the setting on shared data only. Provenance and governance never follow it.
+Link, model and SPARQL queries default to admitted links. Omit `includeUnverified` to inherit the persisted perspective setting `includeUnverifiedByDefault` (initially false); pass true to include all evidence or false to require admission. A subscription that omits `includeUnverified` follows the setting on every run: a change of the setting runs it again and sends the new result to every client (`PerspectiveInstance::set_include_unverified_by_default`). A subscription that passes it keeps that choice. Interpretation and auto-processing follow the setting on shared data only. Provenance and governance never follow it.
 
 The executor answers four kinds of read over one perspective's Oxigraph store. **Link queries** match source, predicate, target and a time range. **SPARQL queries** are read-only and take any graph pattern. **Model queries** return instances of subject classes, built from their SHACL shapes. **Live queries** re-run a SPARQL or model query and push the changes to the caller.
 
