@@ -174,10 +174,16 @@ export class PerspectiveClient {
     /**
      * A write (`#wrote`): reads that omit `includeUnverified` follow the setting, so their
      * results change. The executor runs the live queries that follow it again and sends
-     * every client the new results.
+     * every client the new results. It also starts a new admission generation for this
+     * client (`#mirrorKey`): a re-check that began before the change can still send an update
+     * computed under the old setting, and that update must not answer a later read.
      */
     async setIncludeUnverifiedByDefault(uuid: string, enabled: boolean): Promise<boolean> {
-        return this.#wrote(uuid, this.#apiClient.call('perspective.setIncludeUnverifiedByDefault', { uuid, enabled }));
+        try {
+            return await this.#wrote(uuid, this.#apiClient.call('perspective.setIncludeUnverifiedByDefault', { uuid, enabled }));
+        } finally {
+            this.#admission.set(uuid, (this.#admission.get(uuid) ?? 0) + 1)
+        }
     }
 
     /**
@@ -225,7 +231,7 @@ export class PerspectiveClient {
         return this.#apiClient.mirror.live<T>({
             perspective: uuid,
             method: 'perspective.subscribe',
-            params: subscribeWire(query),
+            params: this.#mirrorKey(uuid, query),
             keepAliveMs: options.keepAliveMs,
             open: () => new LiveSubscription(
                 this, uuid,
@@ -233,6 +239,17 @@ export class PerspectiveClient {
             ),
             project,
         })
+    }
+
+    /** Per perspective, how many changes of `includeUnverifiedByDefault` this client made. */
+    #admission = new Map<string, number>()
+
+    /**
+     * The mirror's key of a live query: its wire params and the admission generation, so a
+     * subscription opened before a change of the setting answers no read made after it.
+     */
+    #mirrorKey(uuid: string, query: LiveQueryText) {
+        return { ...subscribeWire(query), admission: this.#admission.get(uuid) ?? 0 }
     }
 
     /**
@@ -244,7 +261,7 @@ export class PerspectiveClient {
      */
     #liveAnswer(uuid: string, query: LiveQueryText): { result: any } | undefined {
         return this.#apiClient.mirror.liveResult({
-            perspective: uuid, method: 'perspective.subscribe', params: subscribeWire(query),
+            perspective: uuid, method: 'perspective.subscribe', params: this.#mirrorKey(uuid, query),
         })
     }
 
