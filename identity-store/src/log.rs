@@ -355,6 +355,20 @@ impl Store {
                 }
             }
         }
+        self.authenticate_unfrozen(conn, scid, head, first)
+    }
+
+    /// [`Store::authenticate_first`] without its freeze guard: the checks of the event itself.
+    /// The import of a recorded fork (`import_log`) calls it directly: the guard asks whether the
+    /// identity is frozen at the head, and a fork filed while its signer was current is still a
+    /// genuine fork after the owner rotated on.
+    fn authenticate_unfrozen(
+        &self,
+        conn: &Connection,
+        scid: &str,
+        head: &Head,
+        first: &Event,
+    ) -> Result<First, ApiError> {
         if first.seq == head.seq + 1 && first.prev.as_ref() == Some(&head.hash) {
             let refusal = |e: FoldError| chain_error(&ChainError::Policy(e));
             let (id, key) = match self_unlink_signer(conn, scid, first)? {
@@ -695,8 +709,10 @@ impl Store {
     /// Every check of [`Store::append`] that decides whether the events are genuine runs as in the
     /// route: the genesis replay, the authentication of each batch's first event against the key
     /// index, the full replay of every event, the revoke's `since` against the times the old
-    /// store recorded, the per-log budget, the one-key check, and for a rival the fork rules
-    /// (`authenticate_first`, `competing_event`). What a replay cannot meet is replaced:
+    /// store recorded, the one-key check, and for a rival the fork rules (the signature of the
+    /// master that signs at its seq, the replay on the log below its seq, one fork per master:
+    /// `authenticate_unfrozen`, `competing_event`). What a replay cannot meet is replaced or
+    /// skipped, because the old store already ran the check at the moment of the write:
     /// - Admission of event #0 (proof of work or a vouching token, `admit_new_log`): the old store
     ///   admitted the log, so `admitted_by` keeps what it recorded.
     /// - The clock: an event is stored at its own `appended_at` (the log page serves it), and a
@@ -706,6 +722,14 @@ impl Store {
     /// - The claim check of an `add` against its offer and the offers a `rotate` supersedes:
     ///   offers are not exported, so there is none to check or end. Inbox messages are not
     ///   exported either, so no purge follows an event that ends a key.
+    /// - The per-log fold budget (`check_fold_budget`): the old store enforced it at each append,
+    ///   and the batches here are not its appends (a `rotate`-only append is exempt from it), so
+    ///   a log it took could be refused. The length cap (`MAX_LOG_EVENTS`) stays: a reader limit.
+    /// - The freeze guard of a rival (`409 forked` for a non-`rotate` while the master current at
+    ///   the head has a fork): the rivals are checked against the head of the whole log, not the
+    ///   head they were filed against, so a later rotation would refuse a fork the old store took.
+    ///   The freeze after the import is derived from the recorded forks and the log, as in the
+    ///   old store.
     ///
     /// Fails with `409 exists` when the store holds an event of `scid`.
     pub(crate) fn import_log(&self, log: &LogImport<'_>) -> Result<SignedHead, ApiError> {
@@ -784,7 +808,6 @@ impl Store {
                     .appended(&KelPolicy, event)
                     .map_err(|e| chain_error(&e))?;
             }
-            self.check_fold_budget(&staged, batch)?;
             for event in batch {
                 for key in listed_keys(event) {
                     if db::key_owner(&tx, key)?.is_some() {
@@ -835,7 +858,7 @@ impl Store {
         for rival in rivals {
             let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
                 .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;
-            match self.authenticate_first(&tx, scid, &head, rival) {
+            match self.authenticate_unfrozen(&tx, scid, &head, rival) {
                 Ok(First::Rival) => {
                     self.record_rival(&tx, scid, rival)?;
                 }

@@ -7,7 +7,9 @@ use ad4m_identity_core::link::OfferKind;
 use axum::http::StatusCode;
 use common::agent::{did_key_record, key, multikey, Device, Person};
 use common::{TestStore, T0};
+use identity_store::held::fold_bytes_of;
 use identity_store::transfer::{export, import, ImportSummary};
+use identity_store::Settings;
 use serde_json::{json, Value};
 
 /// A person's `PUT /v1/agents/{did}` of `version`, signed by `d1`.
@@ -370,4 +372,126 @@ async fn export_of_a_missing_database_fails_and_creates_nothing() {
     let mut out = Vec::new();
     assert!(export(&path, &mut out).is_err());
     assert!(!path.exists());
+}
+
+/// The file the test store holds, exported and imported into a fresh store with `settings`.
+fn moved(t: &TestStore, settings: Settings) -> (TestStore, ImportSummary, String) {
+    let fresh = TestStore::with_settings(settings);
+    let (summary, errors) = imported(&fresh, &exported(t));
+    (fresh, summary, errors)
+}
+
+#[tokio::test]
+async fn a_log_the_budget_let_grow_by_rotations_imports() {
+    // A budget just above the genesis fold: the `rotate`-only appends of the live store take
+    // the fold past it (they are exempt), and the import, whose batches are not those appends,
+    // must take the same log.
+    let mut alice = Person::new("budget");
+    let settings = Settings {
+        pow_bits: 8,
+        feed_token: Some("mirror-token".into()),
+        log_fold_bytes: fold_bytes_of(&alice.chain).live + 256,
+        ..Settings::default()
+    };
+    let t = TestStore::with_settings(settings.clone());
+    t.publish(&alice).await;
+    while fold_bytes_of(&alice.chain).live <= settings.log_fold_bytes {
+        let rotate = alice.rotate(&[]);
+        let reply = t.append_push(&mut alice, rotate).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert!(
+            alice.head_seq() < 31,
+            "the rotations never passed the budget"
+        );
+    }
+    // An append with another event is measured, so the store is over its budget now.
+    let (fresh, summary, errors) = moved(&t, settings);
+    assert_eq!(errors, "");
+    assert_eq!(
+        summary,
+        ImportSummary {
+            identities: 1,
+            key_agents: 0,
+            failed: 0
+        }
+    );
+    let path = format!("/v1/heads/{}", alice.scid());
+    assert_eq!(fresh.get(&path).await.raw, t.get(&path).await.raw);
+    assert_eq!(tables(&t), tables(&fresh));
+}
+
+#[tokio::test]
+async fn forks_filed_before_a_rotation_import_after_it() {
+    let t = TestStore::new();
+    let mut alice = Person::new("forks");
+    t.publish(&alice).await;
+    let phone = Device::new("forks phone");
+    t.link(&mut alice, &phone, OfferKind::Device).await;
+    let scid = alice.scid();
+
+    // A rival `rotate` onto m1 at seq 1: signed by m1, which is not current, so no freeze.
+    let mut twin = Person::new("forks");
+    let rival_rotate = twin.rotate(&[]);
+    twin.push(rival_rotate.clone());
+    let reply = t.append(&scid, &[&rival_rotate]).await;
+    assert_eq!(reply.body["error"], "forked", "{}", reply.body);
+    // A rival `revoke` signed by m0, which is current: accepted as a fork, and it freezes.
+    let rival_revoke = Person::new("forks").revoke(&["d1"]);
+    let reply = t.append(&scid, &[&rival_revoke]).await;
+    assert_eq!(reply.body["error"], "forked", "{}", reply.body);
+    // The owner rotates the main log onto m1 at seq 2: the second fork is now by a retired
+    // master, the first one freezes the identity again.
+    let rotate = alice.rotate(&[]);
+    assert_eq!(
+        t.append_push(&mut alice, rotate).await.status,
+        StatusCode::OK
+    );
+    let revoke = alice.revoke(&["d2"]);
+    let frozen = t.append(&scid, &[&revoke]).await;
+    assert_eq!(frozen.body["error"], "forked", "{}", frozen.body);
+    assert_eq!(t.count("chain_forks"), 2);
+
+    let (fresh, summary, errors) = moved(&t, t.store.settings.clone());
+    assert_eq!(errors, "");
+    assert_eq!((summary.identities, summary.failed), (1, 0));
+    assert_eq!(fresh.count("chain_forks"), 2);
+    assert_eq!(tables(&t), tables(&fresh));
+    let imported_frozen = fresh.append(&scid, &[&revoke]).await;
+    assert_eq!(
+        (imported_frozen.status, imported_frozen.body),
+        (frozen.status, frozen.body)
+    );
+}
+
+#[tokio::test]
+async fn a_private_record_of_a_writer_revoked_since_imports() {
+    let t = TestStore::new();
+    let mut alice = Person::new("distrusted");
+    t.publish(&alice).await;
+    let phone = Device::new("distrusted phone");
+    let d2 = t.link(&mut alice, &phone, OfferKind::Device).await;
+    t.set_now(T0 + 100);
+    put_own_private(&t, &alice, 1).await;
+    // d1 wrote it; d1 is revoked with a `since` before the receipt: the writer is distrusted.
+    t.set_now(T0 + 200);
+    let revoke = alice.revoke_since(&["d1"], (T0 + 50) * 1000);
+    assert_eq!(
+        t.append_push(&mut alice, revoke).await.status,
+        StatusCode::OK
+    );
+
+    let path = format!("/v1/private/{}", alice.scid());
+    let header = |t: &TestStore| alice.request(&d2, &phone.key, "GET", &path, b"", t.now() + 60);
+    let before = t.send("GET", &path, None, Some(header(&t))).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+
+    let (fresh, summary, errors) = moved(&t, t.store.settings.clone());
+    assert_eq!(errors, "");
+    assert_eq!((summary.identities, summary.failed), (1, 0));
+    fresh.set_now(t.now());
+    let after = fresh.send("GET", &path, None, Some(header(&fresh))).await;
+    assert_eq!(
+        (after.status, after.body, after.raw),
+        (before.status, before.body, before.raw)
+    );
 }

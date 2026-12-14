@@ -373,13 +373,20 @@ tests name them by these names.
   - **Exceptions to a new write's checks** (each in the doc comment of its function):
     `Store::import_log` skips the admission of event #0 (proof of work, vouch, brake: the old
     store admitted it), the clock, the offer claim checks and `supersede`, and the inbox purge
-    (the inbox is not imported); it checks the `since` of a revoke against the exported append
-    times instead of the clock, and the per-log budget as an append does. `Store::import_agent`
+    (the inbox is not imported), and the per-log fold budget (the old store enforced it at each
+    append, and the import's batches are not those appends; the length cap stays); it checks
+    the `since` of a revoke against the exported append times instead of the clock. A rival
+    skips the freeze guard of `authenticate_first` (`409 forked` while the master current at
+    the head has a fork: the head is not the one the rival was filed against), and keeps its
+    signature check, its replay below its seq and the one-fork-per-master rule; the freeze
+    after the import follows from the forks and the log as before. `Store::import_agent`
     skips the signed request, the version ceiling, the rule that a version beats the stored one
     and the check that the signer is valid at the head; the record keeps its version, and its
     signer must be valid at the record's anchor. `Store::import_record` skips the signed
     request, the version-plus-one rule, the write token, and `check_sealed` and the attestation
-    at the head; it keeps the old receipt and version.
+    at the head; it keeps the old receipt and version, and a record whose writer the log
+    distrusts now (`RecordError::Distrusted`: revoked with a `since` at or before the receipt)
+    as it is; any other failure of the receipt or the writer's signature refuses.
   - **A duplicate is refused**, not skipped: a log the store holds is `409 exists` (a `did:key`
     agent record already held too), and nothing of it changes. A second run over the same input
     refuses every line and changes nothing. A failing line goes to stderr with its scid (or

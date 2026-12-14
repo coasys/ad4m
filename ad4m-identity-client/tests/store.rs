@@ -2151,6 +2151,14 @@ async fn the_words_restore_an_identity_from_an_imported_store() {
     )
     .await
     .unwrap();
+    // The device names come from the private record only: they show the import kept it.
+    assert!(
+        flow.devices()
+            .iter()
+            .any(|d| d.name.as_deref() == Some("My phone")),
+        "the imported store lost the private record: {:?}",
+        flow.devices()
+    );
     let lock_out: Vec<String> = flow.devices().iter().map(|d| d.key_id.clone()).collect();
     let restored = flow.finish(&lock_out, None, this_phone()).await.unwrap();
     assert_eq!(restored.did, did);

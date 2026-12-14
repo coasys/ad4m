@@ -24,7 +24,8 @@
 //! revoked (with no `since` at or before `time`) or its master rotated.
 
 use ad4m_identity_core::record::{
-    check_sealed, envelope_hash, recovery_of, verify_receipt, RecordReceipt, SealedRecord, Writer,
+    check_sealed, envelope_hash, recovery_of, verify_receipt, RecordError, RecordReceipt,
+    SealedRecord, Writer,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -168,7 +169,10 @@ impl Store {
     /// bucket, and the check that the envelope is wrapped to exactly the readers of the log at
     /// its head (`record::check_sealed`) with the recovery key's attestation by the current
     /// master. The old store checked those against the head of its write; the log may have moved
-    /// on since, and a record that was valid then is still the record the identity holds.
+    /// on since, and a record that was valid then is still the record the identity holds. A record
+    /// whose writer the log distrusts now (`RecordError::Distrusted`: revoked with a `since` at or
+    /// before the receipt) is kept as it is: the old store held it, and the client reads its
+    /// version to replace it. Any other failure of the receipt or the writer's signature refuses.
     pub(crate) fn import_record(
         &self,
         scid: &str,
@@ -184,8 +188,13 @@ impl Store {
         let chain = self
             .held_chain(&tx, scid)?
             .ok_or_else(|| ApiError::not_found(format!("no log {scid}")))?;
-        verify_receipt(record, receipt, &chain, &[self.key.multikey()])
-            .map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
+        // A writer revoked since, with a `since` that covers the receipt's time, is
+        // `Distrusted`: the receipt and the writer's signature verified, and the store keeps
+        // such a record for the client to replace (a write checks the same way).
+        match verify_receipt(record, receipt, &chain, &[self.key.multikey()]) {
+            Ok(_) | Err(RecordError::Distrusted(_)) => {}
+            Err(e) => return Err(ApiError::invalid(e.name(), e.to_string())),
+        }
         write_record(&tx, scid, record, &text, &receipt_text, now)?;
         tx.commit()?;
         Ok(())
