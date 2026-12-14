@@ -1,3 +1,4 @@
+use crate::types::prefixes;
 use crate::types::Link;
 use anyhow::Error;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,9 @@ pub struct SHACLShape {
     /// The shape's own URI (`SHACLShape.nodeShapeUri` in the SDK). Defaults
     /// to `{namespace}{ClassName}Shape`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub node_shape_uri: Option<String>,
+    #[serde(deserialize_with = "prefixes::deserialize_term")]
     pub target_class: String,
     pub properties: Vec<PropertyShape>,
     /// Natural-language hint describing what this class represents, used to steer
@@ -42,7 +45,7 @@ pub struct SHACLShape {
     #[serde(default)]
     #[ts(as = "Option<Vec<AD4MAction>>")]
     pub destructor_actions: Vec<AD4MAction>,
-    /// Parent shape URIs (model inheritance). Emitted as one `sh://node`
+    /// Parent shape URIs (model inheritance). Emitted as one `http://www.w3.org/ns/shacl#node`
     /// link per parent on the shape node.
     #[serde(default)]
     #[ts(as = "Option<Vec<String>>")]
@@ -87,6 +90,7 @@ pub struct ConformanceCondition {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS)]
 #[ts(export, rename = "PropertyShapeJson", optional_fields)]
 pub struct PropertyShape {
+    #[serde(deserialize_with = "prefixes::deserialize_term")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -109,6 +113,7 @@ pub struct PropertyShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordering: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub datatype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_count: Option<u32>,
@@ -125,6 +130,7 @@ pub struct PropertyShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolve_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "prefixes::deserialize_optional_term")]
     pub node_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<bool>,
@@ -151,6 +157,7 @@ pub struct PropertyShape {
     /// Target SHACL node shape URI (sh:class). When present, linked nodes
     /// must conform to this shape, enabling typed construction.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub class: Option<String>,
     /// Kind of relation this property describes. One of "hasMany", "hasOne",
     /// "belongsToOne", "belongsToMany".  Drives direction (forward/reverse)
@@ -180,6 +187,7 @@ pub struct PropertyShape {
     /// the property is interpreted as a `@Flag` — its presence + value mark
     /// the instance as belonging to the class.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
     pub has_value: Option<String>,
     /// Transform expression (SHACL-AF Node Expression).
     /// Serialized as JSON and stored as a `literal:string:` link.
@@ -577,7 +585,7 @@ pub fn parse_flow_to_links(flow_json: &str, flow_name: &str) -> Result<Vec<Link>
     // Flow type
     links.push(Link {
         source: flow_uri.clone(),
-        predicate: Some("rdf://type".to_string()),
+        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
         target: "ad4m://Flow".to_string(),
     });
 
@@ -676,7 +684,7 @@ pub fn parse_flow_to_links(flow_json: &str, flow_name: &str) -> Result<Vec<Link>
         // State type
         links.push(Link {
             source: state_uri.clone(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "ad4m://FlowState".to_string(),
         });
 
@@ -763,7 +771,7 @@ pub fn parse_flow_to_links(flow_json: &str, flow_name: &str) -> Result<Vec<Link>
         // Transition type
         links.push(Link {
             source: transition_uri.clone(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "ad4m://FlowTransition".to_string(),
         });
 
@@ -803,7 +811,7 @@ pub fn parse_flow_to_links(flow_json: &str, flow_name: &str) -> Result<Vec<Link>
         }
     }
 
-    Ok(links)
+    Ok(links.into_iter().map(prefixes::expand_link).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,14 +1038,14 @@ pub fn check_consensus_rule_links<'a>(
 /// count, because the bag is a multiset that the loader itself fills with
 /// repeats of one link:
 ///
-/// - `load_shacl_flows` iterates once per `rdf://type ad4m://Flow` link,
+/// - `load_shacl_flows` iterates once per `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://Flow` link,
 ///   not once per distinct flow URI, and its per-flow `(source = flow_uri)`
 ///   query re-collects links the type query already pushed;
 /// - two flows that share a state URI re-collect that state's links twice.
 ///
 /// A count-based check would therefore refuse honest flows — and would hand
 /// an attacker something cheaper than the downgrade it closes, since one
-/// extra `rdf://type` link would wedge every rule on that flow.
+/// extra `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` link would wedge every rule on that flow.
 ///
 /// Byte-identical targets are also the right answer on their own terms. A
 /// link *is* `(source, predicate, target)`; once authorship is dropped, two
@@ -1683,7 +1691,7 @@ pub fn parse_shacl_to_links(shacl_json: &str, class_name: &str) -> Result<Vec<Li
 }
 
 /// The links that store `shape` as class `class_name`: the two index links
-/// on the target class (`rdf://type ad4m://SubjectClass`, `ad4m://shape`),
+/// on the target class (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass`, `ad4m://shape`),
 /// the shape node and one node per property. Every JSON value is written as
 /// [`canonical_json`], so one shape always gives the same links.
 pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>, Error> {
@@ -1784,7 +1792,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
     // `ad4m://shape`.
     links.push(Link {
         source: shape.target_class.clone(),
-        predicate: Some("rdf://type".to_string()),
+        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
         target: "ad4m://SubjectClass".to_string(),
     });
 
@@ -1796,20 +1804,20 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
 
     links.push(Link {
         source: shape_uri.clone(),
-        predicate: Some("rdf://type".to_string()),
-        target: "sh://NodeShape".to_string(),
+        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+        target: "http://www.w3.org/ns/shacl#NodeShape".to_string(),
     });
 
     links.push(Link {
         source: shape_uri.clone(),
-        predicate: Some("sh://targetClass".to_string()),
+        predicate: Some("http://www.w3.org/ns/shacl#targetClass".to_string()),
         target: shape.target_class.clone(),
     });
 
     for parent_shape in &shape.parent_shapes {
         links.push(Link {
             source: shape_uri.clone(),
-            predicate: Some("sh://node".to_string()),
+            predicate: Some("http://www.w3.org/ns/shacl#node".to_string()),
             target: parent_shape.clone(),
         });
     }
@@ -1851,7 +1859,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
 
         links.push(Link {
             source: shape_uri.clone(),
-            predicate: Some("sh://property".to_string()),
+            predicate: Some("http://www.w3.org/ns/shacl#property".to_string()),
             target: prop_shape_uri.clone(),
         });
 
@@ -1859,18 +1867,18 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         let shape_type = if prop.collection.unwrap_or(false) {
             "ad4m://CollectionShape"
         } else {
-            "sh://PropertyShape"
+            "http://www.w3.org/ns/shacl#PropertyShape"
         };
 
         links.push(Link {
             source: prop_shape_uri.clone(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: shape_type.to_string(),
         });
 
         links.push(Link {
             source: prop_shape_uri.clone(),
-            predicate: Some("sh://path".to_string()),
+            predicate: Some("http://www.w3.org/ns/shacl#path".to_string()),
             target: prop.path.clone(),
         });
 
@@ -1920,7 +1928,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         if let Some(datatype) = &prop.datatype {
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://datatype".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#datatype".to_string()),
                 target: datatype.clone(),
             });
         }
@@ -1928,7 +1936,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         if let Some(min_count) = prop.min_count {
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://minCount".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#minCount".to_string()),
                 target: format!("literal:{}^^xsd:integer", min_count),
             });
         }
@@ -1936,7 +1944,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         if let Some(max_count) = prop.max_count {
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://maxCount".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#maxCount".to_string()),
                 target: format!("literal:{}^^xsd:integer", max_count),
             });
         }
@@ -1958,16 +1966,16 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         }
 
         if let Some(node_kind) = &prop.node_kind {
-            // Ensure node_kind is a valid URI - prefix bare names with sh://
-            // e.g. "IRI" -> "sh://IRI", "Literal" -> "sh://Literal"
+            // Ensure node_kind is a valid URI - prefix bare names with http://www.w3.org/ns/shacl#
+            // e.g. "IRI" -> "http://www.w3.org/ns/shacl#IRI", "Literal" -> "http://www.w3.org/ns/shacl#Literal"
             let node_kind_uri = if node_kind.contains("://") {
                 node_kind.clone()
             } else {
-                format!("sh://{}", node_kind)
+                format!("http://www.w3.org/ns/shacl#{}", node_kind)
             };
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://nodeKind".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#nodeKind".to_string()),
                 target: node_kind_uri,
             });
         }
@@ -1999,7 +2007,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         if let Some(class_uri) = &prop.class {
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://class".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#class".to_string()),
                 target: class_uri.clone(),
             });
         }
@@ -2088,7 +2096,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
             };
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://hasValue".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#hasValue".to_string()),
                 target,
             });
         }
@@ -2107,19 +2115,19 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         if let Some(in_values) = prop.in_values.as_ref() {
             links.push(Link {
                 source: prop_shape_uri.clone(),
-                predicate: Some("sh://in".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#in".to_string()),
                 target: format!("literal:string:{}", canonical_json(in_values)),
             });
         }
 
         let plain_literals = [
-            ("sh://pattern", prop.pattern.clone()),
+            ("http://www.w3.org/ns/shacl#pattern", prop.pattern.clone()),
             (
-                "sh://minInclusive",
+                "http://www.w3.org/ns/shacl#minInclusive",
                 prop.min_inclusive.map(|v| v.to_string()),
             ),
             (
-                "sh://maxInclusive",
+                "http://www.w3.org/ns/shacl#maxInclusive",
                 prop.max_inclusive.map(|v| v.to_string()),
             ),
         ];
@@ -2134,7 +2142,9 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         }
     }
 
-    Ok(links)
+    // The stored form: a write expands these terms (see `types::prefixes`), so the links a
+    // registration compares with the store must be expanded too.
+    Ok(links.into_iter().map(prefixes::expand_link).collect())
 }
 /// Extract namespace from URI (e.g., "recipe://Recipe" -> "recipe://")
 /// Matches TypeScript SHACLShape.ts extractNamespace() behavior
@@ -2260,7 +2270,7 @@ pub const SHAPE_PREDICATE: &str = "ad4m://shape";
 /// The node of a class's shape a link sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeNode {
-    /// The target class: `rdf://type ad4m://SubjectClass` and `ad4m://shape`.
+    /// The target class: `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass` and `ad4m://shape`.
     Class,
     /// The node shape.
     Shape,
@@ -2269,9 +2279,9 @@ pub enum ShapeNode {
 }
 
 const SHAPE_NODE_PREDICATES: [&str; 7] = [
-    "sh://targetClass",
-    "sh://node",
-    "sh://property",
+    "http://www.w3.org/ns/shacl#targetClass",
+    "http://www.w3.org/ns/shacl#node",
+    "http://www.w3.org/ns/shacl#property",
     "ad4m://interpretation_hint",
     ABSTRACT_PREDICATE,
     "ad4m://constructor",
@@ -2279,22 +2289,22 @@ const SHAPE_NODE_PREDICATES: [&str; 7] = [
 ];
 
 const PROPERTY_NODE_PREDICATES: [&str; 30] = [
-    "sh://path",
+    "http://www.w3.org/ns/shacl#path",
     "ad4m://interpretation_hint",
     ALIAS_PREDICATE,
     "ad4m://identity",
     "ad4m://ordering",
-    "sh://datatype",
-    "sh://minCount",
-    "sh://maxCount",
+    "http://www.w3.org/ns/shacl#datatype",
+    "http://www.w3.org/ns/shacl#minCount",
+    "http://www.w3.org/ns/shacl#maxCount",
     "ad4m://writable",
     "ad4m://resolveLanguage",
-    "sh://nodeKind",
+    "http://www.w3.org/ns/shacl#nodeKind",
     "ad4m://local",
     "ad4m://setter",
     "ad4m://adder",
     "ad4m://remover",
-    "sh://class",
+    "http://www.w3.org/ns/shacl#class",
     "ad4m://getter",
     "ad4m://conformanceConditions",
     "ad4m://relationKind",
@@ -2303,12 +2313,12 @@ const PROPERTY_NODE_PREDICATES: [&str; 30] = [
     "ad4m://whereFilter",
     "ad4m://wherePredicates",
     "ad4m://filter",
-    "sh://hasValue",
+    "http://www.w3.org/ns/shacl#hasValue",
     "ad4m://transform",
-    "sh://in",
-    "sh://pattern",
-    "sh://minInclusive",
-    "sh://maxInclusive",
+    "http://www.w3.org/ns/shacl#in",
+    "http://www.w3.org/ns/shacl#pattern",
+    "http://www.w3.org/ns/shacl#minInclusive",
+    "http://www.w3.org/ns/shacl#maxInclusive",
 ];
 
 /// Whether a link on `node` is one [`shape_links`] writes: a class's own
@@ -2316,12 +2326,17 @@ const PROPERTY_NODE_PREDICATES: [&str; 30] = [
 /// the same nodes (annotations other apps put there).
 pub fn is_own_link(node: ShapeNode, predicate: &str, target: &str) -> bool {
     match (node, predicate) {
-        (ShapeNode::Class, "rdf://type") => target == SUBJECT_CLASS,
+        (ShapeNode::Class, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            target == SUBJECT_CLASS
+        }
         (ShapeNode::Class, p) => p == SHAPE_PREDICATE,
-        (ShapeNode::Shape, "rdf://type") => target == "sh://NodeShape",
+        (ShapeNode::Shape, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            target == "http://www.w3.org/ns/shacl#NodeShape"
+        }
         (ShapeNode::Shape, p) => SHAPE_NODE_PREDICATES.contains(&p),
-        (ShapeNode::Property, "rdf://type") => {
-            target == "sh://PropertyShape" || target == "ad4m://CollectionShape"
+        (ShapeNode::Property, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            target == "http://www.w3.org/ns/shacl#PropertyShape"
+                || target == "ad4m://CollectionShape"
         }
         (ShapeNode::Property, p) => PROPERTY_NODE_PREDICATES.contains(&p),
     }
@@ -2377,7 +2392,7 @@ pub fn property_node_name(target_class: &str, node: &str) -> String {
 /// back). `None` when the class has no `ad4m://shape` link.
 ///
 /// The result is the shape in normal form: every property named, properties
-/// sorted by name, `node_kind` without the `sh://` prefix, `collection` set
+/// sorted by name, `node_kind` without the `http://www.w3.org/ns/shacl#` prefix, `collection` set
 /// only when true. Registering it writes the links it was read from.
 pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape> {
     let mut values: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
@@ -2420,12 +2435,12 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
     )?
     .to_string();
 
-    let mut properties: Vec<PropertyShape> = all(&shape_uri, "sh://property")
+    let mut properties: Vec<PropertyShape> = all(&shape_uri, "http://www.w3.org/ns/shacl#property")
         .into_iter()
         .filter_map(|node| {
-            let path = first(&node, "sh://path")?;
+            let path = first(&node, "http://www.w3.org/ns/shacl#path")?;
             let name = property_node_name(target_class, &node);
-            let has_value = first(&node, "sh://hasValue").map(|v| {
+            let has_value = first(&node, "http://www.w3.org/ns/shacl#hasValue").map(|v| {
                 if v.starts_with("literal:string:") {
                     literal_value(&v)
                 } else {
@@ -2438,15 +2453,20 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 interpretation_hint: text(&node, "ad4m://interpretation_hint"),
                 identity: flag(&node, "ad4m://identity").filter(|v| *v),
                 ordering: text(&node, "ad4m://ordering"),
-                datatype: first(&node, "sh://datatype"),
-                min_count: text(&node, "sh://minCount").and_then(|v| v.parse().ok()),
-                max_count: text(&node, "sh://maxCount").and_then(|v| v.parse().ok()),
+                datatype: first(&node, "http://www.w3.org/ns/shacl#datatype"),
+                min_count: text(&node, "http://www.w3.org/ns/shacl#minCount")
+                    .and_then(|v| v.parse().ok()),
+                max_count: text(&node, "http://www.w3.org/ns/shacl#maxCount")
+                    .and_then(|v| v.parse().ok()),
                 writable: flag(&node, "ad4m://writable"),
                 local: flag(&node, "ad4m://local"),
                 resolve_language: text(&node, "ad4m://resolveLanguage"),
-                node_kind: first(&node, "sh://nodeKind")
-                    .map(|k| k.strip_prefix("sh://").map(str::to_string).unwrap_or(k)),
-                collection: all(&node, "rdf://type")
+                node_kind: first(&node, "http://www.w3.org/ns/shacl#nodeKind").map(|k| {
+                    k.strip_prefix("http://www.w3.org/ns/shacl#")
+                        .map(str::to_string)
+                        .unwrap_or(k)
+                }),
+                collection: all(&node, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
                     .iter()
                     .any(|t| t == "ad4m://CollectionShape")
                     .then_some(true),
@@ -2456,7 +2476,7 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 getter: text(&node, "ad4m://getter"),
                 conformance_conditions: json(text(&node, "ad4m://conformanceConditions"))
                     .unwrap_or_default(),
-                class: first(&node, "sh://class"),
+                class: first(&node, "http://www.w3.org/ns/shacl#class"),
                 relation_kind: text(&node, "ad4m://relationKind"),
                 polymorphic: flag(&node, "ad4m://polymorphic"),
                 target_class_name: text(&node, "ad4m://targetClassName"),
@@ -2465,10 +2485,12 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 filter: flag(&node, "ad4m://filter"),
                 has_value,
                 transform: json(text(&node, "ad4m://transform")),
-                in_values: json(text(&node, "sh://in")),
-                pattern: text(&node, "sh://pattern"),
-                min_inclusive: text(&node, "sh://minInclusive").and_then(|v| v.parse().ok()),
-                max_inclusive: text(&node, "sh://maxInclusive").and_then(|v| v.parse().ok()),
+                in_values: json(text(&node, "http://www.w3.org/ns/shacl#in")),
+                pattern: text(&node, "http://www.w3.org/ns/shacl#pattern"),
+                min_inclusive: text(&node, "http://www.w3.org/ns/shacl#minInclusive")
+                    .and_then(|v| v.parse().ok()),
+                max_inclusive: text(&node, "http://www.w3.org/ns/shacl#maxInclusive")
+                    .and_then(|v| v.parse().ok()),
                 alias: json(text(&node, ALIAS_PREDICATE)),
             })
         })
@@ -2481,7 +2503,7 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
         interpretation_hint: text(&shape_uri, "ad4m://interpretation_hint"),
         constructor_actions: json(text(&shape_uri, "ad4m://constructor")).unwrap_or_default(),
         destructor_actions: json(text(&shape_uri, "ad4m://destructor")).unwrap_or_default(),
-        parent_shapes: all(&shape_uri, "sh://node"),
+        parent_shapes: all(&shape_uri, "http://www.w3.org/ns/shacl#node"),
         is_abstract: flag(&shape_uri, ABSTRACT_PREDICATE).unwrap_or(false),
         node_shape_uri: Some(shape_uri),
     })
@@ -2555,16 +2577,16 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "cache://Cache",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "cache://Cache"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "cache://Cache"},
                 {"action": "addLink", "source": "this", "predicate": "cache://state", "target": "literal:string:init"}
             ],
             "destructor_actions": [
                 {"action": "removeLink", "source": "this", "predicate": "cache://state", "target": "*"},
-                {"action": "removeLink", "source": "this", "predicate": "rdf://type", "target": "*"}
+                {"action": "removeLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "*"}
             ],
             "properties": [
                 {
-                    "path": "cache://state", "name": "state", "datatype": "xsd://string",
+                    "path": "cache://state", "name": "state", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true, "local": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "cache://state", "target": "value"}]
                 },
@@ -2575,7 +2597,7 @@ mod tests {
                     "remover": [{"action": "removeLink", "source": "this", "predicate": "cache://mark", "target": "value"}]
                 },
                 {
-                    "path": "cache://title", "name": "title", "datatype": "xsd://string",
+                    "path": "cache://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "cache://title", "target": "value"}]
                 }
@@ -2625,8 +2647,8 @@ mod tests {
         );
         let type_entry = constructor
             .iter()
-            .find(|a| a.predicate == "rdf://type")
-            .expect("constructor entry for rdf://type");
+            .find(|a| a.predicate == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+            .expect("constructor entry for http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
         assert_eq!(
             type_entry.local, None,
             "a predicate no local property declares must stay shared"
@@ -2690,7 +2712,7 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "cache://Cache",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "cache://Cache"}
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "cache://Cache"}
             ],
             "properties": [
                 {
@@ -2718,7 +2740,7 @@ mod tests {
                 r#"{{
                     "target_class": "book://Post",
                     "properties": [
-                        {{ "path": "book://{reserved}", "name": "{reserved}", "datatype": "xsd://string" }}
+                        {{ "path": "book://{reserved}", "name": "{reserved}", "datatype": "http://www.w3.org/2001/XMLSchema#string" }}
                     ]
                 }}"#
             );
@@ -2738,7 +2760,7 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "book://Post",
             "properties": [
-                { "path": "book://timestamp", "datatype": "xsd://string" }
+                { "path": "book://timestamp", "datatype": "http://www.w3.org/2001/XMLSchema#string" }
             ]
         }"#;
         let err = parse_shacl_to_links(shacl_json, "Post").unwrap_err();
@@ -2752,7 +2774,7 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "book://Post",
             "properties": [
-                { "path": "book://title", "name": "title", "datatype": "xsd://string" }
+                { "path": "book://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string" }
             ]
         }"#;
         assert!(parse_shacl_to_links(shacl_json, "Post").is_ok());
@@ -2768,9 +2790,9 @@ mod tests {
                 r#"{{
                     "target_class": "book://Post",
                     "properties": [
-                        {{ "path": "book://title", "name": "title", "datatype": "xsd://string" }},
+                        {{ "path": "book://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string" }},
                         {{ "path": "book://writer", "name": "writer",
-                           "datatype": "xsd://string", "relation_kind": "hasOne", {target} }}
+                           "datatype": "http://www.w3.org/2001/XMLSchema#string", "relation_kind": "hasOne", {target} }}
                     ]
                 }}"#
             );
@@ -2785,7 +2807,7 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "book://Post",
             "properties": [
-                { "path": "book://tag", "name": "tags", "datatype": "xsd://string",
+                { "path": "book://tag", "name": "tags", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                   "node_kind": "Literal", "relation_kind": "hasMany", "collection": true },
                 { "path": "book://writer", "name": "writer", "node_kind": "IRI",
                   "relation_kind": "hasOne", "class": "book://AuthorShape",
@@ -2811,8 +2833,16 @@ mod tests {
             })
         };
         assert!(has("zoo://Dog", "ad4m://shape", "shapes://DogShape"));
-        assert!(has("shapes://DogShape", "sh://targetClass", "zoo://Dog"));
-        assert!(has("shapes://DogShape", "sh://property", "zoo://Dog.name"));
+        assert!(has(
+            "shapes://DogShape",
+            "http://www.w3.org/ns/shacl#targetClass",
+            "zoo://Dog"
+        ));
+        assert!(has(
+            "shapes://DogShape",
+            "http://www.w3.org/ns/shacl#property",
+            "zoo://Dog.name"
+        ));
         assert!(!links.iter().any(|l| l.source == "zoo://DogShape"));
     }
 
@@ -2992,7 +3022,11 @@ mod tests {
             "app://label",
             "literal:string:x"
         ));
-        assert!(!is_own_link(ShapeNode::Class, "rdf://type", "app://Other"));
+        assert!(!is_own_link(
+            ShapeNode::Class,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Other"
+        ));
     }
 
     #[test]
@@ -3037,7 +3071,7 @@ mod tests {
                 {
                     "path": "recipe://name",
                     "name": "name",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1,
                     "max_count": 1,
                     "writable": true,
@@ -3054,11 +3088,9 @@ mod tests {
         // Check for key links. Nothing is indexed on ad4m://self.
         assert!(!links.iter().any(|l| l.source == "ad4m://self"));
         assert!(links.iter().any(|l| l.source == "recipe://RecipeShape"
-            && l.predicate == Some("sh://targetClass".to_string())));
-        assert!(links
-            .iter()
-            .any(|l| l.source == "recipe://Recipe.name"
-                && l.predicate == Some("sh://path".to_string())));
+            && l.predicate == Some("http://www.w3.org/ns/shacl#targetClass".to_string())));
+        assert!(links.iter().any(|l| l.source == "recipe://Recipe.name"
+            && l.predicate == Some("http://www.w3.org/ns/shacl#path".to_string())));
     }
 
     #[test]
@@ -3074,7 +3106,7 @@ mod tests {
                     "path": "soa://title",
                     "name": "title",
                     "interpretation_hint": "Imperative one-line summary of the work, e.g. 'Extract LLM processing from Flux'.",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1,
                     "max_count": 1
                 }
@@ -3108,7 +3140,7 @@ mod tests {
         let shacl_json = r#"{
             "target_class": "recipe://Recipe",
             "properties": [
-                { "path": "recipe://name", "name": "name", "datatype": "xsd://string" }
+                { "path": "recipe://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string" }
             ]
         }"#;
 
@@ -3135,7 +3167,7 @@ mod tests {
                 {
                     "path": "recipe://name",
                     "name": "name",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1,
                     "max_count": 1,
                     "writable": true,
@@ -3225,7 +3257,8 @@ mod tests {
         // Check for flow type link
         assert!(
             links.iter().any(|l| l.source == "todo://TODOFlow"
-                && l.predicate == Some("rdf://type".to_string())
+                && l.predicate
+                    == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string())
                 && l.target == "ad4m://Flow"),
             "Missing flow type link"
         );
@@ -3607,7 +3640,11 @@ mod tests {
             r#"{"n": 2, "fromRole": {"className": "coasys://Role", "didProperty": "member"}}"#;
 
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Deliberation")),
             mk_link(
                 flow_uri,
@@ -3640,7 +3677,11 @@ mod tests {
                 &format!("literal:string:{}", urlencoding::encode(consensus_json)),
             ),
             mk_link(flow_uri, "ad4m://hasState", overlap_uri),
-            mk_link(overlap_uri, "rdf://type", "ad4m://FlowState"),
+            mk_link(
+                overlap_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(overlap_uri, "ad4m://stateName", &lit_str("Overlap")),
             mk_link(overlap_uri, "ad4m://stateValue", &lit_num(0.5)),
             mk_link(
@@ -3653,7 +3694,11 @@ mod tests {
                 }),
             ),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "rdf://type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("Resolution")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
             mk_link(
@@ -3689,7 +3734,11 @@ mod tests {
                 }),
             ),
             mk_link(flow_uri, "ad4m://hasTransition", transition_uri),
-            mk_link(transition_uri, "rdf://type", "ad4m://FlowTransition"),
+            mk_link(
+                transition_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowTransition",
+            ),
             mk_link(transition_uri, "ad4m://actionName", &lit_str("Resolve")),
             mk_link(transition_uri, "ad4m://fromState", overlap_uri),
             mk_link(transition_uri, "ad4m://toState", state_uri),
@@ -3869,10 +3918,18 @@ mod tests {
         let state_uri = "test://Bad.S1";
         let bad_requires = r#"[{"count": {"min": 1}}]"#; // missing className
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Bad")),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "rdf://type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("S1")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(0.0)),
             mk_link(
@@ -3922,10 +3979,18 @@ mod tests {
         let flow_uri = "test://GatedFlow";
         let state_uri = "test://Gated.approved";
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Gated")),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "rdf://type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("approved")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
             mk_link(
@@ -3964,7 +4029,11 @@ mod tests {
 
         let flow_uri = "test://LooseFlow";
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Loose")),
             mk_link(
                 flow_uri,
@@ -3995,10 +4064,18 @@ mod tests {
         let flow_uri = "test://PlainFlow";
         let state_uri = "test://Plain.done";
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Plain")),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "rdf://type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("done")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
         ];
@@ -4028,7 +4105,11 @@ mod tests {
         let good_rule = r#"{"n":5,"fromRole":{"className":"Reviewer","didProperty":"$did"}}"#;
         let flow_uri = "test://GoodFlow";
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Good")),
             mk_link(
                 flow_uri,
@@ -4075,7 +4156,11 @@ mod tests {
     /// order is the defect.
     fn contested_flow_links(rules: &[&str]) -> Vec<Link> {
         let mut links = vec![
-            mk_link(CONTESTED_URI, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                CONTESTED_URI,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(CONTESTED_URI, "ad4m://flowName", &lit_str("Contested")),
         ];
         for r in rules {
@@ -4213,7 +4298,11 @@ mod tests {
 
         let build = |rules: &[&str]| {
             let mut links = vec![
-                mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+                mk_link(
+                    flow_uri,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://Flow",
+                ),
                 mk_link(flow_uri, "ad4m://flowName", &lit_str("StateContested")),
                 // A readable, WEAKER flow-level rule to fall back to, so
                 // this test can tell a refusal from a fall-through.
@@ -4223,7 +4312,11 @@ mod tests {
                     &format!("literal:string:{}", urlencoding::encode(INJECTED_RULE)),
                 ),
                 mk_link(flow_uri, "ad4m://hasState", state_uri),
-                mk_link(state_uri, "rdf://type", "ad4m://FlowState"),
+                mk_link(
+                    state_uri,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://FlowState",
+                ),
                 mk_link(state_uri, "ad4m://stateName", &lit_str("approved")),
                 mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
             ];
@@ -4271,12 +4364,12 @@ mod tests {
     ///
     /// This is not merely defensible, it is required. The loader builds a
     /// multiset and fills it with repeats itself: `load_shacl_flows`
-    /// iterates once per `rdf://type ad4m://Flow` link rather than once per
+    /// iterates once per `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://Flow` link rather than once per
     /// distinct flow URI, and its per-flow `(source = flow_uri)` query
     /// re-collects links the type query already pushed. Counting links
     /// rather than distinct targets would refuse honest flows — and would
     /// hand an attacker something cheaper than the downgrade this closes,
-    /// since one extra `rdf://type` link would then wedge every rule on the
+    /// since one extra `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` link would then wedge every rule on the
     /// flow.
     ///
     /// Killing mutation: drop the `distinct` de-duplication in
@@ -4451,12 +4544,20 @@ mod tests {
     /// supplies.
     fn shadowed_flow_links(states: &[StateSpec]) -> Vec<Link> {
         let mut links = vec![
-            mk_link(SHADOW_FLOW_URI, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                SHADOW_FLOW_URI,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(SHADOW_FLOW_URI, "ad4m://flowName", &lit_str("Shadowed")),
         ];
         for s in states {
             links.push(mk_link(SHADOW_FLOW_URI, "ad4m://hasState", s.uri));
-            links.push(mk_link(s.uri, "rdf://type", "ad4m://FlowState"));
+            links.push(mk_link(
+                s.uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ));
             // An empty name models a state whose `stateName` link is absent
             // — no link at all, not a link carrying `""`.
             if !s.name.is_empty() {
@@ -4867,7 +4968,11 @@ mod tests {
     fn parse_flow_from_links_treats_absent_input_types_as_empty() {
         let flow_uri = "test://EmptyFlow";
         let links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Empty")),
         ];
         let flow = parse_flow_from_links(&links, flow_uri).expect("reader");
@@ -4885,7 +4990,11 @@ mod tests {
         // whichever state happened to be discovered first.
         let flow_uri = "order://OrderFlow";
         let mut links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Order")),
             mk_link(flow_uri, "ad4m://namespace", &lit_str("order://")),
         ];
@@ -4928,7 +5037,11 @@ mod tests {
         fn flow_with_states_in_order(order: &[(&str, f64)]) -> SHACLFlow {
             let flow_uri = "tie://TieFlow";
             let mut links = vec![
-                mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+                mk_link(
+                    flow_uri,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://Flow",
+                ),
                 mk_link(flow_uri, "ad4m://flowName", &lit_str("Tie")),
                 mk_link(flow_uri, "ad4m://namespace", &lit_str("tie://")),
             ];
@@ -4978,7 +5091,11 @@ mod tests {
         // value is undecodable has no claim to being first.
         let flow_uri = "nan://NanFlow";
         let mut links = vec![
-            mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Nan")),
             mk_link(flow_uri, "ad4m://namespace", &lit_str("nan://")),
         ];
@@ -5168,7 +5285,11 @@ mod tests {
             for rev in [false, true] {
                 let flow_uri = "xrt://XFlow";
                 let mut links = vec![
-                    mk_link(flow_uri, "rdf://type", "ad4m://Flow"),
+                    mk_link(
+                        flow_uri,
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        "ad4m://Flow",
+                    ),
                     mk_link(flow_uri, "ad4m://flowName", &lit_str("X")),
                     mk_link(flow_uri, "ad4m://namespace", &lit_str("xrt://")),
                 ];

@@ -29,6 +29,7 @@ use crate::prolog_service::{PrologMode, PROLOG_MODE};
 use crate::pubsub::get_global_pubsub;
 use crate::rt::time::{sleep, TimerInstant as Instant};
 use crate::runtime_service::notification_access::notifications_to_fire;
+use crate::types::prefixes;
 use crate::types::*;
 use crate::types::{
     DecoratedPerspectiveDiff, LinkMutations, LinkQuery, LinkStatus, OnlineAgent,
@@ -70,6 +71,8 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
+#[cfg(test)]
+thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 // `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 pub(crate) use abstract_classes::Staged;
@@ -139,6 +142,10 @@ mod interaction_commands_tests;
 mod join_tests;
 
 #[cfg(test)]
+#[path = "perspective_instance_prefix_tests.rs"]
+mod prefix_tests;
+
+#[cfg(test)]
 #[path = "perspective_instance_broadcast_diag_tests.rs"]
 mod broadcast_diag_tests;
 
@@ -156,6 +163,10 @@ mod import_tests;
 #[cfg(test)]
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance_restart_tests.rs"]
+mod restart_tests;
 
 /// The most one commit from the pending-diff queue, or of the shared links sent after a
 /// publish or by the fallback sync, carries, serialized. A single link above it goes alone.
@@ -204,10 +215,14 @@ fn notification_pool_name(uuid: &str) -> String {
 pub(super) fn touches_shape<'a>(links: impl IntoIterator<Item = &'a Link>) -> bool {
     links.into_iter().any(|link| {
         let predicate = link.predicate.as_deref().unwrap_or("");
-        [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
-            .into_iter()
-            .any(|node| is_own_link(node, predicate, &link.target))
+        shape_fact(predicate, &link.target)
     })
+}
+
+pub(super) fn shape_fact(predicate: &str, target: &str) -> bool {
+    [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
+        .into_iter()
+        .any(|node| is_own_link(node, predicate, target))
 }
 
 /// The error a live query that is not SPARQL gets. Live queries are SPARQL or
@@ -363,19 +378,19 @@ mod touches_shape_tests {
     fn class_marker_rdf_type_triggers_invalidation() {
         assert!(diff_touches_shape(&diff(vec![link(
             "ad4m://InterpretationRun",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
         )])));
     }
 
     #[test]
     fn generic_rdf_type_on_application_data_does_not_invalidate() {
-        // A normal application instance's rdf://type link (e.g. a Flux
+        // A normal application instance's http://www.w3.org/1999/02/22-rdf-syntax-ns#type link (e.g. a Flux
         // message declaring its class) MUST NOT flush the cache — every
         // message send would churn it.
         assert!(!diff_touches_shape(&diff(vec![link(
             "flux://message/abc",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ns://Message",
         )])));
     }
@@ -383,10 +398,10 @@ mod touches_shape_tests {
     #[test]
     fn sh_vocabulary_triggers_invalidation() {
         for predicate in [
-            "sh://property",
-            "sh://path",
-            "sh://datatype",
-            "sh://minCount",
+            "http://www.w3.org/ns/shacl#property",
+            "http://www.w3.org/ns/shacl#path",
+            "http://www.w3.org/ns/shacl#datatype",
+            "http://www.w3.org/ns/shacl#minCount",
         ] {
             assert!(
                 diff_touches_shape(&diff(vec![link(
@@ -893,17 +908,40 @@ struct PerspectiveShapeResolver<'a> {
 }
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
+    fn has_type_rule(&self, class: &str) -> bool {
+        !self.store.types_dirty()
+            && self
+                .store
+                .type_rules()
+                .classes
+                .iter()
+                .any(|r| r.class == class)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
-        if let Some(shape) = self.cache.read().unwrap().get(class_name).cloned() {
-            return Ok(shape);
+        // The read guard is taken and released before the match: a scrutinee
+        // temporary lives for the whole match, and the `None` arm takes the
+        // write lock — it would wait on its own read guard forever.
+        let cached = self.cache.read().unwrap().get(class_name).cloned();
+        let shape = match cached {
+            Some(shape) => shape,
+            None => {
+                let shape = Arc::new(load_shape_from_store(self.store, class_name)?);
+                self.cache
+                    .write()
+                    .unwrap()
+                    .insert(class_name.to_string(), shape.clone());
+                shape
+            }
+        };
+        // A class with a flag gets a scope index (built in the background the
+        // first time, or when its flag changed). Its queries read it once it
+        // is ready; until then, or if this fails, they use SPARQL. On a
+        // cached shape this also restarts a build that failed.
+        if let Err(e) = self.store.scope_index_ensure(&shape) {
+            log::warn!("Scope index: could not register class '{class_name}': {e}");
         }
-        let shape = load_shape_from_store(self.store, class_name)?;
-        let arc = Arc::new(shape);
-        self.cache
-            .write()
-            .unwrap()
-            .insert(class_name.to_string(), arc.clone());
-        Ok(arc)
+        Ok(shape)
     }
 }
 
@@ -2111,6 +2149,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
+        let link = prefixes::expand_link(link);
         link.validate()?;
         let link_expr: LinkExpression = create_signed_link(link.normalize(), context)?.into();
         let result = self
@@ -2377,6 +2416,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
+        let links: Vec<Link> = links.into_iter().map(prefixes::expand_link).collect();
         for link in &links {
             link.validate()?;
         }
@@ -2476,7 +2516,11 @@ impl PerspectiveInstance {
                 crate::billing::check_compute_credits(agent_did)?;
             }
         }
-        let addition_links: Vec<Link> = mutations.additions.into_iter().map(Link::from).collect();
+        let addition_links: Vec<Link> = mutations
+            .additions
+            .into_iter()
+            .map(|input| prefixes::expand_link(Link::from(input)))
+            .collect();
         for link in &addition_links {
             link.validate()?;
         }
@@ -2643,6 +2687,7 @@ impl PerspectiveInstance {
         // The old link is a removal.
         refuse_monotonic_removal(&link, &link_status)?;
 
+        let new_link = prefixes::expand_link(new_link);
         check_consensus_rule_links([&new_link])?;
         let new_link_expression =
             LinkExpression::from(create_signed_link(new_link.normalize(), context)?);
@@ -2958,6 +3003,12 @@ impl PerspectiveInstance {
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         let mut reverse = false;
         let mut query = q.clone();
+        // A query names links by the same short forms as a write.
+        for term in [&mut query.source, &mut query.predicate, &mut query.target] {
+            if let Some(term) = term {
+                *term = prefixes::expand(term).into_owned();
+            }
+        }
 
         if let Some(until_date) = query.until_date.as_ref() {
             if let Some(from_date) = query.from_date.as_ref() {
@@ -3717,11 +3768,15 @@ impl PerspectiveInstance {
     /// the classification makes ends when the call's gate fires.
     pub fn subject_classes_of_stopped(
         &self,
-        stop: &EvalStop,
+        _stop: &EvalStop,
         uris: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, AnyError> {
         let resolver = self.shape_resolver();
-        super::subject_classes_of::subject_classes_of(stop, &self.sparql_store, &resolver, uris)
+        Ok(super::subject_classes_of::indexed_subject_classes_of(
+            &self.sparql_store,
+            &resolver,
+            uris,
+        ))
     }
 
     /// Cancellation-aware async variant of [`Self::sparql_query`].
@@ -4419,7 +4474,10 @@ impl PerspectiveInstance {
         );
         // Only the links the write changed count: a link added again, or removed when the
         // store did not hold it, does not.
-        let (added, removed) = self.sparql_store.apply_diff(&removals, &additions, own)?;
+        let (added, removed) = self
+            .sparql_store
+            .apply_diff(&removals, &additions, own)?
+            .counts;
         if touches {
             self.clear_shape_cache();
         }
@@ -4540,7 +4598,13 @@ impl PerspectiveInstance {
         if rewrites.is_empty() {
             return;
         }
-        self.clear_shape_cache();
+        if touches_shape(
+            rewrites
+                .iter()
+                .flat_map(|(old, new)| [&old.data, &new.data]),
+        ) {
+            self.clear_shape_cache();
+        }
         let diff = rewrite_diff(&rewrites);
         self.update_prolog_engines(diff.clone()).await;
         self.schedule_flow_consensus_pass(&diff);
@@ -5772,7 +5836,7 @@ impl PerspectiveInstance {
     }
 
     /// The shape node of `class_name`'s property `property`: the one its
-    /// shape lists under `sh://property` with that name.
+    /// shape lists under `http://www.w3.org/ns/shacl#property` with that name.
     fn property_node(&self, class_name: &str, property: &str) -> Result<Option<String>, AnyError> {
         let Some(class) = find_class(&self.sparql_store, class_name)? else {
             return Ok(None);
@@ -5782,7 +5846,7 @@ impl PerspectiveInstance {
             .query_links(
                 &EvalStop::none(),
                 Some(&class.shape_uri),
-                Some("sh://property"),
+                Some("http://www.w3.org/ns/shacl#property"),
                 None,
                 None,
                 None,
@@ -6375,7 +6439,7 @@ impl PerspectiveInstance {
     /// `null` and `""` clear the property instead: a `removeLink` with target
     /// `*` per predicate the setter writes, which removes every stored link
     /// there and prunes what the batch staged for it. A required property
-    /// (`sh://minCount` >= 1) refuses.
+    /// (`http://www.w3.org/ns/shacl#minCount` >= 1) refuses.
     async fn setter_commands(
         &self,
         class_name: &str,
@@ -7637,6 +7701,35 @@ mod tests {
     use fake::{Fake, Faker};
     use uuid::Uuid;
 
+    /// A class registered but not built — as a failed background build
+    /// leaves it — gets a new build when its *cached* shape is asked for
+    /// again, not only when the shape is first loaded.
+    #[test]
+    fn a_cached_shape_retries_its_index_build() {
+        use crate::perspectives::scope_index::test_support::message_shape;
+        use crate::perspectives::scope_index::Readiness;
+        use crate::perspectives::sparql_store::SparqlStore;
+
+        let store = SparqlStore::new(None).unwrap();
+        let cache = std::sync::RwLock::new(std::collections::HashMap::new());
+        let resolver = PerspectiveShapeResolver {
+            cache: &cache,
+            store: &store,
+        };
+        let shape = Arc::new(message_shape());
+        let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
+        cache.write().unwrap().insert("Message".to_string(), shape);
+        resolver.get_shape("Message").unwrap();
+        let start = std::time::Instant::now();
+        while store.scope_index_readiness(&rule) != Readiness::Ready {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the cached shape did not restart the class's index build"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// `online_agents` reports co-located managed users with the same
     /// predicate and window as the auto-processor supervisor (#1070): a user
     /// whose `last_seen` is inside `MANAGED_USER_ONLINE_WINDOW_S` is present for
@@ -8439,7 +8532,7 @@ mod tests {
         let shacl = r#"{
             "target_class": "we://Collection",
             "properties": [
-                { "path": "we://name", "name": "name", "datatype": "xsd://string",
+                { "path": "we://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                   "min_count": 1, "max_count": 1, "resolve_language": "literal" },
                 { "path": "we://children", "name": "children", "ordering": "linkedList" },
                 { "path": "we://tags", "name": "tags" }
@@ -10085,12 +10178,12 @@ mod tests {
 
     /// A minimal class for the verdict tests: a constructor and one scalar
     /// property (`title`) declared `local: true` with a setter — so every
-    /// kind of definition link exists to corrupt: `rdf://type`, `ad4m://shape`,
-    /// `sh://path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
+    /// kind of definition link exists to corrupt: `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://shape`,
+    /// `http://www.w3.org/ns/shacl#path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
     const VERDICT_SDNA: &str = r#"{
       "target_class": "ns://Verdicted",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Verdicted"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Verdicted"}
       ],
       "properties": [
         {"path":"ns://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true,
@@ -10127,7 +10220,7 @@ mod tests {
 
     /// A class's schema reads only the links that count — the same
     /// `proof.valid == Some(true)` cut a model query makes on the reifier.
-    /// A `rdf://type` or `ad4m://shape` link that does not count registers
+    /// A `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` or `ad4m://shape` link that does not count registers
     /// nothing: `get_shape` answers `MissingShape` and the class listing
     /// does not name it, exactly as if the definition had never arrived.
     #[tokio::test]
@@ -10138,7 +10231,10 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "rdf://type")],
+            &[(
+                "ns://Typed",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            )],
             &signer,
         );
         store_shacl_links(
@@ -10187,7 +10283,10 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "rdf://type")],
+            &[(
+                "ns://Typed",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            )],
             &signer,
         );
         store_shacl_links(
@@ -10210,7 +10309,7 @@ mod tests {
         assert_eq!(names, ["Counted"]);
     }
 
-    /// `sh://path` is a required join in the shape read: the property drops
+    /// `http://www.w3.org/ns/shacl#path` is a required join in the shape read: the property drops
     /// out of the shape when the only link asserting it does not count. The
     /// OPTIONAL fields are cut the same way — an `ad4m://local` that does
     /// not count leaves the property Shared.
@@ -10222,7 +10321,7 @@ mod tests {
             &perspective,
             "Pathed",
             VERDICT_SDNA,
-            &[("Pathed.title", "sh://path")],
+            &[("Pathed.title", "http://www.w3.org/ns/shacl#path")],
             &signer,
         );
         store_shacl_links(
@@ -10239,7 +10338,7 @@ mod tests {
             .expect("the rest of the shape counts, so it loads");
         assert!(
             !pathed.properties.iter().any(|p| p.name == "title"),
-            "a property whose only sh://path does not count is no property: {:?}",
+            "a property whose only http://www.w3.org/ns/shacl#path does not count is no property: {:?}",
             pathed
                 .properties
                 .iter()
@@ -10537,6 +10636,18 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(scanned, expected, "the reifier scan");
+        // The mark is a boolean, so a client's own query compares it with `true`.
+        let bots = perspective
+            .sparql_store
+            .query(
+                &EvalStop::none(),
+                "SELECT ?o WHERE { ?r <ad4m://ontology/byBot> ?b ; \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t . \
+                 FILTER(?b = true) BIND(OBJECT(?t) AS ?o) }",
+            )
+            .unwrap();
+        assert!(bots.contains("ad4m://by-bot"), "{bots}");
+        assert!(!bots.contains("ad4m://by-device"), "{bots}");
         map.forget(&log.scid());
     }
 
@@ -11652,7 +11763,7 @@ mod tests {
                     "path": "t://tag",
                     "name": "tags",
                     "collection": true,
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 0,
                     "writable": true,
                     "setter": [{"action": "addLink", "source": "this", "predicate": "t://tag", "target": "value"}]
@@ -11770,13 +11881,13 @@ mod tests {
         let shacl = r#"{
             "target_class": "t://Cache",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "t://Cache"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Cache"},
                 {"action": "addLink", "source": "this", "predicate": "t://state", "target": "literal:string:init"}
             ],
             "destructor_actions": [],
             "properties": [
                 {
-                    "path": "t://state", "name": "state", "datatype": "xsd://string",
+                    "path": "t://state", "name": "state", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true, "local": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://state", "target": "value"}]
                 },
@@ -11785,7 +11896,7 @@ mod tests {
                     "setter": [{"action": "addLink", "source": "this", "predicate": "t://mark", "target": "value"}]
                 },
                 {
-                    "path": "t://title", "name": "title", "datatype": "xsd://string",
+                    "path": "t://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://title", "target": "value"}]
                 }
@@ -11842,7 +11953,12 @@ mod tests {
             "a property that declares no `local` must stay shared",
         );
         assert_eq!(
-            status_of(&perspective, "t://cache/1", "rdf://type").await,
+            status_of(
+                &perspective,
+                "t://cache/1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            )
+            .await,
             vec![LinkStatus::Shared],
             "a class marker on no local property's predicate must stay shared",
         );
@@ -11918,13 +12034,13 @@ mod tests {
         let shacl = r#"{
             "target_class": "t://Flow",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "t://Flow"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Flow"},
                 {"action": "addLink", "source": "this", "predicate": "t://current_state", "target": "literal:string:init"}
             ],
             "destructor_actions": [],
             "properties": [
                 {
-                    "path": "t://current_state", "name": "currentState", "datatype": "xsd://string",
+                    "path": "t://current_state", "name": "currentState", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://current_state", "target": "value", "local": true}]
                 }
@@ -12187,7 +12303,7 @@ mod tests {
             r#"{{
                 "target_class": "{ns}{class}",
                 "properties": [
-                    {{ "path": "{ns}name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }}
+                    {{ "path": "{ns}name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }}
                 ]
             }}"#,
             ns = namespace,
@@ -12661,8 +12777,8 @@ mod tests {
         let changed = r#"{
             "target_class": "ns://Recipe",
             "properties": [
-                { "path": "ns://name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" },
-                { "path": "ns://serves", "name": "serves", "datatype": "xsd://integer", "max_count": 1 }
+                { "path": "ns://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" },
+                { "path": "ns://serves", "name": "serves", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "max_count": 1 }
             ]
         }"#;
         let result = perspective
@@ -12691,7 +12807,7 @@ mod tests {
                 r#"{{
                     "target_class": "ns://Post",
                     "properties": [
-                        {{ "path": "ns://title", "name": "title", "datatype": "xsd://string" }},
+                        {{ "path": "ns://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string" }},
                         {{ "path": "ns://writer", "name": "writer", {datatype}
                            "relation_kind": "hasOne", "class": "ns://AuthorShape",
                            "target_class_name": "Author" }}
@@ -12731,7 +12847,10 @@ mod tests {
 
         // Re-registering the existing class with both options.
         let err = perspective
-            .register_shape_json(&post_shacl(Some("xsd://string")), &ctx)
+            .register_shape_json(
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")),
+                &ctx,
+            )
             .await
             .expect_err("both datatype and class must be refused");
         assert!(err.to_string().contains("datatype"), "{err}");
@@ -12747,7 +12866,8 @@ mod tests {
         // a valid entry comes first: nothing of either may be written.
         perspective
             .register_shape_json(
-                &post_shacl(Some("xsd://string")).replace("ns://Post", "ns://Draft"),
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string"))
+                    .replace("ns://Post", "ns://Draft"),
                 &ctx,
             )
             .await
@@ -12757,7 +12877,7 @@ mod tests {
             .register_shapes(
                 [
                     post_shacl(None).replace("ns://Post", "ns://Note"),
-                    post_shacl(Some("xsd://string")),
+                    post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")),
                 ]
                 .iter()
                 .map(|json| serde_json::from_str(json).expect("shape JSON"))
@@ -12892,7 +13012,7 @@ mod tests {
                 {
                     "path": "blog://title",
                     "name": "title",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "writable": true,
                     "resolve_language": "literal",
@@ -12975,7 +13095,7 @@ mod tests {
                 {
                     "path": "blog://title",
                     "name": "title",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "resolve_language": "literal"
                 },

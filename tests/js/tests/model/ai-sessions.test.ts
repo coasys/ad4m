@@ -488,13 +488,13 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
       const ns = `flood://c${i}/`;
       const shape = new SHACLShape(`${ns}FloodClass${i}`);
       shape.setConstructorActions([
-        { action: "addLink", source: "this", predicate: "rdf://type", target: `${ns}FloodClass${i}` },
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: `${ns}FloodClass${i}` },
       ]);
       for (let j = 0; j < 8; j++) {
         shape.addProperty({
           name: `property${j}`,
           path: `${ns}property${j}`,
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
           maxCount: 1,
           writable: true,
           setter: [
@@ -561,7 +561,7 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
       const shape = new SHACLShape(`${ns}BigClass${i}`);
       shape.interpretationHint = `class ${i}: ${HINT}`;
       shape.setConstructorActions([
-        { action: "addLink", source: "this", predicate: "rdf://type", target: `${ns}BigClass${i}` },
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: `${ns}BigClass${i}` },
       ]);
       await p.registerShapes([shape]);
     }

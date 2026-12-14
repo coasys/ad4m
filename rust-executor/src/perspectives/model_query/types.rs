@@ -6,6 +6,7 @@
 //! [`ShapeProperty`], [`ShapeRelation`]) and the query execution plan
 //! ([`InstanceQueryPlan`]).
 
+use crate::types::prefixes;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -277,6 +278,7 @@ pub enum Scope {
     },
     Raw {
         id: String,
+        #[serde(deserialize_with = "prefixes::deserialize_term")]
         predicate: String,
     },
     /// Bounded traversal from one or more anchors — see [`Traverse`](Scope::Traverse).
@@ -310,7 +312,7 @@ pub enum Scope {
         /// record reaches whatever holds it. A containment walk's
         /// intermediate nodes are any container, not instances of the queried
         /// class; only the rows are.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
         predicate: Option<String>,
         /// Follow the predicate as far as it goes, rather than one step.
         ///
@@ -575,7 +577,7 @@ pub struct ModelQueryInput {
     /// Hydrate from links whose signature did not verify as well.
     ///
     /// By default a row whose link does not carry a stored `proofValid` of
-    /// `"true"` is withheld (see
+    /// `true` is withheld (see
     /// [`proof_valid_filter`](super::sparql_builder::proof_valid_filter)). This
     /// is the opt-out for a caller that wants to *display* an unverified claim —
     /// a UI marking a value "unverified". Anything that acts on the data (a vote
@@ -587,7 +589,7 @@ pub struct ModelQueryInput {
     /// [`super::links`]. Reaches predicates the shape does not declare
     /// (annotation links such as revocation tombstones), and dates and
     /// attributes each link separately rather than the instance as a whole.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
     pub links: Option<Vec<String>>,
     /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
     /// over links the query's `linkStatus` / `includeUnverified` admit, one
@@ -1076,6 +1078,11 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
+    /// Store-backed resolvers check that this shape has a usable membership rule.
+    fn has_type_rule(&self, _class: &str) -> bool {
+        true
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 
