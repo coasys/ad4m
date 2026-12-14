@@ -111,6 +111,9 @@ pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), Strin
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
+    // One read transaction: every line comes from one snapshot, even while the store serves.
+    conn.execute_batch("BEGIN DEFERRED")
+        .map_err(|e| format!("begin read: {e}"))?;
     let mut logs = stored(
         "logs",
         conn.prepare("SELECT scid, created_at, admitted_by FROM logs ORDER BY created_at, scid"),
@@ -157,7 +160,8 @@ fn identity_of(
 ) -> Result<ExportedIdentity, String> {
     let admitted_by = match admitted_by {
         "vouch" => Admission::Vouch,
-        _ => Admission::Brake,
+        "brake" => Admission::Brake,
+        other => return Err(format!("{scid}: unknown admission {other:?}")),
     };
     let (mut events, mut appended_at) = (Vec::new(), Vec::new());
     let mut entries = stored(

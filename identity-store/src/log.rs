@@ -748,6 +748,12 @@ impl Store {
                 "an identity has at least one event, and one appendedAt per event",
             ));
         }
+        if appended_at.windows(2).any(|w| w[1] < w[0]) {
+            return Err(ApiError::invalid(
+                "malformed",
+                "appendedAt never goes back: the old store appended the events in order",
+            ));
+        }
         if events.len() as u64 > MAX_LOG_EVENTS {
             return Err(ApiError::invalid(
                 "log-full",

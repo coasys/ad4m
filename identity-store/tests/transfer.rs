@@ -329,6 +329,36 @@ async fn a_tampered_line_is_refused_and_reported_and_the_others_import() {
 }
 
 #[tokio::test]
+async fn an_append_time_that_goes_back_is_refused() {
+    let b = build().await;
+    let ndjson = String::from_utf8(exported(&b.t)).unwrap();
+    let mut lines: Vec<String> = ndjson.lines().map(str::to_string).collect();
+    let i = lines
+        .iter()
+        .position(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["appendedAt"]
+                .as_array()
+                .is_some_and(|a| a.len() > 1)
+        })
+        .expect("an identity with two events");
+    let mut line: Value = serde_json::from_str(&lines[i]).unwrap();
+    let first = line["appendedAt"][0].as_u64().unwrap();
+    // Backdate the second event to before the first.
+    line["appendedAt"][1] = Value::from(first - 1);
+    let scid = line["scid"].as_str().unwrap().to_string();
+    lines[i] = line.to_string();
+    let fresh = TestStore::new();
+    let (summary, errors) = imported(&fresh, lines.join("\n").as_bytes());
+    assert_eq!(summary.failed, 1, "{errors}");
+    assert!(errors.contains(&format!("scid {scid}")), "{errors}");
+    assert!(errors.contains("appendedAt never goes back"), "{errors}");
+    assert_eq!(
+        fresh.get(&format!("/v1/heads/{scid}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn importing_twice_refuses_every_identity_and_changes_nothing() {
     let b = build().await;
     let ndjson = exported(&b.t);

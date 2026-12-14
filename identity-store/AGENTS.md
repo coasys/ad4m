@@ -342,7 +342,8 @@ tests name them by these names.
   `identity-store import` into an empty database with the new one ("Export and import", below).
 - **Export and import**: `identity-store export [--db <file>]` streams every identity of the
   database (default `IDENTITY_STORE_DB`) as NDJSON on stdout, reading the file directly and
-  read-only (a missing file is an error and creates nothing); a count goes to stderr.
+  read-only (a missing file is an error and creates nothing) in one read transaction, so every
+  line comes from one snapshot while the store keeps serving; a count goes to stderr.
   `identity-store import [--db <new-file>]` reads NDJSON on stdin into the database through the
   functions the routes use: the fold of every event, first-event authentication, fork recording
   with the one-fork-per-master rule (so the freeze state follows), the key index, the feed, the
@@ -350,7 +351,7 @@ tests name them by these names.
   - **Format**: one JSON object per line. An identity line is `{scid, events, appendedAt,
     rivals, admittedBy, createdAt, headTime, agentRecord, privateRecord, privateReceipt}`:
     `events` are the stored event texts in seq order, `appendedAt` the store's append time of
-    each (a revoke's `since` is checked against it), `rivals` the recorded fork events,
+    each (a revoke's `since` is checked against it, so a line whose times go back is refused), `rivals` the recorded fork events,
     `admittedBy` is `vouch` or `brake`, `headTime` the time of the signed head, `agentRecord`
     the `did:scid` agent record or null, `privateRecord` and `privateReceipt` the sealed record with
     the old store's receipt (both or neither). A `did:key` agent record belongs to no log and
