@@ -206,8 +206,8 @@
 //! its publish promotes the key its vault staged once the log's current master index is the
 //! staged one, leaves a key staged ahead of the log (its publish may still land) and discards
 //! one behind it; a device whose vault keeps a master key the
-//! log has replaced takes the new one when the rotating app sent it; when none waits (the push
-//! failed, or the device was offline past it), it forgets the replaced key and asks for the
+//! log has rotated out takes the new one when the rotating app sent it; when none waits (the push
+//! failed, or the device was offline past it), it forgets the rotated-out key and asks for the
 //! new one with a `send-master` request, which a holder answers ([`super::requests::answer`]).
 //! It forgets a key only when the vault's authenticated index ([`Vault::master_index`]) is
 //! known and behind the log's current master: never on an unknown index.
@@ -225,7 +225,7 @@
 //! the log's current `masterIndex`, a vault id that is not this device's vault, whose own
 //! holder fact says the same, on a device
 //! key valid at the head that the log lets keep it ([`may_keep_master`], never the record's
-//! kind; a key only offered, an entry without an index, with a replaced one or without a vault
+//! kind; a key only offered, an entry without an index, with a rotated-out one or without a vault
 //! id, a mark another key wrote, another device key on this vault, or the 12 words, do not
 //! count). The removal first reserves itself in the vault ([`Vault::reserve_removal`], which
 //! stops the holder marks and proofs in flight) and answers an error when the vault cannot say
@@ -608,7 +608,7 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
 ///
 /// `true` counts only for the master pushed (the current one of `chain`, the log it was pushed
 /// on) or a later one: a device
-/// whose entry says `true` with the index of a replaced master holds a stale key and is
+/// whose entry says `true` with the index of a rotated-out master holds a stale key and is
 /// offered the current one like any other ([`Change::Offered`]).
 pub(crate) async fn mark_offered<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -1042,7 +1042,7 @@ pub(crate) fn commit_own(
 /// A receipt that carries a recovery key (a create's) also owes the record a recovery pair:
 /// after a version without one ([`Marked::recoverable`]) it stays, whether the mark met it or a
 /// newer receipt above it, and a refresh installs the key as the master. Only for the index the
-/// vault keeps: after a rotation the replaced master's attestation installs nothing.
+/// vault keeps: after a rotation the rotated-out master's attestation installs nothing.
 pub(crate) fn clear_own(
     vault: &dyn Vault,
     scid: &str,
@@ -1730,14 +1730,14 @@ pub enum Refreshed {
     /// A take whose record write was refused while the record's recovery pair waited on the
     /// new master is completed with it ([`complete_taken`]).
     Taken(Taken),
-    /// None waited: the vault forgot the replaced key, and a `send-master` request (its id)
+    /// None waited: the vault forgot the rotated-out key, and a `send-master` request (its id)
     /// asks a holder for the current one.
     Asked(String),
     /// The identity ended, so no master key is current and none is asked for: the vault forgot
     /// the key it kept.
     Ended,
     /// None waited, and the vault keeps no master key of the identity, cannot tell which one
-    /// it keeps ([`Vault::master_index`] is `None`), or keeps a still-replaced key at another
+    /// it keeps ([`Vault::master_index`] is `None`), or keeps a still rotated-out key at another
     /// index than the one read (installed by another app in between: [`Forgot::Kept`]).
     /// Nothing was forgotten and nothing asked. A device that never held it asks with
     /// [`super::requests::ask_for_master`]. With no key kept, the record can have been
@@ -1745,7 +1745,7 @@ pub enum Refreshed {
     Unknown,
 }
 
-/// A device whose vault may keep a replaced master key of `did`, its executor's identity, or a
+/// A device whose vault may keep a rotated-out master key of `did`, its executor's identity, or a
 /// staged one: brings the vault to the log's current master where it can, in this order.
 ///
 /// 1. A key staged by a rotation on this computer (cut off between its publish and its
@@ -1791,7 +1791,7 @@ pub enum Refreshed {
 /// 4. The current master waits in the inbox: taken ([`take_master`], [`Refreshed::Taken`]);
 ///    a take whose record write was refused [`ClientError::RecoveryNeedsReattest`] is
 ///    completed by [`complete_taken`] with the master just taken.
-/// 5. The vault's key is **known** to be replaced ([`Vault::master_index`], authenticated,
+/// 5. The vault's key is **known** to be rotated out ([`Vault::master_index`], authenticated,
 ///    names an index behind the log's current master): a `send-master` request asks a holder
 ///    for the current one, and then the vault forgets the old key ([`Refreshed::Asked`]), so
 ///    a post that fails leaves it for the next refresh.

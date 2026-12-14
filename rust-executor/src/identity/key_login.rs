@@ -1024,8 +1024,8 @@ pub fn session_info(session: &Session) -> SessionInfo {
     let role = match &session.principal {
         Principal::Operator => SessionRole::Operator,
         Principal::Custody => SessionRole::Custody,
-        Principal::Agent(AgentContext::Managed { .. }) => SessionRole::Tenant,
-        Principal::Agent(AgentContext::Main) => SessionRole::App,
+        Principal::Agent(agent) if agent.managed_did().is_some() => SessionRole::Tenant,
+        Principal::Agent(_) => SessionRole::App,
         Principal::Anonymous => SessionRole::Anonymous,
     };
     let binding = session.key_binding();

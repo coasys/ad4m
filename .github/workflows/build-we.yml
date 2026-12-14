@@ -7,8 +7,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - we
-      - .gitmodules
+      - we.ref
       - scripts/build-we.sh
       - scripts/link-we.cjs
       - scripts/we-build-info.cjs

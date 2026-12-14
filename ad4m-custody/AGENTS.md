@@ -56,7 +56,7 @@ unlock too would close the gap, but the main window's state reads it on every ca
 The crate runs the identity client's flows — make the identity, add a device, unlink one, revoke
 one — and reaches the executor only over its RPC with the custody credential. It is its own crate so
 nothing of it links the executor; `tests/boundary.rs` keeps it so. No Windows: the desktop apps
-start there without identity. The word steps (make from new words, restore, replace the master key)
+start there without identity. The word steps (make from new words, restore, rotate the master key)
 are `ad4m-identity-steps`, which the phone's `ad4m-phone-custody` runs too; this crate holds the
 identity window's conversation and its vault around them.
 
@@ -232,7 +232,7 @@ The same folder keeps what the identity client asks its vault to remember, none 
   a publish whose answer was lost is sent again rather than signed over. Keeping is a
   compare-and-set: a flow that finds another event at its seq or past it, in that slot or in the head
   mark below, keeps and publishes nothing, unless it is the kept event its log check chose to
-  replace. One whose publish the store refused stays kept, written with `"refused": true`, and is not
+  rotation. One whose publish the store refused stays kept, written with `"refused": true`, and is not
   sent again, also after a restart. Keeping an event again clears the mark, and forgetting the event
   removes it.
 - `head-used.json`: the newest key-log head a use of the master key was served with. A log that is
@@ -249,7 +249,7 @@ is an error, not an empty start, since an empty start would accept the older log
 the app resets a lost mark (`src/pending.rs`).
 
 `holder-facts.json` keeps, per identity, this computer's holder fact once the kept master key has
-proven it (below). It is kept only beside a key at the index it names, goes when that key is replaced
+proven it (below). It is kept only beside a key at the index it names, goes when that key is rotated out
 or forgotten, and is not secret.
 
 One more list, `owed-marks.json`, names the identities whose private record may not yet say what
@@ -259,7 +259,7 @@ its kept key has no proven fact makes it too. It is cleared only when the holder
 the kept key lands, the vault keeps the proof of a kept key, and the custody epoch is still the one
 that write started from, compared and removed under one lock: the entry stays when the kept key
 changed during the write. A mark a flow wrote itself does not clear the entry, so the next try writes
-it once more. A link, unlink, revoke, answered request, master key replacement and restore try before
+it once more. A link, unlink, revoke, answered request, master key rotation and restore try before
 their last screen, with no key sent again; `publicState` does not. Writing a fact already proven
 needs only the device key (the identity client's `hold_mark`). Proving one, and a record whose
 recovery key waits for the master's attestation, need the master's signature
@@ -300,7 +300,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | `ask-master`     | a linked device                | "Ask for master key": posts a `send-master` request for a holder to answer                                                                                      |
 | `answer-request` | a computer with the master key | answers another device's `send-master` or `confirm-revoke` request, on the person's yes                                                                         |
 | `rename`         | a computer with the master key | names a device in the identity's private record                                                                                                                 |
-| `replace-master` | a device of the identity       | "Replace master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                              |
+| `rotate-master`  | a device of the identity       | "Rotate master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                               |
 | `restore`        | a computer of no identity yet  | "Restore with recovery phrase": finds the identity, ticks its devices to lock out (with the "Missing since" time), rotates, revokes them and adds this computer |
 | `remove-master`  | a computer with the master key | on sign out: forgets this computer's copy of the master key; refused when it is the only copy                                                                   |
 
@@ -308,7 +308,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 and again once the devices to lock out are chosen, right before the rotation. A computer that joined
 one while the choice was open gets "This computer already speaks for …", and nothing is signed.
 
-`revoke` carries `rotate`: "Also replace master key", ticked by default when the key log says the
+`revoke` carries `rotate`: "Also rotate master key", ticked by default when the key log says the
 device revoked may still hold the master key (`mayHoldMaster`, below). A revoke alone leaves that copy valid; with the choice the window takes the 12
 words, publishes a `rotate` to master _n_+1 that names no key (the device to revoke is never sent
 the new master key), then a separate `revoke` signed by _n_+1, so the revoked copy signs nothing
@@ -318,7 +318,7 @@ with that second event, as it does for a plain revoke.
 **`rotated-not-revoked`.** The rotation is public once published; when the revoke after it fails
 (the store refuses a `since` before the device's add or after now, or the executor does not answer),
 the step does not say nothing changed. It shows "Device not revoked yet" (or "Devices not revoked
-yet"): the master key was replaced, the devices are not revoked, and why (the store's refusal of the
+yet"): the master key was rotated, the devices are not revoked, and why (the store's refusal of the
 time in words; any other refusal as a plain sentence, never the executor's raw error, which only the
 log keeps). It names each device by the record's name (`names`, parallel to `keyIds`), by key id where
 the record names none. The names are read before the rotation, which rewrites the record without the
@@ -335,13 +335,13 @@ this computer; until it succeeds `enrol` and `finish` refuse). "Close" leaves th
 The pending revoke (`PendingRevoke`) lives only in the running step. Closing the window, or a
 restart of the app, ends the retry and its `since`; nothing resumes it. The devices stay unlinked by
 the rotation, which blocks new links but does not flag the links they already made. The manual way
-is the Devices list: Revoke on the unlinked key, with "Also replace master key" unticked.
+is the Devices list: Revoke on the unlinked key, with "Also rotate master key" unticked.
 
 The retry signs from the words and never stores a key, and when the first call fails after the
 rotation, the client does not say whether this computer kept the new master key. So after a retry
 that publishes, the service asks the vault: a key the rotation left staged is promoted, and when no
 key at the rotation's index or later is kept, the step shows `master-not-kept` ("Enter recovery
-phrase" replaces the master key once more) instead of `master-replaced`. For an answered request the
+phrase" rotates the master key once more) instead of `master-rotated`. For an answered request the
 same check runs. A restore needs none: its `enrol` keeps the key and reports a failure as
 `restore-not-linked`.
 
@@ -351,8 +351,8 @@ what was typed, and no suggestion is made; words of another identity, or no iden
 without publishing anything. Once a step leaves the words screen the fields are emptied and no
 later screen, log line or reply carries a word.
 
-After a rotation the other devices that kept the master key hold a replaced one. Each `publicState`
-compares the master index this computer keeps with the log's: a replaced key is forgotten and the
+After a rotation the other devices that kept the master key hold a rotated-out one. Each `publicState`
+compares the master index this computer keeps with the log's: a rotated-out key is forgotten and the
 current one asked for from a holder (`send-master`, through `refresh_master`). While a master key
 waits in the inbox it leaves both as they are, and the person accepts it. A log read behind never
 makes it forget a current key. Nobody started that read, so it opens no key
@@ -381,7 +381,7 @@ index was stored with the key answers `null`; it still unlocks, and the log deci
 `publicState` reports `holdsMaster: { index }`.
 
 That index is not worked out afterwards: a key saved without one (by an earlier development build)
-is not replaced ("Also replace master key" on a revoke included), restored over or removed here. Each
+is not rotated ("Also rotate master key" on a revoke included), restored over or removed here. Each
 of those steps says so and changes nothing, and
 "Remove from this computer" reports the key removed only when the vault no longer holds it. To go on,
 delete the item by hand: `coasys.identity/<scid>` in the macOS keychain (service `org.coasys.app`) or
@@ -404,7 +404,7 @@ another app staged since. A stage replaces any staged key at its index or behind
 one that comes late, over a key staged at a later index, writes nothing and the step asks to try
 again. A key staged
 before tokens were kept has none, and only a read whose log is past it discards it. A read that
-forgets a replaced kept key (the log is past it and no key waits in the inbox) leaves the staged slot
+forgets a rotated-out kept key (the log is past it and no key waits in the inbox) leaves the staged slot
 alone, since a rotation's publish may be on its way. `remove-master` (the logout) writes the record
 first (this computer keeps no master key), then acknowledges every master-key message waiting in its
 inbox, so a later take cannot bring the removed key back, and only then forgets the kept
@@ -458,9 +458,9 @@ adds up over many recoveries of one identity. The same holds when the epochs fil
 lost together: the folder then looks as if it never counted, and the next entry is a fresh
 incarnation. Neither is rollback protection against a whole custody folder restored or deleted.
 
-The person reaches that recovery with their 12 words: through **"Replace master key"** on a
+The person reaches that recovery with their 12 words: through **"Rotate master key"** on a
 computer linked to the identity, and through **"Restore with recovery phrase"** on one not linked
-yet (where "Replace master key" is refused) — before the restore's rotation stages, and again before each
+yet (where "Rotate master key" is refused) — before the restore's rotation stages, and again before each
 "Try again" at linking after it. When the identity's epoch is lost, the step first checks that the
 typed words make the log's current master (the check the client's `rotate` makes before it
 publishes), then recovers the epoch, then goes on. Words that are not the identity's recover
@@ -486,7 +486,7 @@ change costs a removal one more read (it answers `Kept`), while an epoch written
 let a crash between the two leave a newer key under an old epoch, which a stale removal would delete.
 
 Promoting can fail after the publish, for example when the keychain refuses the update or the unlock
-is cancelled. The key **was** replaced all the same. The window says so ("New master key not saved",
+is cancelled. The key **was** rotated all the same. The window says so ("New master key not saved",
 `master-not-kept`), and "Enter recovery phrase" rotates once more and keeps that
 key. The note of that second rotation replaces what the first left undone of its hand-over (apps not
 reached, device list not updated); a warning that an answered request was not removed and may still
@@ -502,7 +502,7 @@ Restore works the same way: the rotation is published first, then the lock-out i
 ticked devices from the `since` the person picked (the same "Missing since" wording as the revoke
 screen; empty is now). A failed revoke is `rotated-not-revoked` above. When "Revoke now" itself fails
 for another reason (the log cannot be read or has moved), the step still says the master key was
-replaced, and to restore with the phrase again to revoke the devices. A computer not linked yet that
+rotated, and to restore with the phrase again to revoke the devices. A computer not linked yet that
 already keeps a sealed key of this identity asks for that key's passphrase, once the words have named
 the identity, even where a new key would go to a store that asks for none. If adding this computer fails after
 that, the window says the identity is restored but this computer is not linked yet
@@ -519,7 +519,7 @@ What did not happen yet is said on the last screen (`Linked.note`):
 - **The master key** a device was given waits in `<custody dir>/pending-pushes.json` until the store
   answers its put: it took it, or refused it for good (any refusal but a 5xx or 429). A failure
   before the put keeps it. The list is retried when a step the person started unlocks this computer's
-  master key (a link, an answer, an unlink, a revoke, a replace or a restore), and by `retry-send`,
+  master key (a link, an answer, an unlink, a revoke, a rotation or a restore), and by `retry-send`,
   which does only that. `publicState` says `unsent` while the list holds one.
 - **The private record** (names, kinds, who keeps the master key) is written after each link,
   revoke, rename and answer; the client merges a write that raced another device's. A write that
@@ -557,15 +557,15 @@ fingerprint of its signing key; a `confirm-revoke` card names each key it would 
 log does not list. Whether a device **may still hold a valid master key** — on that card and on the
 `revoke` step's confirmation (`mayHoldMaster`) — is the log's too: it made the identity, or the
 claim it joined with said `canKeepMaster`. A record saying `holdsMaster: false` does not hide that,
-and a revoke does not change the master key, so the person is told to replace it. Nor does an
+and a revoke does not change the master key, so the person is told to rotate it. Nor does an
 unlink: the status lists every revoked or unlinked key that may still hold it (`endedHolders`, from
 `keylog::ended_holders`), and the device list warns on those rows. A key counts only when the log let
 it keep the master key and its first end (its unlink or its revoke, whichever came first) is after
-the last rotation: a rotation replaced what a device that ended before it could hold. "Revoke and
-replace master key" and a restore's lock-out rotate at seq _r_, unlinking the devices they revoke
+the last rotation: a rotation rotated out what a device that ended before it could hold. "Revoke and
+rotate master key" and a restore's lock-out rotate at seq _r_, unlinking the devices they revoke
 (the new key goes to none of them), then revoke them at _r_+1. Their first end is the rotation, so
 they are not listed. The device list (`deviceRows`) follows the same rule. A `confirm-revoke`
-request that also asks to replace the master key goes on, after the yes, to the 12 words, and the
+request that also asks to rotate the master key goes on, after the yes, to the 12 words, and the
 answer is the same: a `rotate` that unlinks the targets, then a `revoke` of them signed by the new
 master key.
 

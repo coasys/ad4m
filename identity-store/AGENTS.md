@@ -302,7 +302,7 @@ tests name them by these names.
   bounds from one walk of the state (`held::fold_bytes_of`, a `FoldBytes {total, live}`):
   the **live part** of one log's fold, the fold without the records of keys revoked at the
   head (`KeyRecord::revoked` set: device keys revoked, with their strings and map
-  entries, and masters a `rotate` replaced, with their strings), at most `LOG_FOLD_BYTES`;
+  entries, and masters a `rotate` rotated out, with their strings), at most `LOG_FOLD_BYTES`;
   the **whole fold** (`total`, what `held::held_bytes_of` gives and the held folds count;
   revoked records stay in it in full, as `held::state_before` rebuilds earlier states from
   them) at most twice it. The masters' vector, the event hashes and the fixed part count in

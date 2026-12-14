@@ -219,21 +219,21 @@ Here's how a Todo class maps to SHACL:
     # SHACL shapes are stored as links in the perspective:
 
     # The class index: the class IRI is a subject class and has a shape
-    (todo://Todo) --rdf://type--> (ad4m://SubjectClass)
+    (todo://Todo) --rdf:type--> (ad4m://SubjectClass)
     (todo://Todo) --ad4m://shape--> (todo://TodoShape)
 
     # The shape and its properties:
-    (todo://TodoShape) --rdf://type--> (sh://NodeShape)
-    (todo://TodoShape) --sh://targetClass--> (todo://Todo)
-    (todo://TodoShape) --sh://property--> (todo://Todo.state)
+    (todo://TodoShape) --rdf:type--> (sh:NodeShape)
+    (todo://TodoShape) --sh:targetClass--> (todo://Todo)
+    (todo://TodoShape) --sh:property--> (todo://Todo.state)
 
     # Property shape for "state": the node is {namespace}{Class}.{name},
     # so the property name comes from the node
-    (todo://Todo.state) --rdf://type--> (sh://PropertyShape)
-    (todo://Todo.state) --sh://path--> (todo://state)
-    (todo://Todo.state) --sh://datatype--> (xsd://string)
-    (todo://Todo.state) --sh://maxCount--> (literal:1^^xsd:integer)
-    (todo://Todo.state) --sh://minCount--> (literal:1^^xsd:integer)
+    (todo://Todo.state) --rdf:type--> (sh:PropertyShape)
+    (todo://Todo.state) --sh:path--> (todo://state)
+    (todo://Todo.state) --sh:datatype--> (xsd:string)
+    (todo://Todo.state) --sh:maxCount--> (literal:1^^xsd:integer)
+    (todo://Todo.state) --sh:minCount--> (literal:1^^xsd:integer)
 
     # ... and so on for each property
     ```

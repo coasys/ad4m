@@ -222,7 +222,7 @@ fn answered_note(answered: requests::Answered) -> Option<String> {
         }
         // Only an answer with the words rotates, which the phone does not take.
         requests::Answered::Rotated { rotated, deleted } => {
-            (late("Master key replaced.", rotated.record), deleted)
+            (late("Master key rotated.", rotated.record), deleted)
         }
     };
     let left = deleted.err().map(|e| format!("{NOT_REMOVED} ({e})"));
@@ -318,8 +318,7 @@ pub(crate) fn vault_error(e: VaultError) -> PhoneKeyError {
             reason: "the master-key file does not match its tag".into(),
         },
         VaultError::StagedNewer { .. } => PhoneKeyError::Refused {
-            reason: "Your master key is being replaced on this phone. Try again in a moment."
-                .into(),
+            reason: "Your master key is being rotated on this phone. Try again in a moment.".into(),
         },
     }
 }

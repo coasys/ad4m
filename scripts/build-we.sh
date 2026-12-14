@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds one WE target (the `we/` submodule) against the ad4m code of this checkout. The release
-# workflows, the PR check and a developer all run this script.
+# Builds one WE target (the WE commit that `we.ref` pins, checked out in `we/`) against the ad4m code
+# of this checkout. The release workflows, the PR check and a developer all run this script. A
+# folder without a package.json is filled with a clone of the pinned commit.
 #
 #   scripts/build-we.sh <web|electron-linux|electron-mac|android|ios|agent-tools|verify>
 #
@@ -20,6 +21,8 @@
 # we/apps/we-web/dist).
 #
 # Environment:
+#   WE_DIR           the WE checkout (default: we/ of this checkout). A checkout at another commit
+#                    than we.ref is built with a warning, and fails in CI (CI=true)
 #   AD4M_EXECUTOR    electron, verify: the executor to package or test (default
 #                    target/release/ad4m-executor, from `pnpm build-libs`)
 #   AD4M_CUSTODY     electron: the ad4m-custody to package (default: built here)
@@ -40,7 +43,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-we="$root/we"
+we="${WE_DIR:-$root/we}"
 target="${1:-}"
 
 fail() {
@@ -56,7 +59,24 @@ case "$target" in
   *) fail "usage: build-we.sh <web|electron-linux|electron-mac|android|ios|agent-tools|verify>" ;;
 esac
 
-[ -f "$we/package.json" ] || fail "we/ is empty: run 'git submodule update --init we'"
+pin="$(tr -d '[:space:]' <"$root/we.ref")"
+case "$pin" in
+  *[!0-9a-f]* | "") fail "we.ref does not hold a commit hash" ;;
+esac
+if [ ! -f "$we/package.json" ]; then
+  echo "── build-we: clone WE at $pin into $we"
+  mkdir -p "$we"
+  git -C "$we" init --quiet
+  git -C "$we" fetch --quiet --depth 1 https://github.com/coasys/we.git "$pin"
+  git -C "$we" checkout --quiet FETCH_HEAD
+fi
+we_head="$(git -C "$we" rev-parse HEAD 2>/dev/null || true)"
+if [ "$we_head" != "$pin" ]; then
+  if [ "${CI:-}" = true ]; then
+    fail "$we is at ${we_head:-no commit}, but we.ref pins $pin"
+  fi
+  echo "build-we: warning: $we is at ${we_head:-no commit}, but we.ref pins $pin" >&2
+fi
 
 cargo_target="${CARGO_TARGET_DIR:-$root/target}"
 case "$cargo_target" in

@@ -4,7 +4,7 @@
 //! wires it, as a child of `perspective_instance` to reach its private state.
 //!
 //! A write through an abstract class dispatches to the record's own classes
-//! among those the abstract class reads (`subject_class_iris_of` ∩ the
+//! among those the abstract class reads (`indexed_class_iris_of` ∩ the
 //! resolution), by target class IRI on both sides: of two classes of one
 //! name, a record's write runs its own class's actions. An update runs each
 //! class's setter for the property that answers to the abstract name; a delete runs each class's destructor.
@@ -13,22 +13,28 @@
 
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::interaction_commands::{LanguageInteractionGroup, LanguageInteractionRun};
 use super::{Action, Command, Parameter, PerspectiveInstance};
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
     self, AbstractIndex, Resolution, ViewResolver,
 };
-use crate::perspectives::model_query::builtin_classes::{builtin, CONTAINER_URI};
+use crate::perspectives::model_query::builtin_classes::{
+    builtin, CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
+};
 use crate::perspectives::model_query::containment::{self, ContainmentEdges};
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::perspectives::shacl_parser::class_name_of;
+use crate::perspectives::sparql_store::type_index::{TypeRules, ALL_GRAPH};
 use crate::perspectives::sparql_store::EvalStop;
-use crate::perspectives::subject_classes_of::subject_class_iris_of;
+use crate::perspectives::subject_classes_of::{
+    class_rules, concrete_subject_classes, indexed_class_iris_of,
+};
 use serde_json::Value;
 
 /// What the installed shapes say about abstract classes, and how many times
@@ -67,11 +73,67 @@ pub(super) struct ReadTargets {
 /// The generation an unresolved subscription records: never a real one.
 pub(super) const UNRESOLVED: u64 = u64::MAX;
 
+/// What [`PerspectiveInstance::update_through_abstract`] built: the
+/// `execute_commands` runs and, beside them, the language interactions an
+/// `interact` command asks for — made before the runs, outside any batch (§3.3).
+pub(super) struct AbstractWrite {
+    pub(super) runs: Vec<Run>,
+    pub(super) interactions: Vec<LanguageInteractionRun>,
+}
+
 impl PerspectiveInstance {
     /// Drop every cached shape, and what was derived from them.
-    pub(in crate::perspectives) fn clear_shape_cache(&self) {
+    pub(crate) fn clear_shape_cache(&self) {
+        self.sparql_store.invalidate_types();
         self.shape_cache.write().unwrap().clear();
         self.forget_derived_shapes();
+        self.refresh_type_index();
+    }
+
+    /// Give the store's type index the rules of the installed shapes, so it classifies every
+    /// subject again. On failure readers keep using structural membership.
+    pub(in crate::perspectives) fn refresh_type_index(&self) {
+        let generation = self.sparql_store.invalidate_types();
+        if let Err(e) = self
+            .sparql_store
+            .publish_types(generation, self.try_refresh_type_index())
+        {
+            log::warn!("type index: not refreshed: {e}");
+        }
+    }
+
+    fn try_refresh_type_index(&self) -> Result<TypeRules, AnyError> {
+        #[cfg(test)]
+        if super::FAIL_REFRESH.with(|v| v.get()) {
+            return Err(anyhow::anyhow!("injected refresh failure"));
+        }
+        let resolver = self.shape_resolver();
+        let mut rules = TypeRules {
+            classes: class_rules(
+                &resolver,
+                concrete_subject_classes(&EvalStop::none(), &self.sparql_store)?,
+            ),
+            ..TypeRules::default()
+        };
+        // Container reads class-less holders too, so it stays out of the index.
+        let mut abstract_classes: Vec<String> = self
+            .abstract_index()?
+            .abstract_class_iris()
+            .map(str::to_string)
+            .collect();
+        // The web executor cannot load the built-in classes: it has no key log, so it
+        // judges the scratch signature of their definitions `cantCheck`, and a shape
+        // read counts `valid` definitions only.
+        if cfg!(not(target_arch = "wasm32")) {
+            abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
+        }
+        for abstract_class in abstract_classes {
+            let resolution = self.resolve_abstract(&abstract_class)?;
+            rules
+                .abstracts
+                .push((abstract_class, resolution.classes.clone()));
+        }
+        Ok(rules)
     }
 
     /// The installed shapes changed (added, refreshed or synced in): which
@@ -296,12 +358,12 @@ impl PerspectiveInstance {
     /// classes of one name are told apart, as the resolution tells them.
     fn own_classes(&self, base: &str) -> Result<Vec<String>, AnyError> {
         let resolver = self.shape_resolver();
-        Ok(subject_class_iris_of(
-            &EvalStop::none(),
+        Ok(indexed_class_iris_of(
             &self.sparql_store,
+            ALL_GRAPH,
             &resolver,
             &[base.to_string()],
-        )?
+        )
         .remove(base)
         .unwrap_or_default())
     }
@@ -364,32 +426,41 @@ impl PerspectiveInstance {
     /// A relation or collection name also takes `{"action": "adder" |
     /// "remover" | "setter", "value": [...]}` (the SDK's `addX` / `removeX`
     /// / `setX`): each class's adder or remover runs once per member, a
-    /// setter as for a plain value. A class with no setter for it sets the
-    /// members with a `collectionSetter` on its adder's predicate, as the
-    /// SDK does for a concrete class. A `collectionSetter` gets the members
-    /// as its parameters, in a run of its own.
+    /// setter as for a plain value; an `interact` adder or remover carries the
+    /// whole member list as its property's value. A class with no setter
+    /// for it sets the members with a `collectionSetter` on its adder's
+    /// predicate, as the SDK does for a concrete class. A
+    /// `collectionSetter` gets the members as its parameters, in a run of
+    /// its own.
     pub(super) async fn update_through_abstract(
         &self,
         abstract_class: &str,
         base: &str,
         values: &Value,
         staged: &Staged,
+        batch_id: Option<&str>,
         context: &AgentContext,
-    ) -> Result<Vec<Run>, AnyError> {
+    ) -> Result<AbstractWrite, AnyError> {
         let mut has_child = Vec::new();
         if abstract_class == CONTAINER_URI {
             if let Some(write) = self.has_child_write(base, values, staged).await? {
                 if !write.beside_own {
-                    return Ok(vec![Run {
-                        commands: write.commands,
-                        parameters: vec![],
-                    }]);
+                    return Ok(AbstractWrite {
+                        runs: vec![Run {
+                            commands: write.commands,
+                            parameters: vec![],
+                        }],
+                        interactions: vec![],
+                    });
                 }
                 has_child = write.commands;
             }
         }
         let Value::Object(values) = values else {
-            return Ok(vec![]);
+            return Ok(AbstractWrite {
+                runs: vec![],
+                interactions: vec![],
+            });
         };
         let (alias_key, shape) = self.abstract_shape(abstract_class)?;
         let names: HashSet<&str> = shape
@@ -418,6 +489,9 @@ impl PerspectiveInstance {
         let targets = self.write_targets(abstract_class, base, staged)?;
         let mut commands = Vec::new();
         let mut runs = Vec::new();
+        let mut link_plans = Vec::new();
+        let mut interaction_groups: BTreeMap<(String, String), LanguageInteractionGroup> =
+            BTreeMap::new();
         for (name, value) in values {
             let membership = memberships.contains(name.as_str());
             let (op, value) = match membership {
@@ -435,7 +509,50 @@ impl PerspectiveInstance {
                     continue;
                 };
                 has_action = true;
-                let actions: Vec<Command> = actions
+                // An `interact` command is invoked, not written: split it out before the
+                // dedupe below, which keys on (action, source, predicate)
+                // and would collapse two properties that share one
+                // interaction into the first. The params carry the
+                // concrete name `own`, not the abstract `name`.
+                let where_ = format!("{class}.{own}");
+                let (interact_commands, link_commands) = Self::partition_actions(actions, &where_)?;
+                if !interact_commands.is_empty() {
+                    // The whole member list is the interaction's payload for
+                    // `own`: grouped per member, every member lands on the
+                    // same `(source, interaction)` key and only the last
+                    // reaches the language. An empty list is no interaction, as a
+                    // link adder/remover writes no commands for it.
+                    let payload: Option<Value> = match op {
+                        Op::Set => Some(value.clone()),
+                        _ => {
+                            let members: Vec<Value> = match value {
+                                Value::Array(items) => items.clone(),
+                                Value::Null => {
+                                    return Err(anyhow!(
+                                        "'{own}' of '{class}': null names no members. \
+                                         Pass [] to clear it."
+                                    ))
+                                }
+                                single => vec![single.clone()],
+                            };
+                            (!members.is_empty()).then_some(Value::Array(members))
+                        }
+                    };
+                    if let Some(payload) = payload {
+                        for command in &interact_commands {
+                            let mut one = serde_json::Map::new();
+                            one.insert(own.to_string(), payload.clone());
+                            Self::group_language_interaction(
+                                &mut interaction_groups,
+                                command,
+                                Some(base),
+                                one,
+                                &where_,
+                            )?;
+                        }
+                    }
+                }
+                let actions: Vec<Command> = link_commands
                     .into_iter()
                     .filter(|c| {
                         let key = (c.action.clone(), c.source.clone(), c.predicate.clone());
@@ -445,29 +562,8 @@ impl PerspectiveInstance {
                         }
                     })
                     .collect();
-                if op != Op::Set {
-                    for member in self.members(class, own, value, context).await? {
-                        commands.extend(actions.iter().map(|c| Command {
-                            target: Some(member.clone()),
-                            ..c.clone()
-                        }));
-                    }
-                    continue;
-                }
-                let (collection, setter): (Vec<_>, Vec<_>) = actions
-                    .into_iter()
-                    .partition(|c| c.action == Action::CollectionSetter);
-                if !setter.is_empty() {
-                    commands.extend(
-                        self.setter_commands(class, own, &setter, value, context)
-                            .await?,
-                    );
-                }
-                if !collection.is_empty() {
-                    runs.extend(
-                        self.collection_setter_runs(class, own, collection, value, context)
-                            .await?,
-                    );
+                if !actions.is_empty() {
+                    link_plans.push((class.clone(), own.to_string(), op, actions, value));
                 }
             }
             if !has_action {
@@ -477,6 +573,35 @@ impl PerspectiveInstance {
                     targets.join(", "),
                     op.what()
                 ));
+            }
+        }
+        if !interaction_groups.is_empty() {
+            Self::check_language_interaction_admission(batch_id)?;
+        }
+        for (class, own, op, actions, value) in link_plans {
+            if op != Op::Set {
+                for member in self.members(&class, &own, value, context).await? {
+                    commands.extend(actions.iter().map(|c| Command {
+                        target: Some(member.clone()),
+                        ..c.clone()
+                    }));
+                }
+                continue;
+            }
+            let (collection, setter): (Vec<_>, Vec<_>) = actions
+                .into_iter()
+                .partition(|c| c.action == Action::CollectionSetter);
+            if !setter.is_empty() {
+                commands.extend(
+                    self.setter_commands(&class, &own, &setter, value, context)
+                        .await?,
+                );
+            }
+            if !collection.is_empty() {
+                runs.extend(
+                    self.collection_setter_runs(&class, &own, collection, value, context)
+                        .await?,
+                );
             }
         }
         for command in has_child {
@@ -493,7 +618,13 @@ impl PerspectiveInstance {
                 },
             );
         }
-        Ok(runs)
+        Ok(AbstractWrite {
+            runs,
+            interactions: interaction_groups
+                .into_values()
+                .map(LanguageInteractionGroup::into_run)
+                .collect(),
+        })
     }
 
     /// The actions of `class` that do `op` to its property `own`. Setting a
@@ -686,6 +817,7 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> Result<(), AnyError> {
         let mut commands: Vec<Command> = Vec::new();
+        let mut interactions: Vec<LanguageInteractionRun> = Vec::new();
         for class in &classes {
             let destructor = match self
                 .get_shape_actions_from_shacl(class, "ad4m://destructor")
@@ -726,17 +858,64 @@ impl PerspectiveInstance {
                     constructor.chain(declared).collect()
                 }
             };
-            for command in destructor {
+            // An `interact` destructor is invoked, not written: it runs before
+            // the destructor's links and outside any batch.
+            let where_ = format!("{class}.destructor");
+            let (interact_commands, link_commands) = Self::partition_actions(destructor, &where_)?;
+            for command in &interact_commands {
+                // Only its own `target` params: there are no values.
+                let interaction = Self::language_interaction_run(
+                    command,
+                    Some(&base),
+                    serde_json::Map::new(),
+                    &where_,
+                )?;
+                // An identical interaction of another class is one interaction that
+                // writes for both: it keeps both classes.
+                match interactions
+                    .iter_mut()
+                    .find(|c| c.same_interaction(&interaction))
+                {
+                    Some(existing) => existing.add_classes(&interaction),
+                    None => interactions.push(interaction),
+                }
+            }
+            for command in link_commands {
                 if !commands.contains(&command) {
                     commands.push(command);
                 }
             }
         }
+        self.run_interaction_commands(&interactions, batch_id.as_deref(), context)
+            .await?;
         if commands.is_empty() {
             return Ok(());
         }
         self.execute_commands(commands, base, vec![], batch_id, context)
             .await
+    }
+
+    /// Check the parent's action lists before a child constructor can invoke a language.
+    pub(crate) async fn validate_container_actions(
+        &self,
+        parent: &str,
+        staged: &Staged,
+    ) -> Result<(), AnyError> {
+        let resolution = self.resolve_abstract(CONTAINER_URI)?;
+        let own = self.effective_classes(parent, staged)?;
+        let index = self.abstract_index()?;
+        for class in resolution
+            .classes
+            .iter()
+            .filter(|class| own.contains(class))
+        {
+            let shape = self.get_shape(class)?;
+            if let Some(name) = index.own_name(class, &shape, "children", "Container") {
+                self.validate_property_actions(class, name, "ad4m://adder", parent)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Put `child` under `parent` through `Container` (#1446): what MCP's
@@ -752,10 +931,19 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> Result<(), AnyError> {
         let value = serde_json::json!({ "children": { "action": "adder", "value": [child] } });
-        let runs = self
-            .update_through_abstract(CONTAINER_URI, parent, &value, staged, context)
+        let write = self
+            .update_through_abstract(
+                CONTAINER_URI,
+                parent,
+                &value,
+                staged,
+                batch_id.as_deref(),
+                context,
+            )
             .await?;
-        self.execute_runs(runs, parent.to_string(), batch_id, context)
+        self.run_interaction_commands(&write.interactions, batch_id.as_deref(), context)
+            .await?;
+        self.execute_runs(write.runs, parent.to_string(), batch_id, context)
             .await
     }
 

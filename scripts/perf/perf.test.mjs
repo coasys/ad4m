@@ -182,8 +182,12 @@ describe("thresholds.json", () => {
     assert.equal(limits("agent_scale.events.leaked").ceiling, 0);
     assert.equal(limits("agent_scale.rss_peak_mib").factor, 1.3);
     // A growth name also matches the rules of the metric it is the growth of: the last rule wins.
-    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 1.5, min_delta: 1 });
     assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.idle.cpu_pct.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    // The growth of a time divides by a few ms at 10 agents: only a twenty-fold change fails.
+    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 20, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.restart.first_query_ms.median.growth_10_100"), { factor: 20, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.onboard.concurrent_login_ms.wall.growth_10_100"), { factor: 20, min_delta: 1 });
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });

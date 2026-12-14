@@ -73,8 +73,11 @@ impl Ad4mMcpHandler {
     /// or widen a session have none on purpose.
     pub(crate) async fn call_tool_by_name(&self, name: &str, args: Value) -> Result<String> {
         // The same scope `call_tool` puts a tool call under: the link writes the
-        // tool makes count for the caller's agent (`GET /metrics`).
-        let did = self.session().await.ok().and_then(|s| s.acts_as_did());
+        // tool makes count for the caller's agent (`GET /metrics`). An
+        // interaction command needs `expression:update`, which the write tools
+        // ask of the session (`admit_interaction_write`) before writing.
+        let session = self.session().await.ok();
+        let did = session.as_ref().and_then(|s| s.acts_as_did());
         crate::metrics::as_caller(did.as_deref(), self.dispatch_by_name(name, args)).await
     }
 

@@ -141,9 +141,9 @@ export interface AddAutoProcessorConfig {
    * ```sparql
    * SELECT ?speaker ?text ?timestamp WHERE {
    *   ?m <ns://body> ?text .
-   *   ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?m <ns://body> ?text )>> .
-   *   ?r <ad4m://ontology/author> ?speaker .
-   *   ?r <ad4m://ontology/timestamp> ?timestamp .
+   *   ?r rdf:reifies <<( ?m <ns://body> ?text )>> .
+   *   ?r ad4m:author ?speaker .
+   *   ?r ad4m:timestamp ?timestamp .
    * }
    * ORDER BY ?timestamp
    * ```

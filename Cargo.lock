@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "ad4m"
-version = "0.13.1-staging.27"
+version = "0.13.1-staging.28"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -15,14 +15,17 @@ dependencies = [
  "crossterm 0.27.0",
  "dirs 4.0.0",
  "futures",
+ "mockito",
  "qrcode",
  "rand 0.8.5",
  "ratatui",
  "regex",
+ "reqwest 0.11.27",
  "rustyline 10.1.1",
  "serde",
  "serde_cbor",
  "serde_json",
+ "sha2 0.10.9",
  "syntect",
  "tempfile",
  "tikv-jemallocator",
@@ -34,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-client"
-version = "0.13.1-staging.27"
+version = "0.13.1-staging.28"
 dependencies = [
  "ad4m-literal",
  "anyhow",
@@ -91,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-executor"
-version = "0.13.1-staging.27"
+version = "0.13.1-staging.28"
 dependencies = [
  "ad4m-client",
  "ad4m-hash-chain",
@@ -107,6 +110,7 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.21.7",
+ "blake3",
  "bs58 0.5.1",
  "chacha20poly1305",
  "chrono",
@@ -187,6 +191,7 @@ dependencies = [
  "rust-embed",
  "rustls 0.23.48",
  "rustls-pemfile 2.2.0",
+ "same-file",
  "schemars 1.2.2",
  "scryer-prolog",
  "semver",
@@ -319,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-launcher"
-version = "0.13.1-staging.27"
+version = "0.13.1-staging.28"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -383,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-literal"
-version = "0.13.1-staging.27"
+version = "0.13.1-staging.28"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -6683,7 +6688,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 [[package]]
 name = "fixt"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "holochain_serialized_bytes",
  "lazy_static",
@@ -7770,7 +7775,7 @@ dependencies = [
 [[package]]
 name = "hdi"
 version = "0.8.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "getrandom 0.3.4",
  "hdk_derive",
@@ -7789,7 +7794,7 @@ dependencies = [
 [[package]]
 name = "hdk"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "getrandom 0.3.4",
  "hdi",
@@ -7806,7 +7811,7 @@ dependencies = [
 [[package]]
 name = "hdk_derive"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "darling 0.21.3",
  "heck 0.5.0",
@@ -8069,7 +8074,7 @@ dependencies = [
 [[package]]
 name = "holo_hash"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "base64 0.22.1",
  "blake2b_simd",
@@ -8095,7 +8100,7 @@ dependencies = [
 [[package]]
 name = "holochain"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8180,7 +8185,7 @@ dependencies = [
 [[package]]
 name = "holochain_cascade"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "async-trait",
  "fixt",
@@ -8205,7 +8210,7 @@ dependencies = [
 [[package]]
 name = "holochain_cli_bundle"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "anyhow",
  "clap",
@@ -8223,7 +8228,7 @@ dependencies = [
 [[package]]
 name = "holochain_conductor_api"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "derive_more 2.1.1",
  "holo_hash",
@@ -8254,7 +8259,7 @@ dependencies = [
 [[package]]
 name = "holochain_conductor_config"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "ansi_term",
  "anyhow",
@@ -8272,7 +8277,7 @@ dependencies = [
 [[package]]
 name = "holochain_data"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -8296,7 +8301,7 @@ dependencies = [
 [[package]]
 name = "holochain_integrity_types"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "derive_builder",
  "holo_hash",
@@ -8317,7 +8322,7 @@ dependencies = [
 [[package]]
 name = "holochain_keystore"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8348,7 +8353,7 @@ dependencies = [
 [[package]]
 name = "holochain_metrics"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "digest 0.10.7",
  "dirs 6.0.0",
@@ -8373,7 +8378,7 @@ dependencies = [
 [[package]]
 name = "holochain_nonce"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "getrandom 0.3.4",
  "holochain_secure_primitive",
@@ -8384,7 +8389,7 @@ dependencies = [
 [[package]]
 name = "holochain_p2p"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8427,7 +8432,7 @@ dependencies = [
 [[package]]
 name = "holochain_secure_primitive"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "paste",
  "serde",
@@ -8465,7 +8470,7 @@ dependencies = [
 [[package]]
 name = "holochain_state"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "async-recursion",
  "base64 0.22.1",
@@ -8500,7 +8505,7 @@ dependencies = [
 [[package]]
 name = "holochain_state_types"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "holo_hash",
  "holochain_integrity_types",
@@ -8510,7 +8515,7 @@ dependencies = [
 [[package]]
 name = "holochain_test_wasm_common"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "hdk",
  "holochain_serialized_bytes",
@@ -8520,7 +8525,7 @@ dependencies = [
 [[package]]
 name = "holochain_timestamp"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "chrono",
  "serde",
@@ -8529,7 +8534,7 @@ dependencies = [
 [[package]]
 name = "holochain_trace"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "chrono",
  "derive_more 2.1.1",
@@ -8545,7 +8550,7 @@ dependencies = [
 [[package]]
 name = "holochain_types"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -8592,7 +8597,7 @@ dependencies = [
 [[package]]
 name = "holochain_util"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "backtrace",
  "cfg-if",
@@ -8609,7 +8614,7 @@ dependencies = [
 [[package]]
 name = "holochain_wasm_test_utils"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "holochain_types",
  "strum 0.27.2",
@@ -8665,7 +8670,7 @@ dependencies = [
 [[package]]
 name = "holochain_websocket"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8683,7 +8688,7 @@ dependencies = [
 [[package]]
 name = "holochain_zome_types"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "derive_builder",
  "derive_more 2.1.1",
@@ -11411,7 +11416,7 @@ dependencies = [
 [[package]]
 name = "mr_bundle"
 version = "0.7.2"
-source = "git+https://github.com/coasys/holochain.git?branch=0.7.2-space-override-coasys#41a2fea7fce5bcc84306909c3a9d225e15ecc42d"
+source = "git+https://github.com/coasys/holochain.git?branch=feat/relay-auth-per-space#adf1ccedc210524bde42c63f00c6d091273feeed"
 dependencies = [
  "bytes",
  "dunce",
@@ -13156,10 +13161,9 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 [[package]]
 name = "oxigraph"
 version = "0.5.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b993c12c391a7733c93171f9d07fbd80e4b99060ce3e4c76e0875cb3e63d0a8"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
- "dashmap 6.2.1",
+ "dashmap 5.5.3",
  "getrandom 0.3.4",
  "js-sys",
  "libc",
@@ -13168,13 +13172,14 @@ dependencies = [
  "oxrdfio",
  "oxrocksdb-sys",
  "oxsdatatypes",
+ "rand 0.8.5",
  "rand 0.9.5",
  "rustc-hash 2.1.3",
- "siphasher 1.0.3",
+ "siphasher 0.3.11",
  "sparesults",
  "spareval",
  "spargebra",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -13195,88 +13200,81 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 [[package]]
 name = "oxjsonld"
 version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1554d73123a75723a4e0a4d400a3fb19ca09673563a2557090267729622fcb2"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "json-event-parser",
  "oxiri",
  "oxrdf",
  "ryu-js",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "oxrdf"
 version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08037a3c3cf580d065caec6a864cf97f51be219862d95c691a48c7543406d675"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "hex",
  "oxilangtag",
  "oxiri",
  "oxsdatatypes",
- "rand 0.9.5",
- "sha2 0.11.0",
- "thiserror 2.0.20",
+ "rand 0.8.5",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "oxrdfio"
 version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8e92599fc40510b01a1fa55548dffcc7160dde5cf1776e14b150a5cbcc607b4"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "oxjsonld",
  "oxrdf",
  "oxrdfxml",
  "oxttl",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "oxrdfxml"
 version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b69a81d41e2ee7d0d296980e6e44d3d2282f558cd82a8b3b4988c2eb06a6e07d"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "oxilangtag",
  "oxiri",
  "oxrdf",
  "quick-xml 0.37.5",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "oxrocksdb-sys"
 version = "0.5.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
- "bindgen 0.72.1",
+ "bindgen 0.71.1",
  "cc",
 ]
 
 [[package]]
 name = "oxsdatatypes"
 version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "034779b2d182d5069cd28b1f921ba334cad708ab1340db9776312464b6874b78"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "js-sys",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "oxttl"
 version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2f5a5c0e82734bb66c9e2a82839bafca5cc129531c51b92f428a4f43405793d"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "memchr",
  "oxilangtag",
  "oxiri",
  "oxrdf",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -17205,61 +17203,58 @@ dependencies = [
 [[package]]
 name = "sparesults"
 version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd0fd25bd7e7eb2af56a45bc65ca768a246a50163db9215fc26da002135f6ece"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "json-event-parser",
  "memchr",
  "oxrdf",
  "quick-xml 0.37.5",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "spareval"
 version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "072b1b44c9003e54a7b0817b65ce156d94ab46250dcefe0f24a9b3cc4020c1c6"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "hex",
  "json-event-parser",
- "md-5 0.11.0",
+ "md-5 0.10.6",
  "oxiri",
  "oxrdf",
  "oxsdatatypes",
- "rand 0.9.5",
+ "rand 0.8.5",
  "regex",
  "rustc-hash 2.1.3",
- "sha1 0.11.0",
- "sha2 0.11.0",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "sparesults",
  "spargebra",
  "sparopt",
- "thiserror 2.0.20",
+ "thiserror 1.0.69",
+ "web-time",
 ]
 
 [[package]]
 name = "spargebra"
 version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43d5fd4ba16eea5586aa54227ca2c0a394794a0f82e39c6c98a57cc6877f0230"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "oxilangtag",
  "oxiri",
  "oxrdf",
  "peg",
- "rand 0.9.5",
- "thiserror 2.0.20",
+ "rand 0.8.5",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "sparopt"
 version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c1d1327a49bef5f6f294a2ddcf01635c5449a0654e9a35d3f50d7a45e4ecc78"
+source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.2#ec42a4733ec8186a45d18aecd72a90b8aea900e4"
 dependencies = [
  "oxrdf",
- "rand 0.9.5",
+ "rand 0.8.5",
  "spargebra",
 ]
 
@@ -21292,6 +21287,7 @@ dependencies = [
  "ad4m-executor",
  "futures",
  "jsonwebtoken 10.4.0",
+ "oxigraph",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-test",
