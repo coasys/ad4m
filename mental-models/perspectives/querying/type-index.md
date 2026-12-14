@@ -16,7 +16,7 @@ The **type index** holds one derived `rdf:type` triple for each instance of a su
 1. The executor builds one rule for each concrete subject class from its shape, and one list of concrete classes for each abstract class.
 2. The store keeps the rules in memory only. When the executor opens a stored perspective at start-up, and after each shape change, it gives the store the rules, and the store computes every base again.
 3. A link write computes the bases of that link again, in the same transaction.
-4. A bulk import does not. It marks the index and the [current values](current-values.md) out of date before it commits, and readers test the links until the rebuild that follows the load.
+4. A bulk import does not. An import that adds links marks the index and the [current values](current-values.md) out of date before it commits. Until the rebuild that follows the load, model queries and `perspective.subjectClassesOf` test the links, and a SPARQL query reads the derived graphs as they are.
 
 The triples are not links: they are not signed, synced, exported or read by link queries.
 
