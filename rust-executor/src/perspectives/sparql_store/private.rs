@@ -34,7 +34,7 @@ use super::SparqlStore;
 use anyhow::{anyhow, Error};
 use oxigraph::model::Quad;
 use sha2::{Digest, Sha256};
-use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::RwLock;
@@ -69,7 +69,16 @@ pub(super) struct PrivateStores {
     /// The perspective's data directory; `None` for an in-memory store.
     dir: Option<PathBuf>,
     closed: std::sync::atomic::AtomicBool,
-    stores: RwLock<BTreeMap<String, SparqlStore>>,
+    stores: RwLock<Registry>,
+}
+
+#[derive(Default)]
+struct Registry {
+    open: BTreeMap<String, SparqlStore>,
+    // A caller can have picked its owner before the move but not opened the store yet.
+    retired: BTreeSet<String>,
+    // A busy source keeps its destination reserved between re-key and recovery.
+    pending: BTreeSet<String>,
 }
 
 impl PrivateStores {
@@ -77,7 +86,7 @@ impl PrivateStores {
         PrivateStores {
             dir: dir.map(Path::to_path_buf),
             closed: Default::default(),
-            stores: RwLock::new(BTreeMap::new()),
+            stores: Default::default(),
         }
     }
 
@@ -86,6 +95,7 @@ impl PrivateStores {
         self.stores
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .open
             .get(did)
             .cloned()
     }
@@ -100,6 +110,7 @@ impl PrivateStores {
         self.stores
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .open
             .iter()
             .map(|(did, store)| (did.clone(), store.clone()))
             .collect()
@@ -128,8 +139,15 @@ impl PrivateStores {
         if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("private registry closed"));
         }
-        if let Some(store) = stores.get(did) {
+        if stores.retired.contains(did) {
+            return Err(anyhow!("private store owner retired; refresh the caller"));
+        }
+        if let Some(store) = stores.open.get(did) {
             return Ok(store.clone());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if stores.pending.contains(did) || crate::identity::rekey::destination_reserved(did) {
+            return Err(anyhow!("private store move pending; retry after re-key"));
         }
         let agent_dir = match &self.dir {
             Some(dir) => {
@@ -142,7 +160,7 @@ impl PrivateStores {
             None => None,
         };
         let store = open(agent_dir.as_deref())?;
-        stores.insert(did.to_string(), store.clone());
+        stores.open.insert(did.to_string(), store.clone());
         Ok(store)
     }
 
@@ -178,6 +196,7 @@ impl PrivateStores {
         self.stores
             .write()
             .unwrap_or_else(|e| e.into_inner())
+            .open
             .insert(did.to_string(), store);
     }
 
@@ -185,7 +204,7 @@ impl PrivateStores {
         let mut stores = self.stores.write().unwrap_or_else(|e| e.into_inner());
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        stores.clear();
+        stores.open.clear();
         if let Some(dir) = &self.dir {
             let root = dir.join(PRIVATE_DIR);
             if root.try_exists()? {
@@ -302,17 +321,33 @@ impl SparqlStore {
             .stores
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(source) = stores.get(old) else {
+        if !stores.open.contains_key(old) {
+            stores.retired.insert(old.into());
             return Ok(());
-        };
-        if stores.contains_key(new) {
-            return Err(anyhow!("destination private store exists"));
         }
+        if stores.open.contains_key(new) || stores.retired.contains(new) {
+            return Err(anyhow!("destination private store exists or is retired"));
+        }
+        stores.pending.insert(new.into());
+        let source = stores
+            .open
+            .get_mut(old)
+            .expect("checked under registry lock");
         let (target, retired): (_, Option<PathBuf>) = match &self.private.dir {
             // A store on disk moves by a checkpoint. The web executor has no disk: its in-memory
             // store moves as it is.
             #[cfg(not(target_arch = "wasm32"))]
             Some(root) => {
+                // Every SparqlStore clone (including a pending bulk load) holds the
+                // writer Arc, even before locking it. A mutex guard alone would let a
+                // queued writer commit to the old database after the checkpoint.
+                // Exclude existing handles without waiting under the registry lock;
+                // that lock prevents any new handles until the swap is complete.
+                if std::sync::Arc::get_mut(&mut source.writer).is_none() {
+                    return Err(anyhow!(
+                        "private store busy; retry the move after handles close"
+                    ));
+                }
                 let parent = root.join(PRIVATE_DIR);
                 let dir = parent.join(agent_key(new));
                 std::fs::create_dir(&dir)?;
@@ -331,8 +366,10 @@ impl SparqlStore {
             }
             _ => (source.clone(), None),
         };
-        stores.insert(new.into(), target);
-        stores.remove(old);
+        stores.pending.remove(new);
+        stores.open.insert(new.into(), target);
+        stores.open.remove(old);
+        stores.retired.insert(old.into());
         if let Some(dir) = retired {
             std::fs::remove_dir_all(dir)?;
         }
