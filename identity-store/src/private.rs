@@ -24,7 +24,7 @@
 //! revoked (with no `since` at or before `time`) or its master rotated.
 
 use ad4m_identity_core::record::{
-    check_sealed, envelope_hash, recovery_of, RecordReceipt, SealedRecord, Writer,
+    check_sealed, envelope_hash, recovery_of, verify_receipt, RecordReceipt, SealedRecord, Writer,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -152,21 +152,68 @@ impl Store {
         let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
         let receipt_text =
             serde_json::to_string(&receipt).map_err(|e| ApiError::internal(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO records (scid, sealed, version, receipt, stored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scid) DO UPDATE SET sealed = excluded.sealed, version = excluded.version,
-                                             receipt = excluded.receipt,
-                                             stored_at = excluded.stored_at",
-            params![
-                scid,
-                text,
-                to_sql(record.version)?,
-                receipt_text,
-                to_sql(now)?
-            ],
-        )?;
+        write_record(&tx, scid, record, &text, &receipt_text, now)?;
         tx.commit()?;
         Ok(json!({ "version": record.version, "receipt": receipt }))
     }
+
+    /// Writes `record` with its `receipt` as the replay of an export (`transfer.rs`): both are
+    /// taken as the old store held them, at the record's own version, and the store signs no new
+    /// receipt. What decides whether the record is genuine runs as readers run it
+    /// (`record::verify_receipt`): the receipt names this identity, version and envelope, carries
+    /// this store's signature (the head key must be the old store's), and names a seq and event
+    /// hash of the log; the envelope's signer was a writer valid at that seq and signed it.
+    /// The checks of a new write are skipped: the signed request (nobody sends one, the operator
+    /// does), the version being the stored one plus one, the token of the identity's write
+    /// bucket, and the check that the envelope is wrapped to exactly the readers of the log at
+    /// its head (`record::check_sealed`) with the recovery key's attestation by the current
+    /// master. The old store checked those against the head of its write; the log may have moved
+    /// on since, and a record that was valid then is still the record the identity holds.
+    pub(crate) fn import_record(
+        &self,
+        scid: &str,
+        record: &SealedRecord,
+        receipt: &RecordReceipt,
+    ) -> Result<(), ApiError> {
+        let now = self.now();
+        let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
+        let receipt_text =
+            serde_json::to_string(receipt).map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut conn = self.db.lock()?;
+        let tx = SignedTx::begin(&mut conn)?;
+        let chain = self
+            .held_chain(&tx, scid)?
+            .ok_or_else(|| ApiError::not_found(format!("no log {scid}")))?;
+        verify_receipt(record, receipt, &chain, &[self.key.multikey()])
+            .map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
+        write_record(&tx, scid, record, &text, &receipt_text, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Stores `record` and its `receipt` (their JSON texts) as the record of `scid`.
+fn write_record(
+    tx: &rusqlite::Connection,
+    scid: &str,
+    record: &SealedRecord,
+    text: &str,
+    receipt_text: &str,
+    now: u64,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "INSERT INTO records (scid, sealed, version, receipt, stored_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(scid) DO UPDATE SET sealed = excluded.sealed, version = excluded.version,
+                                         receipt = excluded.receipt,
+                                         stored_at = excluded.stored_at",
+        params![
+            scid,
+            text,
+            to_sql(record.version)?,
+            receipt_text,
+            to_sql(now)?
+        ],
+    )?;
+    Ok(())
 }

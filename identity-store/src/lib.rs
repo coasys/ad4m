@@ -33,6 +33,7 @@ pub mod private;
 pub mod request;
 pub mod request_box;
 pub mod routes;
+pub mod transfer;
 
 pub use error::ApiError;
 pub use head::StoreKey;

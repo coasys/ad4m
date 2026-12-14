@@ -34,6 +34,22 @@ proofs). Neither format carries both: KERI's encodings are its own, and did:webv
 device keys added by offer and no committed next key held by the words alone. `coasys/1` is
 KERI's rules in did:webvh's encoding, with no witnesses, no consensus and no service endpoints.
 
+### What a change of host may not do
+
+A DID names no host, and a log is valid wherever it is read. So a host can move, change its
+storage or change its policy, and every identity stays the same. A change to any of these
+needs a new format version, which gives every person a new DID:
+
+- the events, the hashes, the SCID, the proofs, the replay rules and the key encodings
+  (sections 2–7);
+- an address of a host or a store inside the DID or inside an event: hosts are named only by
+  `src` (section 8) and by a resolver's configuration;
+- a key type that format 1 refuses (the passkey key, section 2).
+
+Parts B and C, a host's storage and a host's admission policy can change without a new format
+version. A host moves its identities to new storage by replaying their logs: the Coasys
+identity store does it with `identity-store export` and `identity-store import`.
+
 ## 2. Identifier and encodings
 
 | Item | Encoding |
