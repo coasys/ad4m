@@ -1424,7 +1424,7 @@ mod tests {
         let key = crate::identity::head::test_store_key::TestStoreKey::new(1).multikey();
         for source in [StoreSource::Config, StoreSource::Seed] {
             assert_eq!(check_store_keys(&[], source), Ok(()));
-            assert_eq!(check_store_keys(&[key.clone()], source), Ok(()));
+            assert_eq!(check_store_keys(std::slice::from_ref(&key), source), Ok(()));
             for bad in [
                 format!(" {key}"),
                 format!("did:key:{key}"),

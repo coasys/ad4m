@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 /// like `{"name": "Alice"}`) are rejected and fall through to `SubClause`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct WhereOps {
     #[serde(default)]
     pub not: Option<Value>,
@@ -65,24 +66,6 @@ pub struct WhereOps {
     pub author: Option<Box<WhereCondition>>,
 }
 
-impl Default for WhereOps {
-    fn default() -> Self {
-        WhereOps {
-            not: None,
-            between: None,
-            lt: None,
-            lte: None,
-            gt: None,
-            gte: None,
-            contains: None,
-            some: None,
-            none: None,
-            eq: None,
-            author: None,
-        }
-    }
-}
-
 /// A single where-clause condition.
 ///
 /// Deserialized from JSON with `#[serde(untagged)]` — the variant is inferred
@@ -118,7 +101,7 @@ pub enum WhereCondition {
     /// Operator-based condition (`gt`, `lt`, `contains`, `not`, etc.).
     /// `WhereOps` uses `deny_unknown_fields` so objects whose keys are not
     /// WhereOps fields are rejected here and fall through to `SubClause`.
-    Ops(WhereOps),
+    Ops(Box<WhereOps>),
     /// Single nested where clause used for the NOT combinator.
     SubClause(BTreeMap<String, WhereCondition>),
 }
@@ -938,13 +921,13 @@ pub struct ShapeProperty {
     /// Language address used to resolve property values, and the sole
     /// selector of storage mode:
     ///   - `None`              → deterministic typed literal (POS-index
-    ///                           fast path — the default for a plain
-    ///                           `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`   → signed-envelope on the built-in literal
-    ///                           language (`expression_create` produces a
-    ///                           `{author, timestamp, data, proof}` URI).
+    ///     language (`expression_create` produces a
+    ///     `{author, timestamp, data, proof}` URI).
     ///   - `Some(<addr>)`      → `expression_create` on that custom
-    ///                           language.
+    ///     language.
     pub(crate) resolve_language: Option<String>,
     pub(crate) datatype: Option<String>,
     pub(crate) direction: Option<String>, // "forward" or "reverse" for relation properties
@@ -999,7 +982,7 @@ impl ShapeProperty {
     ///   - `None`             → deterministic (default fast path)
     ///   - `Some("literal")`  → envelope (per-value provenance)
     ///   - `Some(<other>)`    → custom-language expression (never
-    ///                          deterministic)
+    ///     deterministic)
     pub(crate) fn is_deterministic_literal(&self) -> bool {
         self.resolve_language.is_none()
     }

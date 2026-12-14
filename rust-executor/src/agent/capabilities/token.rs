@@ -152,12 +152,22 @@ pub fn decode_jwt(token: String) -> Result<Claims, AnyError> {
 /// id, and the operator may revoke it while the wallet is locked. Revoking needs the grant,
 /// which only a token this executor issued has.
 /// `None` when the token does not parse.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_stored_claims(token: &str) -> Option<Claims> {
     let mut validation = hs256_validation();
     validation.insecure_disable_signature_validation();
     validation.validate_exp = false;
     validation.required_spec_claims.clear();
     jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_secret(&[]), &validation)
+        .ok()
+        .map(|data| data.claims)
+}
+
+// jsonwebtoken 10's insecure decode: the claims of a token with no signature or
+// claim validation at all, the same answer the native path above gives.
+#[cfg(target_arch = "wasm32")]
+pub fn read_stored_claims(token: &str) -> Option<Claims> {
+    jsonwebtoken::dangerous::insecure_decode::<Claims>(token)
         .ok()
         .map(|data| data.claims)
 }
