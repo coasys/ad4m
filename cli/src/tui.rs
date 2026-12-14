@@ -105,6 +105,8 @@ struct Model {
     link_selected: usize,
     open_uuid: Option<String>,
     error: Option<String>,
+    action_error: Option<String>,
+    progress: Option<String>,
     loaded_at: Option<Instant>,
     /// Bumped when the user asks for a new load. An in-flight result from an
     /// older generation is dropped, so `r` and a screen change are not overwritten.
@@ -138,6 +140,8 @@ impl Model {
             link_selected: 0,
             open_uuid: None,
             error: None,
+            action_error: None,
+            progress: None,
             loaded_at: None,
             refresh_gen: 0,
             latency_ms: None,
@@ -884,8 +888,6 @@ async fn drive(
             DriveEvent::Tick => {}
         }
         if let Ok(result) = results.try_recv() {
-            // The index flow logs progress on stderr; repaint over it.
-            terminal.clear()?;
             if let Some(action) = apply_action_result(model, result) {
                 start_action(model, &client, &executor_url, &results_tx, action);
             }
@@ -901,28 +903,36 @@ fn start_action(
     action: Action,
 ) {
     if let Some(busy) = model.busy {
-        model.error = Some(format!("still {busy}; wait for it to finish"));
+        model.notice = Some(format!("still {busy}; wait for it to finish"));
         return;
     }
     model.busy = Some(action.label());
     model.notice = None;
+    model.progress = None;
     let (client, url, results) = (client.clone(), executor_url.to_string(), results.clone());
     tokio::spawn(async move {
-        let _ = results.send(admin::run_action(client, url, action).await);
+        let _ = results.send(admin::run_action(client, url, action, results.clone()).await);
     });
 }
 
 /// Show a write's result. Returns a follow-up write, if any (none today:
 /// the terms step asks the user first).
 fn apply_action_result(model: &mut Model, result: ActionResult) -> Option<Action> {
+    if let ActionResult::Progress(message) = result {
+        model.progress = Some(message);
+        return None;
+    }
     model.busy = None;
+    model.progress = None;
+    model.action_error = None;
     match result {
+        ActionResult::Progress(_) => unreachable!(),
         ActionResult::Done(message) => {
             model.error = None;
             model.notice = Some(message);
             invalidate(model);
         }
-        ActionResult::Failed(error) => model.error = Some(error),
+        ActionResult::Failed(error) => model.action_error = Some(error),
         ActionResult::Terms {
             email,
             password,
@@ -959,6 +969,34 @@ fn select_screen(model: &mut Model, screen: Screen) {
 
 /// Apply a key. Returns a write to start, if the key asked for one.
 fn handle_key(model: &mut Model, key: &KeyEvent) -> Option<Action> {
+    if key.code == KeyCode::Esc {
+        model.action_error = None;
+    }
+    // Reject submission before modal_key can consume or discard entered values.
+    if model.busy.is_some()
+        && matches!(
+            (&model.mode, key.code),
+            (Mode::Form(_), KeyCode::Enter) | (Mode::Confirm(_), KeyCode::Char('y' | 'Y'))
+        )
+    {
+        model.notice = Some("A write is running; wait before submitting.".to_string());
+        return None;
+    }
+    // Navigation remains available; writes and form/confirmation opening do not.
+    if model.busy.is_some()
+        && matches!(model.mode, Mode::Normal)
+        && matches!(
+            (model.screen, key.code),
+            (
+                Screen::Unyt,
+                KeyCode::Char('s' | 'l' | 'v' | 'e' | 'j' | 'J' | 'R')
+            ) | (Screen::Settings, KeyCode::Char('a' | 'd'))
+                | (Screen::Perspectives, KeyCode::Char('D'))
+        )
+    {
+        model.notice = Some("A write is running; wait before opening another form.".to_string());
+        return None;
+    }
     if !matches!(model.mode, Mode::Normal) {
         return match admin::modal_key(&mut model.mode, key) {
             ModalOutcome::Stay => None,
@@ -1103,11 +1141,15 @@ fn key_hint(screen: Screen) -> &'static str {
 }
 
 fn status_bar(model: &Model) -> (String, Style) {
-    if let Some(error) = &model.error {
+    if let Some(error) = model.action_error.as_ref().or(model.error.as_ref()) {
         (error.clone(), Style::default().fg(Color::Red))
     } else if let Some(busy) = model.busy {
         (
-            format!("Working: {busy}…"),
+            model
+                .notice
+                .clone()
+                .or_else(|| model.progress.clone())
+                .unwrap_or_else(|| format!("Working: {busy}…")),
             Style::default().fg(Color::Yellow),
         )
     } else if let Some(notice) = &model.notice {
@@ -1202,8 +1244,31 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+/// Hard-wrap by terminal columns, including wide Unicode. Rendering these rows
+/// without a second wrapping pass makes the scroll extent match visible content.
+fn wrapped_rows(lines: &[String], width: u16) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = usize::from(width.max(1));
+    let mut rows = Vec::new();
+    for line in lines {
+        let mut row = String::new();
+        let mut columns = 0;
+        for c in line.chars() {
+            let n = c.width().unwrap_or(0);
+            if columns + n > width && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                columns = 0;
+            }
+            row.push(c);
+            columns += n;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
 fn draw_modal(frame: &mut Frame, model: &Model) {
-    let (title, lines, color): (String, Vec<String>, Color) = match &model.mode {
+    let (title, lines, color) = match &model.mode {
         Mode::Normal => return,
         Mode::Help => (
             "Keys (Esc closes)".to_string(),
@@ -1211,24 +1276,56 @@ fn draw_modal(frame: &mut Frame, model: &Model) {
             Color::Cyan,
         ),
         Mode::Form(form) => (form.title.clone(), form.lines(), Color::Cyan),
-        Mode::Confirm(confirm) => {
-            let mut lines = confirm.body.clone();
-            lines.push(String::new());
-            lines.push("y yes   n/Esc no".to_string());
-            (confirm.title.clone(), lines, Color::Yellow)
-        }
+        Mode::Confirm(confirm) => (confirm.title.clone(), confirm.body.clone(), Color::Yellow),
     };
-    let height = lines.len() as u16 + 2;
-    let area = centered(frame.size(), 76, height);
+    let width = 76.min(frame.size().width);
+    let rows = wrapped_rows(&lines, width.saturating_sub(2));
+    let footer = u16::from(matches!(model.mode, Mode::Confirm(_)));
+    let height =
+        (rows.len().min(u16::MAX as usize - 3) as u16 + 2 + footer).min(frame.size().height);
+    let area = centered(frame.size(), width, height);
     frame.render_widget(Clear, area);
-    let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
-    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(color)),
-    );
-    frame.render_widget(paragraph, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(color));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut content = inner;
+    content.height = content.height.saturating_sub(footer);
+    let mut offset = 0;
+    if let Mode::Confirm(confirm) = &model.mode {
+        let max = rows.len().saturating_sub(usize::from(content.height));
+        confirm.max_scroll.set(max);
+        confirm.page_rows.set(usize::from(content.height).max(1));
+        offset = confirm.scroll.get().min(max);
+        confirm.scroll.set(offset);
+        if content.height > 0 && offset == max {
+            confirm.read_to_end.set(true);
+        }
+        let hint = if confirm.read_to_end.get() {
+            "y yes  n/Esc no  j/k/PgUp/PgDn scroll"
+        } else {
+            "Scroll to end: j/k/PgUp/PgDn; n/Esc no"
+        };
+        if inner.height > 0 {
+            frame.render_widget(
+                Paragraph::new(hint),
+                Rect {
+                    y: inner.y + inner.height - 1,
+                    height: 1,
+                    ..inner
+                },
+            );
+        }
+    }
+    let text: Vec<Line> = rows
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(content.height))
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(text), content);
 }
 
 fn draw_perspectives(frame: &mut Frame, model: &Model, area: Rect) {
@@ -1378,6 +1475,132 @@ mod tests {
         }
     }
 
+    fn test_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn rendered(model: &Model, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, model)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn write_error_survives_refresh_and_navigation_until_dismissed_or_replaced() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        apply_action_result(&mut model, ActionResult::Failed("write rejected".into()));
+        apply_outcome(&mut model, RefreshOutcome::blank());
+        on_key(&mut model, &mut Some(()), &test_key(KeyCode::Char('2')));
+        assert_eq!(model.action_error.as_deref(), Some("write rejected"));
+        assert!(rendered(&model, 100, 32).contains("write rejected"));
+        handle_key(&mut model, &test_key(KeyCode::Esc));
+        assert!(model.action_error.is_none());
+        apply_action_result(&mut model, ActionResult::Failed("again".into()));
+        apply_action_result(&mut model, ActionResult::Done("saved".into()));
+        assert!(model.action_error.is_none());
+    }
+
+    #[test]
+    fn terms_loading_blocks_new_forms_without_discarding_existing_form() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Unyt;
+        model.busy = Some("loading terms");
+        for c in ['s', 'l', 'v', 'j', 'J', 'R'] {
+            handle_key(&mut model, &test_key(KeyCode::Char(c)));
+            assert!(matches!(model.mode, Mode::Normal));
+        }
+        assert!(rendered(&model, 100, 32).contains("wait before opening another form"));
+        let mut form = Form::new(FormKind::UnytLogin);
+        form.fields[0].value = "alice@example.org".into();
+        form.fields[1].value = "password123".into();
+        form.focus = 1;
+        model.mode = Mode::Form(form);
+        assert!(handle_key(&mut model, &test_key(KeyCode::Enter)).is_none());
+        let Mode::Form(form) = &model.mode else {
+            panic!("lost form")
+        };
+        assert_eq!(form.fields[0].value, "alice@example.org");
+        assert_eq!(form.fields[1].value, "password123");
+        assert!(rendered(&model, 100, 32).contains("alice@example.org"));
+    }
+
+    #[test]
+    fn progress_updates_status_without_freeing_write_slot() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.busy = Some("joining");
+        apply_action_result(
+            &mut model,
+            ActionResult::Progress("Fetching provision".into()),
+        );
+        assert_eq!(model.busy, Some("joining"));
+        assert!(rendered(&model, 100, 32).contains("Fetching provision"));
+    }
+
+    #[test]
+    fn terms_wrap_scroll_and_gate_acceptance_at_100_by_32() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        let text = format!(
+            "{}\n{}\nFINAL TERM",
+            "x".repeat(300),
+            "A term.\n".repeat(45)
+        );
+        model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
+            email: "alice@example.org".into(),
+            password: "password123".into(),
+            terms: crate::unyt::BetaTerms {
+                version: "v1".into(),
+                text,
+            },
+        }));
+        let first = rendered(&model, 100, 32);
+        assert!(first.contains("Scroll to end"));
+        assert!(!first.contains("FINAL TERM"));
+        assert!(handle_key(&mut model, &test_key(KeyCode::Char('y'))).is_none());
+        for _ in 0..10 {
+            handle_key(&mut model, &test_key(KeyCode::PageDown));
+            rendered(&model, 100, 32);
+        }
+        let last = rendered(&model, 100, 32);
+        assert!(last.contains("FINAL TERM"));
+        assert!(last.contains("y yes"));
+        handle_key(&mut model, &test_key(KeyCode::PageUp));
+        let Mode::Confirm(confirm) = &model.mode else {
+            panic!("lost terms")
+        };
+        assert!(confirm.scroll.get() < confirm.max_scroll.get());
+        assert!(matches!(
+            handle_key(&mut model, &test_key(KeyCode::Char('y'))),
+            Some(Action::UnytRegister { .. })
+        ));
+    }
+
+    #[test]
+    fn short_terms_are_accepted_only_after_they_are_rendered() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.mode = Mode::Confirm(Confirm::new(Action::UnytRegister {
+            email: "a@b.c".into(),
+            password: "password123".into(),
+            terms: crate::unyt::BetaTerms {
+                version: "v1".into(),
+                text: "Short terms".into(),
+            },
+        }));
+        assert!(handle_key(&mut model, &test_key(KeyCode::Char('y'))).is_none());
+        assert!(rendered(&model, 100, 32).contains("Short terms"));
+        assert!(matches!(
+            handle_key(&mut model, &test_key(KeyCode::Char('y'))),
+            Some(Action::UnytRegister { .. })
+        ));
+        assert_eq!(wrapped_rows(&["界界界".into()], 4), vec!["界界", "界"]);
+    }
+
     #[test]
     fn status_lines_include_the_url_the_lock_and_the_version() {
         let lines = status_lines(
@@ -1441,7 +1664,7 @@ mod tests {
         model.busy = Some("joining HoloFuel");
         apply_action_result(&mut model, ActionResult::Failed("not loopback".to_string()));
         assert!(model.busy.is_none());
-        assert_eq!(model.error.as_deref(), Some("not loopback"));
+        assert_eq!(model.action_error.as_deref(), Some("not loopback"));
     }
 
     #[test]
@@ -1774,6 +1997,18 @@ mod tests {
             RefreshOutcome::blank()
         });
         (tx, Some(fut))
+    }
+
+    #[test]
+    fn navigation_away_from_unyt_drops_the_index_refresh_future() {
+        let mut model = Model::new("http://127.0.0.1:1".into());
+        model.screen = Screen::Unyt;
+        let (sender, mut inflight) = pending_refresh();
+        on_key(&mut model, &mut inflight, &test_key(KeyCode::Char('1')));
+        assert!(sender.is_closed(), "index future must actually be dropped");
+        assert!(inflight.is_none());
+        assert!(should_start_refresh(&model, false));
+        assert_eq!(model.screen, Screen::Status);
     }
 
     #[tokio::test]
