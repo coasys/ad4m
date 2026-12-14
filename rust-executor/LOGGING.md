@@ -141,7 +141,7 @@ not apply inside `rmcp`: `session=debug` does not match
 
 Live queries in `perspectives/perspective_instance.rs` have two branches:
 
-1. `execute_model_query` — model-based subscription — 🧠 🔗
+1. model query — model-based subscription — 🧠 🔗
 2. `sparql_query` — SPARQL subscription — 🔎 🔗
 
 Log messages should distinguish these.

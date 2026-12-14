@@ -329,6 +329,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::perspectives::flow_evaluator::requires_query_input;
+    use crate::perspectives::flow_evaluator::typed_query;
     use crate::perspectives::flow_evaluator::RequiresQueryable;
     use crate::perspectives::flow_evaluator::RoleGrantLinks;
     use crate::perspectives::shacl_parser::ModelQuery;
@@ -593,7 +594,7 @@ mod tests {
         let query =
             json!({ "where": { "agent": ALICE() }, "links": [STUB_GRANT_KEY, tomb, "agnet"] });
         let raw = stub
-            .model_query("ns://Reviewer", &query.to_string())
+            .model_query("ns://Reviewer", &typed_query(&query).unwrap())
             .await
             .unwrap();
         let links = &serde_json::from_str::<Value>(&raw).unwrap()["instances"][0]["__links"];

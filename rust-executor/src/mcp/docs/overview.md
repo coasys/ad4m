@@ -94,6 +94,7 @@ makes it valid, and that its version moves with it — where a raw property writ
 | --- | --- |
 | `add_child(perspective_id, parent, child)` | Put any node under another (class-agnostic; e.g. a Channel under `ad4m://self`): through the parent class's own `children` relation, else `ad4m://has_child` |
 | `get_children(perspective_id, parent, limit?)` | Children of any node, whatever their class and however the node holds them, with timestamp and author, oldest first |
+| `sparql_query(perspective_id, query)` | One read-only SPARQL query, for what `instance_query` cannot ask: joins across classes, paths, aggregates. `SELECT` rows give each binding as `{type, value, datatype?, "xml:lang"?}`; the `prefixes` of `describe_perspective` are declared; updates are refused |
 | `add_link` / `query_links` | Raw triples — rarely needed, see "classes, not links" below |
 | `execute_commands` | Run raw SDNA actions on an instance (escape hatch) *(direct MCP only)* |
 
@@ -225,7 +226,8 @@ over the executor's WebSocket API and deliver wake events; joining or
 publishing a neighbourhood subscribes you to mentions automatically. Only
 when talking to the executor's MCP endpoint directly do you use the raw
 builders (`generate_waker_query`, `get_mention_waker_config`) and register
-the query over the WebSocket API yourself. When woken with a perspective UUID
+the query over the WebSocket API yourself: a model query comes back as an
+object, sent as `model: {className, query}` on `perspective.subscribe`. When woken with a perspective UUID
 and a parent id, read that container with `instance_transcript(parent=<id>)` —
 or with `instance_query` and the item class `describe_perspective` reports,
 which need not be called `Message`, for one class's property maps — skip your

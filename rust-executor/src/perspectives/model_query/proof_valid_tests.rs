@@ -4,13 +4,13 @@
 //! would otherwise matter, it reads through [`SparqlStore::with_unadmitted`].
 
 use super::shape::parse_shape_from_json;
-use super::test_helpers::{execute_model_query_from_json, StaticShapeResolver};
+use super::test_helpers::{read_fixture, read_from_json, StaticShapeResolver};
 use super::types::{ModelQueryInput, OrderDirection, WhereCondition};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{Link, LinkExpression};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 const PV_SHAPE_JSON: &str = r#"{
     "className": "Recipe",
@@ -112,7 +112,7 @@ fn pv_seed(store: &SparqlStore) -> TestSigner {
 }
 
 /// #1113: by default a link whose signature does not verify does not hydrate,
-/// on both instance-query plans. The forged value is the *later* one, so under
+/// with and without a page. The forged value is the *later* one, so under
 /// last-write-wins it would become the property's value, which it does on the
 /// handle that reads the unadmitted links. The signed value is present both
 /// ways.
@@ -121,10 +121,9 @@ async fn proof_valid_a_forged_later_value_does_not_hydrate_by_default() {
     let store = SparqlStore::new(None).unwrap();
     pv_seed(&store);
 
-    // `limit` switches to the two-phase plan, whose property query is built
-    // separately in `query.rs`.
+    // With and without a page: a `limit` cuts the page in the store.
     for limit in [None, Some(10)] {
-        let default = execute_model_query_from_json(
+        let default = read_from_json(
             &store,
             "Recipe",
             &ModelQueryInput {
@@ -147,7 +146,7 @@ async fn proof_valid_a_forged_later_value_does_not_hydrate_by_default() {
             "limit {limit:?}: nor move `updatedAt`"
         );
 
-        let unadmitted = execute_model_query_from_json(
+        let unadmitted = read_from_json(
             &store.with_unadmitted(),
             "Recipe",
             &ModelQueryInput {
@@ -191,7 +190,7 @@ async fn proof_valid_applies_to_includes_and_reverse_relations() {
     );
     let run = |dataset: SparqlStore| {
         let query = ModelQueryInput {
-            include: Some(HashMap::from([(
+            include: Some(BTreeMap::from([(
                 "comments".to_string(),
                 super::types::IncludeValue::SubQuery(Box::default()),
             )])),
@@ -200,7 +199,7 @@ async fn proof_valid_applies_to_includes_and_reverse_relations() {
         let shape = shape.clone();
         let resolver = &resolver;
         async move {
-            super::query::execute_model_query(&dataset, shape.as_ref(), &query, resolver)
+            read_fixture(&dataset, shape.as_ref(), &query, resolver)
                 .await
                 .unwrap()
                 .instances[0]
@@ -230,7 +229,7 @@ async fn proof_valid_applies_to_links_rows() {
     let store = SparqlStore::new(None).unwrap();
     pv_seed(&store);
     let targets = |dataset: SparqlStore| async move {
-        let result = execute_model_query_from_json(
+        let result = read_from_json(
             &dataset,
             "Recipe",
             &ModelQueryInput {
@@ -276,7 +275,7 @@ async fn proof_valid_where_does_not_select_on_a_forged_value() {
         ..Default::default()
     };
 
-    let rows = execute_model_query_from_json(&store, "Recipe", &by_forged_name(), PV_SHAPE_JSON)
+    let rows = read_from_json(&store, "Recipe", &by_forged_name(), PV_SHAPE_JSON)
         .await
         .unwrap();
     assert!(
@@ -285,7 +284,7 @@ async fn proof_valid_where_does_not_select_on_a_forged_value() {
         rows.instances
     );
 
-    let count = execute_model_query_from_json(
+    let count = read_from_json(
         &store,
         "Recipe",
         &ModelQueryInput {
@@ -324,6 +323,13 @@ fn pv_seed_page(store: &SparqlStore, signer: &TestSigner) {
     ] {
         store.add_link(&l).unwrap();
     }
+    // Each is a `Comment`: a relation holds the instances of its class.
+    for c in ["a1", "a2", "b1", "x1", "x2", "x3"] {
+        let id = format!("pv://c/{c}");
+        store
+            .add_link(&pv_signed(signer, &id, "ad4m://type", "pv://Comment", 15))
+            .unwrap();
+    }
 }
 
 /// Unverified links on `c` that would move it to the front under every order
@@ -347,9 +353,7 @@ async fn pv_page(
     resolver: &StaticShapeResolver,
     query: ModelQueryInput,
 ) -> super::types::ModelQueryResult {
-    super::query::execute_model_query(store, shape, &query, resolver)
-        .await
-        .unwrap()
+    read_fixture(store, shape, &query, resolver).await.unwrap()
 }
 
 /// #1113 in the two-phase plan's pagination subquery: an unverified link on
@@ -378,7 +382,7 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
         "Comment",
         parse_shape_from_json(PV_COMMENT_SHAPE_JSON, "Comment").unwrap(),
     );
-    let projections = HashMap::from([(
+    let projections = BTreeMap::from([(
         "$n".to_string(),
         super::types::ProjectionInput {
             from: "comments".to_string(),
@@ -472,7 +476,7 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
 /// #1113 on getter-backed relations. `@HasMany(() => Comment, { through })`
 /// ships a generated conformance getter (`buildConformanceFilter` in
 /// `core/src/model/decorators.ts`), and a relation with a getter is filled by
-/// `evaluate_getters`, not by the filtered hydration read. So without the
+/// its getter query (`getter_query.rs`), not by the filtered hydration read. So without the
 /// executor adding the verdict to the relation's own triple, a forged link
 /// makes a genuine, conforming comment a target of the typed relation.
 ///
@@ -526,7 +530,7 @@ async fn proof_valid_applies_to_getter_backed_relations() {
             let mut out = Vec::new();
             // `limit` switches to the two-phase plan.
             for limit in [None, Some(10)] {
-                let result = execute_model_query_from_json(
+                let result = read_from_json(
                     &dataset,
                     "Recipe",
                     &ModelQueryInput {
@@ -593,8 +597,8 @@ async fn proof_valid_applies_to_getter_backed_relations() {
 }
 
 /// #1113 on a typed relation's `where`: `@HasMany(() => Comment, { through,
-/// where: { status: "approved" } })`. After the getter fills the relation,
-/// `apply_where_filter_to_relation` reads each target's `status` to decide
+/// where: { status: "approved" } })`. The getter query keeps a target only if
+/// its `status` (compiled by the where compiler into the getter's `LATERAL`) decides
 /// membership. A forged `status` link must not make a genuine, conforming
 /// comment pass. The forged value is the target's only `status` link, so row
 /// order cannot decide the outcome. A comment with a signed `"approved"` is the
@@ -657,7 +661,7 @@ async fn proof_valid_a_forged_value_does_not_pass_a_relation_where() {
             let mut out = Vec::new();
             // `limit` switches to the two-phase plan.
             for limit in [None, Some(10)] {
-                let result = execute_model_query_from_json(
+                let result = read_from_json(
                     &dataset,
                     "Recipe",
                     &ModelQueryInput {
@@ -747,7 +751,7 @@ async fn pv_withheld_after_read_back_with(
     let b = if unadmitted { b.with_unadmitted() } else { b };
     for (store, label) in [(&a, "a"), (&b, "b")] {
         let input = ModelQueryInput::default();
-        let result = execute_model_query_from_json(store, "Recipe", &input, &shape_json)
+        let result = read_from_json(store, "Recipe", &input, &shape_json)
             .await
             .unwrap();
         assert_eq!(result.instances.len(), 1, "the type link verifies");

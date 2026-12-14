@@ -2215,9 +2215,9 @@ describe("ad4mPlugin", () => {
                 type: "text",
                 text: JSON.stringify({
                   class: "ad4m://TextContent",
-                  query: JSON.stringify({ where: { OR: [] }, links: ["text"] }),
+                  query: { where: { OR: [] }, links: ["text"] },
                   mention_class: "ad4m://Mentioning",
-                  mention_query: JSON.stringify({ where: { mentions: { eq: "did:key:zTest" } }, links: ["mentions"] }),
+                  mention_query: { where: { mentions: { eq: "did:key:zTest" } }, links: ["mentions"] },
                   terms: ["TestAgent", "did:key:zTest"],
                   names: ["TestAgent"],
                   did: "did:key:zTest",
@@ -2295,9 +2295,9 @@ describe("ad4mPlugin", () => {
                 type: "text",
                 text: JSON.stringify({
                   class: "ad4m://TextContent",
-                  query: JSON.stringify({ where: { OR: [] }, links: ["text"] }),
+                  query: { where: { OR: [] }, links: ["text"] },
                   mention_class: "ad4m://Mentioning",
-                  mention_query: JSON.stringify({ where: { mentions: { eq: "did:key:zTest" } }, links: ["mentions"] }),
+                  mention_query: { where: { mentions: { eq: "did:key:zTest" } }, links: ["mentions"] },
                   terms: ["TestAgent", "did:key:zTest"],
                   names: ["TestAgent"],
                   did: "did:key:zTest",
@@ -2406,7 +2406,7 @@ describe("ad4mPlugin", () => {
       registerCli: vi.fn(),
     });
     const live = makeLiveClient({}, { modelQuery: vi.fn() });
-    // `[uuid, { className, queryJson }, options]` per live query opened.
+    // `[uuid, { className, query }, options]` per live query opened.
     const opened = live.client.subscribe.mock.calls;
     const manager = new WakerSubscriptionManager({
       perspectiveClient: live.client,
@@ -2425,8 +2425,8 @@ describe("ad4mPlugin", () => {
   }
 
   it("ad4m_subscribe_to_mentions opens the executor's text query over TextContent and its mention query over Mentioning, under one id", async () => {
-    const query = JSON.stringify({ where: { OR: [] }, links: ["text"] });
-    const mentionQuery = JSON.stringify({ where: { mentions: { eq: "did:key:zTest" } }, links: ["mentions"] });
+    const query = { where: { OR: [] }, links: ["text"] };
+    const mentionQuery = { where: { mentions: { eq: "did:key:zTest" } }, links: ["mentions"] };
     const { result, opened, active } = await subscribeToMentions({
       class: "ad4m://TextContent",
       query,
@@ -2437,7 +2437,7 @@ describe("ad4mPlugin", () => {
       did: "did:key:zTest",
       subscription: { id: "mention-persp-uuid-1", perspective: "persp-uuid-1", query },
     });
-    expect(opened.map(([uuid, target]) => [uuid, target.queryJson, target.className])).toEqual([
+    expect(opened.map(([uuid, target]) => [uuid, target.query, target.className])).toEqual([
       ["persp-uuid-1", query, "ad4m://TextContent"],
       ["persp-uuid-1", mentionQuery, "ad4m://Mentioning"],
     ]);
@@ -2455,12 +2455,12 @@ describe("ad4mPlugin", () => {
   });
 
   it("a saved mention subscription re-derived under its id keeps whether its text query read its history", async () => {
-    const query = JSON.stringify({ where: { OR: [] }, links: ["text"] });
+    const query = { where: { OR: [] }, links: ["text"] };
     const config = {
       class: "ad4m://TextContent",
       query,
       mention_class: "ad4m://Mentioning",
-      mention_query: "{}",
+      mention_query: {},
       terms: ["TestAgent", "did:key:zTest"],
       names: ["TestAgent"],
       did: "did:key:zTest",
@@ -2486,9 +2486,19 @@ describe("ad4mPlugin", () => {
       // An early #1557: SPARQL over we://mention links.
       { query: "SELECT ?source ?timestamp WHERE { ?source <we://mention> ?mentioned . }", did: "did:key:zTest" },
       // A TextContent query without the DID a text link is checked against.
-      { class: "ad4m://TextContent", query: "{}", terms: ["TestAgent"], names: ["TestAgent"] },
+      { class: "ad4m://TextContent", query: {}, terms: ["TestAgent"], names: ["TestAgent"] },
       // #1557 as merged: one query over TextContent's `mentions` and text, no Mentioning query.
-      { class: "ad4m://TextContent", query: "{}", terms: ["TestAgent"], names: ["TestAgent"], did: "did:key:zTest" },
+      { class: "ad4m://TextContent", query: {}, terms: ["TestAgent"], names: ["TestAgent"], did: "did:key:zTest" },
+      // Both queries, as JSON text instead of objects.
+      {
+        class: "ad4m://TextContent",
+        query: "{}",
+        mention_class: "ad4m://Mentioning",
+        mention_query: "{}",
+        terms: ["TestAgent"],
+        names: ["TestAgent"],
+        did: "did:key:zTest",
+      },
     ];
     for (const data of older) {
       const { result, opened, active } = await subscribeToMentions(data);
@@ -2525,7 +2535,7 @@ describe("ad4mPlugin", () => {
               type: "text",
               text: JSON.stringify({
                 subscription_id: "children-sub-1",
-                query: JSON.stringify({ where: { id: "we://call/1" }, properties: ["children"] }),
+                query: { where: { id: "we://call/1" }, properties: ["children"] },
                 query_class: "ad4m://Container",
               }),
             }],
@@ -2564,7 +2574,7 @@ describe("ad4mPlugin", () => {
       // A model subscription over Container, not has_child SPARQL.
       expect(constructed[0][1]).toEqual({
         className: "ad4m://Container",
-        queryJson: JSON.stringify({ where: { id: "we://call/1" }, properties: ["children"] }),
+        query: { where: { id: "we://call/1" }, properties: ["children"] },
       });
       expect(manager.getActive()[0].className).toBe("ad4m://Container");
 
@@ -3777,11 +3787,11 @@ describe("ad4mPlugin", () => {
  */
 const MENTION_CONFIG = {
   className: "ad4m://TextContent",
-  query: JSON.stringify({ where: { OR: [] }, links: ["text"] }),
+  query: { where: { OR: [] }, links: ["text"] },
   terms: ["Data", "did:key:zAgent"],
   did: "did:key:zAgent",
   mentionClass: "ad4m://Mentioning",
-  mentionQuery: JSON.stringify({ where: { mentions: { eq: "did:key:zAgent" } }, links: ["mentions"] }),
+  mentionQuery: { where: { mentions: { eq: "did:key:zAgent" } }, links: ["mentions"] },
 };
 
 /** A text link another agent signed that holds "hi Data", as `__links.text` lists it. */
@@ -4198,9 +4208,8 @@ describe("WakerSubscriptionManager", () => {
     // which containers hold each message (one step in) and what is above them.
     const rows = (ids: string[]) => ({ instances: ids.map((id) => ({ id })), totalCount: ids.length });
     const mockPerspectiveClient = {
-      modelQuery: vi.fn((_perspectiveId: string, className: string, queryJson: string) => {
+      modelQuery: vi.fn((_perspectiveId: string, className: string, { parent }: any) => {
         expect(className).toBe("ad4m://Container");
-        const { parent } = JSON.parse(queryJson);
         if (parent.transitive) return Promise.resolve(rows([]));
         // msg-1 has two parents (channel + conversation thread)
         if (parent.ids.includes("msg-1")) return Promise.resolve(rows(["channel-abc", "conversation-xyz"]));
@@ -4454,7 +4463,7 @@ describe("restoreSavedSubscription", () => {
 
   it("asks the executor again for every saved mention subscription, whatever query it was saved with", async () => {
     const current = { ...legacy, ...MENTION_CONFIG };
-    const textContent = { ...legacy, className: "ad4m://TextContent", query: '{"properties":["text"]}' };
+    const textContent = { ...legacy, className: "ad4m://TextContent", query: { properties: ["text"] } };
     for (const saved of [legacy, textContent, current]) {
       const rederive = vi.fn().mockResolvedValue("Subscribed");
       const createLive = vi.fn().mockResolvedValue(undefined);
@@ -4513,7 +4522,7 @@ describe("a mention subscription saved by an older executor", () => {
     perspective: "persp-text",
     channel: "",
     className: "ad4m://TextContent",
-    query: JSON.stringify({ where: { OR: [{ text: { contains: "bot" } }] }, properties: ["text"] }),
+    query: { where: { OR: [{ text: { contains: "bot" } }] }, properties: ["text"] },
     terms: ["bot"],
   };
   const withoutTerms = { ...textQuery, terms: undefined };
@@ -4534,7 +4543,7 @@ describe("a mention subscription saved by an older executor", () => {
     perspective: "persp-text",
     channel: "we://call/1",
     className: "ad4m://Container",
-    query: "{}",
+    query: {},
   };
 
   beforeEach(() => _resetModuleState());
@@ -4545,7 +4554,7 @@ describe("a mention subscription saved by an older executor", () => {
     previousSeenMessages: Record<string, string[]> = {},
   ) {
     const live = makeLiveClient({}, { querySparql: vi.fn(), modelQuery: vi.fn() });
-    // What was opened: `[uuid, { className, queryJson }, options]` per `perspective.subscribe`.
+    // What was opened: `[uuid, { className, query }, options]` per `perspective.subscribe`.
     const constructed = live.client.subscribe.mock.calls;
     const manager = new WakerSubscriptionManager({
       perspectiveClient: live.client,
@@ -4569,6 +4578,9 @@ describe("a mention subscription saved by an older executor", () => {
     expect(savedByAnOlderExecutor(withoutTerms)).toBe(true);
     expect(savedByAnOlderExecutor(linkQuery)).toBe(true);
     expect(savedByAnOlderExecutor(oneQuery)).toBe(true);
+    // Saved with its queries as JSON text, which the executor refuses.
+    const asText = { ...current, query: JSON.stringify(current.query), mentionQuery: JSON.stringify(current.mentionQuery) };
+    expect(savedByAnOlderExecutor(asText as unknown as WakerSubscription)).toBe(true);
     expect(savedByAnOlderExecutor(current)).toBe(false);
     expect(savedByAnOlderExecutor(children)).toBe(false);
   });
@@ -4586,7 +4598,7 @@ describe("a mention subscription saved by an older executor", () => {
         park,
       );
       // The text query over TextContent, and the mention query over Mentioning.
-      expect(constructed.map(([, target]) => [target.queryJson, target.className])).toEqual([
+      expect(constructed.map(([, target]) => [target.query, target.className])).toEqual([
         [current.query, "ad4m://TextContent"],
         [current.mentionQuery, "ad4m://Mentioning"],
       ]);

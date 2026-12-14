@@ -596,8 +596,7 @@ fn round_trip_no_resolve_language_is_deterministic() {
 /// SHACL shape → store → load shape → add data → model query with operators.
 #[tokio::test]
 async fn e2e_shacl_shape_with_where_ops() {
-    use super::query::execute_model_query;
-    use super::test_helpers::StaticShapeResolver;
+    use super::test_helpers::{read_fixture, StaticShapeResolver};
     use super::types::{ModelQueryInput, WhereCondition, WhereOps};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -732,7 +731,7 @@ async fn e2e_shacl_shape_with_where_ops() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query(
+    let result = read_fixture(
         &store,
         shape_arc.as_ref(),
         &ModelQueryInput {
@@ -760,7 +759,7 @@ async fn e2e_shacl_shape_with_where_ops() {
             ..Default::default()
         }),
     );
-    let result = execute_model_query(
+    let result = read_fixture(
         &store,
         shape_arc.as_ref(),
         &ModelQueryInput {

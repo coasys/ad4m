@@ -134,11 +134,9 @@ function links(tag: string, from: number, count: number): Link[] {
   }));
 }
 
-/** The count a COUNT query returns, whatever shape the row has. */
+/** The number in the one row of COUNT_QUERY. */
 function countOf(result: unknown): number {
-  const row = Array.isArray(result) ? result[0] : result;
-  const raw = row && typeof row === "object" ? Object.values(row as object)[0] : row;
-  return Number(String(raw).replace(/^"?(-?\d+)"?.*$/s, "$1"));
+  return Number((result as { n: { value: string } }[])[0].n.value);
 }
 
 /** Calls `onLine` with each whole line of a process's stdout and stderr. */

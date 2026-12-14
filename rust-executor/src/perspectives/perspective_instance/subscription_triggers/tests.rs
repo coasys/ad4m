@@ -14,6 +14,7 @@ use super::{reruns, ModelTrigger, StoreLookups};
 use crate::agent::signatures::TestSigner;
 use crate::agent::AgentContext;
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+use crate::perspectives::model_query::test_helpers::wire;
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkStatus};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -159,7 +160,7 @@ async fn subscribe(p: &PerspectiveInstance, class: &str, query: Value) -> (Strin
         .model_subscribe_and_query(
             &crate::perspectives::sparql_store::EvalStop::none(),
             class.into(),
-            query.to_string(),
+            wire(query.to_string()),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
@@ -209,6 +210,59 @@ async fn an_included_records_edit_reruns_the_including_subscription() {
     );
     let now = last_result(&p, &id).await;
     assert!(now.to_string().contains("edited"), "{now}");
+}
+
+/// Post, whose `pins` names `Note` and is declared polymorphic, in a
+/// perspective holding `classes` besides it; `ns://p1` pins the comment
+/// `ns://c1`.
+async fn pinned_comment(classes: &[(&str, &str)]) -> PerspectiveInstance {
+    let mut post: Value = serde_json::from_str(&sdna("Post", &[], &[])).unwrap();
+    post["properties"].as_array_mut().unwrap().push(json!({
+        "path": "ns://pin", "name": "pins", "relation_kind": "hasMany",
+        "target_class_name": "Note", "class": "ns://NoteShape", "polymorphic": true
+    }));
+    let post = post.to_string();
+    let comment = sdna("Comment", &[("text", "ns://text")], &[]);
+    let mut all = vec![("Post", post.as_str()), ("Comment", comment.as_str())];
+    all.extend_from_slice(classes);
+    let (mut p, _, _) = setup_perspective_no_llm(&all).await;
+    record(&mut p, "ns://p1", "Post", &[]).await;
+    record(&mut p, "ns://c1", "Comment", &[]).await;
+    add(&mut p, "ns://p1", "ns://pin", "ns://c1").await;
+    check(&p).await;
+    p
+}
+
+/// A relation declared polymorphic is read member by member even though it
+/// names a target class, and the query need not say so: an edit to a property
+/// only the member's own class declares re-runs the subscription.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_a_relation_declared_polymorphic_is_watched() {
+    let note = sdna("Note", &[("body", "ns://body")], &[]);
+    let mut p = pinned_comment(&[("Note", &note)]).await;
+
+    let (id, first) = subscribe(&p, "Post", json!({ "include": { "pins": true } })).await;
+    assert!(first.to_string().contains("ns://c1"), "{first}");
+
+    add(&mut p, "ns://c1", "ns://text", "literal:string:edited").await;
+    check(&p).await;
+
+    assert_eq!(
+        reruns::count(&id),
+        1,
+        "the edit must re-run the subscription"
+    );
+    let now = last_result(&p, &id).await;
+    assert!(now.to_string().contains("edited"), "{now}");
+}
+
+/// The class such a relation names is not needed to read it: an include that
+/// does not say `polymorphic` does not wait for that class to be stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relation_declared_polymorphic_does_not_need_its_target_class() {
+    let p = pinned_comment(&[]).await;
+    let (_, first) = subscribe(&p, "Post", json!({ "include": { "pins": true } })).await;
+    assert_eq!(first["instances"][0]["pins"][0]["id"], "ns://c1", "{first}");
 }
 
 /// The subscription is registered before its first result exists, so its
@@ -713,7 +767,7 @@ async fn a_record_linked_deep_under_a_transitive_parent_enters() {
     let (id, first) = subscribe(
         &p,
         "Post",
-        json!({ "parent": { "ids": "ns://board", "predicate": "ns://child", "transitive": true } }),
+        json!({ "parent": { "ids": ["ns://board"], "predicate": "ns://child", "transitive": true } }),
     )
     .await;
     assert!(ids(&first).is_empty(), "{first}");
@@ -791,7 +845,7 @@ async fn a_literal_target_is_not_read_around() {
     let mut p = blog().await;
     let trigger = p.build_model_trigger(
         ["Post"],
-        r#"{"include":{"comments":true}}"#,
+        &wire(r#"{"include":{"comments":true}}"#),
         r#"{"instances":[{"id":"ns://p1"}]}"#,
     );
 
@@ -838,11 +892,11 @@ async fn getters_the_rules_cannot_place_fall_back() {
     .await;
     let empty = r#"{"instances":[]}"#;
 
-    let custom = p.build_model_trigger(["Tally"], "{}", empty);
+    let custom = p.build_model_trigger(["Tally"], &Default::default(), empty);
     assert!(!custom.rules.every_write);
     assert!(custom.rules.any.contains("ns://hop"), "{:?}", custom.rules);
 
-    let open = p.build_model_trigger(["Open"], "{}", empty);
+    let open = p.build_model_trigger(["Open"], &Default::default(), empty);
     assert!(open.rules.every_write, "{:?}", open.rules);
 }
 
@@ -867,8 +921,8 @@ async fn a_batch_without_its_links_falls_back_to_predicates() {
 async fn a_trigger_over_two_classes_matches_a_create_of_either() {
     let mut p = blog().await;
     let empty = r#"{"instances":[]}"#;
-    let posts_and_notes = p.build_model_trigger(["Post", "Note"], "{}", empty);
-    let posts = p.build_model_trigger(["Post"], "{}", empty);
+    let posts_and_notes = p.build_model_trigger(["Post", "Note"], &Default::default(), empty);
+    let posts = p.build_model_trigger(["Post"], &Default::default(), empty);
 
     record(&mut p, "ns://n1", "Note", &[("ns://body", "b")]).await;
     let note = take_writes(&p).await;

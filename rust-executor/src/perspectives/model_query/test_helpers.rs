@@ -1,6 +1,6 @@
 use super::super::shacl_parser::class_name_of;
 use super::shape::parse_shape_from_json;
-use super::types::{InstanceLinks, ModelShape, ShapeProperty, ShapeResolver};
+use super::types::{ModelQueryInput, ModelShape, ShapeProperty, ShapeResolver};
 use crate::agent::signatures::TestSigner;
 use crate::types::{Link, LinkExpression, LinkStatus};
 use anyhow::{anyhow, Error};
@@ -8,6 +8,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
+
+/// The typed query that `json`, the wire form, spells.
+pub fn wire(json: impl AsRef<str>) -> ModelQueryInput {
+    serde_json::from_str(json.as_ref()).expect("a model query")
+}
 
 /// Helper: build a minimal ShapeProperty for a scalar (non-collection) field.
 pub fn prop(name: &str, predicate: &str) -> ShapeProperty {
@@ -133,13 +138,20 @@ impl StaticShapeResolver {
     }
 
     pub fn register(&self, class_name: &str, shape: ModelShape) {
-        self.shapes
-            .write()
-            .unwrap()
-            .insert(class_name.to_string(), Arc::new(shape));
+        self.register_arc(class_name, Arc::new(shape));
     }
 
+    /// A class that a store names has an absolute IRI, which the compiler writes into its queries:
+    /// a fixture class with a bare name gets one.
     pub fn register_arc(&self, class_name: &str, shape: Arc<ModelShape>) {
+        let shape = if shape.target_class.contains(':') {
+            shape
+        } else {
+            Arc::new(ModelShape {
+                target_class: format!("test://class/{}", shape.target_class),
+                ..(*shape).clone()
+            })
+        };
         self.shapes
             .write()
             .unwrap()
@@ -148,9 +160,9 @@ impl StaticShapeResolver {
 
     pub fn from_json(class_name: &str, shape_json: &str) -> Result<(Self, Arc<ModelShape>), Error> {
         let shape = parse_shape_from_json(shape_json, class_name)?;
-        let arc = Arc::new(shape);
         let resolver = Self::new();
-        resolver.register_arc(class_name, arc.clone());
+        resolver.register_arc(class_name, Arc::new(shape));
+        let arc = resolver.get_shape(class_name)?;
         Ok((resolver, arc))
     }
 }
@@ -182,10 +194,9 @@ impl ShapeResolver for StaticShapeResolver {
     }
 }
 
-/// Test wrapper preserving the legacy `(store, class_name, query, Some(shape_json))`
-/// invocation pattern.  Builds a one-shot `StaticShapeResolver` from the
-/// shape JSON and delegates to the production `execute_model_query`.
-pub async fn execute_model_query_from_json(
+/// Read `query_input` on the class that `shape_json` describes: a one-shot
+/// `StaticShapeResolver`, then the production `read_model`.
+pub async fn read_from_json(
     store: &crate::perspectives::sparql_store::SparqlStore,
     class_name: &str,
     query_input: &super::types::ModelQueryInput,
@@ -194,25 +205,68 @@ pub async fn execute_model_query_from_json(
     let (resolver, shape) = StaticShapeResolver::from_json(class_name, shape_json)?;
     // The links of a test are one author's: read them as that author.
     let view = store.as_sole_private_owner();
-    super::query::execute_model_query(&view, shape.as_ref(), query_input, &resolver).await
+    ensure_type_rules(&view, &[shape.as_ref()], &resolver);
+    super::read::read_model(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        &view,
+        &[shape],
+        query_input,
+        &resolver,
+        None,
+        &[],
+    )
+    .await
 }
 
-/// Test wrapper for `evaluate_getters_batch` that takes shape JSON.
-pub fn evaluate_getters_batch_from_json(
+/// Read `input` on `shape` through the production read, with the type rules of the fixture's
+/// classes in place. `store` is read as it is given (a test picks its own author view).
+pub async fn read_fixture(
     store: &crate::perspectives::sparql_store::SparqlStore,
-    class_name: &str,
-    instance_ids: &[String],
-    property_names: Option<&[String]>,
-    shape_json: &str,
-) -> Result<serde_json::Value, Error> {
-    let shape = parse_shape_from_json(shape_json, class_name)?;
-    super::getters::evaluate_getters_batch(
+    shape: &ModelShape,
+    input: &super::types::ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+) -> Result<super::types::ModelQueryResult, Error> {
+    ensure_type_rules(store, &[shape], resolver);
+    super::read::read_model(
         &crate::perspectives::sparql_store::EvalStop::none(),
         store,
-        &shape,
-        instance_ids,
-        property_names,
+        &[Arc::new(shape.clone())],
+        input,
+        resolver,
+        None,
+        &[],
     )
+    .await
+}
+
+/// The union of `classes` as the production read answers it, each read through its view in
+/// `views` when it has one, with the type rules of the fixture's classes in place.
+pub async fn read_union_fixture(
+    store: &crate::perspectives::sparql_store::SparqlStore,
+    classes: &[String],
+    input: &super::types::ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    views: &HashMap<String, Arc<ModelShape>>,
+) -> Result<super::types::ModelQueryResult, Error> {
+    let requested = classes
+        .iter()
+        .map(|class| match views.get(class) {
+            Some(view) => Ok((class.clone(), view.clone())),
+            None => Ok((class.clone(), resolver.get_shape(class)?)),
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let shapes: Vec<&ModelShape> = requested.iter().map(|(_, s)| s.as_ref()).collect();
+    ensure_type_rules(store, &shapes, resolver);
+    super::union::read_union(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        store,
+        &requested,
+        input,
+        resolver,
+        None,
+        &[],
+    )
+    .await
 }
 
 /// `YYYY-MM-DDTHH:MM:SSSSZ` with a seconds field past 59 (a counter the fixtures use to order
@@ -291,49 +345,6 @@ pub fn signed_link_by(
     le
 }
 
-/// Helper: build an InstanceLinks entry with explicit per-link timestamps.
-///
-/// `inst_links` derives an increasing timestamp from position, which is right
-/// for most tests but cannot express the two cases that matter for duplicate
-/// and last-write-wins handling: the same `(predicate, target)` appearing twice
-/// at *different* timestamps (two reifiers over one triple), and links arriving
-/// out of timestamp order. Each entry is `(predicate, target, timestamp)`.
-pub fn inst_links_at(source: &str, links: Vec<(&str, &str, &str)>) -> InstanceLinks {
-    InstanceLinks {
-        source: source.to_string(),
-        links: links
-            .into_iter()
-            .map(|(pred, tgt, ts)| {
-                (
-                    pred.to_string(),
-                    tgt.to_string(),
-                    "did:key:testauthor".to_string(),
-                    ts.to_string(),
-                )
-            })
-            .collect(),
-    }
-}
-
-/// Helper: build an InstanceLinks entry.
-pub fn inst_links(source: &str, links: Vec<(&str, &str)>) -> InstanceLinks {
-    InstanceLinks {
-        source: source.to_string(),
-        links: links
-            .into_iter()
-            .enumerate()
-            .map(|(i, (pred, tgt))| {
-                (
-                    pred.to_string(),
-                    tgt.to_string(),
-                    "did:key:testauthor".to_string(),
-                    format!("2026-01-01T00:00:{i:02}.000Z"),
-                )
-            })
-            .collect(),
-    }
-}
-
 /// Give a bare test store type-index rules: those of the classes registered in the store, of
 /// each shape in `roots`, and of every class their relations name. A store of a perspective
 /// gets its rules when a shape is installed and is left alone; a fixture store has no
@@ -387,7 +398,13 @@ pub(crate) fn ensure_type_rules(
         }
         if let Ok(found) = resolver.get_shape(&target) {
             targets.extend(names(&found));
-            add(class_rules(resolver, [target.clone()]));
+            // The rule names the class as the queries do: by its IRI, not the name it is
+            // registered under.
+            let mut found_rules = class_rules(resolver, [target.clone()]);
+            for rule in &mut found_rules {
+                rule.class = found.target_class.clone();
+            }
+            add(found_rules);
         }
         seen.push(target);
     }

@@ -19,8 +19,8 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 | RPC method | Engine | Code |
 |---|---|---|
 | `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links` → `SparqlStore` |
-| `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_arbitrary` |
-| `perspective.modelQuery` | model query | `model_query` → `execute_model_query` |
+| `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_terms` |
+| `perspective.modelQuery` | model query | `model_query` → `read_model` |
 | `perspective.subjectClassesOf` | type index | `indexed_subject_classes_of` |
 | `perspective.subscribe` (`sparql` or `model`) | live query | `subscribe_and_query`, `model_subscribe_and_query` |
 

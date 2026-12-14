@@ -56,6 +56,8 @@ export * from './shacl/NodeExpression'
 export * from './shacl/builders'
 export { fileToDataUri } from './shacl/index'
 export * from "./generated/api";
+// The model layer's types keep these names; the wire's are reached through `ModelQueryInput`.
+export type { ContainedScope, Scope, WhereCondition, WhereOps } from "./model";
 export { RpcError, LONG_TIMEOUT_MS } from "./apiClient";
 export type { CallOptions, EventFilter } from "./apiClient";
 export type { Live, Snapshot as MirrorSnapshot, Unsubscribe } from "./mirror/Mirror";

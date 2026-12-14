@@ -12,7 +12,7 @@
 //! time, and the row deserializes as a [`DecoratedLinkExpression`], the same
 //! shape `perspective.get` returns. The hydrated collection is untouched.
 
-use super::test_helpers::execute_model_query_from_json;
+use super::test_helpers::read_from_json;
 use super::types::ModelQueryInput;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
@@ -98,10 +98,9 @@ async fn each_collection_member_carries_its_own_author_timestamp_and_verdict() {
         links: Some(vec!["members".to_string()]),
         ..Default::default()
     };
-    let result =
-        execute_model_query_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
-            .await
-            .unwrap();
+    let result = read_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
+        .await
+        .unwrap();
 
     // The plain array stays as it is.
     let inst = &result.instances[0];
@@ -201,10 +200,9 @@ async fn an_unsigned_member_reads_as_not_valid() {
         links: Some(vec!["members".to_string()]),
         ..Default::default()
     };
-    let result =
-        execute_model_query_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
-            .await
-            .unwrap();
+    let result = read_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
+        .await
+        .unwrap();
     let rows = members_rows(&result);
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -232,10 +230,9 @@ async fn a_member_row_carries_the_proof_anchor() {
         links: Some(vec!["members".to_string()]),
         ..Default::default()
     };
-    let result =
-        execute_model_query_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
-            .await
-            .unwrap();
+    let result = read_from_json(&store.with_unadmitted(), "Team", &query, TEAM_SHAPE_JSON)
+        .await
+        .unwrap();
     let rows = members_rows(&result);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["proof"]["anchor"], json!(3));

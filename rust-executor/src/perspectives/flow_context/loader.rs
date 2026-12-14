@@ -19,12 +19,12 @@ use super::types::{ContentionStatus, FlowContext, FlowInstanceRecord, ResolvedFl
 use crate::agent::AgentContext;
 use crate::perspectives::flow_classes::FLOW_INSTANCE_CLASS;
 use crate::perspectives::flow_instance::replica_state::FlowReplicaState;
-use crate::perspectives::model_query::types::Scope;
+use crate::perspectives::model_query::types::{ModelQueryInput, Scope, WhereCondition};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::{parse_flow_from_links, SHACLFlow};
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{Link, LinkQuery};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Parse one hydrated `FlowInstance` JSON object (as returned by
 /// [`PerspectiveInstance::model_query`]) into a [`FlowInstanceRecord`].
@@ -51,7 +51,7 @@ pub fn parse_flow_instance_from_hydrated(v: &serde_json::Value) -> Option<FlowIn
     let subject = v.get("subject").and_then(|x| x.as_str())?.to_string();
     let current_state = String::new();
     // Ad4mModel synthesises `createdAt` from the earliest link timestamp
-    // on hydration (`rust-executor/src/perspectives/model_query/hydration.rs`).
+    // on a read (`rust-executor/src/perspectives/model_query/rows.rs`).
     // When present it's an RFC3339 string; we keep it opaque here.
     let created_at = v
         .get("createdAt")
@@ -90,10 +90,13 @@ pub async fn load_flow_instances(
         return Ok(vec![]);
     }
     // An array `where` value is "any of" in `model_query`.
-    let query = if subjects.len() == 1 {
-        serde_json::json!({ "where": { "subject": subjects[0].clone() } })
-    } else {
-        serde_json::json!({ "where": { "subject": subjects } })
+    let any_of = match subjects {
+        [one] => WhereCondition::String(one.clone()),
+        many => WhereCondition::StringArray(many.to_vec()),
+    };
+    let query = ModelQueryInput {
+        where_clause: Some(BTreeMap::from([("subject".to_string(), any_of)])),
+        ..Default::default()
     };
     let records = query_flow_instances(perspective, &query).await?;
     Ok(records
@@ -108,7 +111,7 @@ pub async fn load_flow_instances(
 pub async fn load_all_flow_instances(
     perspective: &PerspectiveInstance,
 ) -> anyhow::Result<Vec<FlowInstanceRecord>> {
-    query_flow_instances(perspective, &serde_json::json!({})).await
+    query_flow_instances(perspective, &ModelQueryInput::default()).await
 }
 
 /// Returns `Ok(vec![])` when the `FlowInstance` class is not registered
@@ -116,12 +119,9 @@ pub async fn load_all_flow_instances(
 /// flows, and that must not fail the extraction pass.
 async fn query_flow_instances(
     perspective: &PerspectiveInstance,
-    query: &serde_json::Value,
+    query: &ModelQueryInput,
 ) -> anyhow::Result<Vec<FlowInstanceRecord>> {
-    let json = match perspective
-        .model_query(FLOW_INSTANCE_CLASS, &query.to_string())
-        .await
-    {
+    let json = match perspective.model_query(FLOW_INSTANCE_CLASS, query).await {
         Ok(j) => j,
         Err(e) => {
             // Absent-class case: no FlowInstances have ever been minted

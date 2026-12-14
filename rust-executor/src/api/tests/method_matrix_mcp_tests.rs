@@ -607,6 +607,7 @@ const NOT_WRAPPED: &[&str] = &[
     "instance_remove_from_collection",
     "instance_transcript",
     "instance_update",
+    "sparql_query",
     "template_read",
     "template_update",
 ];
@@ -882,6 +883,15 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
                     parent: None,
                     limit: None,
                     offset: None,
+                }))
+                .await
+            })
+        }),
+        tool("sparql_query", Read, |h, uuid| {
+            Box::pin(async move {
+                h.sparql_query(Parameters(instances::SparqlQueryParams {
+                    perspective_id: uuid,
+                    query: "ASK {}".into(),
                 }))
                 .await
             })

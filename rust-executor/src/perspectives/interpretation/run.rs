@@ -198,8 +198,10 @@ pub async fn strip_noop_updates(
         // Read the instance's current state via the generic model-query read
         // path (decodes each property through its own getter), then locate the
         // row for this base.
-        let props: Vec<&str> = values.keys().map(String::as_str).collect();
-        let query = serde_json::json!({ "properties": props }).to_string();
+        let query = crate::perspectives::model_query::ModelQueryInput {
+            properties: Some(values.keys().cloned().collect()),
+            ..Default::default()
+        };
         let result_json = perspective.model_query(class, &query).await.map_err(|e| {
             anyhow::anyhow!("strip_noop_updates: model_query({class}) failed: {e:#}")
         })?;

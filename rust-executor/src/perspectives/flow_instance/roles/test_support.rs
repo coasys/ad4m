@@ -7,6 +7,7 @@ use crate::perspectives::flow_context::FlowInstanceRecord;
 use crate::perspectives::flow_evaluator::{
     requires_query_input, RequiresQueryable, RoleGrantLinks,
 };
+use crate::perspectives::model_query::ModelQueryInput;
 use crate::perspectives::shacl_parser::{ModelQuery, ModelQueryCount};
 use crate::types::LinkExpression;
 use async_trait::async_trait;
@@ -280,8 +281,9 @@ pub(super) const STUB_OWN_KEY: &str = "rank";
 
 #[async_trait]
 impl RequiresQueryable for RoleStub {
-    async fn model_query(&self, _class: &str, query_json: &str) -> anyhow::Result<String> {
-        self.calls.lock().unwrap().push(query_json.to_string());
+    async fn model_query(&self, _class: &str, input: &ModelQueryInput) -> anyhow::Result<String> {
+        let query_json = serde_json::to_string(input)?;
+        self.calls.lock().unwrap().push(query_json.clone());
         if let Some(msg) = &self.error {
             return Err(anyhow::anyhow!(msg.clone()));
         }
@@ -296,10 +298,10 @@ impl RequiresQueryable for RoleStub {
                 0
             }
         });
-        let query: Value = serde_json::from_str(query_json)?;
-        let keys: Option<Vec<&str>> = query["links"]
-            .as_array()
-            .map(|keys| keys.iter().filter_map(Value::as_str).collect());
+        let keys: Option<Vec<&str>> = input
+            .links
+            .as_ref()
+            .map(|keys| keys.iter().map(String::as_str).collect());
         let named = self
             .member_dids
             .iter()

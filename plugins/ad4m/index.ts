@@ -261,15 +261,20 @@ export function withWakerTarget(message: string, executorUrl: string): string {
 /**
  * Whether `sub` is a mention subscription saved by an older executor, which
  * this waker cannot open as saved: one without the TextContent class, terms,
- * DID and Mentioning query that `get_mention_waker_config` returns now (a
- * TextContent query over the text alone, or one over TextContent's `mentions`
- * and text). The manager refuses
- * it, so it is only ever re-derived.
+ * DID and the two model query objects that `get_mention_waker_config` returns
+ * now. The manager refuses it, so it is only ever re-derived.
  */
 export function savedByAnOlderExecutor(sub: WakerSubscription): boolean {
   return (
     sub.type === "mention" &&
-    !(sub.className && sub.terms?.length && sub.did && sub.mentionQuery && sub.mentionClass)
+    !(
+      sub.className &&
+      typeof sub.query === "object" &&
+      sub.terms?.length &&
+      sub.did &&
+      typeof sub.mentionQuery === "object" &&
+      sub.mentionClass
+    )
   );
 }
 

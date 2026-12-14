@@ -313,10 +313,7 @@ describe("Ad4mModel — links option (per-link rows)", function () {
       new Link({ source: post.id, predicate: TOMBSTONE, target: "literal://string:raw" }),
     );
 
-    const result = await perspective.modelQuery(
-      "TestPost",
-      JSON.stringify({ links: [TOMBSTONE, "title"] }),
-    );
+    const result = await perspective.modelQuery("TestPost", { links: [TOMBSTONE, "title"] });
     const inst = result.instances.find((i: any) => i.id === post.id);
     expect(inst.__links[TOMBSTONE]).to.have.length(1);
     expect(inst.__links.title).to.have.length(1);

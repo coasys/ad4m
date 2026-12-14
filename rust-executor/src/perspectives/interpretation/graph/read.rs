@@ -2,7 +2,7 @@ use super::*;
 use crate::perspectives::interpretation::types::{
     ExistingInstances, ExistingLinks, InstanceContext, TranscriptTurn,
 };
-use crate::perspectives::model_query::types::{ModelShape, Scope};
+use crate::perspectives::model_query::types::{ModelQueryInput, ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -129,7 +129,8 @@ pub async fn gather_transcript_sparql(
     sparql: &str,
 ) -> anyhow::Result<Vec<TranscriptTurn>> {
     let rows_json = perspective
-        .sparql_query(sparql.to_string())
+        .sparql_store
+        .query_arbitrary(&crate::perspectives::sparql_store::EvalStop::none(), sparql)
         .map_err(|e| anyhow::anyhow!("gather_transcript_sparql: SPARQL query failed: {e:#}"))?;
     let rows: Vec<serde_json::Value> = serde_json::from_str(&rows_json)
         .map_err(|e| anyhow::anyhow!("gather_transcript_sparql: bad SPARQL result JSON: {e:#}"))?;
@@ -305,13 +306,11 @@ pub async fn existing_instance_context(
         // pre-scope behaviour (all instances). The actual scope is supplied at
         // runtime by the caller (the AutoProcessor wires it in #885); here we
         // only thread the plumbing and exercise it in tests.
-        let mut query_obj = serde_json::json!({ "properties": requested });
-        if let Some(scope) = scope {
-            query_obj["parent"] = serde_json::to_value(scope).map_err(|e| {
-                anyhow::anyhow!("existing_instance_context: serialize parent scope: {e:#}")
-            })?;
-        }
-        let query = query_obj.to_string();
+        let query = ModelQueryInput {
+            properties: Some(requested),
+            parent: scope.cloned(),
+            ..Default::default()
+        };
         let result_json = perspective.model_query(&class, &query).await.map_err(|e| {
             anyhow::anyhow!(
                 "existing_instance_context: model_query({class}) failed — refusing to \

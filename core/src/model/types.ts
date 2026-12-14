@@ -233,11 +233,11 @@ export interface TraverseOptions {
    * happened to return first. A global `limit`/`offset` is applied to the
    * sliced union afterwards, not before it.
    *
-   * A `where` the store cannot evaluate (a bare `author` condition, for one)
-   * is applied after hydration, so after the slice: a row it removes has
-   * still taken one of its anchor's places, and that anchor comes back with
-   * fewer than N even when more matching rows exist. Filtering first would
-   * mean fetching every anchor's rows whole, which is what the limit avoids.
+   * The store cuts each anchor's rows, so a `where` or an `order` that names
+   * a property a Language resolves (its value is read after the store) is
+   * refused with it: the cut would choose by values it never saw. `count`
+   * gives how many rows match, not how many come back, and a limit of 0
+   * gives that count with no rows.
    *
    * Refused alongside `levels`, which applies its own per-anchor limit at
    * every depth.
@@ -272,9 +272,8 @@ export interface TraverseOptions {
    * A global `limit`/`offset` applies to that flat union once, after every level has been cut to
    * its own breadth — not to each level.
    *
-   * As with `limitPerAnchor`, each level is cut before any `where` the store cannot evaluate, so a
-   * row that filter removes still took a place at its level. The walk has already descended below
-   * that row by then, so its own replies can come back without it.
+   * As with `limitPerAnchor`, the store cuts each level, so a `where` or an `order` that names a
+   * property a Language resolves is refused with it.
    *
    * Combining this with `transitive` or `limitPerAnchor` is an **error**, not a preference the
    * executor resolves: `transitive` is the unbounded form of the same walk, and `limitPerAnchor`
@@ -404,15 +403,6 @@ export type Query = {
   /** Ask for `totalCount`. Without it the result has none and the executor runs no COUNT query. */
   count?: boolean;
   /**
-   * When true, SPARQL property getters (@Property with `getter`) ARE evaluated
-   * during collection hydration.  Defaults to true — getters run post-pagination
-   * via batched VALUES queries so the cost is O(getters), not O(instances × getters).
-   *
-   * Set to false to explicitly skip getter evaluation for performance-sensitive
-   * queries where getter-backed properties are not needed.
-   */
-  deepQuery?: boolean;
-  /**
    * Read instances as they exist in links of one status only.
    *
    * `'shared'` hydrates from Shared links only: every property, relation,
@@ -507,7 +497,13 @@ export type LinksMap = Record<string, LinkRow[]>;
  * await post.get({ include: { comments: { order: { createdAt: 'DESC' }, limit: 5 } } });
  * ```
  */
-export type RelationSubQuery = Omit<Query, 'parent' | 'count'>;
+export type RelationSubQuery = Omit<Query, 'parent' | 'count' | 'includeAll'> & {
+  /**
+   * Read each target as the class it is, not as the class the relation
+   * declares. Defaults to what the relation declares.
+   */
+  polymorphic?: boolean;
+};
 
 // ---------------------------------------------------------------------------
 // Typed Query DSL — Phase 1 of PLAN_6_TYPED_QUERIES.md
@@ -660,6 +656,10 @@ export type TypedRelationSubQuery<U extends Ad4mModel> = {
   /** See {@link Query.linkStatus}. Inherited from the parent query when unset. */
   linkStatus?: LinkStatus;
   links?: string[];
+  /** See {@link RelationSubQuery.polymorphic}. */
+  polymorphic?: boolean;
+  /** See {@link Query.preferClasses}. */
+  preferClasses?: string[];
 };
 
 /** Projection — `from` must be a real relation on T; `where`/`order` constrained to that target.
@@ -720,7 +720,6 @@ type StrictTypedQuery<T extends Ad4mModel> = {
   offset?: number;
   limit?: number;
   count?: boolean;
-  deepQuery?: boolean;
   /** See {@link Query.linkStatus}. */
   linkStatus?: LinkStatus;
   links?: string[];

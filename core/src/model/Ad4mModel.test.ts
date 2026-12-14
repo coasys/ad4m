@@ -834,7 +834,7 @@ function liveHarness(initial: any = { instances: [], totalCount: 0 }) {
     reconnectListeners.forEach(cb => cb());
     await new Promise(r => setTimeout(r, 0));
   };
-  const sent = () => client.subscribe.mock.calls.map((c: any[]) => JSON.parse(c[1].queryJson));
+  const sent = () => client.subscribe.mock.calls.map((c: any[]) => c[1].query);
   return { client, perspective, push, reconnect, sent, opens: () => opens };
 }
 
@@ -866,7 +866,7 @@ describe("Model.query (live)", () => {
     const [uuid, params] = client.subscribe.mock.calls[0];
     expect(uuid).toBe("test-uuid");
     expect(params.className).toBeTruthy();
-    expect(JSON.parse(params.queryJson)).toMatchObject({ limit: 10, offset: 10, count: true });
+    expect(params.query).toMatchObject({ limit: 10, offset: 10, count: true });
     // The subscription's first result is the page: no separate read.
     expect(perspective.modelQuery).not.toHaveBeenCalled();
     live.dispose();
@@ -1025,7 +1025,7 @@ describe("totalCount is asked for only by the readers of it (P3)", () => {
     name: string = "";
   }
 
-  const sentQuery = (fn: jest.Mock) => JSON.parse(fn.mock.calls[0][1]);
+  const sentQuery = (fn: jest.Mock) => fn.mock.calls[0][1];
   const perspective = () => liveHarness({ instances: [], totalCount: 4 }).perspective;
 
   it("findAll() sends no count", async () => {
@@ -1302,169 +1302,6 @@ describe("Lazy Conformance Filters", () => {
   });
 });
 
-// ──────────────────────────────────────────────────────────
-// deepQuery — getter evaluation on collection queries
-// ──────────────────────────────────────────────────────────
-
-describe("deepQuery — getter evaluation", () => {
-  @Model({ name: "DeepQueryTestMessage" })
-  class DeepQueryTestMessage extends Ad4mModel {
-    @Flag({ through: "flux://entry_type", value: "flux://message" })
-    type: string = "";
-
-    @Property({ through: "flux://body" })
-    body: string = "";
-
-    @Property({
-      through: "flux://has_reply",
-      getter: `SELECT ?target WHERE { ?source <flux://has_reply> ?target . } LIMIT 1`,
-    })
-    replyingTo?: string;
-
-    @ReadOnly({
-      through: "flux://is_popular",
-      getter: `ASK WHERE { ?source <flux://is_popular> "true" . }`,
-    })
-    isPopular: boolean = false;
-
-    @HasMany({ through: "flux://reaction" })
-    reactions: string[] = [];
-  }
-
-  let sparqlCalls: string[];
-  const mockPerspective: any = {
-    uuid: "test-uuid",
-    modelQuery: jest.fn(async (className: string, queryJson: string) => {
-      // Return a basic result for the single-instance getData() path
-      const query = JSON.parse(queryJson);
-      const id = query?.where?.id;
-      if (id) {
-        return {
-          instances: [{ id, body: "Hello" }],
-          totalCount: 1,
-        };
-      }
-      return { instances: [], totalCount: 0 };
-    }),
-    evaluateGetters: jest.fn(async (className: string, instanceIds: string[], propertyNames?: string[]) => {
-      // Return empty results by default — tests can override this mock
-      const result: Record<string, Record<string, any>> = {};
-      return result;
-    }),
-    querySparql: jest.fn(async (q: string) => {
-      sparqlCalls.push(q);
-      return [];
-    }),
-    get: jest.fn().mockResolvedValue([]),
-    getExpression: jest.fn().mockResolvedValue(null),
-  };
-
-  beforeEach(() => {
-    sparqlCalls = [];
-    mockPerspective.querySparql.mockClear();
-    mockPerspective.evaluateGetters.mockClear();
-    mockPerspective.modelQuery.mockClear();
-    mockPerspective.get.mockClear();
-  });
-
-  function makeInstances(count: number): InstanceType<typeof DeepQueryTestMessage>[] {
-    return Array.from({ length: count }, (_, i) =>
-      new DeepQueryTestMessage(mockPerspective, `flux://msg-${i}`)
-    );
-  }
-
-  it("single-instance get() delegates getter evaluation to Rust (no JS-side SPARQL)", async () => {
-    const instance = new DeepQueryTestMessage(mockPerspective, "flux://msg-single");
-    mockPerspective.querySparql.mockImplementation(async (q: string) => {
-      sparqlCalls.push(q);
-      if (q.includes("flux://msg-single") && !q.includes("flux://has_reply") && !q.includes("flux://is_popular")) {
-        return [
-          { source: "flux://msg-single", predicate: "flux://entry_type", target: "flux://message", author: "did:key:a", timestamp: "3000" },
-          { source: "flux://msg-single", predicate: "flux://body", target: "literal:string:Hello", author: "did:key:a", timestamp: "3000" },
-        ];
-      }
-      return [];
-    });
-
-    await instance.get();
-    // Getter evaluation now happens Rust-side via evaluate_getters() — no JS SPARQL calls
-    const getterCalls = sparqlCalls.filter(
-      (q) => q.includes("flux://has_reply") || q.includes("flux://is_popular")
-    );
-    expect(getterCalls.length).toBe(0);
-  });
-
-  describe("Ad4mModel.evaluateGetters()", () => {
-    it("resolves getters for a batch of instances via single RPC", async () => {
-      const instances = makeInstances(4);
-
-      await DeepQueryTestMessage.evaluateGetters(instances.slice(0, 2), mockPerspective, ["replyingTo"]);
-
-      // Should make exactly 1 RPC call via perspective.evaluateGetters
-      expect(mockPerspective.evaluateGetters).toHaveBeenCalledTimes(1);
-      const [className, instanceIds, propertyNames] = mockPerspective.evaluateGetters.mock.calls[0];
-      expect(className).toBe("flux://DeepQueryTestMessage");
-      expect(instanceIds).toEqual(["flux://msg-0", "flux://msg-1"]);
-      expect(propertyNames).toEqual(["replyingTo"]);
-      // No querySparql calls — all done in-process
-      expect(sparqlCalls.length).toBe(0);
-    });
-
-    it("evaluates all getters when propertyNames is omitted", async () => {
-      const instances = makeInstances(2);
-
-      await DeepQueryTestMessage.evaluateGetters(instances, mockPerspective);
-
-      expect(mockPerspective.evaluateGetters).toHaveBeenCalledTimes(1);
-      const [className, instanceIds, propertyNames] = mockPerspective.evaluateGetters.mock.calls[0];
-      expect(className).toBe("flux://DeepQueryTestMessage");
-      expect(instanceIds).toEqual(["flux://msg-0", "flux://msg-1"]);
-      expect(propertyNames).toBeUndefined();
-    });
-
-    it("applies results to instances and syncs snapshots", async () => {
-      const instances = makeInstances(2);
-      // Simulate Rust returning getter results
-      mockPerspective.evaluateGetters.mockResolvedValueOnce({
-        "flux://msg-0": { replyingTo: "flux://msg-99" },
-        "flux://msg-1": { replyingTo: "flux://msg-88" },
-      });
-
-      await DeepQueryTestMessage.evaluateGetters(instances, mockPerspective, ["replyingTo"]);
-
-      expect((instances[0] as any).replyingTo).toBe("flux://msg-99");
-      expect((instances[1] as any).replyingTo).toBe("flux://msg-88");
-    });
-
-    it("handles empty array gracefully", async () => {
-      await DeepQueryTestMessage.evaluateGetters([], mockPerspective);
-      expect(mockPerspective.evaluateGetters).not.toHaveBeenCalled();
-    });
-  });
-
-  describe("deepQuery in the query", () => {
-    it("deepQuery defaults to true when not explicitly set", async () => {
-      mockPerspective.modelQuery.mockResolvedValueOnce({ instances: [], totalCount: 0 });
-      await DeepQueryTestMessage.findAll(mockPerspective);
-
-      expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-      const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-      const qi = JSON.parse(queryJson);
-      expect(qi.deepQuery).toBe(true);
-    });
-
-    it("deepQuery can be explicitly set to false", async () => {
-      mockPerspective.modelQuery.mockResolvedValueOnce({ instances: [], totalCount: 0 });
-      await DeepQueryTestMessage.findAll(mockPerspective, { deepQuery: false });
-
-      expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-      const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-      const qi = JSON.parse(queryJson);
-      expect(qi.deepQuery).toBe(false);
-    });
-  });
-});
-
 // ─── Ad4mModel.fromSHACL() ───────────────────────────────────────────────────
 
 describe("Ad4mModel.fromSHACL()", () => {
@@ -1688,8 +1525,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     // Normal relation goes to include
     expect(qi.include?.comments).toBe(true);
@@ -1708,8 +1544,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     expect(qi.projections?.$mySignals).toMatchObject({ from: "signals", limit: 1 });
     expect(qi.include?.comments).toBe(true);
@@ -1724,8 +1559,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     // Without $ prefix it stays in include (behaviour is undefined/broken but not silently rerouted)
     expect(qi.projections?.mySignals).toBeUndefined();
@@ -1739,8 +1573,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     expect(qi.include).toBeUndefined();
     expect(qi.projections?.$count).toMatchObject({ from: "signals", count: true });
@@ -1751,8 +1584,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       include: { comments: true },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     expect(qi.projections).toBeUndefined();
     expect(qi.include?.comments).toBe(true);
@@ -1765,8 +1597,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     // targetClassName drives the executor's cache lookup for the target shape.
     expect(qi.projections?.$signalCount?.targetClassName).toBe("signal://Signal");
@@ -1779,8 +1610,7 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
+    const [, qi] = mockPerspective.modelQuery.mock.calls[0];
 
     // 'comments' HasMany has no target() thunk → no targetClassName
     expect(qi.projections?.$commentCount?.targetClassName).toBeUndefined();
@@ -1819,8 +1649,8 @@ describe("IncludeProjection type guard and key splitting", () => {
       include: { posts: { include: { $signalCount: { from: "signals", count: true } } } },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const posts = JSON.parse(queryJson).include.posts;
+    const [, query] = mockPerspective.modelQuery.mock.calls[0];
+    const posts = query.include.posts;
 
     expect(posts.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
     expect(posts.include).toBeUndefined();
@@ -1835,8 +1665,8 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const posts = JSON.parse(queryJson).include.posts;
+    const [, query] = mockPerspective.modelQuery.mock.calls[0];
+    const posts = query.include.posts;
 
     expect(posts.include).toEqual({ signals: true });
     expect(posts.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
@@ -1849,8 +1679,8 @@ describe("IncludeProjection type guard and key splitting", () => {
       },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const posts = JSON.parse(queryJson).include.threads.include.posts;
+    const [, query] = mockPerspective.modelQuery.mock.calls[0];
+    const posts = query.include.threads.include.posts;
 
     expect(posts.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
     expect(posts.include).toBeUndefined();
@@ -1863,10 +1693,9 @@ describe("IncludeProjection type guard and key splitting", () => {
       include: { pinned: { include: { $signalCount: { from: "signals", count: true } } } },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const pinned = JSON.parse(queryJson).include.pinned;
+    const [, query] = mockPerspective.modelQuery.mock.calls[0];
+    const pinned = query.include.pinned;
 
-    expect(pinned.polymorphic).toBe(true);
     expect(pinned.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
     // Tagging from the declared target (Post → Signal) would name one class for
     // members of several; the executor reads each member's own class instead.
@@ -1878,10 +1707,9 @@ describe("IncludeProjection type guard and key splitting", () => {
       include: { items: { include: { $signalCount: { from: "signals", count: true } } } },
     });
 
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const items = JSON.parse(queryJson).include.items;
+    const [, query] = mockPerspective.modelQuery.mock.calls[0];
+    const items = query.include.items;
 
-    expect(items.polymorphic).toBe(true);
     expect(items.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
     // The members are of several classes, so there is no one target to name.
     expect(items.projections.$signalCount.targetClassName).toBeUndefined();
@@ -2586,12 +2414,12 @@ describe("Polymorphic relations", () => {
     // The relation being heterogeneous is a fact about the data, so declaring it
     // on the model should be enough — `include: { children: true }` must still
     // arrive at the executor as a polymorphic read.
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
+    const { query } = (PolyCollection as any).prepareModelQueryParams({
       include: { children: true },
     });
 
-    expect(JSON.parse(queryJson).include.children).toEqual({
-      polymorphic: true,
+    // The executor applies the relation's declared `polymorphic` itself.
+    expect(query.include.children).toEqual({
       preferClasses: ["we://PolyTextBlock", "we://PolyImageBlock"],
     });
   });
@@ -2600,24 +2428,24 @@ describe("Polymorphic relations", () => {
     // The two questions have one answer: what this call site can construct is
     // what it wants its targets read as. Sent with the query rather than applied
     // to the results, so the same request gives the same reading to anyone.
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
+    const { query } = (PolyCollection as any).prepareModelQueryParams({
       include: { children: true },
     });
 
     // Declaration order is the preference order — a target conforming to two of
     // them is read as whichever was named first.
-    expect(JSON.parse(queryJson).include.children.preferClasses).toEqual([
+    expect(query.include.children.preferClasses).toEqual([
       "we://PolyTextBlock",
       "we://PolyImageBlock",
     ]);
   });
 
   it("lets an explicit preference at the call site win over the declaration", () => {
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
+    const { query } = (PolyCollection as any).prepareModelQueryParams({
       include: { children: { preferClasses: ["we://PolyBookmark"] } },
     });
 
-    expect(JSON.parse(queryJson).include.children.preferClasses).toEqual(["we://PolyBookmark"]);
+    expect(query.include.children.preferClasses).toEqual(["we://PolyBookmark"]);
   });
 
   it("sends no preference for a polymorphic relation that names no classes", () => {
@@ -2627,21 +2455,21 @@ describe("Polymorphic relations", () => {
       children: string[] = [];
     }
 
-    const { queryJson } = (PolyCollectionUndeclared as any).prepareModelQueryParams({
+    const { query } = (PolyCollectionUndeclared as any).prepareModelQueryParams({
       include: { children: true },
     });
 
     // Nothing to prefer, so nothing is sent and the executor ranks by
     // specificity exactly as it did before any of this existed.
-    expect(JSON.parse(queryJson).include.children).toEqual({ polymorphic: true });
+    expect(query.include.children).toBe(true);
   });
 
   it("lets an explicit false at the call site win", () => {
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
+    const { query } = (PolyCollection as any).prepareModelQueryParams({
       include: { children: { polymorphic: false } },
     });
 
-    expect(JSON.parse(queryJson).include.children.polymorphic).toBe(false);
+    expect(query.include.children.polymorphic).toBe(false);
   });
 
   it("applies the default at every depth of a nested include", () => {
@@ -2655,13 +2483,12 @@ describe("Polymorphic relations", () => {
       sections: any[] = [];
     }
 
-    const { queryJson } = (PolyPage as any).prepareModelQueryParams({
+    const { query } = (PolyPage as any).prepareModelQueryParams({
       include: { sections: { include: { children: true } } },
     });
 
-    const include = JSON.parse(queryJson).include;
+    const include = query.include;
     expect(include.sections.include.children).toEqual({
-      polymorphic: true,
       preferClasses: ["we://PolyTextBlock", "we://PolyImageBlock"],
     });
   });
@@ -2673,11 +2500,11 @@ describe("Polymorphic relations", () => {
       sections: any[] = [];
     }
 
-    const { queryJson } = (PolyPageExplicit as any).prepareModelQueryParams({
+    const { query } = (PolyPageExplicit as any).prepareModelQueryParams({
       include: { sections: { include: { children: { polymorphic: false } } } },
     });
 
-    expect(JSON.parse(queryJson).include.sections.include.children.polymorphic).toBe(false);
+    expect(query.include.sections.include.children.polymorphic).toBe(false);
   });
 });
 
@@ -2782,7 +2609,7 @@ describe("Ad4mModel.prepareModelQueryParams() — traverse scope", () => {
   }
 
   const parentOf = (query: any) =>
-    JSON.parse((TraverseComment as any).prepareModelQueryParams(query).queryJson).parent;
+    (TraverseComment as any).prepareModelQueryParams(query).query.parent;
 
   it("keeps the raw spelling exactly as written", () => {
     expect(
@@ -2792,7 +2619,7 @@ describe("Ad4mModel.prepareModelQueryParams() — traverse scope", () => {
 
   it("resolves the predicate from the model that declares the relation", () => {
     expect(parentOf({ parent: { ids: "we://a", model: TraversePost } })).toEqual({
-      ids: "we://a",
+      ids: ["we://a"],
       predicate: "test://has_comment",
     });
   });
@@ -2802,7 +2629,7 @@ describe("Ad4mModel.prepareModelQueryParams() — traverse scope", () => {
     // comment's subtree would quietly read the wrong edge.
     expect(
       parentOf({ parent: { ids: "we://a", model: TraversePost, field: "pinned" } }),
-    ).toEqual({ ids: "we://a", predicate: "test://pinned_comment" });
+    ).toEqual({ ids: ["we://a"], predicate: "test://pinned_comment" });
   });
 
   it("sends the traversal's own options and nothing else", () => {
@@ -2832,7 +2659,7 @@ describe("Ad4mModel.prepareModelQueryParams() — traverse scope", () => {
     // An absent `transitive` is not `false` on the wire: the executor's serde
     // defaults own that, and sending our own would be a second opinion.
     const parent = parentOf({ parent: { ids: "we://a", model: TraversePost, levels: [10, 5] } });
-    expect(parent).toEqual({ ids: "we://a", predicate: "test://has_comment", levels: [10, 5] });
+    expect(parent).toEqual({ ids: ["we://a"], predicate: "test://has_comment", levels: [10, 5] });
     expect(parent).not.toHaveProperty("transitive");
     expect(parent).not.toHaveProperty("limitPerAnchor");
   });
@@ -2853,25 +2680,24 @@ describe("linkStatus — wire format", () => {
   }
 
   it("is omitted unless the caller sets it, so both statuses are read", () => {
-    const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({});
-    expect(JSON.parse(queryJson)).not.toHaveProperty("linkStatus");
+    const { query } = (LinkStatusWireCard as any).prepareModelQueryParams({});
+    expect(query).not.toHaveProperty("linkStatus");
   });
 
   it("drops `linkStatus: null`, which reads both statuses like unset", () => {
-    const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({
+    const { query } = (LinkStatusWireCard as any).prepareModelQueryParams({
       linkStatus: null,
     });
-    expect(JSON.parse(queryJson)).not.toHaveProperty("linkStatus");
+    expect(query).not.toHaveProperty("linkStatus");
   });
 
   it("travels as `linkStatus` when set, from the query", () => {
-    const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({
+    const { query } = (LinkStatusWireCard as any).prepareModelQueryParams({
       linkStatus: "shared",
     });
-    expect(JSON.parse(queryJson).linkStatus).toBe("shared");
+    expect(query.linkStatus).toBe("shared");
   });
 });
-
 
 // ── One subscription per live query ───────────────────────────────────
 describe("Model.query ownership", () => {
@@ -2959,9 +2785,8 @@ describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)"
       preferClasses: ["UnionNoteU"],
     });
 
-    const [classNames, queryJson] = perspective.modelQuery.mock.calls[0];
+    const [classNames, sent] = perspective.modelQuery.mock.calls[0];
     expect(classNames).toEqual(["u://UnionTaskU", "u://UnionNoteU"]);
-    const sent = JSON.parse(queryJson);
     expect(sent.where).toEqual({ status: "open" });
     expect(sent.order).toEqual([["status", "DESC"]]);
     expect(sent.limit).toBe(2);
@@ -3006,10 +2831,10 @@ describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)"
   });
 
   it("keeps a raw parent predicate and refuses a scope the classes resolve differently", () => {
-    const { queryJson } = Ad4mModel.prepareUnionQueryParams([UnionTaskU, UnionNoteU], {
+    const { query } = Ad4mModel.prepareUnionQueryParams([UnionTaskU, UnionNoteU], {
       parent: { id: "u://canvas", predicate: "u://item" },
     });
-    expect(JSON.parse(queryJson).parent).toEqual({ id: "u://canvas", predicate: "u://item" });
+    expect(query.parent).toEqual({ id: "u://canvas", predicate: "u://item" });
 
     @Model({ name: "UnionBoardU" })
     class UnionBoardU extends Ad4mModel {
@@ -3143,11 +2968,11 @@ describe("includeAll", () => {
   };
   const perspectiveReturning = (instances: any[]) =>
     ({ uuid: "p", modelQuery: jest.fn().mockResolvedValue({ instances, totalCount: instances.length }) }) as any;
-  const sentInclude = (perspective: any) => JSON.parse(perspective.modelQuery.mock.calls[0][1]).include;
+  const sentInclude = (perspective: any) => perspective.modelQuery.mock.calls[0][1].include;
 
   it("asks for the forward relations only", () => {
-    const { queryJson } = (IncAllList as any).prepareModelQueryParams({ includeAll: true });
-    expect(Object.keys(JSON.parse(queryJson).include).sort()).toEqual(["items", "pinned"]);
+    const { query } = (IncAllList as any).prepareModelQueryParams({ includeAll: true });
+    expect(Object.keys(query.include).sort()).toEqual(["items", "pinned"]);
   });
 
   it("hydrates the forward relations and leaves belongs-to ones as ids", async () => {
@@ -3162,11 +2987,11 @@ describe("includeAll", () => {
   });
 
   it("keeps an explicit include entry over the expansion", () => {
-    const { queryJson } = (IncAllList as any).prepareModelQueryParams({
+    const { query } = (IncAllList as any).prepareModelQueryParams({
       includeAll: true,
       include: { owner: true, items: false },
     });
-    expect(JSON.parse(queryJson).include).toEqual({ items: false, pinned: true, owner: true });
+    expect(query.include).toEqual({ items: false, pinned: true, owner: true });
   });
 
   it("hydrates the forward relations of a live query's result", async () => {
@@ -4264,8 +4089,8 @@ describe("live query by class name", () => {
     // class IRI. The executor reads both as the same class (a bare name reads
     // the least IRI), so the query body is identical.
     expect(byName.perspective.client.subscribe.mock.calls[0][1].className).toBe("ByNameCard");
-    expect(byName.perspective.client.subscribe.mock.calls[0][1].queryJson)
-      .toBe(byClass.perspective.client.subscribe.mock.calls[0][1].queryJson);
+    expect(byName.perspective.client.subscribe.mock.calls[0][1].query)
+      .toEqual(byClass.perspective.client.subscribe.mock.calls[0][1].query);
     expect(data(viaName)).toEqual(data(viaClass));
   });
 

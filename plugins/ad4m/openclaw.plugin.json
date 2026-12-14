@@ -24,6 +24,7 @@
       "ad4m_list_link_language_templates",
       "ad4m_add_link",
       "ad4m_query_links",
+      "ad4m_sparql_query",
       "ad4m_describe_perspective",
       "ad4m_instance_create",
       "ad4m_instance_query",

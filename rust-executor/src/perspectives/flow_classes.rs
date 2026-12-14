@@ -706,7 +706,7 @@ mod tests {
         // registers nothing (a read never writes).
         let before: Value = serde_json::from_str(
             &perspective
-                .model_query("FlowTransitionProposal", "{}")
+                .model_query("FlowTransitionProposal", &Default::default())
                 .await
                 .expect("a hard-wired class not stored yet reads as empty"),
         )
@@ -723,7 +723,7 @@ mod tests {
 
         // Registered: findAll returns [] not 500.
         let result_json = perspective
-            .model_query("FlowTransitionProposal", "{}")
+            .model_query("FlowTransitionProposal", &Default::default())
             .await
             .expect("FlowTransitionProposal.findAll must return Ok after add_flow (#1007)");
 
@@ -739,7 +739,7 @@ mod tests {
 
         // FlowInstance must also be queryable.
         let fi_json = perspective
-            .model_query("FlowInstance", "{}")
+            .model_query("FlowInstance", &Default::default())
             .await
             .expect("FlowInstance.findAll must return Ok after add_flow (#1007)");
         let fi: Value = serde_json::from_str(&fi_json).expect("FlowInstance result must be JSON");

@@ -241,12 +241,15 @@ async fn author_beside_only_a_getter_property_is_bare() {
         &store,
         "ns://r/forged",
         ADMIN,
-        &[(MALLORY, "ns://agent", lit(MALLORY))],
+        &[
+            (MALLORY, "ns://agent", lit(MALLORY)),
+            (MALLORY, "ns://note", lit("seen")),
+        ],
     );
     let (resolver, shape) = reviewer_with_getter();
 
-    // `not` on a value no instance has, so the getter condition holds for
-    // every instance and the `author` alone decides.
+    // The getter has a value and `not` names another, so the getter condition
+    // holds and the `author` alone decides.
     let getter = json!({ "not": "no-such-value" });
     assert_eq!(
         ids_on_every_plan_of(

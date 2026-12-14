@@ -175,7 +175,7 @@ async fn a_local_link_is_its_authors_in_every_read_path() {
             let raw = ex
                 .call(
                     "perspective.modelQuery",
-                    json!({ "uuid": uuid, "class_name": "Memo", "query_json": "{}" }),
+                    json!({ "uuid": uuid, "class_name": "Memo", "query": {} }),
                     &user,
                 )
                 .await

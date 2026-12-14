@@ -330,8 +330,32 @@ export const STATIC_TOOL_DEFS: McpTool[] =
     }
   },
   {
+    "name": "sparql_query",
+    "description": "Run one read-only SPARQL 1.2 query on the links of a perspective that you may read. For questions instance_query cannot express: joins across classes, paths, aggregates. A link is the triple <source> <predicate> <target> in the default graph. SELECT returns a JSON array of rows, each binding a term {type: uri|literal|bnode|triple, value, datatype?, 'xml:lang'?}; ASK returns true or false; CONSTRUCT and DESCRIBE return {subject, predicate, object} rows of N-Triples terms. The prefixes describe_perspective lists are declared already. Updates (INSERT, DELETE, ...) are refused: write with the instance_* tools or add_link.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "SparqlQueryParams",
+      "description": "Parameters of a raw SPARQL query",
+      "type": "object",
+      "properties": {
+        "perspective_id": {
+          "description": "Perspective UUID",
+          "type": "string"
+        },
+        "query": {
+          "description": "One SPARQL 1.2 SELECT, ASK, CONSTRUCT or DESCRIBE query. The prefixes that\ndescribe_perspective lists under `prefixes` are declared already.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "perspective_id",
+        "query"
+      ]
+    }
+  },
+  {
     "name": "describe_perspective",
-    "description": "Describe the data model of a perspective: every registered subject class (model) with its properties (name, type, required, cardinality, hints), its collections, and any flows (state machines). Call this right after list_perspectives / neighbourhood_join_from_url \u2014 it returns the schema as data so you can then use the generic instance_create / instance_query / instance_get / instance_update / instance_add_to_collection / instance_remove_from_collection / instance_remove tools with class_name set to one of the returned class names. Property values passed to those tools are validated against this schema.",
+    "description": "Describe the data model of a perspective: every registered subject class (model) with its properties (name, type, required, cardinality, hints), its collections, any flows (state machines), and the prefix table (`prefixes`: the short forms expanded in links, queries and sparql_query). Call this right after list_perspectives / neighbourhood_join_from_url \u2014 it returns the schema as data so you can then use the generic instance_create / instance_query / instance_get / instance_update / instance_add_to_collection / instance_remove_from_collection / instance_remove tools with class_name set to one of the returned class names. Property values passed to those tools are validated against this schema. A property may list allowed_values: only those values are accepted on write.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "DescribePerspectiveParams",

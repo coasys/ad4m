@@ -301,23 +301,22 @@ impl TriggerRules {
 
 impl super::PerspectiveInstance {
     /// The trigger for a model subscription over `class_names` with
-    /// `query_json`, watching the nodes of its first `result`. Each class
+    /// `query`, watching the nodes of its first `result`. Each class
     /// contributes its own rules; a query over several classes (#1238)
     /// re-runs on a write any of them matches.
     #[cfg(test)]
     pub(super) fn build_model_trigger<'a>(
         &self,
         class_names: impl IntoIterator<Item = &'a str>,
-        query_json: &str,
+        query: &ModelQueryInput,
         result: &str,
     ) -> ModelTrigger {
-        let query: ModelQueryInput = serde_json::from_str(query_json).unwrap_or_default();
-        let edges = crate::perspectives::model_query::containment::reads_containment(&query)
+        let edges = crate::perspectives::model_query::containment::reads_containment(query)
             .then(|| self.containment_edges().expect("containment edges"));
         self.build_model_trigger_with(
             &self.shape_resolver(),
             class_names,
-            query_json,
+            query,
             result,
             edges.as_deref().map(Vec::as_slice),
         )
@@ -330,17 +329,17 @@ impl super::PerspectiveInstance {
         &self,
         resolver: &dyn ShapeResolver,
         class_names: impl IntoIterator<Item = &'a str>,
-        query_json: &str,
+        query: &ModelQueryInput,
         result: &str,
         containment: Option<&[ContainmentEdge]>,
     ) -> ModelTrigger {
         let mut rules: Option<TriggerRules> = None;
         for class_name in class_names {
             let shape = resolver.get_shape(class_name).ok();
-            let side = self.model_query_side_predicates(shape.as_deref(), query_json);
+            let side = self.model_query_side_predicates(shape.as_deref(), query);
             let class_rules = build_rules(
                 class_name,
-                query_json,
+                query,
                 resolver,
                 side,
                 &super::extract_predicates_from_sparql,
@@ -360,49 +359,42 @@ impl super::PerspectiveInstance {
     pub(super) fn model_query_side_predicates(
         &self,
         shape: Option<&ModelShape>,
-        query_json: &str,
+        query: &ModelQueryInput,
     ) -> Vec<String> {
         let mut predicates = Vec::new();
 
         // `links` reaches predicates the shape does not declare (a revocation
         // tombstone); a subscription asking for one must re-run when it lands.
         if let Some(shape) = shape {
-            if let Ok(query) = serde_json::from_str::<
-                crate::perspectives::model_query::ModelQueryInput,
-            >(query_json)
-            {
-                predicates.extend(crate::perspectives::model_query::links_trigger_predicates(
-                    shape,
-                    &query,
-                    &self.shape_resolver(),
-                ));
-            }
+            predicates.extend(crate::perspectives::model_query::links_trigger_predicates(
+                shape,
+                query,
+                &self.shape_resolver(),
+            ));
         }
 
-        if let Ok(query) = serde_json::from_str::<serde_json::Value>(query_json) {
-            // `producedByFlow` resolves through the flow's receipts and
-            // the flow catalogue, not the shape: re-run when a receipt's
-            // index entry or body lands (sync may deliver them apart) —
-            // the reads `load_flow_receipts` makes — or a flow is
-            // registered, whose definition is written with its
-            // `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://Flow` link.
-            if query
-                .get("where")
-                .and_then(|w| w.get("producedByFlow"))
-                .is_some()
-            {
-                use crate::perspectives::flow_instance::{produced, receipt};
-                predicates.push(produced::FLOW_RECEIPT_INDEX_PREDICATE.to_string());
-                predicates.push(receipt::FLOW_RECEIPT_CONTENT_PREDICATE.to_string());
-                predicates.push("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string());
-            }
+        // `producedByFlow` resolves through the flow's receipts and
+        // the flow catalogue, not the shape: re-run when a receipt's
+        // index entry or body lands (sync may deliver them apart) —
+        // the reads `load_flow_receipts` makes — or a flow is
+        // registered, whose definition is written with its
+        // `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://Flow` link.
+        if query
+            .where_clause
+            .as_ref()
+            .is_some_and(|w| w.contains_key("producedByFlow"))
+        {
+            use crate::perspectives::flow_instance::{produced, receipt};
+            predicates.push(produced::FLOW_RECEIPT_INDEX_PREDICATE.to_string());
+            predicates.push(receipt::FLOW_RECEIPT_CONTENT_PREDICATE.to_string());
+            predicates.push("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string());
         }
 
         predicates
     }
 }
 
-/// Build the rules for a subscription on `class_name` with `query_json`.
+/// Build the rules for a subscription on `class_name` with `query`.
 ///
 /// `extra_any` are predicates the query reads beside its classes' shapes
 /// (`links`, `producedByFlow`; see `model_query_side_predicates`), matched on
@@ -411,16 +403,13 @@ impl super::PerspectiveInstance {
 /// reads.
 pub(super) fn build_rules(
     class_name: &str,
-    query_json: &str,
+    query: &ModelQueryInput,
     resolver: &dyn ShapeResolver,
     extra_any: impl IntoIterator<Item = String>,
     getter_predicates: &dyn Fn(&str) -> HashSet<String>,
     containment: &[ContainmentEdge],
 ) -> TriggerRules {
     let Ok(shape) = resolver.get_shape(class_name) else {
-        return TriggerRules::every_write();
-    };
-    let Ok(query) = serde_json::from_str::<ModelQueryInput>(query_json) else {
         return TriggerRules::every_write();
     };
     let mut walk = Walk {
@@ -431,7 +420,7 @@ pub(super) fn build_rules(
     };
     walk.rules.any.extend(extra_any);
     walk.scan_class(&shape, query.where_clause.as_ref());
-    walk.query(&shape, &query);
+    walk.query(&shape, query);
     if let Some(parent) = &query.parent {
         walk.parent(parent);
     }
@@ -636,10 +625,12 @@ impl Walk<'_> {
                 continue;
             };
             self.rules.via.add(&rel.predicate);
-            let target = (!sub.polymorphic.unwrap_or(false))
-                .then_some(())
-                .filter(|_| !rel.target_class_name.is_empty())
-                .and_then(|_| self.resolver.get_shape(rel.target()).ok());
+            // A polymorphic include reads each member as its own class, which
+            // is known only from the member.
+            let polymorphic = sub.polymorphic.unwrap_or(rel.polymorphic);
+            let target = (!polymorphic && !rel.target_class_name.is_empty())
+                .then(|| self.resolver.get_shape(rel.target()).ok())
+                .flatten();
             match target {
                 Some(target) => {
                     self.watch_class(&target);
@@ -713,8 +704,8 @@ impl Walk<'_> {
     /// An include whose members' class is not known (polymorphic, or a
     /// relation that declares no class): any predicate on a member, and any
     /// relation from it, may be read. A member's typed relations are read
-    /// even without a sub-include: `hydrate_polymorphic` runs each member
-    /// class's query, which fills them through their conformance getters.
+    /// even without a sub-include: the read gives each member as its class,
+    /// whose typed relations it fills through their conformance getters.
     /// So a write on a node linked to a member by any predicate may change
     /// the result.
     ///

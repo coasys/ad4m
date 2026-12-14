@@ -28,7 +28,7 @@
 //! [`config_from_instance`].
 
 use crate::agent::AgentContext;
-use crate::perspectives::model_query::types::Scope;
+use crate::perspectives::model_query::types::{ModelQueryInput, Scope};
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
 
@@ -549,15 +549,28 @@ pub async fn load_processors(
     }
     // Property names MUST match the camelCase names in AUTO_PROCESSOR_SDNA
     // above — model_query keys results by property name.
-    let query = serde_json::json!({
-        "properties": [
-            "processorId", "sourceScopeQuery", "basePrefix",
-            "interpretationClasses", "flows", "debounceMs", "batchMin", "batchMax",
-            "maxWaitMs", "claimTtlMs", "dedupStrategy", "sourceWindowMs",
-            "existingScope", "mintScopes", "maxToolCalls", "emitDebugEvents",
-        ]
-    })
-    .to_string();
+    let properties = [
+        "processorId",
+        "sourceScopeQuery",
+        "basePrefix",
+        "interpretationClasses",
+        "flows",
+        "debounceMs",
+        "batchMin",
+        "batchMax",
+        "maxWaitMs",
+        "claimTtlMs",
+        "dedupStrategy",
+        "sourceWindowMs",
+        "existingScope",
+        "mintScopes",
+        "maxToolCalls",
+        "emitDebugEvents",
+    ];
+    let query = ModelQueryInput {
+        properties: Some(properties.map(String::from).to_vec()),
+        ..Default::default()
+    };
     let result_json = perspective
         .model_query(AUTO_PROCESSOR_CLASS, &query)
         .await

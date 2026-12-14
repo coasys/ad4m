@@ -1,31 +1,273 @@
-//! Post-hydration where-clause filtering and multi-key instance sorting.
+//! What a read does after the store query, in Rust: the lookups of the values that a language
+//! holds ([`resolve_language_transforms`]), and the `where` and `order` over those values.
 //!
-//! Some where-clause conditions cannot be pushed into SPARQL (e.g. `Ops`
-//! conditions on getter-computed properties, or complex numeric comparisons).
-//! After hydration and getter evaluation, [`matches_where`] is used to
-//! evaluate those remaining conditions in Rust.
+//! The store query answers every `where` and `order` but one over a property whose value a
+//! language holds: the link names an address, so the value is known only after the lookup. Then
+//! [`matches_where`] and [`sort_instances`] run over the instances ([`read_before_window`] names
+//! the properties to look up first).
 //!
-//! [`sort_instances`] provides multi-key sorting with type-aware comparison
-//! (numeric before string, nulls pushed to end).
+//! [`matches_condition`] is also the value test of the flow engine.
 
-use super::types::{ModelShape, OrderDirection, WhereCondition, WhereOps};
+use super::eval_transform::eval_transform;
+use super::types::{ModelQueryInput, ModelShape, OrderDirection, WhereCondition, WhereOps};
 use super::utils::to_f64;
+use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+/// The keys that every instance has, whatever `properties` names.
+const ALWAYS_KEPT: [&str; 2] = ["id", "baseExpression"];
+
+/// The keys a query hands back of each instance, or `None` when it names no `properties` and so
+/// returns every one: the named properties, the `include` keys beside them, and [`ALWAYS_KEPT`].
+pub(super) fn returned(query: &ModelQueryInput) -> Option<Vec<String>> {
+    let requested = query.properties.as_ref()?;
+    let mut keep: Vec<String> = ALWAYS_KEPT.iter().map(|k| k.to_string()).collect();
+    let include_keys = query.include.iter().flat_map(|include| include.keys());
+    for name in requested.iter().chain(include_keys) {
+        if !keep.contains(name) {
+            keep.push(name.clone());
+        }
+    }
+    Some(keep)
+}
+
+/// Every property the `where` and the `order` name, read as [`matches_where`] and
+/// [`sort_instances`] read them: the values the late filter and sort need, so the ones a
+/// language holds are resolved before them. A name too many costs a fetch per row; a name missing
+/// would filter or sort on the undecoded value.
+pub(super) fn read_before_window(query: &ModelQueryInput) -> HashSet<String> {
+    let mut names = where_names(query);
+    // A dotted sort key (`file.name`) reads a field of the decoded `file`.
+    names.extend(
+        query
+            .order
+            .iter()
+            .flatten()
+            .map(|(key, _)| key.split('.').next().unwrap_or(key).to_string()),
+    );
+    names
+}
+
+/// A `where`, as one or both of the places that answer it.
+pub(super) struct SplitWhere {
+    /// The entries that the store answers.
+    pub store: BTreeMap<String, WhereCondition>,
+    /// The entries that name a property that a language holds: only [`matches_where`] can answer
+    /// them.
+    pub late: BTreeMap<String, WhereCondition>,
+}
+
+/// The entries of `clause` split by whether they name a property that `held` names.
+///
+/// [`matches_where`] reads decoded instances, which have no links. A condition on a link (a
+/// per-link `author`, `some`, `none`) in a late entry is refused: to drop it, or to negate its
+/// failure under a `NOT`, would admit rows that the query excludes.
+pub(super) fn split_where(
+    clause: &BTreeMap<String, WhereCondition>,
+    held: impl Fn(&str) -> bool,
+) -> Result<SplitWhere, Error> {
+    let (late, store): (BTreeMap<_, _>, BTreeMap<_, _>) = clause
+        .iter()
+        .map(|(name, condition)| (name.clone(), condition.clone()))
+        .partition(|(name, condition)| {
+            let entry = BTreeMap::from([(name.clone(), condition.clone())]);
+            clause_names(&entry).iter().any(|n| held(n))
+        });
+    // A top-level `author` is also a condition on the link of each property beside it.
+    let scoped = clause.contains_key("author")
+        && late
+            .keys()
+            .any(|k| !matches!(k.as_str(), "OR" | "AND" | "NOT"));
+    if scoped || late.iter().any(|(name, c)| asks_of_a_link(name, c)) {
+        return Err(anyhow!(
+            "where: a per-link `author`, `some` or `none` is answered in the store, and cannot \
+             share an `OR` or `NOT`, or a property, with a value that a Language holds (nor can \
+             a top-level `author` stand beside such a property)"
+        ));
+    }
+    Ok(SplitWhere { store, late })
+}
+
+/// Whether the entry `name: condition` of a `where` asks about a link, at any depth.
+fn asks_of_a_link(name: &str, condition: &WhereCondition) -> bool {
+    fn clause_asks(clause: &BTreeMap<String, WhereCondition>) -> bool {
+        let scoped = clause.contains_key("author")
+            && clause.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "author"
+                        | "id"
+                        | "base"
+                        | "createdAt"
+                        | "updatedAt"
+                        | "timestamp"
+                        | "OR"
+                        | "AND"
+                        | "NOT"
+                )
+            });
+        scoped || clause.iter().any(|(name, c)| asks_of_a_link(name, c))
+    }
+    match (name, condition) {
+        // The author of the instance, whatever its operators.
+        ("author", _) => false,
+        ("OR" | "AND", WhereCondition::SubClauses(branches)) => branches.iter().any(clause_asks),
+        ("NOT", _) => condition
+            .as_not_clause()
+            .is_some_and(|branch| clause_asks(&branch)),
+        (_, WhereCondition::Ops(o)) => o.author.is_some() || o.some.is_some() || o.none.is_some(),
+        _ => false,
+    }
+}
+
+/// Every property that the `where` names, whatever the combinators around it.
+pub(super) fn where_names(query: &ModelQueryInput) -> HashSet<String> {
+    query
+        .where_clause
+        .as_ref()
+        .map(clause_names)
+        .unwrap_or_default()
+}
+
+/// [`where_names`] of one clause.
+fn clause_names(clause: &BTreeMap<String, WhereCondition>) -> HashSet<String> {
+    fn walk(clause: &BTreeMap<String, WhereCondition>, names: &mut HashSet<String>) {
+        for (name, condition) in clause {
+            match (name.as_str(), condition) {
+                ("OR" | "AND", WhereCondition::SubClauses(branches)) => {
+                    branches.iter().for_each(|branch| walk(branch, names))
+                }
+                ("NOT", _) => {
+                    if let Some(branch) = condition.as_not_clause() {
+                        walk(&branch, names);
+                    }
+                }
+                _ => {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    let mut names: HashSet<String> = HashSet::new();
+    walk(clause, &mut names);
+    names
+}
+
+/// Apply transform expressions to expression-resolved properties.
+///
+/// Properties whose values are stored as signed expression URIs (rather than
+/// deterministic `literal:` IRIs) need their expression data fetched from the
+/// language controller and the property's transform expression applied. Any
+/// property with a non-`None` `resolve_language` falls in this bucket:
+///   - `Some("literal")` → signed-envelope literal (per-value provenance).
+///   - `Some(<addr>)`    → expression on that custom language.
+/// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
+/// None`) are left untouched by the per-value check below.
+///
+/// Only the properties whose name `resolve` accepts are touched, so a read
+/// can resolve what its filter reads before the filter and what it returns after
+/// its page, each once.
+pub(super) async fn resolve_language_transforms(
+    shape: &ModelShape,
+    instances: &mut [Value],
+    resolve: impl Fn(&str) -> bool,
+) -> Result<(), Error> {
+    // Two kinds of properties need work here:
+    //   - expression-resolved properties (`resolve_language` set): fetch the
+    //     expression data, then transform.
+    //   - deterministic-literal properties that carry a transform: their value
+    //     is already decoded from the rows, but the transform still has to be
+    //     applied to it (e.g. concat a prefix onto the stored literal).
+    let resolve_props: Vec<&super::types::ShapeProperty> = shape
+        .properties
+        .iter()
+        .filter(|p| !p.is_deterministic_literal() || p.transform.is_some())
+        // A reverse property holds the ids of the instances that point here,
+        // not a value to resolve.
+        .filter(|p| p.direction.as_deref() != Some("reverse"))
+        .filter(|p| resolve(&p.name))
+        .collect();
+
+    if resolve_props.is_empty() {
+        return Ok(());
+    }
+
+    let controller = crate::languages::LanguageController::global_instance();
+
+    for instance in instances.iter_mut() {
+        for prop in &resolve_props {
+            // Compute the "resolved" focus value for the transform:
+            //   - String that parses as a language expression URL → fetch via controller
+            //   - Anything else (already-decoded literal string, object, etc.) → use as-is
+            let current = instance[&prop.name].clone();
+            // Only expression-resolved properties fetch their data from the
+            // language controller. Deterministic-literal properties (with a
+            // transform) use their already-decoded value as the transform focus
+            // directly — never re-interpreted as an expression URL.
+            let is_expr = !prop.is_deterministic_literal();
+            let resolved: Option<Value> = match &current {
+                Value::String(uri) if is_expr && !uri.starts_with("literal:") => {
+                    match crate::languages::LanguageController::parse_expr_url(uri) {
+                        Ok((lang, expr_addr)) => {
+                            // Ensure the language is loaded before attempting to fetch the
+                            // expression. The runtimes map only contains languages that have
+                            // been explicitly installed/loaded; languages referenced via
+                            // resolveLanguage (e.g. FILE_STORAGE_LANGUAGE) may not be
+                            // loaded yet at query time.
+                            if !controller.is_language_loaded(&lang).await {
+                                if let Err(e) = controller.language_by_ref(&lang).await {
+                                    log::warn!(
+                                        "resolve_language_transforms: failed to load language {} \
+                                         for property '{}': {}",
+                                        lang,
+                                        prop.name,
+                                        e
+                                    );
+                                    instance[&prop.name] = current;
+                                    continue;
+                                }
+                            }
+                            match controller.get_expression(&lang, &expr_addr).await {
+                                Ok(Some(expr_json)) => {
+                                    let data =
+                                        expr_json.get("data").cloned().unwrap_or(Value::Null);
+                                    Some(match &data {
+                                        Value::String(s) => serde_json::from_str(s).unwrap_or(data),
+                                        _ => data,
+                                    })
+                                }
+                                // Not a fetchable expression — fall back to the raw value
+                                _ => Some(current.clone()),
+                            }
+                        }
+                        Err(_) => Some(current.clone()),
+                    }
+                }
+                Value::Object(_) => Some(current.clone()),
+                Value::String(_) => Some(current.clone()),
+                Value::Null => None,
+                _ => Some(current.clone()),
+            };
+
+            if let Some(resolved) = resolved {
+                let default_transform = super::types::default_file_decode();
+                let transform = prop.transform.as_ref().unwrap_or(&default_transform);
+                instance[&prop.name] = eval_transform(transform, &resolved, &resolved);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Test whether an instance passes all conditions in a where clause.
 ///
-/// `id` and `base` conditions are evaluated here unconditionally, even the
-/// shapes the compiler normally pushes to SPARQL: re-testing one that was
-/// pushed is cheap and cannot reject a row wrongly, whereas assuming it was
-/// pushed is wrong inside any combinator the compiler declined.
-///
-/// String/array conditions on collection properties are evaluated here as well,
-/// with contains-semantics ([`collection_contains`]). They used to be skipped,
-/// on the assumption that SPARQL had applied them. Inside a declined
-/// combinator that assumption let a role gate's DID condition pass for every
-/// candidate.
+/// Every condition is evaluated here, also one that the store query could have answered: `id` and
+/// `base` conditions, and string or array conditions on collection properties, which hold when the
+/// collection contains the value ([`collection_contains`]). A combinator with a language-held
+/// property runs here as a whole, so a condition that this skipped would pass for every row (a
+/// role gate's DID condition among them).
 pub(super) fn matches_where(
     instance: &Value,
     where_clause: &BTreeMap<String, WhereCondition>,
@@ -79,23 +321,7 @@ pub(super) fn matches_where(
         }
 
         if prop_name == "base" || prop_name == "id" {
-            // Total over every condition shape, including the String and
-            // StringArray ones the compiler usually does push to SPARQL.
-            //
-            // Skipping those used to be the fast path, on the assumption that
-            // reaching here at all meant SPARQL had already applied them. That
-            // assumption does not survive a combinator. When one branch of an
-            // `OR` cannot be compiled the whole disjunction is declined and
-            // left to this filter; a branch whose only clause was an id
-            // equality then passed vacuously, `any` was trivially satisfied,
-            // and the id constraint was applied in neither layer.
-            //
-            // Re-testing a condition SPARQL did push is redundant but never
-            // wrong: a hydrated instance's `id` is its own source URI, the
-            // same string the compiler matched on. One string comparison buys
-            // the removal of the coordination.
-            //
-            // Hydrated instances use "id" (not "base"), so map "base" → "id".
+            // An instance has "id", not "base".
             let lookup_key = if prop_name == "base" {
                 "id"
             } else {
@@ -107,25 +333,9 @@ pub(super) fn matches_where(
             continue;
         }
 
-        // String/StringArray on a collection: contains-semantics, the same
-        // question the SPARQL relation arm asks. `String` holds when some
-        // value in the collection equals it. `StringArray` holds when some
-        // value is in the set. That is "any", because
-        // `VALUES ?v { … } ?source <p> ?v` matches an instance linked to any
-        // one of them.
-        //
-        // This arm used to `continue`, on the assumption that SPARQL had
-        // already applied the condition. At the top level of a clause it had,
-        // because pushable leaves are emitted beside unpushable ones. Inside a
-        // combinator the compiler declined, it had not: the branch re-runs
-        // here, and a skipped leaf passes vacuously. For a role gate whose
-        // `didProperty` names a collection, that leaf is the DID condition.
-        // One unpushable sibling in an `or` branch was enough to make every
-        // role instance match every candidate (#1129 review).
-        //
-        // Re-testing a condition SPARQL did push is redundant but never wrong,
-        // the same trade the `id` arm makes. See `collection_contains` for how
-        // the hydrated values are compared.
+        // String/StringArray on a collection: contains-semantics, the question a store query
+        // asks of a relation. `String` holds when some value in the collection equals it,
+        // `StringArray` when some value is in the set. See `collection_contains`.
         if matches!(
             condition.eq_normalized(),
             WhereCondition::String(_) | WhereCondition::StringArray(_)
@@ -189,19 +399,15 @@ pub(crate) fn matches_condition(val: &Value, condition: &WhereCondition) -> bool
 }
 
 /// Contains-semantics for a String/StringArray condition on a collection
-/// property: does any hydrated value satisfy it?
+/// property: does any value of the instance satisfy it?
 ///
 /// - An array holds when any element matches ([`matches_condition`] per
 ///   element). An empty array holds nothing.
-/// - A single value is a to-one relation that hydration unwrapped
-///   (`is_scalar_relation`). It is tested as itself.
-/// - Absent or `null` holds nothing. That includes a getter-backed collection:
-///   getters run after this filter, so its value is not there yet. The
-///   condition then rejects the row, the same answer the scalar arm gives a
-///   getter property. Rejecting is the safe failure. Passing would repeat the
-///   fail-open this replaced.
+/// - A single value is a to-one relation. It is tested as itself.
+/// - Absent or `null` holds nothing: rejecting is the safe failure, and passing
+///   would be a fail-open.
 ///
-/// Values are compared as hydrated. A collection with a `datatype` holds
+/// Values are compared as read. A collection with a `datatype` holds
 /// decoded literals, so the condition must name the decoded value.
 fn collection_contains(val: &Value, condition: &WhereCondition) -> bool {
     match val {
@@ -219,32 +425,17 @@ fn collection_contains(val: &Value, condition: &WhereCondition) -> bool {
 /// does case-insensitive substring matching on strings and element-in-array
 /// matching on arrays.
 pub(super) fn matches_ops(val: &Value, ops: &WhereOps) -> bool {
-    // Relation quantifiers are answerable only against the store — they ask
-    // about linked *records*, not about a value already on this instance — so
-    // they are compiled to `FILTER [NOT] EXISTS` and never evaluated here.
-    //
-    // Reaching this point means the compiler declined to push one down and the
-    // clause fell back to post-hydration filtering. Fail closed: ignoring the
-    // condition would return rows that do not satisfy the query, which is the
-    // failure mode this whole path exists to avoid.
-    //
-    // Deliberately silent. This runs once per hydrated instance, from the
-    // `retain` closure in `execute_model_query`, so a warning here is one line
-    // per row of a result set that is about to be emptied — and it could only
-    // ever say *that* a quantifier was declined, never why. The reasons are
-    // logged once, at each decline site in `compile_relation_quantifier` and
-    // its caller, where they are known.
+    // A relation quantifier asks about linked *records*, not about a value on this instance, so
+    // only the store answers it. Fail closed: ignoring the condition would return rows that do
+    // not satisfy the query.
     if ops.some.is_some() || ops.none.is_some() {
         return false;
     }
 
-    // A nested `author` is a condition on the link that carries the value, and
-    // after hydration the links are gone: the instance has one `author`, its
-    // earliest link's. `refuse_unanswerable_link_author` refuses any query
-    // that would bring one here, so this is the second line, and it fails
-    // closed for the same reason as the quantifier arm above. `eq` reaches
-    // here only beside `author` or beside another operator, which is refused
-    // as malformed; alone it was unwrapped by `matches_condition`.
+    // A nested `author` is a condition on the link that carries the value, and an instance has no
+    // links: it has one `author`, its earliest link's. Fail closed for the same reason. `eq`
+    // reaches here only beside `author` or beside another operator, which is refused as
+    // malformed; alone it was unwrapped by `matches_condition`.
     if ops.author.is_some() || ops.eq.is_some() {
         return false;
     }
@@ -424,7 +615,7 @@ pub(super) fn matches_ops(val: &Value, ops: &WhereOps) -> bool {
 /// Keys may be dotted paths (`"location.name"`) for relation-property sorts.
 /// When the intermediate value is an array (a forward collection relation),
 /// the first element is used.  Unknown or missing paths compare as `Null`
-/// (sorted to end), which preserves SPARQL-side ordering for pushed sorts.
+/// (sorted to end), which keeps the order of the rows.
 pub(super) fn sort_instances(instances: &mut [Value], order: &[(String, OrderDirection)]) {
     instances.sort_by(|a, b| {
         for (prop, dir) in order {
@@ -914,8 +1105,6 @@ mod tests {
 
     #[test]
     fn test_matches_where_filters_id_string() {
-        // This used to assert the opposite — that a *wrong* id still matched,
-        // because the arm skipped String conditions as "already pushed".
         let instance = json!({"id": "test://1", "name": "X"});
         let s = shape("Test", vec![prop("name", "test://name")]);
 
@@ -957,7 +1146,7 @@ mod tests {
     #[test]
     fn test_matches_where_filters_base_string() {
         // "base" is the same constraint under its wire name, and maps to the
-        // hydrated "id" key.
+        // instance's "id" key.
         let instance = json!({"id": "test://1"});
         let s = shape("Test", vec![]);
 
@@ -1027,8 +1216,7 @@ mod tests {
         for (name, instance, prop, condition, expected) in cases {
             let wc = make_where(vec![(prop, condition)]);
             assert_eq!(matches_where(&instance, &wc, &s), expected, "{name}");
-            // Inside an `OR` the compiler declined, the same answer. This is
-            // the route the role gate reached the skip by.
+            // Inside an `OR`, the same answer.
             let or = make_where(vec![("OR", WhereCondition::SubClauses(vec![wc]))]);
             assert_eq!(matches_where(&instance, &or, &s), expected, "{name} (inside OR)");
         }
@@ -1463,18 +1651,10 @@ mod tests {
         assert!(!matches_where(&json!({ "a": "3", "b": "y" }), &wc, &shape));
     }
 
-    /// The reproducer for the leak the `id` arm used to have.
-    ///
-    /// Reaching this filter at all means the compiler declined the `OR` — here,
-    /// because the second branch's id is not IRI-valid, so it would emit a
-    /// `FILTER` that tests `?source` rather than a `VALUES` that binds it, and
-    /// a `UNION` branch that does not bind `?source` is not sound to push.
-    ///
-    /// With the arm skipping String conditions, each branch's only clause was
-    /// skipped, every branch returned true vacuously, `any` was satisfied, and
-    /// the whole disjunction admitted every hydrated row.
+    /// An `id` condition holds inside a combinator: a skipped one would make its branch true for
+    /// every row, and the `OR` with it.
     #[test]
-    fn test_or_of_ids_filters_after_the_compiler_declines() {
+    fn test_or_of_ids_filters() {
         let shape = empty_shape();
         let wc = make_where(vec![(
             "OR",
@@ -1504,10 +1684,7 @@ mod tests {
         ));
     }
 
-    /// The likelier route to the same place: an `OR` declined not because of
-    /// the id branch but because a *sibling* branch could not compile — a
-    /// getter-computed property has no predicate to emit. The id branch is
-    /// perfectly pushable on its own and still ends up here.
+    /// The same beside a branch on another property.
     #[test]
     fn test_or_of_id_and_getter_prop_filters_both_branches() {
         let shape = empty_shape();

@@ -5,10 +5,13 @@ use super::{
     Ad4mMcpHandler, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT,
 };
 use crate::perspectives::instances::{fetch_instance_stopped, run_model_query_stopped};
+use crate::perspectives::model_query::types::{ModelShape, WhereCondition};
+use crate::perspectives::model_query::{ContainedScope, ModelQueryInput, Scope};
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 /// Parameters for querying instances of a class
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -33,6 +36,16 @@ pub struct InstanceQueryParams {
     pub limit: Option<usize>,
     /// Number of instances to skip, for pagination.
     pub offset: Option<usize>,
+}
+
+/// The tool's `filter` as a model-query `where` clause: its keys checked
+/// against the class, its values read as the wire type reads them.
+fn typed_filter(
+    shape: &ModelShape,
+    filter: &Map<String, Value>,
+) -> Result<BTreeMap<String, WhereCondition>, String> {
+    let clause = Value::Object(normalize_filter(shape, filter)?);
+    BTreeMap::deserialize(clause).map_err(|e| format!("invalid filter: {e}"))
 }
 
 /// Parameters for reading one instance
@@ -62,24 +75,30 @@ impl Ad4mMcpHandler {
             Err(e) => return e,
         };
 
-        let mut query = json!({
-            "limit": p.limit.unwrap_or(DEFAULT_QUERY_LIMIT).min(MAX_QUERY_LIMIT),
-            "count": true
-        });
-        if let Some(offset) = p.offset {
-            query["offset"] = json!(offset);
-        }
-        if let Some(filter) = &p.filter {
-            if !filter.is_empty() {
-                match normalize_filter(&shape, filter) {
-                    Ok(f) => query["where"] = Value::Object(f),
-                    Err(e) => return error_json(e),
-                }
-            }
-        }
-        if let Some(parent) = p.parent.as_deref().filter(|s| !s.trim().is_empty()) {
-            query["parent"] = json!({ "id": link_target(parent.trim()) });
-        }
+        let where_clause = match p.filter.as_ref().filter(|f| !f.is_empty()) {
+            None => None,
+            Some(filter) => match typed_filter(&shape, filter) {
+                Ok(clause) => Some(clause),
+                Err(e) => return error_json(e),
+            },
+        };
+        let query = ModelQueryInput {
+            limit: Some(p.limit.unwrap_or(DEFAULT_QUERY_LIMIT).min(MAX_QUERY_LIMIT)),
+            offset: p.offset,
+            count: Some(true),
+            where_clause,
+            parent: p
+                .parent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|parent| {
+                    Scope::Contained(ContainedScope {
+                        id: link_target(parent),
+                    })
+                }),
+            ..Default::default()
+        };
 
         match run_model_query_stopped(&gate.stop(), &perspective, &class_name, &query).await {
             Ok((instances, total)) => pretty(&json!({

@@ -1,6 +1,6 @@
 # Ordered index
 
-The **ordered index** answers a SPARQL query that asks for a page or a count in time order from the [scope index](../../GLOSSARY.md), so a page of a large class costs one seek instead of a scan of every member. It serves raw SPARQL (`perspective.querySparql`) and the id and count queries of [model queries](model-queries.md) by one mechanism.
+The **ordered index** answers a SPARQL query that asks for a page or a count in time order from the [scope index](../../GLOSSARY.md), so a page of a large class costs one seek instead of a scan of every member. It serves raw SPARQL (`perspective.querySparql`) and the page and total sub-selects of [model queries](model-queries.md) by one mechanism.
 
 **Why:** A page of "the newest 20 messages" reads every member with plain SPARQL, and the cost grows with the perspective. The scope index already holds each class, each class under one parent, and each source and predicate in time order, written in the same transaction as the links, so the page is its first entries.
 
@@ -8,7 +8,7 @@ The **ordered index** answers a SPARQL query that asks for a page or a count in 
 
 <details><summary>How it works</summary>
 
-1. `SparqlStore::query` offers every `SELECT` without a `FROM` clause to `ordered::answer` before it evaluates it. A query that is not one of the shapes below runs as written.
+1. `SparqlStore::query` offers every `SELECT` without a `FROM` clause to `ordered::answer` before it evaluates it. A query that is not one of the shapes below runs as written. A compiled model query holds its page as a sub-select beside the branches that read its fields; `answer` finds it there (`sites_of`), and finds the counts too.
 2. **Shapes** are recognised in the algebra of the parsed query, not in its text:
    - the newest or oldest N of a class (`ORDER BY` the `MIN` of the class's probe-flag timestamp, `LIMIT`, `OFFSET`), alone or under one parent (`<parent> <relation> ?member`, or a `UNION` of parents);
    - the links of one source and predicate by timestamp (`?r rdf:reifies <<( <source> <predicate> ?o )>>`, `?r ad4m:timestamp ?t`);
@@ -25,6 +25,6 @@ The **ordered index** answers a SPARQL query that asks for a page or a count in 
 - [sparql_store/ordered.rs](../../../rust-executor/src/perspectives/sparql_store/ordered.rs): `answer`, the shape recognisers `Page::of` and `Count::of`, `VALUES` injection.
 - [sparql_store/candidates.rs](../../../rust-executor/src/perspectives/sparql_store/candidates.rs): `Guard`, `Reader` (windows, counts, the merge of the private store).
 - [scope_index/](../../../rust-executor/src/perspectives/scope_index): the lists and `ScopeReader`.
-- Tests: [model_query/ordered_index_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests.rs) (random equality with plain SPARQL, private callers, guards, benches).
+- Tests: [model_query/ordered_index_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_index_tests.rs) (random equality with plain SPARQL, private callers, guards, benches), [model_query/ordered_compiled_tests.rs](../../../rust-executor/src/perspectives/model_query/ordered_compiled_tests.rs) (the sub-selects of compiled queries).
 
 </details>

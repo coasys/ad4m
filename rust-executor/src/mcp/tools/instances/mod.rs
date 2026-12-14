@@ -58,6 +58,7 @@ pub mod commands;
 pub mod create;
 pub mod describe;
 pub mod query;
+pub mod sparql;
 pub mod template_tools;
 pub mod transcript;
 pub mod update;
@@ -72,6 +73,7 @@ pub use commands::ExecuteCommandsParams;
 pub use create::InstanceCreateParams;
 pub use describe::DescribePerspectiveParams;
 pub use query::{InstanceGetParams, InstanceQueryParams};
+pub use sparql::SparqlQueryParams;
 pub use transcript::InstanceTranscriptParams;
 pub use update::{InstanceRemoveParams, InstanceUpdateParams};
 pub(crate) use validate::{

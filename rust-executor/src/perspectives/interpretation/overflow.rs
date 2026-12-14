@@ -549,7 +549,7 @@ mod tests {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
         rows.into_iter()
             .filter_map(|row| {
-                let raw = row.get("resp")?.as_str()?.to_string();
+                let raw = row.get("resp")?["value"].as_str()?.to_string();
                 Some(decode_literal_string(&raw).unwrap_or(raw))
             })
             .collect::<Vec<_>>()

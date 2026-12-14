@@ -33,23 +33,6 @@ pub(super) fn literal_percent_encode(s: &str) -> String {
     utf8_percent_encode(s, &RFC3986_COMPONENT_ENCODE).to_string()
 }
 
-/// Format a finite f64 for the `literal:number:` IRI tail, mirroring
-/// `literal_encode` in `languages/literal.rs`: integers render without a
-/// fractional part (e.g. `42`), floats use `{}` formatting (e.g. `3.14`).
-///
-/// Returns `None` if the value is non-finite (NaN or +/- infinity) — these
-/// are rejected so we never emit a malformed IRI into the SPARQL.
-pub(super) fn format_literal_number(n: f64) -> Option<String> {
-    if !n.is_finite() {
-        return None;
-    }
-    if n.fract() == 0.0 && n.abs() < (i64::MAX as f64) {
-        Some(format!("{}", n as i64))
-    } else {
-        Some(format!("{n}"))
-    }
-}
-
 /// Escape a string value for use inside a SPARQL string literal (double-quoted).
 pub(super) fn escape_sparql_string(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -147,8 +130,7 @@ pub(crate) fn values_or_str_filter(var: &str, ids: &[String]) -> String {
             .join(" ");
         format!("VALUES ?{var} {{ {iris} }}")
     } else {
-        // Escape every id rather than dropping the odd ones — matches the
-        // where-clause fallback in `sparql_builder`, and a dropped id would
+        // Escape every id rather than dropping the odd ones: a dropped id would
         // silently exclude that instance from the result.
         let strs = ids
             .iter()
@@ -226,9 +208,6 @@ pub(super) fn not_in_filter(var: &str, ids: &[String]) -> Option<String> {
         format!("FILTER(STR(?{var}) NOT IN ({strs}))")
     })
 }
-
-/// Maximum recursion depth for include resolution to prevent stack overflow.
-pub(super) const MAX_INCLUDE_DEPTH: u8 = 8;
 
 // ---------------------------------------------------------------------------
 // literal: URI parsing (typed)

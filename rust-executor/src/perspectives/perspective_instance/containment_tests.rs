@@ -10,6 +10,7 @@ use super::super::*;
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
 use crate::perspectives::model_query::containment::HAS_CHILD;
+use crate::perspectives::model_query::test_helpers::wire;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses, Scope};
 use serde_json::{json, Value};
 
@@ -97,7 +98,7 @@ pub(super) async fn link(
 /// The rows of a query over `classes`.
 pub(super) async fn query(p: &PerspectiveInstance, classes: &str, q: Value) -> Vec<Value> {
     let json = p
-        .model_query_classes(&QueryClasses::One(classes.into()), &q.to_string())
+        .model_query_classes(&QueryClasses::One(classes.into()), &wire(q.to_string()))
         .await
         .unwrap_or_else(|e| panic!("query {classes} {q}: {e}"));
     serde_json::from_str::<Value>(&json).unwrap()["instances"]
@@ -387,7 +388,7 @@ impl Sub {
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 QueryClasses::One(class.into()),
-                q.to_string(),
+                wire(q.to_string()),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
@@ -713,7 +714,7 @@ async fn a_containment_walk_follows_every_edge_nearest_first() {
     let refused = p
         .model_query_classes(
             &QueryClasses::One("Message".into()),
-            &json!({"parent": {"ids": [m], "maxDepth": 1}}).to_string(),
+            &wire(json!({"parent": {"ids": [m], "maxDepth": 1}}).to_string()),
         )
         .await
         .unwrap_err();
@@ -721,7 +722,7 @@ async fn a_containment_walk_follows_every_edge_nearest_first() {
     let refused = p
         .model_query_classes(
             &QueryClasses::One("Message".into()),
-            &json!({"parent": {"ids": [m], "levels": [2]}}).to_string(),
+            &wire(json!({"parent": {"ids": [m], "levels": [2]}}).to_string()),
         )
         .await
         .unwrap_err();
@@ -732,7 +733,7 @@ async fn a_containment_walk_follows_every_edge_nearest_first() {
 async fn query_page(p: &PerspectiveInstance, classes: &str, mut q: Value) -> (Vec<String>, u64) {
     q["count"] = json!(true);
     let json = p
-        .model_query_classes(&QueryClasses::One(classes.into()), &q.to_string())
+        .model_query_classes(&QueryClasses::One(classes.into()), &wire(q.to_string()))
         .await
         .unwrap_or_else(|e| panic!("query {classes} {q}: {e}"));
     let result: Value = serde_json::from_str(&json).unwrap();
@@ -894,7 +895,10 @@ async fn a_container_children_projection_is_refused() {
         ),
     ] {
         let err = p
-            .model_query_classes(&QueryClasses::One(CONTAINER_URI.into()), &q.to_string())
+            .model_query_classes(
+                &QueryClasses::One(CONTAINER_URI.into()),
+                &wire(q.to_string()),
+            )
             .await
             .expect_err(&q.to_string());
         assert!(err.to_string().contains(says), "{q}: {err}");
@@ -911,7 +915,10 @@ async fn assert_order_refused(queries: &[Value]) {
     link(&mut p, &ctx, h, "we://child", "ad4m://z/o").await;
     for q in queries {
         let err = p
-            .model_query_classes(&QueryClasses::One(CONTAINER_URI.into()), &q.to_string())
+            .model_query_classes(
+                &QueryClasses::One(CONTAINER_URI.into()),
+                &wire(q.to_string()),
+            )
             .await
             .expect_err(&q.to_string());
         assert!(
@@ -963,7 +970,7 @@ async fn a_container_children_filter_refuses_what_it_cannot_answer() {
         let err = p
             .model_query_classes(
                 &QueryClasses::One(CONTAINER_URI.into()),
-                &json!({ "where": clause }).to_string(),
+                &wire(json!({ "where": clause }).to_string()),
             )
             .await
             .expect_err(&clause.to_string());
