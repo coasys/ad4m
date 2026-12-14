@@ -122,7 +122,7 @@ enum Domain {
     Log,
     /// Join the HoloFuel (Unyt) network through the AD4M hosting index
     #[command(
-        long_about = "Join HoloFuel through the AD4M hosting index. Typical flow: host-signup -> verify-email -> join -> status. Existing account: login -> join. request-proof is an advanced/debug step.\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status"
+        long_about = "Join HoloFuel through the AD4M hosting index.\n\nNew account:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456        # code from the signup email; --resend sends a new one\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nExisting account:\n  ad4m unyt login --email you@example.org\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine. request-proof is an advanced/debug step."
     )]
     Unyt {
         #[command(subcommand)]
@@ -654,5 +654,29 @@ mod command_tests {
     fn tui_is_a_command() {
         let app = ClapApp::try_parse_from(["ad4m", "tui"]).unwrap();
         assert!(matches!(app.domain, Domain::Tui));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Lives here, not in unyt.rs: unyt.rs is also compiled into the `ad4m-executor`
+    // binary, whose `ClapApp` has no `unyt` subcommand.
+    #[test]
+    fn unyt_help_shows_the_new_and_existing_account_flows() {
+        use clap::Parser;
+        let help = super::ClapApp::try_parse_from(["ad4m", "unyt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "New account",
+            "host-signup --email",
+            "verify-email --code",
+            "Existing account",
+            "login --email",
+            "unyt join",
+            "unyt status",
+        ] {
+            assert!(help.contains(needle), "{needle}\n{help}");
+        }
     }
 }

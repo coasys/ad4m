@@ -748,7 +748,10 @@ mod decode_getter_target_tests {
         // Percent-encoded because `parse_literal_value` decodes the URL
         // encoding baked into `Literal::from_string(...).to_url()`.
         assert_eq!(
-            decode_getter_target("literal:string:hello%20world", Some("xsd://string")),
+            decode_getter_target(
+                "literal:string:hello%20world",
+                Some("http://www.w3.org/2001/XMLSchema#string")
+            ),
             Value::String("hello world".into())
         );
     }
@@ -757,7 +760,10 @@ mod decode_getter_target_tests {
     fn literal_number_wire_form_decodes_to_typed_json_when_datatype_declared() {
         // `parse_literal_value` promotes numeric wire form to a JSON
         // number, not a string.
-        let v = decode_getter_target("literal:number:42", Some("xsd://integer"));
+        let v = decode_getter_target(
+            "literal:number:42",
+            Some("http://www.w3.org/2001/XMLSchema#integer"),
+        );
         assert!(v.is_number(), "expected typed JSON number, got {v:?}");
         assert_eq!(v.as_i64(), Some(42));
     }
@@ -768,7 +774,10 @@ mod decode_getter_target_tests {
         // any target that does not carry the `literal:` prefix is a
         // URI and passes through unchanged.
         assert_eq!(
-            decode_getter_target("ad4m://Foo/instance/1", Some("xsd://string")),
+            decode_getter_target(
+                "ad4m://Foo/instance/1",
+                Some("http://www.w3.org/2001/XMLSchema#string")
+            ),
             Value::String("ad4m://Foo/instance/1".into())
         );
     }

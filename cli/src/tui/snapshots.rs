@@ -221,6 +221,7 @@ fn perspectives_screen() {
 fn links_screen() {
     let mut model = on(Screen::Links);
     model.open_uuid = Some("77aa-town".to_string());
+    model.links_loaded = true;
     model.links = vec![LinkExpression {
         author: "did:key:z6MkNode".to_string(),
         data: Link {

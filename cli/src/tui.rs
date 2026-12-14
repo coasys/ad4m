@@ -5,7 +5,9 @@
 //! them, Tab moves to the next, `?` shows every key. The open screen loads
 //! again on its own interval. A slow load or a running write never blocks
 //! `q` or Ctrl-C: loads are polled in input slices, writes run as spawned
-//! tasks (see [`admin`]). The links screen shows at most 200 links.
+//! tasks (see [`admin`]). A screen change or `r` drops a load that is already
+//! running, so the next loop can start the one the key asked for. The links
+//! screen shows at most 200 links.
 
 pub(crate) mod admin;
 #[cfg(test)]
@@ -19,14 +21,12 @@ use std::time::{Duration, Instant};
 
 use ad4m_client::connect::normalize_base_url;
 use ad4m_client::types::{AgentStatus, LinkExpression, PerspectiveHandle, RuntimeInfo};
+use ad4m_client::ws_rpc::WsRpcClient;
 use ad4m_client::Ad4mClient;
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
-    },
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -52,7 +52,7 @@ use admin::{
     Mode, NoRenderer, PerspectiveRenderer, SettingRow, UnytView,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Status,
     Unyt,
@@ -99,6 +99,9 @@ struct Model {
     selected: usize,
     neighbourhoods_only: bool,
     links: Vec<LinkExpression>,
+    /// True once the open perspective has a successful links response.
+    /// An empty `links` before that is "not loaded", not "no links".
+    links_loaded: bool,
     link_selected: usize,
     open_uuid: Option<String>,
     error: Option<String>,
@@ -131,6 +134,7 @@ impl Model {
             selected: 0,
             neighbourhoods_only: false,
             links: Vec::new(),
+            links_loaded: false,
             link_selected: 0,
             open_uuid: None,
             error: None,
@@ -186,6 +190,28 @@ impl Model {
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    fn selected_perspective_uuid(&self) -> Option<String> {
+        let visible = self.visible();
+        visible
+            .get(self.selected)
+            .map(|index| self.perspectives[*index].uuid.clone())
+    }
+
+    /// Keep `uuid` selected in the filtered list. An unknown uuid leaves the
+    /// index for [`Self::clamp_selection`] to bound.
+    fn reselect_perspective(&mut self, uuid: Option<&str>) {
+        let Some(uuid) = uuid else {
+            return;
+        };
+        let visible = self.visible();
+        if let Some(position) = visible
+            .iter()
+            .position(|index| self.perspectives[*index].uuid == uuid)
+        {
+            self.selected = position;
+        }
     }
 
     fn clamp_selection(&mut self) {
@@ -387,10 +413,13 @@ fn apply_outcome(model: &mut Model, outcome: RefreshOutcome) {
         model.runtime = outcome.runtime;
     }
     if let Some(perspectives) = outcome.perspectives {
+        let selected = model.selected_perspective_uuid();
         model.perspectives = perspectives;
+        model.reselect_perspective(selected.as_deref());
     }
     if let Some(links) = outcome.links {
         model.links = links;
+        model.links_loaded = true;
     }
     if outcome.latency_ms.is_some() {
         model.latency_ms = outcome.latency_ms;
@@ -516,20 +545,37 @@ type BoxedRefresh<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>
 async fn refresh_or_quit<F, K>(
     inflight: &mut Option<F>,
     typing: bool,
-    mut next_key: K,
+    next_key: K,
 ) -> Result<DriveEvent>
 where
     F: Future<Output = RefreshOutcome> + Unpin,
     K: FnMut() -> io::Result<Option<KeyEvent>>,
 {
+    refresh_or_quit_after(inflight, typing, next_key, tokio::time::sleep(INPUT_SLICE)).await
+}
+
+/// `sleep` is the input slice. Tests pass a ready future so they do not wait
+/// on the real timer.
+async fn refresh_or_quit_after<F, K, S>(
+    inflight: &mut Option<F>,
+    typing: bool,
+    mut next_key: K,
+    sleep: S,
+) -> Result<DriveEvent>
+where
+    F: Future<Output = RefreshOutcome> + Unpin,
+    K: FnMut() -> io::Result<Option<KeyEvent>>,
+    S: Future<Output = ()>,
+{
     let Some(mut pending) = inflight.take() else {
-        tokio::time::sleep(INPUT_SLICE).await;
+        sleep.await;
         return drive_key(next_key()?, typing);
     };
 
+    tokio::pin!(sleep);
     tokio::select! {
         biased;
-        _ = tokio::time::sleep(INPUT_SLICE) => {
+        _ = &mut sleep => {
             match next_key()? {
                 Some(key) if key_quits_while(&key, typing) => Ok(DriveEvent::Quit),
                 other => {
@@ -564,7 +610,6 @@ fn poll_key() -> io::Result<Option<KeyEvent>> {
 enum SetupStep {
     Raw,
     Alternate,
-    Mouse,
     Cursor,
 }
 
@@ -574,13 +619,12 @@ enum SetupStep {
 struct ModeFlags {
     raw: bool,
     alternate: bool,
-    mouse: bool,
     cursor_hidden: bool,
 }
 
 impl ModeFlags {
     fn is_idle(&self) -> bool {
-        !self.raw && !self.alternate && !self.mouse && !self.cursor_hidden
+        !self.raw && !self.alternate && !self.cursor_hidden
     }
 
     fn restore(&mut self, ops: &mut dyn ModeOps) -> io::Result<()> {
@@ -604,12 +648,6 @@ impl ModeFlags {
                 Err(error) => note(Err(error)),
             }
         }
-        if self.mouse {
-            match ops.disable_mouse() {
-                Ok(()) => self.mouse = false,
-                Err(error) => note(Err(error)),
-            }
-        }
         if self.raw {
             match ops.disable_raw() {
                 Ok(()) => self.raw = false,
@@ -628,8 +666,6 @@ trait ModeOps {
     fn disable_raw(&mut self) -> io::Result<()>;
     fn enter_alternate(&mut self) -> io::Result<()>;
     fn leave_alternate(&mut self) -> io::Result<()>;
-    fn enable_mouse(&mut self) -> io::Result<()>;
-    fn disable_mouse(&mut self) -> io::Result<()>;
     fn hide_cursor(&mut self) -> io::Result<()>;
     fn show_cursor(&mut self) -> io::Result<()>;
 }
@@ -644,10 +680,6 @@ fn engage(flags: &mut ModeFlags, ops: &mut dyn ModeOps, step: SetupStep) -> io::
             ops.enter_alternate()?;
             flags.alternate = true;
         }
-        SetupStep::Mouse => {
-            ops.enable_mouse()?;
-            flags.mouse = true;
-        }
         SetupStep::Cursor => {
             ops.hide_cursor()?;
             flags.cursor_hidden = true;
@@ -655,6 +687,11 @@ fn engage(flags: &mut ModeFlags, ops: &mut dyn ModeOps, step: SetupStep) -> io::
     }
     Ok(())
 }
+
+/// Modes turned on before the backend exists. The interface is keyboard-only,
+/// so this does not enable mouse capture: crossterm's enable reports every
+/// motion, and the input loop reads one event per slice.
+const SCREEN_STEPS: &[SetupStep] = &[SetupStep::Raw, SetupStep::Alternate];
 
 fn run_steps(flags: &mut ModeFlags, ops: &mut dyn ModeOps, steps: &[SetupStep]) -> io::Result<()> {
     for step in steps {
@@ -694,14 +731,6 @@ impl ModeOps for LiveOps<'_> {
         self.run(LeaveAlternateScreen)
     }
 
-    fn enable_mouse(&mut self) -> io::Result<()> {
-        self.run(EnableMouseCapture)
-    }
-
-    fn disable_mouse(&mut self) -> io::Result<()> {
-        self.run(DisableMouseCapture)
-    }
-
     fn hide_cursor(&mut self) -> io::Result<()> {
         if let Some(terminal) = self.terminal.as_mut() {
             return terminal.hide_cursor();
@@ -738,15 +767,24 @@ impl TerminalSession {
     }
 
     fn setup(&mut self) -> io::Result<()> {
+        self.open_terminal(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    }
+
+    /// `stdout_is_terminal` is checked before any mode change. A redirected
+    /// `ad4m tui > out.txt` would otherwise enter raw mode on the controlling
+    /// terminal and write every frame into the file.
+    fn open_terminal(&mut self, stdout_is_terminal: bool) -> io::Result<()> {
+        if !stdout_is_terminal {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "ad4m tui needs a terminal; stdout is redirected",
+            ));
+        }
         let TerminalSession { terminal, flags } = self;
         let opened = (|| {
             {
                 let mut ops = LiveOps { terminal };
-                run_steps(
-                    flags,
-                    &mut ops,
-                    &[SetupStep::Raw, SetupStep::Alternate, SetupStep::Mouse],
-                )?;
+                run_steps(flags, &mut ops, SCREEN_STEPS)?;
             }
             *terminal = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
             let mut ops = LiveOps { terminal };
@@ -775,13 +813,45 @@ impl Drop for TerminalSession {
 }
 
 pub async fn run(client: Ad4mClient, executor_url: String, cli: CliSettings) -> Result<()> {
+    let client = Arc::new(client);
+    // Dropped after the session, so a line during shutdown is on stderr again.
+    let _quiet = quiet_socket_diagnostics(&client);
     let mut session = TerminalSession::enter()?;
     let mut model = Model::new(executor_url.clone());
     model.cli = cli;
-    let client = Arc::new(client);
-    let outcome = drive(client, executor_url, &mut session, &mut model).await;
-    session.restore()?;
-    outcome
+    let outcome = drive(client.clone(), executor_url, &mut session, &mut model).await;
+    let restored = session.restore();
+    finish_session(outcome, restored)
+}
+
+/// Holds the socket's diagnostic lines off stderr while the terminal is owned
+/// by the TUI. Ordinary CLI commands do not install a sink.
+struct QuietSocket<'a> {
+    ws: &'a WsRpcClient,
+}
+
+impl Drop for QuietSocket<'_> {
+    fn drop(&mut self) {
+        self.ws.reset_diagnostic_sink();
+    }
+}
+
+fn quiet_socket_diagnostics(client: &Ad4mClient) -> QuietSocket<'_> {
+    client.ws().set_diagnostic_sink(|_| {});
+    QuietSocket { ws: client.ws() }
+}
+
+/// A failed draw and a failed restore both stay in the error. A normal exit
+/// that only fails to restore still returns that restore error.
+fn finish_session(ui: Result<()>, restore: Result<()>) -> Result<()> {
+    match (ui, restore) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(restore)) => Err(restore),
+        (Err(ui), Ok(())) => Err(ui),
+        (Err(ui), Err(restore)) => Err(anyhow::anyhow!(
+            "{ui:#}; also failed to restore the terminal: {restore:#}"
+        )),
+    }
 }
 
 async fn drive(
@@ -807,7 +877,7 @@ async fn drive(
             DriveEvent::Quit => return Ok(()),
             DriveEvent::Refresh(outcome) => apply_outcome(model, *outcome),
             DriveEvent::Key(key) => {
-                if let Some(action) = handle_key(model, &key) {
+                if let Some(action) = on_key(model, &mut inflight, &key) {
                     start_action(model, &client, &executor_url, &results_tx, action);
                 }
             }
@@ -868,9 +938,21 @@ fn apply_action_result(model: &mut Model, result: ActionResult) -> Option<Action
     None
 }
 
+/// Apply `key`. A key that asks for a new load drops `inflight`, so the next
+/// loop can start that load. Move keys leave the pending refresh alone.
+fn on_key<T>(model: &mut Model, inflight: &mut Option<T>, key: &KeyEvent) -> Option<Action> {
+    let generation = model.refresh_gen;
+    let action = handle_key(model, key);
+    if model.refresh_gen != generation {
+        *inflight = None;
+    }
+    action
+}
+
 fn select_screen(model: &mut Model, screen: Screen) {
     if model.screen != screen {
         model.screen = screen;
+        model.error = None;
         invalidate(model);
     }
 }
@@ -919,7 +1001,7 @@ fn handle_key(model: &mut Model, key: &KeyEvent) -> Option<Action> {
                 model.mode = Mode::Confirm(Confirm::new(Action::RemovePerspective { uuid }));
             }
         }
-        (Screen::Links, KeyCode::Esc) => model.screen = Screen::Perspectives,
+        (Screen::Links, KeyCode::Esc) => select_screen(model, Screen::Perspectives),
         (Screen::Unyt, KeyCode::Char('s')) => model.mode = form(FormKind::UnytSignup),
         (Screen::Unyt, KeyCode::Char('l')) => model.mode = form(FormKind::UnytLogin),
         (Screen::Unyt, KeyCode::Char('v')) => model.mode = form(FormKind::UnytVerify),
@@ -999,10 +1081,10 @@ fn open_selected(model: &mut Model) {
         return;
     };
     model.open_uuid = Some(model.perspectives[index].uuid.clone());
-    model.screen = Screen::Links;
     model.links.clear();
+    model.links_loaded = false;
     model.link_selected = 0;
-    invalidate(model);
+    select_screen(model, Screen::Links);
 }
 
 /// The one-line key hint for the open screen. `?` lists them all.
@@ -1212,21 +1294,26 @@ fn draw_settings(frame: &mut Frame, model: &Model, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+fn link_rows(model: &Model) -> Vec<String> {
+    if model.open_uuid.is_none() {
+        return vec!["Open a perspective from the perspectives screen.".to_string()];
+    }
+    if !model.links_loaded {
+        return vec![if model.error.is_some() {
+            "Links unavailable.".to_string()
+        } else {
+            "Loading...".to_string()
+        }];
+    }
+    if model.links.is_empty() {
+        return vec!["No links.".to_string()];
+    }
+    model.links.iter().map(link_label).collect()
+}
+
 fn draw_links(frame: &mut Frame, model: &Model, area: Rect) {
     let title = links_title(model.open_uuid.as_deref(), model.links.len());
-    let items: Vec<ListItem> = if model.open_uuid.is_none() {
-        vec![ListItem::new(
-            "Open a perspective from the perspectives screen.",
-        )]
-    } else if model.links.is_empty() {
-        vec![ListItem::new("No links.")]
-    } else {
-        model
-            .links
-            .iter()
-            .map(|link| ListItem::new(link_label(link)))
-            .collect()
-    };
+    let items: Vec<ListItem> = link_rows(model).into_iter().map(ListItem::new).collect();
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(highlight())
@@ -1403,6 +1490,48 @@ mod tests {
     }
 
     #[test]
+    fn no_links_is_shown_only_after_a_successful_empty_response() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Links;
+        model.open_uuid = Some("p1".to_string());
+        assert_eq!(link_rows(&model), vec!["Loading...".to_string()]);
+
+        let generation = model.refresh_gen;
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: generation,
+                error: Some("query failed".to_string()),
+                ..RefreshOutcome::blank()
+            },
+        );
+        assert_eq!(link_rows(&model), vec!["Links unavailable.".to_string()]);
+        assert_eq!(model.error.as_deref(), Some("query failed"));
+
+        let generation = model.refresh_gen;
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: generation,
+                links: Some(Vec::new()),
+                ..RefreshOutcome::blank()
+            },
+        );
+        assert_eq!(link_rows(&model), vec!["No links.".to_string()]);
+        assert!(model.error.is_none());
+
+        model.perspectives = vec![perspective(Some("A"), "a", false)];
+        model.screen = Screen::Perspectives;
+        model.selected = 0;
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(!model.links_loaded);
+        assert_eq!(link_rows(&model), vec!["Loading...".to_string()]);
+    }
+
+    #[test]
     fn visible_rows_can_hide_local_perspectives() {
         let mut model = Model::new("http://127.0.0.1:1".to_string());
         model.perspectives = vec![
@@ -1438,6 +1567,165 @@ mod tests {
         assert!(model.loaded_at.is_none());
         assert!(should_start_refresh(&model, false));
         assert!(!should_start_refresh(&model, true));
+    }
+
+    #[test]
+    fn escape_from_links_invalidates_the_open_screen() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Links;
+        model.open_uuid = Some("p1".to_string());
+        model.loaded_at = Some(Instant::now());
+        model.error = Some("links failed".to_string());
+        let generation = model.refresh_gen;
+        let mut inflight = Some(());
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        assert_eq!(model.screen, Screen::Perspectives);
+        assert_ne!(model.refresh_gen, generation);
+        assert!(model.loaded_at.is_none());
+        assert!(model.error.is_none());
+        assert!(inflight.is_none());
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: generation,
+                error: Some("late links".to_string()),
+                links: Some(Vec::new()),
+                ..RefreshOutcome::blank()
+            },
+        );
+        assert!(model.error.is_none());
+        assert!(model.loaded_at.is_none());
+        assert!(should_start_refresh(&model, false));
+    }
+
+    #[test]
+    fn a_screen_change_clears_the_previous_error_and_refresh_keeps_it() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.error = Some("status down".to_string());
+        model.loaded_at = Some(Instant::now());
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        );
+        assert_eq!(model.screen, Screen::Perspectives);
+        assert!(model.error.is_none());
+
+        model.error = Some("list down".to_string());
+        model.loaded_at = Some(Instant::now());
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        );
+        assert_eq!(model.error.as_deref(), Some("list down"));
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            model.error.as_deref(),
+            Some("list down"),
+            "a same-screen key keeps the error until the next result"
+        );
+
+        model.perspectives = vec![perspective(Some("A"), "a", false)];
+        model.selected = 0;
+        handle_key(
+            &mut model,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(model.screen, Screen::Links);
+        assert!(model.error.is_none());
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_selected_perspective_by_uuid() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.perspectives = vec![
+            perspective(Some("A"), "a", false),
+            perspective(Some("B"), "b", false),
+            perspective(Some("C"), "c", false),
+        ];
+        model.selected = 1;
+        let generation = model.refresh_gen;
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: generation,
+                perspectives: Some(vec![
+                    perspective(Some("C"), "c", false),
+                    perspective(Some("A"), "a", false),
+                    perspective(Some("B"), "b", false),
+                ]),
+                ..RefreshOutcome::blank()
+            },
+        );
+        let selected = &model.perspectives[model.visible()[model.selected]].uuid;
+        assert_eq!(selected, "b");
+
+        model.neighbourhoods_only = true;
+        model.perspectives = vec![
+            perspective(Some("Local"), "local", false),
+            perspective(Some("Town"), "town", true),
+        ];
+        model.selected = 0;
+        let generation = model.refresh_gen;
+        apply_outcome(
+            &mut model,
+            RefreshOutcome {
+                gen: generation,
+                perspectives: Some(vec![
+                    perspective(Some("Local"), "local", false),
+                    perspective(Some("Market"), "market", true),
+                    perspective(Some("Town"), "town", true),
+                ]),
+                ..RefreshOutcome::blank()
+            },
+        );
+        let selected = &model.perspectives[model.visible()[model.selected]].uuid;
+        assert_eq!(selected, "town");
+    }
+
+    #[test]
+    fn a_view_change_drops_the_pending_refresh_and_a_move_keeps_it() {
+        let mut model = Model::new("http://127.0.0.1:1".to_string());
+        model.screen = Screen::Status;
+        model.loaded_at = Some(Instant::now());
+        let mut inflight = Some(());
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        );
+        assert!(
+            inflight.is_none(),
+            "a screen change must free the refresh slot"
+        );
+        assert_eq!(model.screen, Screen::Perspectives);
+        assert!(should_start_refresh(&model, false));
+
+        model.loaded_at = Some(Instant::now());
+        let mut inflight = Some(());
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        );
+        assert!(
+            inflight.is_some(),
+            "a move key leaves the refresh in flight"
+        );
+
+        on_key(
+            &mut model,
+            &mut inflight,
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        );
+        assert!(inflight.is_none(), "r must free the refresh slot");
+        assert!(model.loaded_at.is_none());
     }
 
     #[test]
@@ -1495,12 +1783,13 @@ mod tests {
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             let (tx, mut inflight) = pending_refresh();
-            let event = tokio::time::timeout(
-                Duration::from_millis(500),
-                refresh_or_quit(&mut inflight, false, move || Ok(Some(key))),
+            let event = refresh_or_quit_after(
+                &mut inflight,
+                false,
+                move || Ok(Some(key)),
+                std::future::ready(()),
             )
             .await
-            .expect("quit waited on the refresh")
             .unwrap();
             assert!(matches!(event, DriveEvent::Quit));
             assert!(inflight.is_none(), "quit must drop the in-flight refresh");
@@ -1515,12 +1804,13 @@ mod tests {
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         ] {
             let (tx, mut inflight) = pending_refresh();
-            let event = tokio::time::timeout(
-                Duration::from_millis(500),
-                refresh_or_quit(&mut inflight, false, move || Ok(Some(key))),
+            let event = refresh_or_quit_after(
+                &mut inflight,
+                false,
+                move || Ok(Some(key)),
+                std::future::ready(()),
             )
             .await
-            .expect("input waited on the refresh")
             .unwrap();
             assert!(matches!(event, DriveEvent::Key(_)));
             assert!(inflight.is_some());
@@ -1557,12 +1847,6 @@ mod tests {
         fn leave_alternate(&mut self) -> io::Result<()> {
             self.call("leave_alternate")
         }
-        fn enable_mouse(&mut self) -> io::Result<()> {
-            self.call("enable_mouse")
-        }
-        fn disable_mouse(&mut self) -> io::Result<()> {
-            self.call("disable_mouse")
-        }
         fn hide_cursor(&mut self) -> io::Result<()> {
             self.call("hide_cursor")
         }
@@ -1585,12 +1869,7 @@ mod tests {
         let error = run_steps(
             &mut flags,
             &mut ops,
-            &[
-                SetupStep::Raw,
-                SetupStep::Alternate,
-                SetupStep::Mouse,
-                SetupStep::Cursor,
-            ],
+            &[SetupStep::Raw, SetupStep::Alternate, SetupStep::Cursor],
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "enter_alternate");
@@ -1605,33 +1884,82 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_raw_restore_still_restores_the_other_modes() {
+    fn a_failed_early_restore_still_restores_the_later_modes() {
         let mut flags = ModeFlags {
             raw: true,
             alternate: true,
-            mouse: true,
             cursor_hidden: true,
         };
         let mut ops = FakeOps {
-            fail: Some("disable_raw"),
+            fail: Some("show_cursor"),
             calls: Vec::new(),
         };
         assert!(flags.restore(&mut ops).is_err());
-        assert!(flags.raw, "a failed step stays set so Drop can retry");
+        assert!(
+            flags.cursor_hidden,
+            "a failed step stays set so Drop can retry"
+        );
+        assert!(!flags.raw);
         assert!(!flags.alternate);
-        assert!(!flags.mouse);
-        assert!(!flags.cursor_hidden);
         assert_eq!(
             ops.calls,
-            vec![
-                "show_cursor",
-                "leave_alternate",
-                "disable_mouse",
-                "disable_raw",
-            ]
+            vec!["show_cursor", "leave_alternate", "disable_raw"]
         );
+        ops.calls.clear();
         ops.fail = None;
         flags.restore(&mut ops).unwrap();
         assert!(flags.is_idle());
+        assert_eq!(ops.calls, vec!["show_cursor"]);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_ui_error() {
+        let both = finish_session(
+            Err(anyhow::anyhow!("draw failed")),
+            Err(anyhow::anyhow!("leave alternate failed")),
+        )
+        .unwrap_err();
+        let text = both.to_string();
+        assert!(text.contains("draw failed"), "{text}");
+        assert!(text.contains("leave alternate failed"), "{text}");
+
+        let restore_only =
+            finish_session(Ok(()), Err(anyhow::anyhow!("leave alternate failed"))).unwrap_err();
+        let text = restore_only.to_string();
+        assert!(text.contains("leave alternate failed"), "{text}");
+        assert!(!text.contains("draw failed"), "{text}");
+
+        assert!(finish_session(Ok(()), Ok(())).is_ok());
+        let ui_only = finish_session(Err(anyhow::anyhow!("draw failed")), Ok(())).unwrap_err();
+        assert!(ui_only.to_string().contains("draw failed"));
+    }
+
+    #[test]
+    fn redirected_stdout_does_not_change_terminal_modes() {
+        let mut session = TerminalSession {
+            terminal: None,
+            flags: ModeFlags::default(),
+        };
+        let error = session.open_terminal(false).unwrap_err();
+        assert!(
+            error.to_string().contains("stdout is redirected"),
+            "{error}"
+        );
+        assert!(session.flags.is_idle());
+        assert!(session.terminal.is_none());
+    }
+
+    #[test]
+    fn setup_does_not_capture_the_mouse() {
+        let mut flags = ModeFlags::default();
+        let mut ops = FakeOps {
+            fail: None,
+            calls: Vec::new(),
+        };
+        run_steps(&mut flags, &mut ops, SCREEN_STEPS).unwrap();
+        assert_eq!(ops.calls, vec!["enable_raw", "enter_alternate"]);
+        assert!(flags.raw);
+        assert!(flags.alternate);
+        assert!(!flags.cursor_hidden);
     }
 }

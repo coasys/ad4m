@@ -4,6 +4,8 @@ A **subject class** is a named SHACL node shape stored in a perspective. It list
 
 **Why:** One stored definition serves every writer: the SDK, MCP tools, interpretation and apps on other executors run the same actions for the same class. The links present decide conformance, not a stored type tag, so any data with the right links is an instance. Actions declare link writes or language interactions.
 
+The store keeps a **type index**: for each counting subject, one `rdf:type <class>` triple per class it conforms to, abstract classes included (from the same alias resolution). Conformance stays the truth; the index only answers it. The store writes the index in the write transaction, in the named graphs `ad4m://derived/shared` (`Shared` links) and `ad4m://derived/all` (`Shared` and `Local`). It reads only links with a valid proof. These triples are never links: they are not signed, synced or exported. A shape change recomputes them. Containment and governance do not read the index.
+
 **Parent:** [Social DNA](README.md)
 
 <details><summary>How it works</summary>
@@ -14,7 +16,7 @@ Registration:
 2. `register_shapes` compares the own links each shape gives with the ones stored, as triples. Equal sets write nothing (`unchanged` in `RegisterResult`); the rest get one `Shared` diff under `sdna_change_mutex`. A call whose classes all match the cached registry answers without the mutex and without reading the stored shapes, so registering on every start is cheap. It refuses, writing nothing: two shapes for one target class, a shape URI another class holds, a shape URI not ending in `{Name}Shape`.
 3. The write syncs to the neighbourhood like any shared links. SHACL links that arrive by sync get the same treatment: the shape cache and registry are dropped inside the store write ([Link write path](../links/write-path.md)).
 
-Stored shape (links): `<class> rdf://type ad4m://SubjectClass`, `<class> ad4m://shape <shape>`, `<shape> sh://property <propShape>`, plus action literals under `ad4m://constructor`, `ad4m://destructor`, `ad4m://setter`, `ad4m://adder`, `ad4m://remover`, and flags such as `ad4m://local` and `ad4m://interpretation_hint`.
+Stored shape (links): `<class> rdf:type ad4m://SubjectClass`, `<class> ad4m://shape <shape>`, `<shape> sh:property <propShape>`, plus action literals under `ad4m://constructor`, `ad4m://destructor`, `ad4m://setter`, `ad4m://adder`, `ad4m://remover`, and flags such as `ad4m://local` and `ad4m://interpretation_hint`.
 
 Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). It takes an ordered list of ops and writes their links in one batch: all of those links or none. Without `batch` the call commits once; with a caller's `batch` it stages into it and commits nothing. A later op sees the staged graph writes of earlier ops; language interaction effects are visible in reads only when mirrored into links. Each op is checked against the shape before it writes; a refusal carries the `InstanceError` as its data (status 422 for a failed shape check) and names the op (`opIndex`).
 
