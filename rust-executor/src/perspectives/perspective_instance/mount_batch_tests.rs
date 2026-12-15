@@ -1,10 +1,26 @@
 //! Batched snapshot reads must produce the same mirror as per-record deltas.
 
-use super::super::mounts_tests::{create, lang_links, mounted, things};
+use super::super::mounts_tests::{create, lang_links, things};
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::types::{ExpressionProof, LinkStatus};
 use serde_json::json;
+
+/// Two perspectives with `lang` mounted by the same main agent. Each test
+/// perspective setup makes a new main agent, and the mirror is in its owner's
+/// private store: set both up before either mounts.
+async fn mounted_pair(lang: &str) -> (PerspectiveInstance, PerspectiveInstance) {
+    let (a, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let (b, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let did = crate::agent::did();
+    let mut a = a.viewed_as(Some(&did));
+    let mut b = b.viewed_as(Some(&did));
+    a.mount(lang).await.unwrap();
+    b.mount(lang).await.unwrap();
+    (a, b)
+}
 
 fn canonical(links: Vec<DecoratedLinkExpression>) -> Vec<String> {
     let mut links: Vec<_> = links
@@ -38,8 +54,7 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
     }
     // The fixture changes provenance for every record, including this one.
     create(&lang, json!({"title": "unchanged"})).await;
-    let (mut batched, _) = mounted(&lang).await;
-    let (mut reference, _) = mounted(&lang).await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
     for p in [&mut batched, &mut reference] {
         crate::perspectives::unregister_mount(&lang, &p.uuid);
         // A later copy of a wanted triple must be removed, keeping the
@@ -173,8 +188,7 @@ async fn mount_snapshot_repeated_addresses_see_preceding_writes() {
     .await
     .unwrap();
     create(&lang, json!({"title": "a"})).await;
-    let (mut batched, _) = mounted(&lang).await;
-    let (mut reference, _) = mounted(&lang).await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
     crate::perspectives::unregister_mount(&lang, &batched.uuid);
     crate::perspectives::unregister_mount(&lang, &reference.uuid);
 
@@ -256,8 +270,7 @@ async fn mount_snapshot_repeated_address_with_empty_timestamp_stays_visible() {
 
 async fn repeated_address_with_empty_provenance(empty_author: bool) {
     let lang = load_mount_test_language().await;
-    let (mut batched, _) = mounted(&lang).await;
-    let (mut reference, _) = mounted(&lang).await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
     for p in [&batched, &reference] {
         crate::perspectives::unregister_mount(&lang, &p.uuid);
     }
@@ -362,8 +375,7 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
     .await
     .unwrap();
     create(&lang, json!({"title": "old"})).await;
-    let (mut batched, _) = mounted(&lang).await;
-    let (mut reference, _) = mounted(&lang).await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
     for p in [&batched, &reference] {
         crate::perspectives::unregister_mount(&lang, &p.uuid);
         p.sparql_store
@@ -435,6 +447,7 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
     );
     for p in [&batched, &reference] {
         let flags = p
+            .with_unadmitted()
             .get_links(&LinkQuery {
                 source: Some(format!("{lang}://t1")),
                 predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
@@ -450,8 +463,7 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
 #[tokio::test]
 async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
     let lang = load_mount_test_language().await;
-    let (mut batched, _) = mounted(&lang).await;
-    let (mut reference, _) = mounted(&lang).await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
     let source = format!("{lang}://t1");
     let copies: Vec<_> = ["mounttest://user/a", "mounttest://user/z"]
         .into_iter()
@@ -472,17 +484,19 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
         p.sparql_store.add_mount_links(&copies, &lang).unwrap();
         let mut current = if batch {
             p.sparql_store
+                .with_unadmitted()
                 .query_links_by_sources(&EvalStop::none(), &[source.clone()])
                 .unwrap()
                 .remove(&source)
                 .unwrap()
         } else {
-            p.get_links(&LinkQuery {
-                source: Some(source.clone()),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
+            p.with_unadmitted()
+                .get_links(&LinkQuery {
+                    source: Some(source.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
         };
         // Neither reader promises an order for equal timestamps. Exercise
         // opposite legal orders explicitly instead of depending on the index layout.
@@ -546,8 +560,7 @@ async fn mount_resync_with_non_iri_source_matches_deltas() {
     .unwrap();
     // Mount empty first so the reference mirror can be seeded entirely
     // through the per-record path, including the non-numeric port ID.
-    let (mut batched, _) = mounted(&lang).await;
-    let (mut reference, _) = mounted(&lang).await;
+    let (mut batched, mut reference) = mounted_pair(&lang).await;
     let entries = |title: &str| -> Vec<MountEntry> {
         ["one", "string:xyz", "two"]
             .into_iter()

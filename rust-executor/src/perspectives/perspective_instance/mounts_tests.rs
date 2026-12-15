@@ -1322,7 +1322,11 @@ async fn an_existing_link_with_the_records_identity_stays_unmarked() {
         .collect();
     assert_eq!(title.len(), 1, "{title:?}");
     assert!(
-        !p.sparql_store.is_mount_link(&title[0]).unwrap(),
+        // Asked of the shared store: the mirror's copy in the private store is marked.
+        !p.sparql_store
+            .shared_only()
+            .is_mount_link(&title[0])
+            .unwrap(),
         "the existing link was marked"
     );
 
