@@ -1071,15 +1071,18 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
 /// Whether `tx` holds a link with `reifier`, its own writes included.
 fn tx_holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
     // Only the reifier's own `rdf:reifies` annotation: another link may use this IRI as
-    // its source, and that triple does not mean this link is stored.
-    tx.quads_for_pattern(
-        Some(reifier.as_ref().into()),
-        Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-        None,
-        Some(GraphNameRef::DefaultGraph),
-    )
-    .next()
-    .is_some()
+    // its source, and that triple does not mean this link is stored. Both link graphs: an
+    // unsigned (mounted) link is stored in the unadmitted graph.
+    link_graphs().into_iter().any(|graph| {
+        tx.quads_for_pattern(
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+            None,
+            Some(graph),
+        )
+        .next()
+        .is_some()
+    })
 }
 
 /// Whether `reifier` already carries `lang`'s mount mark, as `tx` reads it.
