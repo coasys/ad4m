@@ -895,7 +895,11 @@ async fn flow_requires_rejects_unsigned_mounted_records() {
         "unsigned mirror satisfied requires"
     );
     for (predicate, target) in [
-        ("rdf://type", "mounttest://MountThing"),
+        // The mounted shape names the full RDF type predicate.
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "mounttest://MountThing",
+        ),
         ("mounttest://title", "literal:string:evidence"),
     ] {
         let signed = crate::types::LinkExpression::from(signer.sign(Link {
