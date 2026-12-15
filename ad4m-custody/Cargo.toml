@@ -69,3 +69,6 @@ async-trait = "0.1"
 # `test-util`: a cancel the executor never answers is waited out on a paused clock.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 sha2 = "0.10"
+
+[lints]
+workspace = true

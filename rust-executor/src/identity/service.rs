@@ -295,7 +295,24 @@ impl IdentityService {
         self.store_url.as_ref().map(|url| StoreInfo {
             url: url.clone(),
             trusted: self.cache.trusts_a_store(),
+            protocol: None,
+            outdated: false,
         })
+    }
+
+    /// [`IdentityService::status`] with the store asked its interface number
+    /// ([`super::store_protocol`]): `store.outdated` is set when it is older than this build needs.
+    /// Apart from `status`, which never reaches the network.
+    pub async fn status_with_store_protocol(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<IdentityStatus, WsRpcError> {
+        let mut status = self.status(agent).await?;
+        if let Some(store) = status.store.as_mut() {
+            store.protocol = super::store_protocol::protocol_of(&store.url).await;
+            store.outdated = super::store_protocol::outdated(store.protocol);
+        }
+        Ok(status)
     }
 
     /// `identity.status` for `agent`.
@@ -1201,11 +1218,18 @@ mod tests {
             Some(StoreInfo {
                 url: "https://store.ad4m.dev".into(),
                 trusted: true,
+                protocol: None,
+                outdated: false,
             })
         );
         assert_eq!(
             serde_json::to_value(&status).unwrap()["store"],
-            serde_json::json!({ "url": "https://store.ad4m.dev", "trusted": true })
+            serde_json::json!({
+                "url": "https://store.ad4m.dev",
+                "trusted": true,
+                "protocol": null,
+                "outdated": false
+            })
         );
 
         let keyless = service(in_memory(vec![]), Some("http://127.0.0.1:9"));
@@ -1214,6 +1238,8 @@ mod tests {
             Some(StoreInfo {
                 url: "http://127.0.0.1:9".into(),
                 trusted: false,
+                protocol: None,
+                outdated: false,
             })
         );
 

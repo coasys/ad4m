@@ -779,8 +779,7 @@ impl TerminalSession {
     /// terminal and write every frame into the file.
     fn open_terminal(&mut self, stdout_is_terminal: bool) -> io::Result<()> {
         if !stdout_is_terminal {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "ad4m tui needs a terminal; stdout is redirected",
             ));
         }
