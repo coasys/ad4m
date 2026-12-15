@@ -210,11 +210,13 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .guard(Guard::Executor(RUNTIME_HOSTING_READ_CAPABILITY.clone()));
     // Requests a proposal in the caller's wallet; credit follows settlement, not creation.
+    // Spends the user's HoloFuel, so it holds the hosting domain's UPDATE, as the resolver
+    // did before it.
     map.method::<RequestPaymentRequest, HostingRequestPaymentResult>(
         "hosting.requestPayment",
         request_payment,
     )
-    .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
+    .guard(Guard::Cap(RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()));
     // Sets the caller's own wallet address. The handler refuses a session without a user
     // (403): the operator and apps have no hosting record.
     map.method::<SetHotWalletAddressRequest, bool>("hosting.setHotWallet", set_hot_wallet)
@@ -300,7 +302,7 @@ mod tests {
             .unwrap();
         Arc::new(RequestContext::user_for_test(
             "did:key:hosting-payment-test",
-            vec![AGENT_UPDATE_CAPABILITY.clone()],
+            vec![RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()],
         ))
     }
 
@@ -445,8 +447,10 @@ mod tests {
         );
     }
 
+    // The call spends the user's HoloFuel, so the guard is the hosting domain's UPDATE —
+    // the capability the resolver held before it — not agent.update, which it briefly had.
     #[tokio::test]
-    async fn payment_requires_agent_update_capability() {
+    async fn payment_requires_hosting_update_capability() {
         let mut map = HandlerMap::new();
         register_ws_handlers(&mut map);
         let err = map
@@ -455,12 +459,13 @@ mod tests {
                 json!({"amountHOT":"1"}),
                 Arc::new(RequestContext::user_for_test(
                     "did:key:hosting-payment-test",
-                    vec![],
+                    vec![AGENT_UPDATE_CAPABILITY.clone()],
                 )),
             )
             .await
             .unwrap_err();
         assert_eq!(err.code, 403);
+        assert!(err.message.contains("runtime.hosting"), "{}", err.message);
     }
 
     #[tokio::test]

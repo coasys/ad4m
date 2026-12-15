@@ -285,7 +285,7 @@ the guard checked:
 | `expression.interact` | `Cap(expression:UPDATE)` |
 | `expression.interactions` | `Cap(expression:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
-| `hosting.requestPayment` | `Cap(agent:UPDATE)` |
+| `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
