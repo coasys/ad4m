@@ -1028,7 +1028,7 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
     (source_iri, predicate_iri, target_term)
 }
 
-/// The link triples of `links`, for the scope index ([`ScopeIndex`]).
+// The link triples of `links`, for the scope index ([`ScopeIndex`]).
 #[cfg(test)]
 thread_local! {static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn diff_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> VerifiedDiff {

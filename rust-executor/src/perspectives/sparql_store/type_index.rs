@@ -222,6 +222,8 @@ fn evidence_in<Q: QuadSource + ?Sized>(
     Ok(())
 }
 
+type CountingFacts = HashMap<String, Vec<Term>>;
+
 /// The facts of `subject` the rules read: predicate to the targets of its counting links.
 fn facts(
     wide: bool,
@@ -229,7 +231,7 @@ fn facts(
     peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
-) -> Result<HashMap<String, Vec<Term>>, Error> {
+) -> Result<CountingFacts, Error> {
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
         for link in evidence(wide, tx, peer, subject, predicate)? {

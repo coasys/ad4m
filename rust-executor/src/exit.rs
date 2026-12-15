@@ -207,8 +207,7 @@ impl DataFolderLock {
             let Ok(candidate) = std::fs::metadata(path) else {
                 return false;
             };
-            return candidate.dev() == self.identity.dev()
-                && candidate.ino() == self.identity.ino();
+            candidate.dev() == self.identity.dev() && candidate.ino() == self.identity.ino()
         }
         #[cfg(windows)]
         {
