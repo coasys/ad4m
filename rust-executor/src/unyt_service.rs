@@ -1632,7 +1632,8 @@ pub fn proposal_error_message(e: &AnyError) -> String {
     if error.contains("membrane proof") || error.contains("not installed") {
         "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.".to_string()
     } else if error.contains("No Global Definition found") {
-        "The host is still syncing the Unyt currency network. Please try again in a few minutes.".to_string()
+        "The host is still syncing the Unyt currency network. Please try again in a few minutes."
+            .to_string()
     } else {
         format!("Failed to create HoloFuel payment proposal: {error}")
     }
@@ -5115,8 +5116,13 @@ mod tests {
     /// zome does not ("1e3"), and precision past the bound settles nothing.
     #[test]
     fn a_positive_decimal_amount_is_digits_one_dot_and_bounded_precision() {
-        for amount in ["1", "12.5", "0.5", "0.00000001", "1000000000000000000000000000000.5"]
-        {
+        for amount in [
+            "1",
+            "12.5",
+            "0.5",
+            "0.00000001",
+            "1000000000000000000000000000000.5",
+        ] {
             assert!(is_positive_decimal_amount(amount), "{amount}");
         }
         for amount in [

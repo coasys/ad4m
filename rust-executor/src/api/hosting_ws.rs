@@ -108,9 +108,7 @@ async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
         |amount, wallet, note| async move {
             crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
                 .await
-                .map_err(|e| {
-                    WsRpcError::internal(crate::unyt_service::proposal_error_message(&e))
-                })
+                .map_err(|e| WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)))
         },
         |did, amount, hash| {
             crate::db_backend::db_backend().create_payment_request(did, amount, hash)
@@ -373,8 +371,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, 403);
         for amount in [
-            "", "oops", "0", "0.0", "-1", "NaN", "inf", "-inf", "1e999", "1e3", "1.",
-            ".5", "1.2.3", "1,5", "0.123456789",
+            "",
+            "oops",
+            "0",
+            "0.0",
+            "-1",
+            "NaN",
+            "inf",
+            "-inf",
+            "1e999",
+            "1e3",
+            "1.",
+            ".5",
+            "1.2.3",
+            "1,5",
+            "0.123456789",
         ] {
             let err = request_payment_with(
                 json!({"amountHOT":amount}),
@@ -520,7 +531,8 @@ mod tests {
         .expect("hosting.requestPayment must not wait for a conductor that does not run")
         .unwrap_err();
         assert_eq!(
-            err.message, "Failed to create HoloFuel payment proposal: Holochain is not running"
+            err.message,
+            "Failed to create HoloFuel payment proposal: Holochain is not running"
         );
         if let Some(service) = running {
             crate::holochain_service::interface::set_holochain_service(service).await;
