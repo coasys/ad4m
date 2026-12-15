@@ -61,7 +61,7 @@ pub mod utils;
 pub(crate) mod write_log;
 use crate::languages::mount_types::MountDelta;
 use crate::types::{
-    LinkQuery, LinkStatus, NeighbourhoodSignalFilter, PerspectiveEvent, PerspectiveExpression,
+    LinkStatus, NeighbourhoodSignalFilter, PerspectiveEvent, PerspectiveExpression,
     PerspectiveHandle, PerspectiveRemovedEvent, PerspectiveState,
 };
 use lazy_static::lazy_static;
@@ -996,7 +996,7 @@ pub async fn import_perspective(
 mod tests {
     use super::*;
     use crate::db::Ad4mDb;
-    use crate::types::{ExpressionProof, Link};
+    use crate::types::{ExpressionProof, Link, LinkQuery};
     use chrono::Utc;
 
     fn setup() {
