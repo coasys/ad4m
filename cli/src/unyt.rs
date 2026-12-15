@@ -1077,18 +1077,33 @@ async fn wallet_balance_notice(balance: impl Future<Output = Result<Value>>) -> 
 }
 
 fn confirm_reset(yes: bool) -> Result<()> {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
+    confirm_reset_with(
+        yes,
+        std::io::stdin().is_terminal(),
+        |answer| Ok(std::io::stdin().read_line(answer).map(|_| ())?),
+    )
+}
+
+/// The body of [`confirm_reset`] with the terminal check and the answer read
+/// injected (tests).
+fn confirm_reset_with(
+    yes: bool,
+    terminal: bool,
+    read: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
     eprintln!("This deletes your hosting account and Unyt wallet source chain. Wallet history and access to its funds are lost. AD4M identity and perspectives are kept.");
     if yes {
         return Ok(());
     }
-    if !std::io::stdin().is_terminal() {
+    if !terminal {
         bail!("reset not confirmed; pass --yes to delete the Unyt wallet");
     }
     eprint!("Reset Unyt? [y/N] ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    read(&mut answer)?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         bail!("reset cancelled");
     }
@@ -1541,6 +1556,35 @@ mod tests {
         assert!(reset.check_auth(None, false).is_err());
         assert!(reset.check_auth(Some("admin"), false).is_ok());
         confirm_reset(true).unwrap();
+    }
+
+    /// Without --yes on a non-terminal stdin there is no prompt to answer: refuse
+    /// before the executor's reset runs.
+    #[test]
+    fn reset_refuses_without_yes_when_there_is_no_terminal() {
+        let asked = std::cell::Cell::new(false);
+        let err = confirm_reset_with(false, false, |_| {
+            asked.set(true);
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!asked.get(), "no read on a non-terminal stdin");
+        assert!(err.contains("pass --yes"), "{err}");
+
+        let yes = confirm_reset_with(false, true, |a| {
+            *a = "y\n".into();
+            Ok(())
+        });
+        assert!(yes.is_ok());
+        let no = confirm_reset_with(false, true, |a| {
+            *a = "\n".into();
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(no.contains("cancelled"), "{no}");
+        confirm_reset_with(true, false, |_| panic!("no read with --yes")).unwrap();
     }
 
     /// The balance line shows the ledger as returned, and a failed read is a

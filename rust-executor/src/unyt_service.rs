@@ -3652,6 +3652,80 @@ mod tests {
         }
     }
 
+    /// The wallet app is gone, then the settings write fails: the reset reports the
+    /// failure and the old settings stand, so a retry sees the pre-reset state.
+    #[tokio::test]
+    async fn a_settings_write_failure_after_app_removal_keeps_the_old_settings() {
+        use holochain::conductor::api::AppInfo;
+        use holochain::prelude::{AgentPubKey, AppManifest, AppManifestV0Builder, AppStatus};
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let db = crate::db_backend::db_backend();
+        for name in RESET_SETTINGS.iter().copied().chain(["unyt_agent_key"]) {
+            db.set_setting(name, "old").unwrap();
+        }
+        let routed_before = ALLIANCE_DNA_HASH.write().await.replace("old-wallet".into());
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let actor = tokio::spawn(async move {
+            let mut removed = false;
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::NewSignKeypair(response) => {
+                        let _ = response.send(HolochainServiceResponse::NewSignKeypair(Ok(
+                            AgentPubKey::from_raw_32(vec![42; 32]),
+                        )));
+                    }
+                    HolochainServiceRequest::GetAppInfo(app_id, response) => {
+                        let info = AppInfo {
+                            installed_app_id: app_id.clone(),
+                            cell_info: Default::default(),
+                            status: AppStatus::Enabled,
+                            agent_pub_key: AgentPubKey::from_raw_32(vec![1; 32]),
+                            manifest: AppManifest::V0(
+                                AppManifestV0Builder::default()
+                                    .name(app_id)
+                                    .description(None)
+                                    .roles(vec![])
+                                    .build()
+                                    .unwrap(),
+                            ),
+                            installed_at: holochain_timestamp::Timestamp::ZERO,
+                        };
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(Some(info))));
+                    }
+                    HolochainServiceRequest::RemoveApp(_, response) => {
+                        removed = true;
+                        let _ = response.send(HolochainServiceResponse::RemoveApp(Ok(())));
+                    }
+                    request => panic!("unexpected reset request {}", request.name()),
+                }
+            }
+            removed
+        });
+        let result = reset_with(|_, _| Err(anyhow!("db locked"))).await;
+        let still_installed = *INSTALL_ONCE.lock().await;
+        let routed_after = ALLIANCE_DNA_HASH.read().await.clone();
+        *ALLIANCE_DNA_HASH.write().await = routed_before;
+        restore_conductor(running, was_installed).await;
+        assert!(
+            actor.await.unwrap(),
+            "the wallet app was removed before the write failed"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("db locked"), "{error}");
+        assert!(!still_installed);
+        assert_eq!(routed_after, None);
+        // The generated key never reached the store; every Unyt setting is untouched.
+        for name in RESET_SETTINGS.iter().copied().chain(["unyt_agent_key"]) {
+            assert_eq!(
+                db.get_setting(name).unwrap().as_deref(),
+                Some("old"),
+                "{name} unchanged"
+            );
+        }
+    }
+
     /// Puts the real conductor back after a mock-conductor test.
     async fn restore_conductor(running: Option<HolochainServiceInterface>, was_installed: bool) {
         let _ = crate::holochain_service::interface::take_holochain_service().await;
