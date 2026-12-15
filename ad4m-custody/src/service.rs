@@ -1996,7 +1996,7 @@ async fn create_on<R: ExecutorRpc>(
             // device list is still owed.
             let owed = match ad4m_identity_core::scid_of(&created.did) {
                 Some(scid) => {
-                    receipt_owed_off(vault, &scid, Some(created.device_key_id.as_str())).await
+                    receipt_owed_off(vault, scid, Some(created.device_key_id.as_str())).await
                 }
                 None => false,
             };
