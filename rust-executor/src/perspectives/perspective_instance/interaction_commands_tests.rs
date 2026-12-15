@@ -1118,11 +1118,18 @@ async fn an_abstract_write_refuses_an_unheld_call_before_resolving_link_values()
         .unwrap();
     // No purpose holds `lang`.
     let base = format!("{lang}://t1");
-    for target in ["mounttest://MountThing", "ns://Linked"] {
+    // Each class's own type predicate: the mounted shape names the full RDF one.
+    for (predicate, target) in [
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "mounttest://MountThing",
+        ),
+        ("rdf://type", "ns://Linked"),
+    ] {
         p.add_link(
             Link {
                 source: base.clone(),
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some(predicate.to_string()),
                 target: target.to_string(),
             },
             LinkStatus::Local,

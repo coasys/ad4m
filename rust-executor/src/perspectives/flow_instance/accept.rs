@@ -399,7 +399,7 @@ mod tests {
             other.asked.lock().unwrap().as_slice(),
             &[(
                 "ns://Task".to_string(),
-                serde_json::json!({ "where": { "id": "ad4m://task/1" }, "verificationPolicy": "signedOnly" })
+                serde_json::json!({ "where": { "id": "ad4m://task/1" }, "includeUnverified": false })
             )]
         );
 
