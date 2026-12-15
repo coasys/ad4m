@@ -502,7 +502,10 @@ impl PerspectiveInstance {
             return Err(anyhow!("injected mirror cleanup failure"));
         }
         if !doomed.is_empty() {
-            super::mount_lifecycle::within_mount_apply(self.remove_links(doomed, None)).await?;
+            // The mirror lives in the owner's private store, unadmitted: remove it there, not
+            // through this handle (which may read the shared links or the admitted graph alone).
+            let mut mirror = self.mirror_view()?;
+            super::mount_lifecycle::within_mount_apply(mirror.remove_links(doomed, None)).await?;
         }
         Ok(())
     }
@@ -950,7 +953,7 @@ impl PerspectiveInstance {
             doomed
         };
         if !doomed.is_empty() {
-            report.removed += self.remove_links(doomed, None).await?.len();
+            report.removed += self.mirror_view()?.remove_links(doomed, None).await?.len();
         }
         for address in swept {
             slot.forget_record(&address);
@@ -1154,7 +1157,7 @@ impl PerspectiveInstance {
                 .map(LinkExpression::from)
                 .collect();
             if !doomed.is_empty() {
-                report.removed += self.remove_links(doomed, None).await?.len();
+                report.removed += self.mirror_view()?.remove_links(doomed, None).await?.len();
             }
             // A failed removal leaves the sequence unapplied and the digest
             // in place, so the next sync removes the address again.
