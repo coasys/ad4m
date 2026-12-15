@@ -11,8 +11,8 @@
 # rust-toolchain.toml and .circleci/.
 
 # Docs and other apps.
-docs/
 docs-src/
+planning/
 ui/
 ad4m-hooks/
 test-runner/

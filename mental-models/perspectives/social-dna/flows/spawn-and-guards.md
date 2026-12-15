@@ -30,6 +30,6 @@ Before the run, `flow_context` loads the live instances in the run's scope and r
 - [perspectives/flow_classes.rs](../../../../rust-executor/src/perspectives/flow_classes.rs): `mint_flow_instance`.
 - [perspectives/interpretation/run.rs](../../../../rust-executor/src/perspectives/interpretation/run.rs): `apply_ops_and_run_flow_passes`, `run_flow_post_pass`.
 - SDK: `FlowInstance.start`, `availableFlows` in [core/src/perspectives/FlowInstance.ts](../../../../core/src/perspectives/FlowInstance.ts) and [PerspectiveProxy.ts](../../../../core/src/perspectives/PerspectiveProxy.ts).
-- Design: [docs/flow-interpretation-hints-design.md](../../../../docs/flow-interpretation-hints-design.md).
+- Design: [planning/flow-interpretation-hints-design-2026-08-27.md](../../../../planning/flow-interpretation-hints-design-2026-08-27.md).
 
 </details>

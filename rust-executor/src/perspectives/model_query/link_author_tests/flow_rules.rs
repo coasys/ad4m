@@ -30,7 +30,7 @@ async fn eligible(store: &SparqlStore, rule: &Value, task: &str, candidate: &str
 }
 
 /// The design doc's reviewer rule
-/// (`docs/flow-interpretation-hints-design.md`): admin appoints a reviewer
+/// (`planning/flow-interpretation-hints-design-2026-08-27.md`): admin appoints a reviewer
 /// *for a task*. Admin appointed Mallory for T1; Mallory then added her own
 /// `forTask -> T2` link to that instance. Admin wrote the `agent` link, but not
 /// the `forTask` one, so she is a reviewer of T1 and not of T2.

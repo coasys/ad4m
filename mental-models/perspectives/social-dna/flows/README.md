@@ -41,6 +41,6 @@ The derived state and fired marks are kept per agent in SQLite (`flow_replica_st
 - [perspectives/monotonic.rs](../../../../rust-executor/src/perspectives/monotonic.rs): `MONOTONIC_PREDICATES`, `retraction_for`, `retraction_effects`.
 - [api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): flow RPC handlers. MCP: [mcp/tools/flows.rs](../../../../rust-executor/src/mcp/tools/flows.rs).
 - SDK: [core/src/shacl/SHACLFlow.ts](../../../../core/src/shacl/SHACLFlow.ts), [core/src/perspectives/FlowInstance.ts](../../../../core/src/perspectives/FlowInstance.ts), [core/src/perspectives/FlowModels.ts](../../../../core/src/perspectives/FlowModels.ts).
-- Docs: [docs-src/pages/flows.mdx](../../../../docs-src/pages/flows.mdx), [writing-a-flow.mdx](../../../../docs-src/pages/developer-guides/writing-a-flow.mdx), [docs/flow-interpretation-hints-design.md](../../../../docs/flow-interpretation-hints-design.md).
+- Docs: [docs-src/pages/flows.mdx](../../../../docs-src/pages/flows.mdx), [writing-a-flow.mdx](../../../../docs-src/pages/developer-guides/writing-a-flow.mdx), [planning/flow-interpretation-hints-design-2026-08-27.md](../../../../planning/flow-interpretation-hints-design-2026-08-27.md).
 
 </details>

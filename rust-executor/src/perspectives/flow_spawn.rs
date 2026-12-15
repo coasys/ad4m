@@ -1,6 +1,6 @@
 //! Deterministic flow-spawn candidate selection.
 //!
-//! Design authority: `docs/flow-interpretation-hints-design.md` §8 (available
+//! Design authority: `planning/flow-interpretation-hints-design-2026-08-27.md` §8 (available
 //! actions — the spawn pass) and §10, which puts **"simple deterministic
 //! flow-spawn (on new instance matching any `inputTypes` URI)"** in v1 and
 //! defers **"LLM-driven flow *creation* via `creationHint`"** to v1.5+. So
