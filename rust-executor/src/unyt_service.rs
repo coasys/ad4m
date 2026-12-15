@@ -573,22 +573,7 @@ async fn reinstall_inner() -> Result<(), AnyError> {
 
     // Uninstall existing
     info!("Uninstalling old Unyt alliance DNA...");
-    if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
-        // Installing over a surviving app id would re-enable the old cell, not the new DNA.
-        match hc.get_app_info(UNYT_APP_ID.to_string()).await {
-            Ok(None) => warn!("Failed to uninstall old Unyt DNA (not installed): {}", e),
-            Ok(Some(_)) => {
-                return Err(anyhow!(
-                    "could not remove the old Unyt app; it is still installed, replacement stopped: {e}"
-                ))
-            }
-            Err(info) => {
-                return Err(anyhow!(
-                    "could not remove the old Unyt app ({e}) nor confirm it is gone ({info}); replacement stopped"
-                ))
-            }
-        }
-    }
+    remove_alliance_app(&hc).await?;
 
     // Reset install flag
     *installed = false;
@@ -698,6 +683,30 @@ fn reset_settings_with(
     replace(RESET_SETTINGS, &[("unyt_agent_key", key)])
 }
 
+/// Remove the alliance app, refusing when it survives: installing or resetting over
+/// a surviving app id would keep the old cell next to the new state.
+async fn remove_alliance_app(hc: &HolochainServiceInterface) -> Result<(), AnyError> {
+    if hc.get_app_info(UNYT_APP_ID.to_string()).await?.is_none() {
+        return Ok(());
+    }
+    if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
+        match hc.get_app_info(UNYT_APP_ID.to_string()).await {
+            Ok(None) => warn!("Failed to uninstall the Unyt app (already gone): {e}"),
+            Ok(Some(_)) => {
+                return Err(anyhow!(
+                    "could not remove the old Unyt app; it is still installed, replacement stopped: {e}"
+                ))
+            }
+            Err(info) => {
+                return Err(anyhow!(
+                    "could not remove the old Unyt app ({e}) nor confirm it is gone ({info}); replacement stopped"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove only the alliance app before renewing its independent lair signing key.
 /// Hold the same join/install/key locks as normal installation. Without a saved proof,
 /// startup cannot reinstall the old wallet or backfill its old key over the new key.
@@ -711,7 +720,7 @@ pub async fn reset() -> Result<String, AnyError> {
 
 /// The body of [`reset`] with the settings write injected (tests).
 async fn reset_with(
-    write_settings: impl FnOnce(&[&str], &[(&str, &str)]) -> Result<(), AnyError> + Send,
+    write_settings: impl FnOnce(&[&str], &[(&str, &str)]) -> Result<(), AnyError> + Send + 'static,
 ) -> Result<String, AnyError> {
     service_owned(async {
         let _join = crate::unyt_join::JOIN_LOCK.lock().await;
@@ -720,9 +729,7 @@ async fn reset_with(
         let hc = running_holochain_service().await?;
         // Generate first: a lair failure must not destroy the wallet.
         let key = hc.new_sign_keypair_random().await?.to_string();
-        if hc.get_app_info(UNYT_APP_ID.to_string()).await?.is_some() {
-            hc.remove_app(UNYT_APP_ID.to_string()).await?;
-        }
+        remove_alliance_app(&hc).await?;
         *installed = false;
         *ALLIANCE_DNA_HASH.write().await = None;
         reset_settings_with(write_settings, &key)?;
