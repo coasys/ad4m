@@ -62,7 +62,8 @@ async fn mount_delta_updates_provenance_on_unchanged_flag_links() {
     let links = lang_links(&p, &lang).await;
     assert!(links
         .iter()
-        .any(|l| l.data.predicate.as_deref() == Some("rdf://type")));
+        .any(|l| l.data.predicate.as_deref()
+            == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")));
     for link in links {
         assert_eq!(link.author, author);
         assert_eq!(link.timestamp, timestamp);

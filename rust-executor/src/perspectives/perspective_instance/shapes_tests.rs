@@ -1844,11 +1844,21 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
         .unwrap();
     // Each class writes its own link. The triples match, so the node holds two.
     assert_eq!(
-        count(&perspective, "a://Thing.x.y", "http://www.w3.org/ns/shacl#path", "a://kept"),
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "http://www.w3.org/ns/shacl#path",
+            "a://kept"
+        ),
         2
     );
     assert_eq!(
-        count(&perspective, "a://Thing.only", "http://www.w3.org/ns/shacl#path", "a://only"),
+        count(
+            &perspective,
+            "a://Thing.only",
+            "http://www.w3.org/ns/shacl#path",
+            "a://only"
+        ),
         1
     );
 
@@ -1863,7 +1873,12 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
         .unwrap();
 
     assert_eq!(
-        count(&perspective, "a://Thing.x.y", "http://www.w3.org/ns/shacl#path", "a://kept"),
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "http://www.w3.org/ns/shacl#path",
+            "a://kept"
+        ),
         2,
         "the shared property path was removed with the dropped class"
     );
@@ -1877,7 +1892,12 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
         2
     );
     assert_eq!(
-        count(&perspective, "a://Thing.only", "http://www.w3.org/ns/shacl#path", "a://only"),
+        count(
+            &perspective,
+            "a://Thing.only",
+            "http://www.w3.org/ns/shacl#path",
+            "a://only"
+        ),
         0
     );
     assert_eq!(

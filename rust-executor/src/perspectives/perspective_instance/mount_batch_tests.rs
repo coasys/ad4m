@@ -49,7 +49,7 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
             timestamp: "2026-11-21T10:00:00.000Z".to_string(),
             data: Link {
                 source: format!("{lang}://t1"),
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
                 target: "mounttest://MountThing".to_string(),
             },
             proof: ExpressionProof::default(),
@@ -130,8 +130,18 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
         canonical(lang_links(&reference, &lang).await)
     );
     assert_eq!(
-        batched.sparql_store.mount_written(&lang).unwrap(),
-        reference.sparql_store.mount_written(&lang).unwrap()
+        batched
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap(),
+        reference
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap()
     );
     assert_eq!(things(&batched).await, things(&reference).await);
     assert_eq!(
@@ -219,8 +229,18 @@ async fn mount_snapshot_repeated_addresses_see_preceding_writes() {
         canonical(lang_links(&reference, &lang).await)
     );
     assert_eq!(
-        batched.sparql_store.mount_written(&lang).unwrap(),
-        reference.sparql_store.mount_written(&lang).unwrap()
+        batched
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap(),
+        reference
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap()
     );
 }
 
@@ -309,7 +329,12 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
             "the type flag and final title must be visible"
         );
         assert_eq!(
-            p.sparql_store.mount_written(&lang).unwrap().len(),
+            p.mirror_view()
+                .unwrap()
+                .sparql_store
+                .mount_written(&lang)
+                .unwrap()
+                .len(),
             links.len(),
             "only visible record links remain owned"
         );
@@ -348,7 +373,9 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
                     timestamp: timestamp.to_string(),
                     data: Link {
                         source: format!("{lang}://t1"),
-                        predicate: Some("rdf://type".to_string()),
+                        predicate: Some(
+                            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                        ),
                         target: "mounttest://MountThing".to_string(),
                     },
                     proof: ExpressionProof::default(),
@@ -393,14 +420,24 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
         canonical(lang_links(&reference, &lang).await)
     );
     assert_eq!(
-        batched.sparql_store.mount_written(&lang).unwrap(),
-        reference.sparql_store.mount_written(&lang).unwrap()
+        batched
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap(),
+        reference
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap()
     );
     for p in [&batched, &reference] {
         let flags = p
             .get_links(&LinkQuery {
                 source: Some(format!("{lang}://t1")),
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
                 ..Default::default()
             })
             .await
@@ -423,7 +460,7 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
             timestamp: "2026-11-20T10:00:00.000Z".to_string(),
             data: Link {
                 source: source.clone(),
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
                 target: "mounttest://MountThing".to_string(),
             },
             proof: ExpressionProof::default(),
@@ -479,8 +516,18 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
         canonical(lang_links(&reference, &lang).await)
     );
     assert_eq!(
-        batched.sparql_store.mount_written(&lang).unwrap(),
-        reference.sparql_store.mount_written(&lang).unwrap()
+        batched
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap(),
+        reference
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap()
     );
 }
 
@@ -564,8 +611,18 @@ async fn mount_resync_with_non_iri_source_matches_deltas() {
         canonical(lang_links(&reference, &lang).await)
     );
     assert_eq!(
-        batched.sparql_store.mount_written(&lang).unwrap(),
-        reference.sparql_store.mount_written(&lang).unwrap()
+        batched
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap(),
+        reference
+            .mirror_view()
+            .unwrap()
+            .sparql_store
+            .mount_written(&lang)
+            .unwrap()
     );
 }
 
@@ -573,7 +630,11 @@ async fn mount_resync_with_non_iri_source_matches_deltas() {
 async fn mount_batch_store_read_matches_get_links_metadata_and_visibility() {
     let (perspective, _, _) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    let store = &perspective.sparql_store;
+    let writer = &perspective.sparql_store;
+    // Unsigned links: the owner reads them, from its private store and the unadmitted graph.
+    let owner = writer.local_owner("did:key:author");
+    let store = &writer.view_for(&owner).with_unadmitted();
+    let perspective = perspective.viewed_as(Some(&owner)).with_unadmitted();
     for source in ["mounttest://one", "mounttest://two", "other://unrelated"] {
         for (i, target) in [
             "literal:string:hello%20world",
@@ -638,7 +699,12 @@ async fn mount_batch_store_read_matches_get_links_metadata_and_visibility() {
         if target == "test://removed" {
             store.remove_link(&link).unwrap();
         } else if target == "literal:string:hello world" {
-            store.remove_wire_target_annotation(&link).unwrap();
+            // An unsigned Local link is stored in its owner's private store.
+            store
+                .view_private_of(&owner)
+                .unwrap()
+                .remove_wire_target_annotation(&link)
+                .unwrap();
         }
     }
     let sources: Vec<_> = [
@@ -683,7 +749,11 @@ async fn mount_batch_store_read_matches_get_links_metadata_and_visibility() {
 #[test]
 fn mount_batch_store_read_accepts_unchecked_source_ids() {
     use crate::perspectives::sparql_store::SparqlStore;
-    let store = SparqlStore::new(None).unwrap();
+    let writer = SparqlStore::new(None).unwrap();
+    // Unsigned Local links: the owner reads them, from its private store, unadmitted.
+    let store = writer
+        .view_for(&writer.local_owner("did:key:author"))
+        .with_unadmitted();
     let sources: Vec<String> = [
         "mounttest://valid",
         "literal://string:xyz",

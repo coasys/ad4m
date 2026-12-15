@@ -38,13 +38,16 @@ pub(super) async fn links_at(
     source: &str,
     predicate: &str,
 ) -> Vec<DecoratedLinkExpression> {
-    p.get_links(&LinkQuery {
-        source: Some(source.to_string()),
-        predicate: Some(predicate.to_string()),
-        ..Default::default()
-    })
-    .await
-    .unwrap()
+    // The mirror is in the owner's private store, unadmitted.
+    p.mirror_view()
+        .unwrap_or_else(|_| p.with_unadmitted())
+        .get_links(&LinkQuery {
+            source: Some(source.to_string()),
+            predicate: Some(predicate.to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
 }
 
 pub(super) async fn project(lang: &str, name: &str, params: Value) {

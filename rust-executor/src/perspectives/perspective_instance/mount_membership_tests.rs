@@ -24,7 +24,13 @@ async fn mounted_neighbourhood() -> (PerspectiveInstance, String, String, String
         .unwrap();
     // No background loop: each reconcile below is explicitly gated or awaited.
     crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
-    assert!(!p.sparql_store.mount_marked_links(&lang).unwrap().is_empty());
+    assert!(!p
+        .mirror_view()
+        .unwrap()
+        .sparql_store
+        .mount_marked_links(&lang)
+        .unwrap()
+        .is_empty());
     (p, lang, url, alice)
 }
 
@@ -63,7 +69,13 @@ async fn joining_after_remote_unmount_waits_for_mirror_retirement() {
         .await
         .expect("reconcile never reached retirement");
     assert!(p.active_mount_generation(&lang).await.is_some());
-    assert!(!p.sparql_store.mount_marked_links(&lang).unwrap().is_empty());
+    assert!(!p
+        .mirror_view()
+        .unwrap()
+        .sparql_store
+        .mount_marked_links(&lang)
+        .unwrap()
+        .is_empty());
     let bob = AgentContext::managed("did:key:z6MkBobDuringRetirement".into());
     let joined = tokio::time::timeout(
         Duration::from_secs(5),
@@ -75,7 +87,13 @@ async fn joining_after_remote_unmount_waits_for_mirror_retirement() {
     gate.release();
     cleanup.await.unwrap();
     assert!(p.active_mount_generation(&lang).await.is_none());
-    assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+    assert!(p
+        .mirror_view()
+        .unwrap()
+        .sparql_store
+        .mounted_languages()
+        .unwrap()
+        .is_empty());
     let after_cleanup = install_neighbourhood_with_context(url, &bob).await;
     crate::perspectives::remove_perspective(&p.uuid).await;
 
@@ -105,13 +123,25 @@ async fn joining_after_failed_mount_cleanup_refuses_residual_ledger_data() {
         p.mount_lifecycles.lock(&lang).await.phase,
         super::super::mount_lifecycle::MountPhase::Inactive
     );
-    assert!(!p.sparql_store.mount_marked_links(&lang).unwrap().is_empty());
+    assert!(!p
+        .mirror_view()
+        .unwrap()
+        .sparql_store
+        .mount_marked_links(&lang)
+        .unwrap()
+        .is_empty());
     let bob = AgentContext::managed("did:key:z6MkBobAfterCleanupFailure".into());
     let joined = install_neighbourhood_with_context(url.clone(), &bob).await;
     let owners = p.persisted.load().get_owners();
     let stored = stored_owners(&p);
     p.reconcile_mounts().await;
-    assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+    assert!(p
+        .mirror_view()
+        .unwrap()
+        .sparql_store
+        .mounted_languages()
+        .unwrap()
+        .is_empty());
     let after_cleanup = install_neighbourhood_with_context(url, &bob).await;
     crate::perspectives::remove_perspective(&p.uuid).await;
 

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 async fn class_index(p: &PerspectiveInstance, class: &str) -> Vec<DecoratedLinkExpression> {
     p.get_links(&LinkQuery {
         source: Some(class.to_string()),
-        predicate: Some("rdf://type".to_string()),
+        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
         target: Some(SUBJECT_CLASS.to_string()),
         ..Default::default()
     })
@@ -688,7 +688,8 @@ async fn default_query(p: &PerspectiveInstance, class: &str) -> Vec<Value> {
 
 /// A mirror link carries the record's author and time, as the language gave
 /// them, and no signature: its stored verdict is false. The default model
-/// query still returns the mirrored instance.
+/// query hides the unverified mirror; `includeUnverified` (or the
+/// perspective default) shows it.
 #[tokio::test]
 async fn mirror_links_carry_the_records_provenance_and_no_signature() {
     let lang = load_mount_test_language().await;
@@ -716,10 +717,16 @@ async fn mirror_links_carry_the_records_provenance_and_no_signature() {
             "a mirror link verified: {link:?}"
         );
     }
+    assert!(
+        default_query(&p, "MountThing").await.is_empty(),
+        "the default query showed an unverified mirror"
+    );
     assert_eq!(
-        default_query(&p, "MountThing").await.len(),
+        default_query(&p.admitting(Some(true)), "MountThing")
+            .await
+            .len(),
         1,
-        "the default query hid the mirror"
+        "includeUnverified hid the mirror"
     );
 }
 
@@ -748,7 +755,7 @@ async fn a_hand_written_unsigned_link_stays_hidden() {
         &json!({
             "target_class": "app://Note",
             "properties": [
-                {"path": "rdf://type", "name": "type", "has_value": "app://Note", "min_count": 1, "max_count": 1}
+                {"path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "name": "type", "has_value": "app://Note", "min_count": 1, "max_count": 1}
             ]
         })
         .to_string(),
@@ -761,7 +768,7 @@ async fn a_hand_written_unsigned_link_stays_hidden() {
         timestamp: "2026-11-20T10:00:00.000Z".to_string(),
         data: Link {
             source: "app://note/1".to_string(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "app://Note".to_string(),
         },
         proof: Default::default(),
@@ -799,7 +806,8 @@ async fn mount_h2_requires_shared_and_verified_through_storage() {
         p.add_link_expression(link, status, None).await.unwrap();
     }
     assert_eq!(
-        entry_links(&p).await.len(),
+        // The unsigned ones are stored too, in the unadmitted graph.
+        entry_links(&p.with_unadmitted()).await.len(),
         4,
         "all expressions reached real storage"
     );

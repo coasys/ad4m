@@ -362,7 +362,7 @@ async fn a_record_of_a_class_the_mount_did_not_install_writes_nothing() {
         &json!({
                 "target_class": "app://AppNote",
                 "properties": [
-                    {"path": "rdf://type", "name": "type", "has_value": "app://AppNote", "min_count": 1, "max_count": 1},
+                    {"path": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "name": "type", "has_value": "app://AppNote", "min_count": 1, "max_count": 1},
                     {"path": "app://title", "name": "title", "max_count": 1}
                 ]
             })

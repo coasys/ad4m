@@ -176,10 +176,11 @@ impl PerspectiveInstance {
     /// ad4m://SubjectClass`).
     #[cfg(not(target_arch = "wasm32"))]
     async fn class_nodes(&self) -> Result<Vec<String>, AnyError> {
+        // Classes are registered as shared links with the full RDF type predicate.
         let mut nodes: Vec<String> = self
             .get_links(&LinkQuery {
-                predicate: Some("rdf://type".to_string()),
-                target: Some("ad4m://SubjectClass".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+                target: Some(crate::perspectives::shacl_parser::SUBJECT_CLASS.to_string()),
                 ..Default::default()
             })
             .await?

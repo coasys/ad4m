@@ -55,8 +55,10 @@ async fn eventually(
 
 /// `model_query("MountThing")`'s instances parsed to JSON.
 pub(super) async fn things(p: &PerspectiveInstance) -> Vec<Value> {
+    // As the owner sees it: the mirror is in the owner's private store, unadmitted.
     let result = p
-        .admitting(Some(true))
+        .mirror_view()
+        .unwrap_or_else(|_| p.admitting(Some(true)))
         .model_query("MountThing", UNVERIFIED)
         .await
         .expect("model_query");
@@ -374,7 +376,7 @@ async fn a_subscription_fires_on_sync() {
             subscription_id,
             "c".to_string(),
             None,
-            Some(false),
+            Some(true),
         )
         .await
         .expect("subscribe");
@@ -724,7 +726,9 @@ async fn mounted_records_read_as_text_content() {
 async fn a_text_content_write_is_one_call_with_the_concrete_key() {
     let lang = load_mount_test_language().await;
     create(&lang, json!({"title": "hello"})).await;
-    let (mut p, ctx) = mounted(&lang).await;
+    let (p, ctx) = mounted(&lang).await;
+    // The mirror is unverified: the write opts in to see it.
+    let mut p = p.admitting(Some(true));
 
     mutate(&mut p, &ctx, vec![serde_json::from_value(json!({
         "op": "update", "class": "ad4m://TextContent", "id": format!("{lang}://t1"), "set": {"text": "bye"}
@@ -753,7 +757,9 @@ async fn a_text_content_write_is_one_call_with_the_concrete_key() {
 async fn two_writes_through_text_content_in_a_row() {
     let lang = load_mount_test_language().await;
     create(&lang, json!({"title": "hello"})).await;
-    let (mut p, ctx) = mounted(&lang).await;
+    let (p, ctx) = mounted(&lang).await;
+    // The mirror is unverified: the write opts in to see it.
+    let mut p = p.admitting(Some(true));
 
     for text in ["a", "b"] {
         mutate(&mut p, &ctx, vec![serde_json::from_value(json!({
@@ -1269,8 +1275,9 @@ async fn removing_a_marked_link_invalidates_the_record_digest() {
         .any(|l| { l.data.predicate.as_deref() == Some("mounttest://title") }));
 }
 
-/// A link already stored under the record's identity is left unmarked,
-/// and unmount does not remove it.
+/// A shared link already stored under the record's identity is left
+/// unmarked (the mirror writes its copy to the owner's private store), and
+/// unmount does not remove it.
 #[tokio::test]
 async fn an_existing_link_with_the_records_identity_stays_unmarked() {
     use crate::agent::signatures::TestSigner;
@@ -1309,10 +1316,11 @@ async fn an_existing_link_with_the_records_identity_stays_unmarked() {
         .filter(|l| {
             l.data.source == format!("{lang}://t1")
                 && l.data.predicate.as_deref() == Some("mounttest://title")
+                // The mirror's own copy is in the owner's private store, beside it.
+                && l.status == Some(LinkStatus::Shared)
         })
         .collect();
     assert_eq!(title.len(), 1, "{title:?}");
-    assert_eq!(title[0].status, Some(LinkStatus::Shared));
     assert!(
         !p.sparql_store.is_mount_link(&title[0]).unwrap(),
         "the existing link was marked"
@@ -1709,7 +1717,7 @@ async fn an_empty_address_mark_is_swept_after_removal() {
             vec![
                 Link {
                     source: source.clone(),
-                    predicate: Some("rdf://type".into()),
+                    predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
                     target: "mounttest://MountThing".into(),
                 },
                 Link {
