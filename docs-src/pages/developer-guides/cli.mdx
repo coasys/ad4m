@@ -366,12 +366,14 @@ Files exported manually with `request-proof --out` are not tracked or deleted;
 discard those old provisions yourself (they cannot authenticate the new key).
 
 Run `host-signup` with the same email, verify the email again, and `join`.
-No `--replace` is needed: reset already removed the old wallet. An already-deleted
-account (404) or missing local session is tolerated. Other index failures stop
-reset and retain the login; for an expired token, log in again and retry. If the
-session was already missing, reset cannot discover or delete a remote account:
-log in before resetting if that account still exists. Local executor failures
-can be retried after reconnecting, even after the host account was deleted.
+No `--replace` is needed: reset already removed the old wallet. The executor
+reset runs first: a refusal or failure there stops the command before the host
+account is touched. Only then is the account deleted at the index (an
+already-deleted account, 404, and a missing local session are tolerated) and
+the session removed. Index or session failures keep the login for a retry;
+for an expired token, log in again and retry. If the session was already
+missing, reset cannot discover or delete a remote account: log in before
+resetting if that account still exists.
 
 The Unyt key is independent of the AD4M agent: it is created by Holochain's
 `new_sign_keypair_random` and selected through the `unyt_agent_key` setting.
