@@ -4078,7 +4078,13 @@ impl SparqlStore {
                 GraphNameRef::DefaultGraph,
             ));
         }
-        tx.commit()?;
+        type_index::refresh(
+            &mut tx,
+            self.peer_store(),
+            &self.type_rules(),
+            link_keys(links),
+        )?;
+        self.commit_indexed(tx, &diff_of(links))?;
         self.note_write(delta);
         Ok(())
     }
@@ -4151,7 +4157,13 @@ impl SparqlStore {
             ));
             written.push(link.clone());
         }
-        tx.commit()?;
+        type_index::refresh(
+            &mut tx,
+            self.peer_store(),
+            &self.type_rules(),
+            link_keys(removals).chain(link_keys(additions)),
+        )?;
+        self.commit_indexed(tx, &diff_of(removals.iter().chain(additions)))?;
         self.note_write(delta);
         Ok((written, removed))
     }
