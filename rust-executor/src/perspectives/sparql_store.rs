@@ -4044,6 +4044,7 @@ impl SparqlStore {
     /// `lang`: one transaction writes each link and marks its reifier with
     /// [`ONT_MOUNTED_BY`]. The mark goes with the reifier: removing the
     /// link removes it.
+    #[cfg(test)]
     pub(crate) fn add_mount_links(
         &self,
         links: &[LinkExpression],

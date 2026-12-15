@@ -59,6 +59,7 @@ impl PerspectiveInstance {
 
     /// [`Self::add_mount_links_by`] with the language as the author and now
     /// as the time.
+    #[cfg(test)]
     pub(super) async fn add_mount_links(
         &mut self,
         lang: &str,
@@ -75,6 +76,7 @@ impl PerspectiveInstance {
     /// true. Stored and marked in one transaction (under `persist_lock`, as
     /// every store write), then Prolog facts and the link events as for any
     /// write (`Local`: no commit). Returns the links it wrote.
+    #[cfg(test)]
     pub(super) async fn add_mount_links_by(
         &mut self,
         lang: &str,
