@@ -236,39 +236,18 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
     }
 }
 
-// The preflight is its own method. A real reset stays `string`; the probe is `boolean`.
+// The reset answers the new Unyt agent key as `string`, no params.
 #[test]
-fn unyt_reset_probe_is_a_boolean_method_and_reset_stays_a_string() {
+fn unyt_reset_is_a_string_method() {
     let mut map = HandlerMap::new();
     register_ws_handlers(&mut map);
     let specs = map.specs();
-    let probe = specs
-        .iter()
-        .find(|spec| spec.name == "runtime.unytResetProbe")
-        .expect("runtime.unytResetProbe is registered");
-    assert_eq!(probe.params.name, "Record<string, never>");
-    assert_eq!(probe.result.name, "boolean");
     let reset = specs
         .iter()
         .find(|spec| spec.name == "runtime.unytReset")
         .expect("runtime.unytReset is registered");
+    assert_eq!(reset.params.name, "Record<string, never>");
     assert_eq!(reset.result.name, "string");
-}
-
-// The CLI's preflight. It must answer without calling the reset.
-#[tokio::test]
-async fn unyt_reset_probe_answers_without_resetting_the_wallet() {
-    let mut map = HandlerMap::new();
-    register_ws_handlers(&mut map);
-    let result = map
-        .dispatch(
-            "runtime.unytResetProbe",
-            json!({}),
-            Arc::new(RequestContext::operator_for_test()),
-        )
-        .await
-        .expect("probe is admitted and does not reset");
-    assert_eq!(result, json!(true));
 }
 
 // A1: an amount that is not a positive decimal is refused before any zome call.

@@ -1248,7 +1248,6 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
             "runtime.unytReset",
-            "runtime.unytResetProbe",
             "runtime.unytSendHot",
         ]
     );
@@ -1538,7 +1537,6 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
             "runtime.unytReset",
-            "runtime.unytResetProbe",
             "runtime.unytSendHot",
             "runtime.unytStatus",
             "runtime.unytWalletBalance",

@@ -494,7 +494,6 @@ export interface RpcMethods {
   "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
   "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
   "runtime.unytReset": { params: Record<string, never>; result: string };
-  "runtime.unytResetProbe": { params: Record<string, never>; result: boolean };
   "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
   "runtime.unytStatus": { params: Record<string, never>; result: UnytStatus };
   "runtime.unytVersionInfo": { params: Record<string, never>; result: UnytVersionInfo };

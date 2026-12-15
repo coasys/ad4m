@@ -176,11 +176,9 @@ fn every_wrapped_rpc_exists_in_the_generated_contract() {
 }
 
 /// Reset waits on the join lock and on Holochain, so it uses the long budget.
-/// The probe only checks admission and stays on the default timeout.
 #[test]
-fn unyt_reset_keeps_the_long_timeout_and_the_probe_does_not() {
+fn unyt_reset_keeps_the_long_timeout() {
     assert!(crate::ws_rpc::LONG_METHODS.contains(&"runtime.unytReset"));
-    assert!(!crate::ws_rpc::LONG_METHODS.contains(&"runtime.unytResetProbe"));
 }
 
 #[test]
