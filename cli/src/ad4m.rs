@@ -15,8 +15,6 @@ mod startup;
 mod util;
 
 mod agent;
-mod bootstrap_publish;
-mod dev;
 mod expression;
 mod languages;
 mod neighbourhoods;

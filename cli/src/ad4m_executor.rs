@@ -39,25 +39,16 @@ extern crate chrono;
 extern crate clap;
 extern crate dirs;
 extern crate rand;
-extern crate regex;
 extern crate rustyline;
 extern crate tokio;
 
-mod formatting;
 mod identity;
 mod startup;
 mod util;
 
-mod agent;
 mod bootstrap_publish;
 mod dev;
-mod expression;
-mod languages;
-mod neighbourhoods;
-mod perspectives;
-mod repl;
 mod run_config;
-mod runtime;
 mod unyt;
 
 use anyhow::Result;
