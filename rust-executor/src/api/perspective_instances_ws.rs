@@ -253,7 +253,11 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
             "returns rows needs a call without batch: a caller's batch is not committed yet",
         ));
     }
-    let mut perspective = guarded_perspective_as(&params, &ctx).await?;
+    // The caller's `includeUnverified` (or the perspective default) decides whether the ops
+    // reach unadmitted records too, such as the mounted records in the caller's private store.
+    let mut perspective = guarded_perspective_as(&params, &ctx)
+        .await?
+        .admitting(params.get("includeUnverified").and_then(Value::as_bool));
     // A write that runs a language interaction needs `expression:update`, the
     // capability `expression.interact` checks: the interaction runs as the
     // caller's agent. Whether one can run depends on the shapes the ops reach,
