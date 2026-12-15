@@ -169,7 +169,6 @@ fn session_path_for(override_path: Option<PathBuf>) -> PathBuf {
 }
 
 pub fn save_session(path: &Path, session: &HostSession) -> Result<()> {
-    let _lock = SessionLock::acquire(path)?;
     save_private_json(path, session)
 }
 
@@ -190,52 +189,9 @@ fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Exclusive lock for one session file. `login` (which replaces the file) and
-/// `reset` / `delete-host` (which remove it only when it is still the deleted host)
-/// take this same lock, so the compare and the unlink cannot drop the replacement.
-/// The lock file stays: deleting it would let a waiter hold a removed inode while
-/// a newcomer locked a new one.
-struct SessionLock {
-    _file: std::fs::File,
-}
-
-impl SessionLock {
-    fn acquire(session: &Path) -> Result<Self> {
-        let mut name = session
-            .file_name()
-            .context("session path must name a file")?
-            .to_os_string();
-        name.push(".lock");
-        let lock_path = session.with_file_name(name);
-        if let Some(dir) = lock_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&lock_path).with_context(|| {
-            format!("could not open the session lock at {}", lock_path.display())
-        })?;
-        file.lock()
-            .with_context(|| format!("could not lock the session file {}", session.display()))?;
-        Ok(Self { _file: file })
-    }
-}
-
 /// Remove the session only if it is still the one whose host was deleted: a `login`
-/// that saved another account meanwhile keeps its session. The compare and the
-/// unlink hold [`SessionLock`], the same lock `save_session` takes. An unlink or
-/// lock error is [`SessionRemoval::Failed`]: the file may still name the deleted
-/// host, so a reset must not report success.
+/// that saved another account meanwhile keeps its session.
 pub(crate) fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) -> SessionRemoval {
-    let _lock = match SessionLock::acquire(path) {
-        Ok(lock) => lock,
-        Err(e) => return SessionRemoval::Failed(format!("{e:#}")),
-    };
     match load_session(path) {
         Ok(current) if &current == deleted => match std::fs::remove_file(path) {
             Ok(()) => SessionRemoval::Removed,
@@ -1185,14 +1141,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let s = load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
             let removal = remove_session_if_unchanged(&path, &s);
-            let notice = format!("{} (index {})", removal.notice(&s.host_id), s.index);
-            // A replaced login is kept and is success. A session that still names the
-            // deleted host is not: the remote account is gone, and the command must
-            // not exit 0 while that file remains.
-            if matches!(removal, SessionRemoval::Failed(_)) {
-                bail!("{notice}");
-            }
-            println!("{notice}");
+            println!("{} (index {})", removal.notice(&s.host_id), s.index);
         }
         UnytFunctions::Reset { yes } => {
             confirm_reset(yes)?;
@@ -2179,49 +2128,6 @@ mod tests {
         );
     }
 
-    /// The index accepted the delete and the session directory is not writable.
-    /// The command reports dev's removal notice and exits with an error; the file stays.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn delete_host_fails_when_the_local_session_cannot_be_removed() {
-        use std::os::unix::fs::PermissionsExt;
-        let _env = EnvGuard::new();
-        let mut server = mockito::Server::new_async().await;
-        let deleted = server
-            .mock("DELETE", "/hosts/h1")
-            .match_header("authorization", "Bearer tok")
-            .with_status(204)
-            .expect(1)
-            .create_async()
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hosting-session.json");
-        let s = session(&server);
-        save_session(&path, &s).unwrap();
-        let dir_path = dir.path().to_path_buf();
-        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o555)).unwrap();
-        struct Restore(std::path::PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-        let _restore = Restore(dir_path);
-        std::env::set_var(SESSION_ENV, &path);
-        let err = run(None, UnytFunctions::DeleteHost)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("could not be removed")
-                && err.contains(&s.host_id)
-                && err.contains(&s.index),
-            "{err}"
-        );
-        assert_eq!(load_session(&path).unwrap(), s);
-        deleted.assert_async().await;
-    }
-
     #[test]
     fn delete_host_keeps_a_session_saved_by_a_concurrent_login() {
         let dir = tempfile::tempdir().unwrap();
@@ -2355,74 +2261,6 @@ mod tests {
     fn index_requests_have_connect_and_total_timeouts() {
         assert_eq!(INDEX_CONNECT_TIMEOUT, std::time::Duration::from_secs(15));
         assert_eq!(INDEX_TOTAL_TIMEOUT, std::time::Duration::from_secs(30));
-    }
-
-    fn session_pair(dir: &std::path::Path) -> (std::path::PathBuf, HostSession, HostSession) {
-        let path = dir.join("session.json");
-        let a = HostSession {
-            index: "https://hosting.ad4m.dev".into(),
-            host_id: "a".into(),
-            auth_token: "ta".into(),
-            email: "a@x".into(),
-        };
-        let mut b = a.clone();
-        b.host_id = "b".into();
-        (path, a, b)
-    }
-
-    /// `save_session` takes the same lock a holder of [`SessionLock`] already has, so it
-    /// cannot replace the file during a locked compare-and-unlink.
-    #[test]
-    fn a_session_save_waits_for_the_session_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, a, b) = session_pair(dir.path());
-        save_session(&path, &a).unwrap();
-        let lock = SessionLock::acquire(&path).unwrap();
-        let path2 = path.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            save_session(&path2, &b).unwrap();
-            tx.send(()).unwrap();
-        });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(400))
-                .is_err(),
-            "save_session replaced the session while its lock was held"
-        );
-        drop(lock);
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("save_session finished once the session lock was released");
-        assert_eq!(load_session(&path).unwrap().host_id, "b");
-    }
-
-    /// Removal locks before it compares. A replacement written while that lock is held
-    /// is what removal observes, so the replacement stays.
-    #[test]
-    fn a_session_replaced_while_removal_waits_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, a, b) = session_pair(dir.path());
-        save_session(&path, &a).unwrap();
-        let lock = SessionLock::acquire(&path).unwrap();
-        let path2 = path.clone();
-        let deleted = a.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send(remove_session_if_unchanged(&path2, &deleted))
-                .unwrap();
-        });
-        std::fs::write(&path, serde_json::to_vec_pretty(&b).unwrap()).unwrap();
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(400))
-                .is_err(),
-            "removal finished while the session lock was held"
-        );
-        drop(lock);
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("removal finished once the session lock was released"),
-            SessionRemoval::Replaced
-        );
-        assert_eq!(load_session(&path).unwrap(), b);
     }
 
     #[test]
@@ -2901,15 +2739,13 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        // Each save keeps its lock file. Nothing else (no temp file) remains.
+        // Nothing else (no temp file) remains.
         let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        let mut expected: Vec<_> = (0..8)
-            .flat_map(|i| [format!("a.{i}"), format!("a.{i}.lock")])
-            .collect();
+        let mut expected: Vec<_> = (0..8).map(|i| format!("a.{i}")).collect();
         expected.sort();
         assert_eq!(names, expected);
     }
