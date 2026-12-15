@@ -35,13 +35,14 @@ before you work there.
 
 ## The WE pin
 
-ad4m pins the WE commit in `we.ref` (one line); the release builds that commit against
-this checkout's packages. WE's own ad4m pin (`pnpm.overrides` in WE) serves only WE's
+ad4m pins the WE commit in `we.ref` (one line); the release builds the Coasys app from that
+commit against this checkout's packages. WE releases and deploys WE itself (its own Electron
+app, its Netlify site, its phone CI, `@we/agent-tools`); ad4m ships only the Coasys app. WE's own ad4m pin (`pnpm.overrides` in WE) serves only WE's
 development and CI. WE is not a submodule: the jobs that build it fetch it
 (`.github/actions/setup-build-we`), and `scripts/build-we.sh` clones the pinned commit into
 an empty `we/` (or `WE_DIR`). `scripts/build-we.sh <target>`
-(`web`, `electron-linux`, `electron-mac`, `android`, `ios`, `agent-tools`,
-`verify`) builds or tests WE against the ad4m code of this checkout: the
+(`web`, `electron-linux`, `electron-mac`, `android`, `ios`, `verify`) builds the Coasys
+app (WE with `seeds/coasys.seed.json`) or tests WE against the ad4m code of this checkout: the
 `@coasys/*` packages, the phone's Rust and the executor all come from here, not
 from the versions WE pins. The release workflows, the PR check and CircleCI's
 `we-live` job all run it; its header lists the environment it reads. Change WE in

@@ -404,7 +404,7 @@ jobs:
 
       - uses: ./.github/actions/setup-build-we
 
-      - name: Build we-web
+      - name: Build the Coasys web app
         env:
           # Developer features everywhere but production.
           WE_DEV_FEATURES: ${{ inputs.channel != 'production' }}

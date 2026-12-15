@@ -4,7 +4,7 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 
 **Why:** One process holds everything an agent needs, so an agent's data stays on the machine that runs it. Multi-user mode runs many agents on the same code paths, so a host can serve users who run no executor. Who may act on the executor is on [Access](../access/README.md).
 
-**Releases** ship the executor and CLI as binaries, and four apps built from the WE commit pinned in `we.ref` against the same commit: the Coasys Electron app (executor and `ad4m-custody` inside), the Android and iOS apps, and the web app. The docs site is released with them. The phone apps run no executor, and are built with the identity store of the executor's [bootstrap seed](../../languages/runtime/bootstrap-languages.md).
+**Releases** ship the executor and CLI as binaries, and the Coasys app, built with WE's Coasys seed from the WE commit pinned in `we.ref` against the same ad4m commit: the Electron app (executor and `ad4m-custody` inside), the Android and iOS apps, and the web app. WE releases and deploys WE itself. The docs site is released with them. The phone apps run no executor, and are built with the identity store of the executor's [bootstrap seed](../../languages/runtime/bootstrap-languages.md).
 
 **Parent:** [Agents](../README.md)
 

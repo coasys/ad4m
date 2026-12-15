@@ -113,9 +113,9 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
-- `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests
-  (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
-  `we.ref` (cloned by the script) against the stashed executor. Not a required check: the suite lists cases AD4M
+- `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
+  checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
+  `we.ref` (cloned by the script); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
   is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
@@ -150,10 +150,12 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
 
 - the headless executor and the CLI client for Linux x86_64 and macOS arm64, each started
   with `--version`;
-- the Coasys app from the WE commit that `we.ref` pins, built against that same ad4m commit
-  (`scripts/build-we.sh`; WE's own ad4m pin is ignored):
-  AppImage, signed and notarised dmg, signed APK, a TestFlight upload, and the we-web deploy
-  to Netlify (`--prod` for `main`, the `staging` alias for `staging`).
+- the Coasys app: the WE commit that `we.ref` pins, built with WE's Coasys seed
+  (`seeds/coasys.seed.json`) against that same ad4m commit (`scripts/build-we.sh`; WE's own
+  ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, a TestFlight upload, and
+  the Coasys web app's deploy to Netlify (`--prod` for `main`, the `staging` alias for
+  `staging`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
+  `@we/agent-tools`) stay in coasys/we and are not built here.
 
 The APK and the iOS app are built with the identity store (`identityStore`: URL and keys) of
 `rust-executor/src/mainnet_seed.json`, the seed the executor of both channels compiles in.
@@ -168,16 +170,20 @@ builds it on a PR that touches it, and uploads nothing. A repository admin sets 
 - the Pages source "GitHub Actions" (Settings, Pages), with the `github-pages` environment
   allowing `main`. With the source on a branch folder, the deploy fails and the site has no
   `docs/` to serve;
+- the Coasys app's Netlify site (the one coasys.app is served from, not WE's `coasys-we`), its
+  id as the secret `NETLIFY_SITE_ID`, which `build-apps.yml` deploys the Coasys web app to, with
+  `NETLIFY_AUTH_TOKEN`;
 - a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
-  (`NETLIFY_AUTH_TOKEN` is the one we-web uses), the custom domain docs-staging.ad4m.dev on
+  (`NETLIFY_AUTH_TOKEN` is the one the Coasys web app uses), the custom domain docs-staging.ad4m.dev on
   that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.
 
 Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
 signing or deploy secret is not set fails and names it. `build-we.yml` runs the same builds
 unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built; its `ios` job also
 runs the phone app's XCTest suite on a simulator. `bump-we.yml`
-keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. `agent-tools-release.yml` publishes the agent
-tools the executor compiles in, on an `agent-tools-v<version>` tag. `publish-images.yml` tests and pushes the `identity-store`
+keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor
+compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
+downloads it). `publish-images.yml` tests and pushes the `identity-store`
 and `link-server` images on their own tags, and writes the digest into the tag's release
 (`.github/actions/record-image-release`). The `deploy-scripts` job runs
 `scripts/release-checksum.test.sh`.
