@@ -557,8 +557,13 @@ async fn m1b_collection_fixture(required: bool) -> (String, Registered, String) 
 /// Exercise preflight against the unsigned links the mount engine actually writes.
 async fn m2b_mounted_collection() -> (String, Registered, String) {
     let lang = load_mount_test_language().await;
-    let (mut perspective, _, _) =
+    let (perspective, _, _) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let mut perspective = perspective.viewed_as(Some(&crate::agent::did()));
+    perspective
+        .set_include_unverified_by_default(true)
+        .await
+        .unwrap();
     perspective.mount(&lang).await.unwrap();
     let uuid = perspective.persisted.load().uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), perspective.clone());
@@ -588,6 +593,7 @@ async fn m2b_mounted_collection() -> (String, Registered, String) {
     perspective.sync_mount(&lang).await.unwrap();
     let id = format!("{lang}://required");
     let links = perspective
+        .with_unadmitted()
         .get_links(&crate::types::LinkQuery {
             source: Some(id.clone()),
             predicate: Some("mounttest://child".into()),

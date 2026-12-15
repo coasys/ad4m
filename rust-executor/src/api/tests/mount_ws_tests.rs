@@ -254,7 +254,9 @@ async fn m2d_mount_cleanup_retry_requires_the_owner_even_for_the_operator() {
     );
     assert!(perspective.mounts().await.unwrap().is_empty());
     assert!(perspective.active_mount_generation(&lang).await.is_none());
-    let perspective = perspective.for_caller(&perspective.mount_owner().await.unwrap());
+    let perspective = perspective
+        .for_caller(&perspective.mount_owner().await.unwrap())
+        .with_unadmitted();
     let before = perspective.sparql_store.mount_marked_links(&lang).unwrap();
     assert!(!before.is_empty());
     let denied = call_as(

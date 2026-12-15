@@ -138,7 +138,9 @@ async fn a_call_result_after_an_unmount_brings_nothing_back() {
         )
         .await
     });
-    gate.arrived().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.arrived())
+        .await
+        .expect("mutation never delivered DeltaReceived");
     p.unmount(&lang).await.unwrap();
     gate.release();
     let _ = update.await.unwrap();
