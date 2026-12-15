@@ -1578,11 +1578,12 @@ fn signed_link_of(
     Ok(Some((link, status)))
 }
 
-/// RocksDB `max_open_files` for every persistent store.
+/// Floor of [`table_cache_files`]: the old default `max_open_files`.
 ///
-/// Oxigraph's default derives it from the process fd limit (limit minus 48),
-/// so each of an executor's stores (one per perspective) may claim nearly the
-/// whole limit, and raising the limit at startup raises every store's share.
+/// Oxigraph's default derives `max_open_files` from the process fd limit
+/// (limit minus 48), so each of an executor's stores (one per perspective)
+/// may claim nearly the whole limit, and raising the limit at startup raises
+/// every store's share. This floor keeps a small store off that default.
 ///
 /// RocksDB gives `max_open_files - 10` to its table cache (open SSTs), split
 /// into 64 shards (`table_cache_numshardbits = 6`, which oxigraph does not
@@ -1591,15 +1592,65 @@ fn signed_link_of(
 /// and rereads its index: lookups ran up to 8× slower well below 64 SSTs.
 pub const SPARQL_STORE_MAX_OPEN_FILES: u32 = 266;
 
-/// Most descriptors one persistent store holds: the 256 SSTs of a full table
-/// cache plus its fixed files (LOCK, LOG, MANIFEST, the WAL, and one directory
-/// handle per column family: 17 on a fresh store), with room for an SST being
-/// written by a flush or compaction. RocksDB compacts L0 long before a store
-/// fills its cache, so a typical store holds about 70.
+/// Ceiling of [`table_cache_files`]: the tested `max_open_files`.
 ///
-/// N perspectives may need N × this, so the executor's soft `RLIMIT_NOFILE`
-/// must sit well above the 1024 default: `fd_limit::raise_fd_limit_at_startup`
-/// (#1462) raises it.
+/// 4106 gives 4096 table-cache entries, 64 per shard.
+pub const SPARQL_STORE_TABLE_CACHE_CEILING: u32 = 4106;
+
+/// `max_open_files` for a store that already holds `sst_count` SST files.
+///
+/// `clamp(sst_count * 3/2 + 10, 266, 4106)`. [`SparqlStore::new`] counts the
+/// `*.sst` files in the store directory and passes this value. The cap limits
+/// how many SST files RocksDB may keep open. It does not reserve them: a store
+/// holds one descriptor per SST it keeps open, plus its fixed files. The
+/// number is chosen at open and stays for that open.
+pub fn table_cache_files(sst_count: u64) -> u32 {
+    let scaled = sst_count
+        .saturating_mul(3)
+        .saturating_div(2)
+        .saturating_add(10);
+    let scaled = u32::try_from(scaled).unwrap_or(SPARQL_STORE_TABLE_CACHE_CEILING);
+    scaled.clamp(
+        SPARQL_STORE_MAX_OPEN_FILES,
+        SPARQL_STORE_TABLE_CACHE_CEILING,
+    )
+}
+
+/// SST files directly in `store_dir` (names ending in `.sst`). A missing
+/// directory counts as none.
+#[cfg(not(target_arch = "wasm32"))]
+fn sst_file_count(store_dir: &std::path::Path) -> std::io::Result<u64> {
+    let mut count = 0u64;
+    let entries = match std::fs::read_dir(store_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        if std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext == "sst")
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// Descriptors a store at [`SPARQL_STORE_MAX_OPEN_FILES`] can hold: the 256
+/// SSTs of a full table cache at that floor, plus its fixed files (LOCK, LOG,
+/// MANIFEST, the WAL, and one directory handle per column family: 17 on a
+/// fresh store), with room for an SST a flush or compaction is writing.
+///
+/// The cap is not a reservation. A store holds one descriptor per SST it
+/// keeps open, plus those fixed files. A typical store has about 70 SSTs.
+/// A store opened at [`SPARQL_STORE_TABLE_CACHE_CEILING`] can hold one
+/// descriptor per SST up to 4096, plus the fixed files. N stores cost the
+/// sum of what each holds, not N times the cap.
+///
+/// The executor's soft `RLIMIT_NOFILE` must sit well above the 1024 default:
+/// `fd_limit::raise_fd_limit_at_startup` (#1462) raises it.
 pub const SPARQL_STORE_FD_BUDGET: usize = 274;
 
 /// The write generation a [`SparqlStore::link_counts`] result was counted at, and the result
@@ -2535,13 +2586,26 @@ impl SparqlStore {
                 } else {
                     std::fs::write(version, "1")?;
                 }
-                log::info!("Opening persistent SPARQL store at {:?}", store_path);
+                let sst_count = sst_file_count(&store_path).map_err(|e| {
+                    anyhow!(
+                        "Failed to read SPARQL store directory {:?}: {}",
+                        store_path,
+                        e
+                    )
+                })?;
+                let max_open_files = table_cache_files(sst_count);
+                log::info!(
+                    "Opening persistent SPARQL store at {:?} ({} SST files, max_open_files {})",
+                    store_path,
+                    sst_count,
+                    max_open_files
+                );
                 // A just-finished task may still be dropping its last store clone.
                 let mut delay = 1;
                 loop {
                     match Store::open_with_options(
                         &store_path,
-                        StoreOptions::default().with_max_open_files(SPARQL_STORE_MAX_OPEN_FILES),
+                        StoreOptions::default().with_max_open_files(max_open_files),
                     ) {
                         Ok(store) => break store,
                         Err(e)
@@ -10307,6 +10371,31 @@ mod tests {
             stats.imported as f64 / elapsed.as_secs_f64()
         );
         assert_eq!(stats.imported, n);
+    }
+}
+
+#[cfg(test)]
+mod table_cache_files_tests {
+    use super::{table_cache_files, SPARQL_STORE_MAX_OPEN_FILES, SPARQL_STORE_TABLE_CACHE_CEILING};
+
+    #[test]
+    fn table_cache_files_clamps_one_and_a_half_times_the_sst_count() {
+        assert_eq!(SPARQL_STORE_MAX_OPEN_FILES, 266);
+        assert_eq!(SPARQL_STORE_TABLE_CACHE_CEILING, 4106);
+        // 0 and 100: 10 and 160, both under the floor.
+        assert_eq!(table_cache_files(0), 266);
+        assert_eq!(table_cache_files(100), 266);
+        // 170 * 3/2 + 10 = 265, still the floor. 172 * 3/2 + 10 = 268.
+        assert_eq!(table_cache_files(170), 266);
+        assert_eq!(table_cache_files(172), 268);
+        // 200 * 3/2 + 10 = 310. 201 * 3/2 + 10 = 311 (integer division).
+        assert_eq!(table_cache_files(200), 310);
+        assert_eq!(table_cache_files(201), 311);
+        // 2730 * 3/2 + 10 = 4105. 2731 * 3/2 + 10 = 4106. 3000 is past the ceiling.
+        assert_eq!(table_cache_files(2730), 4105);
+        assert_eq!(table_cache_files(2731), 4106);
+        assert_eq!(table_cache_files(3000), 4106);
+        assert_eq!(table_cache_files(u64::MAX), 4106);
     }
 }
 

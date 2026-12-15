@@ -109,18 +109,52 @@ fn store_opens_rocksdb_with_the_capped_max_open_files() {
     let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
     assert_eq!(
         persisted_max_open_files(dir.path()),
-        i64::from(SPARQL_STORE_MAX_OPEN_FILES),
-        "oxigraph's default derives max_open_files from the process fd limit, \
-         so every store may claim nearly all of it"
+        i64::from(table_cache_files(0)),
+        "an empty store opens at the floor; oxigraph's default derives \
+         max_open_files from the process fd limit, so every store may claim \
+         nearly all of it"
     );
+    drop(store);
+}
+
+/// `clamp(sst * 3/2 + 10, 266, 4106)`, written out so this check does not
+/// call [`table_cache_files`] for the expected value.
+fn formula_max_open_files(sst_count: u64) -> i64 {
+    let scaled = sst_count.saturating_mul(3) / 2 + 10;
+    i64::from(u32::try_from(scaled).unwrap_or(4106).clamp(266, 4106))
+}
+
+/// A store whose directory already holds N SST files persists the cap
+/// derived from that count, not the floor.
+#[test]
+fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("sparql_store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+    // Names RocksDB does not parse as its own table files (`000123.sst`).
+    // The counter still sees the `.sst` suffix. 200 * 3/2 + 10 = 310.
+    const N: u64 = 200;
+    for i in 0..N {
+        std::fs::write(store_dir.join(format!("extra-{i}.sst")), b"").unwrap();
+    }
+    let expected = formula_max_open_files(N);
+    assert_eq!(expected, 310, "200 SST files derive 310");
+    let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+    assert_eq!(
+        persisted_max_open_files(dir.path()),
+        expected,
+        "max_open_files in OPTIONS is the cap derived from the SST files present at open"
+    );
+    assert_eq!(i64::from(table_cache_files(N)), expected);
     drop(store);
 }
 
 /// A typical store (fixed files plus the SSTs its table cache keeps open) stays
 /// within the per-store budget. This measures a store; it does not pin the cap:
 /// RocksDB compacts L0 before the SST count grows, so this workload stays under
-/// the budget with or without `SPARQL_STORE_MAX_OPEN_FILES`. The OPTIONS-file
-/// test above pins the cap.
+/// the budget with or without the floor cap. The store opens empty, so the cap
+/// is the floor. The OPTIONS-file tests above pin the cap.
 #[test]
 fn store_descriptors_stay_within_the_per_store_budget() {
     let dir = tempfile::tempdir().unwrap();
