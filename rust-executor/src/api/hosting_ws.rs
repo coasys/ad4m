@@ -164,7 +164,9 @@ where
         .ok_or_else(|| {
             WsRpcError::bad_request("Set your HoloFuel wallet address before requesting a payment.")
         })?;
-    let note = format!("AD4M hosting top-up: {amount} HF for {email}");
+    // The note goes to the counterparty and the network: it names the DID (public on the
+    // network anyway), never the user's email.
+    let note = format!("AD4M hosting top-up: {amount} HF for {did}");
     let hash = create_proposal(amount.to_string(), wallet, note).await?;
     // Current settlement resolves the account by DID, not by the email used in the
     // original GraphQL implementation. Never report success for an untracked proposal.
@@ -353,7 +355,8 @@ mod tests {
             |amount, wallet, note| async move {
                 assert_eq!(amount, "12.5");
                 assert_eq!(wallet, "payer-wallet");
-                assert!(note.contains("hosting-payment@test"));
+                assert!(note.contains("did:key:hosting-payment-test"));
+                assert!(!note.contains("hosting-payment@test"));
                 Ok("hosting-test-proposal".to_string())
             },
         )
