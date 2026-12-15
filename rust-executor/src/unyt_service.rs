@@ -356,7 +356,10 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
     // (DB has version marker) — if so, the app may be in a disabled/broken state.
     // Try to enable it rather than reinstalling, to preserve the source chain
     // (which holds transaction history and balances).
-    let previously_installed = non_empty_setting("unyt_dna_version").is_some();
+    let previously_installed = crate::db_backend::db_backend()
+        .get_setting("unyt_dna_version")
+        .unwrap_or(None)
+        .is_some();
 
     if previously_installed {
         info!("Unyt DNA was previously installed but not found by conductor — attempting to enable existing app");
@@ -619,7 +622,9 @@ pub async fn apply_joining_network_config(expected_dna: &str) -> Result<(), AnyE
 
 /// Get installed vs bundled version info.
 pub fn version_info() -> (Option<String>, String) {
-    let installed = non_empty_setting("unyt_dna_version");
+    let installed = crate::db_backend::db_backend()
+        .get_setting("unyt_dna_version")
+        .unwrap_or(None);
     (installed, ALLIANCE_DNA_VERSION.to_string())
 }
 
@@ -649,7 +654,6 @@ pub fn get_membrane_proof() -> Option<String> {
     crate::db_backend::db_backend()
         .get_setting("unyt_membrane_proof")
         .unwrap_or(None)
-        .filter(|proof| !proof.is_empty())
 }
 
 /// Pre-generate a Holochain agent key for the Unyt DNA and store it.
@@ -685,14 +689,13 @@ const RESET_SETTINGS: &[&str] = &[
     "unyt_dna_version",
 ];
 
+/// Delete the Unyt settings and store the new agent key as one write, so a failure
+/// after `remove_app` cannot leave half-cleared state.
 fn reset_settings_with(
-    set: impl Fn(&str, &str) -> Result<(), AnyError>,
+    replace: impl FnOnce(&[&str], &[(&str, &str)]) -> Result<(), AnyError>,
     key: &str,
 ) -> Result<(), AnyError> {
-    for setting in RESET_SETTINGS {
-        set(setting, "")?;
-    }
-    set("unyt_agent_key", key)
+    replace(RESET_SETTINGS, &[("unyt_agent_key", key)])
 }
 
 /// Remove only the alliance app before renewing its independent lair signing key.
@@ -700,6 +703,16 @@ fn reset_settings_with(
 /// startup cannot reinstall the old wallet or backfill its old key over the new key.
 /// The service owns the operation so disconnecting the CLI cannot interrupt it.
 pub async fn reset() -> Result<String, AnyError> {
+    reset_with(|remove, write| {
+        crate::db_backend::db_backend().replace_settings(remove, write)
+    })
+    .await
+}
+
+/// The body of [`reset`] with the settings write injected (tests).
+async fn reset_with(
+    write_settings: impl FnOnce(&[&str], &[(&str, &str)]) -> Result<(), AnyError> + Send,
+) -> Result<String, AnyError> {
     service_owned(async {
         let _join = crate::unyt_join::JOIN_LOCK.lock().await;
         let mut installed = INSTALL_ONCE.lock().await;
@@ -712,10 +725,7 @@ pub async fn reset() -> Result<String, AnyError> {
         }
         *installed = false;
         *ALLIANCE_DNA_HASH.write().await = None;
-        reset_settings_with(
-            |name, value| crate::db_backend::db_backend().set_setting(name, value),
-            &key,
-        )?;
+        reset_settings_with(write_settings, &key)?;
         clear_install_error();
         Ok(key)
     })
@@ -781,8 +791,14 @@ mod agent_key_init_tests {
             settings.lock().unwrap().insert(name.into(), "old".into());
         }
         reset_settings_with(
-            |name, value| {
-                settings.lock().unwrap().insert(name.into(), value.into());
+            |remove, write| {
+                let mut settings = settings.lock().unwrap();
+                for name in remove {
+                    settings.remove(*name);
+                }
+                for (name, value) in write {
+                    settings.insert((*name).into(), (*value).into());
+                }
                 Ok(())
             },
             "fresh independent lair key",
@@ -793,7 +809,7 @@ mod agent_key_init_tests {
             assert_eq!(settings[name], "old");
         }
         for name in RESET_SETTINGS {
-            assert_eq!(settings[*name], "");
+            assert!(!settings.contains_key(*name), "{name} must be deleted");
         }
         assert_eq!(settings["unyt_agent_key"], "fresh independent lair key");
         // Reset removes the wallet immediately: the next join is a fresh install,
@@ -971,7 +987,9 @@ roles:
 /// `None` while no cell is installed or its hash was never captured.
 #[cfg(test)]
 fn installed_network_dna_hash() -> Option<String> {
-    non_empty_setting("unyt_dna_hash")
+    crate::db_backend::db_backend()
+        .get_setting("unyt_dna_hash")
+        .unwrap_or(None)
 }
 
 /// The DNA hash of the alliance cell the conductor runs now, read from the conductor
@@ -1167,14 +1185,6 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
 /// One value: "<binding>\n<material>".
 const AUTH_MATERIAL_KEY: &str = "unyt_auth_bound";
 
-/// A settings value, with an empty string read as absent (there is no delete).
-fn non_empty_setting(key: &str) -> Option<String> {
-    crate::db_backend::db_backend()
-        .get_setting(key)
-        .unwrap_or(None)
-        .filter(|v| !v.is_empty())
-}
-
 /// What a piece of auth material was made for: the space (DNA hash) and the hc-auth
 /// server that issued the challenge.
 fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
@@ -1189,7 +1199,10 @@ pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
 
 pub fn bound_auth_material_for(dna_hash: &str, auth_server_url: &str) -> Option<String> {
     let expected = auth_binding(dna_hash, auth_server_url);
-    let stored = non_empty_setting(AUTH_MATERIAL_KEY)?;
+    let stored = crate::db_backend::db_backend()
+        .get_setting(AUTH_MATERIAL_KEY)
+        .ok()
+        .flatten()?;
     let (binding, material) = stored.split_once('\n')?;
     (binding == expected && !material.is_empty()).then(|| material.to_string())
 }
@@ -1250,7 +1263,7 @@ fn store_bound_auth_material(
 /// Drops the stored auth material, so the next setup asks the current auth server.
 fn forget_bootstrap_auth() {
     for key in [AUTH_MATERIAL_KEY, AUTH_APPLIED_KEY] {
-        if let Err(e) = crate::db_backend::db_backend().set_setting(key, "") {
+        if let Err(e) = crate::db_backend::db_backend().delete_setting(key) {
             warn!("Failed to clear {}: {}", key, e);
         }
     }
@@ -1342,7 +1355,12 @@ async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) -> Result
         }
     };
     let applied = applied_auth_binding(&dna_hash, &config, &material);
-    if non_empty_setting(AUTH_APPLIED_KEY).as_deref() == Some(applied.as_str()) {
+    if crate::db_backend::db_backend()
+        .get_setting(AUTH_APPLIED_KEY)
+        .unwrap_or(None)
+        .as_deref()
+        == Some(applied.as_str())
+    {
         return Ok(());
     }
     // A saved credential alone does not mean the running conductor loaded it.
@@ -2917,7 +2935,11 @@ mod tests {
                     .set_setting("unyt_dna_hash", h)
                     .unwrap();
             }
-            non_empty_setting("unyt_dna_hash").ok_or_else(|| anyhow!("no installed cell"))
+            crate::db_backend::db_backend()
+                .get_setting("unyt_dna_hash")
+                .ok()
+                .flatten()
+                .ok_or_else(|| anyhow!("no installed cell"))
         }
         async fn restart_conductor(&self) -> Result<(), AnyError> {
             *self.restarts.lock().unwrap() += 1;
@@ -2934,7 +2956,7 @@ mod tests {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
         let db = crate::db_backend::db_backend();
-        db.set_setting(crate::unyt_join::PROVISION_SETTING, "")
+        db.delete_setting(crate::unyt_join::PROVISION_SETTING)
             .unwrap();
         forget_bootstrap_auth();
     }
@@ -3024,7 +3046,7 @@ mod tests {
         auth_test_db();
         forget_bootstrap_auth();
         crate::db_backend::db_backend()
-            .set_setting("unyt_dna_hash", "")
+            .delete_setting("unyt_dna_hash")
             .unwrap();
         let fake = FakeAuth {
             captured_hash: Some("uhC0kFRESH".into()),
@@ -3095,7 +3117,12 @@ mod tests {
             .to_string()
             .contains("restart refused"));
         assert!(bound_auth_material("actual-B").is_some());
-        assert!(non_empty_setting(AUTH_APPLIED_KEY).is_none());
+        assert_eq!(
+            crate::db_backend::db_backend()
+                .get_setting(AUTH_APPLIED_KEY)
+                .unwrap(),
+            None
+        );
         fake.restart_fails
             .store(false, std::sync::atomic::Ordering::SeqCst);
         setup_bootstrap_auth_with(&fake).await.unwrap();
@@ -3612,7 +3639,7 @@ mod tests {
                     Some(expected_key.as_str())
                 );
                 for name in RESET_SETTINGS {
-                    assert_eq!(db.get_setting(name).unwrap().as_deref(), Some(""));
+                    assert_eq!(db.get_setting(name).unwrap(), None, "{name} deleted");
                 }
             }
         }

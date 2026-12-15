@@ -829,13 +829,7 @@ async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 /// Network seed, DNA hash, peers and own ledger of the Unyt alliance cell.
 async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let settings = crate::db_backend::db_backend();
-    let setting = |k: &str| {
-        settings
-            .get_setting(k)
-            .ok()
-            .flatten()
-            .filter(|v| !v.is_empty())
-    };
+    let setting = |k: &str| settings.get_setting(k).ok().flatten();
     let provision = crate::unyt_join::stored_provision();
     let config = crate::unyt_service::joining_config();
     let cell = crate::unyt_service::live_alliance_cell().await;
