@@ -187,7 +187,6 @@ impl ServerHandler for Ad4mMcpHandler {
                 website_url: Some("https://ad4m.dev".to_string()),
             },
             instructions: Some(SERVER_INSTRUCTIONS.to_string()),
-            ..Default::default()
         }
     }
 

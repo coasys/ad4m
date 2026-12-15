@@ -806,7 +806,7 @@ pub async fn login(
         let speaks = match multikey_of(&agent_did) {
             Some(agent_key) => service
                 .resolver
-                .cached_session_key(&statement.scid, &agent_key)
+                .cached_session_key(&statement.scid, agent_key)
                 .await
                 .is_ok_and(|k| k.admits()),
             None => false,
@@ -4841,7 +4841,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_outage_grace_that_ends_during_a_stalled_read_ends_the_grant() {
         use tokio::sync::Notify;
-        let mut world = world(237).await;
+        let world = world(237).await;
         world.operate();
         let result = world.login_as(&world.phone).await.unwrap();
         let session = open(&result.token).unwrap();
@@ -5725,7 +5725,7 @@ mod tests {
         // The admission read is recent but not now: the store answered 250 seconds ago.
         let earlier = now() - 250;
         world.service.cache.note_read(&world.log.scid(), earlier);
-        assert!(LOGIN_MAX_AGE > 250);
+        assert!(now() - earlier < LOGIN_MAX_AGE);
         // The post-mint read fails: the store is down from here on.
         world.store.store_down.store(true, Ordering::SeqCst);
         let result = world.login_as(&world.phone).await.unwrap();

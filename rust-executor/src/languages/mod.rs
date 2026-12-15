@@ -1274,7 +1274,7 @@ impl LanguageController {
     /// Apply template data to source language lines.
     /// Port of JS applyTemplateData method.
     pub(crate) fn apply_template_data(
-        source_lines: &mut Vec<String>,
+        source_lines: &mut [String],
         template_data: &serde_json::Map<String, JsonValue>,
     ) {
         let ad4m_template_pattern = "//!@ad4m-template-variable";

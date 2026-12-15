@@ -55,7 +55,7 @@ pub struct ShaclProperty {
     /// Sole selector of storage mode (`ad4m://resolveLanguage`):
     ///   - `None`             → deterministic typed literal (fast path).
     ///   - `Some("literal")`  → signed envelope on the built-in literal
-    ///                          language.
+    ///     language.
     ///   - `Some(<addr>)`     → expression on that custom language.
     pub resolve_language: Option<String>,
     /// Natural-language hint describing this property (or relation's) meaning.

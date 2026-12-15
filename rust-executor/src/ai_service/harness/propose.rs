@@ -339,7 +339,7 @@ impl<P: ToolProvider + ?Sized> ProposeWritesProvider<P> {
         let missing: Vec<&String> = class
             .required
             .iter()
-            .filter(|k| !values.contains_key(*k) || values.get(*k).map_or(true, Value::is_null))
+            .filter(|k| !values.contains_key(*k) || values.get(*k).is_none_or(Value::is_null))
             .collect();
         if !missing.is_empty() {
             return Err(anyhow!(
@@ -574,6 +574,7 @@ fn strip_class_suffix(name: &str, suffix: &str) -> Option<String> {
 ///   formed scheme is accepted (so `flux://…`, `we://…`, and any
 ///   perspective-defined namespace pass), but a `_` in the scheme
 ///   position marks the paste class and rejects it
+///
 /// Resolve an LLM-supplied `predicate` string against a class's declared
 /// relations. Accepts exact URI matches and local-name matches (the tail
 /// after the last `/` or `:` — so `basedOn`, `soa:basedOn`, `ns://basedOn`
@@ -591,12 +592,7 @@ fn resolve_relation_predicate(relations: &[RelationInfo], raw: &str) -> Option<S
             return Some(r.predicate.clone());
         }
     }
-    let local_of = |s: &str| -> String {
-        s.rsplit(|c: char| c == '/' || c == ':')
-            .next()
-            .unwrap_or(s)
-            .to_string()
-    };
+    let local_of = |s: &str| -> String { s.rsplit(['/', ':']).next().unwrap_or(s).to_string() };
     let raw_local = local_of(trimmed).to_ascii_lowercase();
     if raw_local.is_empty() {
         return None;
@@ -621,7 +617,7 @@ fn placeholder_uri(uri: &str) -> Option<&'static str> {
         return Some("template-placeholder (angle brackets)");
     }
     let tail = trimmed
-        .rsplit(|c: char| c == '/' || c == ':')
+        .rsplit(['/', ':'])
         .next()
         .unwrap_or(trimmed)
         .to_ascii_lowercase();

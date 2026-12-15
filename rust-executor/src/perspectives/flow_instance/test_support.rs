@@ -148,7 +148,7 @@ use std::sync::{LazyLock, Mutex};
 pub fn persona(name: &str) -> &'static TestSigner {
     static SIGNERS: LazyLock<Mutex<HashMap<String, &'static TestSigner>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    *SIGNERS
+    SIGNERS
         .lock()
         .expect("persona registry")
         .entry(name.to_string())
