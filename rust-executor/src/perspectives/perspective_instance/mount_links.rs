@@ -52,7 +52,9 @@ impl PerspectiveInstance {
     pub(super) fn mount_written(&self, lang: &str) -> Result<MountWritten, AnyError> {
         #[cfg(test)]
         LEDGER_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(MountWritten(self.sparql_store.mount_written(lang)?))
+        Ok(MountWritten(
+            self.mirror_view()?.sparql_store.mount_written(lang)?,
+        ))
     }
 
     /// [`Self::add_mount_links_by`] with the language as the author and now
@@ -106,7 +108,9 @@ impl PerspectiveInstance {
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.sparql_store.add_mount_links(&expressions, lang)?;
+            self.mirror_view()?
+                .sparql_store
+                .add_mount_links(&expressions, lang)?;
         }
         let decorated = DecoratedPerspectiveDiff::from_additions(
             expressions
@@ -160,7 +164,8 @@ impl PerspectiveInstance {
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.sparql_store
+            self.mirror_view()?
+                .sparql_store
                 .replace_mount_links(&removals, &expressions, lang)?
         };
         if !removed.is_empty() {

@@ -124,7 +124,7 @@ async fn a_call_result_after_an_unmount_brings_nothing_back() {
     let (mut p, ctx) = mounted(&lang).await;
 
     let gate = gates::arm(&lang, MountPoint::DeltaReceived);
-    let mut writer = p.clone();
+    let mut writer = p.with_unadmitted();
     let url = format!("{lang}://t1");
     let update = tokio::spawn(async move {
         mutate(

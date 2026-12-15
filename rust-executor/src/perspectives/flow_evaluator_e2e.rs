@@ -877,8 +877,13 @@ async fn flow_requires_rejects_unsigned_mounted_records() {
     f.perspective = f.perspective.viewed_as(Some(&crate::agent::did()));
     f.perspective.mount(&lang).await.unwrap();
     crate::perspectives::unregister_mount(&lang, &f.perspective.uuid);
+    f.perspective
+        .set_include_unverified_by_default(true)
+        .await
+        .unwrap();
     let ordinary: serde_json::Value = serde_json::from_str(
         &f.perspective
+            .admitting(None)
             .model_query("mounttest://MountThing", "{}")
             .await
             .unwrap(),

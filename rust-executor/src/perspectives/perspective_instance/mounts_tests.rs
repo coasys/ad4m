@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 
 use crate::perspectives::instances::mutate::mutate;
 
-pub(super) const UNVERIFIED: &str = r#"{"includeUnverified":false}"#;
+pub(super) const UNVERIFIED: &str = r#"{"includeUnverified":true}"#;
 
 /// A private perspective with `lang` mounted.
 pub(super) async fn mounted(lang: &str) -> (PerspectiveInstance, AgentContext) {
@@ -56,6 +56,7 @@ async fn eventually(
 /// `model_query("MountThing")`'s instances parsed to JSON.
 pub(super) async fn things(p: &PerspectiveInstance) -> Vec<Value> {
     let result = p
+        .admitting(Some(true))
         .model_query("MountThing", UNVERIFIED)
         .await
         .expect("model_query");
@@ -89,7 +90,8 @@ pub(super) async fn lang_links(
     lang: &str,
 ) -> Vec<DecoratedLinkExpression> {
     let prefix = format!("{lang}://");
-    p.get_links(&LinkQuery::default())
+    p.with_unadmitted()
+        .get_links(&LinkQuery::default())
         .await
         .unwrap()
         .into_iter()
@@ -686,6 +688,7 @@ async fn a_delta_reaches_every_perspective_that_mounts_the_language() {
 /// helper for one class).
 async fn query_instances(p: &PerspectiveInstance, class_name: &str) -> Vec<Value> {
     let result = p
+        .admitting(Some(true))
         .model_query(class_name, UNVERIFIED)
         .await
         .expect("model_query");

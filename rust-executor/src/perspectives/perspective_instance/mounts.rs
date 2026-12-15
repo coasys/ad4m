@@ -868,6 +868,7 @@ impl PerspectiveInstance {
             MIRROR_READS.fetch_add(1, Ordering::SeqCst);
         }
         let mut current_by_source = self
+            .mirror_view()?
             .sparql_store
             .query_links_by_sources(&EvalStop::none(), &sources)?;
         for (record, digest) in changed {
@@ -928,6 +929,7 @@ impl PerspectiveInstance {
                 #[cfg(test)]
                 MIRROR_READS.fetch_add(1, Ordering::SeqCst);
                 let marked: Vec<LinkExpression> = self
+                    .mirror_view()?
                     .get_links(&LinkQuery {
                         source: Some(format!("{prefix}{address}")),
                         ..Default::default()
@@ -973,6 +975,15 @@ impl PerspectiveInstance {
     /// owners refuses mounts, syncs and deltas: another owner would read the mirror of this
     /// one's snapshot.
     pub(crate) async fn mount_owner(&self) -> Result<AgentContext, AnyError> {
+        self.single_mount_owner()
+    }
+
+    pub(super) fn mirror_view(&self) -> Result<Self, AnyError> {
+        let did = crate::agent::did_for_context(&self.single_mount_owner()?)?;
+        Ok(self.viewed_as(Some(&did)).with_unadmitted())
+    }
+
+    fn single_mount_owner(&self) -> Result<AgentContext, AnyError> {
         let owners = self.persisted.load().get_owners();
         let mut agents: Vec<AgentContext> = Vec::new();
         for owner in owners {
@@ -1003,7 +1014,11 @@ impl PerspectiveInstance {
     /// checking the slots and ledger. Cleanup can leave marks after a slot goes inactive.
     pub(crate) async fn has_local_mount_presence(&self) -> Result<bool, AnyError> {
         Ok(self.mount_lifecycles.has_live_slots().await
-            || !self.sparql_store.mounted_languages()?.is_empty())
+            || !self
+                .mirror_view()?
+                .sparql_store
+                .mounted_languages()?
+                .is_empty())
     }
 
     /// Whether `agent` is this perspective's single owner ([`Self::mount_owner`]).
@@ -1107,6 +1122,7 @@ impl PerspectiveInstance {
             #[cfg(test)]
             MIRROR_READS.fetch_add(1, Ordering::SeqCst);
             let mut current = self
+                .mirror_view()?
                 .get_links(&LinkQuery {
                     source: Some(record.source.clone()),
                     ..Default::default()
@@ -1127,6 +1143,7 @@ impl PerspectiveInstance {
             #[cfg(test)]
             MIRROR_READS.fetch_add(1, Ordering::SeqCst);
             let doomed: Vec<LinkExpression> = self
+                .mirror_view()?
                 .get_links(&LinkQuery {
                     source: Some(format!("{lang_address}://{address}")),
                     ..Default::default()
@@ -1180,7 +1197,10 @@ impl PerspectiveInstance {
             .into_iter()
             .map(|(lang, _)| lang)
             .collect();
-        match self.sparql_store.mounted_languages() {
+        match self
+            .mirror_view()
+            .and_then(|v| v.sparql_store.mounted_languages())
+        {
             Ok(langs) => owning.extend(langs),
             Err(e) => log::warn!(
                 "perspective {}: reading the mount ledger failed: {e}",
@@ -1613,6 +1633,7 @@ impl PerspectiveInstance {
         MIRROR_READS.fetch_add(1, Ordering::SeqCst);
         let prefix = format!("{lang_address}://");
         Ok(self
+            .mirror_view()?
             .sparql_store
             .mount_marked_links(lang_address)?
             .into_iter()
