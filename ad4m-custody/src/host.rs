@@ -14,24 +14,25 @@ use std::path::{Path, PathBuf};
 /// (`ad4m_custody::host::Network`).
 pub use ad4m_ldk::network::Network;
 
-/// What a name in the secret store starts with: nothing for production, which keeps the names
-/// its apps already use.
+/// What a name in the secret store starts with: nothing for staging, which keeps the names that
+/// every build made before the networks split already uses (those builds are staging builds).
 pub fn secret_namespace(network: Network) -> &'static str {
     match network {
-        Network::Production => "",
-        Network::Staging => "staging:",
+        Network::Production => "production:",
+        Network::Staging => "",
     }
 }
 
-/// `<data dir>/coasys/custody` (production) or `<data dir>/coasys-staging/custody` (staging),
-/// shared by every account and every desktop app of that network on this computer:
-/// `$XDG_DATA_HOME` (or `~/.local/share`) on Linux, `~/Library/Application Support` on macOS.
+/// `<data dir>/coasys/custody` (staging, the folder every build made before the networks split
+/// already uses) or `<data dir>/coasys-production/custody` (production), shared by every account
+/// and every desktop app of that network on this computer: `$XDG_DATA_HOME` (or
+/// `~/.local/share`) on Linux, `~/Library/Application Support` on macOS.
 pub fn custody_dir(home: &Path, network: Network) -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| home.join(".local/share"))
         .join(match network {
-            Network::Production => "coasys",
-            Network::Staging => "coasys-staging",
+            Network::Production => "coasys-production",
+            Network::Staging => "coasys",
         })
         .join("custody")
 }
@@ -45,14 +46,15 @@ mod tests {
         let home = Path::new("/home/someone");
         let production = custody_dir(home, Network::Production);
         let staging = custody_dir(home, Network::Staging);
-        assert!(production.ends_with("coasys/custody"));
-        assert!(staging.ends_with("coasys-staging/custody"));
+        // Staging keeps the folder of the builds made before the split: their keys stay found.
+        assert!(staging.ends_with("coasys/custody"));
+        assert!(production.ends_with("coasys-production/custody"));
         assert_ne!(production, staging);
     }
 
     #[test]
-    fn staging_names_in_the_secret_store_are_prefixed() {
-        assert_eq!(secret_namespace(Network::Production), "");
-        assert_eq!(secret_namespace(Network::Staging), "staging:");
+    fn production_names_in_the_secret_store_are_prefixed() {
+        assert_eq!(secret_namespace(Network::Staging), "");
+        assert_eq!(secret_namespace(Network::Production), "production:");
     }
 }

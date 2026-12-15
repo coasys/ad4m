@@ -2345,16 +2345,24 @@ mod tests {
         let (production, staging) = (on(Network::Production), on(Network::Staging));
         let name = item_name("QmScid");
 
+        // A build made before the networks split kept its key under the bare name: it was a
+        // staging build, so staging finds the key and production does not.
+        platform.put(&name, b"key from before the split").unwrap();
+        assert_eq!(
+            staging.get(&name).unwrap().unwrap(),
+            b"key from before the split"
+        );
+        assert!(!production.contains(&name).unwrap());
+        assert_eq!(production.get(&name).unwrap(), None);
+
         production.put(&name, b"production key").unwrap();
-        assert!(!staging.contains(&name).unwrap());
-        assert_eq!(staging.get(&name).unwrap(), None);
-        staging.put(&name, b"staging key").unwrap();
-        assert_eq!(production.get(&name).unwrap().unwrap(), b"production key");
-        assert_eq!(staging.get(&name).unwrap().unwrap(), b"staging key");
+        assert_eq!(
+            staging.get(&name).unwrap().unwrap(),
+            b"key from before the split"
+        );
         staging.delete(&name).unwrap();
         assert_eq!(production.get(&name).unwrap().unwrap(), b"production key");
-        // Production keeps the names it always had.
-        assert!(platform.contains(&name).unwrap());
+        assert!(platform.contains(&format!("production:{name}")).unwrap());
     }
 
     #[test]
@@ -3172,7 +3180,7 @@ mod tests {
                 Some(Box::new(namespaced_reconnecting(
                     StoreKind::SecretService,
                     dir.path().to_path_buf(),
-                    secret_namespace(Network::Staging),
+                    secret_namespace(Network::Production),
                     Box::new(move || {
                         if up.load(std::sync::atomic::Ordering::SeqCst) {
                             Ok(Box::new(Session(items.clone())) as Box<dyn SecretStore>)
@@ -3190,7 +3198,7 @@ mod tests {
         store.rename(&staged, &kept).unwrap();
         assert!(keyring
             .items
-            .contains("staging:coasys.identity/QmScid")
+            .contains("production:coasys.identity/QmScid")
             .unwrap());
 
         keyring.set_up(false);

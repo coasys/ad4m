@@ -6,15 +6,17 @@ here: the Tauri app links this crate into its main process, and the Electron app
 the flows, reading the identity store from the executor — for both shells.
 
 `DesktopVault` keeps master keys over the macOS keychain, or sealed under a passphrase (Argon2id,
-XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-staging/custody` for a staging app)
+XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-production/custody` for a production app)
 (mode 0600) — on Linux where there is no Secret Service (`$XDG_DATA_HOME`), and on macOS where the
 build lacks the `keychain-access-groups` entitlement (`~/Library/Application Support`), which the
 data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev build is (the app
 writes and deletes a test item once at start: only a write shows the missing entitlement, a read
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
-account and every desktop app of the same network on the computer (a staging app has its own folder,
-and its names in the keychain and the Secret Service start with `staging:`, `host::secret_namespace`; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
+account and every desktop app of the same network on the computer (a production app has its own folder,
+and its names in the keychain and the Secret Service start with `production:`, `host::secret_namespace`;
+staging keeps the folder and the bare names of the builds made before the networks split, which
+were staging builds, so their keys stay found and a production build never sees them; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that
