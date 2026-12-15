@@ -6955,6 +6955,7 @@ impl PerspectiveInstance {
     }
 
     /// Re-run the subscriptions that `changed_predicates` (links of the shared store) touch.
+    #[cfg(test)]
     async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
         self.check_subscribed_queries_with(changed_predicates, HashMap::new())
             .await;
