@@ -1,10 +1,8 @@
 //! Deterministic flow-spawn candidate selection.
 //!
-//! Design authority: `planning/flow-interpretation-hints-design-2026-08-27.md` §8 (available
-//! actions — the spawn pass) and §10, which puts **"simple deterministic
-//! flow-spawn (on new instance matching any `inputTypes` URI)"** in v1 and
-//! defers **"LLM-driven flow *creation* via `creationHint`"** to v1.5+. So
-//! nothing here consults `creationHint` or an LLM: a candidate is decided
+//! Spawning is simple and deterministic: a flow starts on a new instance that
+//! matches any of its `inputTypes` URIs. LLM-driven flow creation via
+//! `creationHint` is not part of it. So nothing here consults `creationHint` or an LLM: a candidate is decided
 //! entirely from the item's registered subject classes and the live instances
 //! already on the graph.
 //!
