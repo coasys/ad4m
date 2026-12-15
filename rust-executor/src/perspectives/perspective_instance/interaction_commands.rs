@@ -603,10 +603,19 @@ impl PerspectiveInstance {
             return Ok(Vec::new());
         }
         let mut answers = Vec::with_capacity(interactions.len());
-        for run in interactions {
-            let answer = self.execute_language_interaction(run, context).await?;
+        for (i, run) in interactions.iter().enumerate() {
+            // A purpose can be unmounted while an earlier call runs: check
+            // again before each later call goes out (Lal, #1914 12-04).
+            if i > 0 {
+                self.authorise_language_interaction_sources(std::slice::from_ref(run))
+                    .await?;
+            }
             let (lang, _) = LanguageController::parse_expr_url(&run.source)
                 .map_err(|e| anyhow!("interaction command source {:?}: {e}", run.source))?;
+            // The mount the call's delta may land in: the one active
+            // before the call went out. An unmount meanwhile wins.
+            let generation = self.active_mount_generation(&lang).await;
+            let answer = self.execute_language_interaction(run, context).await?;
             if let Some(why) = &answer.malformed {
                 log::warn!(
                     "interaction {} on {}: the interaction succeeded but its result is not a \
@@ -615,32 +624,74 @@ impl PerspectiveInstance {
                     run.source
                 );
             }
-            self.apply_language_interaction_delta(&lang, &answer.delta, context)
+            // Ordered as of its return: the delta is at least as new as
+            // anything the language emitted before the call ended.
+            let seq = super::next_mount_seq();
+            self.apply_language_interaction_delta(&lang, &answer.delta, generation, seq, context)
                 .await;
             answers.push(answer);
         }
         Ok(answers)
     }
 
-    /// Refuse, before the first interaction, one whose language this
-    /// perspective has not given to the class it writes for.
+    /// Refuse, before the first call, a call whose language this
+    /// perspective has not given to the class it writes for: the call's
+    /// language must be held by a purpose in force here, and that purpose
+    /// must claim the class whose shape the write uses (resolved as the
+    /// write resolves it, so a bare name checks the IRI it reaches).
     ///
-    /// An interaction always runs under the identity of the agent doing the
-    /// write, never the instance's creator or the shape's author. But a shape
-    /// is a shared link any member may write: member A can give a class a
-    /// setter that invokes any interaction on any installed language, and
-    /// member B's ordinary write then runs A's chosen interaction under B's
-    /// identity (final review P1-1). The mount engine
-    /// (#1914) narrows this: the interaction's language must be held by a
-    /// purpose in force, and that purpose must claim the class. Without
-    /// the mount engine there are no purposes, so this build does not
-    /// check. Even with the check the hole is only narrowed, not closed:
-    /// a member who can write a shape can also write a mount entry for
-    /// the language. Closing it needs governance to check DNA links.
-    async fn authorise_language_interaction_sources(
+    /// A shape is a shared link any member may write, so a member can
+    /// give a class a setter that calls any interaction on any installed
+    /// language; another member's ordinary write would then make that
+    /// call under their own identity (final review P1-1). This check
+    /// narrows that to the languages and classes `perspective.mounts`
+    /// shows. It does not close it: a member who can write a shape can
+    /// also write a mount entry for the language, and activating an
+    /// installed language needs no prompt. Full closure needs governance
+    /// to check DNA links (mount entries and shapes) before they count.
+    pub(super) async fn authorise_language_interaction_sources(
         &self,
-        _interactions: &[LanguageInteractionRun],
+        calls: &[LanguageInteractionRun],
     ) -> Result<(), AnyError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let purposes = self.purposes_in_force().await?;
+        for run in calls {
+            let (lang, _) = LanguageController::parse_expr_url(&run.source)
+                .map_err(|e| anyhow!("interaction command source {:?}: {e}", run.source))?;
+            // One language may be held by more than one purpose (the
+            // mirror combines them): any purpose that holds it and claims
+            // the class allows the call.
+            let holders: Vec<_> = purposes
+                .values()
+                .filter(|p| p.language() == Some(lang.as_str()))
+                .collect();
+            if holders.is_empty() {
+                return Err(anyhow!(
+                    "interaction command of {} refused: language {lang} is held by no purpose \
+                     in force in this perspective (no purpose in force holds it)",
+                    run.classes.join(", ")
+                ));
+            }
+            for class in &run.classes {
+                let iri = self
+                    .get_shape(class)
+                    .map(|shape| shape.target_class.clone())
+                    .unwrap_or_else(|_| class.clone());
+                if !holders
+                    .iter()
+                    .any(|p| p.classes().iter().any(|claimed| *claimed == iri))
+                {
+                    let names: Vec<&str> = holders.iter().map(|p| p.purpose.as_str()).collect();
+                    return Err(anyhow!(
+                        "interaction command of {iri} refused: purpose {} holds language {lang} but \
+                         does not claim class {iri}",
+                        names.join(", ")
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -692,19 +743,44 @@ impl PerspectiveInstance {
         Ok(answer)
     }
 
-    /// Where the delta an `interact` returns becomes links. A stub until A4:
-    /// the interaction ran and the delta parsed, nothing is written.
+    /// Where the delta a `call` returns becomes links: the same per-record
+    /// expansion `sync_mount` runs, so a created record is queryable before
+    /// the call's RPC returns (A4). Only into the mount `generation` names
+    /// (active when the call went out): a language this perspective does
+    /// not mount, or no longer mounts, gets no links. A failure is logged,
+    /// not fatal — the next `sync_mount` converges the store with the
+    /// snapshot anyway.
     async fn apply_language_interaction_delta(
         &self,
         lang_address: &str,
         delta: &MountDelta,
-        _context: &AgentContext,
+        generation: Option<u64>,
+        seq: u64,
+        context: &AgentContext,
     ) {
-        log::debug!(
-            "interaction command on {lang_address}: delta of {} changed / {} removed not applied yet (A4)",
-            delta.changed.len(),
-            delta.removed.len()
-        );
+        let Some(generation) = generation else {
+            log::debug!(
+                "interaction command on {lang_address}: not mounted in perspective {}; its delta is not applied",
+                self.uuid
+            );
+            return;
+        };
+        // The mirror is its single owner's (`mount_owner`): another writer's result is not
+        // applied, the owner's next sync reads what the language holds for the owner.
+        if !self.is_owned_as(context).await {
+            log::warn!(
+                "interaction command on {lang_address}: the writer is not the single owner of perspective {}; its delta is not applied",
+                self.uuid
+            );
+            return;
+        }
+        if let Err(e) = self
+            .clone()
+            .apply_mount_delta(lang_address, delta, generation, seq)
+            .await
+        {
+            log::warn!("interaction command on {lang_address}: applying its delta failed: {e}");
+        }
     }
 
     /// `create_subject` for a class whose constructor is a language

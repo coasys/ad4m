@@ -1,6 +1,6 @@
 //! `crate::languages` on wasm32: no language runtime (Deno) in the web executor.
 //!
-//! Real: `capability`, `error`, `literal`, `report` (pure Rust, the native files by path).
+//! Real: `capability`, `error`, `literal`, `mount_types`, `report` (pure Rust, the native files by path).
 //! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
 //! executor — except `literal`, a URL codec the stub shares with native:
 //! `expression_create` signs and encodes, `get_expression` decodes and re-verifies
