@@ -102,34 +102,35 @@ async fn get_hosting_wallet_history(
 }
 
 async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    request_payment_with(params, ctx, |amount, wallet, note| async move {
-        crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
-            .await
-            .map_err(|e| {
-                let error = e.to_string();
-                let message = if error.contains("membrane proof") || error.contains("not installed") {
-                    "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.".to_string()
-                } else if error.contains("No Global Definition found") {
-                    "The host is still syncing the Unyt currency network. Please try again in a few minutes.".to_string()
-                } else {
-                    format!("Failed to create HoloFuel payment proposal: {error}")
-                };
-                WsRpcError::internal(message)
-            })
-    })
+    request_payment_with(
+        params,
+        ctx,
+        |amount, wallet, note| async move {
+            crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
+                .await
+                .map_err(|e| {
+                    WsRpcError::internal(crate::unyt_service::proposal_error_message(&e))
+                })
+        },
+        |did, amount, hash| {
+            crate::db_backend::db_backend().create_payment_request(did, amount, hash)
+        },
+    )
     .await
 }
 
-// Keep the external proposal call replaceable in tests; validation and durable tracking are
-// the same path as the real handler, not a second implementation of the payment flow.
-async fn request_payment_with<F, Fut>(
+// Keep the external calls replaceable in tests; validation and durable tracking are the
+// same path as the real handler, not a second implementation of the payment flow.
+async fn request_payment_with<F, Fut, T>(
     params: Value,
     ctx: Arc<RequestContext>,
     create_proposal: F,
+    track_request: T,
 ) -> Result<Value, WsRpcError>
 where
     F: FnOnce(String, String, String) -> Fut,
     Fut: std::future::Future<Output = Result<String, WsRpcError>>,
+    T: FnOnce(&str, &str, &str) -> crate::db::Ad4mDbResult<i64>,
 {
     let body: RequestPaymentRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -167,7 +168,7 @@ where
     let hash = create_proposal(amount.to_string(), wallet, note).await?;
     // Current settlement resolves the account by DID, not by the email used in the
     // original GraphQL implementation. Never report success for an untracked proposal.
-    db.create_payment_request(did, amount, &hash).map_err(|e| {
+    track_request(did, amount, &hash).map_err(|e| {
         WsRpcError::internal(format!(
             "Payment proposal created but failed to persist: {e}"
         ))
@@ -307,21 +308,34 @@ mod tests {
         panic!("validation must precede the zome call")
     }
 
+    fn track_must_not_run(_: &str, _: &str, _: &str) -> crate::db::Ad4mDbResult<i64> {
+        panic!("the tracking write follows a created proposal")
+    }
+
+    fn track_in_db(did: &str, amount: &str, hash: &str) -> crate::db::Ad4mDbResult<i64> {
+        crate::db_backend::db_backend().create_payment_request(did, amount, hash)
+    }
+
     #[tokio::test]
     async fn payment_validation_refuses_free_host_missing_identity_invalid_amount_and_wallet() {
         let ctx = payment_context();
         let db = crate::db_backend::db_backend();
         db.set_free_hosting_enabled(true).unwrap();
-        let err =
-            request_payment_with(json!({"amountHOT":"1"}), ctx.clone(), proposal_must_not_run)
-                .await
-                .unwrap_err();
+        let err = request_payment_with(
+            json!({"amountHOT":"1"}),
+            ctx.clone(),
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
         assert!(err.message.contains("free access"));
         db.set_free_hosting_enabled(false).unwrap();
         let err = request_payment_with(
             json!({"amountHOT":"1"}),
             Arc::new(RequestContext::operator_for_test()),
             proposal_must_not_run,
+            track_must_not_run,
         )
         .await
         .unwrap_err();
@@ -334,15 +348,21 @@ mod tests {
                 json!({"amountHOT":amount}),
                 ctx.clone(),
                 proposal_must_not_run,
+                track_must_not_run,
             )
             .await
             .unwrap_err();
             assert!(err.message.contains("positive decimal"), "{}", err.message);
         }
         db.set_user_hot_wallet("hosting-payment@test", " ").unwrap();
-        let err = request_payment_with(json!({"amountHOT":"1"}), ctx, proposal_must_not_run)
-            .await
-            .unwrap_err();
+        let err = request_payment_with(
+            json!({"amountHOT":"1"}),
+            ctx,
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
         assert!(err.message.contains("wallet address"));
     }
 
@@ -359,6 +379,7 @@ mod tests {
                 assert!(!note.contains("hosting-payment@test"));
                 Ok("hosting-test-proposal".to_string())
             },
+            track_in_db,
         )
         .await
         .unwrap();
@@ -399,10 +420,29 @@ mod tests {
             json!({"amountHOT":"1"}),
             payment_context(),
             |_, _, _| async { Err(WsRpcError::internal("Unyt unavailable")) },
+            track_must_not_run,
         )
         .await
         .unwrap_err();
         assert!(err.message.contains("Unyt unavailable"));
+    }
+
+    // A proposal that exists but whose tracking row never lands must not read as a
+    // success: the settle path would never credit it.
+    #[tokio::test]
+    async fn payment_tracking_failure_is_reported_as_a_persist_failure() {
+        let err = request_payment_with(
+            json!({"amountHOT":"1"}),
+            payment_context(),
+            |_, _, _| async { Ok("persist-test-proposal".to_string()) },
+            |_, _, _| Err(deno_core::anyhow::anyhow!("disk is full")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "Payment proposal created but failed to persist: disk is full"
+        );
     }
 
     #[tokio::test]

@@ -1624,6 +1624,20 @@ pub async fn create_proposal(
     }
 }
 
+/// What a failed `create_proposal` means for the paying user. A host that never joined
+/// the network and one still syncing it are the two states the caller can act on; the
+/// rest reports the raw error.
+pub fn proposal_error_message(e: &AnyError) -> String {
+    let error = e.to_string();
+    if error.contains("membrane proof") || error.contains("not installed") {
+        "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.".to_string()
+    } else if error.contains("No Global Definition found") {
+        "The host is still syncing the Unyt currency network. Please try again in a few minutes.".to_string()
+    } else {
+        format!("Failed to create HoloFuel payment proposal: {error}")
+    }
+}
+
 /// Get transaction status by action hash (accepts ActionHashB64 string like "uhCkk...").
 pub async fn get_status(action_hash_b64: &str) -> Result<JsonValue, AnyError> {
     // The zome expects ActionHash (raw bytes), so convert from base64 representation
@@ -5126,5 +5140,28 @@ mod tests {
         ] {
             assert!(!is_positive_decimal_amount(amount), "{amount}");
         }
+    }
+
+    /// `hosting.requestPayment` answers with the message a payer can act on: a host that
+    /// never joined, one still syncing, or the raw failure.
+    #[test]
+    fn a_proposal_failure_maps_to_the_message_the_payer_sees() {
+        for error in ["no membrane proof stored", "app unyt is not installed"] {
+            assert_eq!(
+                proposal_error_message(&deno_core::anyhow::anyhow!(error)),
+                "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.",
+                "{error}"
+            );
+        }
+        assert_eq!(
+            proposal_error_message(&deno_core::anyhow::anyhow!(
+                "No Global Definition found"
+            )),
+            "The host is still syncing the Unyt currency network. Please try again in a few minutes."
+        );
+        assert_eq!(
+            proposal_error_message(&deno_core::anyhow::anyhow!("zome timed out")),
+            "Failed to create HoloFuel payment proposal: zome timed out"
+        );
     }
 }
