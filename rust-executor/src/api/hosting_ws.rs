@@ -280,12 +280,38 @@ mod tests {
     use crate::db::Ad4mDb;
     use serde_json::json;
 
-    fn payment_context() -> Arc<RequestContext> {
+    // Serializes the tests that write global state: the free-hosting flag and the
+    // membrane proof in the shared database, and the global Holochain service.
+    static PAYMENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Free hosting off while it lives: the flag is global state, restored on drop.
+    struct PaidHosting {
+        was_free: bool,
+    }
+
+    impl PaidHosting {
+        fn on() -> Self {
+            let db = crate::db_backend::db_backend();
+            let was_free = db.get_free_hosting_enabled().unwrap();
+            db.set_free_hosting_enabled(false).unwrap();
+            Self { was_free }
+        }
+    }
+
+    impl Drop for PaidHosting {
+        fn drop(&mut self) {
+            let _ = crate::db_backend::db_backend().set_free_hosting_enabled(self.was_free);
+        }
+    }
+
+    /// A paying user's session plus the `PaidHosting` guard that keeps the flag's restore
+    /// bound to the test's scope.
+    fn payment_context() -> (Arc<RequestContext>, PaidHosting) {
         if Ad4mDb::global_instance().lock().unwrap().is_none() {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
         let db = crate::db_backend::db_backend();
-        db.set_free_hosting_enabled(false).unwrap();
+        let paid = PaidHosting::on();
         if db
             .get_username_by_did("did:key:hosting-payment-test")
             .unwrap()
@@ -300,10 +326,13 @@ mod tests {
         }
         db.set_user_hot_wallet("hosting-payment@test", " payer-wallet ")
             .unwrap();
-        Arc::new(RequestContext::user_for_test(
-            "did:key:hosting-payment-test",
-            vec![RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()],
-        ))
+        (
+            Arc::new(RequestContext::user_for_test(
+                "did:key:hosting-payment-test",
+                vec![RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()],
+            )),
+            paid,
+        )
     }
 
     async fn proposal_must_not_run(_: String, _: String, _: String) -> Result<String, WsRpcError> {
@@ -320,7 +349,8 @@ mod tests {
 
     #[tokio::test]
     async fn payment_validation_refuses_free_host_missing_identity_invalid_amount_and_wallet() {
-        let ctx = payment_context();
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
         let db = crate::db_backend::db_backend();
         db.set_free_hosting_enabled(true).unwrap();
         let err = request_payment_with(
@@ -370,7 +400,8 @@ mod tests {
 
     #[tokio::test]
     async fn payment_proposal_is_tracked_by_did_and_settles_exactly_once() {
-        let ctx = payment_context();
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
         let result = request_payment_with(
             json!({"amountHOT":" 12.5 "}),
             ctx,
@@ -418,9 +449,11 @@ mod tests {
 
     #[tokio::test]
     async fn payment_proposal_failure_is_not_reported_as_success() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
         let err = request_payment_with(
             json!({"amountHOT":"1"}),
-            payment_context(),
+            ctx,
             |_, _, _| async { Err(WsRpcError::internal("Unyt unavailable")) },
             track_must_not_run,
         )
@@ -433,9 +466,11 @@ mod tests {
     // success: the settle path would never credit it.
     #[tokio::test]
     async fn payment_tracking_failure_is_reported_as_a_persist_failure() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
         let err = request_payment_with(
             json!({"amountHOT":"1"}),
-            payment_context(),
+            ctx,
             |_, _, _| async { Ok("persist-test-proposal".to_string()) },
             |_, _, _| Err(deno_core::anyhow::anyhow!("disk is full")),
         )
@@ -468,18 +503,24 @@ mod tests {
         assert!(err.message.contains("runtime.hosting"), "{}", err.message);
     }
 
+    // With a membrane proof stored, the proposal reaches the conductor check and fails
+    // with exactly the not-running message — "has not joined" would mean the proof was lost.
     #[tokio::test]
     async fn payment_without_a_conductor_returns_a_clear_error() {
-        let ctx = payment_context();
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        crate::unyt_service::set_membrane_proof("cHJvb2Y=").unwrap();
+        // An earlier test may have left a conductor running: set it aside, put it back after.
         let running = crate::holochain_service::interface::take_holochain_service().await;
-        let err = request_payment(json!({"amountHOT":"1"}), ctx)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("Holochain is not running")
-                || err.message.contains("has not joined"),
-            "{}",
-            err.message
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            request_payment(json!({"amountHOT":"1"}), ctx),
+        )
+        .await
+        .expect("hosting.requestPayment must not wait for a conductor that does not run")
+        .unwrap_err();
+        assert_eq!(
+            err.message, "Failed to create HoloFuel payment proposal: Holochain is not running"
         );
         if let Some(service) = running {
             crate::holochain_service::interface::set_holochain_service(service).await;
@@ -490,6 +531,7 @@ mod tests {
     // with a membrane proof stored: the request does not wait for the conductor.
     #[tokio::test]
     async fn wallet_history_without_conductor_answers_503() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
         if Ad4mDb::global_instance().lock().unwrap().is_none() {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
