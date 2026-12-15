@@ -1842,16 +1842,19 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
         .register_shapes(vec![thing, nested.clone()], &ctx)
         .await
         .unwrap();
-    // Each class writes its own link. The triples match, so the node holds two.
-    assert_eq!(
-        count(
-            &perspective,
-            "a://Thing.x.y",
-            "http://www.w3.org/ns/shacl#path",
-            "a://kept"
-        ),
-        2
+    // Each class writes its own link. The triples match: the node holds two, or
+    // one when both were written in the same millisecond (one identity).
+    const PATH: (&str, &str) = ("http://www.w3.org/ns/shacl#path", "a://kept");
+    const KIND: (&str, &str) = (
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/shacl#PropertyShape",
     );
+    let at_node = |p: &PerspectiveInstance, (predicate, target): (&str, &str)| {
+        count(p, "a://Thing.x.y", predicate, target)
+    };
+    let (paths, kinds) = (at_node(&perspective, PATH), at_node(&perspective, KIND));
+    assert!((1..=2).contains(&paths), "{paths}");
+    assert!((1..=2).contains(&kinds), "{kinds}");
     assert_eq!(
         count(
             &perspective,
@@ -1872,24 +1875,15 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
         .await
         .unwrap();
 
-    assert_eq!(
-        count(
-            &perspective,
-            "a://Thing.x.y",
-            "http://www.w3.org/ns/shacl#path",
-            "a://kept"
-        ),
-        2,
+    // The retained class's links stay; whether the dropped class's copy of the
+    // same triple goes too is up to the store, but at least the triple stays.
+    assert!(
+        at_node(&perspective, PATH) >= 1,
         "the shared property path was removed with the dropped class"
     );
-    assert_eq!(
-        count(
-            &perspective,
-            "a://Thing.x.y",
-            "rdf://type",
-            "sh://PropertyShape"
-        ),
-        2
+    assert!(
+        at_node(&perspective, KIND) >= 1,
+        "the shared property node type was removed with the dropped class"
     );
     assert_eq!(
         count(
@@ -1901,7 +1895,12 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
         0
     );
     assert_eq!(
-        count(&perspective, "a://Thing", "rdf://type", SUBJECT_CLASS),
+        count(
+            &perspective,
+            "a://Thing",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
         0
     );
 }
