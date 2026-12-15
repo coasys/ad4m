@@ -712,10 +712,8 @@ async fn remove_alliance_app(hc: &HolochainServiceInterface) -> Result<(), AnyEr
 /// startup cannot reinstall the old wallet or backfill its old key over the new key.
 /// The service owns the operation so disconnecting the CLI cannot interrupt it.
 pub async fn reset() -> Result<String, AnyError> {
-    reset_with(|remove, write| {
-        crate::db_backend::db_backend().replace_settings(remove, write)
-    })
-    .await
+    reset_with(|remove, write| crate::db_backend::db_backend().replace_settings(remove, write))
+        .await
 }
 
 /// The body of [`reset`] with the settings write injected (tests).

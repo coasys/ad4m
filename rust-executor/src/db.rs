@@ -4292,11 +4292,7 @@ impl Ad4mDb {
 
     /// Delete `remove` and upsert `write` in one transaction: a failure part-way
     /// leaves no half-written settings.
-    pub fn replace_settings(
-        &self,
-        remove: &[&str],
-        write: &[(&str, &str)],
-    ) -> Ad4mDbResult<()> {
+    pub fn replace_settings(&self, remove: &[&str], write: &[(&str, &str)]) -> Ad4mDbResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         for key in remove {
             Self::delete_setting_on(&tx, key)?;

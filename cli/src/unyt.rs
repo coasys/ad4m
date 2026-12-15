@@ -1071,18 +1071,18 @@ async fn wallet_balance_notice(balance: impl Future<Output = Result<Value>>) -> 
     match balance.await {
         Ok(ledger) => format!("Wallet balance: {ledger}"),
         Err(e) => {
-            format!("Could not read the wallet balance ({e:#}); the reset deletes the wallet anyway.")
+            format!(
+                "Could not read the wallet balance ({e:#}); the reset deletes the wallet anyway."
+            )
         }
     }
 }
 
 fn confirm_reset(yes: bool) -> Result<()> {
     use std::io::IsTerminal;
-    confirm_reset_with(
-        yes,
-        std::io::stdin().is_terminal(),
-        |answer| Ok(std::io::stdin().read_line(answer).map(|_| ())?),
-    )
+    confirm_reset_with(yes, std::io::stdin().is_terminal(), |answer| {
+        Ok(std::io::stdin().read_line(answer).map(|_| ())?)
+    })
 }
 
 /// The body of [`confirm_reset`] with the terminal check and the answer read
