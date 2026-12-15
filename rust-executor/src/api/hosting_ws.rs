@@ -148,12 +148,9 @@ where
     let email = crate::agent::AgentService::email_for_did(did)
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     let amount = body.amount_hot.trim();
-    let parsed = amount
-        .parse::<f64>()
-        .map_err(|_| WsRpcError::bad_request("amountHOT must be a finite positive number"))?;
-    if !parsed.is_finite() || parsed <= 0.0 {
+    if !crate::unyt_service::is_positive_decimal_amount(amount) {
         return Err(WsRpcError::bad_request(
-            "amountHOT must be a finite positive number",
+            "amountHOT must be a positive decimal number, like 12 or 0.5",
         ));
     }
     let wallet = db
@@ -329,7 +326,10 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, 403);
-        for amount in ["", "oops", "0", "-1", "NaN", "inf", "-inf", "1e999"] {
+        for amount in [
+            "", "oops", "0", "0.0", "-1", "NaN", "inf", "-inf", "1e999", "1e3", "1.",
+            ".5", "1.2.3", "1,5", "0.123456789",
+        ] {
             let err = request_payment_with(
                 json!({"amountHOT":amount}),
                 ctx.clone(),
@@ -337,7 +337,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(err.message.contains("finite positive"), "{}", err.message);
+            assert!(err.message.contains("positive decimal"), "{}", err.message);
         }
         db.set_user_hot_wallet("hosting-payment@test", " ").unwrap();
         let err = request_payment_with(json!({"amountHOT":"1"}), ctx, proposal_must_not_run)

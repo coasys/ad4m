@@ -1657,11 +1657,13 @@ pub async fn get_actionable_transactions(links: JsonValue) -> Result<JsonValue, 
     call_zome("get_actionable_transactions", Some(encode_payload(&links)?)).await
 }
 
-/// Send HoloFuel (HF) to an external address (host withdrawal).
-/// Creates a proposal with negative amount (offer to send) to the recipient.
-/// The recipient's AD4M will auto-commit, then we auto-accept.
-/// A positive plain decimal: digits, optionally one `.` and more digits, not zero. No sign,
-/// exponent, spaces or separators. At most 40 characters.
+/// The most decimal places an amount may carry. Finer precision could not settle into the
+/// f64 credits a payment buys anyway.
+const MAX_AMOUNT_DECIMALS: usize = 8;
+
+/// A positive plain decimal: digits, optionally one `.` and up to
+/// [`MAX_AMOUNT_DECIMALS`] more digits, not zero. No sign, exponent, spaces or separators.
+/// At most 40 characters.
 pub fn is_positive_decimal_amount(amount: &str) -> bool {
     if amount.is_empty() || amount.len() > 40 {
         return false;
@@ -1671,12 +1673,15 @@ pub fn is_positive_decimal_amount(amount: &str) -> bool {
         None => (amount, None),
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(int) || frac.is_some_and(|f| !digits(f)) {
+    if !digits(int) || frac.is_some_and(|f| !digits(f) || f.len() > MAX_AMOUNT_DECIMALS) {
         return false;
     }
     amount.bytes().any(|b| (b'1'..=b'9').contains(&b))
 }
 
+/// Send HoloFuel (HF) to an external address (host withdrawal).
+/// Creates a proposal with negative amount (offer to send) to the recipient.
+/// The recipient's AD4M will auto-commit, then we auto-accept.
 pub async fn send_hot(
     recipient_agent_key: &str,
     amount_hot: &str,
@@ -5089,5 +5094,37 @@ mod tests {
         assert_eq!(credits_after_poll, 4.5);
         assert!(!still_buffered, "a recorded signal leaves the buffer");
         assert_eq!(credits_after_duplicate, 4.5, "no second credit");
+    }
+
+    /// The amount a payment or a send accepts is a positive plain decimal with at most
+    /// [`MAX_AMOUNT_DECIMALS`] decimal places: an `f64` parse would take an exponent the
+    /// zome does not ("1e3"), and precision past the bound settles nothing.
+    #[test]
+    fn a_positive_decimal_amount_is_digits_one_dot_and_bounded_precision() {
+        for amount in ["1", "12.5", "0.5", "0.00000001", "1000000000000000000000000000000.5"]
+        {
+            assert!(is_positive_decimal_amount(amount), "{amount}");
+        }
+        for amount in [
+            "",
+            "oops",
+            "0",
+            "0.0",
+            "-1",
+            "+1",
+            "NaN",
+            "inf",
+            "1e3",
+            "1e999",
+            "1.",
+            ".5",
+            "1.2.3",
+            "1,5",
+            " 1",
+            "1 ",
+            "0.123456789",
+        ] {
+            assert!(!is_positive_decimal_amount(amount), "{amount}");
+        }
     }
 }
