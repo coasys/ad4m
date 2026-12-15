@@ -1065,6 +1065,17 @@ where
     Ok(key)
 }
 
+/// The balance line shown before the reset warning: what the wallet holds, or
+/// why it cannot be read — the reset does not fail on it.
+async fn wallet_balance_notice(balance: impl Future<Output = Result<Value>>) -> String {
+    match balance.await {
+        Ok(ledger) => format!("Wallet balance: {ledger}"),
+        Err(e) => {
+            format!("Could not read the wallet balance ({e:#}); the reset deletes the wallet anyway.")
+        }
+    }
+}
+
 fn confirm_reset(yes: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     eprintln!("This deletes your hosting account and Unyt wallet source chain. Wallet history and access to its funds are lost. AD4M identity and perspectives are kept.");
@@ -1144,6 +1155,17 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             println!("{} (index {})", removal.notice(&s.host_id), s.index);
         }
         UnytFunctions::Reset { yes } => {
+            // Show what the wallet holds before asking to delete it. The read is
+            // best-effort: a wallet that cannot be read is still reset.
+            if let Some(c) = client.as_ref() {
+                eprintln!(
+                    "{}",
+                    wallet_balance_notice(
+                        c.ws().call_value("runtime.unytWalletBalance", json!({}))
+                    )
+                    .await
+                );
+            }
             confirm_reset(yes)?;
             let c = need_client()?;
             let key = reset_with(&path, || async {
@@ -1519,6 +1541,21 @@ mod tests {
         assert!(reset.check_auth(None, false).is_err());
         assert!(reset.check_auth(Some("admin"), false).is_ok());
         confirm_reset(true).unwrap();
+    }
+
+    /// The balance line shows the ledger as returned, and a failed read is a
+    /// notice, not a refusal — the reset deletes the wallet anyway.
+    #[tokio::test]
+    async fn reset_balance_notice_shows_the_ledger_or_the_read_error() {
+        assert_eq!(
+            wallet_balance_notice(async { Ok(json!({ "balance": "10 HF" })) }).await,
+            r#"Wallet balance: {"balance":"10 HF"}"#
+        );
+        let err = wallet_balance_notice(async { Err(anyhow!("no unyt cell")) }).await;
+        assert!(
+            err.contains("no unyt cell") && err.contains("deletes the wallet anyway"),
+            "{err}"
+        );
     }
 
     /// The temp file is created 0600 and a symlink in its place is replaced, not written through.
