@@ -45,7 +45,7 @@ pub struct VerifiedExpression<T> {
 pub struct DecoratedExpressionProof {
     pub key: String,
     pub signature: String,
-    /// `true` only when the link counts for logic reads (its verdict is `valid`).
+    /// True for admitted links. Widened reads can also return unadmitted links.
     pub valid: Option<bool>,
     pub invalid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,9 +332,7 @@ pub struct DecoratedLinkExpression {
     pub proof: DecoratedExpressionProof,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<LinkStatus>,
-    /// The link's verdict, as this executor judged it. Logic reads count only `valid`;
-    /// display reads show `cantCheck` and `flagged` with it, and show `invalid` only with
-    /// `includeUnverified: true`.
+    /// The executor verdict. Reads default to valid links unless includeUnverified or the perspective default widens them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<crate::identity::verdict::LinkVerdict>,
@@ -352,12 +350,7 @@ pub struct DecoratedLinkExpression {
 }
 
 impl DecoratedLinkExpression {
-    /// Whether this link counts: its stored verdict is `valid`
-    /// (`proof.valid == Some(true)` — the same `proofValid` a model query
-    /// requires on the reifier). `invalid`, `cantCheck` and `flagged` do not
-    /// count. This is the one cut every logic read of stored links makes —
-    /// schema discovery, property metadata, action lookup — so no reader
-    /// invents a second notion of "counts".
+    /// Admission for schema, provenance and consensus, independent of query widening.
     pub fn counts(&self) -> bool {
         self.proof.valid == Some(true)
     }
@@ -520,13 +513,9 @@ impl TryFrom<String> for ExpressionRef {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         // Handle both legacy literal:// and new literal: prefix
-        let literal_content = if let Some(stripped) = value.strip_prefix("literal://") {
-            Some(stripped)
-        } else if let Some(stripped) = value.strip_prefix("literal:") {
-            Some(stripped)
-        } else {
-            None
-        };
+        let literal_content = value
+            .strip_prefix("literal://")
+            .or_else(|| value.strip_prefix("literal:"));
         if let Some(content) = literal_content {
             let language_ref = LanguageRef {
                 address: "literal".to_string(),

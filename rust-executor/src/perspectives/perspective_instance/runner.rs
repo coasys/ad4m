@@ -32,12 +32,15 @@ use tokio_util::sync::CancellationToken;
 /// What a run is the answer to. Two calls with equal keys get the same rows.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct RunKey {
+    widened: bool,
     classes: QueryClasses,
     /// The query text as the caller sent it: key order can matter (a
     /// multi-key `order` ranks by it), so no spelling is normalised. The SDK
-    /// sends one text for one call. No agent: a result does not depend on who
-    /// asks, so agents share a run.
+    /// sends one text for one call.
     query: String,
+    /// The agent whose view the run reads: a result is its own agent's, so
+    /// agents share a run only when they read the same links.
+    viewer: Option<String>,
     /// How long a missing class is waited for: it decides whether the run fails.
     shape_wait: Duration,
     /// The store's write generation when the call started: a read after a
@@ -117,8 +120,10 @@ impl PerspectiveInstance {
 
     fn run_key(&self, classes: &QueryClasses, query_json: &str, shape_wait: Duration) -> RunKey {
         RunKey {
+            widened: self.sparql_store.reads_unadmitted(),
             classes: classes.clone(),
             query: query_json.to_string(),
+            viewer: self.viewer().map(str::to_string),
             shape_wait,
             // Read before the run starts, as `write_generation` asks.
             writes: self.sparql_store.write_generation(),
@@ -294,7 +299,7 @@ mod tests {
     const TODO_SDNA: &str = r#"{
       "target_class": "test://Todo",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
       ],
       "properties": [
         {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -303,7 +308,7 @@ mod tests {
          "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://rank","target":"value"}]}
       ]
     }"#;
-    const QUERY: &str = r#"{"includeUnverified": true}"#;
+    const QUERY: &str = "{}";
 
     async fn perspective() -> PerspectiveInstance {
         setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await.0
@@ -322,7 +327,11 @@ mod tests {
 
     fn write_todo(p: &PerspectiveInstance, n: usize) {
         for link in [
-            signed(&format!("test://t{n}"), "rdf://type", "test://Todo"),
+            signed(
+                &format!("test://t{n}"),
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "test://Todo",
+            ),
             signed(
                 &format!("test://t{n}"),
                 "test://title",
@@ -373,7 +382,7 @@ mod tests {
     async fn different_queries_and_classes_run_apart() {
         let p = perspective().await;
         let before = evaluations::count(&p.uuid);
-        let paged = r#"{"includeUnverified": true, "limit": 1}"#;
+        let paged = r#"{"limit": 1}"#;
         let (a, b) = tokio::join!(p.model_query("Todo", QUERY), p.model_query("Todo", paged));
         a.unwrap();
         b.unwrap();
@@ -385,6 +394,7 @@ mod tests {
         let p = perspective().await;
         let slots = hold_slots();
         let key = p.run_key(&todos(), QUERY, Duration::ZERO);
+        assert!(key != p.with_unadmitted().run_key(&todos(), QUERY, Duration::ZERO));
         let (_, old) = p.join_run(key.clone(), &todos(), QUERY);
         // The old run settled and left the map, then a new run took its key.
         p.runs.0.lock().unwrap().runs.remove(&key);
@@ -476,7 +486,10 @@ mod tests {
 
     fn write_ranked(p: &PerspectiveInstance, n: usize, title: &str, rank: &str) {
         for (predicate, target) in [
-            ("rdf://type", "test://Todo".to_string()),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "test://Todo".to_string(),
+            ),
             ("test://title", format!("literal://string:{title}")),
             ("test://rank", format!("literal://string:{rank}")),
         ] {
@@ -493,10 +506,8 @@ mod tests {
         let p = perspective().await;
         write_ranked(&p, 1, "a", "2");
         write_ranked(&p, 2, "b", "1");
-        let by_title =
-            r#"{"includeUnverified": true, "order": {"title": "ASC", "rank": "ASC"}, "limit": 1}"#;
-        let by_rank =
-            r#"{"includeUnverified": true, "order": {"rank": "ASC", "title": "ASC"}, "limit": 1}"#;
+        let by_title = r#"{"order": {"title": "ASC", "rank": "ASC"}, "limit": 1}"#;
+        let by_rank = r#"{"order": {"rank": "ASC", "title": "ASC"}, "limit": 1}"#;
         let before = evaluations::count(&p.uuid);
         let (a, b) = tokio::join!(
             p.model_query("Todo", by_title),
@@ -595,13 +606,17 @@ mod tests {
     #[tokio::test]
     async fn a_peer_diff_advances_the_write_generation() {
         let p = perspective().await;
-        let link = signed("test://peer", "rdf://type", "test://Todo");
+        let link = signed(
+            "test://peer",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        );
         let present = |p: &PerspectiveInstance| {
             p.sparql_store
                 .get_link(
                     &EvalStop::none(),
                     "test://peer",
-                    Some("rdf://type"),
+                    Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
                     "test://Todo",
                     &link.author,
                     &link.timestamp,
@@ -646,6 +661,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 format!("c{n}"),
                 subscriber.map(String::from),
+                None,
             )
             .await
             .unwrap();

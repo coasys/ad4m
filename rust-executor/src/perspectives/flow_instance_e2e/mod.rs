@@ -137,7 +137,7 @@ async fn set_consensus_rule(f: &mut Fixture, state_uri: &str, rule: &str) {
         state_uri,
         "ad4m://consensusRule",
         &literal(rule),
-        LinkStatus::Local,
+        LinkStatus::Shared,
     )
     .await;
     // A rule is part of the definition, so this queued a sweep. Wait it out,
@@ -313,6 +313,8 @@ async fn bookkeeping_links(f: &Fixture) -> Vec<crate::types::DecoratedLinkExpres
 
 async fn links_of(f: &Fixture, source: &str) -> Vec<crate::types::DecoratedLinkExpression> {
     f.perspective
+        // The graph as stored: forged links are on it, and the tests that plant them look.
+        .with_unadmitted()
         .get_links(&LinkQuery {
             source: Some(source.to_string()),
             ..Default::default()
@@ -378,7 +380,7 @@ const OWNER_RULE: &str = r#"{"n":1,"fromRole":{"className":"ns://Task","didPrope
 
 async fn grant_owner_role(f: &mut Fixture) {
     let me = acting_did(f);
-    f.link(TASK, "ns://owner", &literal(&me), LinkStatus::Local)
+    f.link(TASK, "ns://owner", &literal(&me), LinkStatus::Shared)
         .await;
 }
 
@@ -400,7 +402,7 @@ async fn we_voted_on(f: &Fixture, proposal: &str) -> bool {
     f.links_by_predicate(proposal)
         .await
         .get(ACCEPTED_BY_PREDICATE)
-        .is_some_and(|targets| targets.iter().any(|t| *t == me))
+        .is_some_and(|targets| targets.contains(&me))
 }
 
 /// `id` as an output of the fixture's `ns://Task` class.

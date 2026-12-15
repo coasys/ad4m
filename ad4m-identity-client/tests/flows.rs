@@ -2043,6 +2043,8 @@ async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
         Some(ad4m_identity_client::executor::StoreInfo {
             url: STORE_URL.into(),
             trusted: true,
+            protocol: None,
+            outdated: false,
         })
     );
     let events = a.events(&created.did).await.unwrap();

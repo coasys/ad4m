@@ -20,8 +20,9 @@ pub(super) const UNVERIFIED: &str = r#"{"includeUnverified":false}"#;
 
 /// A private perspective with `lang` mounted.
 pub(super) async fn mounted(lang: &str) -> (PerspectiveInstance, AgentContext) {
-    let (mut p, _shapes, ctx) =
+    let (p, _shapes, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let mut p = p.viewed_as(Some(&crate::agent::did()));
     p.mount(lang).await.unwrap();
     (p, ctx)
 }
@@ -105,6 +106,11 @@ async fn mounted_records_are_instances() {
     )
     .await;
     let (p, _ctx) = mounted(&lang).await;
+    assert!(!lang_links(&p, &lang).await.is_empty());
+    assert!(lang_links(&p.viewed_as(None), &lang).await.is_empty());
+    assert!(lang_links(&p.viewed_as(Some("did:test:second")), &lang)
+        .await
+        .is_empty());
 
     let instances = things(&p).await;
     assert_eq!(instances.len(), 1, "{instances:?}");
@@ -366,6 +372,7 @@ async fn a_subscription_fires_on_sync() {
             subscription_id,
             "c".to_string(),
             None,
+            Some(false),
         )
         .await
         .expect("subscribe");

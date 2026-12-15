@@ -600,7 +600,7 @@ mod tests {
     const TODO_SDNA: &str = r#"{
       "target_class": "test://Todo",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
       ],
       "properties": [
         {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -615,7 +615,8 @@ mod tests {
                 predicate: Some(predicate.into()),
                 target: target.into(),
             },
-            LinkStatus::Local,
+            // These subscriptions have no viewer: they read the shared links.
+            LinkStatus::Shared,
             None,
             &AgentContext::main_agent(),
         )
@@ -647,7 +648,7 @@ mod tests {
     #[tokio::test]
     async fn model_subscription_sends_keyed_changes_with_revisions() {
         let (mut p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
-        let query = r#"{"includeUnverified": true}"#.to_string();
+        let query = "{}".to_string();
         let (id, _, initial) = p
             .model_subscribe_and_query(
                 &crate::perspectives::sparql_store::EvalStop::none(),
@@ -656,6 +657,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -663,7 +665,13 @@ mod tests {
         assert_eq!(initial["instances"], json!([]));
         assert!(initial.get("totalCount").is_none(), "{initial}");
 
-        add(&mut p, "test://t1", "rdf://type", "test://Todo").await;
+        add(
+            &mut p,
+            "test://t1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        )
+        .await;
         add(&mut p, "test://t1", "test://title", "literal://string:one").await;
         let updates = updates_after_check(&p, &id).await;
         assert_eq!(updates.len(), 1, "{updates:?}");
@@ -681,7 +689,13 @@ mod tests {
         // Nothing changed: no update, revision stays.
         assert!(updates_after_check(&p, &id).await.is_empty());
 
-        add(&mut p, "test://t2", "rdf://type", "test://Todo").await;
+        add(
+            &mut p,
+            "test://t2",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        )
+        .await;
         add(&mut p, "test://t2", "test://title", "literal://string:two").await;
         let u = &updates_after_check(&p, &id).await[0];
         assert_eq!(u["revision"], json!(2));
@@ -707,6 +721,7 @@ mod tests {
                 q.clone(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -739,6 +754,7 @@ mod tests {
                 "client-minted".into(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -752,6 +768,7 @@ mod tests {
                 "{}".into(),
                 "client-minted-model".into(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -773,6 +790,7 @@ mod tests {
             "taken".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -784,6 +802,7 @@ mod tests {
                     "SELECT ?s WHERE { ?s <test://q> ?o }".into(),
                     "taken".into(),
                     connection.into(),
+                    None,
                     None,
                 )
                 .await
@@ -799,6 +818,7 @@ mod tests {
                     "{}".into(),
                     "taken".into(),
                     connection.into(),
+                    None,
                     None,
                 )
                 .await
@@ -831,6 +851,7 @@ mod tests {
             "mine".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -845,6 +866,7 @@ mod tests {
             "mine".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -854,7 +876,7 @@ mod tests {
     async fn a_write_while_the_first_result_is_computed_is_reported() {
         let (p, _, _) = setup_perspective_no_llm(&[]).await;
         let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
-        let query = super::SubscribedQuery::new(q.clone(), "c".into(), None);
+        let query = super::SubscribedQuery::new(q.clone(), "c".into(), None, None);
         // The first result is read, then a write and its check land before
         // the subscribe completes.
         let stale = p.sparql_query(q).unwrap();
@@ -886,6 +908,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -901,6 +924,7 @@ mod tests {
                 q,
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -919,6 +943,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect_err("a Prolog live query is refused");
@@ -932,6 +957,7 @@ mod tests {
         let query = super::SubscribedQuery::new(
             "SELECT ?s ?o WHERE { ?s <test://p> ?o }".into(),
             "c".into(),
+            None,
             None,
         );
         // The client cancels (or its connection closes) while the first
@@ -954,6 +980,7 @@ mod tests {
         let query = super::SubscribedQuery::new(
             "SELECT ?s ?o WHERE { ?s <test://p> ?o }".into(),
             "c".into(),
+            None,
             None,
         );
         let (computed, first_result) = tokio::sync::oneshot::channel();

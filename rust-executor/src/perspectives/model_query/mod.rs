@@ -81,6 +81,7 @@
 //! | [`projection`] | Computing projection aggregations (counts and filtered lists) |
 //! | [`links`] | Per-link rows on request (`links` → `__links`), including undeclared predicates |
 //! | [`query`] | Top-level orchestrator that wires the whole pipeline together |
+//! | [`index_path`] | The id phase from the scope index, for the newest (or oldest) page of a flagged class |
 //! | [`union`] | One query over several classes: per-class rows, one classification, one sort and page over the union |
 //! | [`cursor`] | Keyset cursors (`after` / `nextCursor`) for the timestamp order |
 //! | [`abstract_classes`] | Abstract classes: the concrete classes one reads, and the views it reads them through |
@@ -91,7 +92,10 @@ pub(crate) mod abstract_classes;
 pub(crate) mod builtin_classes;
 #[cfg(test)]
 mod collection_provenance_tests;
+pub(crate) mod construct;
 pub(crate) mod containment;
+#[cfg(test)]
+mod current_value_tests;
 mod cursor;
 mod eval_transform;
 mod filtering;
@@ -101,6 +105,13 @@ mod hydration;
 mod id_list_plan_tests;
 #[cfg(test)]
 mod include_limit_tests;
+#[cfg(test)]
+mod index_measure_tests;
+#[cfg(test)]
+mod index_membership_tests;
+pub(crate) mod index_path;
+#[cfg(test)]
+mod index_path_tests;
 #[cfg(test)]
 mod integration_tests;
 mod link_author;
@@ -129,13 +140,14 @@ mod selection_guard_tests;
 pub(crate) mod shape;
 pub(crate) mod sparql_builder;
 #[cfg(test)]
-mod test_helpers;
+pub(crate) mod test_helpers;
 #[cfg(test)]
 mod timestamp_probe_tests;
 pub(crate) mod types;
 mod union;
 pub(crate) mod utils;
 
+pub use construct::{construct_roots, read_roots};
 pub(crate) use cursor::{refuse_unsupported_cursor, KeysetCursor};
 /// The per-value condition evaluator, shared with the flow engine so a
 /// `fromRole` rule's `author` condition means the same thing whether it is
@@ -161,6 +173,3 @@ pub use union::{execute_union_query, execute_union_query_with_views, QueryClasse
 /// storage on the same rule the SPARQL query builder uses.  See
 /// [`utils::is_safe_iri_target`] for the full contract.
 pub use utils::is_safe_iri_target;
-
-#[cfg(test)]
-mod mount_policy_tests;

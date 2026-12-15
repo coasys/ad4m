@@ -47,6 +47,25 @@ These Links are stored as LinkExpressions – special Expressions where the `dat
 }
 ```
 
+### Short Forms for IRIs
+
+The executor expands the prefixes below in the source, predicate and target of a link that you write. It does this before it signs the link, so the stored link and the link that peers get have the full IRI.
+
+| Prefix | IRI |
+|---|---|
+| `rdf:` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` |
+| `rdfs:` | `http://www.w3.org/2000/01/rdf-schema#` |
+| `sh:` | `http://www.w3.org/ns/shacl#` |
+| `xsd:` | `http://www.w3.org/2001/XMLSchema#` |
+| `prov:` | `http://www.w3.org/ns/prov#` |
+| `ldp:` | `http://www.w3.org/ns/ldp#` |
+| `ad4m:` | `ad4m://ontology/` |
+
+- A term is expanded only when it is exactly `<prefix>:<local>`, and the local name has only letters, digits, `_`, `-` and `.`. The executor does not change `literal:...`, `did:...`, `ad4m://...`, `http://...` or another scheme.
+- Link queries, the link terms of model queries and SPARQL queries accept the same short forms. In a SPARQL query, you do not need a `PREFIX` line for them.
+- A link that is already signed, for example from a peer, is not changed.
+- To remove a link, give the link as the executor stored it.
+
 ### Subjective Overlays
 
 Perspectives act as subjective overlays on the objective Expression layer:
@@ -296,9 +315,11 @@ What you get back will be an array of [LinkExpressions](/jsdoc/classes/LinkExpre
 ]
 ```
 
-This read leaves out links whose signature check fails (verdict `invalid`, e.g. forged).
-Pass `includeUnverified: true` in the `LinkQuery` to get them too, each with its verdict,
-for example to remove them.
+A read returns only links whose verdict is `valid`. A link whose signature check fails
+(`invalid`, e.g. forged), or whose signer cannot be checked yet (`cantCheck`, `flagged`),
+is stored but not returned. An export of the Perspective
+(`ad4m.runtime.exportPerspective(uuid, filePath)`) carries those links too, each with its
+verdict. It holds the Shared links and your own Local links, not those of other agents.
 
 Each link comes back with the exact `target` it was signed over. The store
 indexes `literal:string:`, `literal:number:`, `literal:boolean:` and

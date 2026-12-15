@@ -212,7 +212,6 @@ mod tests {
         InterpretationRunCursor, TranscriptTurn, BODY_AUTHOR_TIMESTAMP_SCOPE_QUERY,
     };
     use crate::ai_service::{estimate_token_count, AIService};
-    use crate::db::Ad4mDb;
     use crate::perspectives::auto_processor::config::{
         processor_node, write_processor, AutoProcessorConfig,
     };
@@ -228,7 +227,7 @@ mod tests {
         task_reply, TASK_SDNA,
     };
     use crate::perspectives::model_query::types::Scope;
-    use crate::types::{AITask, AITaskInput, Endpoint, EndpointKind, LinkQuery};
+    use crate::types::{AITask, AITaskInput, LinkQuery};
 
     /// Per-message and per-request overhead in [`crate::ai_service`] `estimate_turns_tokens`.
     const MESSAGE_OVERHEAD_TOKENS: usize = 8;
@@ -539,7 +538,9 @@ mod tests {
     fn overflow_notes(
         perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
     ) -> String {
-        let Ok(json) = perspective.sparql_query(
+        // The notes are `Local` links of the agent that ran the pass.
+        let main = perspective.for_caller(&crate::agent::AgentContext::main_agent());
+        let Ok(json) = main.sparql_query(
             "SELECT ?resp WHERE { ?run <ad4m://interp/debug_response> ?resp }".into(),
         ) else {
             return String::new();

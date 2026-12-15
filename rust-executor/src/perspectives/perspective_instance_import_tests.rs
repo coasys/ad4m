@@ -55,6 +55,25 @@ fn link(signer: &TestSigner, source: &str, predicate: &str, target: &str) -> Lin
     }
 }
 
+/// Holds `persist_lock` on a blocking thread until `release` is sent. The test's
+/// future then holds no `MutexGuard` across an `await`.
+fn hold_persist_lock(
+    perspective: &PerspectiveInstance,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let lock = perspective.persist_lock.clone();
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = std::thread::spawn(move || {
+        let _held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = acquired_tx.send(());
+        let _ = release_rx.recv();
+    });
+    acquired_rx.recv().unwrap();
+    (release_tx, blocker)
+}
+
 /// An import takes `persist_lock` like every perspective-level write: while a diff's
 /// write holds it, the import waits, and it commits once the lock is free.
 #[tokio::test(flavor = "multi_thread")]
@@ -66,13 +85,10 @@ async fn import_waits_for_persist_lock() {
         LinkStatus::Shared,
     )
         .into()]);
-    let held = perspective
-        .persist_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (release, blocker) = hold_persist_lock(&perspective);
     let importing = perspective.clone();
     let path = file.path().to_path_buf();
-    let mut task = tokio::spawn(async move { importing.import_links_file(&path).await });
+    let mut task = tokio::spawn(async move { importing.import_links_file(&path, None).await });
     // Nothing signals "still waiting": the bound is how long the import gets to
     // show it did not wait.
     assert!(
@@ -82,7 +98,8 @@ async fn import_waits_for_persist_lock() {
         "the import finished while persist_lock was held"
     );
     assert_eq!(perspective.sparql_store.quad_count(), 0);
-    drop(held);
+    release.send(()).unwrap();
+    blocker.join().unwrap();
     let stats = task.await.unwrap().expect("the import succeeds");
     assert_eq!(stats.imported, 1);
 }
@@ -98,20 +115,18 @@ async fn a_cancelled_import_still_queues_its_checks() {
         LinkStatus::Shared,
     )
         .into()]);
-    let held = perspective
-        .persist_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (release, blocker) = hold_persist_lock(&perspective);
     {
         // One poll starts the import; dropping the future then is what a cancelled
         // RPC does. The held lock keeps the load from finishing before the drop.
-        let mut call = Box::pin(perspective.import_links_file(file.path()));
+        let mut call = Box::pin(perspective.import_links_file(file.path(), None));
         assert!(futures::poll!(&mut call).is_pending());
     }
     assert!(!perspective
         .trigger_subscription_check
         .load(Ordering::Acquire));
-    drop(held);
+    release.send(()).unwrap();
+    blocker.join().unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         // The last check the import queues.
@@ -127,7 +142,7 @@ async fn a_cancelled_import_still_queues_its_checks() {
     assert!(perspective
         .trigger_subscription_check
         .load(Ordering::Acquire));
-    assert!(perspective.sparql_store.quad_count() > 0);
+    assert!(perspective.sparql_store.has_data());
 }
 
 /// After an import, a notification whose trigger only the imported links
@@ -164,13 +179,16 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
     );
 
     let signer = TestSigner::generate();
+    // An import judges a link of a signer the executor holds nothing about as `cantCheck`, and a
+    // notification trigger reads admitted links only: the signer has no key log.
+    crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
     let file = export_file(vec![(
         link(&signer, "ad4m://notify/s", "ad4m://p", "ad4m://notify/t"),
         LinkStatus::Shared,
     )
         .into()]);
     perspective
-        .import_links_file(file.path())
+        .import_links_file(file.path(), None)
         .await
         .expect("the import succeeds");
 
@@ -202,6 +220,44 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
         after.values().any(|matches| !matches.is_empty()),
         "the imported link satisfies the notification's trigger"
     );
+}
+
+/// An imported `Local` instance is in its owner's type index, as an imported `Shared` one is in
+/// the shared index: here the owner of a stranger's links is the main agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_local_instance_is_classified_for_its_owner() {
+    use crate::perspectives::interpretation_test_support::{ensure_db_init, TASK_SDNA};
+    use crate::perspectives::sparql_store::type_index::{types_of, ALL_GRAPH};
+    ensure_db_init();
+    let mut perspective = import_test_perspective();
+    let main = AgentContext::main_agent();
+    perspective
+        .register_shape_json(TASK_SDNA, &main)
+        .await
+        .expect("register Task");
+    let signer = TestSigner::generate();
+    let local = |predicate: &str, target: &str| {
+        let signed = link(&signer, "ad4m://task", predicate, target);
+        (signed, LinkStatus::Local).into()
+    };
+
+    let file = export_file(vec![
+        local("ns://type", "ns://task"),
+        local("ns://title", "literal:string:t"),
+    ]);
+    let owner = crate::agent::did_for_context(&main).unwrap();
+    perspective
+        .import_links_file(file.path(), Some(&owner))
+        .await
+        .unwrap();
+
+    perspective
+        .import_links_file(file.path(), Some(&owner))
+        .await
+        .expect("retry");
+    let owners = perspective.sparql_store.view_for(&owner);
+    assert!(types_of(&owners, ALL_GRAPH, "ad4m://task").contains(&"ns://Task".to_string()));
+    assert!(types_of(&perspective.sparql_store, ALL_GRAPH, "ad4m://task").is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -287,7 +343,7 @@ mod verdicts {
     ) {
         let file = export_file(links);
         let stats = perspective
-            .import_links_file(file.path())
+            .import_links_file(file.path(), None)
             .await
             .expect("the import succeeds");
         assert_eq!(stats.imported, 1);
@@ -407,7 +463,7 @@ mod verdicts {
 
         let stats = crate::identity::with_test_resolver(
             resolver,
-            perspective.import_links_file(file.path()),
+            perspective.import_links_file(file.path(), None),
         )
         .await
         .expect("the import succeeds");
@@ -523,10 +579,7 @@ mod verdicts {
         let link = LinkExpression::from(device_link(&log.device, Some(0), "ad4m://t"));
         let signers = std::collections::BTreeSet::from([link.author.clone()]);
 
-        let writing = perspective
-            .persist_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (release, blocker) = hold_persist_lock(&perspective);
         let rechecking = perspective.clone();
         let mut recheck = tokio::spawn(async move {
             rechecking
@@ -547,7 +600,8 @@ mod verdicts {
         assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Valid));
         log.revoke_d1_since(Some(0));
         publish(&log);
-        drop(writing);
+        release.send(()).unwrap();
+        blocker.join().unwrap();
 
         assert_eq!(recheck.await.unwrap().unwrap(), 1);
         assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Flagged));

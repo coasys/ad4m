@@ -25,7 +25,7 @@ const CHANNEL_SDNA: &str = r#"{
   "interpretation_hint": "A chat room that groups messages by topic.",
   "constructor_actions": [
     {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_channel"},
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Channel"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Channel"}
   ],
   "properties": [
     {"path":"flux://channel_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -51,7 +51,7 @@ const MESSAGE_SDNA: &str = r#"{
   "interpretation_hint": "One chat message.",
   "constructor_actions": [
     {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_message"},
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Message"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Message"}
   ],
   "properties": [
     {"path":"flux://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -70,7 +70,7 @@ const MESSAGE_SDNA: &str = r#"{
 const USER_SDNA: &str = r#"{
   "target_class": "ns://User",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://User"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://User"}
   ],
   "properties": [
     {"path":"ns://user_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -81,7 +81,7 @@ const USER_SDNA: &str = r#"{
 const POST_SDNA: &str = r#"{
   "target_class": "ns://Post",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Post"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Post"}
   ],
   "properties": [
     {"path":"ns://post_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -99,7 +99,7 @@ const POST_SDNA: &str = r#"{
 const COMMENT_SDNA: &str = r#"{
   "target_class": "ns://Comment",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Comment"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Comment"}
   ],
   "properties": [
     {"path":"ns://comment_text","name":"text","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -158,10 +158,16 @@ fn props(pairs: &[(&str, Value)]) -> Map<String, Value> {
 #[test]
 fn friendly_type_maps_xsd_datatypes() {
     assert_eq!(friendly_type(None), "string");
-    assert_eq!(friendly_type(Some("xsd://string")), "string");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#string")),
+        "string"
+    );
     assert_eq!(friendly_type(Some("xsd:string")), "string");
     assert_eq!(friendly_type(Some("xsd:boolean")), "boolean");
-    assert_eq!(friendly_type(Some("xsd://integer")), "integer");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#integer")),
+        "integer"
+    );
     assert_eq!(friendly_type(Some("xsd:int")), "integer");
     assert_eq!(friendly_type(Some("xsd:decimal")), "number");
     assert_eq!(friendly_type(Some("xsd:double")), "number");
@@ -231,7 +237,7 @@ async fn describe_perspective_reports_schema_as_data() {
 const LOCAL_CACHE_SDNA: &str = r#"{
   "target_class": "cache://Cache",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"cache://Cache"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"cache://Cache"}
   ],
   "properties": [
     {"path":"cache://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -530,7 +536,7 @@ fn task_sdna(ns: &str) -> String {
         r#"{{
   "target_class": "{ns}://Task",
   "constructor_actions": [
-    {{"action":"addLink","source":"this","predicate":"rdf://type","target":"{ns}://Task"}}
+    {{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}
   ],
   "properties": [
     {{"path":"{ns}://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -693,6 +699,7 @@ async fn instance_tools_relation_typed_properties() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Post".into(),
                 base_uri: post_uri.clone(),
@@ -813,6 +820,7 @@ async fn relation_targets_are_iri_gated_on_every_write_path() {
         parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.to_string(),
                     class_name: "Post".into(),
                     base_uri: base_uri.to_string(),
@@ -824,6 +832,7 @@ async fn relation_targets_are_iri_gated_on_every_write_path() {
         parse(
             &handler
                 .instance_query(Parameters(InstanceQueryParams {
+                    include_unverified: None,
                     perspective_id: uuid.to_string(),
                     class_name: "Post".into(),
                     filter: None,
@@ -1064,6 +1073,7 @@ async fn instance_tools_round_trip_typed_data() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1096,6 +1106,7 @@ async fn instance_tools_round_trip_typed_data() {
     let missing = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: "flux://never-created".into(),
@@ -1172,6 +1183,7 @@ async fn instance_tools_round_trip_typed_data() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1202,6 +1214,7 @@ async fn instance_tools_round_trip_typed_data() {
     let all = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1224,6 +1237,7 @@ async fn instance_tools_round_trip_typed_data() {
     let in_channel = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1238,6 +1252,7 @@ async fn instance_tools_round_trip_typed_data() {
     let filtered = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: Some(props(&[("body", json!({"contains": "Second"}))])),
@@ -1253,6 +1268,7 @@ async fn instance_tools_round_trip_typed_data() {
     let paged = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1268,6 +1284,7 @@ async fn instance_tools_round_trip_typed_data() {
     let bad_filter = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: Some(props(&[("subject", json!("x"))])),
@@ -1298,6 +1315,7 @@ async fn instance_tools_round_trip_typed_data() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1323,6 +1341,7 @@ async fn instance_tools_round_trip_typed_data() {
     let after_set = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1361,6 +1380,7 @@ async fn instance_tools_round_trip_typed_data() {
     let left = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -1377,6 +1397,7 @@ async fn instance_tools_round_trip_typed_data() {
     let unknown = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Widget".into(),
                 filter: None,
@@ -1606,6 +1627,7 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1632,6 +1654,7 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: channel.clone(),
@@ -1644,6 +1667,7 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     let still_there = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 base_uri: dropped.clone(),
@@ -2147,6 +2171,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
         let got = parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Channel".into(),
                     base_uri: spelling.into(),
@@ -2174,6 +2199,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
     let listed = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Message".into(),
                 filter: None,
@@ -2189,6 +2215,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
     let bad = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: "Note: buy milk".into(),
@@ -2211,7 +2238,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
 const ALBUM_SDNA: &str = r#"{
   "target_class": "flux://Album",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Album"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Album"}
   ],
   "properties": [
     {"path":"flux://album_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -2338,6 +2365,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
             parse(
                 &handler
                     .instance_query(Parameters(InstanceQueryParams {
+                        include_unverified: None,
                         perspective_id: uuid,
                         class_name: "Channel".into(),
                         filter: None,
@@ -2398,7 +2426,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
 /// failing outright, and a collection-link failing after the subject is
 /// already staged (create.rs). This hits the second one: Channel's
 /// create_subject issues exactly three `add_link_expression` calls for this
-/// input — the two constructor actions (`flux://entry_type`, `rdf://type`)
+/// input — the two constructor actions (`flux://entry_type`, `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`)
 /// plus one `SetSingleTarget` for `name` — so letting three through and
 /// failing the fourth fails the first collection-link add, after the subject
 /// itself has already landed in the batch's diff.
@@ -2430,6 +2458,7 @@ async fn create_failing_after_the_subject_is_staged_leaves_no_instance() {
     let found = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 filter: None,
@@ -2486,6 +2515,7 @@ async fn update_failing_mid_batch_leaves_the_old_value_in_place() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri,
@@ -2538,6 +2568,7 @@ async fn add_to_collection_failing_leaves_the_collection_unchanged() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri,
@@ -2569,13 +2600,13 @@ const READABLE_SDNA: &str = r#"{
 const THREAD_SDNA: &str = r#"{
   "target_class": "flux://Thread",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Thread"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
   ],
   "destructor_actions": [
-    {"action":"removeLink","source":"this","predicate":"rdf://type","target":"flux://Thread"}
+    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
   ],
   "properties": [
-    {"path":"rdf://type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
     {"path":"flux://thread_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
      "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://thread_body","target":"value"}]},
     {"path":"flux://thread_reply","name":"replies","collection":true,"writable":true,
@@ -2611,6 +2642,7 @@ async fn writes_through_an_abstract_class() {
         parse(
             &handler
                 .instance_get(Parameters(InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid.clone(),
                     class_name: "Thread".into(),
                     base_uri: thread.clone(),
@@ -2920,6 +2952,7 @@ async fn instance_update_returns_the_store_error_of_the_abstract_check() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Thread".into(),
                 base_uri: thread,
@@ -2934,10 +2967,10 @@ async fn instance_update_returns_the_store_error_of_the_abstract_check() {
 const INTERACT_NOTE_SDNA: &str = r#"{
   "target_class": "flux://InteractNote",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://InteractNote"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://InteractNote"}
   ],
   "properties": [
-    {"path":"rdf://type","name":"type","has_value":"flux://InteractNote","min_count":1,"max_count":1},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://InteractNote","min_count":1,"max_count":1},
     {"path":"flux://note_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
      "setter":[{"action":"interact","source":"this","predicate":"update","target":"{}"}]}
   ]
@@ -3649,11 +3682,17 @@ fn reifier_of(
     target: &str,
 ) -> String {
     let found = parse(
+        // The unverified link is only in the dataset of a `with_unadmitted` handle.
         &perspective
-            .sparql_query(format!(
-                "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+            .sparql_store
+            .with_unadmitted()
+            .query_arbitrary(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                &format!(
+                    "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
                  <<( <{source}> <{predicate}> <{target}> )>> }}"
-            ))
+                ),
+            )
             .unwrap(),
     );
     found[0]["r"]
@@ -3906,6 +3945,7 @@ async fn a_we_calls_blocks_are_its_children() {
     let queried = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "TextBlock".into(),
                 filter: None,
@@ -3994,7 +4034,7 @@ async fn a_we_calls_blocks_are_its_children() {
 const TEMPLATE_SDNA: &str = r#"{
   "target_class": "we://Template",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"we://Template"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"we://Template"}
   ],
   "properties": [
     {"path":"we://name","name":"name","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4163,6 +4203,7 @@ async fn template_update_saves_the_schema_and_its_version_in_one_write() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri: base_uri.clone(),
@@ -4201,6 +4242,7 @@ async fn template_write_record_clears_a_property_the_record_sets_to_null() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri: base_uri.clone(),
@@ -4209,7 +4251,7 @@ async fn template_write_record_clears_a_property_the_record_sets_to_null() {
     );
     assert_eq!(after["version"], 2, "{after}");
     assert!(
-        after.get("name").map_or(true, |n| n.is_null() || n == ""),
+        after.get("name").is_none_or(|n| n.is_null() || n == ""),
         "the name is cleared: {after}"
     );
 }
@@ -4239,6 +4281,7 @@ async fn template_update_writes_nothing_the_class_schema_refuses() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri,
@@ -4252,7 +4295,7 @@ async fn template_update_writes_nothing_the_class_schema_refuses() {
 const SIGHTING_SDNA: &str = r#"{
   "target_class": "ns://Sighting",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Sighting"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Sighting"}
   ],
   "properties": [
     {"path":"ns://species","name":"species","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4332,6 +4375,7 @@ async fn two_updates_from_the_same_version_save_once() {
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri: base_uri.clone(),
@@ -4381,6 +4425,7 @@ async fn an_app_save_after_the_tool_s_last_read_is_not_overwritten() {
     let (handler, uuid, _guard, base_uri) = template_setup(TEMPLATE_SDNA, small_template()).await;
     let get = || {
         handler.instance_get(Parameters(InstanceGetParams {
+            include_unverified: None,
             perspective_id: uuid.clone(),
             class_name: "Template".into(),
             base_uri: base_uri.clone(),
@@ -4770,6 +4815,7 @@ async fn template_update_refuses_a_caller_who_may_only_read_before_it_runs() {
     let after = parse(
         &admin
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri,
@@ -4811,6 +4857,7 @@ async fn the_template_tools_do_not_reach_another_owner_s_perspective() {
     let after = parse(
         &admin
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Template".into(),
                 base_uri,
@@ -4848,7 +4895,7 @@ async fn the_template_documentation_is_served_to_anyone() {
 const ATTACHMENT_SDNA: &str = r#"{
   "target_class": "ns://Attachment",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Attachment"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Attachment"}
   ],
   "properties": [
     {"path":"ns://attachment_title","name":"title","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4903,12 +4950,12 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
 }
 
 /// A channel class for the verdict tests: constructor plus one `local: true`
-/// collection (`messages`), so a `sh://path` or an `ad4m://local` link exists
+/// collection (`messages`), so a `http://www.w3.org/ns/shacl#path` or an `ad4m://local` link exists
 /// to corrupt.
 const VERDICT_CHANNEL_SDNA: &str = r#"{
   "target_class": "flux://VerdictedChannel",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://VerdictedChannel"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://VerdictedChannel"}
   ],
   "properties": [
     {"path":"flux://vc_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -4947,10 +4994,12 @@ fn store_shacl_links(
         perspective.sparql_store.add_link(&le).unwrap();
         written.push(le);
     }
+    // The links went past the perspective, so tell it the installed shapes changed.
+    perspective.clear_shape_cache();
     written
 }
 
-/// A collection whose only `sh://path` does not count is no collection: the
+/// A collection whose only `http://www.w3.org/ns/shacl#path` does not count is no collection: the
 /// add resolves no predicate from it and writes nothing — a definition link
 /// a peer sent that does not count must not decide the predicate of an
 /// authorised write. The counting control keeps its collection.
@@ -4962,7 +5011,10 @@ async fn instance_add_to_collection_does_not_use_a_path_that_does_not_count() {
         &perspective,
         "VerdictedChannel",
         VERDICT_CHANNEL_SDNA,
-        &[("VerdictedChannel.messages", "sh://path")],
+        &[(
+            "VerdictedChannel.messages",
+            "http://www.w3.org/ns/shacl#path",
+        )],
     );
     store_shacl_links(
         &perspective,
@@ -5305,7 +5357,7 @@ async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_coun
 
 // ---- sh:in (allowed values) --------------------------------------------------
 //
-// WE writes property `options` as `sh://in` links (one JSON array per
+// WE writes property `options` as `http://www.w3.org/ns/shacl#in` links (one JSON array per
 // property). The executor decodes them into `ShapeProperty.in_values` and
 // `coerce_scalar` enforces them on every validated write — instance_create,
 // instance_update, and collection items. A class with no `in` is
@@ -5318,7 +5370,7 @@ async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_coun
 const TASK_SDNA: &str = r#"{
   "target_class": "ns://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
   ],
   "properties": [
     {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5389,6 +5441,7 @@ async fn in_list_gates_instance_create() {
     let count = parse(
         &handler
             .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Task".into(),
                 filter: None,
@@ -5600,7 +5653,7 @@ async fn describe_perspective_lists_allowed_values() {
 const TAGGED_SDNA: &str = r#"{
   "target_class": "ns://Tagged",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Tagged"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Tagged"}
   ],
   "properties": [
     {"path":"ns://tagged_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5783,6 +5836,7 @@ async fn integer_property_refuses_a_whole_float_that_does_not_fit() {
     let got = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
+                include_unverified: None,
                 perspective_id: uuid.clone(),
                 class_name: "Channel".into(),
                 base_uri: ok["base_uri"].as_str().unwrap().into(),
@@ -5809,7 +5863,10 @@ async fn a_legacy_spelled_instance_is_updated_and_removed_where_it_is_stored() {
             .expect("fixture perspective");
         for (predicate, target) in [
             ("flux://entry_type", "flux://has_channel"),
-            ("rdf://type", "flux://Channel"),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "flux://Channel",
+            ),
             ("flux://channel_name", "literal:string:Old"),
         ] {
             perspective
@@ -5895,7 +5952,7 @@ fn an_ambiguous_class_error_names_the_candidate_iris() {
 const TASK_A_SDNA: &str = r#"{
   "target_class": "a://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"a://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"a://Task"}
   ],
   "properties": [
     {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5906,7 +5963,7 @@ const TASK_A_SDNA: &str = r#"{
 const TASK_B_SDNA: &str = r#"{
   "target_class": "b://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"b://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"b://Task"}
   ],
   "properties": [
     {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5983,8 +6040,14 @@ async fn a_generated_write_on_a_shared_name_is_refused_naming_both_iris() {
     // Nothing was written: no instance typed against either class, no title.
     let perspective = crate::perspectives::get_perspective(&uuid).expect("perspective");
     for (predicate, target) in [
-        ("rdf://type", Some("a://Task")),
-        ("rdf://type", Some("b://Task")),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("a://Task"),
+        ),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("b://Task"),
+        ),
         ("a://task_title", None),
     ] {
         let links = perspective
@@ -6098,4 +6161,112 @@ async fn a_users_instance_calls_count_on_its_did() {
         p_queries_before + 1,
     );
     assert_eq!(user.queries.load(Ordering::Relaxed), u_queries_before + 1);
+}
+
+#[tokio::test]
+async fn include_unverified_is_per_read() {
+    use crate::mcp::tools::{labelled, perspectives::QueryLinksParams};
+    use crate::types::{Link, LinkExpression, LinkStatus};
+    let (p, _, _) = setup_perspective_no_llm(&[("User", USER_SDNA)]).await;
+    let uuid = p.persisted.load().uuid.clone();
+    let signer = crate::agent::signatures::TestSigner::generate();
+    let pred = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    for id in ["valid", "unknown", "unsigned", "private"] {
+        for (predicate, target) in [
+            (pred, "ns://User"),
+            ("ns://user_name", "literal:string:Alice"),
+        ] {
+            let data = Link {
+                source: format!("test://{id}"),
+                predicate: Some(predicate.into()),
+                target: target.into(),
+            };
+            let mut link: LinkExpression = if id == "unknown" {
+                signer.sign_anchored(data, 0)
+            } else {
+                signer.sign(data)
+            }
+            .into();
+            if id == "unsigned" {
+                link.proof.signature.clear();
+            }
+            link.status = Some(if id == "private" {
+                LinkStatus::Local
+            } else {
+                LinkStatus::Shared
+            });
+            p.viewed_as(Some(&signer.did))
+                .sparql_store
+                .add_link(&link)
+                .unwrap();
+        }
+    }
+    register_perspective(uuid.clone(), p);
+    let _guard = PerspectiveGuard(uuid.clone());
+    let h = Ad4mMcpHandler::new(admin_context(false));
+    for flag in [None, Some(true), Some(false)] {
+        let wide = flag == Some(true);
+        let links = parse(
+            &h.query_links(Parameters(QueryLinksParams {
+                perspective_id: uuid.clone(),
+                include_unverified: flag,
+                source: None,
+                predicate: Some(pred.into()),
+                target: Some("ns://User".into()),
+            }))
+            .await,
+        );
+        let rows = links.as_array().unwrap();
+        assert_eq!(rows.len(), if wide { 3 } else { 1 }, "{links}");
+        for (id, kind) in [
+            ("valid", "valid"),
+            ("unknown", "cantCheck"),
+            ("unsigned", "invalid"),
+        ] {
+            if id != "valid" && !wide {
+                continue;
+            }
+            let row = rows
+                .iter()
+                .find(|r| r["source"] == format!("test://{id}"))
+                .unwrap();
+            assert_eq!(row["proof"]["valid"], id == "valid", "{row}");
+            assert_eq!(row["verdict"]["kind"], kind, "{row}");
+        }
+        let instances = h
+            .instance_query(Parameters(InstanceQueryParams {
+                include_unverified: flag,
+                perspective_id: uuid.clone(),
+                class_name: "User".into(),
+                filter: None,
+                parent: None,
+                limit: None,
+                offset: None,
+            }))
+            .await;
+        let model: String = h.call(
+"perspective.modelQuery",
+json!({"uuid":uuid,"class_name":"User","query_json":json!({"includeUnverified":wide}).to_string()}),
+labelled("model")).await.unwrap();
+        let sparql: String = h.call(
+"perspective.querySparql",
+json!({"uuid":uuid,"includeUnverified":flag,"query":format!("SELECT ?s WHERE {{ ?s <{pred}> <ns://User> }}")}),
+labelled("sparql")).await.unwrap();
+        for result in [instances, model, sparql] {
+            assert!(result.contains("test://valid"), "{result}");
+            assert!(!result.contains("test://private"), "{result}");
+            for id in ["test://unknown", "test://unsigned"] {
+                assert_eq!(result.contains(id), wide, "{result}");
+            }
+        }
+        let one = h
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "User".into(),
+                base_uri: "test://unknown".into(),
+                include_unverified: flag,
+            }))
+            .await;
+        assert_eq!(parse(&one)["id"] == "test://unknown", wide, "{one}");
+    }
 }

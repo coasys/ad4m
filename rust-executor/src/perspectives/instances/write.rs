@@ -284,8 +284,8 @@ pub(crate) async fn create_with(
     // commit refuses with `ConcurrentWrite`). Read after the check, a winner's links committed
     // in between would be recorded as this call's expectation and both creates would succeed.
     //
-    // `fetch_instance` finds a record by the links of `existence_predicates` (the tiers of
-    // `shape_conformance_patterns` in `model_query::sparql_builder`). Those links are read as
+    // `fetch_instance` finds a record by the links of `existence_predicates` (what membership
+    // reads: `class_member` in `model_query::sparql_builder`). Those links are read as
     // they stand and recorded into the create's batch, so the commit
     // (`commit_batch_if`, which `mutate` runs for its own batch) refuses it as `ConcurrentWrite`
     // when a create of the same id landed in between. A caller's batch commits elsewhere, so the
@@ -296,7 +296,7 @@ pub(crate) async fn create_with(
     {
         let query = LinkQuery {
             source: Some(base_uri.clone()),
-            predicate: Some(predicate.to_string()),
+            predicate: Some(predicate),
             ..Default::default()
         };
         let held = perspective.get_links(&query).await.map_err(|e| {
@@ -714,7 +714,6 @@ pub(crate) async fn remove_with(
 /// Add an item to a collection property of an instance. Adding an item that is already in the
 /// collection writes nothing (`linksAdded: 0`); membership is read on the batch's effective
 /// graph, so a member the same batch dropped reads as out and one it added reads as in.
-
 /// Add to a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn add_to_collection_with(
     perspective: &mut PerspectiveInstance,
@@ -1052,7 +1051,6 @@ pub(super) async fn require_members_left(
 /// itself is untouched. Removing an item that is not in the collection writes nothing
 /// (`linksRemoved: 0`); membership is read on the batch's effective graph, and a member that
 /// exists only inside the batch leaves by cancelling its staged addition.
-
 /// Remove from a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn remove_from_collection_with(
     perspective: &mut PerspectiveInstance,

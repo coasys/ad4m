@@ -78,10 +78,6 @@ fn nonempty(value: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn nonempty_env(key: &str) -> Option<String> {
-    nonempty(std::env::var(key).ok())
-}
-
 /// MainNet bootstrap, relay and auth URLs. `lookup` reads one variable; production
 /// passes `|k| std::env::var(k).ok()`. A missing or blank value keeps the pinned URL.
 pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String, String, String) {
@@ -93,19 +89,23 @@ pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String,
     )
 }
 
-/// The fallback network URLs for proofs of `signer`: MainNet's pinned URLs for the MainNet
-/// signer (each one replaced when the matching `AD4M_UNYT_MAINNET_*` variable is set), the
-/// operator's for a test signer. They fill only a URL the provision leaves out (the
-/// provision's `network_config` comes first). `None` when a test signer has no URLs set.
-pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
+/// The fallback network URLs for proofs of `signer`. `lookup` reads one variable;
+/// production passes `|k| std::env::var(k).ok()`. The MainNet signer gets
+/// [`mainnet_network_urls`] (pinned, unless that variable is set and non-blank). A test
+/// signer gets the operator's three URLs, or `None` when any is missing or blank. These
+/// fill only a URL the provision leaves out (its `network_config` comes first).
+pub fn network_urls_for_signer(
+    signer: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<(String, String, String)> {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
-        return Some(mainnet_network_urls(|k| std::env::var(k).ok()));
+        return Some(mainnet_network_urls(lookup));
     }
     Some((
-        nonempty_env(TEST_BOOTSTRAP_URL_ENV)?,
-        nonempty_env(TEST_RELAY_URL_ENV)?,
-        nonempty_env(TEST_AUTH_URL_ENV)?,
+        nonempty(lookup(TEST_BOOTSTRAP_URL_ENV))?,
+        nonempty(lookup(TEST_RELAY_URL_ENV))?,
+        nonempty(lookup(TEST_AUTH_URL_ENV))?,
     ))
 }
 
@@ -461,10 +461,10 @@ fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
 #[derive(Debug, PartialEq, Eq)]
 enum FailedInstallState {
     /// The previous provision's DNA is the new one: the cell was kept, only network setup failed.
-    KeptCell,
-    PreviousCell,
-    NewCell,
-    NoCell,
+    Kept,
+    Previous,
+    New,
+    Missing,
 }
 
 fn failed_install_state(
@@ -474,13 +474,13 @@ fn failed_install_state(
 ) -> Result<FailedInstallState, AnyError> {
     match live {
         Some(hash) if hash == new_hash && previous.is_some_and(|p| p.dna_hash == new_hash) => {
-            Ok(FailedInstallState::KeptCell)
+            Ok(FailedInstallState::Kept)
         }
-        Some(hash) if hash == new_hash => Ok(FailedInstallState::NewCell),
+        Some(hash) if hash == new_hash => Ok(FailedInstallState::New),
         Some(hash) if previous.is_some_and(|p| p.dna_hash == hash) => {
-            Ok(FailedInstallState::PreviousCell)
+            Ok(FailedInstallState::Previous)
         }
-        None => Ok(FailedInstallState::NoCell),
+        None => Ok(FailedInstallState::Missing),
         Some(_) => Err(anyhow!(
             "failed install left an unknown alliance cell; refusing to restore mismatched settings"
         )),
@@ -511,11 +511,11 @@ async fn reconcile_failed_install(
         .map(serde_json::from_str::<StoredProvision>)
         .transpose()?;
     match failed_install_state(previous_provision.as_ref(), new_hash, live.as_deref())? {
-        FailedInstallState::PreviousCell => restore_provision(previous),
+        FailedInstallState::Previous => restore_provision(previous),
         state => {
             // Do not remove a kept or partially enabled wallet: it may have a source chain.
             // Keep its authenticated provision and capture its actual override key for retry.
-            if state != FailedInstallState::NoCell {
+            if state != FailedInstallState::Missing {
                 crate::unyt_service::capture_dna_hash().await?;
             }
             Err(anyhow!(failed_install_error(&state)))
@@ -526,10 +526,10 @@ async fn reconcile_failed_install(
 /// The error a failed install reports for a state that does not restore the previous provision.
 fn failed_install_error(state: &FailedInstallState) -> &'static str {
     match state {
-        FailedInstallState::KeptCell => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
-        FailedInstallState::NewCell => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
-        FailedInstallState::NoCell => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
-        FailedInstallState::PreviousCell => "previous wallet cell is installed; its provision was restored",
+        FailedInstallState::Kept => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
+        FailedInstallState::New => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
+        FailedInstallState::Missing => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
+        FailedInstallState::Previous => "previous wallet cell is installed; its provision was restored",
     }
 }
 
@@ -561,7 +561,7 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
         response,
         &agent_key,
         &trusted_signers(),
-        network_urls_for_signer,
+        |signer| network_urls_for_signer(signer, |k| std::env::var(k).ok()),
         |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
     )
     .await?;
@@ -743,7 +743,9 @@ mod tests {
             "relay_url": "https://elsewhere.example/relay",
             "auth_server_url": "https://1-0-0-auth.unyt.co"
         });
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.config.bootstrap_url, "https://1-0-0-bootstrap.unyt.co");
         assert_eq!(p.config.relay_url, "https://elsewhere.example/relay");
         assert_eq!(p.config.auth_server_url, "https://1-0-0-auth.unyt.co");
@@ -751,25 +753,74 @@ mod tests {
         // Left out: the signer's URLs fill the gap.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp.as_object_mut().unwrap().remove("network_config");
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.config.auth_server_url, "https://auth.test");
 
         // Plain http to a public host is refused.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp["network_config"]["relay_url"] = json!("http://relay.unyt.co");
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("relay_url"), "{err}");
     }
 
-    /// MainNet's signer gets MainNet's pinned URLs; a test signer only the operator's.
+    /// MainNet's signer gets the pinned URLs when the lookup is empty, and the operator's
+    /// overrides when it returns them. A blank override keeps the pinned URL. A test signer
+    /// gets URLs only when the lookup has all three. The lookup stands in for the
+    /// environment, so this test does not mutate it.
     #[test]
     fn mainnet_urls_are_pinned_and_a_test_signer_needs_operator_urls() {
         let m = JoiningConfig::mainnet();
+        let unset = |_: &str| None;
         assert_eq!(
-            network_urls_for_signer(&m.joining_server_signer),
-            Some((m.bootstrap_url.clone(), m.relay_url, m.auth_server_url))
+            network_urls_for_signer(&m.joining_server_signer, unset),
+            Some((
+                m.bootstrap_url.clone(),
+                m.relay_url.clone(),
+                m.auth_server_url.clone(),
+            ))
         );
-        assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner"), None);
+        assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner", unset), None);
+
+        let urls = network_urls_for_signer(&m.joining_server_signer, |key| match key {
+            MAINNET_RELAY_URL_ENV => Some("  https://relay.override  ".to_string()),
+            MAINNET_AUTH_URL_ENV => Some("   ".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            urls,
+            Some((
+                m.bootstrap_url.clone(),
+                "https://relay.override".to_string(),
+                m.auth_server_url,
+            ))
+        );
+
+        // One missing operator URL is the same as none: the provision cannot be half-filled.
+        assert_eq!(
+            network_urls_for_signer("uhCAkSomeTestSigner", |key| match key {
+                TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+                TEST_RELAY_URL_ENV => Some("https://relay.test".to_string()),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            network_urls_for_signer("uhCAkSomeTestSigner", |key| match key {
+                TEST_BOOTSTRAP_URL_ENV => Some("https://bs.test".to_string()),
+                TEST_RELAY_URL_ENV => Some(" https://relay.test ".to_string()),
+                TEST_AUTH_URL_ENV => Some("https://auth.test".to_string()),
+                _ => None,
+            }),
+            Some((
+                "https://bs.test".to_string(),
+                "https://relay.test".to_string(),
+                "https://auth.test".to_string(),
+            ))
+        );
     }
 
     /// Each MainNet URL can be replaced. A blank value keeps the pinned one.
@@ -792,7 +843,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.membrane_proof, proof);
         assert_eq!(p.dna_hash, f.dna.to_string());
         assert_eq!(p.config.network_seed, "prod-1-0-0");
@@ -816,7 +869,9 @@ mod tests {
         let other = SigningKey::from_bytes(&[8u8; 32]);
         let proof = make_proof(&other, &f.agent, &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another key"), "{err}");
     }
 
@@ -846,7 +901,9 @@ mod tests {
         rmpv::encode::write_value(&mut out, &env).unwrap();
         let tampered = base64::engine::general_purpose::STANDARD.encode(out);
         let resp = index_response(&f, &tampered, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("does not verify"), "{err}");
     }
 
@@ -855,7 +912,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &agent_from_core([1u8; 32]), &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another agent"), "{err}");
     }
 
@@ -864,7 +923,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &dna_from_core([6u8; 32]));
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another DNA"), "{err}");
     }
 
@@ -873,7 +934,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let resp = json!({ "membrane_proofs": { f.dna.to_string(): proof } });
-        assert!(auth(&f, &resp, &[f.signer.clone()]).await.is_err());
+        assert!(auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -887,7 +950,7 @@ mod tests {
         let p = auth(
             &f,
             &index_response(&f, &proof, &f.signer),
-            &[f.signer.clone()],
+            std::slice::from_ref(&f.signer),
         )
         .await
         .unwrap();
@@ -967,7 +1030,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let response = index_response(&f, &format!(" {proof}\n"), &f.signer);
-        let stored = auth(&f, &response, &[f.signer.clone()]).await.unwrap();
+        let stored = auth(&f, &response, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(stored.membrane_proof, proof);
         assert!(base64::engine::general_purpose::STANDARD
             .decode(&stored.membrane_proof)
@@ -984,15 +1049,15 @@ mod tests {
         };
         assert_eq!(
             failed_install_state(Some(&previous), "B", Some("B")).unwrap(),
-            FailedInstallState::NewCell
+            FailedInstallState::New
         );
         assert_eq!(
             failed_install_state(Some(&previous), "B", Some("A")).unwrap(),
-            FailedInstallState::PreviousCell
+            FailedInstallState::Previous
         );
         assert_eq!(
             failed_install_state(Some(&previous), "B", None).unwrap(),
-            FailedInstallState::NoCell
+            FailedInstallState::Missing
         );
         assert!(failed_install_state(Some(&previous), "B", Some("unknown")).is_err());
     }
@@ -1007,7 +1072,7 @@ mod tests {
             agent_key: "agent".into(),
         };
         let state = failed_install_state(Some(&previous), "A", Some("A")).unwrap();
-        assert_eq!(state, FailedInstallState::KeptCell);
+        assert_eq!(state, FailedInstallState::Kept);
         let error = failed_install_error(&state);
         assert!(error.starts_with("network configuration of the kept wallet cell failed"));
         assert!(error.contains("source chain is intact"));

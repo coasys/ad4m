@@ -73,7 +73,7 @@ pub fn scalar_relation(name: &str, predicate: &str) -> ShapeProperty {
 /// Helper: build a ShapeProperty for a literal-valued collection relation
 /// (declares `sh:datatype`, so `literal:<type>:<value>` wire form is
 /// decoded on hydration — the `@HasMany({ datatype: "xsd:string" })`
-/// case in TypeScript). Use `xsd://string` for the common
+/// case in TypeScript). Use `http://www.w3.org/2001/XMLSchema#string` for the common
 /// `HasMany<string>` scenario.
 pub fn relation_with_datatype(name: &str, predicate: &str, datatype: &str) -> ShapeProperty {
     let mut p = relation(name, predicate);
@@ -158,19 +158,27 @@ impl StaticShapeResolver {
 impl ShapeResolver for StaticShapeResolver {
     /// The shape registered under `class_name`, else (for a target class IRI,
     /// as classification asks) the one registered under its name: the
-    /// fixtures hold one class per name.
+    /// fixtures hold one class per name. A shape found by IRI answers with that
+    /// IRI as its target class, as a shape read from a store does: membership is
+    /// read from the type index under that IRI.
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, Error> {
         let shapes = self.shapes.read().unwrap();
-        shapes
-            .get(class_name)
-            .or_else(|| shapes.get(&class_name_of(class_name)))
-            .cloned()
-            .ok_or_else(|| {
-                anyhow!(
-                    "StaticShapeResolver: no shape registered for '{}'",
-                    class_name
-                )
-            })
+        if let Some(shape) = shapes.get(class_name) {
+            return Ok(shape.clone());
+        }
+        let found = shapes.get(&class_name_of(class_name)).ok_or_else(|| {
+            anyhow!(
+                "StaticShapeResolver: no shape registered for '{}'",
+                class_name
+            )
+        })?;
+        Ok(Arc::new(ModelShape {
+            target_class: class_name.to_string(),
+            shape_uri: found.shape_uri.clone(),
+            properties: found.properties.clone(),
+            include_relations: found.include_relations.clone(),
+            interpretation_hint: None,
+        }))
     }
 }
 
@@ -184,7 +192,9 @@ pub async fn execute_model_query_from_json(
     shape_json: &str,
 ) -> Result<super::types::ModelQueryResult, Error> {
     let (resolver, shape) = StaticShapeResolver::from_json(class_name, shape_json)?;
-    super::query::execute_model_query(store, shape.as_ref(), query_input, &resolver).await
+    // The links of a test are one author's: read them as that author.
+    let view = store.as_sole_private_owner();
+    super::query::execute_model_query(&view, shape.as_ref(), query_input, &resolver).await
 }
 
 /// Test wrapper for `evaluate_getters_batch` that takes shape JSON.
@@ -205,23 +215,51 @@ pub fn evaluate_getters_batch_from_json(
     )
 }
 
+/// `YYYY-MM-DDTHH:MM:SSSSZ` with a seconds field past 59 (a counter the fixtures use to order
+/// their links), as the instant that many seconds after `HH:MM:00`.
+fn over_range_seconds(ts: &str) -> Option<DateTime<Utc>> {
+    let (date, time) = ts.strip_suffix('Z')?.split_once('T')?;
+    let mut parts = time.split(':');
+    let (hour, minute, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let base = DateTime::<Utc>::from_str(&format!("{date}T{hour}:{minute}:00Z")).ok()?;
+    let seconds: i64 = seconds.parse().ok()?;
+    Some(base + chrono::Duration::seconds(seconds))
+}
+
 /// A link signed for real ([`TestSigner`]), stored with `ts` as its timestamp.
 ///
-/// Reads that count only verified links — the classifier
-/// (`subject_classes_of`), every read a `LinkGuard` joins — see a fixture's
-/// links the same way the unguarded reads always did only when their
-/// signature holds, and the signature covers the stored timestamp, so it must
+/// The store admits a link to the default graph only when its signature holds
+/// (the classifier, `subject_classes_of`, and every default read see admitted
+/// links alone), and the signature covers the stored timestamp, so it must
 /// name a date. `ts` stays verbatim when it parses (tests read the timestamp
 /// back) and maps to epoch millis for a bare number, the forms the
 /// classifier's fixtures use — different `ts` values still mint different
 /// links. Anything else stays verbatim too: signed or not its timestamp never
 /// parses, so it never counts, exactly as a fake proof never did.
 pub fn signed_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
+    signed_link_by(&TestSigner::generate(), source, predicate, target, ts)
+}
+
+/// [`signed_link`] signed by `signer`: links of one author.
+pub fn signed_link_by(
+    signer: &TestSigner,
+    source: &str,
+    predicate: &str,
+    target: &str,
+    ts: &str,
+) -> LinkExpression {
     let (at, timestamp) = match DateTime::<Utc>::from_str(ts) {
         Ok(at) => (at, ts.to_string()),
         Err(_) => match ts.parse::<i64>() {
             Ok(ms) => {
                 let at = DateTime::<Utc>::from_timestamp_millis(ms).expect("epoch millis");
+                (at, at.to_rfc3339_opts(SecondsFormat::Millis, true))
+            }
+            Err(_) if over_range_seconds(ts).is_some() => {
+                let at = over_range_seconds(ts).expect("checked");
                 (at, at.to_rfc3339_opts(SecondsFormat::Millis, true))
             }
             Err(_) => {
@@ -237,7 +275,7 @@ pub fn signed_link(source: &str, predicate: &str, target: &str, ts: &str) -> Lin
         },
     };
     let mut le = LinkExpression::from(
-        TestSigner::generate().sign_at(
+        signer.sign_at(
             Link {
                 source: source.to_string(),
                 predicate: Some(predicate.to_string()),
@@ -293,5 +331,83 @@ pub fn inst_links(source: &str, links: Vec<(&str, &str)>) -> InstanceLinks {
                 )
             })
             .collect(),
+    }
+}
+
+/// Give a bare test store type-index rules: those of the classes registered in the store, of
+/// each shape in `roots`, and of every class their relations name. A store of a perspective
+/// gets its rules when a shape is installed and is left alone; a fixture store has no
+/// perspective, so its rules grow with each class it is queried for.
+///
+/// Which links count in a real index is `index_membership_tests` and
+/// `sparql_store::type_index`.
+pub(crate) fn ensure_type_rules(
+    store: &crate::perspectives::sparql_store::SparqlStore,
+    roots: &[&ModelShape],
+    resolver: &dyn ShapeResolver,
+) {
+    use crate::perspectives::sparql_store::type_index::TypeRules;
+    use crate::perspectives::sparql_store::EvalStop;
+    use crate::perspectives::subject_classes_of::{class_rules, concrete_subject_classes};
+    let current = store.type_rules();
+    if !current.fixture && !current.classes.is_empty() {
+        return;
+    }
+    let mut rules: TypeRules = (*current).clone();
+    rules.fixture = true;
+    let mut add = |found: Vec<_>| {
+        for rule in found {
+            let rule: crate::perspectives::sparql_store::type_index::ClassRule = rule;
+            rules.classes.retain(|held| held.class != rule.class);
+            rules.classes.push(rule);
+        }
+    };
+    let registered =
+        concrete_subject_classes(&EvalStop::none(), store).expect("registered classes");
+    add(class_rules(resolver, registered));
+
+    // The roots as they are (a view is not what the resolver answers for its class), then the
+    // classes their relations name.
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let names = |shape: &ModelShape| -> Vec<String> {
+        shape
+            .include_relations
+            .iter()
+            .map(|r| r.target().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    for root in roots {
+        targets.extend(names(root));
+    }
+    while let Some(target) = targets.pop() {
+        if seen.contains(&target) {
+            continue;
+        }
+        if let Ok(found) = resolver.get_shape(&target) {
+            targets.extend(names(&found));
+            add(class_rules(resolver, [target.clone()]));
+        }
+        seen.push(target);
+    }
+    for root in roots {
+        let triples = crate::perspectives::subject_classes_of::membership_triples(root);
+        let mut rule = crate::perspectives::sparql_store::type_index::ClassRule {
+            class: root.target_class.clone(),
+            flags: Vec::new(),
+            required: Vec::new(),
+            single: crate::perspectives::subject_classes_of::single_valued(root),
+        };
+        for (predicate, value) in triples {
+            match value {
+                Some(value) => rule.flags.push((predicate, value)),
+                None => rule.required.push(predicate),
+            }
+        }
+        add(vec![rule]);
+    }
+    if rules != *current {
+        store.set_type_rules(rules).expect("type rules");
     }
 }

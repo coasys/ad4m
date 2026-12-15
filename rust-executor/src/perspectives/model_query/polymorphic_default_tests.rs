@@ -15,16 +15,14 @@ fn make_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpre
     crate::perspectives::model_query::test_helpers::signed_link(source, predicate, target, ts)
 }
 
-/// Fixture links carry no verifiable proof, so reads opt in to unverified rows.
+/// A query by the agent that owns every private link of the fixture.
 async fn fixture_query(
     store: &SparqlStore,
     shape: &ModelShape,
     query: &ModelQueryInput,
     resolver: &dyn super::types::ShapeResolver,
 ) -> Result<ModelQueryResult, deno_core::anyhow::Error> {
-    let mut query = query.clone();
-    query.include_unverified = Some(true);
-    super::query::execute_model_query(store, shape, &query, resolver).await
+    super::query::execute_model_query(&store.as_sole_private_owner(), shape, query, resolver).await
 }
 
 /// `Placement.node` and `TaskBlock.extractedFrom` are untyped; `node_poly` and
@@ -89,7 +87,12 @@ fn world(extracted: bool) -> SparqlStore {
         "we://models/EdgeRoute",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
     for (s, p, t) in [
@@ -160,8 +163,7 @@ async fn declared_polymorphic_applies_through_a_union() {
     ] {
         let (resolver, _) = shapes(true, true);
         let store = world(true);
-        let mut query = q(json!({ "include": { "node": node_wire } }));
-        query.include_unverified = Some(true);
+        let query = q(json!({ "include": { "node": node_wire } }));
         let classes = vec!["Placement".to_string(), "EdgeRoute".to_string()];
         let result = super::union::execute_union_query(&store, &classes, &query, &resolver)
             .await
@@ -295,7 +297,7 @@ fn status_world() -> SparqlStore {
         .map(|c| {
             shared(
                 &format!("we://models/{c}"),
-                "rdf://type",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 "ad4m://SubjectClass",
             )
         })
@@ -367,8 +369,8 @@ fn shared_reading() -> Vec<(String, String)> {
 }
 
 /// A target classified as a more specific class through a link the read does
-/// not admit (Local under `linkStatus: SHARED`, unverified without
-/// `includeUnverified`) is not dropped: its group query does not return it, so
+/// not admit (Local under `linkStatus: SHARED`, or unverified) is not
+/// dropped: its group query does not return it, so
 /// it is read as the next class it conforms to, the one the admitted links
 /// support.
 #[tokio::test]
@@ -376,9 +378,14 @@ async fn polymorphic_target_typed_only_by_an_unadmitted_link_falls_back() {
     let (resolver, holder, _) = status_shapes();
     let store = status_world();
     let query = q(json!({ "linkStatus": "SHARED", "include": { "items": true } }));
-    let result = super::query::execute_model_query(&store, holder.as_ref(), &query, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        holder.as_ref(),
+        &query,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         item_classes(&result.instances[0]["items"]),
         shared_reading(),
@@ -394,9 +401,14 @@ async fn nested_polymorphic_target_typed_only_by_an_unadmitted_link_falls_back()
     let store = status_world();
     let query = q(json!({ "linkStatus": "SHARED",
         "include": { "holder": { "include": { "items": true } } } }));
-    let result = super::query::execute_model_query(&store, shelf.as_ref(), &query, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        shelf.as_ref(),
+        &query,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         item_classes(&result.instances[0]["holder"]["items"]),
         shared_reading(),
@@ -414,22 +426,31 @@ async fn polymorphic_target_admitted_by_the_read_keeps_its_specific_class() {
     let expected = pairs(&[
         ("we://t/1", "Special"),
         ("we://t/2", "Special"),
-        // t/3's `Special` link does not verify. The classifier counts only
-        // verified links whatever `includeUnverified` says (it decides what a
-        // node *is*), so t/3 stays `Base` here.
+        // t/3's `Special` link does not verify, so it is not admitted and t/3
+        // stays `Base`.
         ("we://t/3", "Base"),
     ]);
 
     let top = q(json!({ "include": { "items": true } }));
-    let result = fixture_query(&store, holder.as_ref(), &top, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        holder.as_ref(),
+        &top,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(item_classes(&result.instances[0]["items"]), expected);
 
     let nested = q(json!({ "include": { "holder": { "include": { "items": true } } } }));
-    let result = fixture_query(&store, shelf.as_ref(), &nested, &resolver)
-        .await
-        .unwrap();
+    let result = super::query::execute_model_query(
+        &store.as_sole_private_owner(),
+        shelf.as_ref(),
+        &nested,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         item_classes(&result.instances[0]["holder"]["items"]),
         expected

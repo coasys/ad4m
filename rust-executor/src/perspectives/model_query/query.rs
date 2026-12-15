@@ -14,14 +14,14 @@ use super::getters::evaluate_getters;
 use super::hydration::{
     filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
 };
+use super::index_path;
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
 use super::relations::{resolve_includes_recursive, resolve_reverse_relations};
 use super::sparql_builder::{
-    all_where_pushable, build_count_sparql, build_instance_sparql, created_at_query, ids_query,
-    level_limits, link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter,
-    LinkGuard, ANCHOR_VAR,
+    all_where_pushable, build_count_sparql, build_instance_sparql, created_at_query,
+    hydrated_links, ids_query, level_limits, per_anchor_limit, ANCHOR_VAR,
 };
 use super::types::{
     InstanceQueryPlan, ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, Scope,
@@ -51,7 +51,7 @@ fn walk_roots(query: &ModelQueryInput) -> Option<(Vec<String>, String, ScopeDire
 }
 
 /// Everything each of `starts` reaches over `edges` in one or more steps,
-/// following only links `guard` admits, as `(start, reached)` pairs without
+/// following only the links `store` holds, as `(start, reached)` pairs without
 /// duplicates, nearest first: every pair one hop out, then two, up to
 /// `max_depth` hops when that is set.
 ///
@@ -69,13 +69,12 @@ pub(super) fn guarded_reach(
     starts: &[String],
     edges: &[ContainmentEdge],
     direction: ScopeDirection,
-    guard: LinkGuard,
     max_depth: Option<usize>,
 ) -> Result<Vec<(String, String)>, Error> {
     // `?s` is always the frontier end of the step, `?o` the node it reaches.
     let step = match direction {
-        ScopeDirection::Out => contains_patterns(edges, "?s", "?o", guard),
-        ScopeDirection::In => contains_patterns(edges, "?o", "?s", guard),
+        ScopeDirection::Out => contains_patterns(edges, "?s", "?o"),
+        ScopeDirection::In => contains_patterns(edges, "?o", "?s"),
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
@@ -121,10 +120,9 @@ pub(super) fn guarded_reach(
 }
 
 /// `query` with its walk made (see [`ModelQueryInput::walked`]), or `None`
-/// when its scope needs none: a transitive traversal over containment, one
-/// bounded by `maxDepth`, or one under a guard that restricts links. A
-/// traversal over one predicate with an open guard and no bound is left to
-/// the `+` path.
+/// when its scope needs none: a transitive traversal over containment, or one
+/// bounded by `maxDepth`. A traversal over one predicate with no bound is left
+/// to the `+` path, which reads the dataset the query runs on.
 pub(super) fn with_walk(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -144,14 +142,13 @@ pub(super) fn with_walk(
     if query.walked.is_some() {
         return Ok(None);
     }
-    let guard = LinkGuard::of(query);
     let edges: Vec<ContainmentEdge> = match predicate {
         None => query
             .containment
             .clone()
             .unwrap_or_else(has_child_only)
             .to_vec(),
-        Some(_) if guard.is_open() && max_depth.is_none() => return Ok(None),
+        Some(_) if max_depth.is_none() => return Ok(None),
         Some(predicate) => match validate_iri(predicate) {
             Ok(safe) => vec![ContainmentEdge {
                 predicate: safe.to_string(),
@@ -166,7 +163,7 @@ pub(super) fn with_walk(
         .filter(|id| validate_iri(id).is_ok())
         .cloned()
         .collect();
-    let pairs = guarded_reach(stop, store, &anchors, &edges, *direction, guard, *max_depth)?;
+    let pairs = guarded_reach(stop, store, &anchors, &edges, *direction, *max_depth)?;
     Ok(Some(ModelQueryInput {
         walked: Some(pairs),
         ..query.clone()
@@ -219,12 +216,13 @@ pub(super) fn order_fully_pushable(
         Some(order) => {
             order.len() == 1 && {
                 let name = &order[0].0;
-                if name == "timestamp" || name == "createdAt" || name == "updatedAt" {
-                    true
-                } else if shape
-                    .properties
-                    .iter()
-                    .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
+                if name == "timestamp"
+                    || name == "createdAt"
+                    || name == "updatedAt"
+                    || shape
+                        .properties
+                        .iter()
+                        .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
                 {
                     true
                 } else if name.starts_with('$') {
@@ -627,6 +625,14 @@ pub(super) async fn execute_model_query_inner(
     resolver: &dyn ShapeResolver,
     depth: u8,
 ) -> Result<ModelQueryResult, Error> {
+    // `linkStatus` picks the stores of the dataset the query reads.
+    let caller_store = store;
+    let dataset = store.for_query(query_input.link_status.as_ref());
+    let store = &dataset;
+    #[cfg(test)]
+    if depth == 0 {
+        super::test_helpers::ensure_type_rules(store, &[shape], resolver);
+    }
     if depth > MAX_INCLUDE_DEPTH {
         log::warn!(
             "Include resolution depth {} exceeded for class '{}'; returning empty",
@@ -642,8 +648,7 @@ pub(super) async fn execute_model_query_inner(
 
     refuse_unanswerable_scope(query_input)?;
 
-    // A transitive scope over containment, bounded by `maxDepth`, or under a
-    // guard that restricts links is walked here and handed to the builder as
+    // A transitive scope over containment, or bounded by `maxDepth`, is walked here and handed to the builder as
     // pairs (see `ModelQueryInput::walked`), so the rows, the page and the
     // count all read the same walk.
     let walked_input = with_walk(stop, store, query_input)?;
@@ -912,6 +917,8 @@ pub(super) async fn execute_model_query_inner(
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
+    // The scope's size when the scope index gave the page (see `index_path`).
+    let mut index_total: Option<usize> = None;
     // Cursor mode: size of the id page and its last `(first timestamp, id)`.
     let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
@@ -946,24 +953,44 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    let page_json = store.query_async(stop, &pagination_subquery).await?;
-                    let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
-                    if let Some(n) = anchor_limit {
-                        slice_per_anchor(&mut page_results, n);
+                    // The scope index gives the page when the store applies the
+                    // window and the query is one it answers exactly; otherwise
+                    // the SPARQL id phase does. The index does not page by a
+                    // cursor, so a cursor query always takes the id phase.
+                    let indexed = match &sparql_pagination {
+                        Some(pg)
+                            if window_pushed
+                                && anchor_limit.is_none()
+                                && walk.is_none()
+                                && keyset.is_none() =>
+                        {
+                            index_path::index_page(stop, store, shape, query_input, pg)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(page) = indexed {
+                        index_total = page.total;
+                        page.ids
+                    } else {
+                        let page_json = store.query_async(stop, &pagination_subquery).await?;
+                        let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
+                        if let Some(n) = anchor_limit {
+                            slice_per_anchor(&mut page_results, n);
+                        }
+                        if keyset.is_some() {
+                            let last = page_results.last().and_then(|r| {
+                                Some((
+                                    r["_first_ts"].as_str()?.to_string(),
+                                    r["source"].as_str()?.to_string(),
+                                ))
+                            });
+                            page_tail = Some((page_results.len(), last));
+                        }
+                        page_results
+                            .iter()
+                            .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
+                            .collect()
                     }
-                    if keyset.is_some() {
-                        let last = page_results.last().and_then(|r| {
-                            Some((
-                                r["_first_ts"].as_str()?.to_string(),
-                                r["source"].as_str()?.to_string(),
-                            ))
-                        });
-                        page_tail = Some((page_results.len(), last));
-                    }
-                    page_results
-                        .iter()
-                        .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
-                        .collect()
                 }
             };
 
@@ -975,18 +1002,9 @@ pub(super) async fn execute_model_query_inner(
                 // Every id the store answered, whatever its text: an id that cannot sit in `<…>`
                 // (a space, a quote) is matched by `STR`, escaped.
                 let source_constraint = values_or_str_filter("source", &ordered_ids);
-                let local_status = local_status_filter(shape);
-                let link_status = link_status_filter(query_input.link_status.as_ref());
-                let proof_valid = proof_valid_filter(query_input.verification());
+                let links = hydrated_links(shape, &predicate_filter);
                 let property_sparql = format!(
-                    r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
-    {source_constraint}
-{predicate_filter}    ?source ?predicate ?target .
-    ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
-    FILTER(isIRI(?predicate))
-    ?_reifier <ad4m://ontology/author> ?author .
-    ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}{local_status}}}"#
+                    "SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{\n    {source_constraint}\n{links}}}"
                 );
                 let result_json = store.query_async(stop, &property_sparql).await?;
                 serde_json::from_str(&result_json)?
@@ -1045,14 +1063,7 @@ pub(super) async fn execute_model_query_inner(
         .filter(|p| read_before_window.contains(&p.name) || is_returned(&p.name))
         .map(|p| (p.name.clone(), p.predicate.clone(), p.is_scalar_relation))
         .partition(|(name, _, _)| read_before_window.contains(name));
-    resolve_reverse_relations(
-        stop,
-        store,
-        &mut instances,
-        &reverse_before_window,
-        query_input.link_status.as_ref(),
-        query_input.verification(),
-    )?;
+    resolve_reverse_relations(stop, store, &mut instances, &reverse_before_window)?;
 
     // Apply post-hydration where-clause filters
     if let Some(ref where_clause) = query_input.where_clause {
@@ -1102,6 +1113,8 @@ pub(super) async fn execute_model_query_inner(
     } else if walk.is_some() {
         Some(instances.len())
     } else if let Some(total) = page_total {
+        Some(total)
+    } else if let Some(total) = index_total {
         Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
@@ -1192,14 +1205,7 @@ pub(super) async fn execute_model_query_inner(
     .await?;
 
     // The reverse relations the filter and sort did not read, for the page only.
-    resolve_reverse_relations(
-        stop,
-        store,
-        &mut paginated,
-        &reverse_on_page,
-        query_input.link_status.as_ref(),
-        query_input.verification(),
-    )?;
+    resolve_reverse_relations(stop, store, &mut paginated, &reverse_on_page)?;
 
     // Evaluate property/relation getters (post-pagination), only for what the query returns: they
     // run after the filter and sort, so those never read a getter's value.
@@ -1212,8 +1218,6 @@ pub(super) async fn execute_model_query_inner(
             shape,
             returned_keys.as_deref(),
             deep_query,
-            query_input.link_status.as_ref(),
-            query_input.verification(),
         )?;
     }
 
@@ -1222,14 +1226,13 @@ pub(super) async fn execute_model_query_inner(
         if !paginated.is_empty() && !shape.include_relations.is_empty() {
             resolve_includes_recursive(
                 stop,
-                store,
+                caller_store,
                 &mut paginated,
                 include,
                 shape,
                 resolver,
                 depth,
                 query_input.link_status.as_ref(),
-                query_input.verification(),
             )
             .await?;
         }
@@ -1246,16 +1249,7 @@ pub(super) async fn execute_model_query_inner(
     };
 
     // After `filter_properties`, so a `properties` selection cannot strip it.
-    attach_links(
-        stop,
-        store,
-        shape,
-        &link_keys,
-        query_input.link_status.as_ref(),
-        query_input.verification(),
-        &mut final_instances,
-    )
-    .await?;
+    attach_links(stop, store, shape, &link_keys, &mut final_instances).await?;
 
     // Attach projection results
     if let Some(ref projections) = query_input.projections {
@@ -1267,8 +1261,6 @@ pub(super) async fn execute_model_query_inner(
             shape,
             resolver,
             depth,
-            query_input.link_status.as_ref(),
-            query_input.verification(),
         )
         .await?;
     }
@@ -1340,6 +1332,7 @@ fn read_before_window(query: &ModelQueryInput) -> HashSet<String> {
 /// property with a non-`None` `resolve_language` falls in this bucket:
 ///   - `Some("literal")` → signed-envelope literal (per-value provenance).
 ///   - `Some(<addr>)`    → expression on that custom language.
+///
 /// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
 /// None`) are left untouched by the per-value check below.
 ///

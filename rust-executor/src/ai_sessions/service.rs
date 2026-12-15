@@ -755,14 +755,12 @@ pub(crate) static ENDED_TURN_WARNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// start into. One-shot: the next delete consumes the pair, sets `reached` and spins
 /// on `open` there.
 #[cfg(test)]
-static DELETE_PAUSE: Lazy<
-    Mutex<
-        Option<(
-            Arc<std::sync::atomic::AtomicBool>,
-            Arc<std::sync::atomic::AtomicBool>,
-        )>,
-    >,
-> = Lazy::new(|| Mutex::new(None));
+type DeletePauseSlot = Option<(
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+)>;
+#[cfg(test)]
+static DELETE_PAUSE: Lazy<Mutex<DeletePauseSlot>> = Lazy::new(|| Mutex::new(None));
 
 /// Arms the pause inside `delete`. One-shot, so a test arms it again for another go.
 #[cfg(test)]

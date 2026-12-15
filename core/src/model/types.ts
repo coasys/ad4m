@@ -379,6 +379,7 @@ export function isIncludeProjection(val: unknown): val is IncludeProjection {
 }
 
 export type Query = {
+  includeUnverified?: boolean;
   /** Filter to instances that are the target of a link from a given parent. */
   parent?: Scope;
   properties?: string[];
@@ -434,47 +435,23 @@ export type Query = {
    * Relations include typed `@HasMany` / `@HasOne` relations, which are filled
    * by the conformance getter the SDK generates: the executor adds the status
    * check to that getter's relation link. A hand-written `getter` is run as
-   * written, so it reads links of any status unless it checks
-   * `<ad4m://ontology/status>` itself.
+   * written, over the same links as the rest of the read.
    *
    * Included relations and the instances a `$` projection hydrates inherit
    * the setting, unless an include's sub-query sets its own. The `__links`
    * rows (see {@link Query.links}) are restricted the same way.
    *
-   * Combines with {@link Query.includeUnverified}: a link must have the
-   * requested status **and** pass the provenance policy on that same link.
-   * The default admits signed links and records marked by the mount engine.
-   * Other unsigned links require `includeUnverified: true`.
+   * No status reads a link whose signature did not verify: a read sees only
+   * links with a valid signature.
    *
    * Scope: this restricts the links that hydrate an instance and the links
-   * that *select* it (`where`, the class's flags, `count`/`totalCount`, `$`
-   * projections, `parent` scopes and the order behind `limit`/`offset`). So an
-   * instance is returned under `'local'` only when it is flagged in a Local
-   * link, and under `'shared'` only when it is flagged in a Shared one.
+   * that select it by value (`where`, `count`/`totalCount`, `$` projections,
+   * `parent` scopes and the order behind `limit`/`offset`). Class membership
+   * is read from the executor's type index, not from links of the read: under
+   * `'shared'` an instance must be a member through Shared links only; under
+   * `'local'` and with no status it is a member through Shared or Local links.
    */
   linkStatus?: LinkStatus;
-  /**
-   * Also hydrate from links whose signature did not verify.
-   *
-   * By default the executor reads signed links and unsigned records marked by
-   * the mount engine. The latter carry language-provided author and time,
-   * without authenticating that author. Other unverified links are withheld.
-   * This includes a typed relation's generated conformance getter. A `getter` you
-   * write yourself runs as written, so it reads unverified links unless it
-   * joins the link's `ad4m://ontology/proofValid` itself. Set this to
-   * `true` only to *display* an unverified claim, e.g. a UI that marks a value
-   * as unverified. Flow evidence uses a signed-only query policy, which also
-   * excludes unsigned mounted records.
-   *
-   * Included relations inherit the setting unless their sub-query sets its own.
-   *
-   * The same applies to the rows under `__links` and to what *selects* an
-   * instance: `where` (including a per-link `author`), the class's flags,
-   * `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes
-   * and `$` projections, `transitive` ones included. With `true`, selection
-   * reads unverified links too.
-   */
-  includeUnverified?: boolean;
   /**
    * Return the individual links behind each instance, with their own author,
    * timestamp, signature and signature verdict, under `instance.__links`. For
@@ -693,8 +670,6 @@ export type TypedRelationSubQuery<U extends Ad4mModel> = {
   offset?: number;
   /** See {@link Query.linkStatus}. Inherited from the parent query when unset. */
   linkStatus?: LinkStatus;
-  /** See {@link Query.includeUnverified}. Inherited from the parent query when unset. */
-  includeUnverified?: boolean;
   links?: string[];
 };
 
@@ -761,8 +736,6 @@ type StrictTypedQuery<T extends Ad4mModel> = {
   deepQuery?: boolean;
   /** See {@link Query.linkStatus}. */
   linkStatus?: LinkStatus;
-  /** See {@link Query.includeUnverified}. */
-  includeUnverified?: boolean;
   links?: string[];
 };
 

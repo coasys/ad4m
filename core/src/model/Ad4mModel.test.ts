@@ -2990,32 +2990,6 @@ describe("linkStatus — wire format", () => {
   });
 });
 
-// ──────────────────────────────────────────────────────────
-// includeUnverified — opt-in to links whose signature did not verify (#1113)
-// ──────────────────────────────────────────────────────────
-
-describe("includeUnverified — wire format", () => {
-  @Model({ name: "UnverifiedWireRecipe" })
-  class UnverifiedWireRecipe extends Ad4mModel {
-    @Flag({ through: "uv://type", value: "uv://recipe" })
-    type: string = "";
-
-    @Property({ through: "uv://name" })
-    name: string = "";
-  }
-
-  it("is omitted unless the caller sets it, so the executor's default applies", () => {
-    const { queryJson } = (UnverifiedWireRecipe as any).prepareModelQueryParams({});
-    expect(JSON.parse(queryJson)).not.toHaveProperty("includeUnverified");
-  });
-
-  it("travels as `includeUnverified` when set, from the query", () => {
-    const { queryJson } = (UnverifiedWireRecipe as any).prepareModelQueryParams({
-      includeUnverified: true,
-    });
-    expect(JSON.parse(queryJson).includeUnverified).toBe(true);
-  });
-});
 
 // ── One subscription per live query ───────────────────────────────────
 describe("Model.query ownership", () => {

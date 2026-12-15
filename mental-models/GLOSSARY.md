@@ -32,6 +32,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **AI task** (`AITask`, `ai.addTask`, `tasks` table): A stored system prompt with examples, bound to one AI model. `ai.prompt` sends a prompt through a task. Example: "The AI task `summarise` holds the system prompt for summaries." [AI service](agents/executor/services/ai.md)
 
+**Admitted link** (`proofValid` true, the store's default graph): A link whose verdict is `valid`. The store keeps it in its default graph and every other link in the graph `ad4m://graph/unadmitted`, so a client sees only admitted links unless the read is widened. Example: "A link with the verdict `cantCheck` is not admitted until a re-check judges it `valid`." [Oxigraph store](perspectives/links/oxigraph-store.md)
+
 **ALDK** (`ad4m-ldk/`, `defineLanguage`, `ad4m_language!`): The AD4M Language Development Kit. Developers use it to write languages in TypeScript or in Rust compiled to WASM. Example: "This link language uses the ALDK `defineLanguage`." [Language interface](languages/runtime/interface.md)
 
 **Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood` and `perspective`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
@@ -65,6 +67,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Capability request** (`agent.requestCapability`, `agent.permitCapability`, `agent.generateJwt`): An app's request for a set of capabilities on one agent. The operator, or a session of that agent with `agent/PERMIT`, approves it, and the app redeems it with a six-digit code. Example: "The app sends a capability request and shows the six-digit code." [App grants](agents/access/app-grants.md)
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
+
+**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
 
 **Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
@@ -230,6 +234,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Perspective state** (`PerspectiveState`): The stage that a perspective has reached with its neighbourhood: `Private`, `NeighbourhoodCreationInitiated`, `NeighbourhoodJoinInitiated`, `LinkLanguageFailedToInstall`, `LinkLanguageInstalledButNotSynced` or `Synced`. It is not the link language sync status, which is one input to it. Example: "The perspective state is `Synced` after each good `sync()`." [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
 
+**Prefix table** (`types/prefixes.rs`, `PREFIXES`): The fixed short forms (`rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:`, `ldp:`, `ad4m:`) that the executor expands to full IRIs. Example: "The prefix table expands `rdf:type` before the link is signed." [Links](perspectives/links/link-expressions.md)
+
 **Principal** (`Principal` in `agent/session.rs`, `anonymous_capabilities`): The kind of caller behind a session: operator, agent, custody service or anonymous. An anonymous caller can only request a capability and, in multi-user mode, sign up or log in. Example: "The principal of this session is an agent." [Sessions](agents/access/sessions.md)
 
 **Private record** (`PrivateRecord`, `SealedRecord`): The encrypted record in the identity store that describes the devices of a person identity, one per identity. Example: "The app reads the device names from the private record." [Private record](agents/identity/person-identity/store-data/private-record.md)
@@ -293,6 +299,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Trusted agent** (`RuntimeService::get_trusted_agents`): A DID whose languages this executor installs with no template check. The list holds the seed's agents, the main agent and the agents in the database. Example: "The executor installs the language with no template check because its author is a trusted agent." [Language trust and templates](languages/runtime/installing/trust-and-templates.md)
 
 **Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys against the log up to this seq, not against a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity/README.md)
+
+**Type index** (`type_index.rs`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 

@@ -6,6 +6,7 @@
 //! [`ShapeProperty`], [`ShapeRelation`]) and the query execution plan
 //! ([`InstanceQueryPlan`]).
 
+use crate::types::prefixes;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 /// like `{"name": "Alice"}`) are rejected and fall through to `SubClause`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct WhereOps {
     #[serde(default)]
     pub not: Option<Value>,
@@ -64,24 +66,6 @@ pub struct WhereOps {
     pub author: Option<Box<WhereCondition>>,
 }
 
-impl Default for WhereOps {
-    fn default() -> Self {
-        WhereOps {
-            not: None,
-            between: None,
-            lt: None,
-            lte: None,
-            gt: None,
-            gte: None,
-            contains: None,
-            some: None,
-            none: None,
-            eq: None,
-            author: None,
-        }
-    }
-}
-
 /// A single where-clause condition.
 ///
 /// Deserialized from JSON with `#[serde(untagged)]` — the variant is inferred
@@ -117,7 +101,7 @@ pub enum WhereCondition {
     /// Operator-based condition (`gt`, `lt`, `contains`, `not`, etc.).
     /// `WhereOps` uses `deny_unknown_fields` so objects whose keys are not
     /// WhereOps fields are rejected here and fall through to `SubClause`.
-    Ops(WhereOps),
+    Ops(Box<WhereOps>),
     /// Single nested where clause used for the NOT combinator.
     SubClause(BTreeMap<String, WhereCondition>),
 }
@@ -294,6 +278,7 @@ pub enum Scope {
     },
     Raw {
         id: String,
+        #[serde(deserialize_with = "prefixes::deserialize_term")]
         predicate: String,
     },
     /// Bounded traversal from one or more anchors — see [`Traverse`](Scope::Traverse).
@@ -327,7 +312,7 @@ pub enum Scope {
         /// record reaches whatever holds it. A containment walk's
         /// intermediate nodes are any container, not instances of the queried
         /// class; only the rows are.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
         predicate: Option<String>,
         /// Follow the predicate as far as it goes, rather than one step.
         ///
@@ -512,6 +497,7 @@ pub struct ProjectionInput {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelQueryInput {
+    pub include_unverified: Option<bool>,
     #[serde(default)]
     pub parent: Option<Scope>,
     #[serde(default)]
@@ -583,34 +569,21 @@ pub struct ModelQueryInput {
     /// not reach another user. `Some(Local)` is the converse. The restriction
     /// applies to every predicate, not only those a class declares `local`.
     /// `None` (the default) reads both, subject to the class's `local` flags.
-    /// Combines with `include_unverified` on the same link: a link is read
-    /// only when it has the status and verified, or the query opted in.
-    ///
-    /// See [`link_status_filter`](super::sparql_builder::link_status_filter).
+    /// The query reads the dataset of those stores
+    /// ([`SparqlStore::for_query`](crate::perspectives::sparql_store::SparqlStore::for_query)),
+    /// so no pattern of the query tests the status.
     #[serde(default)]
     pub link_status: Option<crate::types::LinkStatus>,
-    /// Hydrate from links whose signature did not verify as well.
-    ///
-    /// By default, signed links and records marked by the mount engine are read (see
-    /// [`proof_valid_filter`](super::sparql_builder::proof_valid_filter)). This
-    /// is the opt-out for a caller that wants to *display* an unverified claim —
-    /// a UI marking a value "unverified". Anything that acts on the data (a vote
-    /// counter, a role check) must use the signed-only verification policy.
-    #[serde(default)]
-    pub include_unverified: Option<bool>,
-    /// Provenance policy; signed-only cannot be widened by includeUnverified.
-    #[serde(default)]
-    pub verification_policy: VerificationPolicy,
     /// Return the individual links behind these properties, relations or
     /// predicate IRIs under the additive `__links` key — see
     /// [`super::links`]. Reaches predicates the shape does not declare
     /// (annotation links such as revocation tombstones), and dates and
     /// attributes each link separately rather than the instance as a whole.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
     pub links: Option<Vec<String>>,
     /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
-    /// over links the query's `linkStatus` / `includeUnverified` admit, one
-    /// guarded step at a time. Filled by the executor before the query is
+    /// over links the query's dataset holds (`linkStatus`), one
+    /// step at a time. Filled by the executor before the query is
     /// built, because a property path cannot be restricted per hop (#1120).
     /// Never on the wire.
     #[serde(skip)]
@@ -622,38 +595,6 @@ pub struct ModelQueryInput {
     /// Unset, a containment scope reads `has_child` alone. Never on the wire.
     #[serde(skip)]
     pub(crate) containment: Option<super::containment::ContainmentEdges>,
-}
-
-/// Which provenance a query accepts. Flow evidence always uses `SignedOnly`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum VerificationPolicy {
-    SignedOnly,
-    #[default]
-    SignedOrMounted,
-    Any,
-}
-
-impl From<Option<bool>> for VerificationPolicy {
-    fn from(include_unverified: Option<bool>) -> Self {
-        if include_unverified == Some(true) {
-            Self::Any
-        } else {
-            Self::SignedOrMounted
-        }
-    }
-}
-
-impl ModelQueryInput {
-    pub(super) fn verification(&self) -> VerificationPolicy {
-        if self.verification_policy == VerificationPolicy::SignedOnly {
-            VerificationPolicy::SignedOnly
-        } else if self.include_unverified == Some(true) {
-            VerificationPolicy::Any
-        } else {
-            self.verification_policy
-        }
-    }
 }
 
 /// Result returned by the model query endpoint.
@@ -970,13 +911,13 @@ pub struct ShapeProperty {
     /// Language address used to resolve property values, and the sole
     /// selector of storage mode:
     ///   - `None`              → deterministic typed literal (POS-index
-    ///                           fast path — the default for a plain
-    ///                           `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`   → signed-envelope on the built-in literal
-    ///                           language (`expression_create` produces a
-    ///                           `{author, timestamp, data, proof}` URI).
+    ///     language (`expression_create` produces a
+    ///     `{author, timestamp, data, proof}` URI).
     ///   - `Some(<addr>)`      → `expression_create` on that custom
-    ///                           language.
+    ///     language.
     pub(crate) resolve_language: Option<String>,
     pub(crate) datatype: Option<String>,
     pub(crate) direction: Option<String>, // "forward" or "reverse" for relation properties
@@ -1031,7 +972,7 @@ impl ShapeProperty {
     ///   - `None`             → deterministic (default fast path)
     ///   - `Some("literal")`  → envelope (per-value provenance)
     ///   - `Some(<other>)`    → custom-language expression (never
-    ///                          deterministic)
+    ///     deterministic)
     pub(crate) fn is_deterministic_literal(&self) -> bool {
         self.resolve_language.is_none()
     }
@@ -1127,6 +1068,11 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
+    /// Store-backed resolvers check that this shape has a usable membership rule.
+    fn has_type_rule(&self, _class: &str) -> bool {
+        true
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 
@@ -1448,7 +1394,7 @@ mod produced_by_flow_filter_tests {
 /// result rows, then consumed by [`super::hydration::hydrate_one`] to build
 /// a fully typed JSON object.
 #[derive(Debug)]
-pub(super) struct InstanceLinks {
+pub(crate) struct InstanceLinks {
     pub(super) source: String,
     /// (predicate, target, author, timestamp) for each link
     pub(super) links: Vec<(String, String, String, String)>,

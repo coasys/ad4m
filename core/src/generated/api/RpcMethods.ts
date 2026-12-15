@@ -153,6 +153,7 @@ import type { PerspectiveFlowStatesParams } from "./PerspectiveFlowStatesParams"
 import type { PerspectiveFlowValidOutputsParams } from "./PerspectiveFlowValidOutputsParams";
 import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDataParams";
 import type { PerspectiveHandle } from "./PerspectiveHandle";
+import type { PerspectiveInclusionParams } from "./PerspectiveInclusionParams";
 import type { PerspectiveLanguageLogParams } from "./PerspectiveLanguageLogParams";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
@@ -424,6 +425,7 @@ export interface RpcMethods {
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
+  "perspective.getIncludeUnverifiedByDefault": { params: PerspectiveUuidParams; result: boolean };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
   "perspective.languageLog": { params: PerspectiveLanguageLogParams; result: LanguageLog };
@@ -449,6 +451,7 @@ export interface RpcMethods {
   "perspective.runAgent": { params: RunAgentRequest; result: AgentReply };
   "perspective.runInterpretation": { params: RunInterpretationRequest; result: Array<string> };
   "perspective.runInterpretationWithHarness": { params: RunInterpretationWithHarnessRequest; result: Array<string> };
+  "perspective.setIncludeUnverifiedByDefault": { params: PerspectiveInclusionParams; result: boolean };
   "perspective.shapes": { params: PerspectiveShapesParams; result: Array<ShapeSummary> };
   "perspective.snapshot": { params: PerspectiveUuidParams; result: DecoratedPerspective | null };
   "perspective.status": { params: PerspectiveUuidParams; result: PerspectiveStatus };
@@ -604,6 +607,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.flowStates",
   "perspective.flowValidOutputs",
   "perspective.get",
+  "perspective.getIncludeUnverifiedByDefault",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.languageLog",

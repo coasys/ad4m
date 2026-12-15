@@ -26,9 +26,13 @@ use anyhow::anyhow;
 use anyhow::Error as AnyError;
 use serde_json::Value;
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::RwLock;
 use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
@@ -542,6 +546,7 @@ macro_rules! run_on_ad4m_db {
 }
 
 /// Implements the listed methods with the backend's `local` field, a [`LocalDb`].
+#[cfg(not(target_arch = "wasm32"))]
 macro_rules! run_on_local_db {
     ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;)*) => {
         $(fn $name(&self $(, $arg: $ty)*) -> $ret {

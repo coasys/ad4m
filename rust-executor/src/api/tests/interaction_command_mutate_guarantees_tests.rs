@@ -119,8 +119,8 @@ async fn fixed_endpoint_does_not_make_required_membership_fresh() {
 async fn alias_preflight_registers_the_first_hardwired_class() {
     let p = mount_thing_perspective(r#"{
         "target_class":"test://Ordinary",
-        "constructor_actions":[{"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Ordinary"}],
-        "properties":[{"name":"type","path":"rdf://type","has_value":"test://Ordinary","min_count":1,"max_count":1}]
+        "constructor_actions":[{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Ordinary"}],
+        "properties":[{"name":"type","path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","has_value":"test://Ordinary","min_count":1,"max_count":1}]
     }"#).await;
     let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
     assert!(perspective.get_shape("ad4m://FlowInstance").is_err());

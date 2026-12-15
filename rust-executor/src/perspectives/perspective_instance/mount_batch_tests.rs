@@ -638,7 +638,6 @@ async fn mount_batch_store_read_matches_get_links_metadata_and_visibility() {
         if target == "test://removed" {
             store.remove_link(&link).unwrap();
         } else if target == "literal:string:hello world" {
-            store.remove_proof_valid_annotation(&link).unwrap();
             store.remove_wire_target_annotation(&link).unwrap();
         }
     }

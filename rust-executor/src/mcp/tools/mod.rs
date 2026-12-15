@@ -187,7 +187,6 @@ impl ServerHandler for Ad4mMcpHandler {
                 website_url: Some("https://ad4m.dev".to_string()),
             },
             instructions: Some(SERVER_INSTRUCTIONS.to_string()),
-            ..Default::default()
         }
     }
 
@@ -686,6 +685,13 @@ impl Ad4mMcpHandler {
                 "Perspective {uuid} not found"
             )))
         })?;
+        // The perspective as the caller sees it: the shared links and its own `Local` ones,
+        // unless the context reads shared links only.
+        let perspective = if self.context.shared_links_only {
+            perspective.viewed_as(None)
+        } else {
+            perspective.for_caller(&session.acts_as())
+        };
         Ok((perspective, session))
     }
 
@@ -943,7 +949,7 @@ pub(crate) mod test_support {
             "target_class": format!("attack://{class}"),
             "constructor_actions": [{
                 "action": "addLink", "source": "this",
-                "predicate": "rdf://type", "target": format!("attack://{class}"),
+                "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": format!("attack://{class}"),
             }],
             "properties": [
                 {

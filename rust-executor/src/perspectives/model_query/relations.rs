@@ -18,13 +18,12 @@
 //!    `Traverse` from the parents, cut per anchor in the store where the store
 //!    can cut it exactly ([`per_parent_query`]).
 
-use super::types::VerificationPolicy;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 use super::query::{execute_model_query_inner, order_fully_pushable};
-use super::sparql_builder::{all_where_pushable, verified_link_exists};
+use super::sparql_builder::all_where_pushable;
 use super::types::{
     IncludeValue, ModelQueryInput, ModelShape, OrderDirection, Scope, ScopeDirection,
     ShapeRelation, ShapeResolver, WhereCondition,
@@ -41,19 +40,14 @@ use crate::types::LinkStatus;
 /// containing all instance IDs.  The results are attached to each instance
 /// as either a scalar (for `belongsToOne`) or an array (for `belongsToMany`).
 ///
-/// With a `link_status` (#1116), only links of that status are read, and a
-/// link whose signature did not verify is not read unless the query opted in
-/// with `includeUnverified` (#1113), or the policy admits a mounted record. Both are checked on one reifier
-/// ([`verified_link_exists`]).
+/// The links are read from `store`, the dataset of the query: its `linkStatus`
+/// is already the handle's.
 pub fn resolve_reverse_relations(
     stop: &EvalStop,
     store: &SparqlStore,
     instances: &mut [Value],
     relations: &[(String, String, bool)], // (name, predicate, is_single)
-    link_status: Option<&LinkStatus>,
-    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
-    let verification = verification.into();
     if relations.is_empty() || instances.is_empty() {
         return Ok(());
     }
@@ -76,10 +70,8 @@ pub fn resolve_reverse_relations(
             Err(_) => continue,
         };
 
-        let filter =
-            verified_link_exists("?source", safe_pred, "?target", link_status, verification);
         let sparql = format!(
-            "SELECT ?source ?target WHERE {{ {} ?source <{safe_pred}> ?target .{filter} }}",
+            "SELECT ?source ?target WHERE {{ {} ?source <{safe_pred}> ?target . }}",
             target_constraint
         );
         let result_json = store.query(stop, &sparql)?;
@@ -129,25 +121,10 @@ pub fn resolve_reverse_relations(
 /// or [`resolve_reverse_include`].  Sub-queries within `IncludeValue::SubQuery`
 /// are passed through to the recursive call.
 ///
-/// A sub-query inherits `parent` when it left both knobs at the default.
-/// An explicit policy stays, including `SignedOnly` under a wider parent.
-/// A signed-only parent forces every include: evidence that must be signed
-/// does not become signed-or-mounted one level down.
-fn inherit_verification(parent: VerificationPolicy, sub: &mut ModelQueryInput) {
-    if parent == VerificationPolicy::SignedOnly
-        || (sub.include_unverified.is_none()
-            && sub.verification_policy == VerificationPolicy::SignedOrMounted)
-    {
-        sub.verification_policy = parent;
-    }
-}
-
-/// `link_status` and `verification` are the parent query's. A sub-query
-/// that does not set its own inherits each of them, so a Shared-only read stays
-/// Shared-only on the included instances, and a caller that asked to see
-/// unverified rows sees them there too. A sub-query's own setting wins,
-/// including an explicit `includeUnverified: false`, except that signed-only
-/// evidence stays signed-only throughout its includes.
+/// `link_status` is the parent query's. A sub-query that does not set its own
+/// inherits it, so a Shared-only read stays Shared-only on the included
+/// instances. A sub-query's own setting wins.
+#[allow(clippy::too_many_arguments)] // relation recursion carries the query context plus its own inputs
 pub(super) async fn resolve_includes_recursive(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -157,13 +134,10 @@ pub(super) async fn resolve_includes_recursive(
     resolver: &dyn ShapeResolver,
     depth: u8,
     link_status: Option<&LinkStatus>,
-    verification: impl Into<VerificationPolicy>,
 ) -> Result<(), Error> {
-    let verification = verification.into();
     for (rel_name, include_val) in include {
-        match include_val {
-            IncludeValue::Bool(false) => continue,
-            _ => {}
+        if let IncludeValue::Bool(false) = include_val {
+            continue;
         }
 
         let rel = match shape.include_relations.iter().find(|r| r.name == *rel_name) {
@@ -179,7 +153,11 @@ pub(super) async fn resolve_includes_recursive(
         if sub_query.link_status.is_none() {
             sub_query.link_status = link_status.cloned();
         }
-        inherit_verification(verification, &mut sub_query);
+
+        // `store` is the caller's handle: the sub-query's `linkStatus` (its own wins over the
+        // parent's) picks the dataset the include reads.
+        let dataset = store.for_query(sub_query.link_status.as_ref());
+        let store = &dataset;
 
         // A relation's declared `polymorphic` (carried in its shape as
         // `ad4m://polymorphic`) is the default for its include, at every depth,
@@ -200,12 +178,11 @@ pub(super) async fn resolve_includes_recursive(
             resolve_reverse_include(stop, store, instances, rel, &sub_query, resolver, depth)
                 .await?;
         } else {
-            // The scope guards the parent's links with the sub-query's link
-            // guard, where the members were read with the parent's: the two
-            // reach the same rows only when the sub-query keeps the parent's.
-            let links = links_are_the_relation(shape, rel)
-                && sub_query.link_status.as_ref() == link_status
-                && sub_query.verification() == verification;
+            // The scope reads the dataset of the sub-query, where the members were
+            // read from the parent's: the two reach the same rows only when the
+            // sub-query keeps the parent's `linkStatus`.
+            let links =
+                links_are_the_relation(shape, rel) && sub_query.link_status.as_ref() == link_status;
             resolve_forward_include(
                 stop, store, instances, rel, links, &sub_query, resolver, depth,
             )
@@ -385,6 +362,7 @@ fn candidates(matched: &[String], preferred: &[String]) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_arguments)] // polymorphic hydration carries the query context plus its own inputs
 async fn hydrate_polymorphic(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -400,9 +378,10 @@ async fn hydrate_polymorphic(
     // `reject_pagination_on_polymorphic`. Nothing to check here.
     // By class IRI: two classes may share a name, and each target hydrates
     // through the class it conforms to.
-    let classes = crate::perspectives::subject_classes_of::subject_class_iris_of(
-        stop, store, resolver, target_ids,
-    )?;
+    let graph = crate::perspectives::sparql_store::type_index::ALL_GRAPH;
+    let classes = crate::perspectives::subject_classes_of::indexed_class_iris_of(
+        store, graph, resolver, target_ids,
+    );
 
     // Group by class, keeping the ids of each group in the order they arrived so
     // a group's own results stay stable.
@@ -412,12 +391,10 @@ async fn hydrate_polymorphic(
     // whichever the caller asked for, falling back to the most specific.
     // The rest are not lost: they ride back on the instance below.
     //
-    // `subject_class_iris_of` reads every link, where the group query reads only
-    // the links `linkStatus` / `includeUnverified` admit. A target classified
-    // through a link the read does not admit (a Local type link under a Shared
-    // read) is not returned by its class's query; it is retried as its next
-    // candidate until a query returns it or none is left, so it is read as the
-    // class the admitted links support rather than dropped.
+    // The index graph is the one the group query's membership reads, so a target is classed
+    // by the evidence its class's query uses. A target that query still does not return (its
+    // property links are withheld) is retried as its next candidate until a query returns it
+    // or none is left.
     let preferred = sub_query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut pending: Vec<(String, Vec<String>)> = Vec::new();
     for id in target_ids {
@@ -519,7 +496,7 @@ async fn hydrate_polymorphic(
 /// the SDK generates for a typed relation (the target class's conformance is
 /// also applied by the include's own query). False for a getter of the model
 /// author's own, a relation `where`, and a `local` relation (read from Local
-/// links only, which the scope's link guard does not know of): each of those
+/// links only, which the scope does not read): each of those
 /// lists something other than the links. False too for a to-one relation:
 /// hydration keeps its latest link only, where the scope reaches every target
 /// the predicate ever linked.
@@ -686,6 +663,7 @@ fn per_parent_query(
 /// to hydrate them, and replaces the raw ID arrays with hydrated JSON objects.
 /// If the sub-query specifies an `order`, the result order is preserved.
 /// A `limit` / `offset` pages each instance's targets ([`PerParentPage`]).
+#[allow(clippy::too_many_arguments)] // forward include carries the query context plus its own inputs
 async fn resolve_forward_include(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -881,15 +859,8 @@ async fn resolve_reverse_include(
         Err(_) => return Ok(()),
     };
     let target_constraint = values_or_str_filter("target", &safe_ids);
-    let filter = verified_link_exists(
-        "?source",
-        safe_pred,
-        "?target",
-        sub_query.link_status.as_ref(),
-        sub_query.verification(),
-    );
     let sparql = format!(
-        "SELECT ?source ?target WHERE {{ ?source <{safe_pred}> ?target . {target_constraint}{filter} }}"
+        "SELECT ?source ?target WHERE {{ ?source <{safe_pred}> ?target . {target_constraint} }}"
     );
     let result_json = store.query(stop, &sparql)?;
     let rows: Vec<Value> = serde_json::from_str(&result_json)?;
@@ -966,7 +937,7 @@ async fn resolve_reverse_include(
             let target_shape = resolver.get_shape(rel.target())?;
             if let Some(page) = &page {
                 // The sources were read above over the same predicate and
-                // under the same link guard as the scope's step, so the scope
+                // from the same dataset as the scope's step, so the scope
                 // is the relation.
                 query = per_parent_query(
                     sub_query,
@@ -1275,48 +1246,5 @@ mod candidates_tests {
             assert_eq!(got.first(), choose(&matched, &preferred), "{preferred:?}");
         }
         assert!(candidates(&[], &s(&["Post"])).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod verification_inherit_tests {
-    use super::*;
-
-    #[test]
-    fn child_keeps_signed_only_when_the_parent_is_the_default() {
-        let mut child = ModelQueryInput {
-            verification_policy: VerificationPolicy::SignedOnly,
-            ..Default::default()
-        };
-        inherit_verification(VerificationPolicy::SignedOrMounted, &mut child);
-        assert_eq!(child.verification(), VerificationPolicy::SignedOnly);
-    }
-
-    #[test]
-    fn signed_only_parent_forces_the_child() {
-        let mut child = ModelQueryInput {
-            include_unverified: Some(true),
-            verification_policy: VerificationPolicy::Any,
-            ..Default::default()
-        };
-        inherit_verification(VerificationPolicy::SignedOnly, &mut child);
-        assert_eq!(child.verification(), VerificationPolicy::SignedOnly);
-    }
-
-    #[test]
-    fn an_unset_child_inherits_a_wider_parent() {
-        let mut child = ModelQueryInput::default();
-        inherit_verification(VerificationPolicy::Any, &mut child);
-        assert_eq!(child.verification(), VerificationPolicy::Any);
-    }
-
-    #[test]
-    fn an_explicit_any_child_keeps_any_under_the_default_parent() {
-        let mut child = ModelQueryInput {
-            verification_policy: VerificationPolicy::Any,
-            ..Default::default()
-        };
-        inherit_verification(VerificationPolicy::SignedOrMounted, &mut child);
-        assert_eq!(child.verification_policy, VerificationPolicy::Any);
     }
 }

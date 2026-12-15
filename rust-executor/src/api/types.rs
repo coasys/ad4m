@@ -355,6 +355,9 @@ pub struct ImportRequest {
     pub file_path: String,
     // Required when `type` is "perspective": the perspective to load into.
     pub perspective_uuid: Option<String>,
+    // For `type` "perspective": the agent whose `local` links the file holds (the agent that
+    // exported it). Required when the file holds a `local` link.
+    pub owner: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
@@ -550,7 +553,8 @@ pub struct RunInterpretationRequest {
     /// URI namespace new instance identities are minted under, e.g. `soa://ext/`.
     pub base_prefix: String,
     /// Local names of the subject classes to extract into (e.g. `["Task","Belief"]`).
-    /// `None`/empty selects all subject classes registered in the perspective.
+    /// `None`/empty selects all subject classes registered in the perspective
+    /// except those with a `Local` property; naming such a class is an error.
     #[serde(default)]
     #[ts(optional)]
     pub classes: Option<Vec<String>>,
@@ -613,7 +617,8 @@ pub struct RunInterpretationWithHarnessRequest {
     /// URI namespace new instance identities are minted under, e.g. `soa://ext/`.
     pub base_prefix: String,
     /// Local names of the subject classes to extract into (e.g. `["Task","Belief"]`).
-    /// `None`/empty selects all subject classes registered in the perspective.
+    /// `None`/empty selects all subject classes registered in the perspective
+    /// except those with a `Local` property; naming such a class is an error.
     #[serde(default)]
     #[ts(optional)]
     pub classes: Option<Vec<String>>,

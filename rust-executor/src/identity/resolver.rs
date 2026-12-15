@@ -2206,8 +2206,8 @@ pub(crate) mod tests {
     /// Test seam: the next [`Resolver::cached_session_key`] of the multikey in the slot
     /// notifies `entered`, then waits for `release`, as a lookup that waits on the cache does.
     /// Keyed by the multikey, as the static is process-wide; a lookup of any other key passes.
-    pub(crate) static PAUSE_CACHED_KEY: StdMutex<Option<(String, Arc<Notify>, Arc<Notify>)>> =
-        StdMutex::new(None);
+    type PauseSlot = Option<(String, Arc<Notify>, Arc<Notify>)>;
+    pub(crate) static PAUSE_CACHED_KEY: StdMutex<PauseSlot> = StdMutex::new(None);
 
     pub(crate) async fn pause_cached_key(key: &str) {
         let pause = {

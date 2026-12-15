@@ -105,7 +105,7 @@ async fn gather_active_flow_contexts_wires_definition_and_instance_e2e() {
         .expect("parse_flow_to_links(Delivery)");
     for link in flow_links {
         perspective
-            .add_link(link, LinkStatus::Local, None, &ctx)
+            .add_link(link, LinkStatus::Shared, None, &ctx)
             .await
             .expect("add_link(flow definition)");
     }
@@ -263,7 +263,7 @@ async fn gather_active_flow_contexts_cache_first_skips_derive() {
         parse_flow_to_links(&delivery_flow_json(), "Delivery").expect("parse_flow_to_links");
     for link in flow_links {
         perspective
-            .add_link(link, LinkStatus::Local, None, &ctx)
+            .add_link(link, LinkStatus::Shared, None, &ctx)
             .await
             .expect("add_link(flow definition)");
     }
@@ -324,7 +324,7 @@ async fn gather_active_flow_contexts_cache_first_skips_derive() {
 
 /// Only links whose stored verdict counts may define a flow — the same
 /// `proof.valid` cut model queries make. A definition link that does not
-/// count must neither enumerate the flow (a forged `rdf://type`) nor read
+/// count must neither enumerate the flow (a forged `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`) nor read
 /// into its fields (a forged `ad4m://flowName`).
 #[tokio::test(flavor = "multi_thread")]
 async fn load_shacl_flows_ignores_links_that_do_not_count() {
@@ -374,7 +374,14 @@ async fn load_shacl_flows_ignores_links_that_do_not_count() {
     }
 
     store_flow(&perspective, "Delivery", "delivery://", &[], &signer).await;
-    store_flow(&perspective, "Other", "other://", &["rdf://type"], &signer).await;
+    store_flow(
+        &perspective,
+        "Other",
+        "other://",
+        &["http://www.w3.org/1999/02/22-rdf-syntax-ns#type"],
+        &signer,
+    )
+    .await;
 
     let flows = load_shacl_flows(&EvalStop::none(), &perspective)
         .await

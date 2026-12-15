@@ -144,7 +144,7 @@ use ad4m_ldk::prelude::*;
     destructor = interact("delete"),
 )]
 struct Thing {
-    #[ad4m_property(through = "rdf://type", flag = "things://Thing")]
+    #[ad4m_property(through = "rdf:type", flag = "things://Thing")]
     r#type: String,
     #[ad4m_property(through = "things://title", setter = interact("update"))]
     title: String,

@@ -44,17 +44,15 @@
 //! `createdAt`: that is the earlier date, so for role eligibility it widens
 //! the window.
 
-use super::types::VerificationPolicy;
 use anyhow::{anyhow, Error};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-use super::sparql_builder::{link_status_filter, local_status_filter, proof_valid_filter};
+use super::sparql_builder::hydrated_links;
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, ShapeResolver};
 use super::utils::{emittable_iri, predicate_in_filter, values_or_str_filter};
 use crate::perspectives::sparql_store::{status_from_str, EvalStop, SparqlStore};
-use crate::types::LinkStatus;
 
 /// Instance key carrying the requested per-link rows. Reserved as a property
 /// name in `shacl_parser`, so a class cannot declare a property it would
@@ -160,25 +158,19 @@ pub(super) fn resolve_link_keys(
 /// order `createdAt` and collection hydration use), then author and signature
 /// so the order is total — see [`sort_link_rows`].
 ///
-/// `local: true` properties get the same `LinkStatus::Local` restriction the
-/// instance query applies, so a gossiped Shared link on a local predicate is not
-/// reintroduced through this side door. The query's `linkStatus` (#1116)
-/// applies here too, so a Shared-only read lists only Shared links.
-///
-/// These rows use the same [`proof_valid_filter`] as the instance query:
-/// signed or mounted by default, signed-only for flow evidence, and any
-/// provenance when `includeUnverified` opts in.
+/// The links are read from `store`, the dataset of the query, so the query's
+/// `linkStatus` applies as it does to the instance read: a `local: true`
+/// predicate lists the links of the caller's private store alone (see
+/// [`hydrated_links`]), and a link that is not admitted is not listed.
 ///
 /// Each row's `proof` carries the store's signature verdict as `valid` /
 /// `invalid` (#1115), recorded at insert time from the signature itself, so a
 /// row deserializes as a [`DecoratedLinkExpression`](crate::types::DecoratedLinkExpression)
 /// — the shape `perspective.get` returns — and a consumer can gate on the
 /// verdict without redoing the crypto. Only a stored `"true"` reads as valid;
-/// a missing annotation reads `valid: false`, never "unsigned but valid". So
-/// mounted records retain `valid: false` even when the policy admits them. A link stored without a
-/// proof comes back as `{"key": "", "signature": "", "valid": false,
-/// "invalid": true}`: `LinkExpression::compute_proof_valid` returns `false`
-/// for it.
+/// a missing annotation reads `valid: false`, never "unsigned but valid". The
+/// dataset holds admitted links unless widened; only admitted rows read
+/// `valid: true`.
 ///
 /// Each row carries the link's `status` (`"SHARED"` / `"LOCAL"`), so a row is
 /// the whole [`LinkExpression`](crate::types::LinkExpression) that
@@ -193,18 +185,15 @@ pub(super) fn resolve_link_keys(
 ///
 /// Not viewer-scoped: like the rest of `model_query` on `dev`, this read does
 /// not take a `viewer_did`. When #1058 threads `viewer_author_filter` through
-/// `model_query`, this query needs it too, after `{local_status}`. It accepts
+/// `model_query`, this query needs it too. It accepts
 /// arbitrary predicate IRIs, so it is the widest read to leave unscoped.
 pub(super) async fn attach_links(
     stop: &EvalStop,
     store: &SparqlStore,
     shape: &ModelShape,
     keys: &[(String, String)],
-    link_status: Option<&LinkStatus>,
-    verification: impl Into<VerificationPolicy>,
     instances: &mut [Value],
 ) -> Result<(), Error> {
-    let verification = verification.into();
     if keys.is_empty() || instances.is_empty() {
         return Ok(());
     }
@@ -223,27 +212,22 @@ pub(super) async fn attach_links(
         let source_constraint = values_or_str_filter("source", &ids);
         // A filter, not `VALUES`: see `predicate_in_filter`.
         let predicate_filter = predicate_in_filter(&predicates);
-        let local_status = local_status_filter(shape);
-        let link_status = link_status_filter(link_status);
-        let proof_valid = proof_valid_filter(verification);
+        let links = hydrated_links(shape, &predicate_filter);
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(
-            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot ?rowStatus WHERE {{
+            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot ?rowStatus WHERE {{
     {source_constraint}
-{predicate_filter}    ?source ?predicate ?target .
-    ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
-    ?_reifier <ad4m://ontology/author> ?author .
-    ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
+{links}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/byBot> ?byBot . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/status> ?rowStatus . }}
-{local_status}}}"#
+}}"#
         );
         let rows: Vec<Value> = serde_json::from_str(&store.query_async(stop, &sparql).await?)?;
         for row in &rows {
@@ -291,8 +275,9 @@ pub(super) async fn attach_links(
 }
 
 /// One `__links` row from a result row binding `source`, `predicate`,
-/// `target`, `wireTarget`, `author`, `timestamp`, `proofKey`, `proofSig`,
-/// `proofAnchor`, `proofValid`, `person` and `byBot`, shaped as a `DecoratedLinkExpression`.
+/// `target`, `wireTarget`, `author`, `timestamp`, `wireTimestamp`, `proofKey`,
+/// `proofSig`, `proofAnchor`, `proofValid`, `person` and `byBot`, shaped as a
+/// `DecoratedLinkExpression`.
 pub(super) fn decorated_link(row: &Value) -> Value {
     let s = |var: &str| row[var].as_str().unwrap_or("").to_string();
     // Same decoding as `sparql_store::decode_proof_valid`: only a
@@ -303,7 +288,11 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     let valid = s("proofValid") == "true";
     let mut row = json!({
         "author": s("author"),
-        "timestamp": s("timestamp"),
+        // The signed text of the time when the store keeps it apart from its own.
+        "timestamp": match s("wireTimestamp") {
+            w if w.is_empty() => s("timestamp"),
+            w => w,
+        },
         "data": {
             "source": s("source"),
             "predicate": s("predicate"),
@@ -324,7 +313,7 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     // The anchor is part of the signed bytes when present (`ExpressionProof::anchor`): a row
     // read here and signed again, or forwarded, verifies only with it. Absent when the proof
     // has none, as the typed expression serialises it.
-    if let Some(anchor) = s("proofAnchor").parse::<u64>().ok() {
+    if let Ok(anchor) = s("proofAnchor").parse::<u64>() {
         row["proof"]["anchor"] = json!(anchor);
     }
     // The person the store derived for the signing key and the bot mark, as
@@ -424,6 +413,7 @@ fn collect_links_predicates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::LinkStatus;
 
     fn row(author: &str, timestamp: &str, target: &str, signature: &str) -> Value {
         json!({
@@ -637,17 +627,9 @@ mod tests {
         let shape = shape("Proposal", vec![prop("name", "we://name")]);
         let keys = vec![("votes".to_string(), "we://acceptedBy".to_string())];
         let mut instances = vec![json!({ "id": "we://proposal" })];
-        attach_links(
-            &EvalStop::none(),
-            &store,
-            &shape,
-            &keys,
-            None,
-            None,
-            &mut instances,
-        )
-        .await
-        .unwrap();
+        attach_links(&EvalStop::none(), &store, &shape, &keys, &mut instances)
+            .await
+            .unwrap();
         let row = &instances[0][LINKS_KEY]["votes"][0];
         assert_eq!(row["person"].as_str(), person.as_deref(), "{row}");
         let decorated: crate::types::DecoratedLinkExpression =
@@ -661,8 +643,8 @@ mod tests {
     /// oxigraph joined the triple and reifier patterns without keys, as a
     /// cartesian product: seconds on a few thousand links, which pushed the
     /// flow engine's proposal reads past the 30 s RPC limit. Each required
-    /// pattern after the `OPTIONAL`s (the default `proofValid` cut, a
-    /// `linkStatus`) triggered it on its own, so both are checked.
+    /// pattern after the `OPTIONAL`s triggered it on its own, so the
+    /// handles of each `linkStatus` are checked.
     #[tokio::test]
     async fn links_for_one_instance_stay_fast_on_a_large_perspective() {
         use super::super::test_helpers::{prop, shape};
@@ -700,16 +682,14 @@ mod tests {
             .iter()
             .map(|p| (p.to_string(), p.to_string()))
             .collect();
-        for (status, include_unverified) in [(None, None), (Some(LinkStatus::Shared), Some(true))] {
+        for status in [None, Some(LinkStatus::Shared)] {
             let mut instances = vec![json!({ "id": "we://s7" })];
             let started = web_time::Instant::now();
             attach_links(
                 &crate::perspectives::sparql_store::EvalStop::none(),
-                &store,
+                &store.for_query(status.as_ref()),
                 &shape,
                 &keys,
-                status.as_ref(),
-                include_unverified,
                 &mut instances,
             )
             .await

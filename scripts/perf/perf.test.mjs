@@ -183,7 +183,9 @@ describe("thresholds.json", () => {
     assert.equal(limits("agent_scale.rss_peak_mib").factor, 1.3);
     // A growth name also matches the rules of the metric it is the growth of: the last rule wins.
     assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1 });
-    assert.deepEqual(limits("agent_scale.idle.cpu_pct.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.threads_peak.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    // Idle CPU at 10 agents is under 1 per cent of a core: its growth fails only at 3x.
+    assert.deepEqual(limits("agent_scale.idle.cpu_pct.growth_10_100"), { factor: 3, min_delta: 1 });
     // The growth of a time divides by a few ms at 10 agents: only a twenty-fold change fails.
     assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 20, min_delta: 1 });
     assert.deepEqual(limits("agent_scale.restart.first_query_ms.median.growth_10_100"), { factor: 20, min_delta: 1 });

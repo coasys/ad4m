@@ -17,17 +17,14 @@
  * getter, and the relation is filled by that getter rather than by the
  * filtered hydration read. Its only link is Local.
  *
- * The last case pins how `linkStatus` combines with #1113's
- * `includeUnverified`: both apply to the same link, so a Local link whose
- * signature does not verify is read only with `includeUnverified`, and never
- * under `linkStatus: 'shared'`.
+ * The last case pins that no `linkStatus` reads a Local link whose signature
+ * does not verify.
  *
- * Which instances are *selected* follows the same rule (#1120): a Shared-only
- * `where` on the Local note does not return the card, nor count it. For the
- * same reason the card is flagged in a Local link as well as a Shared one, so
- * that it is an instance under `linkStatus: 'local'` too. A second card flagged
- * only in a Shared link is not an instance under `'local'`, though its Local
- * note is read without `linkStatus`.
+ * `where` follows the same rule: a Shared-only `where` on the Local note does
+ * not return the card, nor count it. Class membership comes from the type
+ * index. `linkStatus: 'local'` reads the caller's private store alone, so a
+ * card is an instance under it only through a Local flag or required-property
+ * link: a card flagged only in a Shared link is not.
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-link-status.test.ts
@@ -119,9 +116,7 @@ describe("Ad4mModel — linkStatus reads", function () {
       "local"
     );
 
-    // The card's flag, written Local as well. Selection reads links of the
-    // requested status (#1120), so without it the card is not an instance
-    // under `linkStatus: 'local'`.
+    // The card's flag, written Local as well.
     await perspective.add(
       new Link({ source: cardId, predicate: "lsc://type", target: "lsc://card" }),
       "local"
@@ -133,9 +128,8 @@ describe("Ad4mModel — linkStatus reads", function () {
     remark.body = "shared body";
     await remark.save();
     remarkId = remark.id;
-    // Flagged Local as well, so it is a Remark under `linkStatus: 'local'`:
-    // the typed relation's generated getter checks the target's flag under
-    // the same status (#1120).
+    // Flagged Local as well: the typed relation's generated getter checks the
+    // target's flag under the same status.
     await perspective.add(
       new Link({ source: remarkId, predicate: "lsc://type", target: "lsc://remark" }),
       "local"
@@ -232,7 +226,7 @@ describe("Ad4mModel — linkStatus reads", function () {
     ).to.not.include(remarkId);
   });
 
-  it("needs a Local flag under linkStatus: 'local'", async () => {
+  it("takes no membership from a Shared flag under linkStatus: 'local'", async () => {
     // A second card, flagged only in a Shared link, with a private Local note.
     const shared = new LinkStatusCard(perspective);
     shared.title = "shared-only card";
@@ -256,7 +250,7 @@ describe("Ad4mModel — linkStatus reads", function () {
     expect(all.map((c) => c.id)).to.deep.equal([shared.id]);
     expect(all[0].note).to.equal("private note");
 
-    // Under 'local' the card is not an instance: its flag is Shared only.
+    // Under 'local' the card is no instance: its flag is Shared only.
     const local = { ...byNote, linkStatus: "local" as const };
     expect(await LinkStatusCard.findAll(perspective, local)).to.deep.equal([]);
     const { results, totalCount } = await LinkStatusCard.findAllAndCount(perspective, {
@@ -266,15 +260,22 @@ describe("Ad4mModel — linkStatus reads", function () {
     expect(results).to.deep.equal([]);
     expect(totalCount).to.equal(0);
     expect(await LinkStatusCard.count(perspective, local)).to.equal(0);
-    const ids = (await LinkStatusCard.findAll(perspective, { linkStatus: "local" })).map(
-      (c) => c.id
+    const allLocal = async () =>
+      (await LinkStatusCard.findAll(perspective, { linkStatus: "local" })).map((c) => c.id);
+    expect(await allLocal()).to.include(cardId).and.not.include(shared.id);
+
+    // With a Local flag it is one, and its Shared title is still not read.
+    await perspective.add(
+      new Link({ source: shared.id, predicate: "lsc://type", target: "lsc://card" }),
+      "local"
     );
-    expect(ids, "the Local-flagged card is").to.include(cardId);
-    expect(ids).to.not.include(shared.id);
+    const [flagged] = await LinkStatusCard.findAll(perspective, local);
+    expect(flagged?.id).to.equal(shared.id);
+    expect(flagged.title).to.not.equal("shared-only card");
   });
 
   // Runs last: it adds a forged Local `note` link the cases above must not see.
-  it("combines with includeUnverified on the same link", async () => {
+  it("reads no unverified link under any status", async () => {
     // The agent's own signed Local note, with its target swapped after signing
     // and its timestamp moved later, written Local. It does not verify.
     const [signed] = await perspective.get(
@@ -290,34 +291,19 @@ describe("Ad4mModel — linkStatus reads", function () {
       },
       proof: { key: signed.proof.key, signature: signed.proof.signature },
     } as LinkExpression;
-    await perspective.addLinkExpression(forged, "local");
-    // A display read never returns a link whose verdict is invalid. The
-    // `includeUnverified` cases below read the stored link and its status.
+    const added = await perspective.addLinkExpression(forged, "local");
+    expect(added.verdict?.kind).to.equal("invalid");
     const shown = (
       await perspective.get(new LinkQuery({ source: cardId, predicate: "lsc://note" }))
     ).find((l) => l.data.target === forged.data.target);
     expect(shown, "perspective.get hides the forged link").to.not.exist;
 
-    const unverified = forged.data.target;
-    const cases: [object, boolean][] = [
-      [{}, false],
-      [{ includeUnverified: true }, true],
-      [{ linkStatus: "local" }, false],
-      [{ linkStatus: "local", includeUnverified: true }, true],
-      [{ linkStatus: "shared" }, false],
-      [{ linkStatus: "shared", includeUnverified: true }, false],
-    ];
-    for (const [flags, read] of cases) {
+    for (const flags of [{}, { linkStatus: "local" }, { linkStatus: "shared" }]) {
       const card = await find({ ...flags, links: ["note"] });
       const rows = (card.__links?.note ?? []).map((l) => l.data.target);
       const label = JSON.stringify(flags);
-      if (read) {
-        expect(card.note, label).to.equal("unverified local note");
-        expect(rows, label).to.include(unverified);
-      } else {
-        expect(card.note, label).to.not.equal("unverified local note");
-        expect(rows, label).to.not.include(unverified);
-      }
+      expect(card.note, label).to.not.equal("unverified local note");
+      expect(rows, label).to.not.include(forged.data.target);
     }
   });
 });

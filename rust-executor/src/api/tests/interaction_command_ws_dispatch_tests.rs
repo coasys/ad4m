@@ -4,9 +4,9 @@ use super::*;
 fn graph_shape() -> Value {
     json!({
         "target_class":"test://Card",
-        "constructor_actions":[{"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Card"}],
+        "constructor_actions":[{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Card"}],
         "properties":[
-            {"name":"type","path":"rdf://type","has_value":"test://Card","min_count":1,"max_count":1},
+            {"name":"type","path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","has_value":"test://Card","min_count":1,"max_count":1},
             {"name":"featured","path":"test://featured","node_kind":"IRI","relation_kind":"hasOne","max_count":1,"writable":true,
              "setter":[{"action":"setSingleTarget","source":"this","predicate":"test://featured","target":"value"}]}
         ]

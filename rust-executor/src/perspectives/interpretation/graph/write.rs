@@ -684,7 +684,7 @@ mod tests {
 
         // 1. build_interpretation_input must not offer the relation as a field.
         let input = build_interpretation_input(
-            &[shape.clone()],
+            std::slice::from_ref(&shape),
             &[TranscriptTurn::from_speaker_text("Nico", "block it")],
             &no_existing(),
             &[],
@@ -1006,10 +1006,10 @@ mod tests {
                 updated_at: String::new(),
             },
         ]);
-        let proposed = vec![proposal(
+        let proposed = [proposal(
             "Task",
             Some(&child),
-            &[("parent", serde_json::json!([parent.clone()]))],
+            &[("parent", serde_json::json!(std::slice::from_ref(&parent)))],
         )];
         let resolved: Vec<_> = proposed
             .iter()
@@ -1075,7 +1075,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let base_proposed = vec![proposal(
+        let base_proposed = [proposal(
             "Task",
             Some(&hub),
             &[("blocks", serde_json::json!([a.clone(), b.clone()]))],
@@ -1117,7 +1117,7 @@ mod tests {
         );
 
         // Pass 3: same two targets PLUS a new one -> only the new edge is added.
-        let grown_proposed = vec![proposal(
+        let grown_proposed = [proposal(
             "Task",
             Some(&hub),
             &[(

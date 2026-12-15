@@ -15,7 +15,7 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 | `cache.rs` | `KelCache`: events in `SqliteChainStore` (`coasys:kel`) in `ad4m_db.sqlite`, the accepted head in `identity_heads`, `refresh` (at most `MAX_PAGES` pages; one fetch per log at a time, and a waiter takes the answer of a fetch that began after it called), `ingest`, `accept` (a lower store head: `Behind` or `Conflict`, a fork only with a valid rival), `trusted` (the log and its accepted head's seq), forks, `reset` (`identity.resetLog`), `refreshed_within` (the in-memory time of each log's last refresh), `store_behind`; fork checks `rival_signer`, `holding_rival` (one fork per signing master, `identity_fork_signers`); `KeyMap` (every trusted log by signing key, and the store's "no log" answers for 15 minutes; `global_key_map`), `subscribe` (a `VerdictChange` when an accepted head changes a key's verdict) |
 | `head.rs` | `verify_head` (`ad4m_identity_core::HeadStatement` under a key of `identity.storeKeys`) |
 | `device.rs` | the agent's device key, its X25519 `enc` key (`did_key`, no second secret), `WalletSigner`, `store_request` (a store request signed by a device key at a store-signed head) and `body_bytes` (the JCS bytes its `bodyHash` covers) |
-| `operator.rs` | `admits_first_link`, `first_link_check`, `main_incept_check`, `record_operator_at_init` (`ad4m-executor init --operator`) |
+| `operator.rs` | `admits_first_link`, `first_link_check`, `main_incept_check`, `record_operator_at_init` (`ad4m-executor init --operator`), `validate_operator_did` (the `--reset` pre-wipe check) |
 | `record.rs` | `DevicePosition` (an agent's device key at its log's trusted seq: what a store request it signs names; `device_position`, `bound_position`), and the private record and request box calls (`identity.record`, `recordPut`, `signHolderFact`, `unwrapRecordKey` (with the wallet enc key; a custody service unwraps an entry sealed to its own enc key itself, and calls this only for one its key does not open, which a device linked without keeping the master key has: sealed to the wallet's), `requests`, `postRequest`, `deleteRequest`): the request the caller's master key signed, or one the agent's device key signs; a post is the device key's only. A caller's record request names its identity, so `record`/`recordPut` with one serve an agent bound to no identity yet (a restore from the words); it must be for `/v1/private/{scid}` with the call's method, else 400 before the store |
 | `custody.rs` | The custody channel's guard `admit` (the custody credential = `Principal::Custody`, on a loopback listener of an executor started with `--custody-channel`; the admin credential and every other caller get 403 `no-custody-channel`) and `CUSTODY_METHODS` with `admit_call`: the custody credential is no operator and holds no capability; dispatch lets it reach only the calls on that list (403 `not-a-custody-call` for any other), and `Session::open` refuses it off a loopback listener. The credential is the first line of stdin at start (`config::read_custody_credential`), held in memory only and wiped on drop: never the environment or a flag, which `/proc/<pid>/environ` and `/proc/<pid>/cmdline` show to other processes and to the admin credential's host file reads. `run` exits 78 without the line, with an empty line, with the admin credential's value, or with `AD4M_CUSTODY_CREDENTIAL`/`_FILE` set, and `main_device_keys`; its calls are `identity.custodyStatus`, `identity.inboxSealed`, `identity.signHolderFact`, a `identity.claimOffer` with `canKeepMaster` and `enc`, a `identity.cosignIncept` listing the custody service's key, a `identity.prepareDevice` with `enc`, and `identity.acceptJoin` / `identity.cancelJoin` (the desktop's first-run claim), `identity.prepareDevice` / `identity.endPrepared` (the code screen) |
 | `inbox.rs` | The device inbox: `Inbox` (the joined messages seen here, by id and times, never a body; one read of the joined inbox at a time; the open pre-join read; the pull's wake-up), `pull_inbox` (`identity.inbox`), `inbox_sealed` (`identity.inboxSealed`), `inbox_ack`, `inbox_put`, `prepare_device` (`identity.prepareDevice`: the device string and the pre-join read; `take_ticket` claims and, once claimed, sends `link-ticket`), `end_prepared` (`identity.endPrepared`: ends a device string's read and cancels its claims here, in its own task `end_claims`; the first answer kept in `Prepared::ended`), `run_pull` / `run_schedule` / `wake` (at start, at unlock and binding, every 15 minutes) |
@@ -176,7 +176,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   logs `missing_store_keys_warning` at start: "this executor has no identity store" without a
   URL (only when no seed is loaded, or the compiled-in seed names none), else the store's URL
   and where its keys were missing (`identity.storeKeys` or the seed's `identityStore.keys`).
-  `identity.status.store` (`StoreInfo { url, trusted }`, `null` without a store; typed in
+  `identity.status.store` (`StoreInfo { url, trusted, protocol, outdated }`, `null` without a store; `protocol` and `outdated` come from `store_protocol.rs`, one `GET /v1/health` probe per store URL, filled by the RPC handler only; a 404 or a decoded answer without `protocol` is `0` (outdated), a probe that fails, or a 200 whose body does not arrive or decode, is no answer and is not called outdated; a late older or missing answer never replaces a current one; typed in
   `ad4m-identity-client` as `IdentityStatus::store`) tells apps which store this executor uses and
   whether it trusts a key for it. Without a store the agent language answers every identity
   call `invalid` (`store-url`), which reaches callers as an error, never a panic.
@@ -446,7 +446,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   key: its owner), only for a `valid` link, with `byBot` when the log marks the key as a bot's.
   The link store keeps both beside the verdict (`ad4m://ontology/person`,
   `ad4m://ontology/byBot`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
-  exactly for `valid`. A found person stays for good; "no log" holds for 15 minutes.
+  exactly for `valid`. `proofValid` and `byBot` are `xsd:boolean` terms. A found person stays for good; "no log" holds for 15 minutes.
   In a flow's authority checks a bot never acts as its owner: a bot-signed link counts
   under the bot's own `did:key` only (`perspectives::flow_instance::atom::flow_person`), so
   `person` there is display, not authority. The engine reads proposal and role links as
@@ -497,11 +497,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `proofValid` `true`; so does the shape registry (`shape_registry`, behind `shapes`,
   `class_names`, `class_keys`, and the diff `register_shapes` makes), as `load_shape` does, so
   a class a peer sent with links that do not count is no class and a counting copy is written
-  over it. The display reads `perspective.queryLinks` and `perspective.snapshot`
-  (`get_links_shown`) leave out `invalid` links and return `cantCheck` and `flagged` ones with
-  `verdict`; with `includeUnverified: true` on the `LinkQuery` they return `invalid` links too
-  (so an owner can find and remove them; removal does not check the verdict).
-  `PerspectiveInstance::get_links` returns every stored link with its verdict.
+  over it. Caller queries can opt into the unadmitted graph with `includeUnverified` via `with_unadmitted`, retaining each link’s
+  `verdict` (the perspective export does). Removal does not check the verdict.
 
 ## DID resolution (`identity.resolve`)
 
@@ -709,3 +706,15 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 - Do not trust a store's hash or head: `import`/`fold` and `verify_head` decide.
 - Do not pass a `src` to the backend (the agent language reads only its store), and do not
   read a foreign host with another client than `SrcFetch`.
+
+## Evidence selection
+
+Caller queries inherit `includeUnverifiedByDefault` (initially false) unless
+`includeUnverified` explicitly overrides it (`PerspectiveInstance::admitting`).
+A subscription stores the caller's choice, not the resolved one, so it follows
+a change of the setting. Change the setting through
+`PerspectiveInstance::set_include_unverified_by_default`, which runs the
+subscriptions again. Keep the admitted and all-evidence
+membership/current graphs separate. Use `processing_view()` for interpretation
+and processor inputs: shared only, following the perspective setting, never
+a caller override. Keep provenance checks, flows and governance admitted-only.

@@ -19,7 +19,7 @@ use std::sync::Arc;
 const TASK_SHACL: &str = r#"{
   "target_class": "ns://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
   ],
   "properties": [
     {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -40,7 +40,7 @@ const TASK_SHACL: &str = r#"{
 const OTHER_TASK_SHACL: &str = r#"{
   "target_class": "other://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"other://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"other://Task"}
   ],
   "properties": [
     {"path":"other://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -805,7 +805,7 @@ async fn a_restaged_committed_link_still_goes_with_the_instance() {
         .as_array()
         .expect("links")
         .iter()
-        .find(|l| l["data"]["predicate"] == "rdf://type")
+        .find(|l| l["data"]["predicate"] == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
         .expect("the instance's type link")
         .clone();
 
@@ -1172,4 +1172,82 @@ async fn a_user_cannot_write_instances_into_another_users_perspective() {
         expect_code(result, 404, method);
     }
     assert_eq!(links().await, before, "no refused call wrote");
+}
+
+/// A Cache: `title` is shared; `state` (required) and `marks` are `local`.
+const CACHE_SHACL: &str = r#"{
+  "target_class": "ns://Cache",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Cache"}
+  ],
+  "properties": [
+    {"path":"ns://cache_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://cache_title","target":"value"}]},
+    {"path":"ns://cache_state","name":"state","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://cache_state","target":"value","local":true}]},
+    {"path":"ns://cache_mark","name":"marks","collection":true,"writable":true,"local":true,
+     "adder":[{"action":"addLink","source":"this","predicate":"ns://cache_mark","target":"value","local":true}],
+     "remover":[{"action":"removeLink","source":"this","predicate":"ns://cache_mark","target":"value","local":true}]}
+  ]
+}"#;
+
+/// A write reads what the caller sees, their own `Local` links included: an instance
+/// with a required `local` property is found, its old `Local` value is replaced, and a
+/// delete takes the `Local` links with it.
+#[tokio::test]
+async fn a_write_reads_the_callers_local_links() {
+    let registered = registered_perspective(&[("Cache", CACHE_SHACL)]).await;
+    let world = World {
+        handlers: build_handler_map(),
+        uuid: registered.0.clone(),
+        _registered: registered,
+    };
+    let created = world
+        .mutate_ok(vec![
+            json!({ "op": "create", "class": "Cache", "values": { "title": "c", "state": "cold" } }),
+        ])
+        .await;
+    let id = created["ids"][0].as_str().expect("the new id").to_string();
+    let targets = |predicate: &'static str| {
+        let (world, id) = (&world, id.clone());
+        async move {
+            let links = world
+                .ok(
+                    "perspective.queryLinks",
+                    json!({ "source": id, "predicate": predicate }),
+                )
+                .await;
+            links
+                .as_array()
+                .expect("links")
+                .iter()
+                .map(|l| l["data"]["target"].as_str().expect("target").to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let updated = world
+        .ok(
+            "perspective.mutate",
+            json!({
+                "ops": [{ "op": "update", "class": "Cache", "id": id,
+                          "set": { "state": "hot" }, "add": { "marks": [ITEM] } }],
+                "returns": { "kind": "rows" },
+            }),
+        )
+        .await;
+    assert_eq!(updated["rows"][0]["state"], "hot", "{updated}");
+    assert_eq!(updated["rows"][0]["marks"], json!([ITEM]), "{updated}");
+    assert_eq!(
+        targets("ns://cache_state").await.len(),
+        1,
+        "the old Local value is replaced"
+    );
+    assert_eq!(targets("ns://cache_mark").await, vec![ITEM.to_string()]);
+
+    world
+        .mutate_ok(vec![json!({ "op": "delete", "class": "Cache", "id": id })])
+        .await;
+    assert!(targets("ns://cache_state").await.is_empty());
+    assert!(targets("ns://cache_mark").await.is_empty());
 }

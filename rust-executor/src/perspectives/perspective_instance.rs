@@ -8,7 +8,7 @@ use super::shacl_parser::check_consensus_rule_links;
 use super::shacl_parser::is_own_link;
 use super::shacl_parser::property_node_name;
 use super::shacl_parser::ShapeNode;
-use super::sparql_store::EvalStop;
+use super::sparql_store::{EvalStop, SparqlStore};
 use super::update_perspective_with;
 use super::utils::prolog_get_all_string_bindings;
 use crate::agent::{create_signed_expression_anchored, create_signed_link, did_for_context};
@@ -28,6 +28,7 @@ use crate::prolog_service::{PrologMode, PROLOG_MODE};
 use crate::pubsub::get_global_pubsub;
 use crate::rt::time::{sleep, TimerInstant as Instant};
 use crate::runtime_service::notification_access::notifications_to_fire;
+use crate::types::prefixes;
 use crate::types::*;
 use crate::types::{
     DecoratedPerspectiveDiff, LinkMutations, LinkQuery, LinkStatus, OnlineAgent,
@@ -53,6 +54,26 @@ use tokio::join;
 use tokio::sync::{Mutex, Notify, RwLock};
 use urlencoding;
 
+/// Who hears the event of `link`, written through `store`: every recipient of the perspective
+/// for a `Shared` link, only the agent that stores it for a `Local` one (and only while it is a
+/// recipient).
+fn link_audience(
+    store: &SparqlStore,
+    recipients: &[String],
+    link: &DecoratedLinkExpression,
+) -> Vec<String> {
+    if link.status == Some(LinkStatus::Local) {
+        let owner = store.local_owner(&link.author);
+        recipients
+            .iter()
+            .filter(|did| **did == owner)
+            .cloned()
+            .collect()
+    } else {
+        recipients.to_vec()
+    }
+}
+
 /// Tracks which predicates have changed since the last subscription check.
 #[derive(Debug, Clone)]
 enum ChangedPredicates {
@@ -63,6 +84,43 @@ enum ChangedPredicates {
     /// Only these links changed
     Specific(subscription_triggers::Writes),
 }
+
+impl ChangedPredicates {
+    /// Fold in the writes of one diff: `None` is a diff with a predicate-less link.
+    fn record(&mut self, writes: Option<subscription_triggers::Writes>) {
+        // If already CheckAll, it's sticky — nothing to do
+        if matches!(self, ChangedPredicates::CheckAll) {
+            return;
+        }
+        let Some(writes) = writes else {
+            *self = ChangedPredicates::CheckAll;
+            return;
+        };
+        match self {
+            ChangedPredicates::NoneRecorded => *self = ChangedPredicates::Specific(writes),
+            ChangedPredicates::Specific(existing) => existing.extend(writes),
+            ChangedPredicates::CheckAll => {}
+        }
+    }
+
+    /// What a subscription of one agent has to react to: the shared writes and the agent's own
+    /// private writes. Another agent's private writes are not in `private`.
+    fn seen_by(&self, private: Option<&ChangedPredicates>) -> ChangedPredicates {
+        match (self, private) {
+            (shared, None) => shared.clone(),
+            (ChangedPredicates::CheckAll, _) | (_, Some(ChangedPredicates::CheckAll)) => {
+                ChangedPredicates::CheckAll
+            }
+            (ChangedPredicates::NoneRecorded, Some(private)) => private.clone(),
+            (shared, Some(ChangedPredicates::NoneRecorded)) => shared.clone(),
+            (ChangedPredicates::Specific(shared), Some(ChangedPredicates::Specific(private))) => {
+                let mut merged = shared.clone();
+                merged.extend(private.clone());
+                ChangedPredicates::Specific(merged)
+            }
+        }
+    }
+}
 use uuid;
 use uuid::Uuid;
 
@@ -71,6 +129,9 @@ use uuid::Uuid;
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
 // `call` actions: shape actions that call into a language (design §3).
+#[cfg(test)]
+thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+// `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 // Mounted languages: the language's records mirrored as Local links
 // (design §1, §2).
@@ -95,9 +156,10 @@ pub(crate) mod mount_gates;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use interaction_commands::complete_started_interaction_commands;
 pub(crate) use interaction_commands::{
-    complete_started_interaction_commands, defer_interaction_commands,
-    language_interaction_attempted, track_language_interaction_effects,
+    defer_interaction_commands, language_interaction_attempted, track_language_interaction_effects,
     with_owned_language_interaction_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
@@ -171,6 +233,10 @@ mod mount_shared_tests;
 mod join_tests;
 
 #[cfg(test)]
+#[path = "perspective_instance_prefix_tests.rs"]
+mod prefix_tests;
+
+#[cfg(test)]
 #[path = "perspective_instance_broadcast_diag_tests.rs"]
 mod broadcast_diag_tests;
 
@@ -188,6 +254,10 @@ mod import_tests;
 #[cfg(test)]
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance_restart_tests.rs"]
+mod restart_tests;
 
 /// The most one commit from the pending-diff queue, or of the shared links sent after a
 /// publish or by the fallback sync, carries, serialized. A single link above it goes alone.
@@ -236,10 +306,14 @@ fn notification_pool_name(uuid: &str) -> String {
 pub(super) fn touches_shape<'a>(links: impl IntoIterator<Item = &'a Link>) -> bool {
     links.into_iter().any(|link| {
         let predicate = link.predicate.as_deref().unwrap_or("");
-        [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
-            .into_iter()
-            .any(|node| is_own_link(node, predicate, &link.target))
+        shape_fact(predicate, &link.target)
     })
+}
+
+pub(super) fn shape_fact(predicate: &str, target: &str) -> bool {
+    [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
+        .into_iter()
+        .any(|node| is_own_link(node, predicate, target))
 }
 
 /// The error a live query that is not SPARQL gets. Live queries are SPARQL or
@@ -395,19 +469,19 @@ mod touches_shape_tests {
     fn class_marker_rdf_type_triggers_invalidation() {
         assert!(diff_touches_shape(&diff(vec![link(
             "ad4m://InterpretationRun",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
         )])));
     }
 
     #[test]
     fn generic_rdf_type_on_application_data_does_not_invalidate() {
-        // A normal application instance's rdf://type link (e.g. a Flux
+        // A normal application instance's http://www.w3.org/1999/02/22-rdf-syntax-ns#type link (e.g. a Flux
         // message declaring its class) MUST NOT flush the cache — every
         // message send would churn it.
         assert!(!diff_touches_shape(&diff(vec![link(
             "flux://message/abc",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ns://Message",
         )])));
     }
@@ -415,10 +489,10 @@ mod touches_shape_tests {
     #[test]
     fn sh_vocabulary_triggers_invalidation() {
         for predicate in [
-            "sh://property",
-            "sh://path",
-            "sh://datatype",
-            "sh://minCount",
+            "http://www.w3.org/ns/shacl#property",
+            "http://www.w3.org/ns/shacl#path",
+            "http://www.w3.org/ns/shacl#datatype",
+            "http://www.w3.org/ns/shacl#minCount",
         ] {
             assert!(
                 diff_touches_shape(&diff(vec![link(
@@ -583,12 +657,23 @@ struct SubscribedQuery {
     /// main agent. Its updates go to that agent's sessions only, and only while
     /// it owns the perspective (`send_delta_update`).
     subscriber: Option<String>,
+    /// The subscriber's `includeUnverified` ([`PerspectiveInstance::admitting`]). `None`
+    /// follows `includeUnverifiedByDefault` on every run.
+    include_unverified: Option<bool>,
+    /// The agent whose view of the perspective the query runs on: the shared links and the
+    /// agent's own `Local` links. `None` reads the shared links alone.
+    viewer: Option<String>,
 }
 
 impl SubscribedQuery {
     /// A SPARQL subscription of `subscriber` for `connection`, before its
     /// first result.
-    fn new(query: String, connection: String, subscriber: Option<String>) -> Self {
+    fn new(
+        query: String,
+        connection: String,
+        subscriber: Option<String>,
+        viewer: Option<String>,
+    ) -> Self {
         let predicates = extract_predicates_from_sparql(&query);
         SubscribedQuery {
             query,
@@ -598,6 +683,8 @@ impl SubscribedQuery {
             revision: 0,
             connection,
             subscriber,
+            include_unverified: None,
+            viewer,
         }
     }
 }
@@ -729,6 +816,10 @@ const NOTIFICATION_MIN_SPACING: Duration = Duration::from_secs(1);
 pub(crate) type MutateGapHook =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
+/// See `PerspectiveInstance::ingest_gap_hook`.
+#[cfg(test)]
+pub(crate) type IngestGapHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct PerspectiveInstance {
     pub persisted: Arc<PersistedHandle>,
@@ -768,9 +859,12 @@ pub struct PerspectiveInstance {
     trigger_subscription_check: Arc<AtomicBool>,
     /// Predicates of links changed since last subscription check.
     changed_predicates: Arc<Mutex<ChangedPredicates>>,
+    /// The same for the `Local` links of each agent, by DID. A `Local` write wakes the
+    /// subscriptions of its author only.
+    changed_private: Arc<Mutex<HashMap<String, ChangedPredicates>>>,
     /// Where the next re-check of `cantCheck` links continues (the reifier of the last link
     /// of the previous page); `None` starts from the first.
-    recheck_cursor: Arc<Mutex<Option<String>>>,
+    recheck_cursor: Arc<Mutex<HashMap<Option<String>, Option<String>>>>,
     commit_debounce_timer: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     immediate_commits_remaining: Arc<Mutex<usize>>,
     /// Held by `commit` from its pending-queue check until the diff is sent or
@@ -844,7 +938,7 @@ pub struct PerspectiveInstance {
     /// its ingest filter and before the store write, so a test can land a
     /// concurrent local write in that gap deterministically (#1146).
     #[cfg(test)]
-    pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<IngestGapHook>>>,
     /// Test-only hook run once by `perspective.mutate` after the first op of a call, so a test
     /// can land a commit or a raw write on the caller's batch while the call is in flight.
     #[cfg(test)]
@@ -924,17 +1018,43 @@ struct PerspectiveShapeResolver<'a> {
 }
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
+    fn has_type_rule(&self, class: &str) -> bool {
+        !self.store.types_dirty()
+            && self
+                .store
+                .type_rules()
+                .classes
+                .iter()
+                .any(|r| r.class == class)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
-        if let Some(shape) = self.cache.read().unwrap().get(class_name).cloned() {
-            return Ok(shape);
+        // The read guard is taken and released before the match: a scrutinee
+        // temporary lives for the whole match, and the `None` arm takes the
+        // write lock — it would wait on its own read guard forever.
+        let cached = self.cache.read().unwrap().get(class_name).cloned();
+        let shape = match cached {
+            Some(shape) => shape,
+            None => {
+                let shape = Arc::new(load_shape_from_store(
+                    &self.store.admitted_shared(),
+                    class_name,
+                )?);
+                self.cache
+                    .write()
+                    .unwrap()
+                    .insert(class_name.to_string(), shape.clone());
+                shape
+            }
+        };
+        // A class with a flag gets a scope index (built in the background the
+        // first time, or when its flag changed). Its queries read it once it
+        // is ready; until then, or if this fails, they use SPARQL. On a
+        // cached shape this also restarts a build that failed.
+        if let Err(e) = self.store.scope_index_ensure(&shape) {
+            log::warn!("Scope index: could not register class '{class_name}': {e}");
         }
-        let shape = load_shape_from_store(self.store, class_name)?;
-        let arc = Arc::new(shape);
-        self.cache
-            .write()
-            .unwrap()
-            .insert(class_name.to_string(), arc.clone());
-        Ok(arc)
+        Ok(shape)
     }
 }
 
@@ -966,7 +1086,8 @@ impl PerspectiveInstance {
             trigger_notification_check: Arc::new(AtomicBool::new(false)),
             trigger_subscription_check: Arc::new(AtomicBool::new(false)),
             changed_predicates: Arc::new(Mutex::new(ChangedPredicates::NoneRecorded)),
-            recheck_cursor: Arc::new(Mutex::new(None)),
+            changed_private: Arc::new(Mutex::new(HashMap::new())),
+            recheck_cursor: Default::default(),
             commit_debounce_timer: Arc::new(Mutex::new(None)),
             immediate_commits_remaining: Arc::new(Mutex::new(IMMEDIATE_COMMITS_COUNT)),
             commit_order: Arc::new(Mutex::new(())),
@@ -2149,6 +2270,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
+        let link = prefixes::expand_link(link);
         link.validate()?;
         let link_expr: LinkExpression = create_signed_link(link.normalize(), context)?.into();
         let result = self
@@ -2276,7 +2398,11 @@ impl PerspectiveInstance {
                     perspective_uuid: self.uuid.clone(),
                     link: link.clone(),
                 };
-                super::publish_to_owners(topic, owners.clone(), payload);
+                super::publish_to_owners(
+                    topic,
+                    link_audience(&self.sparql_store, &owners, link),
+                    payload,
+                );
             }
         }
     }
@@ -2300,9 +2426,15 @@ impl PerspectiveInstance {
 
         // One event per update, to all of the owners.
         for (old_link, new_link) in updates {
+            // An update that touches a `Local` link goes to the agent that stores it alone.
+            let audience = if old_link.status == Some(LinkStatus::Local) {
+                link_audience(&self.sparql_store, &owners, old_link)
+            } else {
+                link_audience(&self.sparql_store, &owners, new_link)
+            };
             super::publish_to_owners(
                 Topic::LinkUpdated,
-                owners.clone(),
+                audience,
                 PerspectiveLinkUpdatedEvent {
                     perspective_uuid: self.uuid.clone(),
                     old_link: old_link.clone(),
@@ -2422,6 +2554,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
+        let links: Vec<Link> = links.into_iter().map(prefixes::expand_link).collect();
         for link in &links {
             link.validate()?;
         }
@@ -2521,7 +2654,11 @@ impl PerspectiveInstance {
                 crate::billing::check_compute_credits(agent_did)?;
             }
         }
-        let addition_links: Vec<Link> = mutations.additions.into_iter().map(Link::from).collect();
+        let addition_links: Vec<Link> = mutations
+            .additions
+            .into_iter()
+            .map(|input| prefixes::expand_link(Link::from(input)))
+            .collect();
         for link in &addition_links {
             link.validate()?;
         }
@@ -2688,6 +2825,7 @@ impl PerspectiveInstance {
         // The old link is a removal.
         refuse_monotonic_removal(&link, &link_status)?;
 
+        let new_link = prefixes::expand_link(new_link);
         check_consensus_rule_links([&new_link])?;
         let new_link_expression =
             LinkExpression::from(create_signed_link(new_link.normalize(), context)?);
@@ -2927,7 +3065,7 @@ impl PerspectiveInstance {
             dt.to_rfc3339()
         });
 
-        Ok(self.sparql_store.query_links(
+        self.sparql_store.query_links(
             stop,
             query.source.as_deref(),
             query.predicate.as_deref(),
@@ -2935,7 +3073,7 @@ impl PerspectiveInstance {
             from_date.as_deref(),
             until_date.as_deref(),
             None, // limit is applied after sorting in get_links()
-        )?)
+        )
     }
 
     fn get_links_local(
@@ -2970,8 +3108,73 @@ impl PerspectiveInstance {
             .collect())
     }
 
-    /// Every stored link that matches `q`, whatever its verdict, each with its verdict.
-    /// Readers inside the executor use it and test `proof.valid` where a link must count.
+    /// This perspective as `context` sees it: the shared links together with the `Local` links
+    /// the agent wrote here, and no one else's. Every read of the returned handle (links,
+    /// SPARQL, model queries, subscriptions) runs on that view. The perspective itself, as a
+    /// background pass or the link language holds it, reads the shared links alone.
+    pub fn for_caller(&self, context: &AgentContext) -> PerspectiveInstance {
+        // No agent yet (start-up): the shared view, which is all there is to see.
+        let did = crate::agent::did_for_context(context).ok();
+        self.viewed_as(did.as_deref())
+    }
+
+    /// This perspective as the agent `viewer` sees it; `None` reads the shared links alone.
+    pub(crate) fn viewed_as(&self, viewer: Option<&str>) -> PerspectiveInstance {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(match viewer {
+            Some(did) => self.sparql_store.view_for(did),
+            None => self.sparql_store.shared_only(),
+        });
+        view
+    }
+
+    pub(super) fn processing_view(&self) -> Self {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.processing_view());
+        view
+    }
+
+    /// This perspective with the links that are not admitted (a failed signature, `cantCheck`,
+    /// `flagged`) in its dataset too ([`SparqlStore::with_unadmitted`]): what an export reads.
+    /// Also used for explicit caller opt-ins.
+    pub(crate) fn with_unadmitted(&self) -> PerspectiveInstance {
+        let mut view = self.clone();
+        view.sparql_store = Arc::new(self.sparql_store.with_unadmitted());
+        view
+    }
+
+    /// The handle for a caller's choice of `includeUnverified`: `Some(true)` adds the links
+    /// that are not admitted, `Some(false)` reads the admitted links alone, and `None` follows
+    /// the perspective's setting `includeUnverifiedByDefault` as it is now.
+    pub(crate) fn admitting(&self, include_unverified: Option<bool>) -> PerspectiveInstance {
+        if include_unverified.unwrap_or_else(|| self.sparql_store.include_unverified_by_default()) {
+            self.with_unadmitted()
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Set `includeUnverifiedByDefault`. The subscriptions that follow it run again, so every
+    /// client sees the results of the new setting.
+    pub(crate) async fn set_include_unverified_by_default(
+        &self,
+        enabled: bool,
+    ) -> Result<(), AnyError> {
+        self.sparql_store
+            .set_include_unverified_by_default(enabled)?;
+        self.changed_predicates.lock().await.record(None);
+        self.trigger_subscription_check
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// The agent a read of this handle is made for, if any.
+    pub(crate) fn viewer(&self) -> Option<&str> {
+        self.sparql_store.viewer()
+    }
+
+    /// Every link of this handle's dataset that matches `q`, each with its verdict: the
+    /// admitted links, unless the handle is [`Self::with_unadmitted`].
     pub async fn get_links(&self, q: &LinkQuery) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         self.get_links_stopped(&EvalStop::none(), q).await
     }
@@ -2983,39 +3186,23 @@ impl PerspectiveInstance {
         stop: &EvalStop,
         q: &LinkQuery,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        self.links(stop, q, false).await
-    }
-
-    /// The display read behind `perspective.queryLinks` and `perspective.snapshot`: as
-    /// [`Self::get_links`], without the links whose verdict is `invalid` (`cantCheck` and
-    /// `flagged` links are returned, with their verdict). With `q.include_unverified ==
-    /// Some(true)` it returns the invalid links too, as [`Self::get_links`] does.
-    pub async fn get_links_shown(
-        &self,
-        q: &LinkQuery,
-    ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        self.get_links_shown_stopped(&EvalStop::none(), q).await
-    }
-
-    /// [`Self::get_links_shown`] under `stop`, as [`Self::get_links_stopped`] is to
-    /// [`Self::get_links`].
-    pub async fn get_links_shown_stopped(
-        &self,
-        stop: &EvalStop,
-        q: &LinkQuery,
-    ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        let shown_only = q.include_unverified != Some(true);
-        self.links(stop, q, shown_only).await
+        self.links(stop, q).await
     }
 
     async fn links(
         &self,
         stop: &EvalStop,
         q: &LinkQuery,
-        shown_only: bool,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         let mut reverse = false;
         let mut query = q.clone();
+        // A query names links by the same short forms as a write.
+        for term in [&mut query.source, &mut query.predicate, &mut query.target]
+            .into_iter()
+            .flatten()
+        {
+            *term = prefixes::expand(term).into_owned();
+        }
 
         if let Some(until_date) = query.until_date.as_ref() {
             if let Some(from_date) = query.from_date.as_ref() {
@@ -3048,14 +3235,7 @@ impl PerspectiveInstance {
                 let dt: chrono::DateTime<chrono::Utc> = d.clone().into();
                 dt.to_rfc3339()
             });
-            use super::sparql_store::SparqlStore;
-            let page = if shown_only {
-                SparqlStore::query_shown_links_top_n_by_timestamp
-            } else {
-                SparqlStore::query_links_top_n_by_timestamp
-            };
-            return page(
-                &self.sparql_store,
+            return self.sparql_store.query_links_top_n_by_timestamp(
                 stop,
                 query.source.as_deref(),
                 query.predicate.as_deref(),
@@ -3078,9 +3258,6 @@ impl PerspectiveInstance {
         // The wind-tunnel S9 query path was the dominant remaining source of
         // RSS growth; this collapses it to a single Vec.
         let mut links = self.get_links_local_decorated(stop, &query)?;
-        if shown_only {
-            links.retain(super::sparql_store::shown);
-        }
 
         links.sort_by(|a, b| {
             let a_time = DateTime::parse_from_rfc3339(&a.timestamp).unwrap_or_default();
@@ -3243,7 +3420,7 @@ impl PerspectiveInstance {
 
         // Spawn a task that logs every 10 seconds while the query is running
         let query_for_logging = query.clone();
-        let execute_start_for_logging = execute_start.clone();
+        let execute_start_for_logging = execute_start;
         let logging_handle = crate::rt::spawn(async move {
             let mut interval = crate::rt::time::interval(std::time::Duration::from_secs(10));
             interval.tick().await;
@@ -3328,9 +3505,9 @@ impl PerspectiveInstance {
         match_result
     }
 
-    /// Executes a Prolog query against the perspective's main pool
-    /// locks the prolog_update_mutex
-    /// uses run_query_smart
+    // Executes a Prolog query against the perspective's main pool
+    // locks the prolog_update_mutex
+    // uses run_query_smart
     // pub async fn prolog_query(&self, query: String) -> Result<QueryResolution, AnyError> {
     //     self.prolog_query_helper(
     //         query,
@@ -3413,11 +3590,11 @@ impl PerspectiveInstance {
             // Keep SDNA links only if authored by this user
             link.data.source == "ad4m://self"
                 && (link.author == user_did || Some(&link.author) == neighbourhood_author.as_ref())
-                || link.data.predicate.as_ref().map(|p| p.as_str()) == Some("ad4m://sdna")
+                || link.data.predicate.as_deref() == Some("ad4m://sdna")
                     && (link.author == user_did
                         || Some(&link.author) == neighbourhood_author.as_ref())
                 || (link.data.source != "ad4m://self"
-                    && link.data.predicate.as_ref().map(|p| p.as_str()) != Some("ad4m://sdna"))
+                    && link.data.predicate.as_deref() != Some("ad4m://sdna"))
         });
 
         let result = service
@@ -3775,11 +3952,32 @@ impl PerspectiveInstance {
     /// the classification makes ends when the call's gate fires.
     pub fn subject_classes_of_stopped(
         &self,
-        stop: &EvalStop,
+        _stop: &EvalStop,
         uris: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, AnyError> {
         let resolver = self.shape_resolver();
-        super::subject_classes_of::subject_classes_of(stop, &self.sparql_store, &resolver, uris)
+        Ok(super::subject_classes_of::indexed_subject_classes_of(
+            &self.sparql_store,
+            &resolver,
+            uris,
+        ))
+    }
+
+    /// The target class IRIs of `uri` as it would be with the `pending` triples added to the
+    /// links of this view, most specific first.
+    pub(crate) fn subject_class_iris_with_pending(
+        &self,
+        uri: &str,
+        pending: &[(String, String, String)],
+    ) -> Result<Vec<String>, AnyError> {
+        let mut classes = super::subject_classes_of::subject_class_iris_of_with_pending(
+            &EvalStop::none(),
+            &self.sparql_store,
+            &self.shape_resolver(),
+            &[uri.to_string()],
+            pending,
+        )?;
+        Ok(classes.remove(uri).unwrap_or_default())
     }
 
     /// Cancellation-aware async variant of [`Self::sparql_query`].
@@ -4004,7 +4202,6 @@ impl PerspectiveInstance {
                 from_date: None,
                 until_date: None,
                 limit: None,
-                include_unverified: None,
             })
             .await?;
         // Entries this batch has already staged count as prior ordering: without
@@ -4502,7 +4699,10 @@ impl PerspectiveInstance {
         };
         // Only the links the write changed count: a link added again, or removed when the
         // store did not hold it, does not.
-        let (added, removed) = self.sparql_store.apply_diff(&removals, &additions, own)?;
+        let (added, removed) = self
+            .sparql_store
+            .apply_diff(&removals, &additions, own)?
+            .counts;
         for (lang, address) in mirror_drops {
             self.mount_lifecycles.note_digest_drop(&lang, &address);
         }
@@ -4550,6 +4750,25 @@ impl PerspectiveInstance {
         scope: &super::Recheck,
         page: usize,
     ) -> Result<usize, AnyError> {
+        let mut total = self
+            .viewed_as(None)
+            .recheck_store(scope, page, None)
+            .await?;
+        for did in self.sparql_store.private_agents() {
+            if let Some(store) = self.sparql_store.view_private_of(&did) {
+                let mut view = self.clone();
+                view.sparql_store = Arc::new(store);
+                total += view.recheck_store(scope, page, Some(&did)).await?;
+            }
+        }
+        Ok(total)
+    }
+    async fn recheck_store(
+        &self,
+        scope: &super::Recheck,
+        page: usize,
+        owner: Option<&str>,
+    ) -> Result<usize, AnyError> {
         let mut changed = 0;
         // A stored person's log the cache could not read back: the sweep goes on (each link
         // keeps a `valid` it cannot re-judge), but answers `Err` at the end so it runs again.
@@ -4579,14 +4798,15 @@ impl PerspectiveInstance {
                     }
                     let rewrites = self.rejudge(stored).await?;
                     changed += rewrites.len();
-                    self.publish_rewrites(rewrites).await;
+                    self.publish_rewrites(rewrites, owner).await;
                     if !full {
                         break;
                     }
                 }
             }
             super::Recheck::CantCheck => {
-                let mut cursor = self.recheck_cursor.lock().await;
+                let mut cursors = self.recheck_cursor.lock().await;
+                let cursor = cursors.entry(owner.map(str::to_owned)).or_default();
                 let stored = self.sparql_store.links_with_verdict(
                     &LinkVerdict::CantCheck,
                     cursor.as_deref(),
@@ -4598,13 +4818,13 @@ impl PerspectiveInstance {
                     }
                     _ => None,
                 };
-                drop(cursor);
+                drop(cursors);
                 if let Err(e) = read_back_logs(&stored).await {
                     unreadable.get_or_insert(e);
                 }
                 let rewrites = self.rejudge(stored).await?;
                 changed += rewrites.len();
-                self.publish_rewrites(rewrites).await;
+                self.publish_rewrites(rewrites, owner).await;
             }
         }
         match unreadable {
@@ -4622,16 +4842,32 @@ impl PerspectiveInstance {
     async fn publish_rewrites(
         &self,
         rewrites: Vec<(DecoratedLinkExpression, DecoratedLinkExpression)>,
+        owner: Option<&str>,
     ) {
         if rewrites.is_empty() {
             return;
         }
-        self.clear_shape_cache();
+        if touches_shape(
+            rewrites
+                .iter()
+                .flat_map(|(old, new)| [&old.data, &new.data]),
+        ) {
+            self.clear_shape_cache();
+        }
         let diff = rewrite_diff(&rewrites);
-        self.update_prolog_engines(diff.clone()).await;
-        self.schedule_flow_consensus_pass(&diff);
         let handle = self.persisted.snapshot();
-        let recipients = super::event_recipients(&handle);
+        let recipients = if let Some(did) = owner {
+            self.viewed_as(Some(did))
+                .record_changed_predicates(&diff)
+                .await;
+            self.trigger_subscription_check
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            vec![did.to_string()]
+        } else {
+            self.update_prolog_engines(diff.clone()).await;
+            self.schedule_flow_consensus_pass(&diff);
+            super::event_recipients(&handle)
+        };
         for (old_link, new_link) in rewrites {
             super::publish_to_owners(
                 Topic::LinkUpdated,
@@ -4679,8 +4915,10 @@ impl PerspectiveInstance {
             if !crate::identity::verdict::replaces(before.verdict.as_ref(), &now.verdict) {
                 continue;
             }
+            // The link may be unadmitted (a `cantCheck` waiting for its re-check).
             let held = self
                 .sparql_store
+                .with_unadmitted()
                 .query_links(
                     &EvalStop::none(),
                     Some(&link.data.source),
@@ -4716,27 +4954,29 @@ impl PerspectiveInstance {
     /// Record the links of a diff into `changed_predicates`. A link without a
     /// predicate makes it `CheckAll` (check everything).
     async fn record_changed_predicates(&self, diff: &DecoratedPerspectiveDiff) {
-        let mut changed = self.changed_predicates.lock().await;
-
-        // If already CheckAll, it's sticky — nothing to do
-        if matches!(*changed, ChangedPredicates::CheckAll) {
+        // A `Local` link is seen only by the subscriptions of the agent that stores it, so its
+        // write is recorded under that agent; every other link wakes every subscription.
+        let is_local = |l: &&DecoratedLinkExpression| l.status == Some(LinkStatus::Local);
+        let links = || diff.additions.iter().chain(diff.removals.iter());
+        let shared = links().filter(|l| !is_local(l)).collect::<Vec<_>>();
+        if !shared.is_empty() || links().next().is_none() {
+            let writes = subscription_triggers::writes_of(shared);
+            self.changed_predicates.lock().await.record(writes);
+        }
+        let mut owned: BTreeMap<String, Vec<&DecoratedLinkExpression>> = BTreeMap::new();
+        for link in links().filter(is_local) {
+            let owner = self.sparql_store.local_owner(&link.author);
+            owned.entry(owner).or_default().push(link);
+        }
+        if owned.is_empty() {
             return;
         }
-
-        // Collect the diff's links; a predicate-less one means check everything.
-        let writes =
-            subscription_triggers::writes_of(diff.additions.iter().chain(diff.removals.iter()));
-
-        let Some(writes) = writes else {
-            *changed = ChangedPredicates::CheckAll;
-            return;
-        };
-        match &mut *changed {
-            ChangedPredicates::NoneRecorded => {
-                *changed = ChangedPredicates::Specific(writes);
-            }
-            ChangedPredicates::Specific(existing) => existing.extend(writes),
-            ChangedPredicates::CheckAll => unreachable!(),
+        let mut private = self.changed_private.lock().await;
+        for (owner, links) in owned {
+            private
+                .entry(owner)
+                .or_insert(ChangedPredicates::NoneRecorded)
+                .record(subscription_triggers::writes_of(links));
         }
     }
 
@@ -4944,7 +5184,7 @@ impl PerspectiveInstance {
                 //let query_start = std::time::Instant::now();
                 //log::info!("🔔 NOTIFICATIONS: not cached - Querying notification for perspective {}", uuid);
                 // One failing trigger must not silence the other notifications.
-                match {
+                let res = {
                     let query = n.trigger.clone();
                     let result_json = self.sparql_store.query(&EvalStop::none(), &query);
                     match result_json {
@@ -4952,7 +5192,8 @@ impl PerspectiveInstance {
                             .map_err(|e| anyhow::anyhow!(e)),
                         Err(e) => Err(e),
                     }
-                } {
+                };
+                match res {
                     Ok(matches) => {
                         trigger_cache.insert(cache_key, matches.clone());
                         result_map.insert(n.clone(), matches);
@@ -5551,7 +5792,6 @@ impl PerspectiveInstance {
                             from_date: None,
                             until_date: None,
                             limit: None,
-                            include_unverified: None,
                         })
                         .await?;
                     // A clear (`*`) read all there was; one named target read only that one.
@@ -5600,7 +5840,6 @@ impl PerspectiveInstance {
                             from_date: None,
                             until_date: None,
                             limit: None,
-                            include_unverified: None,
                         })
                         .await?;
                     self.record_read(&batch_id, &source, &predicate, &link_expressions)
@@ -5651,7 +5890,6 @@ impl PerspectiveInstance {
                             from_date: None,
                             until_date: None,
                             limit: None,
-                            include_unverified: None,
                         })
                         .await?;
                     self.record_read(&batch_id, &source, &predicate, &persisted)
@@ -5687,12 +5925,12 @@ impl PerspectiveInstance {
                         if let Some(batch) = batches.get_mut(bid) {
                             let mine = |l: &Link| l.source == source && l.predicate == predicate;
                             batch.diff.additions.retain(|link_expr| {
-                                !(mine(&link_expr.data)
-                                    && !desired_set.contains(link_expr.data.target.as_str()))
+                                !mine(&link_expr.data)
+                                    || desired_set.contains(link_expr.data.target.as_str())
                             });
                             batch.diff.removals.retain(|link_expr| {
-                                !(mine(&link_expr.data)
-                                    && desired_set.contains(link_expr.data.target.as_str()))
+                                !mine(&link_expr.data)
+                                    || !desired_set.contains(link_expr.data.target.as_str())
                             });
                             already_removed = batch
                                 .diff
@@ -5857,7 +6095,7 @@ impl PerspectiveInstance {
     }
 
     /// The shape node of `class_name`'s property `property`: the one its
-    /// shape lists under `sh://property` with that name.
+    /// shape lists under `http://www.w3.org/ns/shacl#property` with that name.
     fn property_node(&self, class_name: &str, property: &str) -> Result<Option<String>, AnyError> {
         let Some(class) = find_class(&self.sparql_store, class_name)? else {
             return Ok(None);
@@ -5867,7 +6105,7 @@ impl PerspectiveInstance {
             .query_links(
                 &EvalStop::none(),
                 Some(&class.shape_uri),
-                Some("sh://property"),
+                Some("http://www.w3.org/ns/shacl#property"),
                 None,
                 None,
                 None,
@@ -5899,13 +6137,13 @@ impl PerspectiveInstance {
     ///
     /// This is the sole selector of storage mode:
     ///   - `None`             → deterministic typed literal (POS-index
-    ///                          fast path — the default for a plain
-    ///                          `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`  → signed envelope on the built-in literal
-    ///                          language (per-value provenance, e.g.
-    ///                          Flux message bodies).
+    ///     language (per-value provenance, e.g.
+    ///     Flux message bodies).
     ///   - `Some(<addr>)`     → `expression_create` on that custom
-    ///                          language.
+    ///     language.
     pub async fn get_resolve_language_from_shacl(
         &self,
         class_name: &str,
@@ -6079,10 +6317,10 @@ impl PerspectiveInstance {
         > = BTreeMap::new();
 
         // Handle initial values if provided
-        if let Some(obj) = initial_values {
+        if let Some(serde_json::Value::Object(obj)) = initial_values {
             //log::info!("🎯 CREATE SUBJECT: Processing initial values...");
 
-            if let serde_json::Value::Object(obj) = obj {
+            {
                 let mut link_setters = Vec::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
@@ -6417,7 +6655,7 @@ impl PerspectiveInstance {
     /// `null` and `""` clear the property instead: a `removeLink` with target
     /// `*` per predicate the setter writes, which removes every stored link
     /// there and prunes what the batch staged for it. A required property
-    /// (`sh://minCount` >= 1) refuses.
+    /// (`http://www.w3.org/ns/shacl#minCount` >= 1) refuses.
     async fn setter_commands(
         &self,
         class_name: &str,
@@ -6675,6 +6913,8 @@ impl PerspectiveInstance {
     /// a delta update (`send_delta_update`). Each call makes a new
     /// subscription, so every subscriber counts revisions from 0. A query that
     /// is not SPARQL fails with [`PROLOG_LIVE_QUERY_UNSUPPORTED`].
+    /// `include_unverified` is the subscriber's choice ([`Self::admitting`]): `None` follows
+    /// `includeUnverifiedByDefault` on every run, so a change of the setting reaches it.
     pub async fn subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6682,12 +6922,20 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<(String, u64, String), AnyError> {
         if !is_sparql_query(&query) {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
-        let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
-        let first_result = async { self.sparql_query_stopped(stop, &query) };
+        let mut subscribed_query = SubscribedQuery::new(
+            query.clone(),
+            connection_id,
+            subscriber,
+            self.viewer().map(str::to_string),
+        );
+        subscribed_query.include_unverified = include_unverified;
+        let view = self.admitting(include_unverified);
+        let first_result = async { view.sparql_query_stopped(stop, &query) };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6702,7 +6950,9 @@ impl PerspectiveInstance {
     /// `classes` is one class or a union (#1238). A union is one subscription:
     /// it re-runs when a diff touches the trigger set of any class it names.
     /// A query that sends `after` fails with
-    /// [`MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED`].
+    /// [`MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED`]. `include_unverified` is as for
+    /// [`Self::subscribe_and_query`].
+    #[allow(clippy::too_many_arguments)] // the subscription's identity plus the query and its dataset
     pub async fn model_subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6711,6 +6961,7 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<(String, u64, String), AnyError> {
         if model_query_sends_cursor(&query_json) {
             return Err(anyhow!(MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED));
@@ -6742,28 +6993,43 @@ impl PerspectiveInstance {
             revision: 0,
             connection: connection_id,
             subscriber,
+            include_unverified,
+            viewer: self.viewer().map(str::to_string),
         };
+        let view = self.admitting(include_unverified);
         let first_result =
-            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+            view.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
 
+    /// Re-run the subscriptions that `changed_predicates` (links of the shared store) touch.
     async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
+        self.check_subscribed_queries_with(changed_predicates, HashMap::new())
+            .await;
+    }
+
+    /// [`Self::check_subscribed_queries`] with the writes to each agent's private store too:
+    /// a subscription re-runs on the shared writes and on the private writes of its own agent.
+    async fn check_subscribed_queries_with(
+        &self,
+        shared_changes: ChangedPredicates,
+        private_changes: HashMap<String, ChangedPredicates>,
+    ) {
         // First, so the queries collected below carry the new class lists.
         let reresolved = self.refresh_abstract_subscriptions().await;
 
         // SPARQL subscriptions' re-checks, run on the re-check slots here, and
         // the model subscriptions', whose runs take a slot themselves.
-        let mut query_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
-        let mut model_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
-            Vec::new();
+        type RecheckOutcome = Option<(Vec<String>, String)>;
+        let mut query_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
+        let mut model_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
 
         // Collect only the minimal data needed: ID, query string, predicates,
         // and model_query_params (if this is a model subscription).
         // DON'T clone the potentially huge last_result string
         let queries = {
+            let default = self.sparql_store.include_unverified_by_default();
             let queries = self.subscribed_queries.lock().await;
             queries
                 .iter()
@@ -6773,20 +7039,56 @@ impl PerspectiveInstance {
                         query.query.clone(),
                         query.predicates.clone(),
                         query.model_query_params.clone(),
+                        query.viewer.clone(),
+                        query.include_unverified.unwrap_or(default),
                     )
                 })
                 .collect::<Vec<_>>()
         };
 
-        // Store reads the model triggers make, shared by every subscription.
-        let mut trigger_lookups = subscription_triggers::StoreLookups::new(&self.sparql_store);
-        // The subscriptions to re-run, grouped by what they evaluate.
-        let mut groups: Vec<(Vec<String>, String, Option<ModelSubscriptionParams>)> = Vec::new();
+        // Store reads the model triggers make, shared by the subscriptions of one view.
+        let views: HashMap<Option<String>, crate::perspectives::sparql_store::SparqlStore> =
+            queries
+                .iter()
+                .map(|q| q.4.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|viewer| {
+                    let store = match &viewer {
+                        Some(did) => self.sparql_store.view_for(did),
+                        None => self.sparql_store.shared_only(),
+                    };
+                    (viewer, store)
+                })
+                .collect();
+        let mut trigger_lookups: HashMap<Option<String>, subscription_triggers::StoreLookups> =
+            views
+                .iter()
+                .map(|(viewer, store)| {
+                    (
+                        viewer.clone(),
+                        subscription_triggers::StoreLookups::new(store),
+                    )
+                })
+                .collect();
+        // The subscriptions to re-run, grouped by what they evaluate: their ids,
+        // the query, the model parameters and the viewer whose dataset it reads.
+        type Group = (
+            Vec<String>,
+            String,
+            Option<ModelSubscriptionParams>,
+            Option<String>,
+            bool,
+        );
+        let mut groups: Vec<Group> = Vec::new();
         let mut evaluations: HashMap<String, usize> = HashMap::new();
 
         // Create futures for each query check
-        for (id, query_string, sub_predicates, model_params) in queries {
-            if reresolved.contains(&id) {
+        for (id, query_string, sub_predicates, model_params, viewer, widened) in queries {
+            // The writes this subscription's agent sees: the shared ones and its own private ones.
+            let changed_predicates =
+                shared_changes.seen_by(viewer.as_ref().and_then(|v| private_changes.get(v)));
+            if widened || reresolved.contains(&id) {
                 // A subscription over an abstract class resolved again this
                 // pass: what it reads moved, so it runs whatever was written.
             }
@@ -6795,7 +7097,12 @@ impl PerspectiveInstance {
             else if let (Some(params), ChangedPredicates::Specific(ref writes)) =
                 (&model_params, &changed_predicates)
             {
-                if !params.trigger.matches(writes, &mut trigger_lookups) {
+                if !params.trigger.matches(
+                    writes,
+                    trigger_lookups
+                        .get_mut(&viewer)
+                        .expect("a lookup per viewer"),
+                ) {
                     log::debug!(
                         "⏭️ Skipping model subscription {} — no write matches it",
                         id
@@ -6827,24 +7134,33 @@ impl PerspectiveInstance {
             #[cfg(test)]
             subscription_triggers::reruns::note(&id);
 
-            // Identical queries give identical results, whoever subscribed, so
+            // Identical queries on one view give identical results, whoever subscribed, so
             // each one runs once and its result goes to every subscription
             // holding it. A client that retried a slow subscribe and left the
             // earlier ones behind then costs one evaluation, not one per retry.
-            let key = subscriptions::evaluation_key(&query_string, model_params.as_ref());
+            let key = format!(
+                "{widened}{}\u{0}{}",
+                viewer.as_deref().unwrap_or(""),
+                subscriptions::evaluation_key(&query_string, model_params.as_ref())
+            );
             match evaluations.get(&key) {
                 Some(&i) => groups[i].0.push(id),
                 None => {
                     evaluations.insert(key, groups.len());
-                    groups.push((vec![id], query_string, model_params));
+                    groups.push((vec![id], query_string, model_params, viewer, widened));
                 }
             }
         }
 
-        for (ids, query_string, model_params) in groups {
+        for (ids, query_string, model_params, viewer, widened) in groups {
             // Each future returns Option<(ids, new_result)> instead of locking individually.
             // This avoids a lock convoy where N futures all contend on subscribed_queries.
-            let self_clone = self.clone();
+            let self_clone = self.viewed_as(viewer.as_deref());
+            let self_clone = if widened {
+                self_clone.with_unadmitted()
+            } else {
+                self_clone
+            };
             if let Some(params) = model_params {
                 // Model subscriptions run through the runner, which puts the
                 // run on a blocking slot itself and shares it with identical
@@ -7030,12 +7346,15 @@ impl PerspectiveInstance {
                     ChangedPredicates::NoneRecorded,
                 );
 
+                let changed_private = std::mem::take(&mut *self.changed_private.lock().await);
+
                 log::debug!(
                     "🔔 🔗 subscription check triggered for perspective {} with changed_preds: {:?}",
                     self.uuid,
                     changed_preds
                 );
-                self.check_subscribed_queries(changed_preds).await;
+                self.check_subscribed_queries_with(changed_preds, changed_private)
+                    .await;
             }
 
             // Periodic subscription logging
@@ -7680,6 +7999,35 @@ mod tests {
     use fake::{Fake, Faker};
     use uuid::Uuid;
 
+    /// A class registered but not built — as a failed background build
+    /// leaves it — gets a new build when its *cached* shape is asked for
+    /// again, not only when the shape is first loaded.
+    #[test]
+    fn a_cached_shape_retries_its_index_build() {
+        use crate::perspectives::scope_index::test_support::message_shape;
+        use crate::perspectives::scope_index::Readiness;
+        use crate::perspectives::sparql_store::SparqlStore;
+
+        let store = SparqlStore::new(None).unwrap();
+        let cache = std::sync::RwLock::new(std::collections::HashMap::new());
+        let resolver = PerspectiveShapeResolver {
+            cache: &cache,
+            store: &store,
+        };
+        let shape = Arc::new(message_shape());
+        let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
+        cache.write().unwrap().insert("Message".to_string(), shape);
+        resolver.get_shape("Message").unwrap();
+        let start = std::time::Instant::now();
+        while store.scope_index_readiness(&rule) != Readiness::Ready {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the cached shape did not restart the class's index build"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// `online_agents` reports co-located managed users with the same
     /// predicate and window as the auto-processor supervisor (#1070): a user
     /// whose `last_seen` is inside `MANAGED_USER_ONLINE_WINDOW_S` is present for
@@ -7723,7 +8071,7 @@ mod tests {
             rows.extend(db.list_users().unwrap().iter().map(|u| {
                 serde_json::json!({
                     "username": u.username, "did": u.did,
-                    "last_seen": u.last_seen.map(|t| t as i64),
+                    "last_seen": u.last_seen,
                 })
             }));
             db.import_from_json(
@@ -7784,7 +8132,8 @@ mod tests {
             .await
             .expect("Failed to initialize prolog engine pool");
 
-        instance
+        // As the main agent's calls hold it: reads see the shared links and its own `Local` ones.
+        instance.for_caller(&AgentContext::main_agent())
     }
 
     // ── Background loops wake on events ──────────────────────────────
@@ -8482,7 +8831,7 @@ mod tests {
         let shacl = r#"{
             "target_class": "we://Collection",
             "properties": [
-                { "path": "we://name", "name": "name", "datatype": "xsd://string",
+                { "path": "we://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                   "min_count": 1, "max_count": 1, "resolve_language": "literal" },
                 { "path": "we://children", "name": "children", "ordering": "linkedList" },
                 { "path": "we://tags", "name": "tags" }
@@ -8954,20 +9303,36 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
+        let mut local = link.clone();
+        local.status = Some(LinkStatus::Local);
+        perspective
+            .sparql_store
+            .view_for("alice")
+            .add_link(&local)
+            .unwrap();
         perspective.sparql_store.add_link(&link).unwrap();
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
             .unwrap();
         assert_eq!(stored[0].verdict, Some(LinkVerdict::CantCheck));
+        assert!(
+            perspective
+                .get_links(&LinkQuery::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a link that cannot be checked is not admitted"
+        );
         assert_eq!(
             perspective
-                .get_links_shown(&LinkQuery::default())
+                .with_unadmitted()
+                .get_links(&LinkQuery::default())
                 .await
                 .unwrap()
                 .len(),
             1,
-            "a display read shows a link that cannot be checked"
+            "a read that includes the unadmitted shows it"
         );
         assert_eq!(
             perspective
@@ -8992,7 +9357,17 @@ mod tests {
                 .recheck_links(&crate::perspectives::Recheck::CantCheck)
                 .await
                 .unwrap(),
-            1
+            2
+        );
+        assert_eq!(
+            perspective
+                .sparql_store
+                .view_private_of("alice")
+                .unwrap()
+                .get_all_links(&EvalStop::none())
+                .unwrap()[0]
+                .verdict,
+            Some(LinkVerdict::Invalid(InvalidReason::Revoked))
         );
         let stored = perspective
             .sparql_store
@@ -9003,7 +9378,7 @@ mod tests {
             Some(LinkVerdict::Invalid(InvalidReason::Revoked))
         );
         assert!(perspective
-            .get_links_shown(&LinkQuery::default())
+            .get_links(&LinkQuery::default())
             .await
             .unwrap()
             .is_empty());
@@ -9011,13 +9386,13 @@ mod tests {
             limit: Some(10),
             ..Default::default()
         };
-        assert!(perspective
-            .get_links_shown(&limited)
-            .await
-            .unwrap()
-            .is_empty());
         assert_eq!(
-            perspective.get_links(&limited).await.unwrap().len(),
+            perspective
+                .with_unadmitted()
+                .get_links(&limited)
+                .await
+                .unwrap()
+                .len(),
             1,
             "the link stays stored"
         );
@@ -9145,18 +9520,15 @@ mod tests {
                 link.proof.anchor
             );
         }
-        // A logic read counts the first link only; a display read shows all three.
-        let counted = perspective
-            .get_links(&LinkQuery::default())
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|l| l.proof.valid == Some(true))
-            .count();
-        assert_eq!(counted, 1);
+        // The default dataset holds the first link only; the unadmitted join it on the
+        // `with_unadmitted` handle.
+        let admitted = perspective.get_links(&LinkQuery::default()).await.unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].proof.valid, Some(true));
         assert_eq!(
             perspective
-                .get_links_shown(&LinkQuery::default())
+                .with_unadmitted()
+                .get_links(&LinkQuery::default())
                 .await
                 .unwrap()
                 .len(),
@@ -9631,6 +10003,100 @@ mod tests {
         );
         map.forget(&foreign.scid());
         map.forget(&own.scid());
+    }
+
+    /// A `Local` link that another key signed wakes the subscriptions of the agent that stores
+    /// it: that agent's view is the one that changed.
+    #[tokio::test]
+    async fn a_local_link_signed_elsewhere_wakes_the_storing_agents_subscriptions() {
+        let mut perspective = setup().await;
+        let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let signed = signer.sign(
+            Link {
+                source: "ad4m://self".into(),
+                predicate: Some("ad4m://note".into()),
+                target: "literal://string:signed-elsewhere".into(),
+            }
+            .normalize(),
+        );
+        let link = LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Local),
+        };
+        perspective
+            .add_link_expression(link, LinkStatus::Local, None)
+            .await
+            .unwrap();
+        // The write is recorded on a spawned task, which raises the flag after it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !perspective
+                .trigger_subscription_check
+                .load(Ordering::Acquire)
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the write is recorded");
+        let woken: Vec<String> = perspective
+            .changed_private
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(woken, vec![main]);
+    }
+
+    /// A write for no caller (a rebuild, a migration, a file import) files a `Local` link under
+    /// its signer when that is an agent of this executor, and under the main agent otherwise.
+    #[tokio::test]
+    async fn a_local_write_for_no_caller_goes_to_a_local_signer_or_the_main_agent() {
+        let perspective = setup().await;
+        let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+        let user = crate::agent::signatures::TestSigner::generate();
+        let stranger = crate::agent::signatures::TestSigner::generate();
+        Ad4mDb::with_global_instance(|db| db.add_user("local-owner@test", &user.did, "pw"))
+            .unwrap();
+        let store = perspective.sparql_store.shared_only();
+        for (signer, target) in [
+            (&user, "literal://string:users"),
+            (&stranger, "literal://string:strangers"),
+        ] {
+            let signed = signer.sign(
+                Link {
+                    source: "ad4m://self".into(),
+                    predicate: Some("ad4m://note".into()),
+                    target: target.into(),
+                }
+                .normalize(),
+            );
+            store
+                .add_link_supplied(&LinkExpression {
+                    author: signed.author,
+                    timestamp: signed.timestamp,
+                    data: signed.data,
+                    proof: signed.proof,
+                    status: Some(LinkStatus::Local),
+                })
+                .unwrap();
+        }
+        let targets = |did: &str| -> Vec<String> {
+            store
+                .view_for(did)
+                .get_all_links(&EvalStop::none())
+                .unwrap()
+                .into_iter()
+                .map(|l| l.data.target)
+                .collect()
+        };
+        assert_eq!(targets(&user.did), ["literal://string:users"]);
+        assert_eq!(targets(&main), ["literal://string:strangers"]);
+        assert!(targets(&stranger.did).is_empty());
     }
 
     /// `perspective.addLinkExpression` takes a proof the caller supplied, so what it writes is
@@ -10128,12 +10594,12 @@ mod tests {
 
     /// A minimal class for the verdict tests: a constructor and one scalar
     /// property (`title`) declared `local: true` with a setter — so every
-    /// kind of definition link exists to corrupt: `rdf://type`, `ad4m://shape`,
-    /// `sh://path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
+    /// kind of definition link exists to corrupt: `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://shape`,
+    /// `http://www.w3.org/ns/shacl#path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
     const VERDICT_SDNA: &str = r#"{
       "target_class": "ns://Verdicted",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Verdicted"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Verdicted"}
       ],
       "properties": [
         {"path":"ns://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true,
@@ -10148,6 +10614,36 @@ mod tests {
     /// judges them `invalid`, so nothing may let them decide the schema.
     /// Peers send schema this way; `signer` is a second identity so the
     /// links are not this executor's own writes.
+    #[tokio::test]
+    async fn local_schema_cannot_prime_shared_caches() {
+        let mut alice = setup().await;
+        alice.sparql_store = Arc::new(alice.sparql_store.view_for("did:key:alice"));
+        let signer = TestSigner::generate();
+        for l in crate::perspectives::shacl_parser::parse_shacl_to_links(VERDICT_SDNA, "Verdicted")
+            .unwrap()
+        {
+            let mut le = LinkExpression::from(signer.sign(l.normalize()));
+            le.status = Some(LinkStatus::Local);
+            alice.sparql_store.add_link(&le).unwrap();
+        }
+        assert!(load_shape_from_store(&alice.sparql_store, "Verdicted").is_ok());
+        alice.refresh_type_index();
+        assert!(alice.get_shape("Verdicted").is_err());
+        assert!(alice
+            .shapes(Some(vec!["Verdicted".into()]))
+            .unwrap()
+            .is_empty());
+        assert!(crate::api::perspectives_ws::interpretation_shapes(
+            &alice,
+            Some(&["Verdicted".into()]),
+            "test"
+        )
+        .is_err());
+        let mut bob = alice.clone();
+        bob.sparql_store = Arc::new(alice.sparql_store.view_for("did:key:bob"));
+        assert!(bob.get_shape("Verdicted").is_err());
+    }
+
     fn store_shacl_links(
         perspective: &PerspectiveInstance,
         class: &str,
@@ -10170,18 +10666,21 @@ mod tests {
 
     /// A class's schema reads only the links that count — the same
     /// `proof.valid == Some(true)` cut a model query makes on the reifier.
-    /// A `rdf://type` or `ad4m://shape` link that does not count registers
+    /// A `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` or `ad4m://shape` link that does not count registers
     /// nothing: `get_shape` answers `MissingShape` and the class listing
     /// does not name it, exactly as if the definition had never arrived.
     #[tokio::test]
     async fn a_class_whose_type_or_shape_link_does_not_count_has_no_shape() {
-        let perspective = setup().await;
+        let perspective = setup().await.with_unadmitted();
         let signer = TestSigner::generate();
         store_shacl_links(
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "rdf://type")],
+            &[(
+                "ns://Typed",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            )],
             &signer,
         );
         store_shacl_links(
@@ -10206,7 +10705,7 @@ mod tests {
 
         let names = crate::perspectives::subject_classes_of::all_subject_class_names(
             &EvalStop::none(),
-            &perspective.sparql_store,
+            &perspective.sparql_store.admitted_shared(),
         )
         .unwrap();
         assert!(
@@ -10230,7 +10729,10 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "rdf://type")],
+            &[(
+                "ns://Typed",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            )],
             &signer,
         );
         store_shacl_links(
@@ -10253,7 +10755,7 @@ mod tests {
         assert_eq!(names, ["Counted"]);
     }
 
-    /// `sh://path` is a required join in the shape read: the property drops
+    /// `http://www.w3.org/ns/shacl#path` is a required join in the shape read: the property drops
     /// out of the shape when the only link asserting it does not count. The
     /// OPTIONAL fields are cut the same way — an `ad4m://local` that does
     /// not count leaves the property Shared.
@@ -10265,7 +10767,7 @@ mod tests {
             &perspective,
             "Pathed",
             VERDICT_SDNA,
-            &[("Pathed.title", "sh://path")],
+            &[("Pathed.title", "http://www.w3.org/ns/shacl#path")],
             &signer,
         );
         store_shacl_links(
@@ -10282,7 +10784,7 @@ mod tests {
             .expect("the rest of the shape counts, so it loads");
         assert!(
             !pathed.properties.iter().any(|p| p.name == "title"),
-            "a property whose only sh://path does not count is no property: {:?}",
+            "a property whose only http://www.w3.org/ns/shacl#path does not count is no property: {:?}",
             pathed
                 .properties
                 .iter()
@@ -10567,7 +11069,7 @@ mod tests {
         let scanned = marks(
             perspective
                 .sparql_store
-                .query_shown_links_top_n_by_timestamp(
+                .query_links_top_n_by_timestamp(
                     &EvalStop::none(),
                     Some("ad4m://bot-mark"),
                     None,
@@ -10580,6 +11082,18 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(scanned, expected, "the reifier scan");
+        // The mark is a boolean, so a client's own query compares it with `true`.
+        let bots = perspective
+            .sparql_store
+            .query(
+                &EvalStop::none(),
+                "SELECT ?o WHERE { ?r <ad4m://ontology/byBot> ?b ; \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t . \
+                 FILTER(?b = true) BIND(OBJECT(?t) AS ?o) }",
+            )
+            .unwrap();
+        assert!(bots.contains("ad4m://by-bot"), "{bots}");
+        assert!(!bots.contains("ad4m://by-device"), "{bots}");
         map.forget(&log.scid());
     }
 
@@ -11052,6 +11566,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -11097,10 +11612,10 @@ mod tests {
         crate::identity::cache::global_key_map().forget(&log.scid());
     }
 
-    /// A display read leaves out an invalid link; with `include_unverified` it returns it,
+    /// A read leaves out an invalid link; the `with_unadmitted` handle returns it,
     /// with its verdict, and the owner can remove it.
     #[tokio::test]
-    async fn include_unverified_returns_an_invalid_link_and_the_owner_can_remove_it() {
+    async fn an_invalid_link_is_read_only_with_the_unadmitted_and_the_owner_can_remove_it() {
         use crate::identity::verdict::InvalidReason;
 
         let mut perspective = setup().await;
@@ -11119,29 +11634,21 @@ mod tests {
         forged.data.target = "test://forged".to_string();
         perspective.sparql_store.add_link(&forged).unwrap();
 
-        let forged_query = |include_unverified| LinkQuery {
+        let forged_query = LinkQuery {
             target: Some("test://forged".to_string()),
-            include_unverified,
             ..Default::default()
         };
+        let all = perspective.with_unadmitted();
         for limit in [None, Some(10)] {
-            let shown = LinkQuery {
+            let query = LinkQuery {
                 limit,
-                ..forged_query(None)
+                ..forged_query.clone()
             };
             assert!(
-                perspective
-                    .get_links_shown(&shown)
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "a display read leaves the invalid link out (limit {limit:?})"
+                perspective.get_links(&query).await.unwrap().is_empty(),
+                "a read leaves the invalid link out (limit {limit:?})"
             );
-            let all = LinkQuery {
-                limit,
-                ..forged_query(Some(true))
-            };
-            let links = perspective.get_links_shown(&all).await.unwrap();
+            let links = all.get_links(&query).await.unwrap();
             assert_eq!(links.len(), 1, "limit {limit:?}");
             assert_eq!(
                 links[0].verdict,
@@ -11149,38 +11656,81 @@ mod tests {
             );
             assert!(!links[0].proof.valid.unwrap_or(true));
         }
-        let everything = perspective
-            .get_links_shown(&LinkQuery {
-                include_unverified: Some(true),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let everything = all.get_links(&LinkQuery::default()).await.unwrap();
         assert_eq!(everything.len(), 2, "the valid link and the invalid one");
 
-        let invalid = perspective
-            .get_links_shown(&forged_query(Some(true)))
-            .await
-            .unwrap();
+        let invalid = all.get_links(&forged_query).await.unwrap();
         let removed = perspective
             .remove_links(invalid.into_iter().map(Into::into).collect(), None)
             .await
             .unwrap();
         assert_eq!(removed.len(), 1, "the owner removes the invalid link");
-        assert!(perspective
-            .get_links(&forged_query(None))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(all.get_links(&forged_query).await.unwrap().is_empty());
         assert_eq!(
             perspective
-                .get_links_shown(&LinkQuery::default())
+                .get_links(&LinkQuery::default())
                 .await
                 .unwrap()
                 .len(),
             1,
             "the valid link stays"
         );
+    }
+
+    #[tokio::test]
+    async fn include_unverified_survives_live_query_rechecks() {
+        let p = setup().await;
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let choices = [Some(false), Some(true), None];
+        let mut ids = vec![];
+        for choice in choices {
+            let (id, _, first) = p
+                .subscribe_and_query(
+                    &EvalStop::none(),
+                    "SELECT ?s WHERE { ?s <test://p> <test://t> }".into(),
+                    uuid::Uuid::new_v4().to_string(),
+                    "c".into(),
+                    None,
+                    choice,
+                )
+                .await
+                .unwrap();
+            assert!(!first.contains("test://"));
+            ids.push(id);
+        }
+        for id in ["unknown", "unsigned", "valid"] {
+            let data = Link {
+                source: format!("test://{id}"),
+                predicate: Some("test://p".into()),
+                target: "test://t".into(),
+            };
+            let mut link: LinkExpression = if id == "unknown" {
+                signer.sign_anchored(data, 0)
+            } else {
+                signer.sign(data)
+            }
+            .into();
+            if id == "unsigned" {
+                link.proof.signature.clear();
+            }
+            link.status = Some(LinkStatus::Shared);
+            p.sparql_store.add_link(&link).unwrap();
+        }
+        // A subscription without a choice follows the setting: first false, then true.
+        for default in [false, true] {
+            p.set_include_unverified_by_default(default).await.unwrap();
+            assert!(p.trigger_subscription_check.load(Ordering::Acquire));
+            p.check_subscribed_queries(ChangedPredicates::CheckAll)
+                .await;
+            let queries = p.subscribed_queries.lock().await;
+            for (id, choice) in ids.iter().zip(choices) {
+                let result = &queries[id].last_result;
+                assert!(result.contains("test://valid"), "{result}");
+                for key in ["test://unknown", "test://unsigned"] {
+                    assert_eq!(result.contains(key), choice.unwrap_or(default), "{result}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -11206,6 +11756,10 @@ mod tests {
             println!("Added link with timestamp: {}, {:?}", link.timestamp, link);
         }
 
+        // The loop moves each link's timestamp after signing, so none is admitted: the test
+        // checks the date filters, not the signatures.
+        let all = perspective.with_unadmitted();
+
         // Query for links with a from_date set to 3 minutes in
         let from_date = (now - chrono::Duration::minutes(5) + chrono::Duration::minutes(3)).into();
         let query_with_from_date = LinkQuery {
@@ -11213,7 +11767,7 @@ mod tests {
             ..Default::default()
         };
         //println!("Query with from_date: {:?}", query_with_from_date);
-        let links_from_date = perspective.get_links(&query_with_from_date).await.unwrap();
+        let links_from_date = all.get_links(&query_with_from_date).await.unwrap();
         //println!("Links from date: {:?}", links_from_date);
         assert_eq!(links_from_date.len(), 2);
 
@@ -11223,7 +11777,7 @@ mod tests {
             until_date: Some(until_date),
             ..Default::default()
         };
-        let links_until_date = perspective.get_links(&query_with_until_date).await.unwrap();
+        let links_until_date = all.get_links(&query_with_until_date).await.unwrap();
         assert_eq!(links_until_date.len(), 4);
 
         // Query for links with both from_date and until_date set to filter a range
@@ -11235,7 +11789,7 @@ mod tests {
             until_date: Some(until_date),
             ..Default::default()
         };
-        let links_date_range = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_range = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_range.len(), 2);
 
         // reverse for descending order
@@ -11248,7 +11802,7 @@ mod tests {
             ..Default::default()
         };
 
-        let links_date_desc = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_desc = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_desc.len(), 5);
         assert_eq!(links_date_desc[0].data.target, all_links[4].data.target);
         assert_eq!(links_date_desc[1].data.target, all_links[3].data.target);
@@ -11267,7 +11821,7 @@ mod tests {
             ..Default::default()
         };
 
-        let links_date_desc = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_desc = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_desc.len(), 3);
         links_date_desc
             .iter()
@@ -11287,7 +11841,7 @@ mod tests {
             ..Default::default()
         };
 
-        let links_date_desc = perspective.get_links(&query_with_date_range).await.unwrap();
+        let links_date_desc = all.get_links(&query_with_date_range).await.unwrap();
         assert_eq!(links_date_desc.len(), 3);
         links_date_desc
             .iter()
@@ -11613,7 +12167,6 @@ mod tests {
             from_date: None,
             until_date: None,
             limit: None,
-            include_unverified: None,
         };
         let links = perspective.get_links(&query).await.unwrap();
         assert_eq!(links.len(), 0);
@@ -11695,7 +12248,7 @@ mod tests {
                     "path": "t://tag",
                     "name": "tags",
                     "collection": true,
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 0,
                     "writable": true,
                     "setter": [{"action": "addLink", "source": "this", "predicate": "t://tag", "target": "value"}]
@@ -11813,13 +12366,13 @@ mod tests {
         let shacl = r#"{
             "target_class": "t://Cache",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "t://Cache"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Cache"},
                 {"action": "addLink", "source": "this", "predicate": "t://state", "target": "literal:string:init"}
             ],
             "destructor_actions": [],
             "properties": [
                 {
-                    "path": "t://state", "name": "state", "datatype": "xsd://string",
+                    "path": "t://state", "name": "state", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true, "local": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://state", "target": "value"}]
                 },
@@ -11828,7 +12381,7 @@ mod tests {
                     "setter": [{"action": "addLink", "source": "this", "predicate": "t://mark", "target": "value"}]
                 },
                 {
-                    "path": "t://title", "name": "title", "datatype": "xsd://string",
+                    "path": "t://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://title", "target": "value"}]
                 }
@@ -11885,7 +12438,12 @@ mod tests {
             "a property that declares no `local` must stay shared",
         );
         assert_eq!(
-            status_of(&perspective, "t://cache/1", "rdf://type").await,
+            status_of(
+                &perspective,
+                "t://cache/1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            )
+            .await,
             vec![LinkStatus::Shared],
             "a class marker on no local property's predicate must stay shared",
         );
@@ -11961,13 +12519,13 @@ mod tests {
         let shacl = r#"{
             "target_class": "t://Flow",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "t://Flow"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Flow"},
                 {"action": "addLink", "source": "this", "predicate": "t://current_state", "target": "literal:string:init"}
             ],
             "destructor_actions": [],
             "properties": [
                 {
-                    "path": "t://current_state", "name": "currentState", "datatype": "xsd://string",
+                    "path": "t://current_state", "name": "currentState", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://current_state", "target": "value", "local": true}]
                 }
@@ -12230,7 +12788,7 @@ mod tests {
             r#"{{
                 "target_class": "{ns}{class}",
                 "properties": [
-                    {{ "path": "{ns}name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }}
+                    {{ "path": "{ns}name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }}
                 ]
             }}"#,
             ns = namespace,
@@ -12622,6 +13180,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("subscribe to Board");
@@ -12631,6 +13190,7 @@ mod tests {
                 "SELECT ?s ?o WHERE { ?s <ns://title> ?o . }".into(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -12704,8 +13264,8 @@ mod tests {
         let changed = r#"{
             "target_class": "ns://Recipe",
             "properties": [
-                { "path": "ns://name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" },
-                { "path": "ns://serves", "name": "serves", "datatype": "xsd://integer", "max_count": 1 }
+                { "path": "ns://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" },
+                { "path": "ns://serves", "name": "serves", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "max_count": 1 }
             ]
         }"#;
         let result = perspective
@@ -12734,7 +13294,7 @@ mod tests {
                 r#"{{
                     "target_class": "ns://Post",
                     "properties": [
-                        {{ "path": "ns://title", "name": "title", "datatype": "xsd://string" }},
+                        {{ "path": "ns://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string" }},
                         {{ "path": "ns://writer", "name": "writer", {datatype}
                            "relation_kind": "hasOne", "class": "ns://AuthorShape",
                            "target_class_name": "Author" }}
@@ -12774,7 +13334,10 @@ mod tests {
 
         // Re-registering the existing class with both options.
         let err = perspective
-            .register_shape_json(&post_shacl(Some("xsd://string")), &ctx)
+            .register_shape_json(
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")),
+                &ctx,
+            )
             .await
             .expect_err("both datatype and class must be refused");
         assert!(err.to_string().contains("datatype"), "{err}");
@@ -12790,7 +13353,8 @@ mod tests {
         // a valid entry comes first: nothing of either may be written.
         perspective
             .register_shape_json(
-                &post_shacl(Some("xsd://string")).replace("ns://Post", "ns://Draft"),
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string"))
+                    .replace("ns://Post", "ns://Draft"),
                 &ctx,
             )
             .await
@@ -12800,7 +13364,7 @@ mod tests {
             .register_shapes(
                 [
                     post_shacl(None).replace("ns://Post", "ns://Note"),
-                    post_shacl(Some("xsd://string")),
+                    post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")),
                 ]
                 .iter()
                 .map(|json| serde_json::from_str(json).expect("shape JSON"))
@@ -12935,7 +13499,7 @@ mod tests {
                 {
                     "path": "blog://title",
                     "name": "title",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "writable": true,
                     "resolve_language": "literal",
@@ -13018,7 +13582,7 @@ mod tests {
                 {
                     "path": "blog://title",
                     "name": "title",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "resolve_language": "literal"
                 },
@@ -13166,7 +13730,7 @@ mod tests {
         let old: LinkExpression = perspective
             .add_link(
                 create_link(),
-                LinkStatus::Local,
+                LinkStatus::Shared,
                 None,
                 &AgentContext::main_agent(),
             )
@@ -13227,8 +13791,8 @@ mod tests {
             let v = &event.payload;
             assert_eq!(v["oldLink"]["data"]["target"], old.data.target.as_str());
             assert_eq!(v["newLink"]["data"]["target"], new_link.target.as_str());
-            assert_eq!(v["oldLink"]["status"], "LOCAL");
-            assert_eq!(v["newLink"]["status"], "LOCAL");
+            assert_eq!(v["oldLink"]["status"], "SHARED");
+            assert_eq!(v["newLink"]["status"], "SHARED");
         }
 
         let stored = perspective
@@ -13239,7 +13803,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].status, Some(LinkStatus::Local));
+        assert_eq!(stored[0].status, Some(LinkStatus::Shared));
         let old_left = perspective
             .get_links(&LinkQuery {
                 source: Some(old.data.source.clone()),
@@ -13318,6 +13882,75 @@ mod tests {
             !got.iter()
                 .any(|e| local_targets.iter().any(|t| &e[1..] == t.as_str())),
             "nothing of the Local update is sent: {got:?}"
+        );
+    }
+
+    /// `removeLinks` of a `Local` link removes it from its author's private store and tells
+    /// the link language nothing of it; a `Shared` link removed in the same call is sent (the
+    /// sentinel that the diff was sent).
+    #[tokio::test]
+    async fn removing_a_local_link_stays_on_this_replica() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let local: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Local, None, &context)
+            .await
+            .unwrap()
+            .into();
+        let shared: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Shared, None, &context)
+            .await
+            .unwrap()
+            .into();
+        assert_eq!(
+            perspective.sparql_store.private_agents(),
+            vec![local.author.clone()]
+        );
+
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
+        *perspective.link_language.write().await = Some(Language::with_test_commit(
+            "test-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                for l in &diff.removals {
+                    let _ = sent_tx.send(format!("-{}", l.data.target));
+                }
+                Ok(None)
+            }),
+        ));
+
+        perspective
+            .remove_links(vec![local.clone(), shared.clone()], None)
+            .await
+            .unwrap();
+
+        let sentinel = format!("-{}", shared.data.target);
+        let mut got = Vec::new();
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(10), sent_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the Shared removal is sent, got {got:?}"))
+                .expect("the link language is alive");
+            let done = next == sentinel;
+            got.push(next);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            !got.contains(&format!("-{}", local.data.target)),
+            "nothing of the Local removal is sent: {got:?}"
+        );
+        let private = perspective
+            .sparql_store
+            .view_private_of(&local.author)
+            .expect("the author's private store");
+        assert!(
+            private.get_all_links(&EvalStop::none()).unwrap().is_empty(),
+            "the Local link is gone from the private store"
         );
     }
 
