@@ -1016,12 +1016,15 @@ impl PerspectiveInstance {
     /// Called under `mount_membership_lock`, so no activation can start between
     /// checking the slots and ledger. Cleanup can leave marks after a slot goes inactive.
     pub(crate) async fn has_local_mount_presence(&self) -> Result<bool, AnyError> {
-        Ok(self.mount_lifecycles.has_live_slots().await
-            || !self
-                .mirror_view()?
-                .sparql_store
-                .mounted_languages()?
-                .is_empty())
+        if self.mount_lifecycles.has_live_slots().await {
+            return Ok(true);
+        }
+        // A perspective with several owners can hold no mount (a mount needs a single
+        // owner), so it has no owner's mirror to look at.
+        let Ok(mirror) = self.mirror_view() else {
+            return Ok(false);
+        };
+        Ok(!mirror.sparql_store.mounted_languages()?.is_empty())
     }
 
     /// Whether `agent` is this perspective's single owner ([`Self::mount_owner`]).
