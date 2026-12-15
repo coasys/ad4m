@@ -91,7 +91,10 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
             })
         }
         ClientError::Rpc(e) if e.code == 400 || e.code == 403 => Some(Refused {
-            message: format!("The identity store refused {did}: {}", e.message),
+            message: format!(
+                "The identity store refused {did}. {}",
+                crate::rpc::refusal_sentence(e)
+            ),
             key_taken: false,
         }),
         ClientError::Fold(why) => Some(Refused {
@@ -248,5 +251,26 @@ impl PublishGate {
             }
             Ok(created) => Ok(created),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad4m_identity_client::RpcError;
+
+    #[test]
+    fn a_400_refusal_is_for_good_and_does_not_say_try_again() {
+        let e = ClientError::Rpc(RpcError {
+            code: 400,
+            message: "invalid: malformed".into(),
+        });
+        let refused = refused_for_good(&e, "did:scid:coasys:1:x").expect("a 400 is for good");
+        assert!(
+            !refused.message.to_lowercase().contains("try again")
+                && !refused.message.contains("Discard"),
+            "{}",
+            refused.message
+        );
     }
 }
