@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// The Android versionCode and iOS build number of a release version, for scripts/build-we.sh.
-// Android installs an update only over a lower versionCode, and TestFlight takes each build number
-// once, so the number has to grow with the version: 0.13.1-staging.27 < 0.13.1 < 0.13.2-staging.1.
+// The Android versionCode of a release version, for scripts/build-we.sh.
+// Android installs an update only over a lower versionCode, so the number has to grow with the
+// version: 0.13.1-staging.27 < 0.13.1 < 0.13.2-staging.1.
 //
 //   node scripts/we-version-code.cjs <version>
 

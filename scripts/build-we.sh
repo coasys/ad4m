@@ -5,7 +5,7 @@
 # filled with a clone of the pinned commit. WE's own releases and deploys (its default seed, its
 # agent tools) are WE's, not built here.
 #
-#   scripts/build-we.sh <web|electron-linux|electron-mac|android|ios|verify>
+#   scripts/build-we.sh <web|electron-linux|electron-mac|android|verify>
 #
 # `verify` builds nothing to release: it runs WE's live tests (`pnpm verify:ad4m`) against the
 # executor.
@@ -14,9 +14,9 @@
 # built from this checkout's ad4m-phone-custody, and the desktop app carries the executor and
 # custody binaries built from it. No tracked file in `we/` is edited: the lockfiles a build
 # rewrites are put back on exit.
-# The Android and iOS apps are built with the identity store of rust-executor/src/mainnet_seed.json,
-# the seed the executor of the same release compiles in (scripts/we-store-config.cjs). Both release
-# channels use that seed. The build fails when the store is empty, or when the built app does not
+# The Android app is built with the identity store of rust-executor/src/mainnet_seed.json, the seed
+# the executor of the same release compiles in (scripts/we-store-config.cjs). Both release channels
+# use that seed. The build fails when the store is empty, or when the built app does not
 # hold it.
 # The files to release are copied to target/we/<target>/ (the web build stays in
 # we/apps/we-web/dist).
@@ -27,20 +27,18 @@
 #   AD4M_EXECUTOR    electron, verify: the executor to package or test (default
 #                    target/release/ad4m-executor, from `pnpm build-libs`)
 #   AD4M_CUSTODY     electron: the ad4m-custody to package (default: built here)
-#   WE_VERSION_NAME  the release version of the desktop, Android and iOS apps
-#   WE_VERSION_CODE  Android versionCode and iOS build number (default: from WE_VERSION_NAME,
+#   WE_VERSION_NAME  the release version of the desktop and Android apps
+#   WE_VERSION_CODE  Android versionCode (default: from WE_VERSION_NAME,
 #                    scripts/we-version-code.cjs)
 #   WE_DEV_FEATURES  web: "true" to build with WE's developer features
 #   AD4M_IDENTITY_STORE_URL, AD4M_IDENTITY_STORE_KEYS
-#                    android, ios: another identity store than the seed's, for local work (keys
+#                    android: another identity store than the seed's, for local work (keys
 #                    comma-separated)
 #
 # Signing. A build is unsigned unless these are set:
 #   electron-mac  CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
 #   android       WE_RELEASE_STORE_FILE, WE_RELEASE_STORE_PASSWORD, WE_RELEASE_KEY_ALIAS,
 #                 WE_RELEASE_KEY_PASSWORD (without them: the debug APK)
-#   ios           IOS_PROVISION_PROFILE, the path of an App Store profile whose certificate is in
-#                 the keychain (without it: a simulator build and the XCTest suite)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,8 +53,8 @@ fail() {
 case "$target" in
   web | android | verify) ;;
   electron-linux) [ "$(uname -s)" = Linux ] || fail "electron-linux builds on Linux" ;;
-  electron-mac | ios) [ "$(uname -s)" = Darwin ] || fail "$target builds on macOS" ;;
-  *) fail "usage: build-we.sh <web|electron-linux|electron-mac|android|ios|verify>" ;;
+  electron-mac) [ "$(uname -s)" = Darwin ] || fail "electron-mac builds on macOS" ;;
+  *) fail "usage: build-we.sh <web|electron-linux|electron-mac|android|verify>" ;;
 esac
 
 pin="$(tr -d '[:space:]' <"$root/we.ref")"
@@ -91,7 +89,7 @@ if [ -n "${WE_VERSION_NAME:-}" ] && [ -z "${WE_VERSION_CODE:-}" ]; then
   export WE_VERSION_CODE
 fi
 case "$target" in
-  android | ios)
+  android)
     store="$(node "$root/scripts/we-store-config.cjs")"
     { read -r AD4M_IDENTITY_STORE_URL && read -r AD4M_IDENTITY_STORE_KEYS; } <<<"$store"
     export AD4M_IDENTITY_STORE_URL AD4M_IDENTITY_STORE_KEYS
@@ -107,11 +105,6 @@ case "$target" in
   android)
     [ -n "${ANDROID_HOME:-}" ] || fail "set ANDROID_HOME to the Android SDK"
     command -v cargo-ndk >/dev/null || fail "cargo-ndk is missing: cargo install cargo-ndk --version 4.1.2 --locked"
-    ;;
-  ios)
-    [ -z "${IOS_PROVISION_PROFILE:-}" ] || [ -f "$IOS_PROVISION_PROFILE" ] || fail "IOS_PROVISION_PROFILE names $IOS_PROVISION_PROFILE, and there is nothing there"
-    [ -f "$we/apps/we-mobile/scripts/build-ios-rust.sh" ] ||
-      fail "the pinned WE commit has no apps/we-mobile/scripts/build-ios-rust.sh, so its iOS app has no DeviceKey plugin"
     ;;
 esac
 
@@ -164,16 +157,6 @@ export WE_SEED=seeds/coasys.seed.json
 
 build_we() {
   NODE_OPTIONS='--max-old-space-size=8192' pnpm "$@"
-}
-
-# Fails unless the Info.plist of a built iOS app holds the identity store of this build.
-check_plist_store() {
-  local entry key value
-  for entry in "AD4MIdentityStoreURL=$AD4M_IDENTITY_STORE_URL" "AD4MIdentityStoreKeys=$AD4M_IDENTITY_STORE_KEYS"; do
-    key="${entry%%=*}"
-    value="$(plutil -extract "$key" raw -o - "$1")" || fail "$1 has no $key"
-    [ "$value" = "${entry#*=}" ] || fail "$1 has $key '$value', not '${entry#*=}'"
-  done
 }
 
 case "$target" in
@@ -242,69 +225,6 @@ case "$target" in
       grep -qF "String $field" "$build_config" || fail "$build_config does not hold $field"
     done
     cp "apps/we-mobile/android/app/build/outputs/apk/$variant/app-$variant.apk" "$out/Coasys.apk"
-    ;;
-
-  ios)
-    build_we build:web
-    (
-      cd apps/we-mobile
-      build_we build:web
-      pnpm check:floor
-      pnpm test
-      env -u CARGO_TARGET_DIR AD4M_CHECKOUT="$root" scripts/build-ios-rust.sh
-      pnpm exec cap sync ios
-    )
-    cd apps/we-mobile/ios/App
-    work="$(mktemp -d)"
-    # Info.plist reads these build settings.
-    store_settings=("AD4M_IDENTITY_STORE_URL=$AD4M_IDENTITY_STORE_URL" "AD4M_IDENTITY_STORE_KEYS=$AD4M_IDENTITY_STORE_KEYS")
-    if [ -z "${IOS_PROVISION_PROFILE:-}" ]; then
-      xcodebuild -project App.xcodeproj -scheme App -configuration Debug \
-        -destination 'generic/platform=iOS Simulator' -derivedDataPath "$work/derived" \
-        "${store_settings[@]}" CODE_SIGNING_ALLOWED=NO build
-      check_plist_store "$work/derived/Build/Products/Debug-iphonesimulator/App.app/Info.plist"
-      # The XCTest suite (AppTests) on the first available iPhone simulator. Signed to run locally,
-      # not CODE_SIGNING_ALLOWED=NO: the Keychain tests need a signed test host.
-      sim="$(xcrun simctl list devices available iPhone -j |
-        node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")).devices;
-          const s=Object.keys(d).filter(r=>r.includes("iOS")).sort().reverse().flatMap(r=>d[r]);
-          if(!s.length) process.exit(1); console.log(s[0].udid)')" ||
-        fail "no iPhone simulator is available for the iOS tests"
-      xcodebuild -project App.xcodeproj -scheme App -configuration Debug \
-        -destination "id=$sim" -derivedDataPath "$work/derived" \
-        "${store_settings[@]}" test
-    else
-      security cms -D -i "$IOS_PROVISION_PROFILE" >"$work/profile.plist"
-      profile_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$work/profile.plist"; }
-      team="$(profile_value TeamIdentifier:0)"
-      profile="$(profile_value Name)"
-      app_id="$(profile_value Entitlements:application-identifier)"
-      app_id="${app_id#*.}"
-      version="${WE_VERSION_NAME:-1.0}"
-      # CFBundleShortVersionString is numbers only; the build number tells prereleases apart.
-      version="${version%%-*}"
-      # The profile is the app's alone: set for every target, xcodebuild refuses the Swift packages'.
-      # The setting resolves per target, through the target's own bundle identifier.
-      app_setting="PROVISIONING_PROFILE_SPECIFIER_${app_id//[^A-Za-z0-9_]/_}"
-      # shellcheck disable=SC2016 # xcodebuild expands the $(...) below, not the shell
-      xcodebuild -project App.xcodeproj -scheme App -configuration Release \
-        -destination 'generic/platform=iOS' -archivePath "$work/App.xcarchive" \
-        DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' \
-        "$app_setting=$profile" \
-        'PROVISIONING_PROFILE_SPECIFIER=$(PROVISIONING_PROFILE_SPECIFIER_$(PRODUCT_BUNDLE_IDENTIFIER:identifier))' \
-        MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="${WE_VERSION_CODE:-1}" \
-        "${store_settings[@]}" archive
-      check_plist_store "$work/App.xcarchive/Products/Applications/App.app/Info.plist"
-      options="$work/export.plist"
-      plutil -create xml1 "$options"
-      plutil -insert method -string app-store-connect "$options"
-      plutil -insert signingStyle -string manual "$options"
-      plutil -insert teamID -string "$team" "$options"
-      plutil -insert provisioningProfiles -json "{\"$app_id\": \"$profile\"}" "$options"
-      xcodebuild -exportArchive -archivePath "$work/App.xcarchive" \
-        -exportOptionsPlist "$options" -exportPath "$work/export"
-      cp "$work"/export/*.ipa "$out/Coasys.ipa"
-    fi
     ;;
 esac
 

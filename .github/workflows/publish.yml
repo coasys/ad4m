@@ -54,7 +54,7 @@ jobs:
           tag_name: ${{ steps.create_tag.outputs.version }}
           release_name: ADAM ${{ steps.create_tag.outputs.version }}
           body: |
-            See the assets to download this version and install: the Coasys app for Linux (`.AppImage`), macOS (`.dmg`) and Android (`.apk`), the headless executor and the CLI client. The iOS build goes to TestFlight. Each file has a `.sha256` beside it.
+            See the assets to download this version and install: the Coasys app for Linux (`.AppImage`), macOS (`.dmg`) and Android (`.apk`), the headless executor and the CLI client. Each file has a `.sha256` beside it.
 
             The headless executor for servers is `ad4m-cli-executor-linux-<version>-x64` (Linux x86_64) or `ad4m-cli-executor-macos-<version>-aarch64` (macOS, Apple silicon). Each has a `.sha256` file beside it. Download both into one folder and check the binary before you run it:
 
@@ -67,7 +67,7 @@ jobs:
           draft: true
           prerelease: false
 
-  # The executor, the CLI client, the Coasys app (desktop, Android, iOS) and the Coasys web app, all from
+  # The executor, the CLI client, the Coasys app (desktop, Android) and the Coasys web app, all from
   # this commit. The release workflows share the jobs: .github/workflows/build-apps.yml.
   build:
     needs:

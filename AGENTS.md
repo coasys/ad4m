@@ -41,7 +41,7 @@ app, its Netlify site, its phone CI, `@we/agent-tools`); ad4m ships only the Coa
 development and CI. WE is not a submodule: the jobs that build it fetch it
 (`.github/actions/setup-build-we`), and `scripts/build-we.sh` clones the pinned commit into
 an empty `we/` (or `WE_DIR`). `scripts/build-we.sh <target>`
-(`web`, `electron-linux`, `electron-mac`, `android`, `ios`, `verify`) builds the Coasys
+(`web`, `electron-linux`, `electron-mac`, `android`, `verify`) builds the Coasys
 app (WE with `seeds/coasys.seed.json`) or tests WE against the ad4m code of this checkout: the
 `@coasys/*` packages, the phone's Rust and the executor all come from here, not
 from the versions WE pins. The release workflows, the PR check and CircleCI's
