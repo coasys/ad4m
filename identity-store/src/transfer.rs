@@ -103,6 +103,7 @@ fn write_line(out: &mut impl Write, line: &impl Serialize) -> Result<(), String>
 /// Writes every identity of the database at `path` to `out` as NDJSON, one identity at a time
 /// (the memory held is one identity's log), and answers how many identities and `did:key` agent
 /// records it wrote. The file is opened read-only and as it is: nothing is created or changed.
+/// A database from before the `records` table existed exports with no private records.
 pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), String> {
     if !path.exists() {
         return Err(format!("no database at {}", path.display()));
@@ -114,6 +115,16 @@ pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), Strin
     // One read transaction: every line comes from one snapshot, even while the store serves.
     conn.execute_batch("BEGIN DEFERRED")
         .map_err(|e| format!("begin read: {e}"))?;
+    // `serve` creates missing tables on its first start; an export opens read-only and reads a
+    // database without `records` as one without private records.
+    let has_records = stored(
+        "tables",
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records')",
+            [],
+            |r| r.get::<_, bool>(0),
+        ),
+    )?;
     let mut logs = stored(
         "logs",
         conn.prepare("SELECT scid, created_at, admitted_by FROM logs ORDER BY created_at, scid"),
@@ -131,7 +142,13 @@ pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), Strin
     let mut identities = 0;
     for row in rows {
         let (scid, created_at, admitted_by) = stored("logs", row)?;
-        let line = identity_of(&conn, &scid, from_sql(created_at), &admitted_by)?;
+        let line = identity_of(
+            &conn,
+            &scid,
+            from_sql(created_at),
+            &admitted_by,
+            has_records,
+        )?;
         write_line(out, &line)?;
         identities += 1;
     }
@@ -157,6 +174,7 @@ fn identity_of(
     scid: &str,
     created_at: u64,
     admitted_by: &str,
+    has_records: bool,
 ) -> Result<ExportedIdentity, String> {
     let admitted_by = match admitted_by {
         "vouch" => Admission::Vouch,
@@ -211,15 +229,19 @@ fn identity_of(
         .map(|text| serde_json::from_str(&text))
         .transpose()
         .map_err(|e| format!("agent record of {scid}: {e}"))?;
-    let private: Option<(String, String)> = stored(
-        "private record",
-        conn.query_row(
-            "SELECT sealed, receipt FROM records WHERE scid = ?1",
-            params![scid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional(),
-    )?;
+    let private: Option<(String, String)> = if has_records {
+        stored(
+            "private record",
+            conn.query_row(
+                "SELECT sealed, receipt FROM records WHERE scid = ?1",
+                params![scid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional(),
+        )?
+    } else {
+        None
+    };
     let (private_record, private_receipt) = match private {
         Some((sealed, receipt)) => (
             Some(serde_json::from_str(&sealed).map_err(|e| format!("record of {scid}: {e}"))?),

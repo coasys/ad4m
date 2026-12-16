@@ -153,13 +153,30 @@ The staging network's key is the one in the committed seed (`rust-executor/src/m
 and `cli/mainnet_seed.json`, `identityStore.keys`): a new staging key is a change to those two files.
 Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
-A store file from before the current schema is not upgraded (`identity-store/AGENTS.md`, "No
-migrations; export and import instead"): the first store on a host starts on an empty volume, and the hand-made store behind
-`store.ad4m.dev` does not move into it. Pointing `store.ad4m.dev` at the new container is a
-deliberate reset of staging: the new store starts empty, and identities made against the old
-staging store are not carried over (the team makes its test identities again). Clients get the
-store's public head key from the executor's seed, `identityStore.keys` (`rust-executor/src/mainnet_seed.json`),
-so the seed must name the new store's key (the output of `keygen`) before clients use it.
+Clients get the store's public head key from the executor's seed, `identityStore.keys`
+(`rust-executor/src/mainnet_seed.json`), so the seed must name the store's key before clients use it.
+
+**Moving a store that already runs** (for example a store outside these containers): do not run
+`keygen`. The new container keeps the old key, so the seed and every signed head stay valid.
+A store file is not upgraded in place (`identity-store/AGENTS.md`, "No migrations; export and
+import instead"): export it with the new image and import it into the empty volume. `<old-dir>` is
+the folder of the old store's `identity-store.sqlite` and `store-key`. Stop the old store first, so
+no write comes after the export.
+
+```bash
+IMAGE=ghcr.io/coasys/identity-store@sha256:<digest>
+VOLUME=coasys-identity-store-<env>-data
+# The old key, owned by the container's user.
+docker run --rm --user 0 --entrypoint install -v <old-dir>:/old:ro -v "$VOLUME:/data" "$IMAGE" \
+  -o identity-store -g identity-store -m 600 /old/store-key /data/store-key
+# Export opens the file read-only, but SQLite writes the `-shm` file of a WAL database beside it.
+docker run --rm --user 0 -v <old-dir>:/old "$IMAGE" export --db /old/identity-store.sqlite > store.ndjson
+docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < store.ndjson
+```
+
+Expect `exported <n> identities and <m> did:key agent records` from the export and `imported <n>
+identities and <m> did:key agent records, 0 lines failed` from the import. Keep the old folder
+until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes).
 
 ### 5. The route to the host port
 
