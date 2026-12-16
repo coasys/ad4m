@@ -38,6 +38,10 @@ pub struct Compactor {
     running: Arc<Mutex<HashSet<ScopeId>>>,
     /// Compactions started, for tests and diagnostics.
     started: std::sync::atomic::AtomicU64,
+    /// Set by the store that owns this compactor. A running compaction holds
+    /// an upgrade for as long as it holds the `Store`, so the process fd pool
+    /// still counts that store. `None` when the caller keeps the store itself.
+    grant: Mutex<Option<Weak<dyn Send + Sync>>>,
 }
 
 impl Compactor {
@@ -99,16 +103,37 @@ impl Compactor {
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let weak: Weak<Store> = Arc::downgrade(store);
+        let grant = self
+            .grant
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Weak::clone));
         let running = self.running.clone();
         let spawned = std::thread::Builder::new()
             .name("scope-index-compact".into())
             .spawn(move || {
+                // Upgrade the grant first. The store drops its grant before
+                // the RocksDB handle, so a failed upgrade means this thread
+                // must not keep the store open: the pool no longer counts it.
+                let hold = match &grant {
+                    None => None,
+                    Some(grant) => match grant.upgrade() {
+                        Some(hold) => Some(hold),
+                        None => {
+                            if let Ok(mut running) = running.lock() {
+                                running.remove(&scope);
+                            }
+                            return;
+                        }
+                    },
+                };
                 if let Some(store) = weak.upgrade() {
                     let prefix = entry_prefix(scope);
                     if let Err(e) = store.compact_aux_range(&prefix, &prefix_end(&prefix)) {
                         log::warn!("Scope index: compaction failed: {e}");
                     }
                 }
+                drop(hold);
                 if let Ok(mut running) = running.lock() {
                     running.remove(&scope);
                 }
@@ -120,6 +145,13 @@ impl Compactor {
             return false;
         }
         true
+    }
+
+    /// Remember `hold` so a compaction keeps it while the store is open.
+    pub(crate) fn bind_hold(&self, hold: Arc<dyn Send + Sync>) {
+        if let Ok(mut grant) = self.grant.lock() {
+            *grant = Some(Arc::downgrade(&hold));
+        }
     }
 
     /// How many compactions this compactor started.

@@ -2787,6 +2787,11 @@ impl SparqlStore {
             None => (Store::new()?, Arc::new(TableCacheGrant::none())),
         };
         let scope_index = Arc::new(ScopeIndex::open(&store)?);
+        // Compaction upgrades a weak store on its own thread. It holds this
+        // grant for the same stretch, so the pool still counts that store.
+        scope_index
+            .compactor
+            .bind_hold(table_cache.clone() as Arc<dyn Send + Sync>);
         let this = SparqlStore {
             _table_cache: table_cache,
             store: Arc::new(store),
@@ -2924,6 +2929,7 @@ impl SparqlStore {
             return;
         }
         let store = Arc::downgrade(&self.store);
+        let grant = Arc::downgrade(&self._table_cache);
         let writer = self.writer.clone();
         let index = self.scope_index.clone();
         let spawned = std::thread::Builder::new()
@@ -2941,6 +2947,11 @@ impl SparqlStore {
                 log::info!("Scope index: build of {} started", rule.class);
                 loop {
                     calls += 1;
+                    // The grant is dropped before the store. Upgrade it
+                    // first, and only for this batch, so a closed perspective
+                    // is not kept open and is not dropped from the fd pool
+                    // while this batch still has the store.
+                    let Some(_grant) = grant.upgrade() else { break };
                     let Some(store) = store.upgrade() else { break };
                     // A few batches per hold of the store, so a closed
                     // perspective's store is not kept open by its build.

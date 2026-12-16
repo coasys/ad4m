@@ -283,7 +283,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
   an `Arc` dropped with the last clone, and that field is dropped before the `Store`, so a
   re-open that retries on "lock hold by current process" releases its attempt before it
-  claims again and does not count the store twice. Oxigraph's default (the process fd limit
+  claims again and does not count the store twice. A scope-index build or compaction that
+  has upgraded its weak store holds the same grant until it drops that store. Oxigraph's default (the process fd limit
   minus 48, per store) applies only when `max_open_files` is left unset; passing it
   explicitly skips that logic. RocksDB splits the table cache over 64
   shards (oxigraph exposes `max_open_files` and `fd_reserve`, not the shard bits). 266 (the
