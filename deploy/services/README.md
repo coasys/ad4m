@@ -168,6 +168,7 @@ the export.
 ```bash
 IMAGE=ghcr.io/coasys/identity-store@sha256:<digest>
 VOLUME=coasys-identity-store-<env>-data
+umask 077   # the export holds every sealed private record: only you may read it
 # The old key, owned by the container's user.
 docker run --rm --user 0 --entrypoint install -v <old-dir>:/old:ro -v "$VOLUME:/data" "$IMAGE" \
   -o identity-store -g identity-store -m 600 /old/store-key /data/store-key
@@ -178,11 +179,14 @@ docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < store.ndjson
 
 Expect `exported <n> identities and <m> did:key agent records` from the export and `imported <n>
 identities and <m> did:key agent records, 0 lines failed` from the import. Keep the old folder
-until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes).
+until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes), then
+delete `store.ndjson` (also after a failed run).
 
 The nonces and the feed do not move. Route traffic to the new store no sooner than 300 seconds
-after the old store stopped: a signed request expires within 300 seconds (`MAX_AHEAD_S`,
-`PRE_AUTH_MAX_AHEAD_S`), so no request the old store took can be used again. The replay rebuilds
+after the old store stopped, plus the clock difference between the two hosts (none on one host;
+check `timedatectl` on each): a signed request expires within 300 seconds of the clock of the store
+that checks it (`MAX_AHEAD_S`, `PRE_AUTH_MAX_AHEAD_S`), so no request the old store took can be
+used again. The replay rebuilds
 the feed with new cursors, so a mirror (`FEED_TOKEN`) reads it again from the start, not from its
 old `after`.
 
