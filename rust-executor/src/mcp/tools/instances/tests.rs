@@ -4215,7 +4215,7 @@ async fn template_write_record_clears_a_property_the_record_sets_to_null() {
     );
     assert_eq!(after["version"], 2, "{after}");
     assert!(
-        after.get("name").map_or(true, |n| n.is_null() || n == ""),
+        after.get("name").is_none_or(|n| n.is_null() || n == ""),
         "the name is cleared: {after}"
     );
 }

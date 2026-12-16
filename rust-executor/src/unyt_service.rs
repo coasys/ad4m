@@ -247,9 +247,9 @@ async fn install_with_retries(installed: &mut bool) -> Result<(), AnyError> {
     let mut last_err = None;
     for attempt in 1..=5 {
         // A conductor that stopped since the last attempt will not come back for a retry.
-        if !maybe_get_holochain_service()
+        if maybe_get_holochain_service()
             .await
-            .is_some_and(|service| !service.is_stopped())
+            .is_none_or(|service| service.is_stopped())
         {
             return Err(HolochainNotRunning.into());
         }
@@ -884,6 +884,7 @@ roles:
 /// path captures it from the installed cell ([`capture_dna_hash`]), so a joining config
 /// stored for the NEXT install (a provision without its reinstall yet) never moves it.
 /// `None` while no cell is installed or its hash was never captured.
+#[cfg(test)]
 fn installed_network_dna_hash() -> Option<String> {
     non_empty_setting("unyt_dna_hash")
 }
@@ -1916,7 +1917,7 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
                 .get("proposal")
                 .and_then(|v| v.as_str())
                 .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()));
-            let is_tracked = related_proposal.map_or(false, |hash| {
+            let is_tracked = related_proposal.is_some_and(|hash| {
                 matches!(
                     crate::db_backend::db_backend().get_pending_send_by_hash(hash),
                     Ok(Some(_))
@@ -1957,7 +1958,7 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
             .get("proposal")
             .and_then(|v| v.as_str())
             .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()))
-            .or_else(|| tx_id.as_deref());
+            .or(tx_id.as_deref());
         if let Some(hash) = related_hash {
             info!(
                 "Unyt signal: transaction {} rejected/declined, cleaning up",
@@ -4594,7 +4595,6 @@ mod tests {
         let live = LiveCell::set(&cell_a);
 
         // B's units: HF is index 9. The swap A→B→A happens while the call is in flight.
-        let b_units = json!([{ "index": 9, "unit_symbol": "HF" }]);
         let swapped_to = cell_b.clone();
         let back_to = cell_a.clone();
         tokio::spawn(async move {

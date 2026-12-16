@@ -61,7 +61,7 @@ fn winner<'a>(evidence: impl Iterator<Item = &'a Evidence>) -> Option<&'a Term> 
     let mut held: Option<(&str, String, &Term)> = None;
     for link in evidence {
         let wire = storage_term_to_target_string(&link.target);
-        let wins = held.as_ref().map_or(true, |(timestamp, target, _)| {
+        let wins = held.as_ref().is_none_or(|(timestamp, target, _)| {
             supersedes((&link.timestamp, &wire), (timestamp, target))
         });
         if wins {

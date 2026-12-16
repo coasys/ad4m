@@ -212,7 +212,7 @@ pub(super) fn hydrate_one(shape: &ModelShape, inst: &InstanceLinks) -> Option<Va
                     let link = (ts, target.as_str());
                     let wins = held
                         .get(prop.name.as_str())
-                        .map_or(true, |&current| supersedes(link, current));
+                        .is_none_or(|&current| supersedes(link, current));
                     if wins {
                         held.insert(prop.name.as_str(), link);
                         obj.insert(prop.name.clone(), parse_literal_value(target));

@@ -1618,6 +1618,7 @@ fn compile_where_clause_seq(
 /// `scoping` authors of a side-by-side `author` restrict the link that
 /// satisfies the value condition; see [`super::link_author`]. A per-link author
 /// sets `la.per_link`, and a malformed one is recorded in `la.error`.
+#[allow(clippy::too_many_arguments)] // leaf compile carries the builder state plus the condition inputs
 fn compile_leaf_condition(
     prop_name: &str,
     condition: &WhereCondition,
@@ -1734,7 +1735,7 @@ fn compile_leaf_condition(
     if let Some(prop) = shape
         .properties
         .iter()
-        .find(|p| &p.name == prop_name && p.is_collection)
+        .find(|p| p.name == prop_name && p.is_collection)
     {
         // Validated once for the whole branch rather than per arm: every arm
         // emits it into a triple pattern, and two of them used to trust it while
@@ -1892,7 +1893,7 @@ fn compile_leaf_condition(
     if let Some(prop) = shape
         .properties
         .iter()
-        .find(|p| &p.name == prop_name && !p.is_collection && !p.predicate.is_empty())
+        .find(|p| p.name == prop_name && !p.is_collection && !p.predicate.is_empty())
     {
         if validate_iri(&prop.predicate).is_err() {
             return None;
@@ -2771,6 +2772,7 @@ fn rebase_pattern(pattern: &str, namespace: &str, target_var: &str) -> String {
 ///
 /// An **empty** nested clause is the "has any" / "has none" case and needs no
 /// target shape, so it compiles even without a resolver.
+#[allow(clippy::too_many_arguments)] // quantifier compile carries the builder state plus the condition inputs
 fn compile_relation_quantifier(
     shape: &ModelShape,
     prop: &super::types::ShapeProperty,
@@ -2928,11 +2930,11 @@ mod relation_quantifier_tests {
         some: Option<Vec<(&str, WhereCondition)>>,
         none: Option<Vec<(&str, WhereCondition)>>,
     ) -> WhereCondition {
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             some: some.map(wc),
             none: none.map(wc),
             ..Default::default()
-        })
+        }))
     }
 
     /// A Post whose `comments` relation names Comment as its target class.
@@ -3053,11 +3055,11 @@ mod relation_quantifier_tests {
         let r = resolver_with_comment();
         let clause = wc(vec![(
             "comments",
-            WhereCondition::Ops(WhereOps {
+            WhereCondition::Ops(Box::new(WhereOps {
                 some: Some(BTreeMap::new()),
                 not: Some(Value::String("we://c1".to_string())),
                 ..Default::default()
-            }),
+            })),
         )]);
         assert!(!compile_where_clause(&clause, &s, Some(&r), LinkGuard::ANY).complete);
     }
@@ -3393,7 +3395,7 @@ mod ops_completeness_tests {
         shape("Post", vec![prop("title", "ns://title")])
     }
     fn ops(o: WhereOps) -> WhereCondition {
-        WhereCondition::Ops(o)
+        WhereCondition::Ops(Box::new(o))
     }
 
     #[test]

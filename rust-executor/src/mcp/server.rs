@@ -610,9 +610,8 @@ pub(crate) mod tests {
         };
 
         let result = start_tls_listener(&Some("cred".into()), false, plain_port, tls).await;
-        assert_eq!(
-            result.unwrap(),
-            false,
+        assert!(
+            !result.unwrap(),
             "a held port must degrade to Ok(false); Ok(true) means the bind \
              is still inside the spawned task (pre-fix), Err means cert I/O \
              happened before the bind (wrong ordering)"
