@@ -96,10 +96,9 @@ async fn get_agent(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
             .clone()
             .ok_or_else(|| WsRpcError::not_found("Agent not found"))?;
         if agent.perspective.is_some() {
-            agent
-                .perspective
-                .as_mut()
-                .map(|p| p.verify_link_signatures());
+            if let Some(p) = agent.perspective.as_mut() {
+                p.verify_link_signatures()
+            }
         }
         Ok::<Agent, WsRpcError>(agent)
     })?;
@@ -239,7 +238,9 @@ async fn agent_by_did(did: &str) -> Result<Value, WsRpcError> {
                     .ok();
                     let agent = agent.map(|mut a| {
                         if a.perspective.is_some() {
-                            a.perspective.as_mut().map(|p| p.verify_link_signatures());
+                            if let Some(p) = a.perspective.as_mut() {
+                                p.verify_link_signatures()
+                            }
                         }
                         a
                     });
@@ -656,7 +657,7 @@ async fn request_capability(params: Value, _ctx: Arc<RequestContext>) -> Result<
                 request_id: request_id.clone(),
                 auth: auth_info,
             })
-            .map_err(|e| WsRpcError::internal(e))?;
+            .map_err(WsRpcError::internal)?;
 
         // Dev-mode auto-permit needs `rand` to call agent.generateJwt.
         // Print it to stdout ONLY when AD4M_LOG_SECRETS=1 (dev opt-in),
@@ -743,7 +744,7 @@ async fn generate_jwt(params: Value, _ctx: Arc<RequestContext>) -> Result<Value,
 
     let cap_token = generate_capability_token(body.request_id, body.rand)
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
     Ok(Value::String(cap_token.expose_once()))
 }
 
@@ -1503,12 +1504,12 @@ mod revoke_token_tests {
         let listed = request_ids(&call_as("agent.getApps", json!({}), alice).await.unwrap());
         assert_eq!(
             listed,
-            [alice_login.clone()],
+            std::slice::from_ref(&alice_login),
             "alice sees her own login only"
         );
 
         let listed = request_ids(&call_as("agent.getApps", json!({}), bob).await.unwrap());
-        assert_eq!(listed, [bob_login.clone()]);
+        assert_eq!(listed, std::slice::from_ref(&bob_login));
 
         let listed = request_ids(
             &call_as("agent.getApps", json!({}), operator())
@@ -1751,9 +1752,9 @@ mod capability_request_tests {
         setup();
         let (alice_email, alice) = user("repeated-id-alice");
         let (bob_email, _bob) = user("repeated-id-bob");
-        let caps = [AGENT_READ_CAPABILITY.clone()];
-        let mine = request(Some(&alice_email), &caps).await;
-        let victim = request(Some(&bob_email), &caps).await;
+        let caps = std::slice::from_ref(&*AGENT_READ_CAPABILITY);
+        let mine = request(Some(&alice_email), caps).await;
+        let victim = request(Some(&bob_email), caps).await;
         let auth = serde_json::to_string(&AuthInfo {
             app_name: "Consent test app".into(),
             capabilities: Some(caps.to_vec()),
@@ -1801,8 +1802,8 @@ mod capability_request_tests {
             .session
             .may_receive(&approval));
 
-        let subset = [AGENT_READ_CAPABILITY.clone()];
-        let code = permit(alice.clone(), &request_id, &subset)
+        let subset = std::slice::from_ref(&*AGENT_READ_CAPABILITY);
+        let code = permit(alice.clone(), &request_id, subset)
             .await
             .expect("alice approves a request for her own agent");
         let token = redeem(&request_id, &code).await.unwrap();
@@ -1813,7 +1814,7 @@ mod capability_request_tests {
             crate::agent::AgentService::managed_agent_for_email(&alice_email).unwrap()
         );
         assert_eq!(app.user_did(), alice.user_did());
-        assert_eq!(caps_text(&app.session.capabilities()), caps_text(&subset));
+        assert_eq!(caps_text(&app.session.capabilities()), caps_text(subset));
         assert!(!app.session.may(&PERSPECTIVE_CREATE_CAPABILITY));
 
         let changed = event_about(&mut events, Topic::AppsChanged, &request_id).await;
@@ -1838,25 +1839,25 @@ mod capability_request_tests {
         setup();
         let (alice_email, alice) = user("owner-alice");
         let (_, bob) = user("owner-bob");
-        let caps = [AGENT_READ_CAPABILITY.clone()];
+        let caps = std::slice::from_ref(&*AGENT_READ_CAPABILITY);
 
-        let for_alice = request(Some(&alice_email), &caps).await;
-        let refused = permit(bob.clone(), &for_alice, &caps).await.unwrap_err();
+        let for_alice = request(Some(&alice_email), caps).await;
+        let refused = permit(bob.clone(), &for_alice, caps).await.unwrap_err();
         assert_eq!(refused.0, 404, "{}", refused.1);
         let refused = permit(
             main_agent_app(vec![ALL_CAPABILITY.clone()]),
             &for_alice,
-            &caps,
+            caps,
         )
         .await
         .unwrap_err();
         assert_eq!(refused.0, 404, "{}", refused.1);
-        let refused = permit(anonymous(), &for_alice, &caps).await.unwrap_err();
+        let refused = permit(anonymous(), &for_alice, caps).await.unwrap_err();
         assert_eq!(refused.0, 403, "{}", refused.1);
         assert!(!PendingRequests::global().is_approved(&for_alice));
 
         // The operator approves any agent's request.
-        let code = permit(operator(), &for_alice, &caps).await.unwrap();
+        let code = permit(operator(), &for_alice, caps).await.unwrap();
         let token = redeem(&for_alice, &code).await.unwrap();
         assert_eq!(
             open(&token).acts_as(),
@@ -1865,14 +1866,14 @@ mod capability_request_tests {
 
         // A request for the main agent: no user approves it; the operator and a main-agent
         // app that holds AGENT_PERMIT do (within what the app holds itself).
-        let for_main = request(None, &caps).await;
-        let refused = permit(alice.clone(), &for_main, &caps).await.unwrap_err();
+        let for_main = request(None, caps).await;
+        let refused = permit(alice.clone(), &for_main, caps).await.unwrap_err();
         assert_eq!(refused.0, 404, "{}", refused.1);
         assert!(!PendingRequests::global().is_approved(&for_main));
         let refused = permit(
             main_agent_app(vec![AGENT_PERMIT_CAPABILITY.clone()]),
             &for_main,
-            &caps,
+            caps,
         )
         .await
         .unwrap_err();
@@ -1883,11 +1884,11 @@ mod capability_request_tests {
                 AGENT_READ_CAPABILITY.clone()
             ]),
             &for_main,
-            &caps
+            caps
         )
         .await
         .is_ok());
-        assert!(permit(operator(), &for_main, &caps).await.is_ok());
+        assert!(permit(operator(), &for_main, caps).await.is_ok());
     }
 
     // D12, at the guard of `agent.permitCapability` (`Owns { Request }`): the operator
@@ -1973,8 +1974,8 @@ mod capability_request_tests {
     async fn a_grant_on_a_users_agent_never_exceeds_the_users_capabilities() {
         setup();
         let (alice_email, alice) = user("cap-owner-alice");
-        let request_id = request(Some(&alice_email), &[ALL_CAPABILITY.clone()]).await;
-        let code = permit(alice, &request_id, &[ALL_CAPABILITY.clone()])
+        let request_id = request(Some(&alice_email), std::slice::from_ref(&*ALL_CAPABILITY)).await;
+        let code = permit(alice, &request_id, std::slice::from_ref(&*ALL_CAPABILITY))
             .await
             .unwrap();
         let app = open(&redeem(&request_id, &code).await.unwrap());
@@ -2002,8 +2003,8 @@ mod capability_request_tests {
         let code = permit(alice, &first, &narrow).await.unwrap();
         let app = open(&redeem(&first, &code).await.unwrap());
 
-        let second = request(Some(&alice_email), &[ALL_CAPABILITY.clone()]).await;
-        let code = permit(app, &second, &[ALL_CAPABILITY.clone()])
+        let second = request(Some(&alice_email), std::slice::from_ref(&*ALL_CAPABILITY)).await;
+        let code = permit(app, &second, std::slice::from_ref(&*ALL_CAPABILITY))
             .await
             .expect("an app with AGENT_PERMIT on alice's agent approves her requests");
         let child = open(&redeem(&second, &code).await.unwrap());
@@ -2013,11 +2014,11 @@ mod capability_request_tests {
         );
         assert!(child.session.may(&AGENT_READ_CAPABILITY));
 
-        let for_main = request(None, &[ALL_CAPABILITY.clone()]).await;
+        let for_main = request(None, std::slice::from_ref(&*ALL_CAPABILITY)).await;
         let code = permit(
             main_agent_app(vec![AGENT_PERMIT_CAPABILITY.clone()]),
             &for_main,
-            &[ALL_CAPABILITY.clone()],
+            std::slice::from_ref(&*ALL_CAPABILITY),
         )
         .await
         .unwrap();
@@ -2035,9 +2036,9 @@ mod capability_request_tests {
     async fn a_read_only_app_cannot_end_its_users_sessions() {
         setup();
         let (alice_email, alice) = user("ras-alice");
-        let read = [AGENT_READ_CAPABILITY.clone()];
-        let id = request(Some(&alice_email), &read).await;
-        let code = permit(alice.clone(), &id, &read).await.unwrap();
+        let read = std::slice::from_ref(&*AGENT_READ_CAPABILITY);
+        let id = request(Some(&alice_email), read).await;
+        let code = permit(alice.clone(), &id, read).await.unwrap();
         let app = open(&redeem(&id, &code).await.unwrap());
         let refused = call("user.revokeAllSessions", json!({}), app.clone()).await;
         assert!(matches!(refused, Err((403, _))), "{refused:?}");
@@ -2052,7 +2053,7 @@ mod capability_request_tests {
     async fn a_request_for_an_unknown_did_is_refused() {
         setup();
         let params = json!({
-            "authInfo": auth_info(&[AGENT_READ_CAPABILITY.clone()]),
+            "authInfo": auth_info(std::slice::from_ref(&*AGENT_READ_CAPABILITY)),
             "agent": "did:key:z6MkNoSuchAgentOnThisExecutor",
         });
         let err = call("agent.requestCapability", params, anonymous())
@@ -2068,7 +2069,7 @@ mod capability_request_tests {
         setup();
         let long = "x".repeat(crate::agent::capabilities::MAX_AUTH_INFO_FIELD_BYTES + 1);
         for field in ["appName", "appDesc", "appDomain", "appUrl", "appIconPath"] {
-            let mut auth = auth_info(&[AGENT_READ_CAPABILITY.clone()]);
+            let mut auth = auth_info(std::slice::from_ref(&*AGENT_READ_CAPABILITY));
             auth[field] = json!(long);
             let err = call(
                 "agent.requestCapability",
@@ -2080,7 +2081,7 @@ mod capability_request_tests {
             assert_eq!(err.0, 400, "{field}: {}", err.1);
             assert!(err.1.contains(field), "{field}: {}", err.1);
         }
-        let mut auth = auth_info(&[AGENT_READ_CAPABILITY.clone()]);
+        let mut auth = auth_info(std::slice::from_ref(&*AGENT_READ_CAPABILITY));
         auth["appName"] = json!(&long[1..]);
         call(
             "agent.requestCapability",
@@ -2144,7 +2145,7 @@ mod capability_request_tests {
                 crate::agent::capabilities::pending::PendingRequests::global().fill_for_test();
             call(
                 "agent.requestCapability",
-                json!({ "authInfo": auth_info(&[AGENT_READ_CAPABILITY.clone()]) }),
+                json!({ "authInfo": auth_info(std::slice::from_ref(&*AGENT_READ_CAPABILITY)) }),
                 anonymous(),
             )
             .await
@@ -2161,12 +2162,12 @@ mod capability_request_tests {
     async fn a_request_for_an_email_without_a_user_is_taken_and_reaches_nobody() {
         setup();
         let (alice_email, alice) = user("nobody-alice");
-        let caps = [AGENT_READ_CAPABILITY.clone()];
+        let caps = std::slice::from_ref(&*AGENT_READ_CAPABILITY);
         // Every event published from here on, whatever its audience: the operator's and the
         // main agent's streams included.
         let mut events = get_global_pubsub().await.subscribe_events();
         let params = json!({
-            "authInfo": auth_info(&caps),
+            "authInfo": auth_info(caps),
             "agent": "no-such-user@example.org",
         });
         let request_id = call("agent.requestCapability", params, anonymous())
@@ -2177,13 +2178,13 @@ mod capability_request_tests {
             crate::agent::capabilities::request_target(request_id),
             Some(crate::agent::capabilities::RequestTarget::NoAgent)
         );
-        let refused = permit(alice, request_id, &caps).await.unwrap_err();
+        let refused = permit(alice, request_id, caps).await.unwrap_err();
         assert_eq!(refused.0, 404, "{}", refused.1);
         assert!(!PendingRequests::global().is_approved(request_id));
 
         // No approval request goes out: not to the operator, the main agent or anyone else.
         // A request for a known user, made after it, does arrive, so the fence is not empty.
-        let known = request(Some(&alice_email), &caps).await;
+        let known = request(Some(&alice_email), caps).await;
         let silent = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let event = events.recv().await.unwrap();
@@ -2215,7 +2216,7 @@ mod capability_request_tests {
             &crate::agent::AgentService::managed_agent_for_email(&alice_email).unwrap(),
         )
         .unwrap();
-        let caps = [ALL_CAPABILITY.clone()];
+        let caps = std::slice::from_ref(&*ALL_CAPABILITY);
         for agent in [None, Some(alice_email.as_str()), Some(alice_did.as_str())] {
             for (name, domain) in [
                 ("ADAM Launcher", "localhost"),
@@ -2273,7 +2274,7 @@ mod capability_request_tests {
                     "appName": "auto-permit",
                     "appDesc": "dev mode",
                     "appDomain": "localhost",
-                    "capabilities": [AGENT_READ_CAPABILITY.clone()],
+                    "capabilities": std::slice::from_ref(&*AGENT_READ_CAPABILITY),
                 },
             });
             if let Some(agent) = agent {
@@ -2368,8 +2369,10 @@ mod generate_agent_tests {
             test_languages_directory();
             setup_wallet();
             ensure_test_db();
-            let mut config = Ad4mConfig::default();
-            config.run_holochain = Some(false);
+            let config = Ad4mConfig {
+                run_holochain: Some(false),
+                ..Default::default()
+            };
             set_global_config(config);
 
             let tmp = tempfile::tempdir().unwrap();

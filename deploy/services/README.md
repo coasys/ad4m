@@ -30,6 +30,13 @@ link server, from source, on every staging executor update. On a host where that
 two deploys replace each other's link server. Turn off one of them before the first link-server
 deploy through this workflow on that host. The identity store has no other deploy.
 
+Moving a link-server endpoint to this deploy does not move its data: the container keeps
+`data.sqlite` (room history, admission state) in the new volume
+`coasys-link-server-<environment>-data` (`DATA_DIR=/data`), which starts empty. The old server's
+`data.sqlite` stays with the old deploy. The staging link server deliberately starts fresh; to
+keep the old data instead, stop the old server and copy its `data.sqlite` (with `-wal` and `-shm`
+if present) into that volume before the first deploy.
+
 ## How a deploy runs
 
 ```
@@ -146,9 +153,13 @@ The staging network's key is the one in the committed seed (`rust-executor/src/m
 and `cli/mainnet_seed.json`, `identityStore.keys`): a new staging key is a change to those two files.
 Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
-A store file from before the current schema is not upgraded (`identity-store/AGENTS.md`, "A fresh
-database"): the first store on a host starts on an empty volume, and the hand-made store behind
-`store.ad4m.dev` does not move into it.
+A store file from before the current schema is not upgraded (`identity-store/AGENTS.md`, "No
+migrations; export and import instead"): the first store on a host starts on an empty volume, and the hand-made store behind
+`store.ad4m.dev` does not move into it. Pointing `store.ad4m.dev` at the new container is a
+deliberate reset of staging: the new store starts empty, and identities made against the old
+staging store are not carried over (the team makes its test identities again). Clients get the
+store's public head key from the executor's seed, `identityStore.keys` (`rust-executor/src/mainnet_seed.json`),
+so the seed must name the new store's key (the output of `keygen`) before clients use it.
 
 ### 5. The route to the host port
 
@@ -258,7 +269,7 @@ Actions → Deploy services → Run workflow (`identity-store`, the version of a
 `staging`). Then on the host:
 
 ```bash
-sudo -u coasys-deploy deploy/services/deploy.sh status identity-store staging
+sudo -u coasys-deploy ~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh status identity-store staging
 ```
 
 Expect JSON with `"last_result": "deployed"`, `"deployed_image": "ghcr.io/coasys/identity-store@sha256:…"`.
@@ -284,7 +295,7 @@ The deploy rolls back by itself when the new image fails its gate. To go back af
 passed its gate:
 
 ```bash
-sudo -u coasys-deploy deploy/services/deploy.sh rollback identity-store production
+sudo -u coasys-deploy ~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh rollback identity-store production
 ```
 
 Expect `deploy: pulling …`, `deploy: starting … as coasys-identity-store-production on 127.0.0.1:18081`,
@@ -292,7 +303,8 @@ Expect `deploy: pulling …`, `deploy: starting … as coasys-identity-store-pro
 again (the image it left is now the previous one). Or run Deploy services for an older version.
 
 When a deploy says `failed_down`, nothing runs: `status` shows `"last_result": "failed_down"` and
-`last_failed_image`. Read `docker logs coasys-<service>-<env>`; start a known image with
+`last_failed_image`. The script removes the failed container first, so read its last 20 log lines in
+the deploy's own output (the Deploy services job log); start a known image with
 `deploy.sh <service> <env> <image@digest>` (the digest is in the release of its tag). `failed_unknown`
 means Docker could not confirm that the failed container was removed: check `docker ps -a` first.
 

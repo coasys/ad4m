@@ -1411,6 +1411,7 @@ jobs:
           name: Remove the WE checkout
           command: rm -rf we
           when: always
+      - fail_fast
 
   # The regular JS integration suite: local bootstrap languages only, no
   # Holochain conductor. Two-executor suites share languages, neighbourhoods
@@ -1619,7 +1620,8 @@ jobs:
       - fail_fast
 
   # Identity end to end: a real identity-store and three executors (create, link,
-  # first-link refusal, revoke, a store restored behind the cache, cache after restart).
+  # first-link refusal, revoke, a store restored behind the cache, cache after restart), then
+  # the custody service's live tests against the same binaries.
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:
     machine: true
@@ -1638,6 +1640,15 @@ jobs:
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
             cd ./tests/js && pnpm run test-main-identity 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          # The custody service end to end (ad4m-custody/tests/live.rs) against the same
+          # identity-store and executor binaries this job restored.
+          name: Run custody live tests (identity-store, two executors, the custody service)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-custody-live 2>&1 | tee "$TEST_ARTIFACTS/custody-live.log"
           no_output_timeout: 30m
       - run:
           name: Collect logs on failure
@@ -2441,7 +2452,7 @@ jobs:
           # What scripts/build-we.sh runs to point WE at this checkout's packages, to number a
           # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
-          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs
+          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register

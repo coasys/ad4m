@@ -1,5 +1,5 @@
-# A pull request that moves WE or changes how it is built builds every target as a release
-# would, unsigned, and uploads nothing.
+# A pull request that moves WE or changes how the Coasys app is built builds every target of the
+# app as a release would, unsigned, and uploads nothing.
 name: Build WE
 
 on:
@@ -16,7 +16,6 @@ on:
       - .github/actions/require-secrets/**
       - .github/actions/setup-build-we/**
       - .github/actions/upload-release-file/**
-      - .github/workflows/agent-tools-release.yml
       - .github/workflows/build-apps.yml
       - .github/workflows/build-we.yml
       - .github/workflows/publish.yml

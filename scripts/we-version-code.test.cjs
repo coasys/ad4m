@@ -17,7 +17,7 @@ test("the code stays under Android's limit", () => {
 })
 
 test('a version with no code is refused', () => {
-  for (const version of ['', '1.0', '0.13.1-staging', '0.13.1-staging.9999', '0.100.0', '21.0.0']) {
+  for (const version of ['', '1.0', '0.13.1-staging', '0.13.1-staging.9999', '0.13.1-alpha.3', '0.100.0', '21.0.0']) {
     assert.throws(() => versionCode(version), /no version code/, version)
   }
 })

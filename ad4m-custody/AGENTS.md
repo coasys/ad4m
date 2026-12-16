@@ -270,8 +270,13 @@ Beside it, `custody-notes.json` holds the identity client's custody notes: per i
 key, that device's account of its own custody decisions (a key kept here whose record mark is owed,
 a release). The notes do not replace `owed-marks.json`. The client reads the note to know that a
 take or promote here still owes its mark, so `publicState` runs `refresh_master` for it, and while
-it stays owed `publicState` answers `masterWaiting`, so that `take-master` makes the mark from the
-note, after asking a sealed item's passphrase. The notes are not secret, and a notes file that was
+it stays owed `publicState` answers `recordOwed`, apart from `masterWaiting`, so that `take-master`
+makes the mark from the note, after asking a sealed item's passphrase. A take that kept the key and
+failed its record write leaves the inbox message too, so both can be true; which card the app shows
+then is item 11 of `mental-models/agents/identity/person-identity/README.md` (the waiting key, whose
+take makes the mark). With only `recordOwed`, the Devices page shows "Finish setting up this
+computer", and a
+make whose record write failed ends on `identity-ready` with a `note` that says so. The notes are not secret, and a notes file that was
 written and is gone is an error, never "no note".
 
 A kept key can also be lost with no removal (a wiped store, a reinstall), and the record then still
@@ -531,7 +536,12 @@ What did not happen yet is said on the last screen (`Linked.note`):
 On the device, a master key waiting in its inbox stays there (`masterWaiting`) until the person takes
 it with `take-master`. Where the store unlocks itself (the macOS keychain) it asks for nothing more:
 the key is then behind the OS unlock like any other, and the device marks itself a holder in the
-private record (a mark that fails is owed, see Marks above). A sealed store (a passphrase file, the
+private record (a mark that fails is owed, see Marks above). An error from the identity service
+reaches a screen only as a sentence (`ad4m-identity-steps` `rpc_sentence`); the raw code and
+message go to the log. A refusal of the identity itself (publish refused for good) is said by
+`refusal_sentence`, which points at Discard and never says to try again. A create retried after
+its publish failed finishes the kept incept; its screen carries the "device list wasn't saved"
+note while the custody receipt is still owed. A sealed store (a passphrase file, the
 Linux Secret Service) asks for the passphrase, or for a new one when this computer keeps no master
 key yet.
 
@@ -545,7 +555,7 @@ fails is logged, and the next take only acknowledges.
 
 `publicState` carries what the Devices page draws: `devices` (the private record's names, kinds and
 `holdsMaster`: `true`, `false` or `"offered"`), `requests` (what other devices asked, never their
-signed parts), `masterWaiting`, `pending`, `unsent`, `masterLeft` and `encMismatch` (the log lists another enc key for this computer
+signed parts), `masterWaiting`, `recordOwed` (the mark or the device list is still owed, apart from `masterWaiting`; both are defined in `mental-models/agents/identity/person-identity/README.md`), `pending`, `unsent`, `masterLeft`, `blocked` (the store is untrusted or out of date: `identity.status.store.outdated`, said as "The identity service is out of date": while it is set, no step that publishes to or writes the store starts, and the state read skips its automatic refresh of keys and record; its reads and the forgetting of a key kept for an identity this computer no longer speaks for (`forget_unlinked`) still run. `remove-master` does not: its safe removal acknowledges a master key waiting in the inbox and may write the record, so it is refused whole with the same sentence, the kept key staying. One check, `store_block` (which also says `NO_STORE`), is applied by `trusted_store` (create, link, scan, show-code, answer, revoke, unlink, rotate, restore), by `holder_of` (so also retry-send and rename), and by the take-master, ask-master and remove-master steps) and `encMismatch` (the log lists another enc key for this computer
 than the one kept here: a master key sent to it cannot be opened, and `take-master` and `ask-master`
 say to revoke this computer and link it again). Saying no to a request is closing the window: the
 request waits until it expires.

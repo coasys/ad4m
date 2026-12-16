@@ -183,7 +183,8 @@ gate() {
   local deadline=$((SECONDS + GATE_SECONDS)) state
   local url=http://$HEALTH_HOST:$PORT${HEALTH_PATH[$SERVICE]}
   while ((SECONDS < deadline)); do
-    state=$(docker inspect -f '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$NAME" 2>/dev/null || echo "false false 0")
+    # Bounded: a hung Docker daemon counts as not running, so the gate fails and the lock frees.
+    state=$(timeout 5 docker inspect -f '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$NAME" 2>/dev/null || echo "false false 0")
     if [[ $state != "true false 0" ]]; then
       log "the container is not staying up ($state)"
       return 1
@@ -199,7 +200,7 @@ gate() {
 
 # running <image>: this image runs in the container, and answers.
 running() {
-  [[ $(docker inspect -f '{{.Config.Image}} {{.State.Running}}' "$NAME" 2>/dev/null || true) == "$1 true" ]] \
+  [[ $(timeout 5 docker inspect -f '{{.Config.Image}} {{.State.Running}}' "$NAME" 2>/dev/null || true) == "$1 true" ]] \
     && answers
 }
 
