@@ -180,7 +180,9 @@ docker run --rm --user "$(stat -c %u:%g <old-dir>)" -v <old-dir>:/old "$IMAGE" e
 ```
 
 Expect `exported <n> identities and <m> did:key agent records` from the export and `imported <n>
-identities and <m> did:key agent records, 0 lines failed` from the import. Keep the old folder
+identities and <m> did:key agent records, 0 lines failed` from the import, with the same `<n>` and
+`<m>`. If they differ, nothing serves the new volume yet: remove it (`docker volume rm "$VOLUME"`)
+and run the block again. Keep the old folder
 until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes), then
 delete `$DIR` (also after a failed run).
 
