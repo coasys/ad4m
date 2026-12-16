@@ -25,7 +25,7 @@ Resolve:
 1. `expressionGet(did)` GETs `/v1/agents/{did}` and keeps the record only when its signature holds: by the `did:key` itself, or for a `did:scid` by a device key that the person's key log lists at the record's anchor. A `did:scid` answer adds `proof.record`.
 2. The executor checks the proof ([Expressions and addresses](../expressions/README.md)).
 
-Networks: staging and production each run their own identity store, with its own head key and data. `deploy-services.yml` deploys a store image by digest to one network's host over SSH; the host's `deploy.sh` gates the new container on `/v1/health` and removes the container when the gate fails and starts the previous image again when one is recorded (a first deploy has none, and when that start fails its own gate nothing runs and the deploy is recorded `failed_down`). Production deploys only after a reviewer of its GitHub environment approves.
+Networks: staging and production each run their own identity store, with its own head key and data. `deploy-services.yml` deploys a store image by digest to one network's host over SSH; the host's `deploy.sh` gates the new container on `/v1/health` and removes the container when the gate fails and starts the previous image again when one is recorded (a first deploy has none, and when that start fails its own gate the deploy is recorded `failed_down`, nothing running, or `failed_unknown` when Docker cannot confirm the container's removal). Production deploys only after a reviewer of its GitHub environment approves.
 
 </details>
 
