@@ -34,7 +34,10 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 }
 
 /// `ad4m-executor init [--operator <did>] [--reset]`: `init` runs the executor's init
-/// (`data_path`, `seed`). With `--reset` the data folder is emptied first
+/// (`data_path`, `seed`) in the one folder resolved here — an explicit `--data-path`,
+/// then `AD4M_APP_DATA_PATH`, then `~/.ad4m` — which the operator database shares
+/// (`init`'s own fallback is `~/.ad4m` alone and knows no `AD4M_APP_DATA_PATH`).
+/// With `--reset` the data folder is emptied first
 /// (`reset_data_folder`, which refuses while an executor runs on it, on a
 /// dangerous or non-UTF-8 canonical target, or while it holds no evidence of
 /// being the executor's own — and `init --reset` refuses a `session_file`
@@ -78,9 +81,18 @@ pub fn init_with_operator(
     init: impl FnOnce(Option<String>, Option<String>) -> Result<()>,
     on_reset: impl FnOnce(&rust_executor::exit::DataFolderLock, &Path) -> Result<()>,
 ) -> Result<()> {
+    // Resolve the folder once: a `None` passed on to `init` would fall back to
+    // `~/.ad4m` there, so the seed and the operator database could land in
+    // different folders.
+    let mut data_path = Some(match data_path {
+        Some(path) => path,
+        None => crate::startup::executor_data_path()
+            .to_str()
+            .context("the executor data folder is not valid UTF-8")?
+            .to_owned(),
+    });
     let mut db = database_path(data_path.as_deref());
     let mut dir = db.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let mut data_path = data_path;
     let mut seed = seed;
     // Held from the wipe through `init` and the operator record.
     let _guard: Option<rust_executor::exit::DataFolderLock> = if reset {
@@ -967,6 +979,49 @@ mod tests {
         )
         .unwrap();
         assert!(seed.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `--data-path`, `init` and the operator database share the folder
+    /// `AD4M_APP_DATA_PATH` names: `init`'s own default is `~/.ad4m` and knows
+    /// no `AD4M_APP_DATA_PATH`, so a `None` passed on would split the seed from
+    /// the database.
+    #[test]
+    fn init_uses_the_environment_folder_for_the_seed_and_the_database() {
+        let _env = crate::run_config::tests::lock_env();
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-env-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let previous = std::env::var_os("AD4M_APP_DATA_PATH");
+        std::env::set_var("AD4M_APP_DATA_PATH", &dir);
+        let seen = std::cell::RefCell::new(None);
+        let ran = init_with_operator(
+            None,
+            None,
+            Some(A),
+            false,
+            &dir.join("session.json"),
+            |data_path, _| {
+                *seen.borrow_mut() = data_path;
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("mainnet_seed.seed"), "{}")?;
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+        match previous {
+            Some(value) => std::env::set_var("AD4M_APP_DATA_PATH", value),
+            None => std::env::remove_var("AD4M_APP_DATA_PATH"),
+        }
+        ran.unwrap();
+        assert_eq!(seen.into_inner().as_deref(), dir.to_str());
+        // The operator record landed in the same folder's database.
+        let refused = record_operator(&dir.join("ad4m_db.sqlite"), B)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("This executor's operator is {A}")),
+            "{refused}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
