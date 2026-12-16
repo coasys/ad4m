@@ -150,11 +150,20 @@ export class FlowTransitionProposal extends Ad4mModel {
   rationale?: string;
 
   /**
+   * `"true"` when the proposer casts no vote by minting: an interpretation
+   * pass's move into a state with no `requires`, which waits for a person's
+   * vote. Counts only when the proposer signed it.
+   */
+  @Optional({ through: "ad4m://flow/proposer_abstains" })
+  proposerAbstains?: string;
+
+  /**
    * DIDs that accepted this proposal, as the consensus engine counts them:
    * an `ad4m://acceptedBy` link counts only when it is signed by the DID it
    * names, since anyone can write one naming someone else, and each DID once.
-   * The proposer's vote is implicit and the proposer may also accept, so the
-   * voters are the *set* `{ proposer } ∪ acceptedBy`, not its sum.
+   * The proposer's vote is implicit (unless `proposerAbstains`) and the
+   * proposer may also accept, so the voters are the *set*
+   * `{ proposer } ∪ acceptedBy`, not its sum.
    * Read-only: vote with `acceptProposal`, withdraw with `rejectProposal`.
    */
   @HasMany({ through: "ad4m://acceptedBy", getter: ACCEPTED_BY_GETTER, readOnly: true })
