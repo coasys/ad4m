@@ -23,6 +23,7 @@ pub mod rekey;
 pub mod resolver;
 pub mod service;
 pub mod src_fetch;
+pub mod store_protocol;
 pub mod types;
 pub mod unlink;
 pub mod verdict;
@@ -527,7 +528,7 @@ pub fn check_signed_import<T: serde::Serialize>(
 /// through them). A link one of this executor's own agents signed ([`is_local_agent`]) needs
 /// no head the store confirmed within the window, since no revocation this executor has not
 /// seen can be at stake for a link it signs now. A link a caller hands in already signed
-/// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild) is checked as one
+/// (`perspective.addLinkExpression`, `import_perspective`, a migration) is checked as one
 /// from a peer, whichever key signed it — the exemption is the write's, not the key's: the
 /// same key, copied and revoked, may have signed it elsewhere.
 pub fn check_signed_own<T: serde::Serialize>(
@@ -1424,7 +1425,7 @@ mod tests {
         let key = crate::identity::head::test_store_key::TestStoreKey::new(1).multikey();
         for source in [StoreSource::Config, StoreSource::Seed] {
             assert_eq!(check_store_keys(&[], source), Ok(()));
-            assert_eq!(check_store_keys(&[key.clone()], source), Ok(()));
+            assert_eq!(check_store_keys(std::slice::from_ref(&key), source), Ok(()));
             for bad in [
                 format!(" {key}"),
                 format!("did:key:{key}"),

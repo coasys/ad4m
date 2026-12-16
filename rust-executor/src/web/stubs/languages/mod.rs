@@ -1,7 +1,7 @@
 //! `crate::languages` on wasm32: the languages the page's host serves, through
 //! the host channel (`crate::language_host`).
 //!
-//! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
+//! Real: `capability`, `error`, `literal`, `report` (pure Rust, the native files by path).
 //! Channel-backed: `LanguageController` (a registered language takes calls; an
 //! unregistered one, or no host at all, answers `NotAvailable`/`NotFound` as
 //! native does for a language that is not there), `Language` (the host-reported
@@ -10,7 +10,8 @@
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
 //! and `load_core_system_languages` delegate to it, and `get_agent_language`
 //! answers the seed's `agentLanguage` pin. Still absent: the icon
-//! eval (`get_language_icons` answers `None`s) and the settings writes.
+//! eval (`get_language_icons` answers `None`s), the settings writes and
+//! `expression_interact` (the host channel has no interact call).
 //! `literal` is a URL codec shared with native: `expression_create` signs and encodes,
 //! `get_expression` decodes and re-verifies the proof, as native does on every read.
 
@@ -23,6 +24,10 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/mount_types.rs"]
+pub mod mount_types;
+#[path = "../../../languages/report.rs"]
+pub mod report;
 
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
@@ -155,6 +160,17 @@ impl LanguageController {
             return Ok(None);
         }
         Err(unavailable(&address).into())
+    }
+
+    /// The host channel has no interact call, so no expression answers an
+    /// interaction (`interaction_commands.rs` names this on wasm32).
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _interaction: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(unavailable(url))
     }
 
     /// The parser of native `LanguageController::parse_expr_url`

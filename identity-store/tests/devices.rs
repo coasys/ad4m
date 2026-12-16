@@ -519,7 +519,7 @@ async fn a_revoke_deletes_the_revoked_keys_inbox_in_its_transaction() {
 }
 
 #[tokio::test]
-async fn a_rotate_drops_the_messages_the_replaced_master_wrote() {
+async fn a_rotate_drops_the_messages_the_rotated_out_master_wrote() {
     let t = TestStore::with_identity_burst(100);
     let mut alice = Person::new("alice");
     t.publish(&alice).await;

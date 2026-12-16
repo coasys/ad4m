@@ -235,7 +235,9 @@ pub async fn prepare_link_signers(_links: &[LinkExpression]) -> cache::PendingHo
     cache::PendingHold::none()
 }
 
-/// No resolver runs in the web executor: an import reads no signers.
+/// No resolver runs in the web executor: an import reads no signers. Called only by
+/// `perspective_instance::import`, which nothing under wasm32 calls into.
+#[allow(dead_code)]
 pub(crate) fn current_resolver() -> Option<std::sync::Arc<resolver::Resolver>> {
     None
 }

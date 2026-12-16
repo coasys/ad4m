@@ -89,7 +89,7 @@ describe('SHACLFlow', () => {
       const links = flow.toLinks();
       
       // Check flow type link
-      const typeLink = links.find(l => l.predicate === 'rdf://type' && l.target === 'ad4m://Flow');
+      const typeLink = links.find(l => l.predicate === 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' && l.target === 'ad4m://Flow');
       expect(typeLink).toBeDefined();
       expect(typeLink!.source).toBe('todo://TODOFlow');
       
@@ -217,7 +217,7 @@ describe('SHACLFlow', () => {
       reverse: boolean,
     ) => {
       const links: Array<{ source: string; predicate: string; target: string }> = [
-        { source: flowUri, predicate: 'rdf://type', target: 'ad4m://Flow' },
+        { source: flowUri, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'ad4m://Flow' },
         { source: flowUri, predicate: 'ad4m://flowName', target: Literal.from('X').toUrl() },
         { source: flowUri, predicate: 'ad4m://namespace', target: Literal.from('xrt://').toUrl() },
       ];
@@ -900,7 +900,7 @@ describe('SHACLFlow', () => {
     it('malformed inputTypes / outputTypes / context leave defaults untouched (fromLinks)', () => {
       const flowUri = 'ns://BadFlow';
       const badLinks: Link[] = [
-        { source: flowUri, predicate: 'rdf://type', target: 'ad4m://Flow' },
+        { source: flowUri, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'ad4m://Flow' },
         {
           source: flowUri,
           predicate: 'ad4m://flowName',
@@ -1048,7 +1048,7 @@ describe('SHACLFlow', () => {
       const flowUri = 'ns://BadFlow';
       const stateUri = 'ns://BadFlow.bad';
       const badLinks: Link[] = [
-        { source: flowUri, predicate: 'rdf://type', target: 'ad4m://Flow' },
+        { source: flowUri, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'ad4m://Flow' },
         { source: flowUri, predicate: 'ad4m://flowName', target: Literal.from('BadFlow').toUrl() },
         // Flow-level: missing `n`
         {
@@ -1057,7 +1057,7 @@ describe('SHACLFlow', () => {
           target: `literal:string:${encodeURIComponent(JSON.stringify({ fromRole: { className: 'ns://R' } }))}`,
         },
         { source: flowUri, predicate: 'ad4m://hasState', target: stateUri },
-        { source: stateUri, predicate: 'rdf://type', target: 'ad4m://FlowState' },
+        { source: stateUri, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'ad4m://FlowState' },
         { source: stateUri, predicate: 'ad4m://stateName', target: Literal.from('bad').toUrl() },
         { source: stateUri, predicate: 'ad4m://stateValue', target: Literal.from(0).toUrl() },
         {
@@ -1108,10 +1108,10 @@ describe('SHACLFlow', () => {
       const flowUri = 'ns://BadOrRoleFlow';
       const stateUri = 'ns://BadOrRoleFlow.gate';
       const badLinks: Link[] = [
-        { source: flowUri, predicate: 'rdf://type', target: 'ad4m://Flow' },
+        { source: flowUri, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'ad4m://Flow' },
         { source: flowUri, predicate: 'ad4m://flowName', target: Literal.from('BadOrRoleFlow').toUrl() },
         { source: flowUri, predicate: 'ad4m://hasState', target: stateUri },
-        { source: stateUri, predicate: 'rdf://type', target: 'ad4m://FlowState' },
+        { source: stateUri, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'ad4m://FlowState' },
         { source: stateUri, predicate: 'ad4m://stateName', target: Literal.from('gate').toUrl() },
         { source: stateUri, predicate: 'ad4m://stateValue', target: Literal.from(0).toUrl() },
         {

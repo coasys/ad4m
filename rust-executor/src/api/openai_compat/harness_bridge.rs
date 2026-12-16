@@ -753,7 +753,7 @@ fn flatten_json_message(m: &Value) -> Result<(String, String)> {
         // invocations on this turn's prompt.
         "assistant" => {
             let calls = m.get("tool_calls").and_then(|v| v.as_array());
-            let has_calls = calls.map_or(false, |a| !a.is_empty());
+            let has_calls = calls.is_some_and(|a| !a.is_empty());
             if !has_calls {
                 return Ok(("assistant".to_string(), content));
             }

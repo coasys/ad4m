@@ -95,6 +95,12 @@ pub struct IsolateState {
     pub language_settings: Option<String>,
 }
 
+impl Default for IsolateState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IsolateState {
     pub fn new() -> Self {
         Self {
@@ -403,6 +409,13 @@ impl JsCore {
         script_fut
             .await
             .map_err(|e| format!("Script execution failed: {}", e))
+    }
+
+    /// The isolate's heap statistics, read without running JS. `None` while a poll holds the
+    /// worker: a call's future takes it only for the length of one poll.
+    pub(crate) fn heap_statistics(&self) -> Option<v8::HeapStatistics> {
+        let mut worker = self.worker.try_lock().ok()?;
+        Some(worker.js_runtime.v8_isolate().get_heap_statistics())
     }
 
     pub(crate) fn event_loop(&self) -> EventLoopFuture {

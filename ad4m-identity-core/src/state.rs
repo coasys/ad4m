@@ -38,7 +38,7 @@ pub struct KeyRecord {
     pub enc: Option<Multikey>,
     /// The seq that added it.
     pub added: u64,
-    /// The seq that revoked it, replaced it (a master at a `rotate`) or ended the log.
+    /// The seq that revoked it, rotated it out (a master at a `rotate`) or ended the log.
     pub revoked: Option<u64>,
     /// The seq of the `unlink` that stopped it signing anything new. A revoke may follow.
     pub unlinked: Option<u64>,
@@ -73,7 +73,7 @@ impl KeyState {
     }
 
     /// True when `key` (a key id or a signing multikey) was added at or before `seq`
-    /// and not revoked, replaced or unlinked at or before `seq`.
+    /// and not revoked, rotated out or unlinked at or before `seq`.
     pub fn key_valid_at(&self, key: &str, seq: u64) -> bool {
         self.record(key).is_some_and(|r| r.valid_at(seq))
     }

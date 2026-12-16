@@ -541,6 +541,11 @@ const language = defineLanguage({
         async missing(links: LinkExpression[]) {
             return syncModule.missing(links);
         },
+
+        /** For `perspective.status`: no network call. */
+        async status() {
+            return { ...syncModule.syncStatus(), socketConnected: wsClient?.isOpen() ?? false };
+        },
     },
 
     // -----------------------------------------------------------------------
@@ -598,6 +603,7 @@ export const {
     perspectiveSyncRender,
     perspectiveSyncCurrentRevision,
     perspectiveSyncMissing,
+    perspectiveSyncStatus,
     peersSetLocal,
     peersRemote,
     telepresenceSetOnlineStatus,

@@ -260,7 +260,8 @@ impl IdentityService {
     }
 
     /// `identity.signHolderFact` (the custody channel admitted the caller): `agent`'s device key
-    /// signs, about itself, which master key it keeps (none without `masterIndex`), as its fact
+    /// signs, about itself, which master key it keeps and in which vault (none without
+    /// `masterIndex` and `vault`), as its fact
     /// number `n`. The scid and the key id are the device's own position, never the caller's, so
     /// a device speaks for no other. The executor keeps no master key: the app that does adds
     /// the fact's `masterSig`, without which the fact keeps no master.
@@ -270,11 +271,21 @@ impl IdentityService {
         params: &SignHolderFactParams,
     ) -> Result<HolderFact, WsRpcError> {
         use ad4m_identity_core::build::Signer;
+        let kept = match (params.master_index, &params.vault) {
+            (Some(index), Some(vault)) => Some((
+                index,
+                vault
+                    .parse()
+                    .map_err(|e: String| WsRpcError::bad_request(e))?,
+            )),
+            (None, None) => None,
+            _ => return Err(WsRpcError::bad_request("masterIndex and vault go together")),
+        };
         let position = self.bound_position(agent).await?;
         let mut fact = ad4m_identity_core::record::HolderFact::unsigned(
             &position.scid,
             &position.key_id,
-            params.master_index,
+            kept,
             params.n,
         );
         // The scid and key id come from the bound position, so only the caller's `n` (above
@@ -820,7 +831,9 @@ pub(crate) mod tests {
         use ad4m_identity_core::record::{held_master, DeviceEntry};
         let world = Bound::new(75).await;
         let chain = world.log.chain();
-        let sign = |index, n| {
+        let vault = ad4m_identity_core::record::VaultId([7; 16]).to_string();
+        let sign = |index: Option<u32>, n| {
+            let vault = index.map(|_| vault.clone());
             let service = world.service.clone();
             let agent = world.agent.clone();
             async move {
@@ -829,6 +842,7 @@ pub(crate) mod tests {
                         &agent,
                         &SignHolderFactParams {
                             master_index: index,
+                            vault,
                             n,
                         },
                     )
@@ -861,9 +875,20 @@ pub(crate) mod tests {
             ..kept.clone()
         };
         assert_eq!(held_master(&chain, "d2", &entry(&renumbered)), None);
+        // So is the vault.
+        assert_eq!(
+            kept.vault.as_ref().map(|v| v.to_string()),
+            Some(vault.clone())
+        );
+        let moved = ad4m_identity_core::record::HolderFact {
+            vault: Some(ad4m_identity_core::record::VaultId([8; 16])),
+            ..kept.clone()
+        };
+        assert_eq!(held_master(&chain, "d2", &entry(&moved)), None);
         let none = sign(None, 8).await;
         assert!(!none.holds_master);
         assert_eq!(none.master_index, None);
+        assert_eq!(none.vault, None);
         assert_eq!(held_master(&chain, "d2", &entry(&none)), None);
 
         // A counter canonical JSON cannot carry is the caller's error.
@@ -873,6 +898,7 @@ pub(crate) mod tests {
                 &world.agent,
                 &SignHolderFactParams {
                     master_index: None,
+                    vault: None,
                     n: ad4m_hash_chain::MAX_SAFE_INTEGER + 1,
                 },
             )
