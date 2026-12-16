@@ -950,6 +950,57 @@ async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
     Ok(Value::String(hash))
 }
 
+/// The proposals other agents made to this executor's Unyt cell that wait for a commitment:
+/// what a payer lists before `runtime.unytCommit`.
+async fn unyt_incoming_proposals(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let proposals = crate::unyt_service::incoming_proposals()
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::Array(proposals))
+}
+
+/// Commits this executor's Unyt cell to an incoming proposal: the payer's step of a payment
+/// (the host then accepts it and credits the user). It moves funds, so it needs the admin
+/// credential like `runtime.unytSendHot`.
+async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: RuntimeUnytCommitParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    if body.proposal.is_empty() {
+        return Err(WsRpcError::bad_request("'proposal' must not be empty"));
+    }
+    if holochain::prelude::ActionHash::try_from(body.proposal.as_str()).is_err() {
+        return Err(WsRpcError::bad_request(
+            "'proposal' is not an action hash (uhCkk…)",
+        ));
+    }
+    let hash = crate::unyt_service::commit_to_proposal(&body.proposal)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("waits for this wallet") {
+                WsRpcError::not_found(e.to_string())
+            } else {
+                unyt_err(e)
+            }
+        })?;
+    Ok(Value::String(hash))
+}
+
+/// Sets up a private test network as its progenitor: credit-limit rules, global definition
+/// and the HF unit. Only the executor whose Unyt key is the DNA's `progenitor_pubkey` may do it.
+async fn unyt_initialize_network(
+    _params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    crate::unyt_testnet::initialize_network()
+        .await
+        .map_err(unyt_err)
+}
+
 async fn unyt_reinstall_dna(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     require_admin_credential(&ctx)?;
     crate::unyt_service::reinstall().await.map_err(unyt_err)?;
@@ -1146,6 +1197,14 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .long()
         .local_only()
         .guard(Guard::Operator);
+    map.method::<NoParams, Vec<Value>>("runtime.unytIncomingProposals", unyt_incoming_proposals)
+        .read()
+        .long()
+        .guard(Guard::Operator);
+    map.method::<RuntimeUnytCommitParams, String>("runtime.unytCommit", unyt_commit)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
     map.method::<NoParams, Value>("runtime.unytWalletBalance", unyt_wallet_balance)
         .read()
         .long()
@@ -1160,6 +1219,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, String>("runtime.unytHotAgentPubkey", unyt_hot_agent_pubkey)
         .read()
         .long()
+        .guard(Guard::Operator);
+    map.method::<NoParams, Value>("runtime.unytInitializeNetwork", unyt_initialize_network)
+        .long()
+        .local_only()
         .guard(Guard::Operator);
     map.method::<NoParams, bool>("runtime.unytReinstallDna", unyt_reinstall_dna)
         .long()
@@ -1214,6 +1277,15 @@ pub struct RuntimeUnytWalletHistoryParams {
     pub page: Option<u32>,
     #[ts(optional)]
     pub per_page: Option<u32>,
+}
+
+/// `runtime.unytCommit` params.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RuntimeUnytCommitParams {
+    /// The action hash of the incoming proposal, as `runtime.unytIncomingProposals` lists it.
+    pub proposal: String,
 }
 
 #[derive(Deserialize, TS)]

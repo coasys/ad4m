@@ -214,6 +214,7 @@ import type { RuntimeInfo } from "./RuntimeInfo";
 import type { RuntimeNotificationIdParams } from "./RuntimeNotificationIdParams";
 import type { RuntimeSendFriendMessageParams } from "./RuntimeSendFriendMessageParams";
 import type { RuntimeSetFreeHostingEnabledParams } from "./RuntimeSetFreeHostingEnabledParams";
+import type { RuntimeUnytCommitParams } from "./RuntimeUnytCommitParams";
 import type { RuntimeUnytSendHotParams } from "./RuntimeUnytSendHotParams";
 import type { RuntimeUnytWalletHistoryParams } from "./RuntimeUnytWalletHistoryParams";
 import type { RuntimeUpdateNotificationParams } from "./RuntimeUpdateNotificationParams";
@@ -490,7 +491,10 @@ export interface RpcMethods {
   "runtime.setUnytMembraneProof": { params: SetUnytMembraneProofRequest; result: boolean };
   "runtime.tlsDomain": { params: Record<string, never>; result: string | null };
   "runtime.unytAgentKey": { params: Record<string, never>; result: string };
+  "runtime.unytCommit": { params: RuntimeUnytCommitParams; result: string };
   "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: string };
+  "runtime.unytIncomingProposals": { params: Record<string, never>; result: Array<JsonValue> };
+  "runtime.unytInitializeNetwork": { params: Record<string, never>; result: JsonValue };
   "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
   "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
   "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
@@ -626,6 +630,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.outbox",
   "runtime.tlsDomain",
   "runtime.unytHotAgentPubkey",
+  "runtime.unytIncomingProposals",
   "runtime.unytStatus",
   "runtime.unytVersionInfo",
   "runtime.unytWalletBalance",
@@ -667,7 +672,10 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.runInterpretationWithHarness",
   "runtime.importData",
   "runtime.restartHolochain",
+  "runtime.unytCommit",
   "runtime.unytHotAgentPubkey",
+  "runtime.unytIncomingProposals",
+  "runtime.unytInitializeNetwork",
   "runtime.unytJoin",
   "runtime.unytReinstallDna",
   "runtime.unytSendHot",
