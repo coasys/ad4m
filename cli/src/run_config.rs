@@ -263,7 +263,7 @@ pub struct RunArgs {
     /// custody service's own key (it opens them itself; the executor never holds a master key).
     /// The service presents a custody credential of its own, which the executor reads from the
     /// first line of stdin at start, on a loopback listener; the admin credential does not open
-    /// the channel. Refused together with multi-user mode, without the credential, and with
+    /// the channel. Managed-user custody is refused. Refused without the credential and with
     /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,

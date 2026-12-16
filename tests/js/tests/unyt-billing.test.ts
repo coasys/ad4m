@@ -215,8 +215,8 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
 
         it("refuses payment requests that cannot be made", async () => {
             await expect(user.agent.requestPayment(PAYMENT)).to.be.rejectedWith(/Set your HoloFuel wallet address/);
-            expect(await user.agent.setHotWalletAddress(payerKey)).to.equal(true);
-            for (const bad of ["0", "-1", "oops", "1e3"]) {
+            expect(await user.agent.setHotWalletAddress(` ${payerKey} `)).to.equal(true);
+            for (const bad of ["0", "-1", "oops", "1e3", "0.0000001", "1.1234567"]) {
                 await expect(user.agent.requestPayment(bad), bad).to.be.rejectedWith(/positive decimal/);
             }
             // The wizard reads what was set.
@@ -242,6 +242,9 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             const result = await user.agent.requestPayment(PAYMENT);
             expect(result.success).to.equal(true);
             expect(result.amountHOT).to.equal(PAYMENT);
+            // Equivalent spellings reuse the same tracked payment, not a second invoice.
+            const retry = await user.agent.requestPayment("005.000");
+            expect(retry).to.deep.equal(result);
         });
 
         it("is listed by the payer and committed to", async () => {
