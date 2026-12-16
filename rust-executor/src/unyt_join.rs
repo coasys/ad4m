@@ -533,7 +533,7 @@ fn failed_install_error(state: &FailedInstallState) -> &'static str {
     }
 }
 
-static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+pub(crate) static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
 /// Authenticates a provision and decides what to do with the installed cell

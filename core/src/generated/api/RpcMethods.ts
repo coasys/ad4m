@@ -493,6 +493,7 @@ export interface RpcMethods {
   "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: string };
   "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
   "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
+  "runtime.unytReset": { params: Record<string, never>; result: string };
   "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
   "runtime.unytStatus": { params: Record<string, never>; result: UnytStatus };
   "runtime.unytVersionInfo": { params: Record<string, never>; result: UnytVersionInfo };
@@ -670,6 +671,7 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.unytHotAgentPubkey",
   "runtime.unytJoin",
   "runtime.unytReinstallDna",
+  "runtime.unytReset",
   "runtime.unytSendHot",
   "runtime.unytStatus",
   "runtime.unytWalletBalance",

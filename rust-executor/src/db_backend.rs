@@ -61,6 +61,12 @@ macro_rules! ad4m_db_methods {
             // Settings
             fn get_setting(&self, key: &str) -> Ad4mDbResult<Option<String>>;
             fn set_setting(&self, key: &str, value: &str) -> Ad4mDbResult<()>;
+            fn delete_setting(&self, key: &str) -> Ad4mDbResult<()>;
+            fn replace_settings(
+                &self,
+                remove: &[&str],
+                write: &[(&str, &str)]
+            ) -> Ad4mDbResult<()>;
             fn get_multi_user_enabled(&self) -> Ad4mDbResult<bool>;
             fn set_multi_user_enabled(&self, enabled: bool) -> Ad4mDbResult<()>;
             fn get_free_hosting_enabled(&self) -> Ad4mDbResult<bool>;
