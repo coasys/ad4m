@@ -152,12 +152,12 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
   with `--version`;
 - the Coasys app: the WE commit that `we.ref` pins, built with WE's Coasys seed
   (`seeds/coasys.seed.json`) against that same ad4m commit (`scripts/build-we.sh`; WE's own
-  ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, and
+  ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, a TestFlight upload, and
   the Coasys web app's deploy to Netlify (`--prod` for `main`, the `staging` alias for
   `staging`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
   `@we/agent-tools`) stay in coasys/we and are not built here.
 
-The APK is built with the identity store (`identityStore`: URL and keys) of
+The APK and the iOS app are built with the identity store (`identityStore`: URL and keys) of
 `rust-executor/src/mainnet_seed.json`, the seed the executor compiles in. Each job belongs to one
 network: the committed seed is staging's, and a production release (`publish.yml`) first runs
 `.github/actions/seal-network`, which writes the production store and `"network": "production"`
@@ -186,7 +186,8 @@ to GitHub Pages without a release. A repository admin sets up once:
 
 Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
 signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-we.yml` runs the same builds
-unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built. `bump-we.yml`
+unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built; its `ios` job also
+runs the phone app's XCTest suite on a simulator. `bump-we.yml`
 keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor
 compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
 downloads it). `publish-images.yml` tests and pushes the `identity-store`
