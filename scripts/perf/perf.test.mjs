@@ -194,6 +194,16 @@ describe("thresholds.json", () => {
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
+  test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "integration-tests-sfu", metric }, rules);
+    assert.deepEqual(limits("sfu.s2-sfu.downloadMean"), { factor: 3, min_delta: 500 });
+    assert.deepEqual(limits("sfu.s2-sfu.downloadBytesPerPeer.median"), { factor: 3, min_delta: 500 });
+    assert.deepEqual(limits("sfu.s2-sfu.downloadBytesPerPeer.min"), { factor: 100, min_delta: 500 });
+    // The t6 and t7 scenarios keep the default.
+    assert.deepEqual(limits("sfu.t6.downloadBytesPerPeer.min"), { factor: 1.5, min_delta: 500 });
+  });
+
   test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 3 ms more at 8 and 16", () => {
     const rules = loadThresholds();
     const limits = (metric, participants) =>
