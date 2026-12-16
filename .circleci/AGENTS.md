@@ -165,11 +165,13 @@ The docs site (`docs-src`, output `docs-src/out`, never committed) is built by t
 workflows with `.github/actions/build-docs` and attached to the release as
 `ad4m-docs-<version>.tar.gz`. `publish.yml` deploys it to GitHub Pages (docs.ad4m.dev);
 `publish_staging.yml` deploys it with the Netlify CLI to docs-staging.ad4m.dev. `docs.yml`
-builds it on a PR that touches it, and uploads nothing. A repository admin sets up once:
+builds it on a PR that touches it, and uploads nothing; a manual run of `docs.yml` deploys it
+to GitHub Pages without a release. A repository admin sets up once:
 
 - the Pages source "GitHub Actions" (Settings, Pages), with the `github-pages` environment
-  allowing `main`. With the source on a branch folder, the deploy fails and the site has no
-  `docs/` to serve;
+  allowing `main` and the branch that runs `docs.yml` by hand. With the source on a branch
+  folder, the deploy fails and the site has no `docs/` to serve. Until the next push to `main`
+  deploys, run `docs.yml` by hand once after the switch;
 - the Coasys app's Netlify site (the one coasys.app is served from, not WE's `coasys-we`), its
   id as the secret `NETLIFY_SITE_ID`, which `build-apps.yml` deploys the Coasys web app to, with
   `NETLIFY_AUTH_TOKEN`;
@@ -178,7 +180,7 @@ builds it on a PR that touches it, and uploads nothing. A repository admin sets 
   that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.
 
 Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
-signing or deploy secret is not set fails and names it. `build-we.yml` runs the same builds
+signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-we.yml` runs the same builds
 unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built; its `ios` job also
 runs the phone app's XCTest suite on a simulator. `bump-we.yml`
 keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor

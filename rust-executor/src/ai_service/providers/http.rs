@@ -145,7 +145,7 @@ pub(crate) fn excerpt(text: &str) -> String {
     }
     let mut out = text[..end].to_string();
     if end < text.len() {
-        out.push_str("…");
+        out.push('…');
     }
     out
 }
@@ -436,15 +436,13 @@ mod tests {
         // `err()`, not `unwrap_err`: a failure must not print 16 MiB.
         let error = fetch_json(http.get(&url), &url, "")
             .await
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(error.to_string().contains("longer than"), "{error}");
 
         let url = format!("{}/big-error", server.url());
         let error = fetch_json(http.get(&url), &url, "")
             .await
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         let status = error.downcast_ref::<UpstreamStatus>().unwrap();
         assert_eq!(status.body.len(), MAX_ERROR_BODY_BYTES);
     }

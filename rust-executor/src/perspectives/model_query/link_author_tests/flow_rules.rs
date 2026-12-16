@@ -29,9 +29,7 @@ async fn eligible(store: &SparqlStore, rule: &Value, task: &str, candidate: &str
     ids_on_every_plan(store, translated["where"].clone()).await
 }
 
-/// The design doc's reviewer rule
-/// (`planning/flow-interpretation-hints-design-2026-08-27.md`): admin appoints a reviewer
-/// *for a task*. Admin appointed Mallory for T1; Mallory then added her own
+/// The reviewer rule: admin appoints a reviewer *for a task*. Admin appointed Mallory for T1; Mallory then added her own
 /// `forTask -> T2` link to that instance. Admin wrote the `agent` link, but not
 /// the `forTask` one, so she is a reviewer of T1 and not of T2.
 #[tokio::test]

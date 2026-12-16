@@ -2102,6 +2102,74 @@ async fn a_restore_reads_and_writes_the_record_with_the_recovery_key() {
     assert!(opened.record.devices.contains_key(&enrolled.key_id));
 }
 
+// The 12 words restore an identity from a store that holds only what `identity-store export`
+// wrote and `import` replayed into an empty database under the same head key: the log, and the
+// private record the recovery key opens.
+#[tokio::test]
+async fn the_words_restore_an_identity_from_an_imported_store() {
+    use ad4m_identity_client::flows::restore::RestoreFlow;
+
+    let (old_router, old_dir) = store();
+    let holder = phone(&old_router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 47).await;
+
+    let mut ndjson = Vec::new();
+    identity_store::transfer::export(&old_dir.path().join("store.sqlite"), &mut ndjson).unwrap();
+    assert!(!ndjson.is_empty());
+
+    let new_dir = tempfile::tempdir().unwrap();
+    let new_store = Store::new(
+        Db::open(new_dir.path().join("store.sqlite")).unwrap(),
+        StoreKey::from_secret(STORE_SECRET),
+        system_clock(),
+        Settings {
+            pow_bits: 8,
+            identity_burst: 100,
+            ..Settings::default()
+        },
+    );
+    let mut errors = Vec::new();
+    let summary = identity_store::transfer::import(&new_store, &ndjson[..], &mut errors).unwrap();
+    assert_eq!(
+        summary.identities,
+        1,
+        "{}",
+        String::from_utf8_lossy(&errors)
+    );
+    assert_eq!(summary.failed, 0);
+    let imported = router(new_store);
+
+    let new_phone = phone(&imported, 9, None);
+    let new_vault = MemoryVault::new();
+    let mut flow = RestoreFlow::start(
+        &new_phone,
+        &new_vault,
+        words::from_entropy(&[47; 16]).phrase(),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    // The device names come from the private record only: they show the import kept it.
+    assert!(
+        flow.devices()
+            .iter()
+            .any(|d| d.name.as_deref() == Some("My phone")),
+        "the imported store lost the private record: {:?}",
+        flow.devices()
+    );
+    let lock_out: Vec<String> = flow.devices().iter().map(|d| d.key_id.clone()).collect();
+    let restored = flow.finish(&lock_out, None, this_phone()).await.unwrap();
+    assert_eq!(restored.did, did);
+    let enrolled = restored.enrolled.as_ref().expect("the phone enrolled");
+    let opened = record::read(&new_phone, &new_vault, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(opened.record.devices.contains_key(&enrolled.key_id));
+}
+
 // Methods the phone has no use for answer a clear refusal, and a call through the flow keeps
 // working after one.
 #[tokio::test]

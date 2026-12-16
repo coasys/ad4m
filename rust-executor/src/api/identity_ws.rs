@@ -85,7 +85,11 @@ pub(crate) fn duplicate_member_refusal(method: &str, frame: &str) -> Option<WsRp
 }
 
 async fn status(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    answer(crate::identity::service()?.status(&ctx.acts_as()).await?)
+    answer(
+        crate::identity::service()?
+            .status_with_store_protocol(&ctx.acts_as())
+            .await?,
+    )
 }
 
 async fn log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -765,7 +769,7 @@ mod tests {
         };
         let key_login = || {
             Arc::new(RequestContext::for_session(
-                Session::for_test(Principal::Operator).from_key_login(),
+                Session::for_test(Principal::Operator).with_key_login(),
             ))
         };
         for (method, params) in [
@@ -891,7 +895,7 @@ mod tests {
             ..Default::default()
         });
         for session in [
-            Session::for_test(Principal::Operator).from_key_login(),
+            Session::for_test(Principal::Operator).with_key_login(),
             Session::for_test(Principal::Operator).on_network(),
             Session::for_test(Principal::Operator).without_credential(),
             Session::for_test(Principal::Operator),

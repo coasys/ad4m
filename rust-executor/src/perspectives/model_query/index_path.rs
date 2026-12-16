@@ -254,7 +254,7 @@ fn read_scope(
     // `need` comes from the caller's limit: reserve for a page, not for it.
     let mut out: Vec<(String, MemberKey)> = Vec::with_capacity(need.min(MAX_RESERVE));
     for item in reader.entries(scope.id(), None, None, newest_first) {
-        if out.len() % 128 == 0 {
+        if out.len().is_multiple_of(128) {
             #[cfg(test)]
             if out.len() == 128 && CANCEL_SCAN.with(|c| c.replace(false)) {
                 stop.cancel();

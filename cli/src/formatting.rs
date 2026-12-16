@@ -10,12 +10,10 @@ pub fn print_prolog_results(results: Value) -> Result<()> {
         Value::String(string) => println!("{}", string),
         Value::Array(array) => {
             println!("\x1b[90m{} results:", array.len());
-            let mut i = 1;
-            for item in array {
+            for (i, item) in (1..).zip(array) {
                 println!("\x1b[90m{}:", i);
                 print_prolog_result(item)?;
                 println!("====================");
-                i += 1;
             }
         }
         _ => bail!("Unexpected result value in response of run_infer()"),
@@ -33,10 +31,8 @@ fn deconstruct_value_object(value: Value) -> Result<String> {
                 Value::Number(number) => number.to_string(),
                 Value::Bool(boolean) => boolean.to_string(),
                 Value::Array(array) => {
-                    let array_items: Result<Vec<String>> = array
-                        .into_iter()
-                        .map(|item| deconstruct_value(item))
-                        .collect();
+                    let array_items: Result<Vec<String>> =
+                        array.into_iter().map(deconstruct_value).collect();
                     format!("[{}]", array_items?.join(", "))
                 }
                 Value::Object(_) => deconstruct_value_object(value)?,
@@ -57,10 +53,8 @@ fn deconstruct_value(value: Value) -> Result<String> {
         Value::Number(number) => Ok(number.to_string()),
         Value::Bool(boolean) => Ok(boolean.to_string()),
         Value::Array(array) => {
-            let array_items: Result<Vec<String>> = array
-                .into_iter()
-                .map(|item| deconstruct_value(item))
-                .collect();
+            let array_items: Result<Vec<String>> =
+                array.into_iter().map(deconstruct_value).collect();
             Ok(format!("[{}]", array_items?.join(", ")))
         }
         Value::Object(_) => deconstruct_value_object(value),
@@ -77,10 +71,8 @@ pub fn print_prolog_result(result: Value) -> Result<()> {
                     Value::Number(number) => number.to_string(),
                     Value::Bool(boolean) => boolean.to_string(),
                     Value::Array(array) => {
-                        let array_items: Result<Vec<String>> = array
-                            .into_iter()
-                            .map(|item| deconstruct_value(item))
-                            .collect();
+                        let array_items: Result<Vec<String>> =
+                            array.into_iter().map(deconstruct_value).collect();
                         format!("[{}]", array_items?.join(", "))
                     }
                     Value::Object(_) => deconstruct_value_object(value)?,

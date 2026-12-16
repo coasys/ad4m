@@ -1234,10 +1234,11 @@ async fn test_deep_query_flag_controls_property_getters() {
     let shape = parse_shape_from_json(shape_json, "TestModel").unwrap();
 
     // With deep_query=false, only relation getters (is_collection/is_scalar_relation) should be collected
+    let deep_query = false;
     let getter_props_shallow: Vec<&ShapeProperty> = shape
         .properties
         .iter()
-        .filter(|p| p.getter.is_some() && (false || p.is_collection || p.is_scalar_relation))
+        .filter(|p| p.getter.is_some() && (deep_query || p.is_collection || p.is_scalar_relation))
         .collect();
     assert_eq!(
         getter_props_shallow.len(),
@@ -1247,10 +1248,11 @@ async fn test_deep_query_flag_controls_property_getters() {
     assert_eq!(getter_props_shallow[0].name, "children");
 
     // With deep_query=true, all getters should be collected
+    let deep_query = true;
     let getter_props_deep: Vec<&ShapeProperty> = shape
         .properties
         .iter()
-        .filter(|p| p.getter.is_some() && (true || p.is_collection || p.is_scalar_relation))
+        .filter(|p| p.getter.is_some() && (deep_query || p.is_collection || p.is_scalar_relation))
         .collect();
     assert_eq!(
         getter_props_deep.len(),
@@ -2255,10 +2257,10 @@ async fn test_where_filter_multiple_conditions() {
     );
     where_filter.insert(
         "priority".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(3.0),
             ..Default::default()
-        }),
+        })),
     );
     let mut where_predicates = HashMap::new();
     where_predicates.insert("status".to_string(), "ns://status".to_string());
@@ -2725,10 +2727,10 @@ async fn test_full_model_query_signed_expression_numeric_where() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
 
     let query = ModelQueryInput {
@@ -2907,10 +2909,10 @@ async fn test_full_model_query_where_ops_not() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "status".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::String("done".to_string())),
             ..Default::default()
-        }),
+        })),
     );
 
     let query = ModelQueryInput {
@@ -3291,10 +3293,10 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3313,10 +3315,10 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             lt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3335,10 +3337,10 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             between: Some((30.0, 70.0)),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3392,10 +3394,10 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "val".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gte: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3414,10 +3416,10 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "val".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             lte: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3466,10 +3468,10 @@ async fn test_full_model_query_ops_not_string_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "status".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::String("done".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3513,13 +3515,13 @@ async fn test_full_model_query_ops_not_array_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "phase".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::Array(vec![
                 Value::String("alpha".to_string()),
                 Value::String("gamma".to_string()),
             ])),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3573,10 +3575,10 @@ async fn test_full_model_query_ops_with_pagination_pushed() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gte: Some(30.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3632,10 +3634,10 @@ async fn test_full_model_query_ops_contains_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             contains: Some(Value::String("alice".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3694,10 +3696,10 @@ async fn test_full_model_query_ops_contains_with_pagination() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             contains: Some(Value::String("alice".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3766,7 +3768,7 @@ async fn test_plain_literal_where_paginate_count() {
     let store = SparqlStore::new(None).unwrap();
     let ts_base = 1700000000000i64;
 
-    let items = vec![
+    let items = [
         ("test://item-1", "active", "Alpha"),
         ("test://item-2", "active", "Beta"),
         ("test://item-3", "inactive", "Gamma"),
@@ -3931,10 +3933,10 @@ async fn test_plain_literal_contains_filter() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "body".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             contains: Some(Value::String("hello".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -5547,10 +5549,10 @@ async fn test_persistent_store_typed_literal_comparison() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -5574,10 +5576,10 @@ async fn test_persistent_store_typed_literal_comparison() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::String("Alpha".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -5601,13 +5603,13 @@ async fn test_persistent_store_typed_literal_comparison() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::Array(vec![
                 Value::String("Alpha".to_string()),
                 Value::String("Beta".to_string()),
             ])),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -6552,10 +6554,10 @@ async fn test_and_with_two_conditions_on_one_property() {
         "title":{"predicate":"ns://title","resolveLanguage":"literal"}},"relations":{}}"#;
 
     let contains = |v: &str| {
-        super::types::WhereCondition::Ops(super::types::WhereOps {
+        super::types::WhereCondition::Ops(Box::new(super::types::WhereOps {
             contains: Some(serde_json::Value::String(v.to_string())),
             ..Default::default()
-        })
+        }))
     };
 
     let query = ModelQueryInput {
@@ -6613,10 +6615,10 @@ async fn test_not_on_a_property_also_constrained_outside() {
         "title":{"predicate":"ns://title","resolveLanguage":"literal"}},"relations":{}}"#;
 
     let contains = |v: &str| {
-        super::types::WhereCondition::Ops(super::types::WhereOps {
+        super::types::WhereCondition::Ops(Box::new(super::types::WhereOps {
             contains: Some(serde_json::Value::String(v.to_string())),
             ..Default::default()
-        })
+        }))
     };
 
     // title contains "alpha" AND NOT title contains "beta"
@@ -6743,11 +6745,11 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
             ModelQueryInput {
                 where_clause: Some(BTreeMap::from([(
                     "comments".to_string(),
-                    super::types::WhereCondition::Ops(super::types::WhereOps {
+                    super::types::WhereCondition::Ops(Box::new(super::types::WhereOps {
                         some,
                         none,
                         ..Default::default()
-                    }),
+                    })),
                 )])),
                 ..Default::default()
             }
@@ -7027,13 +7029,13 @@ async fn test_relation_quantifier_requires_the_target_class() {
     let query = ModelQueryInput {
         where_clause: Some(BTreeMap::from([(
             "comments".to_string(),
-            WhereCondition::Ops(super::types::WhereOps {
+            WhereCondition::Ops(Box::new(super::types::WhereOps {
                 some: Some(BTreeMap::from([(
                     "body".to_string(),
                     WhereCondition::String("spam".to_string()),
                 )])),
                 ..Default::default()
-            }),
+            })),
         )])),
         ..Default::default()
     };
@@ -8759,10 +8761,10 @@ async fn a_level_walk_survives_a_where_clause_it_cannot_push_down() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "author".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::json!(["did:key:muted"])),
             ..Default::default()
-        }),
+        })),
     );
 
     let query = ModelQueryInput {
@@ -8855,10 +8857,10 @@ async fn global_limit_applies_when_the_filter_cannot_be_pushed() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "author".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::json!(["did:key:muted"])),
             ..Default::default()
-        }),
+        })),
     );
     let query = ModelQueryInput {
         parent: Some(traverse_scope(
@@ -9280,10 +9282,10 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "author".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::json!(["did:key:muted"])),
             ..Default::default()
-        }),
+        })),
     );
     let unpushable_filter = ModelQueryInput {
         parent: Some(traverse_scope(
