@@ -388,10 +388,7 @@ fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), B
     // never write or rename each other's.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let partial = app_data_path.join(format!(
-        "{SEED_FILE}.{}-{call}.partial",
-        std::process::id()
-    ));
+    let partial = app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()));
     let write = || -> std::io::Result<()> {
         use std::io::Write;
         fs::OpenOptions::new()
@@ -401,8 +398,7 @@ fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), B
             .write_all(seed_file_data.as_bytes())?;
         fs::rename(&partial, app_data_path.join(SEED_FILE))
     };
-    if let Err(e) = write()
-    {
+    if let Err(e) = write() {
         let _ = fs::remove_file(&partial);
         return Err(e.into());
     }
