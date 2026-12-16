@@ -1,6 +1,6 @@
 [package]
 name = "identity-store"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "The shared store of did:scid:coasys:1 key logs: logs, signed heads, the key index, agent records, offers and claims"
 license = "CAL-1.0"
