@@ -22,6 +22,8 @@ use crate::holochain_service::interface::{
 };
 use crate::pubsub::mark_credits_dirty;
 
+pub(crate) mod payment_requests;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -1105,17 +1107,15 @@ pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
     Ok(auth_material)
 }
 
-/// `url` with any user name and password removed, for error messages and logs: an
-/// auth-server URL may carry credentials, and an error that names it ends up in the log.
-fn url_without_credentials(url: &str) -> String {
+/// Only the origin of `url` (scheme, host, port), for error messages and logs: an
+/// auth-server URL may carry secrets in its user info, path, query or fragment, and an
+/// error that names it ends up in the log.
+pub(crate) fn url_origin(url: &str) -> String {
     match url::Url::parse(url) {
-        Ok(mut parsed) => {
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                let _ = parsed.set_username("");
-                let _ = parsed.set_password(None);
-            }
-            parsed.to_string()
-        }
+        Ok(parsed) => match parsed.origin() {
+            origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+            url::Origin::Opaque(_) => format!("<{} URL>", parsed.scheme()),
+        },
         Err(_) => "<unparseable URL>".to_string(),
     }
 }
@@ -1150,8 +1150,8 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
         .await
         .map_err(|e| {
             deno_core::anyhow::anyhow!(
-                "Failed to GET {}: {}",
-                url_without_credentials(&now_url),
+                "Failed to GET {}/now: {}",
+                url_origin(&now_url),
                 e.without_url()
             )
         })?
@@ -1501,6 +1501,16 @@ async fn call_zome_on_cell(
     serialized: bool,
     expected_cell: Option<holochain::prelude::CellId>,
 ) -> Result<JsonValue, AnyError> {
+    call_zome_on_cell_checked(fn_name, payload, serialized, expected_cell, None).await
+}
+
+async fn call_zome_on_cell_checked(
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    serialized: bool,
+    expected_cell: Option<holochain::prelude::CellId>,
+    pending_proposal: Option<&str>,
+) -> Result<JsonValue, AnyError> {
     // Before the install lock: an install in progress must not hold up a call that
     // can already see the conductor is gone.
     running_holochain_service().await?;
@@ -1508,7 +1518,8 @@ async fn call_zome_on_cell(
     let hc = running_holochain_service().await?;
 
     let response = if serialized {
-        call_alliance_zome_bound(&hc, fn_name, payload, expected_cell).await?
+        call_alliance_zome_bound_checked(&hc, fn_name, payload, expected_cell, pending_proposal)
+            .await?
     } else {
         hc.call_zome_function_bound(
             UNYT_APP_ID.to_string(),
@@ -1566,13 +1577,29 @@ async fn call_alliance_zome(
     call_alliance_zome_bound(hc, fn_name, payload, None).await
 }
 
+#[cfg(test)]
 async fn call_alliance_zome_bound(
     hc: &HolochainServiceInterface,
     fn_name: &str,
     payload: Option<ExternIO>,
     expected_cell: Option<holochain::prelude::CellId>,
 ) -> Result<ZomeCallResponse, AnyError> {
+    call_alliance_zome_bound_checked(hc, fn_name, payload, expected_cell, None).await
+}
+
+async fn call_alliance_zome_bound_checked(
+    hc: &HolochainServiceInterface,
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    expected_cell: Option<holochain::prelude::CellId>,
+    pending_proposal: Option<&str>,
+) -> Result<ZomeCallResponse, AnyError> {
     let _one_at_a_time = ALLIANCE_CALL_LOCK.lock().await;
+    // Revalidate after installation and the source-chain queue, immediately before
+    // dispatch. A restore while either await was blocked must not spend a stale row.
+    if pending_proposal.is_some_and(|proposal| !proposal_still_pending(proposal)) {
+        return Err(anyhow!("Proposal is no longer tracked as pending"));
+    }
     hc.call_zome_function_bound(
         UNYT_APP_ID.to_string(),
         UNYT_CELL_NAME.to_string(),
@@ -1844,7 +1871,6 @@ pub async fn create_commit_to_proposal(
 /// Commit to the incoming proposal with action hash `proposal_hash`, as the payer. The zome
 /// refuses a proposal that does not wait for this cell.
 pub async fn commit_to_proposal(proposal_hash: &str) -> Result<String, AnyError> {
-    ensure_installed().await?;
     create_commit_to_proposal(proposal_hash, "Committed").await
 }
 
@@ -1919,12 +1945,27 @@ pub async fn accept_commitment(
     commitment_hash_b64: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
+    accept_commitment_checked(commitment_hash_b64, note, None).await
+}
+
+async fn accept_commitment_checked(
+    commitment_hash_b64: &str,
+    note: Option<&str>,
+    pending_proposal: Option<&str>,
+) -> Result<String, AnyError> {
     let input = AcceptInput {
         commitment: commitment_hash_b64.to_string(),
         note: note.map(|n| n.to_string()),
     };
 
-    let result = call_zome("create_accept", Some(encode_payload(&input)?)).await?;
+    let result = call_zome_on_cell_checked(
+        "create_accept",
+        Some(encode_payload(&input)?),
+        true,
+        None,
+        pending_proposal,
+    )
+    .await?;
     log::trace!("🐝 create_accept raw result: {:?}", result);
 
     match &result {
@@ -1937,6 +1978,84 @@ pub async fn accept_commitment(
             }
         }
     }
+}
+
+/// Whether `proposal_hash` is a proposal this executor still waits on: a payment request or
+/// a pending send with status `pending`. Completed, rejected or deleted rows (a billing
+/// restore can replace the tables) are not eligible for an auto-accept. A lookup error
+/// counts as not pending: the accept is skipped, never sent on stale data.
+fn proposal_still_pending(proposal_hash: &str) -> bool {
+    let db = crate::db_backend::db_backend();
+    if matches!(
+        db.get_payment_request_by_hash(proposal_hash),
+        Ok(Some(ref r)) if r.status == "pending"
+    ) {
+        return true;
+    }
+    // `get_pending_send_by_hash` returns rows of any status; the pending list filters.
+    matches!(
+        db.get_pending_sends(),
+        Ok(ref sends) if sends.iter().any(|(_, _, hash)| hash == proposal_hash)
+    )
+}
+
+#[cfg(test)]
+type PreAcceptHook = Box<dyn Fn() + Send + Sync>;
+
+/// Test seam: runs after the first tracking read and before the re-check that gates the
+/// accept dispatch, so a test can restore billing data at exactly that point.
+#[cfg(test)]
+static PRE_ACCEPT_HOOK: std::sync::Mutex<Option<PreAcceptHook>> = std::sync::Mutex::new(None);
+
+/// Auto-accept a commitment on one of our proposals (Commitment signal). Tracking is read
+/// twice: once on arrival, and again right before `accept` is dispatched, after the last
+/// await point of this function. A billing restore that removed, completed or rejected the
+/// tracked proposal in between makes the second read fail and no accept is sent.
+/// Returns whether `accept` was called.
+async fn auto_accept_commitment<F, Fut>(
+    commitment_hash: &str,
+    related_proposal: Option<&str>,
+    accept: F,
+) -> bool
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, AnyError>>,
+{
+    let Some(proposal) = related_proposal.filter(|p| proposal_still_pending(p)) else {
+        info!(
+            "Unyt signal: ignoring commitment {} on an untracked or settled proposal, not auto-accepting",
+            commitment_hash
+        );
+        return false;
+    };
+    // Yield once so work queued meanwhile (a restore) runs before the re-check.
+    tokio::task::yield_now().await;
+    #[cfg(test)]
+    if let Some(hook) = PRE_ACCEPT_HOOK.lock().unwrap().as_ref() {
+        hook();
+    }
+    if !proposal_still_pending(proposal) {
+        info!(
+            "Unyt signal: proposal {} stopped being pending before commitment {} was accepted, skipping",
+            proposal, commitment_hash
+        );
+        return false;
+    }
+    info!(
+        "Unyt signal: incoming commitment {}, auto-accepting...",
+        commitment_hash
+    );
+    match accept(commitment_hash.to_string()).await {
+        Ok(accept_hash) => info!(
+            "Auto-accepted commitment {} -> {}",
+            commitment_hash, accept_hash
+        ),
+        Err(e) => warn!(
+            "Failed to auto-accept commitment {}: {}",
+            commitment_hash, e
+        ),
+    }
+    true
 }
 
 /// Helper: credit user and mark payment request as completed. The credit goes through the
@@ -2067,36 +2186,10 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
                 .get("proposal")
                 .and_then(|v| v.as_str())
                 .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()));
-            let is_tracked = related_proposal.is_some_and(|hash| {
-                matches!(
-                    crate::db_backend::db_backend().get_pending_send_by_hash(hash),
-                    Ok(Some(_))
-                ) || matches!(
-                    crate::db_backend::db_backend().get_payment_request_by_hash(hash),
-                    Ok(Some(_))
-                )
-            });
-            if !is_tracked {
-                info!(
-                    "Unyt signal: ignoring untracked commitment {}, not auto-accepting",
-                    commitment_hash
-                );
-                return;
-            }
-            info!(
-                "Unyt signal: incoming commitment {}, auto-accepting...",
-                commitment_hash
-            );
-            match accept_commitment(commitment_hash, None).await {
-                Ok(accept_hash) => info!(
-                    "Auto-accepted commitment {} -> {}",
-                    commitment_hash, accept_hash
-                ),
-                Err(e) => warn!(
-                    "Failed to auto-accept commitment {}: {}",
-                    commitment_hash, e
-                ),
-            }
+            auto_accept_commitment(commitment_hash, related_proposal, |c| async move {
+                accept_commitment_checked(&c, None, related_proposal).await
+            })
+            .await;
         }
         return;
     }
@@ -2338,6 +2431,12 @@ fn incoming_proposal_hash(tx: &JsonValue) -> Option<&str> {
 /// under the network's HF unit index counts; no other unit and no positional fallback is
 /// accepted. `settlement_id` is the payment's durable dedup key: the credit, the settled
 /// mark and a tracked request's completion land in one database transaction.
+/// Test hook: runs once between the payer lookup by wallet and the settle, the window in
+/// which an import can move the looked-up username to another DID.
+#[cfg(test)]
+static AFTER_PAYER_LOOKUP: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 async fn process_incoming_payment(
     tx: &JsonValue,
     settlement_id: &str,
@@ -2416,6 +2515,11 @@ async fn process_incoming_payment(
             }
         };
 
+    #[cfg(test)]
+    if let Some(hook) = AFTER_PAYER_LOOKUP.lock().unwrap().take() {
+        hook();
+    }
+
     let amount_f64 = match hot_amount.parse::<f64>() {
         Ok(amount) => amount,
         Err(e) => {
@@ -2446,12 +2550,43 @@ async fn process_incoming_payment(
     // Settle in one database transaction: the credit, the settlement's settled mark and
     // the tracked request's completion land together, so no restart or redelivery can pay
     // this twice. A settlement settled already adds no credit.
-    let request_hash = tracked_request.and_then(|req| req.proposal_action_hash);
+    //
+    // A tracked request names its payer by DID: that DID's user is resolved inside the
+    // settle transaction, never by the username looked up above, so an import that moves
+    // the username to another DID in between cannot redirect the credit.
+    if let Some(req) = tracked_request {
+        return match crate::db_backend::db_backend().settle_incoming_payment_for_did(
+            settlement_id,
+            &req.agent_did,
+            amount_f64,
+            req.proposal_action_hash.as_deref(),
+        ) {
+            Ok(Some(username)) => {
+                mark_credits_dirty(&username);
+                info!(
+                    "Credited user {} with {} HF from a HoloFuel payment",
+                    username, amount_f64
+                );
+                IncomingPaymentOutcome::Completed
+            }
+            Ok(None) => {
+                info!("Unyt settlement {} was settled already", settlement_id);
+                IncomingPaymentOutcome::Completed
+            }
+            Err(e) => {
+                error!(
+                    "Failed to settle the payment of {} HF to agent {}: {}",
+                    amount_f64, req.agent_did, e
+                );
+                IncomingPaymentOutcome::Retry
+            }
+        };
+    }
     match crate::db_backend::db_backend().settle_incoming_payment(
         settlement_id,
         &email,
         amount_f64,
-        request_hash.as_deref(),
+        None,
     ) {
         Ok(true) => {
             mark_credits_dirty(&email);
@@ -2598,6 +2733,7 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
     record_unrecorded_settlements();
     let retries = retry_due_settlements().await;
 
+    payment_requests::reconcile_intents().await;
     let pending = match crate::db_backend::db_backend().get_pending_payment_requests() {
         Ok(requests) => requests,
         Err(e) => {
@@ -2612,6 +2748,9 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
 
     for request in pending {
         if let Some(ref action_hash) = request.proposal_action_hash {
+            if payment_requests::is_intent(action_hash) {
+                continue;
+            }
             // The status is the answer of the cell running now; it settles under that
             // cell's network only if no replacement happened around the call.
             let generation = replacement_generation();
@@ -2671,7 +2810,9 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
                             "Payment request {}: found commitment {}, auto-accepting...",
                             action_hash, commitment_hash
                         );
-                        match accept_commitment(&commitment_hash, None).await {
+                        match accept_commitment_checked(&commitment_hash, None, Some(action_hash))
+                            .await
+                        {
                             Ok(accept_hash) => {
                                 info!(
                                     "Auto-accepted commitment {} -> accept hash: {}",
@@ -2775,7 +2916,9 @@ pub async fn check_pending_sends() {
                         "Outgoing send {}: found commitment {}, auto-accepting...",
                         proposal_hash, commitment_hash
                     );
-                    match accept_commitment(&commitment_hash, None).await {
+                    match accept_commitment_checked(&commitment_hash, None, Some(&proposal_hash))
+                        .await
+                    {
                         Ok(accept_hash) => {
                             info!(
                                 "Auto-accepted commitment {} -> {}",
@@ -2969,18 +3112,62 @@ mod tests {
 
     use super::*;
 
-    // An auth-server URL with credentials must not reach an error message (and so the log).
+    // An auth-server URL may carry secrets anywhere but in its origin: none may reach an
+    // error message (and so the log).
     #[test]
-    fn url_without_credentials_drops_user_and_password() {
+    fn url_origin_keeps_only_scheme_host_and_port() {
+        let secret =
+            "https://user:pw-SECRET@auth.example:8443/p-SECRET/now?token=q-SECRET#f-SECRET";
+        let shown = url_origin(secret);
+        assert_eq!(shown, "https://auth.example:8443");
+        assert!(!shown.contains("SECRET"), "{shown}");
         assert_eq!(
-            url_without_credentials("https://user:secret@auth.example/now"),
-            "https://auth.example/now"
+            url_origin("https://auth.example/now"),
+            "https://auth.example"
         );
-        assert_eq!(
-            url_without_credentials("https://auth.example/now"),
-            "https://auth.example/now"
+        assert_eq!(url_origin("not a url ?token=SECRET"), "<unparseable URL>");
+    }
+
+    /// The `/now` request error names the auth server by origin only: no user info, path,
+    /// query or fragment from the configured URL.
+    #[tokio::test]
+    async fn auth_request_error_contains_no_url_secrets() {
+        // Port 9 on loopback: nothing listens, the request fails fast.
+        let url = "http://user:pw-SECRET@127.0.0.1:9/p-SECRET?token=q-SECRET#f-SECRET";
+        let client = reqwest::Client::new();
+        let now_url = format!("{}/now", url.trim_end_matches('/'));
+        let e = client.get(&now_url).send().await.unwrap_err();
+        let err = format!(
+            "Failed to GET {}/now: {}",
+            url_origin(&now_url),
+            e.without_url()
         );
-        assert_eq!(url_without_credentials("not a url"), "<unparseable URL>");
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(err.contains("http://127.0.0.1:9"), "{err}");
+    }
+
+    /// `runtime.unytCommit` must answer `HolochainNotRunning` at once with no conductor,
+    /// even while an install holds the install lock.
+    #[tokio::test]
+    async fn commit_without_conductor_does_not_wait_for_a_held_install_lock() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let running = crate::holochain_service::interface::take_holochain_service().await;
+        let result = {
+            let _held = INSTALL_ONCE.lock().await;
+            tokio::time::timeout(Duration::from_secs(2), commit_to_proposal("uhCkkproposal")).await
+        };
+        if let Some(service) = running {
+            crate::holochain_service::interface::set_holochain_service(service).await;
+        }
+        let err = result
+            .expect("commit_to_proposal must not wait for the install lock")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Holochain is not running"),
+            "{err}"
+        );
     }
     use crate::db::Ad4mDb;
 
@@ -5499,6 +5686,89 @@ mod tests {
         assert_eq!(credits_after_duplicate, 4.5, "no second credit");
     }
 
+    /// A signal for a tracked request credits the request's payer DID, resolved inside
+    /// the settle transaction. An import that moves the username looked up by wallet to
+    /// another DID, between that lookup and the settle, cannot redirect the credit to the
+    /// username's new owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_username_moved_after_the_payer_lookup_does_not_redirect_a_signal_credit() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (email, did, wallet) = unyt_user(&tag);
+        let network = format!("uhC0kUnytMovedName{tag}");
+        let db = crate::db_backend::db_backend();
+        // The HF index is known, so no conductor call is needed.
+        db.set_setting(&hf_unit_index_key(&network), "2").unwrap();
+
+        let request_hash = format!("uhCkkMovedName{tag}");
+        let id = namespaced_settlement_id(&network, &request_hash);
+        let tx = json!({
+            "id": format!("moved-tx-{tag}"),
+            "proposal": request_hash,
+            "tx_type": "Accept",
+            "amount": { "2": "5" },
+            "counterparty": [wallet]
+        });
+        Ad4mDb::with_global_instance(|d| {
+            d.create_payment_request(&did, "5", &request_hash).unwrap();
+            d.record_unyt_settlement(&id, &network, &tx.to_string())
+                .unwrap();
+        });
+
+        // After the wallet lookup has read (email, did): the import gives `email` to
+        // another agent, and the payer DID now belongs to `payer`.
+        let payer = format!("payer-{tag}@example.org");
+        let other_did = format!("did:key:other-{tag}");
+        let (moved_email, moved_payer, moved_did, moved_other) =
+            (email.clone(), payer.clone(), did.clone(), other_did.clone());
+        *AFTER_PAYER_LOOKUP.lock().unwrap() = Some(Box::new(move || {
+            Ad4mDb::with_global_instance(|d| {
+                d.execute_batch(&format!(
+                    "UPDATE users SET did = '{moved_other}' WHERE username = '{moved_email}';"
+                ))
+                .unwrap();
+                d.add_user_prehashed(&moved_payer, &moved_did, "test-hash")
+                    .unwrap();
+            });
+        }));
+
+        let outcome = process_incoming_payment(&tx, &id, &network).await;
+        assert!(
+            AFTER_PAYER_LOOKUP.lock().unwrap().is_none(),
+            "the move ran in the lookup-to-settle window"
+        );
+
+        assert!(matches!(outcome, IncomingPaymentOutcome::Completed));
+        assert_eq!(
+            db.get_user_credits(&email).unwrap(),
+            0.0,
+            "the username's new owner is not credited"
+        );
+        assert_eq!(
+            db.get_user_credits(&payer).unwrap(),
+            5.0,
+            "the payer DID is"
+        );
+        assert_eq!(
+            db.get_unyt_settlement(&id).unwrap().unwrap().status,
+            "settled"
+        );
+        assert_eq!(
+            db.get_payment_request_by_hash(&request_hash)
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+    }
+
     /// The amount a payment or a send accepts is a positive plain decimal with at most
     /// [`MAX_AMOUNT_DECIMALS`] decimal places: an `f64` parse would take an exponent the
     /// zome does not ("1e3"), and precision past the bound settles nothing.
@@ -5561,5 +5831,138 @@ mod tests {
             "Conductor API error: CellError(WorkflowError(RibosomeError))"
         ))
         .contains("Conductor API error"));
+    }
+
+    /// Serialises the tests that install `PRE_ACCEPT_HOOK`.
+    static ACCEPT_HOOK_TESTS: Mutex<()> = Mutex::const_new(());
+
+    fn accept_test_db() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+    }
+
+    fn with_db<T>(f: impl FnOnce(&Ad4mDb) -> T) -> T {
+        let instance = Ad4mDb::global_instance();
+        let guard = instance.lock().unwrap();
+        f(guard.as_ref().unwrap())
+    }
+
+    /// Runs `auto_accept_commitment` with `restore` installed as the pre-dispatch hook and
+    /// returns whether the accept was dispatched.
+    async fn accept_with_hook(proposal: &str, restore: impl Fn() + Send + Sync + 'static) -> bool {
+        *PRE_ACCEPT_HOOK.lock().unwrap() = Some(Box::new(restore));
+        let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dispatched.clone();
+        let called = auto_accept_commitment("uhCkkcommitment", Some(proposal), |_| async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("uhCkkaccept".to_string())
+        })
+        .await;
+        *PRE_ACCEPT_HOOK.lock().unwrap() = None;
+        assert_eq!(called, dispatched.load(std::sync::atomic::Ordering::SeqCst));
+        called
+    }
+
+    /// A billing restore that runs after the Commitment signal read the tracked request,
+    /// and before the accept goes out, deletes the request: no accept is dispatched.
+    #[tokio::test]
+    async fn restore_after_tracking_read_blocks_the_auto_accept() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let proposal = "uhCkkproposal-restore-race";
+        with_db(|db| db.create_payment_request("did:key:zPayer", "5", proposal)).unwrap();
+        assert!(proposal_still_pending(proposal));
+        // Preserve the shared database's users: billing-only snapshots may not
+        // remove users created by earlier tests in this serial suite.
+        let mut snapshot = with_db(|db| db.export_all_to_json()).unwrap();
+        snapshot["payment_requests"] = json!([]);
+        snapshot["unyt_settlements"] = json!([]);
+        let dispatched = accept_with_hook(proposal, move || {
+            with_db(|db| db.import_from_json(snapshot.clone(), None)).expect("billing restore");
+        })
+        .await;
+        assert!(with_db(|db| db.get_payment_request_by_hash(proposal))
+            .unwrap()
+            .is_none());
+        assert!(
+            !dispatched,
+            "accept dispatched for a proposal the restore removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_while_accept_waits_on_the_source_chain_prevents_conductor_dispatch() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let proposal = "queued-accept-restore";
+        with_db(|db| db.create_payment_request("did:key:queued-payer", "9", proposal)).unwrap();
+        let mut snapshot = with_db(|db| db.export_all_to_json()).unwrap();
+        snapshot["payment_requests"] = json!([]);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Envelope>();
+        let (_signals, signal_rx) = mpsc::unbounded_channel();
+        let hc = HolochainServiceInterface {
+            sender,
+            stream_receiver: Arc::new(Mutex::new(signal_rx)),
+        };
+        let gate = ALLIANCE_CALL_LOCK.lock().await;
+        let accept =
+            call_alliance_zome_bound_checked(&hc, "create_accept", None, None, Some(proposal));
+        tokio::pin!(accept);
+        assert!(futures::poll!(&mut accept).is_pending());
+        with_db(|db| db.import_from_json(snapshot, None)).unwrap();
+        drop(gate);
+        let err = accept.await.unwrap_err();
+        assert!(err.to_string().contains("no longer tracked"));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Control: with no restore in between, a pending request is accepted.
+    #[tokio::test]
+    async fn pending_request_is_auto_accepted() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let proposal = "uhCkkproposal-still-pending";
+        with_db(|db| db.create_payment_request("did:key:zPayer", "5", proposal)).unwrap();
+        assert!(accept_with_hook(proposal, || {}).await);
+        let send = "uhCkkproposal-send-pending";
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", send)).unwrap();
+        assert!(accept_with_hook(send, || {}).await);
+    }
+
+    /// Completed and rejected rows are tracked but not eligible, before or at dispatch.
+    #[tokio::test]
+    async fn settled_proposals_are_not_auto_accepted() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let rejected = "uhCkkproposal-rejected";
+        let completed_send = "uhCkkproposal-send-completed";
+        let rejected_send = "uhCkkproposal-send-rejected";
+        with_db(|db| {
+            db.create_payment_request("did:key:zPayer", "5", rejected)
+                .unwrap();
+            db.reject_payment_request(rejected).unwrap();
+            db.create_pending_send("uhCAkrecipient", "1", completed_send)
+                .unwrap();
+            db.complete_pending_send(completed_send).unwrap();
+            db.create_pending_send("uhCAkrecipient", "1", rejected_send)
+                .unwrap();
+            db.reject_pending_send(rejected_send).unwrap();
+        });
+        for hash in [rejected, completed_send, rejected_send, "uhCkkuntracked"] {
+            assert!(!accept_with_hook(hash, || {}).await, "{hash}");
+        }
+        assert!(!auto_accept_commitment("uhCkkc", None, |_| async { Ok(String::new()) }).await);
+        // Rejected between the read and the dispatch.
+        let late = "uhCkkproposal-rejected-late";
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", late)).unwrap();
+        let dispatched = accept_with_hook(late, move || {
+            with_db(|db| db.reject_pending_send(late)).unwrap();
+        })
+        .await;
+        assert!(!dispatched);
     }
 }

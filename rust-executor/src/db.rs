@@ -29,6 +29,7 @@ mod endpoints;
 pub(crate) mod grants;
 mod identity;
 mod model_migration;
+mod payment_intents;
 mod rekey;
 mod tasks;
 mod unyt_settlements;

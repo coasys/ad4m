@@ -1,0 +1,103 @@
+//! Durable hosting request identity, written before a proposal is dispatched.
+use super::*;
+
+impl Ad4mDb {
+    /// A retry never dispatches a second proposal for an outstanding amount. The
+    /// reserved hash is a local identity, also carried in the proposal's public note.
+    pub fn reserve_payment_request(&self, did: &str, amount: &str) -> Ad4mDbResult<(String, bool)> {
+        if let Some(hash) = self.conn.query_row(
+            "SELECT proposal_action_hash FROM payment_requests WHERE agent_did = ?1 AND amount_hot = ?2 AND status = 'pending' ORDER BY id LIMIT 1",
+            params![did, amount], |row| row.get::<_, String>(0),
+        ).optional()? {
+            return Ok((hash, false));
+        }
+        let intent = format!("hosting-intent:{}", Uuid::new_v4());
+        self.create_payment_request(did, amount, &intent)?;
+        Ok((intent, true))
+    }
+
+    /// Attach only to the same still-pending intent. A restore that removed or
+    /// invalidated it must not resurrect a payer-visible proposal as a new request.
+    pub fn attach_payment_proposal(&self, intent: &str, hash: &str) -> Ad4mDbResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE payment_requests SET proposal_action_hash = ?2 WHERE proposal_action_hash = ?1 AND status = 'pending'",
+            params![intent, hash],
+        )?;
+        if changed != 1 {
+            return Err(anyhow!("Payment intent is no longer pending"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_hosting_attachment(&self, fail: bool) {
+        if fail {
+            self.conn.execute_batch("CREATE TEMP TRIGGER fail_hosting_attach BEFORE UPDATE OF proposal_action_hash ON payment_requests BEGIN SELECT RAISE(FAIL, 'injected attach failure'); END").unwrap();
+        } else {
+            self.conn
+                .execute_batch("DROP TRIGGER fail_hosting_attach")
+                .unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_hosting_test_requests(&self) {
+        self.conn
+            .execute(
+                "DELETE FROM payment_requests WHERE agent_did = ?1",
+                ["did:key:hosting-payment-test"],
+            )
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reservation_is_durable_and_attachment_reuses_the_original_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intent.sqlite");
+        let db = Ad4mDb::new(path.to_str().unwrap()).unwrap();
+        let (intent, fresh) = db.reserve_payment_request("did:key:intent", "2.5").unwrap();
+        assert!(fresh);
+        let id = db.get_payment_request_by_hash(&intent).unwrap().unwrap().id;
+        drop(db);
+        let db = Ad4mDb::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            db.reserve_payment_request("did:key:intent", "2.5").unwrap(),
+            (intent.clone(), false)
+        );
+        db.attach_payment_proposal(&intent, "original-proposal")
+            .unwrap();
+        assert_eq!(
+            db.get_payment_request_by_hash("original-proposal")
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        assert_eq!(
+            db.reserve_payment_request("did:key:intent", "2.5").unwrap(),
+            ("original-proposal".into(), false)
+        );
+        assert_eq!(db.get_pending_payment_requests().unwrap().len(), 1);
+        db.complete_payment_request("original-proposal").unwrap();
+        assert!(
+            db.reserve_payment_request("did:key:intent", "2.5")
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn removed_or_rejected_intents_cannot_be_resurrected() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let (intent, _) = db.reserve_payment_request("did:key:intent", "2").unwrap();
+        db.reject_payment_request(&intent).unwrap();
+        assert!(db.attach_payment_proposal(&intent, "hash").is_err());
+        db.conn.execute("DELETE FROM payment_requests", []).unwrap();
+        assert!(db.attach_payment_proposal(&intent, "hash").is_err());
+        assert!(db.get_payment_request_by_hash("hash").unwrap().is_none());
+    }
+}

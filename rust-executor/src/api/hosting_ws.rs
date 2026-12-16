@@ -102,23 +102,27 @@ async fn get_hosting_wallet_history(
 }
 
 async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    request_payment_with(
+    request_payment_prepared_with(
         params,
         ctx,
+        || async {
+            crate::unyt_service::payment_requests::prepare()
+                .await
+                .map_err(|e| WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)))
+        },
         |amount, wallet, note| async move {
             crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
                 .await
                 .map_err(|e| WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)))
         },
-        |did, amount, hash| {
-            crate::db_backend::db_backend().create_payment_request(did, amount, hash)
-        },
+        |intent, hash| crate::db_backend::db_backend().attach_payment_proposal(intent, hash),
     )
     .await
 }
 
 // Keep the external calls replaceable in tests; validation and durable tracking are the
 // same path as the real handler, not a second implementation of the payment flow.
+#[cfg(test)]
 async fn request_payment_with<F, Fut, T>(
     params: Value,
     ctx: Arc<RequestContext>,
@@ -126,9 +130,33 @@ async fn request_payment_with<F, Fut, T>(
     track_request: T,
 ) -> Result<Value, WsRpcError>
 where
-    F: FnOnce(String, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<String, WsRpcError>>,
-    T: FnOnce(&str, &str, &str) -> crate::db::Ad4mDbResult<i64>,
+    F: FnOnce(String, String, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<String, WsRpcError>> + Send + 'static,
+    T: FnOnce(&str, &str) -> crate::db::Ad4mDbResult<()> + Send + 'static,
+{
+    request_payment_prepared_with(
+        params,
+        ctx,
+        || async { Ok(()) },
+        create_proposal,
+        track_request,
+    )
+    .await
+}
+
+async fn request_payment_prepared_with<P, Prep, F, Fut, T>(
+    params: Value,
+    ctx: Arc<RequestContext>,
+    prepare: P,
+    create_proposal: F,
+    track_request: T,
+) -> Result<Value, WsRpcError>
+where
+    P: FnOnce() -> Prep,
+    Prep: std::future::Future<Output = Result<(), WsRpcError>>,
+    F: FnOnce(String, String, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<String, WsRpcError>> + Send + 'static,
+    T: FnOnce(&str, &str) -> crate::db::Ad4mDbResult<()> + Send + 'static,
 {
     let body: RequestPaymentRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -163,19 +191,43 @@ where
     check_wallet_address(&wallet)?;
     // The note goes to the counterparty and the network: it names the DID (public on the
     // network anyway), never the user's email.
-    let note = format!("AD4M hosting top-up: {amount} HF for {did}");
-    let hash = create_proposal(amount.to_string(), wallet, note).await?;
-    // Current settlement resolves the account by DID, not by the email used in the
-    // original GraphQL implementation. Never report success for an untracked proposal.
-    track_request(did, amount, &hash).map_err(|e| {
-        WsRpcError::internal(format!(
-            "Payment proposal created but failed to persist: {e}"
-        ))
-    })?;
-    Ok(serde_json::to_value(HostingRequestPaymentResult {
-        success: true,
-        amount_hot: amount.to_string(),
-    })?)
+    // Definite pre-dispatch failures (offline, not joined, or syncing) create no intent.
+    prepare().await?;
+    let amount = amount.to_string();
+    let did = did.to_string();
+    // The durable intent predates dispatch. A retry reuses an outstanding request,
+    // including one whose proposal exists but whose hash has not yet been attached.
+    let (intent, fresh) = db
+        .reserve_payment_request(&did, &amount)
+        .map_err(|e| WsRpcError::internal(format!("Failed to reserve payment request: {e}")))?;
+    if !fresh {
+        if crate::unyt_service::payment_requests::is_intent(&intent) {
+            return Err(WsRpcError::internal("Your payment request is still being reconciled. Try again later; no additional proposal was created."));
+        }
+        return Ok(serde_json::to_value(HostingRequestPaymentResult {
+            success: true,
+            amount_hot: amount,
+        })?);
+    }
+    let note = crate::unyt_service::payment_requests::intent_note(&intent, &did, &amount);
+    // After authorized dispatch this task, not the cancellable RPC future, owns both
+    // creation and attachment. The intent remains recoverable even if attachment fails.
+    tokio::spawn(async move {
+        let result = async {
+            let hash = create_proposal(amount.clone(), wallet, note).await?;
+            track_request(&intent, &hash).map_err(|e| WsRpcError::internal(format!(
+                "Payment proposal created but failed to persist: {e}"
+            )))?;
+            Ok(serde_json::to_value(HostingRequestPaymentResult {
+                success: true,
+                amount_hot: amount,
+            })?)
+        }.await;
+        if result.is_err() {
+            log::error!("Hosting payment request did not finish; durable intent retained for reconciliation");
+        }
+        result
+    }).await.map_err(|_| WsRpcError::internal("Hosting payment service task failed"))?
 }
 
 /// A HoloFuel wallet address is the owner's agent public key in base64 form. Anything else
@@ -328,6 +380,7 @@ mod tests {
         }
         let db = crate::db_backend::db_backend();
         let paid = PaidHosting::on();
+        Ad4mDb::with_global_instance(|db| db.clear_hosting_test_requests());
         if db
             .get_username_by_did("did:key:hosting-payment-test")
             .unwrap()
@@ -355,12 +408,12 @@ mod tests {
         panic!("validation must precede the zome call")
     }
 
-    fn track_must_not_run(_: &str, _: &str, _: &str) -> crate::db::Ad4mDbResult<i64> {
+    fn track_must_not_run(_: &str, _: &str) -> crate::db::Ad4mDbResult<()> {
         panic!("the tracking write follows a created proposal")
     }
 
-    fn track_in_db(did: &str, amount: &str, hash: &str) -> crate::db::Ad4mDbResult<i64> {
-        crate::db_backend::db_backend().create_payment_request(did, amount, hash)
+    fn track_in_db(intent: &str, hash: &str) -> crate::db::Ad4mDbResult<()> {
+        crate::db_backend::db_backend().attach_payment_proposal(intent, hash)
     }
 
     #[tokio::test]
@@ -477,6 +530,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_preparation_failure_creates_no_intent_or_proposal() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let err = request_payment_prepared_with(
+            json!({"amountHOT":"6"}),
+            ctx,
+            || async { Err(WsRpcError::internal("host still syncing")) },
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message, "host still syncing");
+        assert!(!crate::db_backend::db_backend()
+            .get_pending_payment_requests()
+            .unwrap()
+            .iter()
+            .any(|r| r.agent_did == "did:key:hosting-payment-test"));
+    }
+
+    #[tokio::test]
     async fn payment_proposal_failure_is_not_reported_as_success() {
         let _serial = PAYMENT_TEST_LOCK.lock().await;
         let (ctx, _paid) = payment_context();
@@ -499,9 +573,9 @@ mod tests {
         let (ctx, _paid) = payment_context();
         let err = request_payment_with(
             json!({"amountHOT":"1"}),
-            ctx,
+            ctx.clone(),
             |_, _, _| async { Ok("persist-test-proposal".to_string()) },
-            |_, _, _| Err(deno_core::anyhow::anyhow!("disk is full")),
+            |_, _| Err(deno_core::anyhow::anyhow!("disk is full")),
         )
         .await
         .unwrap_err();
@@ -509,10 +583,156 @@ mod tests {
             err.message,
             "Payment proposal created but failed to persist: disk is full"
         );
+        let pending = crate::db_backend::db_backend()
+            .get_pending_payment_requests()
+            .unwrap();
+        assert!(pending
+            .iter()
+            .any(|r| r.agent_did == "did:key:hosting-payment-test"
+                && r.proposal_action_hash
+                    .as_deref()
+                    .is_some_and(crate::unyt_service::payment_requests::is_intent)));
+        let retry = request_payment_with(
+            json!({"amountHOT":"1"}),
+            ctx,
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
+        assert!(retry.message.contains("still being reconciled"));
     }
 
     // The call spends the user's HoloFuel, so the guard is the hosting domain's UPDATE —
     // the capability the resolver held before it — not agent.update, which it briefly had.
+    #[tokio::test]
+    async fn explicit_rpc_cancel_after_dispatch_preserves_tracking_but_before_dispatch_does_not_create(
+    ) {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        for cancel_after_dispatch in [false, true] {
+            let (ctx, _paid) = payment_context();
+            let dispatched = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let tracked = Arc::new(tokio::sync::Notify::new());
+            let creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut map = HandlerMap::new();
+            let (d, r, t, c) = (
+                dispatched.clone(),
+                release.clone(),
+                tracked.clone(),
+                creates.clone(),
+            );
+            map.method::<RequestPaymentRequest, HostingRequestPaymentResult>(
+                "hosting.requestPayment",
+                move |params, ctx| {
+                    let (d, r, t, c) = (d.clone(), r.clone(), t.clone(), c.clone());
+                    async move {
+                        request_payment_with(
+                            params,
+                            ctx,
+                            move |_, _, _| async move {
+                                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                d.notify_one();
+                                r.notified().await;
+                                Ok("cancel-safe-proposal".into())
+                            },
+                            move |intent, hash| {
+                                let result = track_in_db(intent, hash);
+                                t.notify_one();
+                                result
+                            },
+                        )
+                        .await
+                    }
+                },
+            )
+            .guard(Guard::Cap(RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()));
+            let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+            let conn = super::super::ws_rpc::Connection::new(Arc::new(map), ctx, tx);
+            conn.handle_text(
+                &json!({"id":"payment","type":"hosting.requestPayment","params":{"amountHOT":"4"}})
+                    .to_string(),
+            )
+            .await;
+            if cancel_after_dispatch {
+                tokio::time::timeout(std::time::Duration::from_secs(2), dispatched.notified())
+                    .await
+                    .expect("proposal dispatched");
+                let rows = crate::db_backend::db_backend()
+                    .get_pending_payment_requests()
+                    .unwrap();
+                assert!(rows
+                    .iter()
+                    .any(|r| r.agent_did == "did:key:hosting-payment-test"
+                        && r.proposal_action_hash
+                            .as_deref()
+                            .is_some_and(crate::unyt_service::payment_requests::is_intent)));
+            }
+            // No yield between handle_text and cancel in the before-dispatch case.
+            conn.handle_text(
+                &json!({"id":"cancel","type":"request.cancel","params":{"targetId":"payment"}})
+                    .to_string(),
+            )
+            .await;
+            let mut payment_reply = Value::Null;
+            for _ in 0..2 {
+                let reply: Value = serde_json::from_str(
+                    &tokio::time::timeout(std::time::Duration::from_secs(2), replies.recv())
+                        .await
+                        .expect("RPC reply")
+                        .unwrap(),
+                )
+                .unwrap();
+                if reply["id"] == "payment" {
+                    payment_reply = reply;
+                }
+            }
+            assert_eq!(payment_reply["error"]["code"], 499, "{payment_reply}");
+            if cancel_after_dispatch {
+                release.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(2), tracked.notified())
+                    .await
+                    .expect("tracking survived cancellation");
+                let row = crate::db_backend::db_backend()
+                    .get_payment_request_by_hash("cancel-safe-proposal")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.agent_did, "did:key:hosting-payment-test");
+                assert_eq!(row.amount_hot, "4");
+                assert_eq!(creates.load(std::sync::atomic::Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(creates.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert!(crate::db_backend::db_backend()
+                    .get_payment_request_by_hash("cancel-safe-proposal")
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_pending_proposal_without_dispatching_again() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        request_payment_with(
+            json!({"amountHOT":"5"}),
+            ctx.clone(),
+            |_, _, _| async { Ok("retry-proposal".into()) },
+            track_in_db,
+        )
+        .await
+        .unwrap();
+        let result = request_payment_with(
+            json!({"amountHOT":"5"}),
+            ctx,
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"success":true,"amountHOT":"5"}));
+    }
+
     #[tokio::test]
     async fn payment_requires_hosting_update_capability() {
         let mut map = HandlerMap::new();

@@ -136,6 +136,8 @@ macro_rules! ad4m_db_methods {
             fn get_host_rates(&self) -> Ad4mDbResult<Vec<(String, f64)>>;
             fn get_host_rate(&self, description: &str) -> Ad4mDbResult<Option<f64>>;
             fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
+            fn reserve_payment_request(&self, agent_did: &str, amount_hot: &str) -> Ad4mDbResult<(String, bool)>;
+            fn attach_payment_proposal(&self, intent: &str, action_hash: &str) -> Ad4mDbResult<()>;
             fn create_payment_request(
                 &self,
                 agent_did: &str,
