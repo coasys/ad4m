@@ -365,7 +365,6 @@ pub async fn global_units() -> Result<JsonValue, AnyError> {
 /// Sets up the network as its progenitor. Returns what was done:
 /// `{"globalDefinition": <hash or null when it already existed>, "units": <the units now>}`.
 pub async fn initialize_network() -> Result<JsonValue, AnyError> {
-    crate::unyt_service::ensure_installed().await?;
     call_zome("init", Some(encode_payload(&())?)).await?;
     let definition = if global_definition_exists().await {
         JsonValue::Null

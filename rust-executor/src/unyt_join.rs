@@ -251,7 +251,8 @@ pub const UNYT_DOMAIN: &str = "unyt.co";
 /// outside [`UNYT_DOMAIN`] is logged as a warning, not refused.
 fn check_network_url(key: &str, url: &str) -> Result<(), AnyError> {
     let parsed = url::Url::parse(url)
-        .map_err(|e| anyhow!("the provision's network_config.{key} {url} is not a URL: {e}"))?;
+        .map_err(|e| anyhow!("the provision's network_config.{key} is not a URL: {e}"))?;
+    let shown = crate::unyt_service::url_origin(url);
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1";
     match parsed.scheme() {
@@ -259,17 +260,23 @@ fn check_network_url(key: &str, url: &str) -> Result<(), AnyError> {
         "http" if loopback => {}
         other => {
             return Err(anyhow!(
-                "the provision's network_config.{key} {url} uses {other}; only https is accepted"
+                "the provision's network_config.{key} {shown} uses {other}; only https is accepted"
             ))
         }
     }
     let trimmed = host.trim_end_matches('.');
     if !(trimmed == UNYT_DOMAIN || trimmed.ends_with(&format!(".{UNYT_DOMAIN}"))) {
-        log::warn!(
-            "!!! UNYT NETWORK URL OUTSIDE {UNYT_DOMAIN}: network_config.{key} = {url}. It is used as the joining service sent it, but the membrane proof does not sign network URLs, so this cannot be told apart from a tampered provision. Check it. !!!"
-        );
+        log::warn!("{}", outside_domain_warning(key, &shown));
     }
     Ok(())
+}
+
+/// The loud warning for a network URL outside [`UNYT_DOMAIN`]. `shown` is the URL's origin
+/// only ([`crate::unyt_service::url_origin`]): user info, path and query may carry secrets.
+fn outside_domain_warning(key: &str, shown: &str) -> String {
+    format!(
+        "!!! UNYT NETWORK URL OUTSIDE {UNYT_DOMAIN}: network_config.{key} = {shown}. It is used as the joining service sent it, but the membrane proof does not sign network URLs, so this cannot be told apart from a tampered provision. Check it. !!!"
+    )
 }
 
 /// Authenticates a provision (the hosting index's `request-membrane-proof` answer, or a raw
@@ -765,6 +772,29 @@ pub async fn testnet_provision(
 
 #[cfg(test)]
 mod tests {
+    /// Neither the outside-unyt.co warning nor a refusal echoes user info, path, query or
+    /// fragment of the provision's URL.
+    #[test]
+    fn network_url_diagnostics_contain_no_url_secrets() {
+        let secret = "u-SECRET:pw-SECRET@evil.example/p-SECRET?token=q-SECRET#f-SECRET";
+        let ok = format!("https://{secret}");
+        assert!(check_network_url("auth_server_url", &ok).is_ok());
+        let warning =
+            outside_domain_warning("auth_server_url", &crate::unyt_service::url_origin(&ok));
+        assert!(!warning.contains("SECRET"), "{warning}");
+        assert!(warning.contains("https://evil.example"), "{warning}");
+        for bad in [
+            format!("ftp://{secret}"),
+            format!("http://{secret}"),
+            format!("::{secret}"),
+        ] {
+            let err = check_network_url("auth_server_url", &bad)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("SECRET"), "{bad}: {err}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

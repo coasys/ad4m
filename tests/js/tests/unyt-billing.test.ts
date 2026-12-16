@@ -196,8 +196,19 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         it("refuses a write of a user without credits once hosting is paid", async () => {
             expect(await host.runtime.setFreeHostingEnabled(false)).to.equal(false);
             const id = (await user.perspective.all())[0];
+            // The public callback fires on the real executor's refusal, once per refused call,
+            // and not after it is unsubscribed.
+            const seen: { status: number; message: string }[] = [];
+            const off = user.onInsufficientCredits((e) => seen.push({ status: e.status, message: e.message }));
             await expect(user.perspective.addLink(id.uuid, { source: "ad4m://a", target: "ad4m://c" }))
                 .to.be.rejectedWith(/Insufficient compute credits/);
+            expect(seen).to.have.length(1);
+            expect(seen[0].status).to.equal(403);
+            expect(seen[0].message).to.match(/Insufficient compute credits/);
+            off();
+            await expect(user.perspective.addLink(id.uuid, { source: "ad4m://a", target: "ad4m://d" }))
+                .to.be.rejectedWith(/Insufficient compute credits/);
+            expect(seen, "no callback after unsubscribe").to.have.length(1);
         });
 
         it("refuses payment requests that cannot be made", async () => {
@@ -272,30 +283,47 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         it("is not credited a second time", async () => {
             // A second settlement pass over the same payment must not credit again: a fresh,
             // different payment goes through the whole path and lands exactly once on top.
-            const before = await credits();
             const again = await user.agent.requestPayment("1");
             expect(again.success).to.equal(true);
-            let second: any;
-            await pollUntil(async () => {
-                second = ((await payer.runtime.unytIncomingProposals()) as any[]).find((p) => p.id !== proposal);
-                return !!second;
-            }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer sees the second proposal" });
-            await pollUntil(async () => {
-                try {
-                    await payer.runtime.unytCommit(second.id);
-                    return true;
-                } catch (e: any) {
-                    if (String(e?.message ?? e).includes("No Global Definition found")) return false;
-                    throw e;
+            // Free hosting stops every charge, so the balance moves only by settlements and
+            // the credit can be checked exactly. Settlement itself is not gated by it.
+            expect(await host.runtime.setFreeHostingEnabled(true)).to.equal(true);
+            const before = await credits();
+            try {
+                let second: any;
+                await pollUntil(async () => {
+                    second = ((await payer.runtime.unytIncomingProposals()) as any[]).find((p) => p.id !== proposal);
+                    return !!second;
+                }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer sees the second proposal" });
+                await pollUntil(async () => {
+                    try {
+                        await payer.runtime.unytCommit(second.id);
+                        return true;
+                    } catch (e: any) {
+                        if (String(e?.message ?? e).includes("No Global Definition found")) return false;
+                        throw e;
+                    }
+                }, { timeoutMs: 180_000, intervalMs: 1000, label: "the second commit goes through" });
+                await pollUntil(async () => (await credits()) > before, {
+                    timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the second payment credits",
+                });
+                expect(await credits()).to.equal(before + 1);
+                // Wait past a full settlement poll (30 s): a re-settle of either payment would
+                // credit again in it.
+                await new Promise((resolve) => setTimeout(resolve, 35_000));
+                expect(await credits(), "credited exactly once").to.equal(before + 1);
+                const ledgerFile = path.join(dir, "settlement-ledger.json");
+                expect(await host.runtime.exportDb(ledgerFile)).to.equal(true);
+                const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+                for (const hash of [proposal, second.id]) {
+                    const rows = ledger.unyt_settlements.filter((row: any) =>
+                        row.id === `${row.network_id}:${hash}`);
+                    expect(rows, `one settlement row for ${hash}`).to.have.length(1);
+                    expect(rows[0].status).to.equal("settled");
                 }
-            }, { timeoutMs: 180_000, intervalMs: 1000, label: "the second commit goes through" });
-            // Writes and compute are charged against the credits as they happen, some after
-            // `before` was read, so the balance rises by less than the payment. It never rises by
-            // more: a second credit of the same payment would take it past before + 1.
-            await pollUntil(async () => (await credits()) > before, {
-                timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the second payment credits",
-            });
-            expect(await credits()).to.be.at.most(before + 1);
+            } finally {
+                expect(await host.runtime.setFreeHostingEnabled(false)).to.equal(false);
+            }
         });
     });
 });
