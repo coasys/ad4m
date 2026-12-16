@@ -335,10 +335,18 @@ mod tests {
             rust_executor::config::NO_ADMIN_CREDENTIAL_ERROR
         );
         assert!(!dir.path().join(FILE_NAME).exists());
-        bootstrap(&mut config, true, false).unwrap();
-        assert!(config.admin_credential.is_some());
-        config.admin_credential = None;
-        bootstrap(&mut config, false, false).unwrap();
-        assert!(config.admin_credential.is_some());
+        #[cfg(unix)]
+        {
+            bootstrap(&mut config, true, false).unwrap();
+            assert!(config.admin_credential.is_some());
+            config.admin_credential = None;
+            bootstrap(&mut config, false, false).unwrap();
+            assert!(config.admin_credential.is_some());
+        }
+        #[cfg(not(unix))]
+        assert!(bootstrap(&mut config, true, false)
+            .unwrap_err()
+            .to_string()
+            .contains("Unix file permissions"));
     }
 }
