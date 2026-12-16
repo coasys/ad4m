@@ -62,7 +62,17 @@ jobs:
       staging_url: ${{ steps.plan.outputs.staging_url }}
       production_url: ${{ steps.plan.outputs.production_url }}
       health_path: ${{ steps.plan.outputs.health_path }}
+    permissions:
+      contents: read
+      packages: read # the digest of the version tag in ghcr.io
     steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Read the digest from the tag's release
         id: plan
         env:
@@ -71,7 +81,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           # A tag run's head_branch is the tag.
           RUN_TAG: ${{ github.event.workflow_run.head_branch }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
           INPUT_SERVICE: ${{ inputs.service }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_ENVIRONMENTS: ${{ inputs.environments }}
@@ -104,15 +113,16 @@ jobs:
           # The release holds `Digest: `sha256:...``, written by the Publish images run that
           # pushed the image (.github/actions/record-image-release).
           body=$(gh release view "$tag" --json body --jq .body)
-          # A run that follows a Publish images run takes the digest only from that run's own
-          # release notes (they name the run's URL), so a later publish or an edited body fails.
-          if [ "$EVENT" != workflow_dispatch ] && ! printf '%s\n' "$body" | grep -Fq "/actions/runs/$RUN_ID."; then
-            echo "::error::the release of $tag was not written by Publish images run $RUN_ID"
-            exit 1
-          fi
           digest=$(printf '%s\n' "$body" | grep '^Digest: ' | grep -Eo 'sha256:[0-9a-f]{64}' | head -1 || true)
           if [ -z "$digest" ]; then
             echo "::error::the release of $tag holds no image digest; did Publish images finish for it?"
+            exit 1
+          fi
+          # A release body can be edited: deploy its digest only when the registry's version tag
+          # names the same image.
+          pushed=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          if [ "$pushed" != "$digest" ]; then
+            echo "::error::the release of $tag names $digest, but $image:$version is ${pushed:-missing}"
             exit 1
           fi
           case "$environments" in

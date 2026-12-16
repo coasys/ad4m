@@ -43,7 +43,7 @@ if present) into that volume before the first deploy.
 tag identity-store-v1.2.3 / link-server-v1.2.3
   -> Publish images: tests, pushes ghcr.io/coasys/<service>:<version>, writes the digest into the release
   -> Deploy services (.github/workflows/deploy-services.yml)
-       plan        the digest from the tag's release; never a moving tag
+       plan        the digest from the tag's release, only when the registry's <version> tag names it
        staging     ssh <staging host> deploy <service> <image>@<digest>, then the public health URL
        production  waits for the `production` environment's reviewers, then the same on the production host
 ```
