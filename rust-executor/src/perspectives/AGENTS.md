@@ -271,18 +271,31 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`SparqlStore::new`), and only `PerspectiveInstance` holds it: the store's descriptors close
   when the last clone of the removed instance drops, i.e. once its background loops have seen
   `is_teardown`. A store holds 17 fixed descriptors (LOCK, LOG, MANIFEST, WAL, one directory
-  handle per column family) plus the SSTs its table cache keeps open. `SparqlStore::new` sets
-  `max_open_files` with `table_cache_files`: `clamp(sst_count * 3/2 + 10, 266, 4106)`, from the
-  `*.sst` files in the store directory at open. The number stays for that open. Oxigraph's
-  default is the process fd limit minus 48 *per store*. RocksDB splits the table cache over 64
+  handle per column family) plus the SSTs its table cache keeps open. `SparqlStore::new`
+  derives a cap with `table_cache_files`: `clamp(sst_count * 3/2 + 10, 266, 4106)`, from the
+  `*.sst` files in the store directory at open, then `table_cache_allowance` may lower it.
+  The extra above 266 comes from one process-wide pool: the soft `RLIMIT_NOFILE` read at
+  open, minus a reserve (the larger of half that limit and 8192, kept for Deno runtimes,
+  Holochain, sockets and sqlx), minus extras already granted to live stores. A store's
+  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open.
+  A limit of 8192 or below (including the old 1024 default) leaves an empty pool, so every
+  store stays at 266. A 65536 limit leaves a pool of 32768, about eight stores at the 4106
+  ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
+  an `Arc` dropped with the last clone, and that field is dropped before the `Store`, so a
+  re-open that retries on "lock hold by current process" releases its attempt before it
+  claims again and does not count the store twice. Oxigraph's default (the process fd limit
+  minus 48, per store) applies only when `max_open_files` is left unset; passing it
+  explicitly skips that logic. RocksDB splits the table cache over 64
   shards (oxigraph exposes `max_open_files` and `fd_reserve`, not the shard bits). 266 (the
   floor, `SPARQL_STORE_MAX_OPEN_FILES`) gives four SSTs per shard. 4106 (the ceiling,
   `SPARQL_STORE_TABLE_CACHE_CEILING`) gives 64 per shard. One per shard (74) made SSTs in the
-  same shard evict each other, and lookups ran up to 8× slower. The cap is not a reservation:
-  a store holds one descriptor per open SST, not one per cache slot. A typical store holds
-  about 70 SSTs and a small one 20-30. `SPARQL_STORE_FD_BUDGET` = 274 is a full cache at the
-  floor (256 SSTs plus the fixed files and one SST being written). N stores cost the sum of
-  the SST files they hold open, plus 17 fixed each, not N times the cap. The soft fd limit
+  same shard evict each other, and lookups ran up to 8× slower. The cap is still not a
+  reservation of a descriptor per slot: a store holds one descriptor per open SST, not one
+  per cache slot. The extras above the floor are a shared budget of cache slots. A typical
+  store holds about 70 SSTs and a small one 20-30. `SPARQL_STORE_FD_BUDGET` = 274 is a full
+  cache at the floor (256 SSTs plus the fixed files and one SST being written). N stores
+  cost the sum of the SST files they hold open, plus 17 fixed each, not N times the cap.
+  The soft fd limit
   must be raised at startup (`fd_limit`, #1462). `sparql_store_fd_tests.rs` (Linux,
   `/proc/self/fd`) pins the derived option through the OPTIONS file, measures a typical store
   against the floor budget, and checks the release on drop. Never open a second `SparqlStore`

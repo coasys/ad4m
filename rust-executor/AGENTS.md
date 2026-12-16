@@ -74,7 +74,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
 - **Open files.** Each perspective's RocksDB store holds about 17 fixed descriptors plus one
   per SST file its table cache keeps open (about 70 SSTs for a typical store). The cap is
-  `table_cache_files`, from 266 to 4106, chosen at open (see `perspectives/AGENTS.md`). A 256
+  `table_cache_files`, from 266 to 4106, chosen at open and then cut back by one
+  process-wide pool of extras above 266 (see `perspectives/AGENTS.md`). A 256
   soft `RLIMIT_NOFILE` ran out at about a dozen perspectives ("Too many open files"). The
   executor raises its soft limit at startup in `fd_limit::raise_fd_limit_at_startup` (#1462);
   do not add another.

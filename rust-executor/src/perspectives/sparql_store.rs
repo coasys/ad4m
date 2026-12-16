@@ -23,8 +23,8 @@ use oxigraph::store::{Store, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use type_index::TypeRules;
 
@@ -1584,6 +1584,7 @@ fn signed_link_of(
 /// (limit minus 48), so each of an executor's stores (one per perspective)
 /// may claim nearly the whole limit, and raising the limit at startup raises
 /// every store's share. This floor keeps a small store off that default.
+/// Extras above it share one process pool ([`table_cache_extra_pool`]).
 ///
 /// RocksDB gives `max_open_files - 10` to its table cache (open SSTs), split
 /// into 64 shards (`table_cache_numshardbits = 6`, which oxigraph does not
@@ -1594,16 +1595,18 @@ pub const SPARQL_STORE_MAX_OPEN_FILES: u32 = 266;
 
 /// Ceiling of [`table_cache_files`]: the tested `max_open_files`.
 ///
-/// 4106 gives 4096 table-cache entries, 64 per shard.
+/// 4106 gives 4096 table-cache entries, 64 per shard. A store reaches it only
+/// when [`table_cache_allowance`] can take the extra from the process pool.
 pub const SPARQL_STORE_TABLE_CACHE_CEILING: u32 = 4106;
 
-/// `max_open_files` for a store that already holds `sst_count` SST files.
+/// `max_open_files` derived from `sst_count`, before the process fd pool.
 ///
 /// `clamp(sst_count * 3/2 + 10, 266, 4106)`. [`SparqlStore::new`] counts the
-/// `*.sst` files in the store directory and passes this value. The cap limits
-/// how many SST files RocksDB may keep open. It does not reserve them: a store
-/// holds one descriptor per SST it keeps open, plus its fixed files. The
-/// number is chosen at open and stays for that open.
+/// `*.sst` files in the store directory and passes the result through
+/// [`table_cache_allowance`]. The cap limits how many SST files RocksDB may
+/// keep open. It does not reserve them: a store holds one descriptor per SST
+/// it keeps open, plus its fixed files. The number is chosen at open and
+/// stays for that open.
 pub fn table_cache_files(sst_count: u64) -> u32 {
     let scaled = sst_count
         .saturating_mul(3)
@@ -1614,6 +1617,126 @@ pub fn table_cache_files(sst_count: u64) -> u32 {
         SPARQL_STORE_MAX_OPEN_FILES,
         SPARQL_STORE_TABLE_CACHE_CEILING,
     )
+}
+
+/// Descriptors kept for Deno language runtimes, the Holochain conductor,
+/// sockets and sqlx. The reserve is the larger of half the soft limit and
+/// this floor, so a limit of 8192 or below leaves no extra table-cache slots
+/// and the 65536 startup target leaves a pool of 32768.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const TABLE_CACHE_NON_STORE_RESERVE: u64 = 8192;
+
+/// Extra `max_open_files` above [`SPARQL_STORE_MAX_OPEN_FILES`] that every
+/// live store shares. `None` (limit unreadable, non-unix, wasm32) is an empty pool.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn table_cache_extra_pool(soft_limit: Option<u64>) -> u64 {
+    let Some(limit) = soft_limit else {
+        return 0;
+    };
+    let reserve = (limit / 2).max(TABLE_CACHE_NON_STORE_RESERVE).min(limit);
+    limit - reserve
+}
+
+/// `(max_open_files, extra taken from the pool)`.
+///
+/// `derived` is [`table_cache_files`]. `extras_held` is the sum of extras
+/// already granted to live stores. The allowance is the floor plus
+/// `min(derived - floor, pool - extras_held)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn table_cache_allowance(derived: u32, soft_limit: Option<u64>, extras_held: u64) -> (u32, u64) {
+    let floor = u64::from(SPARQL_STORE_MAX_OPEN_FILES);
+    let want = u64::from(derived).saturating_sub(floor);
+    let extra = want.min(table_cache_extra_pool(soft_limit).saturating_sub(extras_held));
+    (
+        u32::try_from(floor + extra).unwrap_or(SPARQL_STORE_MAX_OPEN_FILES),
+        extra,
+    )
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg_attr(target_pointer_width = "64", expect(clippy::useless_conversion))]
+fn soft_nofile_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    // `rlim_t` is `u64` on 64-bit, so this conversion is a no-op there.
+    Some(u64::from(limit.rlim_cur))
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+fn soft_nofile_limit() -> Option<u64> {
+    None
+}
+
+/// Process-wide sum of table-cache extras granted to live stores.
+struct TableCachePool {
+    extras: AtomicU64,
+}
+
+impl TableCachePool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            extras: AtomicU64::new(0),
+        })
+    }
+
+    fn process() -> Arc<Self> {
+        static POOL: OnceLock<Arc<TableCachePool>> = OnceLock::new();
+        Arc::clone(POOL.get_or_init(Self::new))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn claim(self: &Arc<Self>, derived: u32, soft_limit: Option<u64>) -> TableCacheGrant {
+        let extra = loop {
+            let held = self.extras.load(Ordering::Acquire);
+            let (_, extra) = table_cache_allowance(derived, soft_limit, held);
+            if extra == 0
+                || self
+                    .extras
+                    .compare_exchange(held, held + extra, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                break extra;
+            }
+        };
+        TableCacheGrant {
+            extra,
+            pool: Arc::clone(self),
+        }
+    }
+}
+
+/// Extra table-cache slots one store holds. The last clone's drop returns them.
+struct TableCacheGrant {
+    extra: u64,
+    pool: Arc<TableCachePool>,
+}
+
+impl TableCacheGrant {
+    fn none() -> Self {
+        Self {
+            extra: 0,
+            pool: TableCachePool::process(),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn allowance(&self) -> u32 {
+        SPARQL_STORE_MAX_OPEN_FILES.saturating_add(u32::try_from(self.extra).unwrap_or(0))
+    }
+}
+
+impl Drop for TableCacheGrant {
+    fn drop(&mut self) {
+        if self.extra > 0 {
+            self.pool.extras.fetch_sub(self.extra, Ordering::Release);
+        }
+    }
 }
 
 /// SST files directly in `store_dir` (names ending in `.sst`). A missing
@@ -1643,11 +1766,13 @@ fn sst_file_count(store_dir: &std::path::Path) -> std::io::Result<u64> {
 /// MANIFEST, the WAL, and one directory handle per column family: 17 on a
 /// fresh store), with room for an SST a flush or compaction is writing.
 ///
-/// The cap is not a reservation. A store holds one descriptor per SST it
-/// keeps open, plus those fixed files. A typical store has about 70 SSTs.
-/// A store opened at [`SPARQL_STORE_TABLE_CACHE_CEILING`] can hold one
-/// descriptor per SST up to 4096, plus the fixed files. N stores cost the
-/// sum of what each holds, not N times the cap.
+/// The cap is not a reservation of a descriptor per slot. A store holds one
+/// descriptor per SST it keeps open, plus those fixed files. A typical store
+/// has about 70 SSTs. A store opened at [`SPARQL_STORE_TABLE_CACHE_CEILING`]
+/// can hold one descriptor per SST up to 4096, plus the fixed files. N stores
+/// cost the sum of what each holds, not N times the cap. Extras above the
+/// floor share one process pool ([`table_cache_extra_pool`]), so several
+/// stores at the ceiling cannot each take a private slice of the soft limit.
 ///
 /// The executor's soft `RLIMIT_NOFILE` must sit well above the 1024 default:
 /// `fd_limit::raise_fd_limit_at_startup` (#1462) raises it.
@@ -1688,6 +1813,10 @@ type CountedLinks = (u64, (u64, u64));
 /// reference-check conflicts when committing their write batches.
 #[derive(Clone)]
 pub struct SparqlStore {
+    /// Extra table-cache slots this store holds. Declared before `store` so
+    /// Drop returns them before RocksDB unlocks: a re-open retry then claims
+    /// against a pool that no longer counts the store it is replacing.
+    _table_cache: Arc<TableCacheGrant>,
     store: Arc<Store>,
     /// Serializes link mutations and clear across every clone of this store.
     writer: Arc<Mutex<()>>,
@@ -2561,7 +2690,7 @@ impl SparqlStore {
     /// If `data_path` is `Some`, opens a persistent RocksDB-backed store at that path.
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
-        let store = match data_path {
+        let (store, table_cache) = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
@@ -2593,25 +2722,25 @@ impl SparqlStore {
                         e
                     )
                 })?;
-                let max_open_files = table_cache_files(sst_count);
-                log::info!(
-                    "Opening persistent SPARQL store at {:?} ({} SST files, max_open_files {})",
-                    store_path,
-                    sst_count,
-                    max_open_files
-                );
+                let derived = table_cache_files(sst_count);
+                let soft = soft_nofile_limit();
+                let budget = TableCachePool::process();
                 // A just-finished task may still be dropping its last store clone.
+                // Claim inside the retry and drop the grant before sleeping, so
+                // this attempt is not still counted when that clone returns its extra.
                 let mut delay = 1;
-                loop {
+                let (store, grant) = loop {
+                    let grant = budget.claim(derived, soft);
                     match Store::open_with_options(
                         &store_path,
-                        StoreOptions::default().with_max_open_files(max_open_files),
+                        StoreOptions::default().with_max_open_files(grant.allowance()),
                     ) {
-                        Ok(store) => break store,
+                        Ok(store) => break (store, grant),
                         Err(e)
                             if delay <= 512
                                 && e.to_string().contains("lock hold by current process") =>
                         {
+                            drop(grant);
                             std::thread::sleep(std::time::Duration::from_millis(delay));
                             delay *= 2;
                         }
@@ -2623,7 +2752,30 @@ impl SparqlStore {
                             ))
                         }
                     }
+                };
+                let allowance = grant.allowance();
+                if allowance < derived {
+                    let pool = table_cache_extra_pool(soft);
+                    let held = grant
+                        .pool
+                        .extras
+                        .load(Ordering::Acquire)
+                        .saturating_sub(grant.extra);
+                    let limit = match soft {
+                        Some(n) => n.to_string(),
+                        None => "unreadable".to_string(),
+                    };
+                    log::info!(
+                        "SPARQL store table cache at {allowance} instead of {derived} ({sst_count} SST files, soft fd limit {limit}, pool {pool}, {held} already granted)"
+                    );
                 }
+                log::info!(
+                    "Opening persistent SPARQL store at {:?} ({} SST files, max_open_files {})",
+                    store_path,
+                    sst_count,
+                    allowance
+                );
+                (store, Arc::new(grant))
             }
             #[cfg(target_arch = "wasm32")]
             Some(path) => {
@@ -2632,10 +2784,11 @@ impl SparqlStore {
                     path
                 ))
             }
-            None => Store::new()?,
+            None => (Store::new()?, Arc::new(TableCacheGrant::none())),
         };
         let scope_index = Arc::new(ScopeIndex::open(&store)?);
         let this = SparqlStore {
+            _table_cache: table_cache,
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             scope_index,
@@ -10376,7 +10529,10 @@ mod tests {
 
 #[cfg(test)]
 mod table_cache_files_tests {
-    use super::{table_cache_files, SPARQL_STORE_MAX_OPEN_FILES, SPARQL_STORE_TABLE_CACHE_CEILING};
+    use super::{
+        table_cache_allowance, table_cache_extra_pool, table_cache_files, TableCachePool,
+        SPARQL_STORE_MAX_OPEN_FILES, SPARQL_STORE_TABLE_CACHE_CEILING,
+    };
 
     #[test]
     fn table_cache_files_clamps_one_and_a_half_times_the_sst_count() {
@@ -10396,6 +10552,49 @@ mod table_cache_files_tests {
         assert_eq!(table_cache_files(2731), 4106);
         assert_eq!(table_cache_files(3000), 4106);
         assert_eq!(table_cache_files(u64::MAX), 4106);
+    }
+
+    /// 1500 SSTs derive 2260. A 1024 soft limit reserves all of it (half is
+    /// 512, and 8192 is larger, so the pool is `1024 - 1024`).
+    #[test]
+    fn a_constrained_limit_leaves_every_store_at_the_floor() {
+        assert_eq!(table_cache_files(1500), 2260);
+        assert_eq!(table_cache_extra_pool(Some(1024)), 0);
+        assert_eq!(table_cache_extra_pool(Some(8192)), 0);
+        assert_eq!(table_cache_allowance(2260, Some(1024), 0), (266, 0));
+    }
+
+    #[test]
+    fn a_startup_limit_grants_one_store_its_derived_ceiling() {
+        assert_eq!(table_cache_extra_pool(Some(65_536)), 32_768);
+        assert_eq!(table_cache_allowance(4106, Some(65_536), 0), (4106, 3840));
+    }
+
+    /// Eight full ceilings use 30720 of the 32768 pool. The ninth takes the
+    /// leftover 2048 (allowance 2314). The tenth finds the pool empty. Dropping
+    /// one full grant returns 3840, so the next store gets 4106 again.
+    #[test]
+    fn ten_stores_share_one_pool_and_a_drop_returns_its_extra() {
+        let pool = TableCachePool::new();
+        let limit = Some(65_536);
+        let mut grants = Vec::new();
+        for _ in 0..10 {
+            grants.push(pool.claim(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        }
+        let allowances: Vec<u32> = grants.iter().map(|grant| grant.allowance()).collect();
+        assert_eq!(&allowances[..8], &[4106; 8]);
+        assert_eq!(allowances[8], 2314);
+        assert_eq!(allowances[9], 266);
+        drop(grants.remove(0));
+        let next = pool.claim(SPARQL_STORE_TABLE_CACHE_CEILING, limit);
+        assert_eq!(next.allowance(), 4106);
+    }
+
+    #[test]
+    fn an_unreadable_limit_stays_at_the_floor() {
+        assert_eq!(table_cache_allowance(4106, None, 0), (266, 0));
+        assert_eq!(table_cache_allowance(2260, None, 0), (266, 0));
+        assert_eq!(table_cache_extra_pool(None), 0);
     }
 }
 
