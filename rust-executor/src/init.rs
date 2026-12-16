@@ -344,12 +344,13 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
     // started meanwhile was already refused by `take`.
     // The seed is the folder's network stamp: it goes last, so a wipe cut short
     // leaves its state stamped, and the other network's build still refuses it.
+    // Kept by identity too, so a case-insensitive volume's other spelling of it is kept.
     let seed = canonical.join(SEED_FILE);
     for entry in fs::read_dir(&canonical)? {
         let entry = entry?;
         let path = entry.path();
         // The held lock is kept by identity, whatever spelling lists it.
-        if lock.holds_file(&path) || path == seed {
+        if lock.holds_file(&path) || same_entry(&path, &seed).unwrap_or(false) {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -358,10 +359,10 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
             fs::remove_file(&path)?;
         }
     }
-    match fs::remove_file(&seed) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    fs::remove_file(&seed).or_else(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    })?;
     Ok((lock, canonical))
 }
 
@@ -383,9 +384,14 @@ fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// Writes the seed whole or not at all (a temporary file, then one rename): the seed is the
 /// folder's network stamp, and a write cut short must not leave it unreadable.
 fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
-    let partial = app_data_path.join(format!("{SEED_FILE}.partial"));
-    fs::write(&partial, seed_file_data)?;
-    fs::rename(&partial, app_data_path.join(SEED_FILE))?;
+    // One temporary file per process: two `init`s at once do not rename each other's.
+    let partial = app_data_path.join(format!("{SEED_FILE}.{}.partial", std::process::id()));
+    if let Err(e) = fs::write(&partial, seed_file_data)
+        .and_then(|_| fs::rename(&partial, app_data_path.join(SEED_FILE)))
+    {
+        let _ = fs::remove_file(&partial);
+        return Err(e.into());
+    }
     info!("wrote seed file");
     Ok(())
 }
@@ -584,6 +590,23 @@ mod tests {
     fn init_writes_its_own_seed() {
         let dir = tempfile::tempdir().unwrap();
         init(Some(dir.path().to_string_lossy().into_owned()), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            MAINNET_JSON
+        );
+    }
+
+    /// The seed write replaces the stamp whole and leaves no temporary file.
+    #[test]
+    fn the_seed_write_replaces_the_seed_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SEED_FILE), "old").unwrap();
+        write_seed_config(dir.path(), MAINNET_JSON).unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(SEED_FILE)]);
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             MAINNET_JSON
