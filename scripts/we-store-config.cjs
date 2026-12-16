@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The identity store a phone build speaks to before it has joined one, for scripts/build-we.sh.
-// The executor of a release compiles in rust-executor/src/mainnet_seed.json, so the phone apps of
-// that release take its `identityStore` too, and the network of that seed (scripts/network-seed.cjs).
+// The executor of a release compiles in rust-executor/src/mainnet_seed.json, so the Android app of
+// that release takes its `identityStore` too, and the network of that seed (scripts/network-seed.cjs).
 // AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS (comma-separated), when set, override the
 // store of a staging build for local work; a production build refuses them, as the production
 // executor does, so no environment can point a release at another store. A phone app without a URL
