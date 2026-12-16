@@ -205,6 +205,7 @@ impl Fixture {
             evidence_hash,
             Some(&outputs),
             None,
+            false,
             None,
             &self.ctx,
         )
@@ -481,6 +482,7 @@ async fn write_flow_transition_proposal_lands_all_predicates_e2e() {
         &t.evidence_hash,
         t.outputs.as_deref(),
         None,
+        false,
         None,
         &f.ctx,
     )
@@ -844,4 +846,164 @@ async fn harness_propose_transition_tool_call_routes_rationale_to_graph_e2e() {
     let minted = f.run_pass(&proposals, None).await;
     assert_eq!(minted.len(), 1, "got {minted:?}");
     assert_eq!(f.rationale(&minted[0]).await.as_deref(), Some(reason));
+}
+
+/// `identified → scoped` where `scoped` has no `requires`, so no guard can
+/// find the move: only a conversation can propose it.
+async fn seed_unguarded_fixture(semantic_check: Option<&str>) -> Fixture {
+    let mut scoped = serde_json::json!({ "name": "scoped", "value": 0.5 });
+    if let Some(hint) = semantic_check {
+        scoped["semanticCheck"] = serde_json::Value::String(hint.to_string());
+    }
+    seed_flow(
+        serde_json::json!({
+            "name": "Delivery",
+            "namespace": "delivery://",
+            "states": [{ "name": "identified", "value": 0.0 }, scoped],
+            "transitions": [
+                { "action_name": "Scope", "from_state": "identified", "to_state": "scoped", "actions": [] }
+            ],
+        }),
+        "identified",
+    )
+    .await
+}
+
+const ABSTAINS: &str = "ad4m://flow/proposer_abstains";
+
+/// The pass's own transition call into a state with an empty `requires` mints
+/// a proposal, and that mint is not a vote: the pass alone settles nothing,
+/// and one person's vote does.
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_move_into_an_unguarded_state_waits_for_one_person_e2e() {
+    use crate::perspectives::flow_instance::accept::accept_flow_proposal;
+    use crate::perspectives::flow_instance::pass::run_flow_consensus_pass;
+
+    let mut f = seed_unguarded_fixture(None).await;
+    assert!(
+        f.run_pass(&[], None).await.is_empty(),
+        "without the model's call nothing finds an unguarded state"
+    );
+
+    let said = [proposal(
+        &f.instance_uri,
+        "scoped",
+        Some("The group agreed to scope it"),
+    )];
+    let minted = f.run_pass(&said, None).await;
+    assert_eq!(minted.len(), 1, "got {minted:?}");
+    assert_eq!(
+        f.rationale(&minted[0]).await.as_deref(),
+        Some("The group agreed to scope it")
+    );
+    let by_pred = f.links_by_predicate(&minted[0]).await;
+    assert_has_target(&by_pred, ABSTAINS, &literal("true"));
+    assert_has_target(&by_pred, "ad4m://flow/to_state", &literal("scoped"));
+    assert_has_target(
+        &by_pred,
+        "ad4m://flow/evidence_hashes",
+        &literal(&evidence_hash(&[], &[])),
+    );
+
+    // The pass's own mint is no vote: the default `{n: 1}` rule stays open.
+    let fired = run_flow_consensus_pass(&mut f.perspective, None, &f.ctx, None, None).await;
+    assert!(
+        fired.is_empty(),
+        "the pass must not settle its own move: {fired:?}"
+    );
+    assert_eq!(f.derived().await.state, "identified");
+
+    // Another pass does not mint a twin while the proposal is open.
+    assert!(f.run_pass(&said, None).await.is_empty());
+
+    // One person's vote settles it.
+    let fired = accept_flow_proposal(&mut f.perspective, &minted[0], &f.ctx)
+        .await
+        .expect("a person's accept lands");
+    assert_eq!(fired.len(), 1, "one vote settles at n = 1: {fired:?}");
+    let derived = f.derived().await;
+    assert_eq!(derived.state, "scoped");
+    assert_eq!(
+        derived.settled[0].voters,
+        vec![crate::agent::did_for_context(&f.ctx).expect("did")],
+        "the only vote is the person's accept"
+    );
+}
+
+/// The model's call is honoured only for a reachable state, and only once per
+/// instance and state.
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_move_to_an_unreachable_or_unknown_target_is_dropped_e2e() {
+    let mut f = seed_unguarded_fixture(None).await;
+    let said = [
+        proposal(&f.instance_uri, "nowhere", Some("no such state")),
+        proposal(
+            "ad4m://flow/instance/unknown",
+            "scoped",
+            Some("no such instance"),
+        ),
+    ];
+    assert!(f.run_pass(&said, None).await.is_empty());
+
+    let twice = [
+        proposal(&f.instance_uri, "scoped", Some("first")),
+        proposal(&f.instance_uri, "scoped", Some("second")),
+    ];
+    assert_eq!(f.run_pass(&twice, None).await.len(), 1);
+}
+
+/// A guarded state keeps today's behaviour: the model's call without a
+/// satisfied guard mints nothing, and with one the pass's mint is its vote
+/// (the proposal carries no abstention and settles on the sweep).
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_call_into_a_guarded_state_keeps_the_guard_e2e() {
+    use crate::perspectives::flow_instance::pass::run_flow_consensus_pass;
+
+    let mut f = seed_fixture(None).await;
+    let said = [proposal(&f.instance_uri, "scoped", Some("we scoped it"))];
+    assert!(
+        f.run_pass(&said, None).await.is_empty(),
+        "an unmet guard is not replaced by the model's call"
+    );
+
+    f.seed_task("ad4m://task/1", "Onboard Ana").await;
+    let minted = f.run_pass(&said, None).await;
+    assert_eq!(minted.len(), 1, "got {minted:?}");
+    let by_pred = f.links_by_predicate(&minted[0]).await;
+    assert!(
+        !by_pred.contains_key(ABSTAINS),
+        "a guarded mint is the pass's own vote"
+    );
+    let fired = run_flow_consensus_pass(&mut f.perspective, None, &f.ctx, None, None).await;
+    assert_eq!(fired.len(), 1, "n = 1 settles on the mint: {fired:?}");
+    assert_eq!(f.derived().await.state, "scoped");
+}
+
+/// The target state's `semanticCheck` confirms a conversation move too, on
+/// the model's reason: a NO mints nothing, a YES mints, and a move with no
+/// reason has nothing to check and is discarded without asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_check_gates_a_conversation_move_on_its_reason_e2e() {
+    let mut f = seed_unguarded_fixture(Some(SCOPE_HINT)).await;
+    let said = [proposal(
+        &f.instance_uri,
+        "scoped",
+        Some("Ana said it is scoped"),
+    )];
+
+    let no = CannedLlm::new(Ok("NO"));
+    assert!(f.run_pass(&said, Some(&no)).await.is_empty());
+    assert_eq!(no.calls(), 1);
+
+    let silent = CannedLlm::new(Ok("YES"));
+    let no_reason = [proposal(&f.instance_uri, "scoped", None)];
+    assert!(f.run_pass(&no_reason, Some(&silent)).await.is_empty());
+    assert_eq!(silent.calls(), 0, "no reason, nothing to check");
+
+    let yes = CannedLlm::new(Ok("YES"));
+    let minted = f.run_pass(&said, Some(&yes)).await;
+    assert_eq!(minted.len(), 1, "got {minted:?}");
+    let prompt = yes.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains(SCOPE_HINT), "{prompt}");
+    assert!(prompt.contains("Ana said it is scoped"), "{prompt}");
 }

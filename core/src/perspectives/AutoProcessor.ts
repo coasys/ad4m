@@ -233,11 +233,17 @@ export interface AddAutoProcessorConfig {
 export interface InterpretationOverlayInfo {
   /** The base instance the overlay sits on. */
   base: string;
-  /** Whether the LLM authored the whole instance (`"create"`) or proposed
-   *  changes to an existing one (`"update"`). */
-  kind: "create" | "update";
+  /** Whether the LLM authored the whole instance (`"create"`), proposed
+   *  changes to an existing one (`"update"`) or proposed deleting it
+   *  (`"remove"`). Accepting a `"remove"` deletes the record and its links;
+   *  rejecting it keeps the record. */
+  kind: "create" | "update" | "remove";
   /** The `InterpretationRun` that last wrote it, if present. */
   run: string | null;
+  /** The class of the record, set on a `"remove"` overlay. */
+  class: string | null;
+  /** Why the model proposes the removal, set on a `"remove"` overlay. */
+  reason: string | null;
   /** `[realPredicate, stagedValue]` pairs — the model's proposed values. */
   inferred: [string, any][];
 }

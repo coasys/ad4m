@@ -513,13 +513,15 @@ export class PerspectiveClient {
         const overlays = await this.#apiClient.call(
             'perspective.interpretationOverlays', { uuid, scope },
         )
-        return overlays.map(({ base, kind, run, inferred }) => ({
-            base, run, inferred, kind: kind === 'create' ? 'create' : 'update',
+        return overlays.map(({ base, kind, run, inferred, class: className, reason }) => ({
+            base, run, inferred, class: className, reason,
+            kind: kind === 'create' || kind === 'remove' ? kind : 'update',
         }))
     }
 
     /** Accept an overlay's suggestion(s): the LLM value becomes the real value and
-     *  the overlay is deleted. Omit `property` to accept the whole base. */
+     *  the overlay is deleted. Omit `property` to accept the whole base. Accepting a
+     *  `remove` overlay deletes the record and its links. */
     async acceptInterpretation(uuid: string, base: string, property?: string): Promise<boolean> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.acceptInterpretation', { uuid, base, property },
@@ -527,7 +529,8 @@ export class PerspectiveClient {
     }
 
     /** Reject an overlay's suggestion(s). Omit `property` to reject the whole base
-     *  (a rejected `create` deletes the suggested instance). */
+     *  (a rejected `create` deletes the suggested instance; a rejected `remove`
+     *  keeps the record). */
     async rejectInterpretation(uuid: string, base: string, property?: string): Promise<boolean> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.rejectInterpretation', { uuid, base, property },

@@ -3,7 +3,9 @@
 //! The whole mechanism is **one extra subject class instantiated over the same
 //! base URI** as the instance the LLM writes — an `InterpretationOverlay` — plus
 //! one `InterpretationRun` per pass. The overlay carries, in one instance:
-//!   * `kind` (`create` | `update`) — how the engine minted the node,
+//!   * `kind` (`create` | `update` | `remove`) — how the engine minted the node,
+//!     or `remove` when the overlay only suggests deleting an existing record
+//!     (then `class` and `reason` are set and there are no `inferred/<p>`),
 //!   * `run` → the [`InterpretationRun`] that wrote it (model / prompt_version /
 //!     ran_at — the *who* is already the link author's DID, so no `agent` field),
 //!   * `inferred/<realPredicate>` → the LLM's value for each affected property.
@@ -102,15 +104,21 @@ pub(super) const OVERLAY_KIND_PRED: &str = "ad4m://interp/kind";
 /// Parallel-predicate prefix for the LLM's per-property value snapshot: the full
 /// predicate is `ad4m://interp/inferred/<realPredicate>`.
 pub(super) const INFERRED_PREFIX: &str = "ad4m://interp/inferred/";
+/// The class of the record the overlay sits on (a literal-encoded string).
+pub(super) const OVERLAY_CLASS_PRED: &str = "ad4m://interp/class";
+/// A `remove` overlay's reason (a literal-encoded string).
+pub(super) const OVERLAY_REASON_PRED: &str = "ad4m://interp/reason";
 
 // ---- overlay write plan ----------------------------------------------------
 
-/// Whether the engine minted the node (`create`) or patched an existing one
-/// (`update`) — recorded on the overlay's `kind`.
+/// Whether the engine minted the node (`create`), patched an existing one
+/// (`update`) or proposes deleting an existing one (`remove`) — recorded on the
+/// overlay's `kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OverlayKind {
     Create,
     Update,
+    Remove,
 }
 
 impl OverlayKind {
@@ -118,6 +126,7 @@ impl OverlayKind {
         match self {
             OverlayKind::Create => "create",
             OverlayKind::Update => "update",
+            OverlayKind::Remove => "remove",
         }
     }
 }
@@ -127,6 +136,10 @@ impl OverlayKind {
 pub(super) struct OverlayWrite {
     pub base: String,
     pub kind: OverlayKind,
+    /// The class of the record the overlay sits on.
+    pub class: String,
+    /// Why the record should be removed (`kind` `remove` only).
+    pub reason: Option<String>,
     pub inferred: BTreeMap<String, serde_json::Value>,
 }
 
@@ -243,6 +256,8 @@ pub(crate) async fn apply_with_overlay(
                 overlays.push(OverlayWrite {
                     base: base.clone(),
                     kind: OverlayKind::Create,
+                    class: class.clone(),
+                    reason: None,
                     inferred,
                 });
                 real_ops.push(InterpretationOp::Create {
@@ -266,6 +281,8 @@ pub(crate) async fn apply_with_overlay(
                 overlays.push(OverlayWrite {
                     base: base.clone(),
                     kind: OverlayKind::Update,
+                    class: class.clone(),
+                    reason: None,
                     inferred,
                 });
                 if !kept.is_empty() {
@@ -275,6 +292,29 @@ pub(crate) async fn apply_with_overlay(
                         values: kept,
                     });
                 }
+            }
+            // A removal changes nothing real: it stages an overlay of kind
+            // `remove`, which a person accepts (the record is deleted) or
+            // rejects. A base that already carries an overlay has a suggestion
+            // under review; the pass leaves it alone rather than replace it.
+            InterpretationOp::Remove {
+                base,
+                class,
+                reason,
+            } => {
+                if write::overlay_exists(perspective, &base).await? {
+                    log::debug!(
+                        "interpretation: not suggesting removal of {base}: it has an overlay under review"
+                    );
+                    continue;
+                }
+                overlays.push(OverlayWrite {
+                    base,
+                    kind: OverlayKind::Remove,
+                    class,
+                    reason,
+                    inferred: BTreeMap::new(),
+                });
             }
             // Relations grow the graph additively; provenance for links is out of
             // scope for chunks 1+2 (scalar snapshot only). Pass through unchanged.
@@ -386,7 +426,9 @@ fn touched_bases(ops: &[InterpretationOp]) -> Vec<String> {
     let mut out = Vec::new();
     for op in ops {
         let base = match op {
-            InterpretationOp::Create { base, .. } | InterpretationOp::Update { base, .. } => base,
+            InterpretationOp::Create { base, .. }
+            | InterpretationOp::Update { base, .. }
+            | InterpretationOp::Remove { base, .. } => base,
             InterpretationOp::AddLinks { source, .. } => source,
         };
         if seen.insert(base.clone()) {
@@ -408,6 +450,7 @@ fn touched_bases(ops: &[InterpretationOp]) -> Vec<String> {
 pub(crate) async fn seed_overlay(
     perspective: &mut PerspectiveInstance,
     base: &str,
+    class: &str,
     inferred: BTreeMap<String, serde_json::Value>,
     context: &AgentContext,
 ) -> anyhow::Result<()> {
@@ -424,6 +467,8 @@ pub(crate) async fn seed_overlay(
     let ow = OverlayWrite {
         base: base.to_string(),
         kind: OverlayKind::Create,
+        class: class.to_string(),
+        reason: None,
         inferred,
     };
     write_overlay(perspective, &ow, &run_uri, None, context).await
@@ -825,6 +870,134 @@ mod tests {
             decoded_targets(&p, base, "ad4m://interp/kind").await,
             vec![json!("update")],
             "a suggestion-only overlay on an existing node records kind=update"
+        );
+    }
+
+    fn remove_op(base: &str, reason: Option<&str>) -> InterpretationOp {
+        InterpretationOp::Remove {
+            base: base.to_string(),
+            class: "Intention".to_string(),
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    async fn seed_intention(
+        p: &mut PerspectiveInstance,
+        ctx: &AgentContext,
+        base: &str,
+        title: &str,
+    ) {
+        p.create_subject_raw(
+            SubjectClassOption {
+                class_name: Some("Intention".to_string()),
+                query: None,
+            },
+            base.to_string(),
+            Some(json!({ "title": title })),
+            None,
+            ctx,
+        )
+        .await
+        .expect("seed create");
+    }
+
+    #[tokio::test]
+    async fn remove_is_staged_as_an_overlay_and_deletes_nothing() {
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Intention", INTENTION_SDNA)]).await;
+        let base = "soa://ext/intention/remove-1";
+        seed_intention(&mut p, &ctx, base, "Duplicate of another intention").await;
+
+        run_ops(
+            &mut p,
+            &shapes,
+            vec![remove_op(base, Some("It repeats intention 4"))],
+            "run-1",
+            &ctx,
+        )
+        .await;
+
+        assert_eq!(
+            real_title(&p, base).await.as_deref(),
+            Some("Duplicate of another intention"),
+            "a staged removal leaves the record in place"
+        );
+        assert_eq!(
+            decoded_targets(&p, base, "ad4m://interp/kind").await,
+            vec![json!("remove")]
+        );
+        assert_eq!(
+            decoded_targets(&p, base, "ad4m://interp/class").await,
+            vec![json!("Intention")]
+        );
+        assert_eq!(
+            decoded_targets(&p, base, "ad4m://interp/reason").await,
+            vec![json!("It repeats intention 4")]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_leaves_a_base_under_review_alone() {
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Intention", INTENTION_SDNA)]).await;
+        let base = "soa://ext/intention/remove-2";
+        seed_intention(&mut p, &ctx, base, "Human title").await;
+        run_ops(
+            &mut p,
+            &shapes,
+            vec![update_op(base, &[("title", json!("LLM title"))])],
+            "run-1",
+            &ctx,
+        )
+        .await;
+
+        run_ops(&mut p, &shapes, vec![remove_op(base, None)], "run-2", &ctx).await;
+
+        assert_eq!(
+            decoded_targets(&p, base, "ad4m://interp/kind").await,
+            vec![json!("update")],
+            "the overlay under review keeps its kind; a removal does not replace it"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepting_a_remove_deletes_the_record_and_rejecting_keeps_it() {
+        use super::{accept_interpretation, reject_interpretation};
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Intention", INTENTION_SDNA)]).await;
+        let kept = "soa://ext/intention/kept";
+        let gone = "soa://ext/intention/gone";
+        seed_intention(&mut p, &ctx, kept, "Keep me").await;
+        seed_intention(&mut p, &ctx, gone, "Delete me").await;
+        run_ops(
+            &mut p,
+            &shapes,
+            vec![remove_op(kept, None), remove_op(gone, Some("obsolete"))],
+            "run-1",
+            &ctx,
+        )
+        .await;
+
+        reject_interpretation(&mut p, kept, None, &ctx)
+            .await
+            .expect("reject");
+        assert!(
+            !overlay_exists(&p, kept).await.unwrap(),
+            "suggestion cleared"
+        );
+        assert_eq!(real_title(&p, kept).await.as_deref(), Some("Keep me"));
+
+        accept_interpretation(&mut p, gone, None, &ctx)
+            .await
+            .expect("accept");
+        assert_eq!(real_title(&p, gone).await, None, "the record is deleted");
+        let left = p
+            .get_links(&LinkQuery {
+                source: Some(gone.to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            left.is_empty(),
+            "no link of the record or its overlay remains: {left:?}"
         );
     }
 

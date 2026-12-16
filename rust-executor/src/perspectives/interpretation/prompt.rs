@@ -486,8 +486,18 @@ Each flow proposal is `{\"instance\": <URI copied from active_flows[i].instance>
 Propose a transition only when the transcript matches the target state's
 `hint` AND the evidence for its `requires` guard is already in the graph or
 in the `instances` you return now. The engine re-verifies the guard and drops
-proposals without evidence, so guessing does not help. At most one proposal
-per FlowInstance; omit `flow_proposals` when no flow should advance.
+proposals without evidence, so guessing does not help. When the target
+state's `requires` is empty, your proposal is itself the guard: the engine
+checks it against the transcript, and a person must still confirm the move.
+At most one proposal per FlowInstance; omit `flow_proposals` when no flow
+should advance.
+
+To suggest deleting a record that the transcript shows is obsolete, cancelled
+or wrong, emit the object form with a `removals` array:
+  `{\"instances\": [ ... ], \"removals\": [ {\"class\": <class name>, \"id\": <id of an entry in that class's `existing`>, \"reason\": <short why>} ]}`
+Only name an `id` you were shown in `existing`; an id you invented is
+dropped. A removal is a suggestion: a person reviews it before anything is
+deleted. Omit `removals` unless the transcript clearly asks for it.
 
 How to decide what to extract:
   - Consider EACH class independently against the WHOLE transcript, using its
@@ -1338,6 +1348,14 @@ mod tests {
         assert!(p.contains("copied from active_flows[i].instance"));
         assert!(p.contains("one of that instance's nextStates[j].name"));
         assert!(p.contains("At most one proposal"));
+    }
+
+    #[test]
+    fn system_prompt_documents_removals_and_the_unguarded_flow_move() {
+        let p = INTERPRETATION_SYSTEM_PROMPT;
+        assert!(p.contains("`removals`"), "the removals array is documented");
+        assert!(p.contains("Only name an `id` you were shown in `existing`"));
+        assert!(p.contains("a person must still confirm"));
     }
 
     /// The renderer itself must declare cardinality, mapped from the shape's

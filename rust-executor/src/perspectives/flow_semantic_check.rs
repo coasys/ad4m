@@ -20,11 +20,13 @@ pub trait SemanticCheckLlm: Send + Sync {
 
 /// Prompt for one transition. `hint` is the target state's `semanticCheck`;
 /// `flow_hint` the flow-level `interpretationHint`, when the definition has
-/// one.
+/// one. `proposed_because` is the model's own reason for a move into a state
+/// without a guard, which has no graph evidence to show.
 pub fn build_semantic_check_prompt(
     transition: &SatisfiedTransition,
     hint: &str,
     flow_hint: Option<&str>,
+    proposed_because: Option<&str>,
 ) -> String {
     let mut p = String::from(
         "You are checking whether a specific state transition in a group's shared workflow really applies.\n\n",
@@ -43,6 +45,12 @@ pub fn build_semantic_check_prompt(
     ));
     if transition.evidence.is_empty() {
         p.push_str("(none)\n");
+    }
+    if let Some(reason) = proposed_because {
+        p.push_str(&format!(
+            "\n## Why the move was proposed\n{}\n",
+            truncate_chars(reason, MAX_EVIDENCE_CHARS)
+        ));
     }
     for item in transition.evidence.iter().take(MAX_EVIDENCE_ITEMS) {
         p.push_str(&format!("### {} ({})\n", item.id, item.class_name));
@@ -159,6 +167,7 @@ mod tests {
             &transition(),
             "The scope was agreed on.",
             Some("A unit of work moving to done."),
+            None,
         );
         for needle in [
             "## Flow: Delivery",
@@ -176,7 +185,7 @@ mod tests {
         }
         let mut t = transition();
         t.evidence.clear();
-        assert!(build_semantic_check_prompt(&t, "x", None).contains("(none)"));
+        assert!(build_semantic_check_prompt(&t, "x", None, None).contains("(none)"));
     }
 
     #[test]
@@ -184,7 +193,7 @@ mod tests {
         let mut t = transition();
         t.evidence[0].content =
             format!(r#"{{"id":"ad4m://task/1","body":"{}"}}"#, "x".repeat(5000));
-        let p = build_semantic_check_prompt(&t, "hint", None);
+        let p = build_semantic_check_prompt(&t, "hint", None, None);
         assert!(p.contains("…[truncated]"));
         // The second, small item survives untouched after a truncated first.
         assert!(p.contains("Write tests"));

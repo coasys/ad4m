@@ -79,8 +79,9 @@ pub fn propose_transition_tool_schema(group: &[&FlowContext]) -> ToolSchema {
     description.push_str(
         " Only propose when the transcript provides evidence for the state's `requires` \
          clause; the deterministic post-processor will discard hints that don't match a \
-         satisfied transition. Provide a short natural-language `reason` if useful — it lands \
-         as the proposal's on-graph rationale.",
+         satisfied transition. A state with an empty `requires` has no guard to check: your \
+         proposal is the guard, and a person must still confirm the move. Provide a short \
+         natural-language `reason` if useful — it lands as the proposal's on-graph rationale.",
     );
     if let Some(hint) = first.flow_interpretation_hint.as_deref() {
         if !hint.trim().is_empty() {
@@ -289,8 +290,8 @@ impl<P: ToolProvider + ?Sized> FlowTransitionProposeProvider<P> {
 
         Ok(format!(
             "proposed transition: {ack_uri} → `{ack_to_state}` (buffered; the deterministic \
-             post-processor validates against the state's `requires` clause before writing \
-             a proposal)"
+             post-processor validates against the state's `requires` clause (an empty one \
+             takes this proposal as the guard) before writing a proposal)"
         ))
     }
 }

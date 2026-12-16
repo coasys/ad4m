@@ -203,6 +203,7 @@ where
         let mut out = self.inner.tools().await;
         for c in &self.classes {
             out.push(propose_create_schema(c));
+            out.push(propose_remove_schema(c));
             // Only advertise `_propose_link_child` for classes that DECLARE at
             // least one relation. Without this gate the tool degenerates into
             // a wildcard link-writer (any predicate, any parent/child) — and
@@ -228,6 +229,11 @@ where
         // create` if we ever added it).
         if let Some(class_name) = strip_class_suffix(name, "_propose_link_child") {
             return self.handle_propose_link_child(&class_name, args);
+        }
+        if let Some(class_name) = strip_class_suffix(name, "_propose_remove") {
+            if self.find_class(&class_name).is_some() {
+                return self.handle_propose_remove(&class_name, args);
+            }
         }
         if let Some(class_name) = strip_class_suffix(name, "_create") {
             // `<class>_create` was previously named `<class>_propose_create`.
@@ -313,6 +319,40 @@ impl<P: ToolProvider + ?Sized> ProposeWritesProvider<P> {
         self.classes
             .iter()
             .find(|c| c.class_name.to_lowercase() == lower_class)
+    }
+
+    /// `<class>_propose_remove`: stage a removal suggestion for an existing
+    /// record. The id is checked against the records the pass read when the
+    /// buffer drains (`retain_known_removals`); a person accepts the
+    /// suggestion before anything is deleted.
+    fn handle_propose_remove(&self, lower_class: &str, args: Value) -> Result<String> {
+        let class = self
+            .find_class(lower_class)
+            .ok_or_else(|| anyhow!("no registered class `{lower_class}` for propose_remove"))?;
+        let id = args
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "{lower_class}_propose_remove: missing `id` — the URI of the existing \
+                     `{}` record to remove, as the `existing` list or a query shows it.",
+                    class.class_name
+                )
+            })?
+            .to_string();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|r| !r.trim().is_empty());
+        self.buffer.push(InterpretationOp::Remove {
+            base: id.clone(),
+            class: class.class_name.clone(),
+            reason,
+        });
+        Ok(format!("removal suggested: {id}"))
     }
 
     fn handle_propose_create(&self, lower_class: &str, args: Value) -> Result<String> {
@@ -737,6 +777,29 @@ fn propose_create_schema(c: &ClassProposeShape) -> ToolSchema {
     }
 }
 
+/// Schema of `<class>_propose_remove`.
+fn propose_remove_schema(c: &ClassProposeShape) -> ToolSchema {
+    ToolSchema {
+        side_effect: crate::ai_service::harness::provider::SideEffect::Write,
+        name: format!("{}_propose_remove", c.class_name.to_lowercase()),
+        description: format!(
+            "Suggest removing an existing {class} record that the conversation shows is \
+             obsolete, cancelled or wrong. Nothing is deleted: a person reviews the \
+             suggestion and accepts or rejects it. `id` must be the URI of a {class} \
+             that already exists (from the `existing` list or a query), never an invented one.",
+            class = c.class_name
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": format!("URI of the existing {} to remove", c.class_name) },
+                "reason": { "type": "string", "description": "Why it should go, for the reviewer" }
+            },
+            "required": ["id"],
+        }),
+    }
+}
+
 fn propose_link_child_schema(c: &ClassProposeShape) -> ToolSchema {
     // Predicate schema: if the class declares relations, restrict `predicate`
     // to the exact URIs SHACL knows about (grammar-constrained decoding then
@@ -961,7 +1024,7 @@ mod tests {
         // parent/child directions swapped, poisoning downstream link queries.
         let (p, _) = provider(vec![task_shape()]);
         let names: Vec<String> = p.tools().await.into_iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["task_create"]);
+        assert_eq!(names, vec!["task_create", "task_propose_remove"]);
     }
 
     #[tokio::test]
@@ -970,8 +1033,40 @@ mod tests {
         let names: Vec<String> = p.tools().await.into_iter().map(|t| t.name).collect();
         assert_eq!(
             names,
-            vec!["intention_create", "intention_propose_link_child"]
+            vec![
+                "intention_create",
+                "intention_propose_remove",
+                "intention_propose_link_child"
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn propose_remove_buffers_a_remove_op_and_requires_an_id() {
+        let (p, buf) = provider(vec![task_shape()]);
+        let out = p
+            .call(
+                "task_propose_remove",
+                json!({"id": " ns://test/task/9 ", "reason": "cancelled"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "removal suggested: ns://test/task/9");
+        assert_eq!(
+            buf.drain(),
+            vec![InterpretationOp::Remove {
+                base: "ns://test/task/9".into(),
+                class: "Task".into(),
+                reason: Some("cancelled".into()),
+            }]
+        );
+
+        let err = p
+            .call("task_propose_remove", json!({"reason": "no id"}))
+            .await
+            .expect_err("an id is required");
+        assert!(err.to_string().contains("missing `id`"), "{err}");
+        assert_eq!(buf.len(), 0, "a refused call buffers nothing");
     }
 
     #[tokio::test]

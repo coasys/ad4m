@@ -10,16 +10,26 @@ export type OverlayView = {
  */
 base: string, 
 /**
- * `"create"` | `"update"` — whether the LLM authored the whole instance or
- * only proposed changes to an existing one.
+ * `"create"` | `"update"` | `"remove"` — whether the LLM authored the
+ * whole instance, proposed changes to an existing one, or proposes
+ * deleting it.
  */
 kind: string, 
+/**
+ * The class of the record at `base`, when the overlay recorded it
+ * (a `remove` always does).
+ */
+class: string | null, 
+/**
+ * Why the model proposed removing the record (`kind` `remove`).
+ */
+reason: string | null, 
 /**
  * The `InterpretationRun` that last wrote it, if present.
  */
 run: string | null, 
 /**
  * `(real predicate, staged value)` pairs — the model's proposed values a
- * human has not yet accepted.
+ * human has not yet accepted. Empty for a `remove`.
  */
 inferred: Array<[string, JsonValue]>, };

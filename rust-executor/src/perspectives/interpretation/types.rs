@@ -31,6 +31,21 @@ pub struct ProposedInstance {
     pub props: HashMap<String, serde_json::Value>,
 }
 
+/// A record the LLM proposes removing, in the `removals` field of its JSON
+/// output (strategy path) or through a `{Class}_propose_remove` tool call
+/// (harness path). `id` must be one the model was shown in that class's
+/// `existing` list: the planner drops a removal whose `id` is not a record of
+/// `class` in the graph. A removal only stages a suggestion; a person accepts
+/// it before anything is deleted.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ProposedRemoval {
+    pub class: String,
+    pub id: String,
+    /// Why the record should go, shown to the person who reviews it.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// A flow transition the LLM proposes, either in the `flow_proposals` field
 /// of its JSON output (strategy path) or through a `{Flow}_propose_transition`
 /// tool call (harness path). The engine honours it only when the target
@@ -49,13 +64,15 @@ pub struct LlmFlowProposal {
 }
 
 /// Everything one interpretation call returns: the extracted instances plus
-/// any flow proposals. A bare JSON array, the output shape without flows,
-/// still parses as instances only.
+/// any flow proposals and removals. A bare JSON array, the output shape
+/// without flows, still parses as instances only.
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 pub struct InterpretationOutput {
     pub instances: Vec<ProposedInstance>,
     #[serde(default)]
     pub flow_proposals: Vec<LlmFlowProposal>,
+    #[serde(default)]
+    pub removals: Vec<ProposedRemoval>,
 }
 
 /// The existing instances in scope for an interpretation pass, keyed by base
@@ -168,4 +185,13 @@ pub enum InterpretationOp {
     /// (unlike scalar `Update`, which replaces-per-predicate). Removing a
     /// relation is out of scope (Phase 3 semantic diff).
     AddLinks { source: String, links: Vec<Link> },
+    /// Propose deleting the existing instance of `class` at `base`. Staged only:
+    /// it writes an overlay of kind `remove` and no real change; accepting that
+    /// overlay deletes the record (`instances::remove`), rejecting it leaves the
+    /// record as it is.
+    Remove {
+        base: String,
+        class: String,
+        reason: Option<String>,
+    },
 }

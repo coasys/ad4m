@@ -1250,7 +1250,9 @@ pub(crate) async fn recompute_evidence_hash<Q: RequiresQueryable + ?Sized>(
 ///
 /// `llm_proposals` are the LLM's own transition proposals: one that names a
 /// satisfied transition contributes its `reason` as the proposal's
-/// `rationale`, the rest are ignored. `semantic_check`, when given, runs
+/// `rationale`. One that names a state without a `requires` guard is itself
+/// the guard ([`conversation_moves`]), and mints a proposal the pass does not
+/// vote for. The rest are ignored. `semantic_check`, when given, runs
 /// the confirmation LLM for every transition whose target state has a
 /// `semanticCheck` hint; only a YES lets it through.
 ///
@@ -1313,8 +1315,25 @@ pub async fn run_engine_proposal_pass(
     let satisfied =
         evaluate_flow_transitions(perspective, &records, &flows_by_uri, &acting_did).await;
 
-    let mut minted = Vec::with_capacity(satisfied.len());
-    for transition in &satisfied {
+    // A guarded edge is the engine's own finding; a conversation move is the
+    // model's call into a state that has no guard to find.
+    let mut candidates: Vec<(SatisfiedTransition, bool)> =
+        satisfied.into_iter().map(|t| (t, false)).collect();
+    candidates.extend(
+        conversation_moves(&records, &flows_by_uri, llm_proposals)
+            .into_iter()
+            .map(|t| (t, true)),
+    );
+
+    let mut minted = Vec::with_capacity(candidates.len());
+    for (transition, conversation) in &candidates {
+        let conversation = *conversation;
+        let rationale = llm_proposals
+            .iter()
+            .find(|p| p.instance == transition.instance_uri && p.to_state == transition.to_state)
+            .and_then(|p| p.reason.as_deref())
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
         let label = format!(
             "{}.{}→{}",
             transition.flow_name, transition.from_state, transition.to_state
@@ -1337,7 +1356,9 @@ pub async fn run_engine_proposal_pass(
             // No hydrated evidence means there is no content the LLM could
             // evaluate the hint against — asking would be a rubber stamp on
             // identifiers. Same fail-closed disposition as an LLM error.
-            if transition.evidence.is_empty() {
+            // A conversation move has no evidence; the model's stated reason
+            // is what the check reads, and without one there is nothing to ask.
+            if transition.evidence.is_empty() && !(conversation && rationale.is_some()) {
                 log::warn!(
                     "run_engine_proposal_pass: {label} has semanticCheck {hint:?} but no \
                      hydrated evidence to evaluate it against; discarding (fail-closed)"
@@ -1349,7 +1370,12 @@ pub async fn run_engine_proposal_pass(
                 .find(|r| r.instance_uri == transition.instance_uri)
                 .and_then(|r| flows_by_uri.get(&r.flow_uri))
                 .and_then(|f| f.interpretation_hint.as_deref());
-            let prompt = build_semantic_check_prompt(transition, hint, flow_hint);
+            let prompt = build_semantic_check_prompt(
+                transition,
+                hint,
+                flow_hint,
+                conversation.then_some(rationale).flatten(),
+            );
             match llm.confirm(&prompt).await {
                 Ok(answer) if semantic_check_passed(&answer) => {}
                 Ok(answer) => {
@@ -1367,19 +1393,84 @@ pub async fn run_engine_proposal_pass(
             }
         }
 
-        let rationale = llm_proposals
-            .iter()
-            .find(|p| p.instance == transition.instance_uri && p.to_state == transition.to_state)
-            .and_then(|p| p.reason.as_deref())
-            .map(str::trim)
-            .filter(|r| !r.is_empty());
-
-        match write_proposal(perspective, transition, &acting_did, rationale, context).await {
+        // A conversation move does not count the mint as the pass's own
+        // vote: the edge settles on a person's vote.
+        match write_proposal(
+            perspective,
+            transition,
+            &acting_did,
+            rationale,
+            conversation,
+            context,
+        )
+        .await
+        {
             Ok(uri) => minted.push(uri),
             Err(e) => log::debug!("run_engine_proposal_pass: {label} not written: {e:#}"),
         }
     }
     minted
+}
+
+/// The LLM's transition proposals the engine honours without a guard: those
+/// into a state with no `requires` (`evaluate_flow_transitions` skips such
+/// states, so no guard can ever find them). The model's own
+/// `{Flow}_propose_transition` call is the guard here; the caller still runs
+/// the target state's `semanticCheck`, when it has one, before minting.
+///
+/// One move per `(instance, toState)`. A proposal is dropped when its instance
+/// is not among `records` (contested instances were already filtered out), when
+/// `toState` is not reachable from the instance's derived state, or when the
+/// state carries a `requires` guard: that one is honoured only through
+/// `evaluate_flow_transitions`, on satisfied evidence. The seal is the
+/// canonical one over an empty bag, which every voter reproduces
+/// ([`EvidenceSeal::NoGuard`]); into a terminal state the move commits to no
+/// outputs.
+pub(crate) fn conversation_moves(
+    records: &[FlowInstanceRecord],
+    flows_by_uri: &HashMap<String, SHACLFlow>,
+    llm_proposals: &[LlmFlowProposal],
+) -> Vec<SatisfiedTransition> {
+    let mut out: Vec<SatisfiedTransition> = Vec::new();
+    for proposal in llm_proposals {
+        let Some(record) = records.iter().find(|r| r.instance_uri == proposal.instance) else {
+            continue;
+        };
+        let Some(flow) = flows_by_uri.get(&record.flow_uri) else {
+            continue;
+        };
+        let Some(state) = reachable_next_states(flow, &record.current_state)
+            .into_iter()
+            .find(|s| s.name == proposal.to_state)
+        else {
+            continue;
+        };
+        if !state.requires.as_deref().unwrap_or_default().is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|t| t.instance_uri == proposal.instance && t.to_state == state.name)
+        {
+            continue;
+        }
+        out.push(SatisfiedTransition {
+            flow_name: flow.name.clone(),
+            instance_uri: record.instance_uri.clone(),
+            from_state: record.current_state.clone(),
+            to_state: state.name.clone(),
+            evidence_hash: evidence_hash(&[], &[]),
+            evidence_ids: Vec::new(),
+            evidence: Vec::new(),
+            semantic_check: state.semantic_check.clone(),
+            outputs: crate::perspectives::flow_instance::receipt::is_terminal_state(
+                flow,
+                &state.name,
+            )
+            .then(Vec::new),
+        });
+    }
+    out
 }
 
 /// **Every** live proposal carrying this transition's dedup key —
@@ -1567,6 +1658,7 @@ pub(crate) async fn write_proposal(
     transition: &SatisfiedTransition,
     proposer_did: &str,
     rationale: Option<&str>,
+    proposer_abstains: bool,
     context: &AgentContext,
 ) -> Result<String> {
     let batch_id = perspective.create_batch().await;
@@ -1581,6 +1673,7 @@ pub(crate) async fn write_proposal(
         &transition.evidence_hash,
         transition.outputs.as_deref(),
         rationale,
+        proposer_abstains,
         Some(batch_id.clone()),
         context,
     )

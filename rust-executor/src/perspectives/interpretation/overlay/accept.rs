@@ -17,7 +17,7 @@
 //! Property-scoped accept/reject act on a single `inferred/<p>`; when the last
 //! `inferred/<p>` is gone the overlay's `kind`/`run` links are cleaned up too.
 
-use super::{INFERRED_PREFIX, OVERLAY_KIND_PRED};
+use super::{INFERRED_PREFIX, OVERLAY_CLASS_PRED, OVERLAY_KIND_PRED, OVERLAY_REASON_PRED};
 use crate::agent::AgentContext;
 use crate::perspectives::interpretation::replace_link;
 use crate::perspectives::model_query::types::Scope;
@@ -37,13 +37,19 @@ const OVERLAY_RUN_PRED: &str = "ad4m://interp/run";
 pub(crate) struct OverlayView {
     /// The base instance the overlay sits on.
     pub base: String,
-    /// `"create"` | `"update"` — whether the LLM authored the whole instance or
-    /// only proposed changes to an existing one.
+    /// `"create"` | `"update"` | `"remove"` — whether the LLM authored the
+    /// whole instance, proposed changes to an existing one, or proposes
+    /// deleting it.
     pub kind: String,
+    /// The class of the record at `base`, when the overlay recorded it
+    /// (a `remove` always does).
+    pub class: Option<String>,
+    /// Why the model proposed removing the record (`kind` `remove`).
+    pub reason: Option<String>,
     /// The `InterpretationRun` that last wrote it, if present.
     pub run: Option<String>,
     /// `(real predicate, staged value)` pairs — the model's proposed values a
-    /// human has not yet accepted.
+    /// human has not yet accepted. Empty for a `remove`.
     pub inferred: Vec<(String, serde_json::Value)>,
 }
 
@@ -58,13 +64,14 @@ pub(crate) async fn overlay_of(
     Ok(view_from_links(base, &all))
 }
 
-/// The overlay's `kind` (`"create"` or `"update"`) from its stored target.
+/// One overlay value (its `kind`: `"create"`, `"update"` or `"remove"`, its `class`, its `reason`)
+/// from its stored target.
 ///
 /// `write_overlay` uses `create_subject`'s setter path, which stores a non-URI
 /// string as `literal:string:<value>`, while the constructor path stores the
 /// plain string. Every reader decodes through here, so the listing and the
 /// reject branch agree with each other and with the documented type.
-fn overlay_kind(raw: &str) -> String {
+fn overlay_text(raw: &str) -> String {
     match parse_literal_value(raw) {
         serde_json::Value::String(s) => s,
         other => other.to_string(),
@@ -76,8 +83,10 @@ fn overlay_kind(raw: &str) -> String {
 /// predicates are ignored, so this accepts either every link of the base or
 /// only its overlay links.
 fn view_from_links(base: &str, links: &[DecoratedLinkExpression]) -> Option<OverlayView> {
-    let kind = overlay_kind(&first_target(links, OVERLAY_KIND_PRED)?);
+    let kind = overlay_text(&first_target(links, OVERLAY_KIND_PRED)?);
     let run = first_target(links, OVERLAY_RUN_PRED);
+    let class = first_target(links, OVERLAY_CLASS_PRED).map(|raw| overlay_text(&raw));
+    let reason = first_target(links, OVERLAY_REASON_PRED).map(|raw| overlay_text(&raw));
     let inferred = links
         .iter()
         .filter_map(|l| {
@@ -89,6 +98,8 @@ fn view_from_links(base: &str, links: &[DecoratedLinkExpression]) -> Option<Over
     Some(OverlayView {
         base: base.to_string(),
         kind,
+        class,
+        reason,
         run,
         inferred,
     })
@@ -267,7 +278,7 @@ fn overlay_links_query(bases: &[String]) -> String {
     decorated_links_query(
         &format!("VALUES ?source {{ {values} }}"),
         &format!(
-            r#"?predicate = <{OVERLAY_KIND_PRED}> || ?predicate = <{OVERLAY_RUN_PRED}> || STRSTARTS(STR(?predicate), "{INFERRED_PREFIX}")"#
+            r#"?predicate = <{OVERLAY_KIND_PRED}> || ?predicate = <{OVERLAY_RUN_PRED}> || ?predicate = <{OVERLAY_CLASS_PRED}> || ?predicate = <{OVERLAY_REASON_PRED}> || STRSTARTS(STR(?predicate), "{INFERRED_PREFIX}")"#
         ),
     )
 }
@@ -285,6 +296,47 @@ pub(crate) async fn accept_interpretation(
     let all = links_from(perspective, base).await?;
     if first_target(&all, OVERLAY_KIND_PRED).is_none() {
         anyhow::bail!("accept_interpretation: no overlay on `{base}`");
+    }
+
+    // A `remove` is accepted whole: the record is deleted the way the
+    // instance API deletes one (its own links and every link pointing at it),
+    // then the overlay goes with it. A failed delete leaves the overlay in
+    // place so the suggestion can be accepted again.
+    if overlay_text(&first_target(&all, OVERLAY_KIND_PRED).unwrap_or_default()) == "remove" {
+        if let Some(p) = property {
+            anyhow::bail!(
+                "accept_interpretation: the removal of `{base}` is accepted whole, not per property (`{p}`)"
+            );
+        }
+        let class = first_target(&all, OVERLAY_CLASS_PRED)
+            .map(|raw| overlay_text(&raw))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "accept_interpretation: the removal overlay on `{base}` names no class"
+                )
+            })?;
+        crate::perspectives::instances::remove(
+            perspective,
+            context,
+            crate::perspectives::instances::write::InstanceRemove {
+                class_name: class,
+                base_uri: base.to_string(),
+                batch_id: None,
+            },
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "accept_interpretation: removing `{base}` failed: {}",
+                serde_json::to_string(&e).unwrap_or_else(|_| format!("{e:?}"))
+            )
+        })?;
+        let shell = links_from(perspective, base).await?;
+        return remove(
+            perspective,
+            shell.iter().filter(|l| is_overlay_link(l)).collect(),
+        )
+        .await;
     }
 
     // Materialize each targeted `inferred/<p>` into the real value, then drop it.
@@ -330,8 +382,8 @@ pub(crate) async fn reject_interpretation(
     };
     // Compare against the decoded value, or a whole-base reject of a `create`
     // silently takes the update branch and leaves the LLM-authored instance
-    // orphaned in the graph (CodeRabbit #881 review). See `overlay_kind`.
-    let kind = overlay_kind(&raw_kind);
+    // orphaned in the graph (CodeRabbit #881 review). See `overlay_text`.
+    let kind = overlay_text(&raw_kind);
 
     if let Some(_prop) = property {
         // Drop just this suggestion; the real value stays as it is.
@@ -415,10 +467,22 @@ fn inferred_links<'a>(
 fn is_overlay_link(l: &DecoratedLinkExpression) -> bool {
     match l.data.predicate.as_deref() {
         Some(p) => {
-            p == OVERLAY_KIND_PRED || p == OVERLAY_RUN_PRED || p.starts_with(INFERRED_PREFIX)
+            p == OVERLAY_KIND_PRED
+                || p == OVERLAY_RUN_PRED
+                || p == OVERLAY_CLASS_PRED
+                || p == OVERLAY_REASON_PRED
+                || p.starts_with(INFERRED_PREFIX)
         }
         None => false,
     }
+}
+
+/// True for an `inferred/<p>` snapshot link.
+fn is_inferred_link(l: &DecoratedLinkExpression) -> bool {
+    l.data
+        .predicate
+        .as_deref()
+        .is_some_and(|p| p.starts_with(INFERRED_PREFIX))
 }
 
 async fn remove(
@@ -452,12 +516,7 @@ async fn prune_overlay_shell_if_empty(
     }
     let shell = all
         .iter()
-        .filter(|l| {
-            matches!(
-                l.data.predicate.as_deref(),
-                Some(OVERLAY_KIND_PRED) | Some(OVERLAY_RUN_PRED)
-            )
-        })
+        .filter(|l| is_overlay_link(l) && !is_inferred_link(l))
         .collect::<Vec<_>>();
     remove(perspective, shell).await
 }
