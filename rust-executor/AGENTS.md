@@ -72,10 +72,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   Do not add new ones; spec item 11 introduces `AppContext`.
 - **Perspective links live in the per-perspective `SparqlStore`** (oxigraph), not SQLite.
   `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
-- **Open files.** Each perspective's RocksDB store holds about 70 descriptors and at most 274
-  (see `perspectives/AGENTS.md`), so a 256 soft `RLIMIT_NOFILE` ran out at about a dozen
-  perspectives ("Too many open files"). The executor raises its soft limit at startup in
-  `fd_limit::raise_fd_limit_at_startup` (#1462); do not add another.
+- **Open files.** Each perspective's RocksDB store holds about 17 fixed descriptors plus one
+  per SST file its table cache keeps open (about 70 SSTs for a typical store). The cap is
+  `table_cache_files`, from 266 to 4106, chosen at open and then cut back by one
+  process-wide pool of extras above 266 (see `perspectives/AGENTS.md`). A 256
+  soft `RLIMIT_NOFILE` ran out at about a dozen perspectives ("Too many open files"). The
+  executor raises its soft limit at startup in `fd_limit::raise_fd_limit_at_startup` (#1462);
+  do not add another.
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
