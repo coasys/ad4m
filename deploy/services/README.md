@@ -173,8 +173,9 @@ unset EXPORT; DIR=$(mktemp -d) && EXPORT=$DIR/store.ndjson   # the commands belo
 # The old key, owned by the container's user.
 docker run --rm --user 0 --entrypoint install -v <old-dir>:/old:ro -v "$VOLUME:/data" "$IMAGE" \
   -o identity-store -g identity-store -m 600 /old/store-key /data/store-key
-# Export opens the file read-only, but SQLite writes the `-shm` file of a WAL database beside it.
-docker run --rm --user 0 -v <old-dir>:/old "$IMAGE" export --db /old/identity-store.sqlite > "${EXPORT:?}"
+# Export opens the file read-only, but SQLite writes the `-shm` file of a WAL database beside it:
+# run it as the old folder's owner, so the old store can still open its files after a rollback.
+docker run --rm --user "$(stat -c %u:%g <old-dir>)" -v <old-dir>:/old "$IMAGE" export --db /old/identity-store.sqlite > "${EXPORT:?}"
 docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < "${EXPORT:?}"
 ```
 
