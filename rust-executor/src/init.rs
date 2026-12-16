@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use super::utils::ad4m_data_directory;
 use crate::exit::DataFolderLock;
 use crate::globals::{AD4M_VERSION, MAINNET_JSON, OLDEST_VERSION};
-use crate::runtime_service::{built_for, check_seed, BootstrapSeed};
-use ad4m_ldk::network::Network;
+use crate::runtime_service::{check_seed, BootstrapSeed};
 
 /// Sets up the ad4m data directory and config files ready for the executor to consume
 pub fn init(
@@ -514,6 +513,8 @@ fn clean_ad4m_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_service::built_for;
+    use ad4m_ldk::network::Network;
 
     fn seed_of(network: &str) -> String {
         let mut seed: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
