@@ -18,7 +18,7 @@ Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime
 2. `--no-capability` sends no token.
 3. Otherwise the command sends the token stored for that URL. `agent lock`, `agent unlock` and `agent generate` send it when one is stored, and send none when it is not. Any other command on loopback sends none when nothing is stored. A remote command with nothing stored stops and tells the operator to run `ad4m login`.
 
-`ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` requires `--admin-credential`. `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
+`ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` and `reset` require `--admin-credential`; `reset` then deletes the host account and local session, and its flow is in [Billing and hosting](../executor/services/billing-and-hosting.md). `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
 
 `ad4m-executor`:
 
