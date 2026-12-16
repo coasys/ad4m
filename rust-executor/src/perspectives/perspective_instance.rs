@@ -682,6 +682,9 @@ struct LoopWakes {
     link_language: Notify,
     sync: Notify,
     notification: Notify,
+    /// The removal's teardown (`teardown_background_tasks`): the recovery's
+    /// outstanding neighbourhood read races on it. Only `all` fires it.
+    teardown: Notify,
 }
 
 impl LoopWakes {
@@ -689,6 +692,7 @@ impl LoopWakes {
         self.link_language.notify_one();
         self.sync.notify_one();
         self.notification.notify_one();
+        self.teardown.notify_one();
     }
 }
 
@@ -750,8 +754,20 @@ pub struct PerspectiveInstance {
     /// (a publish sets `neighbourhood`), `nh_sync_loop` once it attaches,
     /// `notification_check_loop` when links change. Each stores one permit,
     /// so a wake that lands while its loop is busy is not lost. Teardown
-    /// wakes all three.
+    /// wakes them all.
     wakes: Arc<LoopWakes>,
+    /// The one neighbourhood read a `recover_neighbourhood` pass leaves
+    /// running past its wait: a language call that never resolves (a stalled
+    /// Promise — the runtime abandons no started call) stays the
+    /// perspective's one outstanding read, which the next pass polls again
+    /// instead of stacking another.
+    recovery_read: Arc<
+        Mutex<
+            Option<
+                crate::rt::JoinHandle<Result<Option<DecoratedNeighbourhoodExpression>, AnyError>>,
+            >,
+        >,
+    >,
     trigger_notification_check: Arc<AtomicBool>,
     trigger_subscription_check: Arc<AtomicBool>,
     /// Predicates of links changed since last subscription check.
@@ -975,6 +991,7 @@ impl PerspectiveInstance {
             link_language: Arc::new(RwLock::new(None)),
             language_broadcasts: Arc::new(std::sync::Mutex::new(Default::default())),
             wakes: Arc::new(LoopWakes::default()),
+            recovery_read: Arc::new(Mutex::new(None)),
             trigger_notification_check: Arc::new(AtomicBool::new(false)),
             trigger_subscription_check: Arc::new(AtomicBool::new(false)),
             changed_predicates: Arc::new(Mutex::new(ChangedPredicates::NoneRecorded)),
@@ -1287,6 +1304,11 @@ impl PerspectiveInstance {
         self.is_teardown.store(true, Ordering::Release);
         self.wakes.all();
         self.language_broadcasts.lock().unwrap().abort();
+        // A neighbourhood read a recovery pass left outstanding: the
+        // perspective is gone, so is the answer it would write back.
+        if let Some(read) = self.recovery_read.lock().await.take() {
+            read.abort();
+        }
     }
 
     /// Return diagnostic stats for this perspective's memory-relevant data structures.
@@ -1385,6 +1407,12 @@ impl PerspectiveInstance {
                     }
                 }
                 continue;
+            }
+            // The neighbourhood is here — the recovery read wrote it back, or
+            // a publish did. A read recovery parked for a later pass is done
+            // waiting either way.
+            if let Some(read) = self.recovery_read.lock().await.take() {
+                read.abort();
             }
             let nh = self.persisted.load().neighbourhood.clone().unwrap();
             log::debug!(
@@ -8265,6 +8293,73 @@ mod tests {
         .await
         .expect("a loop outlived teardown");
         crate::perspectives::unregister_perspective(&instance.uuid);
+    }
+
+    /// A restored neighbourhood handle (`shared_url` set, `neighbourhood`
+    /// still `None`) reads the expression its `shared_url` names in
+    /// `recover_neighbourhood`. The loop must end when the perspective is
+    /// removed even while that read stays unanswered — a started language
+    /// call resolves no sooner than the language ends it.
+    #[tokio::test(start_paused = true)]
+    async fn teardown_ends_a_stalled_neighbourhood_read() {
+        let instance = private_perspective();
+        update_perspective_with(&instance.uuid, |h| {
+            h.shared_url = Some(format!("neighbourhood://{}", Uuid::new_v4()));
+            h.state = PerspectiveState::NeighbourhoodJoinInitiated;
+        })
+        .await
+        .unwrap();
+
+        // The neighbourhood language's channel: the read's first call
+        // (`isImmutableExpression`) answers, `expressionGet` stays open —
+        // a started call that never resolves.
+        let neighbourhood_language = format!("QmNH{}", Uuid::new_v4().simple());
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let controller = LanguageController::global_instance();
+        controller
+            .system_addresses
+            .lock()
+            .await
+            .neighbourhood_language = Some(neighbourhood_language.clone());
+        controller
+            .set_runtime_for_test(
+                &neighbourhood_language,
+                Some(
+                    crate::languages::language_runtime_handle::LanguageRuntimeHandle::from_channel(
+                        neighbourhood_language.clone(),
+                        tx,
+                    ),
+                ),
+            )
+            .await;
+
+        let looping = instance.clone();
+        let task = tokio::spawn(async move { looping.ensure_link_language().await });
+
+        let probe = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("no language call reached the runtime")
+            .unwrap();
+        let _ = probe.response_tx.send(Ok("false".to_string()));
+        // The expressionGet is outstanding when the remove lands.
+        let _pending = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the expression read never reached the runtime");
+
+        crate::perspectives::remove_perspective(&instance.uuid).await;
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the link language loop outlived the removed perspective")
+            .unwrap();
+
+        controller
+            .set_runtime_for_test(&neighbourhood_language, None)
+            .await;
+        controller
+            .system_addresses
+            .lock()
+            .await
+            .neighbourhood_language = None;
     }
 
     pub fn create_link() -> Link {
