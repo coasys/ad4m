@@ -384,10 +384,24 @@ fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// Writes the seed whole or not at all (a temporary file, then one rename): the seed is the
 /// folder's network stamp, and a write cut short must not leave it unreadable.
 fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
-    // One temporary file per process: two `init`s at once do not rename each other's.
-    let partial = app_data_path.join(format!("{SEED_FILE}.{}.partial", std::process::id()));
-    if let Err(e) = fs::write(&partial, seed_file_data)
-        .and_then(|_| fs::rename(&partial, app_data_path.join(SEED_FILE)))
+    // One temporary file per call, created new: two `init`s at once, in one process or two,
+    // never write or rename each other's.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = app_data_path.join(format!(
+        "{SEED_FILE}.{}-{call}.partial",
+        std::process::id()
+    ));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?
+            .write_all(seed_file_data.as_bytes())?;
+        fs::rename(&partial, app_data_path.join(SEED_FILE))
+    };
+    if let Err(e) = write()
     {
         let _ = fs::remove_file(&partial);
         return Err(e.into());
@@ -610,6 +624,59 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             MAINNET_JSON
+        );
+    }
+
+    /// Seed writes at once in one process all succeed, and the seed is one of them, whole.
+    #[test]
+    fn seed_writes_at_once_each_succeed_and_leave_one_whole_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let texts: Vec<String> = (0..8).map(|i| format!("{{\"n\": {i}}}")).collect();
+        std::thread::scope(|scope| {
+            for text in &texts {
+                let path = dir.path();
+                scope.spawn(move || write_seed_config(path, text).unwrap());
+            }
+        });
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(SEED_FILE)]);
+        let seed = fs::read_to_string(dir.path().join(SEED_FILE)).unwrap();
+        assert!(texts.contains(&seed), "{seed}");
+    }
+
+    /// A reset cut short (an entry it cannot remove) fails and keeps the seed, the folder's
+    /// network stamp, beside the state it did not remove. Needs a user that file permissions
+    /// bind: as root nothing stops the wipe, and the test says so and checks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_cut_short_keeps_the_seed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Made first and named last, so that a listing in creation or name order reaches it
+        // after the seed.
+        let stuck = dir.path().join("zz-stuck");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("state"), "x").unwrap();
+        used_data_folder(dir.path());
+        fs::write(dir.path().join(SEED_FILE), MAINNET_JSON).unwrap();
+        let mode = |m| fs::set_permissions(&stuck, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        if fs::write(stuck.join("probe"), "").is_ok() {
+            mode(0o755);
+            eprintln!("a_reset_cut_short_keeps_the_seed: permissions do not bind this user (root); nothing checked");
+            return;
+        }
+        let result = reset_data_folder(dir.path());
+        mode(0o755);
+        assert!(result.is_err(), "the wipe cannot remove stuck/state");
+        assert!(stuck.join("state").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            MAINNET_JSON,
+            "the stamp stays while state survives"
         );
     }
 
