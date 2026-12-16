@@ -260,6 +260,9 @@ import type { StoredRecord } from "./StoredRecord";
 import type { TrustedAgentsWrapper } from "./TrustedAgentsWrapper";
 import type { UnlockAgentRequest } from "./UnlockAgentRequest";
 import type { UnwrapRecordKeyParams } from "./UnwrapRecordKeyParams";
+import type { UnytJoinParams } from "./UnytJoinParams";
+import type { UnytJoinResult } from "./UnytJoinResult";
+import type { UnytStatus } from "./UnytStatus";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
 import type { UserCreationResult } from "./UserCreationResult";
@@ -486,13 +489,15 @@ export interface RpcMethods {
   "runtime.setStatus": { params: SetStatusRequest; result: boolean };
   "runtime.setUnytMembraneProof": { params: SetUnytMembraneProofRequest; result: boolean };
   "runtime.tlsDomain": { params: Record<string, never>; result: string | null };
-  "runtime.unytAgentKey": { params: Record<string, never>; result: null };
-  "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: null };
-  "runtime.unytReinstallDna": { params: Record<string, never>; result: null };
-  "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: null };
+  "runtime.unytAgentKey": { params: Record<string, never>; result: string };
+  "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: string };
+  "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
+  "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
+  "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
+  "runtime.unytStatus": { params: Record<string, never>; result: UnytStatus };
   "runtime.unytVersionInfo": { params: Record<string, never>; result: UnytVersionInfo };
-  "runtime.unytWalletBalance": { params: Record<string, never>; result: null };
-  "runtime.unytWalletHistory": { params: RuntimeUnytWalletHistoryParams; result: null };
+  "runtime.unytWalletBalance": { params: Record<string, never>; result: JsonValue };
+  "runtime.unytWalletHistory": { params: RuntimeUnytWalletHistoryParams; result: JsonValue };
   "runtime.updateNotification": { params: RuntimeUpdateNotificationParams; result: boolean };
   "runtime.verifySignature": { params: VerifySignatureRequest; result: boolean };
   "sfu.addIceCandidate": { params: SfuAddIceCandidateParams; result: boolean };
@@ -620,8 +625,8 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.notifications",
   "runtime.outbox",
   "runtime.tlsDomain",
-  "runtime.unytAgentKey",
   "runtime.unytHotAgentPubkey",
+  "runtime.unytStatus",
   "runtime.unytVersionInfo",
   "runtime.unytWalletBalance",
   "runtime.unytWalletHistory",
@@ -662,6 +667,13 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.runInterpretationWithHarness",
   "runtime.importData",
   "runtime.restartHolochain",
+  "runtime.unytHotAgentPubkey",
+  "runtime.unytJoin",
+  "runtime.unytReinstallDna",
+  "runtime.unytSendHot",
+  "runtime.unytStatus",
+  "runtime.unytWalletBalance",
+  "runtime.unytWalletHistory",
 ]);
 
 /** Calls that open something on the executor that outlives them (a live query): the client cancels one that timed out, as one it aborted. */

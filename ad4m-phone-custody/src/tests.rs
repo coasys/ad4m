@@ -95,7 +95,11 @@ fn joined(dir: &tempfile::TempDir, sealer: &Arc<TestSealer>) -> (Arc<DeviceKeys>
     let offer = offer();
     keys.prepare_claim(offer.link(), None).unwrap();
     let progress = keys
-        .claim_answer(200, r#"{"state":"spent","seq":3}"#.into())
+        .claim_answer(
+            offer.offer_id.clone(),
+            200,
+            r#"{"state":"spent","seq":3}"#.into(),
+        )
         .unwrap();
     assert!(matches!(progress, ClaimProgress::Joined { .. }));
     (keys, ad4m_identity_core::did_of(&offer.scid))
@@ -455,15 +459,16 @@ fn the_stores_answers_move_the_claim_on() {
     let sealer = TestSealer::new();
     let keys = keys(&dir, &sealer);
     keys.create().unwrap();
+    let offer = offer();
     assert!(matches!(
-        keys.claim_answer(200, "{}".into()),
+        keys.claim_answer(offer.offer_id.clone(), 200, "{}".into()),
         Err(PhoneKeyError::NoClaim)
     ));
-    let offer = offer();
     keys.prepare_claim(offer.link(), None).unwrap();
 
     let posted = keys
         .claim_answer(
+            offer.offer_id.clone(),
             201,
             r#"{"state":"claimed","kind":"node","expires":1}"#.into(),
         )
@@ -475,12 +480,18 @@ fn the_stores_answers_move_the_claim_on() {
         }
     );
     // A store that is down is asked again; the claim stays.
-    let down = keys.claim_answer(503, "".into()).unwrap();
+    let down = keys
+        .claim_answer(offer.offer_id.clone(), 503, "".into())
+        .unwrap();
     assert!(matches!(down, ClaimProgress::Waiting { .. }));
     assert!(keys.status().pending.is_some());
 
     let spent = keys
-        .claim_answer(200, r#"{"state":"spent","seq":4}"#.into())
+        .claim_answer(
+            offer.offer_id.clone(),
+            200,
+            r#"{"state":"spent","seq":4}"#.into(),
+        )
         .unwrap();
     let member = Membership {
         scid: offer.scid.clone(),
@@ -522,7 +533,8 @@ fn a_refused_claim_or_an_offer_that_ended_drops_the_claim() {
     for (status, body, reason) in cases {
         keys.prepare_claim(offer().link(), None).unwrap();
         assert_eq!(
-            keys.claim_answer(status, body.into()).unwrap(),
+            keys.claim_answer(offer().offer_id, status, body.into())
+                .unwrap(),
             ClaimProgress::Ended {
                 reason: reason.into()
             },
@@ -531,6 +543,89 @@ fn a_refused_claim_or_an_offer_that_ended_drops_the_claim() {
         assert_eq!(keys.status().pending, None);
         assert_eq!(keys.status().identity, None);
     }
+}
+
+#[test]
+fn cancelling_a_claim_drops_it_and_a_new_claim_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealer = TestSealer::new();
+    let keys = keys(&dir, &sealer);
+    keys.create().unwrap();
+    keys.prepare_claim(offer().link(), None).unwrap();
+    assert!(keys.status().pending.is_some());
+
+    keys.cancel_claim().unwrap();
+    assert_eq!(keys.status().pending, None);
+    // Dropped on disk too, not only in memory.
+    let again =
+        DeviceKeys::open(dir.path().to_string_lossy().into_owned(), sealer.clone()).unwrap();
+    assert_eq!(again.status().pending, None);
+    assert!(matches!(
+        keys.claim_answer(offer().offer_id, 200, "{}".into()),
+        Err(PhoneKeyError::NoClaim)
+    ));
+
+    keys.prepare_claim(offer().link(), None).unwrap();
+    assert!(keys.status().pending.is_some());
+}
+
+#[test]
+fn a_late_answer_for_a_cancelled_claim_is_not_applied_to_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealer = TestSealer::new();
+    let keys = keys(&dir, &sealer);
+    keys.create().unwrap();
+    let a = offer();
+    let prepared_a = keys.prepare_claim(a.link(), None).unwrap();
+    assert_eq!(prepared_a.offer_id, a.offer_id);
+    keys.cancel_claim().unwrap();
+    let b = OfferString {
+        offer_id: b58(&[4u8; 16]),
+        ..offer()
+    };
+    let prepared_b = keys.prepare_claim(b.link(), None).unwrap();
+    assert_eq!(prepared_b.offer_id, b.offer_id);
+    let before = keys.status();
+
+    // A's answers, even `spent` and an ending, find no claim and change nothing.
+    for (status, body) in [
+        (200, r#"{"state":"spent","seq":3}"#),
+        (410, r#"{"state":"expired"}"#),
+    ] {
+        assert!(matches!(
+            keys.claim_answer(a.offer_id.clone(), status, body.into()),
+            Err(PhoneKeyError::NoClaim)
+        ));
+        assert_eq!(keys.status(), before);
+    }
+    assert_eq!(keys.status().pending.unwrap().offer_id, b.offer_id);
+    assert_eq!(keys.status().identity, None);
+
+    // B's own answer still works.
+    let spent = keys
+        .claim_answer(
+            b.offer_id.clone(),
+            200,
+            r#"{"state":"spent","seq":5}"#.into(),
+        )
+        .unwrap();
+    assert!(matches!(spent, ClaimProgress::Joined { .. }));
+    assert_eq!(
+        keys.status().identity.unwrap().did,
+        ad4m_identity_core::did_of(&b.scid)
+    );
+}
+
+#[test]
+fn cancelling_with_no_claim_is_fine_and_needs_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealer = TestSealer::new();
+    let keys = keys(&dir, &sealer);
+    assert!(matches!(keys.cancel_claim(), Err(PhoneKeyError::NoKeys)));
+    keys.create().unwrap();
+    keys.cancel_claim().unwrap();
+    keys.cancel_claim().unwrap();
+    assert_eq!(keys.status().pending, None);
 }
 
 #[test]

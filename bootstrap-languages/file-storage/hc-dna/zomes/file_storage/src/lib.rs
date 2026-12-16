@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use hdk::prelude::*;
 use integrity::{EntryTypes, FileChunk, FileExpression};
 
@@ -11,11 +11,7 @@ pub fn get_now() -> DateTime<Utc> {
     match sys_time() {
         Ok(time) => {
             let now = time.as_seconds_and_nanos();
-            let out = DateTime::<Utc>::from_utc(
-                NaiveDateTime::from_timestamp_opt(now.0, now.1).unwrap(),
-                Utc,
-            );
-            out
+            DateTime::<Utc>::from_timestamp(now.0, now.1).unwrap()
         }
         Err(_err) => Utc::now(),
     }

@@ -35,7 +35,6 @@ use tokio::sync::{Mutex, RwLock};
 /// - Total links in complete pool
 /// - Number of filtered sub-pools
 /// - For each filtered pool: link count, reference count, status, last access time
-
 pub const EMBEDDING_LANGUAGE_HASH: &str = "QmzSYwdbqjGGbYbWJvdKA4WnuFwmMx3AsTfgg7EwbeNUGyE555c";
 
 // Filtering threshold - only use filtered pools for perspectives with more links than this
@@ -946,10 +945,12 @@ impl PrologEnginePool {
             let inactive_duration = std::time::Instant::now().duration_since(last_access);
 
             // Get link count for this filtered pool
-            let filtered_link_count = match entry.pool.get_filtered_link_count().await {
-                Ok(count) => count,
-                Err(_) => 0, // Fallback if we can't get the count
-            };
+            // Fall back to 0 when the count cannot be read.
+            let filtered_link_count: usize = entry
+                .pool
+                .get_filtered_link_count()
+                .await
+                .unwrap_or_default();
 
             let status = if reference_count > 0 {
                 "ACTIVE"
@@ -969,15 +970,13 @@ impl PrologEnginePool {
             );
 
             // Only log filtered links if trace logging is enabled
-            if log::log_enabled!(log::Level::Trace) {
-                if filtered_link_count < 1000 {
-                    match entry.pool.get_filtered_links().await {
-                        Ok(filtered_links) => {
-                            log::trace!("🚨 ALL FILTERED LINKS: \n{}", filtered_links.join("\n"));
-                        }
-                        Err(e) => {
-                            log::error!("🚨 ERROR GETTING FILTERED LINKS: {}", e);
-                        }
+            if log::log_enabled!(log::Level::Trace) && filtered_link_count < 1000 {
+                match entry.pool.get_filtered_links().await {
+                    Ok(filtered_links) => {
+                        log::trace!("🚨 ALL FILTERED LINKS: \n{}", filtered_links.join("\n"));
+                    }
+                    Err(e) => {
+                        log::error!("🚨 ERROR GETTING FILTERED LINKS: {}", e);
                     }
                 }
             }
@@ -3423,7 +3422,7 @@ mod tests {
         // Step 5: Now try creating filtered pool - should succeed
         let create_result = pool.ensure_filtered_pool("user1".to_string()).await;
         assert!(create_result.is_ok());
-        assert_eq!(create_result.unwrap(), true); // New pool created
+        assert!(create_result.unwrap()); // New pool created
 
         // Verify filtered pool exists and works
         let filtered_pools = pool.filtered_pools.read().await;

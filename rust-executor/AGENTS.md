@@ -128,8 +128,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
-  `AgentContext` (`agent/mod.rs`) is `Main` (agent #0, `is_main_agent()`) or `Managed { did }`
-  (`managed_did()`). An email is only the login name of the user account that owns a managed
+  `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
+  `managed(did)` (`managed_did()`). An email is only the login name of the user account that owns a managed
   agent: it resolves to the DID once, where a caller names an address (login, signup, email
   verification, `runtime.computeLog { userEmail }`, the language host's `*ForUser(email)` ops) via
   `AgentService::did_for_email` / `managed_agent_for_email`. Code that needs an address (SMTP,

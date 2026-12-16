@@ -16,7 +16,8 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 
 | File | What |
 |---|---|
-| `src/main.rs` | `identity-store [serve]`, `identity-store keygen`; configuration from the environment |
+| `src/main.rs` | `identity-store [serve]`, `keygen`, `export`, `import`; configuration from the environment |
+| `src/transfer.rs` | `export` (NDJSON, one line per identity) and `import` (replay through `Store::import_log`, `import_agent`, `import_record`) |
 | `src/lib.rs` | `Store` (database, head key, clock, settings, the change signal for waits), `Settings`, `Clock`, `Fault` |
 | `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
@@ -42,6 +43,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/held_memory.rs` | the heap a held fold takes per event (a counting allocator; the bound stated under "Held folds") |
 | `tests/miss.rs` | a miss in the held folds checks no stored signature (every stored proof replaced, the miss still folds; a new event is still checked); the per-log budget (`log-too-large`) on the live part and the whole fold, a `rotate` taken past either, the owner's recovery from a log a thief padded (rotate, revoke the thief's bot keys, add a device), and pad-revoke-pad stopped at the whole-fold bound |
 | `tests/miss_cost.rs` | ignored: the wall time of one signed request on a miss on a full rotation log; of a rival that does not replay on a held full rotation log (`-- --ignored --nocapture`, release) |
+| `tests/transfer.rs` | export then import: heads byte-equal, logs, agents, private, key index and freeze state the same; a tampered line; importing twice; another head key; a missing database |
 | `tests/serve.rs` | the `serve` process stops cleanly on SIGTERM and SIGINT |
 | `examples/test_agent.rs` | the test person over JSON lines, for the agent language suites |
 | `Dockerfile` | the container image (build from the repo root) |
@@ -75,7 +77,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
-| `GET /health` | `200` |
+| `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
 ### The public did:scid host profile
 
@@ -302,7 +304,7 @@ tests name them by these names.
   bounds from one walk of the state (`held::fold_bytes_of`, a `FoldBytes {total, live}`):
   the **live part** of one log's fold, the fold without the records of keys revoked at the
   head (`KeyRecord::revoked` set: device keys revoked, with their strings and map
-  entries, and masters a `rotate` replaced, with their strings), at most `LOG_FOLD_BYTES`;
+  entries, and masters a `rotate` rotated out, with their strings), at most `LOG_FOLD_BYTES`;
   the **whole fold** (`total`, what `held::held_bytes_of` gives and the held folds count;
   revoked records stay in it in full, as `held::state_before` rebuilds earlier states from
   them) at most twice it. The masters' vector, the event hashes and the fixed part count in
@@ -332,11 +334,65 @@ tests name them by these names.
   count toward the budget; their own caps bound them (2 pre-join messages per address and
   writing identity, at most 5 open offers each; 16 joined messages per address; one record
   per identity; 16 open requests per identity and 4 per posting key; the 64 kB body).
-- **A fresh database**: the store has never been deployed, and a store file from before the
-  agent-record version ceiling, the `fork_signers` table and the key index's `keys.master` and
-  `logs.next` columns is not upgraded: start such a store on an empty database. Records
-  stored above the store's clock, forks recorded without their signing master and key rows
-  without their role would otherwise stay as they are. There are no migrations.
+- **No migrations; export and import instead**: a store file from before a breaking schema
+  change (for example the agent-record version ceiling, the `fork_signers` table, the key
+  index's `keys.master` and `logs.next` columns) is not upgraded in place. Records stored above
+  the store's clock, forks recorded without their signing master and key rows without their
+  role would otherwise stay as they are. Run `identity-store export` with the old build and
+  `identity-store import` into an empty database with the new one ("Export and import", below).
+- **Export and import**: `identity-store export [--db <file>]` streams every identity of the
+  database (default `IDENTITY_STORE_DB`) as NDJSON on stdout, reading the file directly and
+  read-only (a missing file is an error and creates nothing) in one read transaction, so every
+  line comes from one snapshot while the store keeps serving; a count goes to stderr.
+  `identity-store import [--db <new-file>]` reads NDJSON on stdin into the database through the
+  functions the routes use: the fold of every event, first-event authentication, fork recording
+  with the one-fork-per-master rule (so the freeze state follows), the key index, the feed, the
+  agent-record and private-record logic. The key log format does not change.
+  - **Format**: one JSON object per line. An identity line is `{scid, events, appendedAt,
+    rivals, admittedBy, createdAt, headTime, agentRecord, privateRecord, privateReceipt}`:
+    `events` are the stored event texts in seq order, `appendedAt` the store's append time of
+    each (a revoke's `since` is checked against it, so a line whose times go back is refused), `rivals` the recorded fork events,
+    `admittedBy` is `vouch` or `brake`, `headTime` the time of the signed head, `agentRecord`
+    the `did:scid` agent record or null, `privateRecord` and `privateReceipt` the sealed record with
+    the old store's receipt (both or neither). A `did:key` agent record belongs to no log and
+    is its own line, `{agentRecord}`, after the identities. Unknown fields are refused.
+  - **The format is the contract between builds**: the old build exports and the new build
+    imports, so a build's `import` must read the export of the build before it. Change the
+    format only by adding a field the import may miss; never rename or remove one. The store
+    in production must run a build with `export` before its next breaking change.
+  - **Replay order**: the events in appends of at most `MAX_EVENTS` (32), then each rival, then
+    the agent record, then the private record. The log, its rivals and its key rows are one
+    transaction; the agent and private records follow, one write each.
+  - **Not exported**: the inbox, the request box, open offers and claims (short-lived; senders
+    send again), the rate-limit buckets and nonces, the feed's cursors (the replay makes new
+    ones), and the head key file.
+  - **The head key**: the operator keeps `IDENTITY_STORE_KEY` and the new store runs under the
+    same file. Imported heads are signed again at their old `headTime` (Ed25519 is
+    deterministic, so they are byte-equal), and a private record's receipt is checked against
+    this store's key (`record::verify_receipt`). Under another key the records are refused.
+    `import` needs the key file to exist; it never makes one.
+  - **Exceptions to a new write's checks** (each in the doc comment of its function):
+    `Store::import_log` skips the admission of event #0 (proof of work, vouch, brake: the old
+    store admitted it), the clock, the offer claim checks and `supersede`, and the inbox purge
+    (the inbox is not imported), and the per-log fold budget (the old store enforced it at each
+    append, and the import's batches are not those appends; the length cap stays); it checks
+    the `since` of a revoke against the exported append times instead of the clock. A rival
+    skips the freeze guard of `authenticate_first` (`409 forked` while the master current at
+    the head has a fork: the head is not the one the rival was filed against), and keeps its
+    signature check, its replay below its seq and the one-fork-per-master rule; the freeze
+    after the import follows from the forks and the log as before. `Store::import_agent`
+    skips the signed request, the version ceiling, the rule that a version beats the stored one
+    and the check that the signer is valid at the head; the record keeps its version, and its
+    signer must be valid at the record's anchor. `Store::import_record` skips the signed
+    request, the version-plus-one rule, the write token, and `check_sealed` and the attestation
+    at the head; it keeps the old receipt and version, and a record whose writer the log
+    distrusts now (`RecordError::Distrusted`: revoked with a `since` at or before the receipt)
+    as it is; any other failure of the receipt or the writer's signature refuses.
+  - **A duplicate is refused**, not skipped: a log the store holds is `409 exists` (a `did:key`
+    agent record already held too), and nothing of it changes. A second run over the same input
+    refuses every line and changes nothing. A failing line goes to stderr with its scid (or
+    `line N`); the import goes on, prints `identities`, `key agents` and `failed` counts to
+    stdout, and exits non-zero when any line failed.
 - **Forks**: an event at a seq the store holds, with another hash than the stored one, that
   replays on the stored events before it (its own proofs checked) is a fork. The store records
   it in `chain_forks` with the event's JSON (`SqliteChainStore::record_fork_in`) and its signing
@@ -458,5 +514,11 @@ cargo test -p identity-store
 cargo clippy -p identity-store --all-targets -- -D warnings
 cargo fmt -p identity-store --check
 # the agent language suites start this store and drive examples/test_agent.rs:
-cd bootstrap-languages/centralized-agent-language && pnpm test
+(cd bootstrap-languages/centralized-agent-language && pnpm test)
+# the same tests inside the image's build stage (what the image workflow runs first):
+docker build -f identity-store/Dockerfile --target test .
 ```
+
+Releases: pushing the tag `identity-store-v<version>` (the version in `Cargo.toml`) makes
+`.github/workflows/publish-images.yml` run the tests, push `ghcr.io/coasys/identity-store:<version>`
+and write the image's digest into the tag's GitHub release. Deploy by that digest.
