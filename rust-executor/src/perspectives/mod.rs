@@ -54,6 +54,7 @@ pub mod ordering;
 pub mod perspective_instance;
 #[cfg(test)]
 mod read_back_round_trip_tests;
+pub mod scope_index;
 pub mod sdna;
 pub mod shacl_parser;
 pub mod sparql_store;
@@ -177,6 +178,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     // wasm32: the boot bar's "restoring <space> (n of m)" — each task's index in the plan.
     #[cfg(target_arch = "wasm32")]
     let total = handles.len() as u32;
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     for (index, handle) in handles.into_iter().enumerate() {
         let handle_clone = handle.clone();
 
@@ -311,40 +313,9 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // reintroduce a migration keyed on SHACL property shapes, never a
             // blanket rewrite.
 
-            // Rebuild SPARQL index from existing links
-            // Skip SPARQL rebuild if persistent store already has data
-            if p.sparql_store.has_data() {
-                log::info!(
-                    "✅ SPARQL store for perspective {} already has data, skipping rebuild",
-                    handle_clone.uuid
-                );
-            } else {
-                match p.get_links(&LinkQuery::default()).await {
-                    Ok(links) => {
-                        if !links.is_empty() {
-                            log::info!(
-                                "🔄 SPARQL REBUILD: Syncing {} links for perspective {}",
-                                links.len(),
-                                handle_clone.uuid
-                            );
-                            if let Err(e) = p.sync_existing_links_to_sparql(&links) {
-                                log::error!(
-                                    "Failed to sync links to SPARQL for perspective {}: {}",
-                                    handle_clone.uuid,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Failed to get links for SPARQL sync in perspective {}: {}",
-                            handle_clone.uuid,
-                            e
-                        );
-                    }
-                }
-            }
+            // Type rules are in memory only. Reinstall them after the startup
+            // sweep and migrations so the index reflects the surviving links.
+            p.refresh_type_index();
 
             // wasm32: close the boot log's split for this perspective (same phase — the
             // `phase perspective <label> took` line ends at the next emit, which also ends
@@ -931,8 +902,8 @@ pub async fn import_perspective(
     // would convert back at the store boundary. Missing status defaults to
     // Local, matching the previous decorate path (not Shared).
     // A link in the store's own metadata vocabulary is skipped, as
-    // `SparqlStore::reload` and `import_links_file` skip it: no store keeps
-    // one, and the write path refuses it, which would fail the whole import.
+    // `import_links_file` skips it: no store keeps one, and the write path
+    // refuses it, which would fail the whole import.
     let additions: Vec<crate::types::LinkExpression> = instance
         .links
         .into_iter()

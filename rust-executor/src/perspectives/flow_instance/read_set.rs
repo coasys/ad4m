@@ -300,17 +300,6 @@ fn reverified_link(link: &DecoratedLinkExpression) -> DecoratedLinkExpression {
     link
 }
 
-/// Does a re-decorated link count?
-///
-/// **`== Some(true)`, never `!= Some(false)`.** The two forms differ on
-/// `None`, which means *never evaluated* — precisely the state this gate
-/// exists to reject. `!= Some(false)` is a fail-open wearing the shape of a
-/// fail-closed: it admits an unevaluated link, and on a value that arrived
-/// over the wire `None` is one field a sender omits.
-fn link_counts(link: &DecoratedLinkExpression) -> bool {
-    link.proof.valid == Some(true)
-}
-
 /// One role instance's carried history, stripped of its locality claims.
 ///
 /// Nothing is dropped here: [`RoleGrantEvidence::resolve`] recomputes every

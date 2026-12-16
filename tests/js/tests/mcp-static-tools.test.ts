@@ -109,7 +109,7 @@ const CHANNEL_SHACL = JSON.stringify({
     ],
     constructor_actions: [
         { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_channel", local: false },
-        { action: "addLink", source: "this", predicate: "rdf://type", target: "flux://Channel", local: false }
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Channel", local: false }
     ],
     destructor_actions: []
 });
@@ -135,7 +135,7 @@ const MESSAGE_SHACL = JSON.stringify({
     ],
     constructor_actions: [
         { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_message", local: false },
-        { action: "addLink", source: "this", predicate: "rdf://type", target: "flux://Message", local: false }
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Message", local: false }
     ],
     destructor_actions: []
 });
@@ -162,7 +162,7 @@ const USER_SHACL = JSON.stringify({
         }
     ],
     constructor_actions: [
-        { action: "addLink", source: "this", predicate: "rdf://type", target: "ns://User", local: false }
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "ns://User", local: false }
     ],
     destructor_actions: []
 });
@@ -211,7 +211,7 @@ const POST_SHACL = JSON.stringify({
         }
     ],
     constructor_actions: [
-        { action: "addLink", source: "this", predicate: "rdf://type", target: "ns://Post", local: false }
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "ns://Post", local: false }
     ],
     destructor_actions: []
 });

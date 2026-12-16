@@ -108,7 +108,7 @@ pub(crate) const AUTO_PROCESSOR_CLASS: &str = "ad4m://AutoProcessor";
 
 /// Hard-wired SDNA for the [`AUTO_PROCESSOR_CLASS`] subject class.
 ///
-/// No dedicated `rdf://type` flag by design (Nico 2026-08-19: "type flags
+/// No dedicated `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` flag by design (Nico 2026-08-19: "type flags
 /// are an anti-pattern for subject classes; match over all the properties
 /// instead"). Conformance is entirely by the presence of the required
 /// scalars: a node with `processor_id` + `source_scope_query` +
@@ -1003,7 +1003,7 @@ mod tests {
         p.add_links(
             vec![Link {
                 source: processor_node("partial"),
-                predicate: Some("rdf://type".into()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
                 target: AUTO_PROCESSOR_CLASS.into(),
             }],
             LinkStatus::Shared,
@@ -1219,7 +1219,7 @@ mod tests {
     async fn interpretation_classes_are_stored_by_iri() {
         let task = |ns: &str| {
             format!(
-                r#"{{"target_class":"{ns}://Task","constructor_actions":[{{"action":"addLink","source":"this","predicate":"rdf://type","target":"{ns}://Task"}}],"properties":[]}}"#
+                r#"{{"target_class":"{ns}://Task","constructor_actions":[{{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}],"properties":[]}}"#
             )
         };
         let (b, c) = (task("b"), task("c"));

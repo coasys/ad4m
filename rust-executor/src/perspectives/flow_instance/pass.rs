@@ -377,7 +377,7 @@ pub async fn run_flow_consensus_pass(
             // But the state is news to this agent's clients — until now they
             // had nothing to show — so the event goes out, marked.
             FlowReplicaState::publish_state_changed(
-                &perspective,
+                perspective,
                 &FlowStateChangedEvent {
                     perspective_uuid: uuid.clone(),
                     agent_did: agent_did.clone(),
@@ -399,7 +399,7 @@ pub async fn run_flow_consensus_pass(
         };
         if from != derived.state || !recorded.newly_marked.is_empty() {
             FlowReplicaState::publish_state_changed(
-                &perspective,
+                perspective,
                 &FlowStateChangedEvent {
                     perspective_uuid: uuid.clone(),
                     agent_did: agent_did.clone(),

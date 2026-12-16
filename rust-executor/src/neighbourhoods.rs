@@ -335,15 +335,15 @@ mod tests {
         let cached = crate::perspectives::cached_perspective_handle(&link_language).unwrap();
         for (email, did) in emails.iter().zip(&dids) {
             assert!(
-                in_memory.owners.as_ref().unwrap().contains(&did),
+                in_memory.owners.as_ref().unwrap().contains(did),
                 "lost {email} in memory"
             );
             assert!(
-                stored.owners.as_ref().unwrap().contains(&did),
+                stored.owners.as_ref().unwrap().contains(did),
                 "lost {email} in the db"
             );
             assert!(
-                cached.owners.as_ref().unwrap().contains(&did),
+                cached.owners.as_ref().unwrap().contains(did),
                 "lost {email} in the signal routing cache"
             );
         }
@@ -521,7 +521,7 @@ mod tests {
         );
         for (email, did) in emails.iter().zip(&dids) {
             assert!(
-                persisted.owners.as_ref().unwrap().contains(&did),
+                persisted.owners.as_ref().unwrap().contains(did),
                 "lost {email}"
             );
         }
