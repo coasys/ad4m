@@ -43,7 +43,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/held_memory.rs` | the heap a held fold takes per event (a counting allocator; the bound stated under "Held folds") |
 | `tests/miss.rs` | a miss in the held folds checks no stored signature (every stored proof replaced, the miss still folds; a new event is still checked); the per-log budget (`log-too-large`) on the live part and the whole fold, a `rotate` taken past either, the owner's recovery from a log a thief padded (rotate, revoke the thief's bot keys, add a device), and pad-revoke-pad stopped at the whole-fold bound |
 | `tests/miss_cost.rs` | ignored: the wall time of one signed request on a miss on a full rotation log; of a rival that does not replay on a held full rotation log (`-- --ignored --nocapture`, release) |
-| `tests/transfer.rs` | export then import: heads byte-equal, logs, agents, private, key index and freeze state the same; a tampered line; importing twice; another head key; a missing database |
+| `tests/transfer.rs` | export then import: heads byte-equal, logs, agents, private, key index and freeze state the same; a tampered line; importing twice; another head key; a missing database; a database from before the `records` table |
 | `tests/serve.rs` | the `serve` process stops cleanly on SIGTERM and SIGINT |
 | `examples/test_agent.rs` | the test person over JSON lines, for the agent language suites |
 | `Dockerfile` | the container image (build from the repo root) |
@@ -343,7 +343,8 @@ tests name them by these names.
 - **Export and import**: `identity-store export [--db <file>]` streams every identity of the
   database (default `IDENTITY_STORE_DB`) as NDJSON on stdout, reading the file directly and
   read-only (a missing file is an error and creates nothing) in one read transaction, so every
-  line comes from one snapshot while the store keeps serving; a count goes to stderr.
+  line comes from one snapshot while the store keeps serving; a count goes to stderr. A file from
+  before the `records` table exports with no private records (it can hold none).
   `identity-store import [--db <new-file>]` reads NDJSON on stdin into the database through the
   functions the routes use: the fold of every event, first-event authentication, fork recording
   with the one-fork-per-master rule (so the freeze state follows), the key index, the feed, the
