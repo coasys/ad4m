@@ -169,27 +169,26 @@ the export.
 IMAGE=ghcr.io/coasys/identity-store@sha256:<digest>
 VOLUME=coasys-identity-store-<env>-data
 # The export holds every sealed private record: it goes into a new folder only you can read.
-EXPORT=$(mktemp -d)/store.ndjson
+DIR=$(mktemp -d) && EXPORT=$DIR/store.ndjson   # the commands below stop when EXPORT is unset
 # The old key, owned by the container's user.
 docker run --rm --user 0 --entrypoint install -v <old-dir>:/old:ro -v "$VOLUME:/data" "$IMAGE" \
   -o identity-store -g identity-store -m 600 /old/store-key /data/store-key
 # Export opens the file read-only, but SQLite writes the `-shm` file of a WAL database beside it.
-docker run --rm --user 0 -v <old-dir>:/old "$IMAGE" export --db /old/identity-store.sqlite > "$EXPORT"
-docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < "$EXPORT"
+docker run --rm --user 0 -v <old-dir>:/old "$IMAGE" export --db /old/identity-store.sqlite > "${EXPORT:?}"
+docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < "${EXPORT:?}"
 ```
 
 Expect `exported <n> identities and <m> did:key agent records` from the export and `imported <n>
 identities and <m> did:key agent records, 0 lines failed` from the import. Keep the old folder
 until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes), then
-delete the folder of `$EXPORT` (also after a failed run).
+delete `$DIR` (also after a failed run).
 
 The nonces and the feed do not move. A signed request expires within 300 seconds by the clock of
-the store that checks it (`MAX_AHEAD_S`, `PRE_AUTH_MAX_AHEAD_S`). So route traffic to the new store
-no sooner than 10 minutes after the old store stopped: no request the old store took can then be
-used again. On two hosts, the margin over 300 seconds holds only while their clocks agree: both
-must show `System clock synchronized: yes` in `timedatectl` (NTP keeps them within a second). One
-host has one clock. The replay rebuilds the feed with new cursors, so a mirror (`FEED_TOKEN`) reads it again from the start, not from its
-old `after`.
+the store that checks it (`MAX_AHEAD_S`, `PRE_AUTH_MAX_AHEAD_S`). The commands above run the old
+and the new store on one host, so both stores read one clock. Route traffic to the new store no
+sooner than 300 seconds after the old store stopped: no request the old store took can then be used
+again. The replay rebuilds the feed with new cursors, so a mirror (`FEED_TOKEN`) reads it again from
+the start, not from its old `after`.
 
 ### 5. The route to the host port
 
