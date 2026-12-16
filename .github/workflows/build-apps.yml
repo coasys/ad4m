@@ -300,9 +300,11 @@ jobs:
 
       # Caches the Gradle distribution and the Maven dependencies, so a build does not fail
       # when Maven Central or GitHub limits the downloads. This workflow never runs on the
-      # default branch, so the job also writes the cache.
+      # default branch, so the job also writes the cache. `basic` is the MIT-licensed cache on
+      # actions/cache; the default provider is proprietary and runs under Gradle's own terms.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
+          cache-provider: basic
           cache-read-only: false
 
       - name: Install cargo-ndk
