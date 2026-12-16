@@ -2111,6 +2111,63 @@ describe('ApiClient when the executor refuses the token', () => {
     })
 })
 
+describe('ApiClient onInsufficientCredits', () => {
+    const BODY = 'Insufficient compute credits'
+    let insufficient: jest.Mock
+    beforeEach(() => {
+        insufficient = jest.fn()
+        client.onInsufficientCredits(insufficient)
+    })
+
+    it.each([400, 403])('fires with the RpcError on a %i reply carrying the text, and the call still rejects', async (status) => {
+        const promise = call('perspective.addLink', { uuid: 'u' })
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: status, message: BODY } })
+        const error = await promise.catch((e) => e)
+        expect(error).toBeInstanceOf(RpcError)
+        expect(error).toMatchObject({ status, body: BODY })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+        expect(insufficient).toHaveBeenCalledWith(error)
+    })
+
+    it('fires at any status, including a message that wraps the text', async () => {
+        const promise = call('ai.prompt', { model: 'm' })
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 500, message: `billing failed: ${BODY}` } })
+        await expect(promise).rejects.toMatchObject({ status: 500 })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not fire for other errors', async () => {
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 500, message: 'boom' } })
+        await expect(promise).rejects.toMatchObject({ status: 500, body: 'boom' })
+        expect(insufficient).not.toHaveBeenCalled()
+    })
+
+    it('stops firing once unsubscribed', async () => {
+        const off = client.onInsufficientCredits(insufficient)
+        off()
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 403, message: BODY } })
+        await expect(promise).rejects.toMatchObject({ status: 403 })
+        expect(insufficient).not.toHaveBeenCalled()
+    })
+
+    it('a throwing callback does not break the reject', async () => {
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+        client.onInsufficientCredits(() => { throw new Error('callback boom') })
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 403, message: BODY } })
+        await expect(promise).rejects.toMatchObject({ name: 'RpcError', status: 403, body: BODY })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+        errors.mockRestore()
+    })
+})
+
 describe('long calls', () => {
     beforeEach(() => jest.useFakeTimers())
     afterEach(() => jest.useRealTimers())
