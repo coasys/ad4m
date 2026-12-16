@@ -1021,9 +1021,12 @@ mod tests {
     /// refused before the wipe: the files are as they were, and neither `on_reset` nor `init` ran.
     #[test]
     fn reset_with_a_refused_seed_leaves_the_folder_unchanged() {
-        let dir = std::env::temp_dir().join(format!("ad4m-cli-reset-{}", std::process::id()));
-        let outside =
-            std::env::temp_dir().join(format!("ad4m-cli-reset-seeds-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ad4m-cli-reset-refused-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!(
+            "ad4m-cli-reset-refused-seeds-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1229,16 +1232,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir.join("my-seed.json"), "{the seed}").unwrap();
+        std::fs::write(dir.join("my-seed.json"), seed_of(own_network())).unwrap();
         let seed_path = dir.join("my-seed.json").to_str().unwrap().to_string();
         let path = Some(dir.to_str().unwrap().to_string());
         let holder = dir.clone();
         let init = move |_: Option<String>, seed: Option<String>| {
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
-                "{the seed}"
+                seed_of(own_network())
             );
-            std::fs::write(holder.join("mainnet_seed.seed"), "{the seed}")?;
+            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_network()))?;
             Ok(())
         };
         init_with_operator(
@@ -1253,7 +1256,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-            "{the seed}"
+            seed_of(own_network())
         );
         assert!(
             !dir.join("my-seed.json").exists(),
@@ -1276,7 +1279,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(outside.join("seed.json"), "{outside seed}").unwrap();
+        std::fs::write(outside.join("seed.json"), seed_of(own_network())).unwrap();
         std::os::unix::fs::symlink(outside.join("seed.json"), dir.join("alias.seed")).unwrap();
         let alias = dir.join("alias.seed").to_str().unwrap().to_string();
         let holder = dir.clone();
@@ -1285,9 +1288,9 @@ mod tests {
             // path did not survive the wipe.
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
-                "{outside seed}"
+                seed_of(own_network())
             );
-            std::fs::write(holder.join("mainnet_seed.seed"), "{outside seed}")?;
+            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_network()))?;
             Ok(())
         };
         init_with_operator(
@@ -1302,7 +1305,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-            "{outside seed}"
+            seed_of(own_network())
         );
         assert!(
             !dir.join("alias.seed").exists(),
@@ -1310,7 +1313,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(outside.join("seed.json")).unwrap(),
-            "{outside seed}",
+            seed_of(own_network()),
             "the outside target survives"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1328,7 +1331,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("child")).unwrap();
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir.join("seed.json"), "{the seed}").unwrap();
+        std::fs::write(dir.join("seed.json"), seed_of(own_network())).unwrap();
         let spelling = dir.join("child").join("..").to_str().unwrap().to_string();
         let canonical = dir.canonicalize().unwrap();
         let seed_path = dir.join("seed.json").to_str().unwrap().to_string();
@@ -1339,9 +1342,9 @@ mod tests {
             assert_eq!(data_path.as_deref(), holder.to_str());
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
-                "{the seed}"
+                seed_of(own_network())
             );
-            std::fs::write(holder.join("mainnet_seed.seed"), "{the seed}")?;
+            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_network()))?;
             Ok(())
         };
         init_with_operator(
@@ -1361,7 +1364,7 @@ mod tests {
         assert!(!dir.join("child").exists(), "the wiped child stays gone");
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-            "{the seed}"
+            seed_of(own_network())
         );
         // The operator was recorded on the canonical database.
         let refused = record_operator(&database_path(canonical.to_str()), B)
@@ -1480,7 +1483,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(dir2.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir2.join("seed.json"), "{a seed}").unwrap();
+        std::fs::write(dir2.join("seed.json"), seed_of(own_network())).unwrap();
         let cleaned = std::cell::Cell::new(0);
         let err = init_with_operator(
             Some(dir2.to_str().unwrap().to_string()),
