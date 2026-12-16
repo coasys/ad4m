@@ -1622,7 +1622,7 @@ pub async fn create_proposal(
 
 /// What a failed `create_proposal` means for the paying user. A host that never joined
 /// the network and one still syncing it are the two states the caller can act on; the
-/// rest reports the raw error.
+/// rest is logged for the operator and answered in plain words.
 pub fn proposal_error_message(e: &AnyError) -> String {
     let error = e.to_string();
     if error.contains("membrane proof") || error.contains("not installed") {
@@ -1631,7 +1631,9 @@ pub fn proposal_error_message(e: &AnyError) -> String {
         "The host is still syncing the Unyt currency network. Please try again in a few minutes."
             .to_string()
     } else {
-        format!("Failed to create HoloFuel payment proposal: {error}")
+        error!("Failed to create HoloFuel payment proposal: {error}");
+        "The host could not create the payment request. Try again later, or ask the host operator."
+            .to_string()
     }
 }
 
@@ -5217,7 +5219,11 @@ mod tests {
         );
         assert_eq!(
             proposal_error_message(&deno_core::anyhow::anyhow!("zome timed out")),
-            "Failed to create HoloFuel payment proposal: zome timed out"
+            "The host could not create the payment request. Try again later, or ask the host operator."
         );
+        assert!(!proposal_error_message(&deno_core::anyhow::anyhow!(
+            "Conductor API error: CellError(WorkflowError(RibosomeError))"
+        ))
+        .contains("Conductor API error"));
     }
 }

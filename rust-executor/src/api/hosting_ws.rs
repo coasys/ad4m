@@ -160,6 +160,7 @@ where
         .ok_or_else(|| {
             WsRpcError::bad_request("Set your HoloFuel wallet address before requesting a payment.")
         })?;
+    check_wallet_address(&wallet)?;
     // The note goes to the counterparty and the network: it names the DID (public on the
     // network anyway), never the user's email.
     let note = format!("AD4M hosting top-up: {amount} HF for {did}");
@@ -177,6 +178,14 @@ where
     })?)
 }
 
+/// A HoloFuel wallet address is the owner's agent public key in base64 form. Anything else
+/// makes the zome fail with an error no user can read, so it never gets stored or used.
+fn check_wallet_address(address: &str) -> Result<(), WsRpcError> {
+    holochain::prelude::AgentPubKey::try_from(address)
+        .map(|_| ())
+        .map_err(|_| WsRpcError::bad_request("That is not a HoloFuel wallet address."))
+}
+
 async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: SetHotWalletAddressRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -186,6 +195,11 @@ async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value
         .ok_or_else(|| WsRpcError::forbidden("User email required"))?;
     let email = crate::agent::AgentService::email_for_did(did)
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
+
+    // A blank address clears the wallet; anything else must be an agent key.
+    if !body.address.trim().is_empty() {
+        check_wallet_address(body.address.trim())?;
+    }
 
     crate::db_backend::db_backend()
         .set_user_hot_wallet(&email, &body.address)
@@ -302,6 +316,10 @@ mod tests {
         }
     }
 
+    fn payer_key() -> String {
+        holochain::prelude::AgentPubKey::from_raw_32(vec![7; 32]).to_string()
+    }
+
     /// A paying user's session plus the `PaidHosting` guard that keeps the flag's restore
     /// bound to the test's scope.
     fn payment_context() -> (Arc<RequestContext>, PaidHosting) {
@@ -322,7 +340,7 @@ mod tests {
             )
             .unwrap();
         }
-        db.set_user_hot_wallet("hosting-payment@test", " payer-wallet ")
+        db.set_user_hot_wallet("hosting-payment@test", &format!(" {} ", payer_key()))
             .unwrap();
         (
             Arc::new(RequestContext::user_for_test(
@@ -418,7 +436,7 @@ mod tests {
             ctx,
             |amount, wallet, note| async move {
                 assert_eq!(amount, "12.5");
-                assert_eq!(wallet, "payer-wallet");
+                assert_eq!(wallet, payer_key());
                 assert!(note.contains("did:key:hosting-payment-test"));
                 assert!(!note.contains("hosting-payment@test"));
                 Ok("hosting-test-proposal".to_string())
@@ -532,7 +550,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.message,
-            "Failed to create HoloFuel payment proposal: Holochain is not running"
+            "The host could not create the payment request. Try again later, or ask the host operator."
         );
         if let Some(service) = running {
             crate::holochain_service::interface::set_holochain_service(service).await;
@@ -600,5 +618,54 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_wallet_address_that_is_not_an_agent_key_is_refused_everywhere() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let db = crate::db_backend::db_backend();
+        let plain = "That is not a HoloFuel wallet address.";
+        let err = set_hot_wallet(json!({"address":"uhCAktestwallettenant1"}), ctx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, plain);
+        // Nothing was stored: the key from the fixture is still the wallet.
+        assert_eq!(
+            db.get_user_hot_wallet("hosting-payment@test")
+                .unwrap()
+                .unwrap()
+                .trim(),
+            payer_key()
+        );
+
+        let other = holochain::prelude::AgentPubKey::from_raw_32(vec![9; 32]).to_string();
+        assert_eq!(
+            set_hot_wallet(json!({ "address": other }), ctx.clone())
+                .await
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            db.get_user_hot_wallet("hosting-payment@test")
+                .unwrap()
+                .unwrap(),
+            other
+        );
+
+        // An address stored before the check gets the same plain message, not a zome error.
+        db.set_user_hot_wallet("hosting-payment@test", "uhCAktestwallettenant1")
+            .unwrap();
+        let err = request_payment_with(
+            json!({"amountHOT":"1"}),
+            ctx,
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 400);
+        assert_eq!(err.message, plain);
     }
 }
