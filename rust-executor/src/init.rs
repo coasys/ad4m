@@ -342,11 +342,14 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
     // The listing the wipe deletes from is read under the lock: entries created
     // between the evidence check and here are removed too, and an executor that
     // started meanwhile was already refused by `take`.
+    // The seed is the folder's network stamp: it goes last, so a wipe cut short
+    // leaves its state stamped, and the other network's build still refuses it.
+    let seed = canonical.join(SEED_FILE);
     for entry in fs::read_dir(&canonical)? {
         let entry = entry?;
         let path = entry.path();
         // The held lock is kept by identity, whatever spelling lists it.
-        if lock.holds_file(&path) {
+        if lock.holds_file(&path) || path == seed {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -354,6 +357,10 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
         } else {
             fs::remove_file(&path)?;
         }
+    }
+    match fs::remove_file(&seed) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
     Ok((lock, canonical))
 }
@@ -373,8 +380,12 @@ fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Writes the seed whole or not at all (a temporary file, then one rename): the seed is the
+/// folder's network stamp, and a write cut short must not leave it unreadable.
 fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
-    fs::write(app_data_path.join(SEED_FILE), seed_file_data)?;
+    let partial = app_data_path.join(format!("{SEED_FILE}.partial"));
+    fs::write(&partial, seed_file_data)?;
+    fs::rename(&partial, app_data_path.join(SEED_FILE))?;
     info!("wrote seed file");
     Ok(())
 }

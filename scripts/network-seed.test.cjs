@@ -51,6 +51,7 @@ test('a production seal refuses the staging store, its keys and a plain-http sto
   assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: `${STAGING_STORE_URL}/` }), /is the staging store/)
   assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_KEYS: committed.identityStore.keys[0] }), /staging key/)
   assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'http://store.coasys.id' }), /not an https URL/)
+  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://example.com:bad' }), /not an https URL/)
 })
 
 test('a production seal refuses the staging store in any spelling of its origin', () => {

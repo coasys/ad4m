@@ -180,14 +180,15 @@ keeps its old `mainnet_seed.seed` (both apps run `init` only when there is none)
 reads a seed without the field as its compiled-in network's store, so that account needs nothing
 either.
 
-A build on another store passes it to the executor as two settings, named as the executor's own CLI
+A staging or dev build on another store passes it to the executor as two settings, named as the executor's own CLI
 names them: `AD4M_IDENTITY_STORE_URL` (where the store is) and `AD4M_IDENTITY_STORE_KEYS` (its
 signing keys, comma-separated multikeys — the executor accepts a head from the store only when one
 of these signed it). Given, they win over the seed's store. The Tauri app reads each from its
 run-time environment, and otherwise from the value the build was compiled with (`option_env!`), so
 a build handed to somebody carries them; the Electron app passes its environment to the executor it
 starts. Either app only passes them on: nothing in an app — this crate and the sidecar included —
-reads them to decide anything.
+reads them to decide anything. A production build refuses either setting and does not start: it
+uses only the store its sealed seed names.
 
 ```sh
 # A demo Tauri build that carries its store. Set both while compiling; cargo rebuilds when they change.

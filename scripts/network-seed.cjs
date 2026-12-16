@@ -63,7 +63,13 @@ function productionStore(env, stagingKeys) {
         'set them as variables of the repository (Settings > Secrets and variables > Actions > Variables)',
     )
   }
-  if (!/^https:\/\/[^/\s]+/.test(url)) throw new Error(`the production identity store URL ${url} is not an https URL`)
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    parsed = null
+  }
+  if (parsed?.protocol !== 'https:') throw new Error(`the production identity store URL ${url} is not an https URL`)
   if (isStagingStore(url)) {
     throw new Error('the production identity store URL is the staging store: a production build cannot use it')
   }

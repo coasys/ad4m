@@ -1033,13 +1033,16 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(dir.join("mainnet_seed.seed"), seed_of(own_network())).unwrap();
         std::fs::write(dir.join("agent.json"), "agent").unwrap();
+        // A primary marker, so the folder passes the executor-state check and only the seed
+        // check refuses the reset.
+        std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
         let path = Some(dir.to_str().unwrap().to_string());
         let session = outside.join("session.json");
         let init = |_: Option<String>, _: Option<String>| panic!("init must not run");
         let on_reset = |_: &rust_executor::exit::DataFolderLock, _: &Path| panic!("no reset");
-        for (name, text) in [
-            ("foreign.json", seed_of(other_network())),
-            ("garbage.json", "not json".to_string()),
+        for (name, text, why) in [
+            ("foreign.json", seed_of(other_network()), "network seed"),
+            ("garbage.json", "not json".to_string(), "does not parse"),
         ] {
             let supplied = outside.join(name);
             std::fs::write(&supplied, text).unwrap();
@@ -1052,7 +1055,10 @@ mod tests {
                 init,
                 on_reset,
             );
-            assert!(refused.is_err(), "{name} is refused");
+            let refusal = refused
+                .expect_err(&format!("{name} is refused"))
+                .to_string();
+            assert!(refusal.contains(why), "{name}: {refusal}");
             assert_eq!(
                 std::fs::read_to_string(dir.join("agent.json")).unwrap(),
                 "agent"
