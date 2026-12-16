@@ -7,7 +7,7 @@ on:
 
 jobs:
   # A staging merge publishes the version that is in package.json, and that version is set by hand.
-  # A version can be published once: npm refuses to overwrite one, and the launcher release is
+  # A version can be published once: npm refuses to overwrite one, and the staging prerelease is
   # tagged `v<version>`. So a merge that did not bump the version would ship binaries
   # under a tag that already names other code, while npm kept the old packages. This job refuses
   # that before anything is tagged or published. A re-run of the same commit passes: the tag and

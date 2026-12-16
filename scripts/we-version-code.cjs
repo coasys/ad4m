@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // The Android versionCode of a release version, for scripts/build-we.sh.
 // Android installs an update only over a lower versionCode, so the number has to grow with the
-// version: 0.13.1-staging.27 < 0.13.1 < 0.13.2-staging.1.
+// version: 0.13.1-staging.27 < 0.13.1 < 0.13.2-staging.1. Only the `staging` prerelease label exists.
 //
 //   node scripts/we-version-code.cjs <version>
 
 /** `major * 10^8 + minor * 10^6 + patch * 10^4 + n`: n is the prerelease number, 9999 for a final. */
 function versionCode(version) {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z-]+\.(\d+))?$/.exec(version)
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-staging\.(\d+))?$/.exec(version)
   if (!match) {
-    throw new Error(`no version code for '${version}': expected x.y.z or x.y.z-<name>.<number>`)
+    throw new Error(`no version code for '${version}': expected x.y.z or x.y.z-staging.<number>`)
   }
   const [major, minor, patch] = match.slice(1, 4).map(Number)
   const prerelease = match[4] === undefined ? 9999 : Number(match[4])

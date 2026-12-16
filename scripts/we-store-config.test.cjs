@@ -25,6 +25,11 @@ test('an empty URL or key list is refused', () => {
   assert.throws(() => storeConfig(seed, { AD4M_IDENTITY_STORE_KEYS: ' , ' }), /no identity store keys/)
 })
 
+test('a URL without keys is refused', () => {
+  assert.throws(() => storeConfig(seed, { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787' }), /AD4M_IDENTITY_STORE_KEYS/)
+  assert.deepStrictEqual(storeConfig(seed, { AD4M_IDENTITY_STORE_KEYS: 'zLocal' }), { url: 'https://store.example', keys: 'zLocal' })
+})
+
 test('the command prints the store of the seed the executor compiles in', () => {
   const { identityStore } = require(SEED)
   const env = { ...process.env }
