@@ -108,6 +108,7 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
             "runtime.importData",
             json!({ "type": "perspective", "filePath": "/nonexistent/export.json", "perspectiveUuid": "p1" }),
         ),
+        ("runtime.unytReset", json!({})),
         ("runtime.unytAgentKey", json!({})),
         (
             "runtime.unytSendHot",
@@ -136,6 +137,7 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
 async fn unyt_wallet_methods_answer_409_without_a_conductor() {
     let running = crate::holochain_service::interface::take_holochain_service().await;
     for (method, params) in [
+        ("runtime.unytReset", json!({})),
         ("runtime.unytAgentKey", json!({})),
         ("runtime.unytWalletBalance", json!({})),
         ("runtime.unytWalletHistory", json!({})),
@@ -215,6 +217,7 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
                 "runtime.unytSendHot",
                 json!({ "recipient": recipient, "amount": "1" }),
             ),
+            ("runtime.unytReset", json!({})),
             ("runtime.unytReinstallDna", json!({})),
             ("runtime.unytInitializeNetwork", json!({})),
             ("runtime.unytJoin", json!({ "provision": {} })),
@@ -256,6 +259,20 @@ async fn unyt_commit_refuses_a_proposal_that_is_no_action_hash() {
             "{params}"
         );
     }
+}
+
+// The reset answers the new Unyt agent key as `string`, no params.
+#[test]
+fn unyt_reset_is_a_string_method() {
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let specs = map.specs();
+    let reset = specs
+        .iter()
+        .find(|spec| spec.name == "runtime.unytReset")
+        .expect("runtime.unytReset is registered");
+    assert_eq!(reset.params.name, "Record<string, never>");
+    assert_eq!(reset.result.name, "string");
 }
 
 // A1: an amount that is not a positive decimal is refused before any zome call.
