@@ -29,7 +29,9 @@
 use super::class_label;
 use super::dedup::{cosine_similarity, embed_via_ai_service};
 use super::prompt::{build_interpretation_input_showing, existing_entry_json, ExistingShown};
-use super::types::{ExistingInstances, InstanceContext, ProposedInstance, TranscriptTurn};
+use super::types::{
+    ExistingInstances, InstanceContext, ProposedInstance, ProposedRemoval, TranscriptTurn,
+};
 use crate::ai_service::{estimate_task_prompt_tokens, estimate_token_count};
 use crate::perspectives::flow_context::FlowContext;
 use crate::perspectives::model_query::types::ModelShape;
@@ -128,6 +130,20 @@ impl Handles {
                     }
                 }
                 inst
+            })
+            .collect()
+    }
+
+    /// The model's removals with each handle replaced by its full id; a
+    /// string that is not a handle stays as it is and the planner drops it.
+    pub(crate) fn resolve_removals(&self, removals: Vec<ProposedRemoval>) -> Vec<ProposedRemoval> {
+        removals
+            .into_iter()
+            .map(|mut removal| {
+                if let Some(full) = self.id_of(&removal.id) {
+                    removal.id = full.to_string();
+                }
+                removal
             })
             .collect()
     }

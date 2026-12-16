@@ -4,9 +4,9 @@ use super::{
     apply_with_overlay, build_interpretation_input_showing, build_speaker_name_map, class_label,
     ensure_interpretation_task_for_model, existing_instance_context, existing_relation_links,
     identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
-    plan_interpretation_ops_resolved, resolve_already_present_with_strategy, DedupStrategy,
-    ExistingInstances, ExistingLinks, InterpretationOp, InterpretationOutput,
-    InterpretationRunCursor, TranscriptTurn,
+    plan_interpretation_ops_resolved, removal_ops, resolve_already_present_with_strategy,
+    retain_known_removals, DedupStrategy, ExistingInstances, ExistingLinks, InterpretationOp,
+    InterpretationOutput, InterpretationRunCursor, TranscriptTurn,
 };
 use crate::agent::AgentContext;
 use crate::ai_service::harness::flow_propose::{FlowProposalBuffer, FlowTransitionProposeProvider};
@@ -375,8 +375,11 @@ pub(crate) fn dedup_ops_against_existing(
                     links: novel,
                 });
             }
-            // Update ops pass through — their base already exists.
-            op @ InterpretationOp::Update { .. } => out.push(op),
+            // Update ops pass through — their base already exists. A Remove
+            // was validated against `existing` when the buffer drained.
+            op @ (InterpretationOp::Update { .. } | InterpretationOp::Remove { .. }) => {
+                out.push(op)
+            }
         }
     }
     out
@@ -455,6 +458,11 @@ pub async fn apply_interpretation_ops(
                         "apply_interpretation_ops: update_subject({class}) failed: {e:#}"
                     )
                 }),
+            // A removal is only ever staged as an overlay (`apply_with_overlay`);
+            // nothing is deleted before a person accepts it.
+            InterpretationOp::Remove { base, .. } => Err(anyhow::anyhow!(
+                "apply_interpretation_ops: Remove({base}) is staged as an overlay, never applied directly"
+            )),
             InterpretationOp::AddLinks { links, .. } => {
                 if links.is_empty() {
                     continue;
@@ -902,6 +910,7 @@ pub(super) async fn run_interpretation_once(
         // thinking-off retry. One extra model call for emptiness, total.
         if parsed.instances.is_empty()
             && parsed.flow_proposals.is_empty()
+            && parsed.removals.is_empty()
             && !transcript.is_empty()
         {
             let processor = emit_ctx
@@ -972,9 +981,11 @@ pub(super) async fn run_interpretation_once(
         let InterpretationOutput {
             instances,
             flow_proposals: llm_proposals,
+            removals,
         } = parsed;
         // Handles (`P3`) back to full ids.
         let instances = shown.handles.resolve(instances, shapes);
+        let removals = shown.handles.resolve_removals(removals);
 
         // Hard dedup guarantee: even if the model ignored the `existing` hint, an
         // already-present (class, identity value) never becomes a *new* instance.
@@ -991,13 +1002,17 @@ pub(super) async fn run_interpretation_once(
         )
         .await?;
 
-        let planned = plan_interpretation_ops_resolved(
+        let mut planned = plan_interpretation_ops_resolved(
             shapes,
             &resolved,
             base_prefix,
             &existing_ctx,
             &existing_links,
         );
+        // A removal is trusted only for a record the pass read, and never for
+        // one the same pass also updates.
+        planned.extend(removal_ops(&removals));
+        let planned = retain_known_removals(shapes, planned, &existing_ctx);
         // Filter no-op Updates: the LLM occasionally re-emits an unchanged existing
         // entry, and applying that would clear-and-rewrite scalar links for nothing.
         let ops = strip_noop_updates(perspective, shapes, planned).await?;
@@ -1503,7 +1518,7 @@ pub async fn run_interpretation_with_harness_and_model(
     // Drain the buffered ops. When `dedup_on_drain` is active (auto-processor
     // path), collapse duplicate Creates and filter stale AddLinks before
     // handing off to the overlay gate.
-    let ops = buffer.drain();
+    let ops = retain_known_removals(shapes, buffer.drain(), &existing_ctx);
     let ops = if dedup_on_drain {
         dedup_ops_against_existing(ops, &existing_ctx, shapes, &existing_links)
     } else {

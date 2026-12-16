@@ -3,7 +3,9 @@
 //! off the overlay's mandatory `kind` link.
 
 use super::classes::INTERP_OVERLAY_CLASS;
-use super::{OverlayWrite, INFERRED_PREFIX, OVERLAY_KIND_PRED};
+use super::{
+    OverlayWrite, INFERRED_PREFIX, OVERLAY_CLASS_PRED, OVERLAY_KIND_PRED, OVERLAY_REASON_PRED,
+};
 use crate::agent::AgentContext;
 use crate::perspectives::interpretation::replace_link;
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
@@ -59,6 +61,27 @@ pub(super) async fn write_overlay(
             )
             .await
             .map_err(|e| anyhow::anyhow!("write_overlay: create_subject(overlay) failed: {e:#}"))?;
+    }
+
+    replace_link(
+        perspective,
+        &ow.base,
+        OVERLAY_CLASS_PRED,
+        &encode_inferred_literal(&serde_json::Value::String(ow.class.clone()))?,
+        batch_id.clone(),
+        context,
+    )
+    .await?;
+    if let Some(reason) = &ow.reason {
+        replace_link(
+            perspective,
+            &ow.base,
+            OVERLAY_REASON_PRED,
+            &encode_inferred_literal(&serde_json::Value::String(reason.clone()))?,
+            batch_id.clone(),
+            context,
+        )
+        .await?;
     }
 
     for (pred, value) in &ow.inferred {

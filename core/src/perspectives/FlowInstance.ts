@@ -56,9 +56,12 @@
  * A state with no `requires` guard is **never** proposed by the engine, on
  * any replica, ever — `flow_evaluator`'s auto-proposal composer skips it by
  * design. Nothing in the graph implies a human started work; they said so.
- * So states like "in progress" and "in review" only ever advance through
- * `proposeTransition`. This is a permanent contract, not a gap: wire the
- * button, or the instance sits there.
+ * So states like "in progress" and "in review" advance through
+ * `proposeTransition`, or through a conversation move: an interpretation
+ * pass's own `{Flow}_propose_transition` call, once the semantic check
+ * confirms it. That move mints a proposal whose proposer casts no vote, so it
+ * waits for one person to accept it. Wire the button, or the instance sits
+ * there until someone says so in conversation.
  */
 
 import { PerspectiveProxy } from "./PerspectiveProxy";

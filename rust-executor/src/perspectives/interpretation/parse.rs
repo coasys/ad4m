@@ -9,8 +9,9 @@ pub fn parse_interpretation_response(raw: &str) -> anyhow::Result<Vec<ProposedIn
     parse_interpretation_output(raw).map(|out| out.instances)
 }
 
-/// Parse a raw LLM response into instances plus flow proposals. Accepts the
-/// wrapping object `{ "instances": [...], "flow_proposals": [...] }` as well
+/// Parse a raw LLM response into instances plus flow proposals and removals.
+/// Accepts the wrapping object
+/// `{ "instances": [...], "flow_proposals": [...], "removals": [...] }` as well
 /// as a bare array of instances.
 pub fn parse_interpretation_output(raw: &str) -> anyhow::Result<InterpretationOutput> {
     let cleaned = clean_llm_json(raw);
@@ -32,6 +33,7 @@ pub fn parse_interpretation_output(raw: &str) -> anyhow::Result<InterpretationOu
             instances: serde_json::from_value(value)
                 .map_err(|e| anyhow::anyhow!("interpretation JSON parse failed: {e}"))?,
             flow_proposals: Vec::new(),
+            removals: Vec::new(),
         }),
         serde_json::Value::Object(_) => serde_json::from_value(value)
             .map_err(|e| anyhow::anyhow!("interpretation JSON parse failed: {e}")),
@@ -50,7 +52,9 @@ pub fn parse_interpretation_output(raw: &str) -> anyhow::Result<InterpretationOu
 fn is_wrapper_object(v: &serde_json::Value) -> bool {
     v.as_object()
         .map(|o| {
-            (o.contains_key("instances") || o.contains_key("flow_proposals"))
+            (o.contains_key("instances")
+                || o.contains_key("flow_proposals")
+                || o.contains_key("removals"))
                 && !o.contains_key("class")
         })
         .unwrap_or(false)
@@ -180,8 +184,8 @@ fn clean_llm_json(raw: &str) -> String {
 /// deserializes fine but is rejected by the non-empty requirement, or it
 /// would silently yield zero instances with the real payload sitting right
 /// behind it. A wrapper counts as non-empty when either `instances` or
-/// `flow_proposals` carries entries — a proposals-only payload is real
-/// work.
+/// `flow_proposals` or `removals` carries entries — a proposals-only or
+/// removals-only payload is real work.
 ///
 /// Load-bearing detail: `InterpretationOutput::instances` has NO
 /// `#[serde(default)]`, which is what makes a prose object like
@@ -193,7 +197,11 @@ fn parses_as_nonempty_interpretation_payload(candidate: &str) -> bool {
             .map(|instances| !instances.is_empty())
             .unwrap_or(false),
         Ok(v @ serde_json::Value::Object(_)) => serde_json::from_value::<InterpretationOutput>(v)
-            .map(|out| !out.instances.is_empty() || !out.flow_proposals.is_empty())
+            .map(|out| {
+                !out.instances.is_empty()
+                    || !out.flow_proposals.is_empty()
+                    || !out.removals.is_empty()
+            })
             .unwrap_or(false),
         _ => false,
     }
@@ -652,6 +660,44 @@ mod tests {
                 .unwrap();
         assert_eq!(wrapped.instances.len(), 1);
         assert!(wrapped.flow_proposals.is_empty());
+    }
+
+    #[test]
+    fn output_carries_removals_and_a_removals_only_payload_is_real_work() {
+        let raw = r#"Result: {"instances":[],"removals":[{"class":"Task","id":"P3","reason":"duplicate"},{"class":"Task","id":"ad4m://task/9"}]}"#;
+        let out = parse_interpretation_output(raw).unwrap();
+        assert!(out.instances.is_empty());
+        assert_eq!(
+            out.removals,
+            vec![
+                ProposedRemoval {
+                    class: "Task".into(),
+                    id: "P3".into(),
+                    reason: Some("duplicate".into()),
+                },
+                ProposedRemoval {
+                    class: "Task".into(),
+                    id: "ad4m://task/9".into(),
+                    reason: None,
+                },
+            ]
+        );
+        // Prose with an object of its own must not hide the removals.
+        let after_prose = r#"Config: {"model":"gemma3"}. {"instances":[],"removals":[{"class":"Task","id":"a"}]}"#;
+        assert_eq!(
+            parse_interpretation_output(after_prose)
+                .unwrap()
+                .removals
+                .len(),
+            1
+        );
+
+        let bare = parse_interpretation_output(r#"[{"class":"Task","title":"A"}]"#).unwrap();
+        assert!(bare.removals.is_empty());
+        assert!(
+            parse_interpretation_output(r#"{"instances":[],"removals":[{"class":"Task"}]}"#)
+                .is_err()
+        );
     }
 
     #[test]

@@ -831,7 +831,11 @@ pub(crate) async fn seed_llm_overlay(
             .clone();
         inferred.insert(pred, value.clone());
     }
-    super::interpretation::seed_overlay(perspective, base, inferred, ctx)
+    let class = crate::perspectives::interpretation::class_label(
+        &shape.target_class,
+        std::slice::from_ref(shape),
+    );
+    super::interpretation::seed_overlay(perspective, base, &class, inferred, ctx)
         .await
         .expect("seed_llm_overlay: seed_overlay");
 }

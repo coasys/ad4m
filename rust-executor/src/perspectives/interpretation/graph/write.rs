@@ -2,7 +2,7 @@ use super::*;
 use crate::agent::AgentContext;
 use crate::perspectives::interpretation::dedup::Resolution;
 use crate::perspectives::interpretation::types::{
-    ExistingInstances, ExistingLinks, InterpretationOp, ProposedInstance,
+    ExistingInstances, ExistingLinks, InterpretationOp, ProposedInstance, ProposedRemoval,
 };
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
@@ -86,6 +86,60 @@ pub fn plan_interpretation_ops(
     base_prefix: &str,
 ) -> Vec<InterpretationOp> {
     plan_interpretation_ops_with_context(shapes, proposed, base_prefix, &ExistingInstances::new())
+}
+
+/// The model's removals as [`InterpretationOp::Remove`] ops, unchecked: pass
+/// the planned ops plus these through [`retain_known_removals`].
+pub fn removal_ops(removals: &[ProposedRemoval]) -> Vec<InterpretationOp> {
+    removals
+        .iter()
+        .map(|removal| InterpretationOp::Remove {
+            base: removal.id.clone(),
+            class: removal.class.clone(),
+            reason: removal.reason.clone().filter(|r| !r.trim().is_empty()),
+        })
+        .collect()
+}
+
+/// Keep a [`InterpretationOp::Remove`] only when it is trusted the way an `id`
+/// on an update is: its base must be an existing instance of the same class
+/// that the pass read (`existing`, the budgeted context the model was shown).
+/// A hallucinated id, an id of another class, an unknown class, a repeat, or a
+/// record the same pass also writes (an `Update` of it) is dropped, never
+/// applied. Other ops pass through in order.
+pub fn retain_known_removals(
+    shapes: &[ModelShape],
+    ops: Vec<InterpretationOp>,
+    existing: &ExistingInstances,
+) -> Vec<InterpretationOp> {
+    let updated: HashSet<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            InterpretationOp::Update { base, .. } => Some(base.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut removed: HashSet<String> = HashSet::new();
+    ops.into_iter()
+        .filter(|op| {
+            let InterpretationOp::Remove { base, class, .. } = op else {
+                return true;
+            };
+            let known_class = shapes
+                .iter()
+                .any(|s| class_label(&s.target_class, shapes) == *class);
+            let is_record = existing
+                .get(base)
+                .is_some_and(|entries| entries.iter().any(|ctx| ctx.class == *class));
+            if !known_class || !is_record {
+                log::debug!(
+                    "interpretation: dropping removal of {base:?} (class {class}): not an existing record of that class"
+                );
+                return false;
+            }
+            !updated.contains(base) && removed.insert(base.clone())
+        })
+        .collect()
 }
 
 /// Turn proposed instances into create/update/add-links ops (Phase 2:
@@ -474,6 +528,77 @@ mod tests {
     use super::*;
     use crate::perspectives::interpretation::*;
     use crate::perspectives::interpretation_test_support::*;
+
+    fn remove_of(base: &str, class: &str) -> InterpretationOp {
+        InterpretationOp::Remove {
+            base: base.to_string(),
+            class: class.to_string(),
+            reason: None,
+        }
+    }
+
+    fn existing_intention(id: &str) -> ExistingInstances {
+        existing_map(vec![InstanceContext {
+            id: id.to_string(),
+            title: "t".to_string(),
+            class: "Intention".to_string(),
+            properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
+        }])
+    }
+
+    /// A removal is trusted like an update's `id`: only a record of that class
+    /// the pass read. Hallucinated ids, another class, an unknown class, a
+    /// repeat and a record the same pass updates are dropped.
+    #[test]
+    fn removals_are_kept_only_for_known_records_of_their_class() {
+        let shapes = vec![shape_from_sdna("Intention", INTENTION_SDNA)];
+        let existing = existing_intention("soa://existing/1");
+        let removals = vec![
+            ProposedRemoval {
+                class: "Intention".into(),
+                id: "soa://existing/1".into(),
+                reason: Some("  ".into()),
+            },
+            ProposedRemoval {
+                class: "Intention".into(),
+                id: "soa://hallucinated".into(),
+                reason: None,
+            },
+        ];
+        let ops = removal_ops(&removals);
+        assert_eq!(
+            ops[0],
+            remove_of("soa://existing/1", "Intention"),
+            "a blank reason is no reason"
+        );
+        assert_eq!(
+            retain_known_removals(&shapes, ops, &existing),
+            vec![remove_of("soa://existing/1", "Intention")],
+            "the hallucinated id is dropped, the known one kept"
+        );
+
+        let wrong_class = vec![remove_of("soa://existing/1", "Belief")];
+        assert!(retain_known_removals(&shapes, wrong_class, &existing).is_empty());
+
+        let twice = vec![
+            remove_of("soa://existing/1", "Intention"),
+            remove_of("soa://existing/1", "Intention"),
+        ];
+        assert_eq!(retain_known_removals(&shapes, twice, &existing).len(), 1);
+
+        let update = InterpretationOp::Update {
+            base: "soa://existing/1".into(),
+            class: "Intention".into(),
+            values: serde_json::Map::new(),
+        };
+        let both = vec![update.clone(), remove_of("soa://existing/1", "Intention")];
+        assert_eq!(
+            retain_known_removals(&shapes, both, &existing),
+            vec![update],
+            "a record the pass also updates is not removed in the same pass"
+        );
+    }
 
     #[test]
     fn plan_ops_creates_without_id_and_updates_with_id() {

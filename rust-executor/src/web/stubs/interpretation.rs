@@ -194,6 +194,8 @@ pub mod overlay {
         pub base: String,
         pub kind: String,
         pub run: Option<String>,
+        pub class: Option<String>,
+        pub reason: Option<String>,
         pub inferred: Vec<(String, serde_json::Value)>,
     }
 

@@ -218,6 +218,9 @@ pub(crate) fn record_minted_state(
 /// `create_subject` writes values only through setters. The engine's own
 /// commitment must not depend on which shape a client registered. Each
 /// target is resolved exactly as the hardwired setter would (#1127).
+/// `proposer_abstains` writes the proposer-signed
+/// [`PROPOSER_ABSTAINS_PREDICATE`](crate::perspectives::flow_instance::atom::PROPOSER_ABSTAINS_PREDICATE)
+/// link, so the mint is not the proposer's vote and the edge waits for a person.
 /// `rationale` is written only when `Some` and non-empty. `runUri` is not
 /// written; engine-emitted proposals do not track back to a run today.
 ///
@@ -245,6 +248,7 @@ pub(crate) async fn write_flow_transition_proposal(
     evidence_hash: &str,
     outputs: Option<&[crate::perspectives::flow_evaluator::EvidenceItem]>,
     rationale: Option<&str>,
+    proposer_abstains: bool,
     batch_id: Option<String>,
     context: &AgentContext,
 ) -> anyhow::Result<String> {
@@ -324,7 +328,22 @@ pub(crate) async fn write_flow_transition_proposal(
             anyhow::anyhow!("write_flow_transition_proposal: create_subject failed: {e:#}")
         })?;
 
+    // Written as a link, like the collections, so a client's own shape for the
+    // class (no setter for it) cannot drop the mark.
     let mut links = Vec::new();
+    if proposer_abstains {
+        links.push(Link {
+            source: uri.clone(),
+            predicate: Some(
+                crate::perspectives::flow_instance::atom::PROPOSER_ABSTAINS_PREDICATE.to_string(),
+            ),
+            target: ad4m_literal::Literal::from_string("true".to_string())
+                .to_url()
+                .map_err(|e| {
+                    anyhow::anyhow!("write_flow_transition_proposal: abstain mark: {e:#}")
+                })?,
+        });
+    }
     for (property, predicate, elements) in collections {
         for element in elements {
             let target = perspective

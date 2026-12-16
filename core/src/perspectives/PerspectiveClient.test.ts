@@ -621,11 +621,17 @@ describe('PerspectiveClient builds SDK classes from wire data', () => {
         expect(link.status).toBe('SHARED')
     })
 
-    it('interpretationOverlays narrows kind to create | update', async () => {
-        mockCall.mockResolvedValue([{ base: 'b', kind: 'create', run: null, inferred: [['p', 1]] }])
+    it('interpretationOverlays narrows kind to create | update | remove', async () => {
+        mockCall.mockResolvedValue([
+            { base: 'b', kind: 'create', run: null, class: null, reason: null, inferred: [['p', 1]] },
+            { base: 'c', kind: 'remove', run: 'r', class: 'Task', reason: 'duplicate', inferred: [] },
+            { base: 'd', kind: 'other', run: null, class: null, reason: null, inferred: [] },
+        ])
         const client = new PerspectiveClient('http://localhost:12000', 'token')
         expect(await client.interpretationOverlays('u')).toEqual([
-            { base: 'b', kind: 'create', run: null, inferred: [['p', 1]] },
+            { base: 'b', kind: 'create', run: null, class: null, reason: null, inferred: [['p', 1]] },
+            { base: 'c', kind: 'remove', run: 'r', class: 'Task', reason: 'duplicate', inferred: [] },
+            { base: 'd', kind: 'update', run: null, class: null, reason: null, inferred: [] },
         ])
     })
 

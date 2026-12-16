@@ -103,6 +103,12 @@ pub const OUTPUTS_HASH_TAG: &str = "ad4m-flow-outputs/v2";
 pub const PROPOSAL_NONCE_PREDICATE: &str = "ad4m://flow/nonce";
 /// Domain tag of a proposal's content-addressed URI ([`proposal_uri`]).
 pub const PROPOSAL_URI_TAG: &str = "ad4m-flow-proposal-uri/v1";
+/// Proposal → `true`, signed by the proposer: the proposer withholds its own
+/// vote. A proposal the engine mints from a conversation (a pass's own
+/// `{Flow}_propose_transition` call into a state without a `requires` guard)
+/// carries it, so the mint does not count as a vote and the edge waits for a
+/// person to accept. Only the proposer's own link counts. `literal:string:`-encoded.
+pub const PROPOSER_ABSTAINS_PREDICATE: &str = "ad4m://flow/proposer_abstains";
 /// Proposal → `"fired"`: the engine's fired mark as it was written before
 /// #1424, as a `Local` link. Nothing writes or reads it any more — marks live
 /// in [`replica_state`](super::replica_state) — and old links under it are dead
@@ -165,8 +171,8 @@ pub struct TransitionAtom {
     /// deduplicated. What a voter loads, re-hashes and checks against
     /// `outputs_hash`; not read by the fold or by `verify_receipt`.
     pub outputs: Vec<OutputRef>,
-    /// The proposer's own vote plus every self-authored `acceptedBy`,
-    /// one per DID, earliest first.
+    /// The proposer's own vote (unless it signed [`PROPOSER_ABSTAINS_PREDICATE`])
+    /// plus every self-authored `acceptedBy`, one per DID, earliest first.
     pub votes: Vec<Vote>,
 }
 
@@ -325,8 +331,8 @@ pub fn unique_field(
     }
 }
 
-/// Every vote on this proposal: the proposer's own, cast at `proposed_at`,
-/// plus each `acceptedBy → a` link signed by `a`. One vote per DID, the
+/// Every vote on this proposal: the proposer's own, cast at `proposed_at`
+/// (none when `proposer_votes` is false), plus each `acceptedBy → a` link signed by `a`. One vote per DID, the
 /// earliest kept, ordered by parsed instant (`did`, then the original
 /// string, break the remaining ties).
 ///
@@ -344,6 +350,7 @@ pub fn valid_votes(
     links: &[DecoratedLinkExpression],
     proposer: &str,
     proposed_at: &str,
+    proposer_votes: bool,
 ) -> Vec<Vote> {
     // Who a vote counts as when quorum is pooled: the person its signer's verdict names (the
     // stored `person`), else the DID the vote names — and a bot's own DID always, since a bot
@@ -354,12 +361,14 @@ pub fn valid_votes(
     let proposer_voter = links_on(links, PROPOSER_PREDICATE)
         .find(|l| signed_by(l, &l.data.target))
         .and_then(voter_of);
-    let mut votes: Vec<(chrono::DateTime<chrono::Utc>, Vote)> = std::iter::once(Vote {
-        did: proposer.to_string(),
-        at: proposed_at.to_string(),
-        voter: proposer_voter,
-    })
-    .chain(
+    let mut votes: Vec<(chrono::DateTime<chrono::Utc>, Vote)> = proposer_votes
+        .then(|| Vote {
+            did: proposer.to_string(),
+            at: proposed_at.to_string(),
+            voter: proposer_voter,
+        })
+        .into_iter()
+        .chain(
         links_on(links, ACCEPTED_BY_PREDICATE)
             .filter(|l| signed_by(l, &l.data.target))
             .map(|l| Vote {
@@ -437,13 +446,21 @@ impl TransitionAtom {
         if uri != expected {
             return Err(AtomRejection::UriMismatch { expected });
         }
+        // Optional like the outputs commitment. It is not in the URI preimage:
+        // dropping it can only give the proposer the vote it could cast with
+        // an `acceptedBy` anyway.
+        let proposer_abstains = match unique_field(links, PROPOSER_ABSTAINS_PREDICATE, &proposer) {
+            Ok(_) => true,
+            Err(AtomRejection::MissingField(_)) => false,
+            Err(other) => return Err(other),
+        };
         let proposed_at = earliest_proposer_timestamp(links, &proposer)
             .ok_or(AtomRejection::NoParseableTimestamp)?;
         Ok(TransitionAtom {
             uri: uri.to_string(),
             from_state,
             to_state,
-            votes: valid_votes(links, &proposer, &proposed_at),
+            votes: valid_votes(links, &proposer, &proposed_at, !proposer_abstains),
             outputs: named_outputs(links, &proposer)?,
             outputs_hash,
             proposed_at,
@@ -663,6 +680,44 @@ mod tests {
         );
     }
 
+    /// A proposer that signs the abstention does not vote by minting; only
+    /// its own signed link counts, and a person's `acceptedBy` is still the
+    /// first vote.
+    #[test]
+    fn a_proposer_that_abstains_casts_no_vote_by_minting() {
+        let mut links = honest_proposal(ALICE, "review", "approved", "h1", T1);
+        links.push(link(
+            PROPOSER_ABSTAINS_PREDICATE,
+            "literal:string:true",
+            ALICE,
+            true,
+            T1,
+        ));
+        let atom = atom_of(&links).expect("an abstaining proposal is still an atom");
+        assert!(atom.votes.is_empty(), "{:?}", atom.votes);
+
+        links.push(link(ACCEPTED_BY_PREDICATE, BOB, BOB, true, T2));
+        let atom = atom_of(&links).expect("atom");
+        assert_eq!(
+            atom.votes
+                .iter()
+                .map(|v| v.did.as_str())
+                .collect::<Vec<_>>(),
+            vec![BOB]
+        );
+
+        // Someone else's abstention link is not the proposer's.
+        let mut forged = honest_proposal(ALICE, "review", "approved", "h1", T1);
+        forged.push(link(
+            PROPOSER_ABSTAINS_PREDICATE,
+            "literal:string:true",
+            BOB,
+            true,
+            T2,
+        ));
+        assert_eq!(atom_of(&forged).expect("atom").votes.len(), 1);
+    }
+
     /// Test 1. The `"test-signature"` shape: a link that claims a DID over
     /// bytes that do not verify. Identity is a signature check, so such a
     /// link is neither a proposer claim nor a vote — an `author ==`
@@ -747,7 +802,7 @@ mod tests {
         links.push(bot_link(ACCEPTED_BY_PREDICATE, person, T2));
         links.push(bot_link(ACCEPTED_BY_PREDICATE, BOT, T3));
         assert_eq!(
-            valid_votes(&links, ALICE, T1)
+            valid_votes(&links, ALICE, T1, true)
                 .iter()
                 .map(|v| (v.did.as_str(), v.voter()))
                 .collect::<Vec<_>>(),
@@ -769,7 +824,7 @@ mod tests {
             links.push(vote);
         }
         links.push(link(ACCEPTED_BY_PREDICATE, BOB, BOB, true, T3));
-        let votes = valid_votes(&links, ALICE, T1);
+        let votes = valid_votes(&links, ALICE, T1, true);
         assert_eq!(
             votes
                 .iter()

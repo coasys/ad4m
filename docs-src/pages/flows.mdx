@@ -227,9 +227,12 @@ The derivation itself re-runs no guards. Every vote it counts was cast by someon
   reachable next states and mints a proposal for each fully satisfied pair.
   That keeps a flow moving when an LLM produced the evidence but did not
   press the button. A state with **no** guard is never proposed this way —
-  nothing in the graph implies a human started work — so guard-free states
-  advance only through `proposeTransition`. An LLM's own proposal never fires
-  a transition on its own.
+  nothing in the graph implies a human started work. It advances through
+  `proposeTransition`, or when a pass's own `{Flow}_propose_transition` call
+  (confirmed by the semantic check) names it. That conversation move mints a
+  proposal that does not count the pass's own agent as a voter: it waits for
+  one person to accept it (`acceptFlowProposal`, or `proposeTransition` on the
+  same edge). An LLM's own proposal never fires a transition on its own.
 </Callout>
 
 ## Proposing and voting

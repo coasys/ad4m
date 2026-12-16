@@ -77,9 +77,39 @@ describe("PerspectiveProxy.interpretationOverlays()", function () {
   it("lists each overlay's kind, run and staged values, sorted by base", async () => {
     const overlays = await p.interpretationOverlays();
     expect(overlays).to.deep.equal([
-      { base: "test://task/a", kind: "create", run: "ad4m://interp/run/r1", inferred: [["soa://points", 3]] },
-      { base: "test://task/b", kind: "update", run: null, inferred: [["soa://title", "LLM"]] },
+      {
+        base: "test://task/a",
+        kind: "create",
+        run: "ad4m://interp/run/r1",
+        class: null,
+        reason: null,
+        inferred: [["soa://points", 3]],
+      },
+      { base: "test://task/b", kind: "update", run: null, class: null, reason: null, inferred: [["soa://title", "LLM"]] },
     ]);
+  });
+
+  it("lists a remove overlay with its class and reason, and rejecting it keeps the record", async () => {
+    await p.addLinks([
+      new Link({ source: "test://task/r", predicate: "soa://title", target: "literal:string:Keep me" }),
+      new Link({ source: "test://task/r", predicate: KIND, target: "remove" }),
+      new Link({ source: "test://task/r", predicate: "ad4m://interp/class", target: "literal:string:Task" }),
+      new Link({ source: "test://task/r", predicate: "ad4m://interp/reason", target: "literal:string:duplicate" }),
+    ]);
+    const listed = (await p.interpretationOverlays()).find((o) => o.base === "test://task/r");
+    expect(listed).to.deep.equal({
+      base: "test://task/r",
+      kind: "remove",
+      run: null,
+      class: "Task",
+      reason: "duplicate",
+      inferred: [],
+    });
+
+    expect(await p.rejectInterpretation("test://task/r")).to.equal(true);
+    expect((await p.interpretationOverlays()).map((o) => o.base)).to.not.include("test://task/r");
+    const title = await p.get(new LinkQuery({ source: "test://task/r", predicate: "soa://title" }));
+    expect(title.map((l) => l.data.target)).to.deep.equal(["literal:string:Keep me"]);
   });
 
   it("lists `kind` decoded when it is stored literal-encoded, as the engine writes it", async () => {
