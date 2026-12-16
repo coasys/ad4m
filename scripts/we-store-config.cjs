@@ -3,9 +3,10 @@
 // The executor of a release compiles in rust-executor/src/mainnet_seed.json, so the Android app of
 // that release takes its `identityStore` too, and the network of that seed (scripts/network-seed.cjs).
 // AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS (comma-separated), when set, override the
-// store of a staging build for local work; a production build refuses them, as the production
-// executor does, so no environment can point a release at another store. A phone app without a URL
-// or a key refuses every signed identity operation, so neither may be empty.
+// store of a staging build for local work; a URL without keys is refused, so the seed's keys never
+// pair with another store. A production build refuses them, as the production executor does, so no
+// environment can point a release at another store. A phone app without a URL or a key refuses
+// every signed identity operation, so neither may be empty.
 //
 //   node scripts/we-store-config.cjs            prints the URL, then the comma-separated keys
 //   node scripts/we-store-config.cjs --network  prints the network of the seed: staging or production
@@ -23,6 +24,9 @@ function storeConfig(seed, env) {
     throw new Error(
       'the seed is a production seed, which takes its identity store from the seed only: unset AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS',
     )
+  }
+  if (env.AD4M_IDENTITY_STORE_URL && !env.AD4M_IDENTITY_STORE_KEYS) {
+    throw new Error('AD4M_IDENTITY_STORE_URL is set: set AD4M_IDENTITY_STORE_KEYS to the keys of that store')
   }
   const url = (env.AD4M_IDENTITY_STORE_URL || seed.identityStore?.url || '').trim()
   const listed = env.AD4M_IDENTITY_STORE_KEYS ? env.AD4M_IDENTITY_STORE_KEYS.split(',') : (seed.identityStore?.keys ?? [])

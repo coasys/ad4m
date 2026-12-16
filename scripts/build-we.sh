@@ -25,7 +25,8 @@
 # we/apps/we-web/dist).
 #
 # Environment:
-#   WE_DIR           the WE checkout (default: we/ of this checkout). A checkout at another commit
+#   WE_DIR           the WE checkout (default: we/ of this checkout; a relative path is read
+#                    from the folder you run the script in). A checkout at another commit
 #                    than we.ref is built with a warning, and fails in CI (CI=true)
 #   AD4M_EXECUTOR    electron, verify: the executor to package or test (default
 #                    target/release/ad4m-executor, from `pnpm build-libs`)
@@ -36,8 +37,8 @@
 #   WE_DEV_FEATURES  web: "true" to build with WE's developer features
 #   AD4M_IDENTITY_STORE_URL, AD4M_IDENTITY_STORE_KEYS
 #                    android: another identity store than the seed's, for local work (keys
-#                    comma-separated). Refused for a production seed.
-#   WE_DIR           a WE checkout other than the we/ checkout of we.ref (local work on WE itself)
+#                    comma-separated). A URL needs its keys: the seed's keys never pair with it.
+#                    Refused for a production seed.
 #
 # Signing. A build is unsigned unless these are set:
 #   electron-mac  CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
@@ -47,6 +48,16 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 we="${WE_DIR:-$root/we}"
+# The script changes directory: a relative path must name the same place afterwards.
+case "$we" in
+  /*) ;;
+  *) we="$PWD/$we" ;;
+esac
+custody="${AD4M_CUSTODY:-}"
+case "$custody" in
+  "" | /*) ;;
+  *) custody="$PWD/$custody" ;;
+esac
 target="${1:-}"
 
 fail() {
@@ -113,7 +124,7 @@ case "$target" in
     executor="$(cd "$(dirname "$executor")" && pwd)/$(basename "$executor")"
     # The executor in the app compiles in the seed of this network, and no other.
     node "$root/scripts/network-seed.cjs" check "$executor" "$WE_NETWORK" || fail "the executor $executor is not a $WE_NETWORK build"
-    [ -z "${AD4M_CUSTODY:-}" ] || [ -f "$AD4M_CUSTODY" ] || fail "AD4M_CUSTODY names $AD4M_CUSTODY, and there is nothing there"
+    [ -z "$custody" ] || [ -f "$custody" ] || fail "AD4M_CUSTODY names $custody, and there is nothing there"
     ;;
   android)
     [ -n "${ANDROID_HOME:-}" ] || fail "set ANDROID_HOME to the Android SDK"
@@ -192,13 +203,13 @@ case "$target" in
     ;;
 
   electron-*)
-    if [ -z "${AD4M_CUSTODY:-}" ]; then
-      (cd "$root" && cargo build --release --locked -p ad4m-custody --bin ad4m-custody)
-      AD4M_CUSTODY="$cargo_target/release/ad4m-custody"
+    if [ -z "$custody" ]; then
+      (cd "$root" && CARGO_TARGET_DIR="$cargo_target" cargo build --release --locked -p ad4m-custody --bin ad4m-custody)
+      custody="$cargo_target/release/ad4m-custody"
     fi
     # actions/download-artifact drops the executable bit.
-    chmod +x "$executor" "$AD4M_CUSTODY"
-    export AD4M_EXECUTOR="$executor" AD4M_CUSTODY AD4M_CHECKOUT="$root" CARGO_TARGET_DIR="$cargo_target"
+    chmod +x "$executor" "$custody"
+    export AD4M_EXECUTOR="$executor" AD4M_CUSTODY="$custody" AD4M_CHECKOUT="$root" CARGO_TARGET_DIR="$cargo_target"
     build_we build
     # electron-builder must not publish on its own, whatever tokens the job holds.
     builder_args=(--publish never)

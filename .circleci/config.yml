@@ -1411,6 +1411,7 @@ jobs:
           name: Remove the WE checkout
           command: rm -rf we
           when: always
+      - fail_fast
 
   # The regular JS integration suite: local bootstrap languages only, no
   # Holochain conductor. Two-executor suites share languages, neighbourhoods
@@ -2442,7 +2443,7 @@ jobs:
           # What scripts/build-we.sh runs to point WE at this checkout's packages, to number a
           # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
-          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs
+          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
       - run:
           # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
