@@ -419,25 +419,25 @@ export class SHACLShape {
   toTurtle(): string {
     const links = this.toLinks();
     const str = (v: string) => `"${escapeTurtleString(v)}"`;
-    const pred = (p: string) => p === 'rdf://type' ? 'a' : p.replace(/^(sh|ad4m):\/\//, '$1:');
+    const pred = (p: string) => p === 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' ? 'a' : p.replace(/^http:\/\/www\.w3\.org\/ns\/shacl#/, 'sh:').replace(/^ad4m:\/\//, 'ad4m:');
     const obj = ({ predicate, target: t }: Link): string => {
       if (predicate === 'ad4m://identity') return 'true';
-      if (predicate === 'sh://pattern') return str(t.slice('literal:'.length));
-      if (predicate === 'sh://hasValue' && t.startsWith('literal:')) {
+      if (predicate === 'http://www.w3.org/ns/shacl#pattern') return str(t.slice('literal:'.length));
+      if (predicate === 'http://www.w3.org/ns/shacl#hasValue' && t.startsWith('literal:')) {
         // A literal URL: numbers and booleans bare, anything else a string.
         let v: unknown; try { v = Literal.fromUrl(t).get(); } catch { v = t; }
         return typeof v === 'number' || typeof v === 'boolean' ? String(v) : str(typeof v === 'string' ? v : JSON.stringify(v));
       }
       if (t.startsWith('literal:string:')) return str(t.slice(15));
       if (t.startsWith('literal:')) return t.slice(8).replace(/\^\^.*$/, ''); // numbers and booleans
-      if (t.startsWith('sh://')) return pred(t);
+      if (t.startsWith('http://www.w3.org/ns/shacl#')) return pred(t);
       return `<${t}>`;
     };
     // One Turtle statement per link; sh:in becomes a standard RDF list, and
     // ad4m:in keeps the JSON with labels.
     const statements = (source: string) => links
-      .filter(l => l.source === source && l.predicate !== 'sh://property')
-      .flatMap(l => l.predicate === 'sh://in'
+      .filter(l => l.source === source && l.predicate !== 'http://www.w3.org/ns/shacl#property')
+      .flatMap(l => l.predicate === 'http://www.w3.org/ns/shacl#in'
         ? [`sh:in ( ${JSON.parse(l.target.slice(15)).map((v: any) => {
           const value = v !== null && typeof v === 'object' && 'value' in v ? v.value : v;
           return typeof value === 'string' ? str(value) : JSON.stringify(value);
@@ -445,7 +445,7 @@ export class SHACLShape {
         : [`${pred(l.predicate!)} ${obj(l)}`]);
 
     const properties = links
-      .filter(l => l.source === this.nodeShapeUri && l.predicate === 'sh://property')
+      .filter(l => l.source === this.nodeShapeUri && l.predicate === 'http://www.w3.org/ns/shacl#property')
       .map((l, i) => {
         const lines = statements(l.target);
         // A blank node cannot carry the name the way the link URI does.
@@ -472,15 +472,15 @@ export class SHACLShape {
     // Shape type declaration
     links.push({
       source: this.nodeShapeUri,
-      predicate: "rdf://type",
-      target: "sh://NodeShape"
+      predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+      target: "http://www.w3.org/ns/shacl#NodeShape"
     });
 
     // Target class
     if (this.targetClass) {
       links.push({
         source: this.nodeShapeUri,
-        predicate: "sh://targetClass",
+        predicate: "http://www.w3.org/ns/shacl#targetClass",
         target: this.targetClass
       });
     }
@@ -489,7 +489,7 @@ export class SHACLShape {
     for (const parentUri of this.parentShapes) {
       links.push({
         source: this.nodeShapeUri,
-        predicate: "sh://node",
+        predicate: "http://www.w3.org/ns/shacl#node",
         target: parentUri
       });
     }
@@ -549,19 +549,19 @@ export class SHACLShape {
       // Link shape to property shape, typed as the executor types it
       links.push({
         source: this.nodeShapeUri,
-        predicate: "sh://property",
+        predicate: "http://www.w3.org/ns/shacl#property",
         target: propShapeId
       });
       links.push({
         source: propShapeId,
-        predicate: "rdf://type",
-        target: isCollection(prop) ? "ad4m://CollectionShape" : "sh://PropertyShape"
+        predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        target: isCollection(prop) ? "ad4m://CollectionShape" : "http://www.w3.org/ns/shacl#PropertyShape"
       });
       
       // Property path
       links.push({
         source: propShapeId,
-        predicate: "sh://path",
+        predicate: "http://www.w3.org/ns/shacl#path",
         target: prop.path
       });
       
@@ -576,7 +576,7 @@ export class SHACLShape {
       if (prop.datatype) {
         links.push({
           source: propShapeId,
-          predicate: "sh://datatype",
+          predicate: "http://www.w3.org/ns/shacl#datatype",
           target: prop.datatype
         });
       }
@@ -584,15 +584,15 @@ export class SHACLShape {
       if (prop.nodeKind) {
         links.push({
           source: propShapeId,
-          predicate: "sh://nodeKind",
-          target: `sh://${prop.nodeKind}`
+          predicate: "http://www.w3.org/ns/shacl#nodeKind",
+          target: `http://www.w3.org/ns/shacl#${prop.nodeKind}`
         });
       }
       
       if (prop.minCount !== undefined) {
         links.push({
           source: propShapeId,
-          predicate: "sh://minCount",
+          predicate: "http://www.w3.org/ns/shacl#minCount",
           target: `literal:${prop.minCount}^^xsd:integer`
         });
       }
@@ -600,7 +600,7 @@ export class SHACLShape {
       if (prop.maxCount !== undefined) {
         links.push({
           source: propShapeId,
-          predicate: "sh://maxCount",
+          predicate: "http://www.w3.org/ns/shacl#maxCount",
           target: `literal:${prop.maxCount}^^xsd:integer`
         });
       }
@@ -608,7 +608,7 @@ export class SHACLShape {
       if (prop.pattern) {
         links.push({
           source: propShapeId,
-          predicate: "sh://pattern",
+          predicate: "http://www.w3.org/ns/shacl#pattern",
           target: `literal:${prop.pattern}`
         });
       }
@@ -616,7 +616,7 @@ export class SHACLShape {
       if (prop.minInclusive !== undefined) {
         links.push({
           source: propShapeId,
-          predicate: "sh://minInclusive",
+          predicate: "http://www.w3.org/ns/shacl#minInclusive",
           target: `literal:${prop.minInclusive}`
         });
       }
@@ -624,7 +624,7 @@ export class SHACLShape {
       if (prop.maxInclusive !== undefined) {
         links.push({
           source: propShapeId,
-          predicate: "sh://maxInclusive",
+          predicate: "http://www.w3.org/ns/shacl#maxInclusive",
           target: `literal:${prop.maxInclusive}`
         });
       }
@@ -635,7 +635,7 @@ export class SHACLShape {
         const v = prop.hasValue;
         links.push({
           source: propShapeId,
-          predicate: "sh://hasValue",
+          predicate: "http://www.w3.org/ns/shacl#hasValue",
           target: v.includes('://') || v.startsWith('literal:') ? v : Literal.from(v).toUrl()
         });
       }
@@ -709,7 +709,7 @@ export class SHACLShape {
       if (prop.class) {
         links.push({
           source: propShapeId,
-          predicate: "sh://class",
+          predicate: "http://www.w3.org/ns/shacl#class",
           target: prop.class
         });
       }
@@ -718,7 +718,7 @@ export class SHACLShape {
       if (prop.in !== undefined) {
         links.push({
           source: propShapeId,
-          predicate: "sh://in",
+          predicate: "http://www.w3.org/ns/shacl#in",
           target: `literal:string:${canonicalJson(prop.in)}`
         });
       }
@@ -835,12 +835,12 @@ export class SHACLShape {
       try { return JSON.parse(v); } catch { return undefined; }
     };
 
-    const shape = new SHACLShape(shapeUri, target(shapeUri, "sh://targetClass"));
+    const shape = new SHACLShape(shapeUri, target(shapeUri, "http://www.w3.org/ns/shacl#targetClass"));
     const prefix = shape.targetClass
       ? `${extractNamespace(shape.targetClass)}${extractLocalName(shape.targetClass)}.`
       : undefined;
     for (const l of links) {
-      if (l.source === shapeUri && l.predicate === "sh://node") shape.addParentShape(l.target);
+      if (l.source === shapeUri && l.predicate === "http://www.w3.org/ns/shacl#node") shape.addParentShape(l.target);
     }
     shape.constructor_actions = json(shapeUri, "ad4m://constructor");
     shape.destructor_actions = json(shapeUri, "ad4m://destructor");
@@ -864,9 +864,9 @@ export class SHACLShape {
     }
     if (bool(shapeUri, "ad4m://abstract")) shape.isAbstract = true;
 
-    for (const propLink of links.filter(l => l.source === shapeUri && l.predicate === "sh://property")) {
+    for (const propLink of links.filter(l => l.source === shapeUri && l.predicate === "http://www.w3.org/ns/shacl#property")) {
       const id = propLink.target;
-      const path = target(id, "sh://path");
+      const path = target(id, "http://www.w3.org/ns/shacl#path");
       if (!path) continue;
 
       // A property node is `{namespace}{ClassName}.{name}`: the name is all
@@ -874,7 +874,7 @@ export class SHACLShape {
       const name = prefix && id.startsWith(prefix) ? id.slice(prefix.length) : undefined;
 
       const relationKind = str(id, "ad4m://relationKind");
-      const hasValue = target(id, "sh://hasValue");
+      const hasValue = target(id, "http://www.w3.org/ns/shacl#hasValue");
       const identity = str(id, "ad4m://identity");
       const transform = str(id, "ad4m://transform");
       const alias = str(id, "ad4m://alias");
@@ -882,15 +882,15 @@ export class SHACLShape {
       const prop: SHACLPropertyShape = {
         name,
         path,
-        collection: links.some(l => l.source === id && l.predicate === "rdf://type" && l.target === "ad4m://CollectionShape") || undefined,
-        datatype: target(id, "sh://datatype"),
+        collection: links.some(l => l.source === id && l.predicate === "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" && l.target === "ad4m://CollectionShape") || undefined,
+        datatype: target(id, "http://www.w3.org/ns/shacl#datatype"),
         ordering: str(id, "ad4m://ordering"),
-        nodeKind: target(id, "sh://nodeKind")?.replace('sh://', '') as SHACLPropertyShape['nodeKind'],
-        minCount: num(id, "sh://minCount", parseInt),
-        maxCount: num(id, "sh://maxCount", parseInt),
-        pattern: plain(id, "sh://pattern"),
-        minInclusive: num(id, "sh://minInclusive", parseFloat),
-        maxInclusive: num(id, "sh://maxInclusive", parseFloat),
+        nodeKind: target(id, "http://www.w3.org/ns/shacl#nodeKind")?.replace('http://www.w3.org/ns/shacl#', '') as SHACLPropertyShape['nodeKind'],
+        minCount: num(id, "http://www.w3.org/ns/shacl#minCount", parseInt),
+        maxCount: num(id, "http://www.w3.org/ns/shacl#maxCount", parseInt),
+        pattern: plain(id, "http://www.w3.org/ns/shacl#pattern"),
+        minInclusive: num(id, "http://www.w3.org/ns/shacl#minInclusive", parseFloat),
+        maxInclusive: num(id, "http://www.w3.org/ns/shacl#maxInclusive", parseFloat),
         hasValue: hasValue?.startsWith('literal:string:') ? decodeURIComponent(hasValue.slice(15)) : hasValue,
         local: bool(id, "ad4m://local"),
         writable: bool(id, "ad4m://writable"),
@@ -900,8 +900,8 @@ export class SHACLShape {
         remover: json(id, "ad4m://remover"),
         getter: str(id, "ad4m://getter"),
         conformanceConditions: json(id, "ad4m://conformanceConditions"),
-        class: target(id, "sh://class"),
-        in: json(id, "sh://in"),
+        class: target(id, "http://www.w3.org/ns/shacl#class"),
+        in: json(id, "http://www.w3.org/ns/shacl#in"),
         relationKind: ['hasMany', 'hasOne', 'belongsToOne', 'belongsToMany'].includes(relationKind!)
           ? relationKind as SHACLPropertyShape['relationKind'] : undefined,
         polymorphic: bool(id, "ad4m://polymorphic"),

@@ -120,23 +120,6 @@
       }
     },
     {
-      "domain": "coasys:pause",
-      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
-      "signature": "59a2baaff4a914de253330460c07b34041ed7e7df08c768139bfef0f4747cad34d91a26039afd598859d7e07febcf8da3e3c2ecf6cf241a4c1c0f532166bc101",
-      "signingBytes": "{\"domain\":\"coasys:pause\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:pause\"}",
-      "value": {
-        "nested": {
-          "a": "ü",
-          "b": [
-            1,
-            2
-          ]
-        },
-        "seq": 3,
-        "subject": "coasys:pause"
-      }
-    },
-    {
       "domain": "coasys:inbox",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "f8aec40b1d80b0b626462f1140b369f0e5b4ff2b6f3dcc1c691459417eb91fc803ce749cba702ee48668f8cf6344d574c418bdc634127cc14846a63b0c0c5f0d",
@@ -288,23 +271,6 @@
         "seq": 3,
         "subject": "coasys:room-key"
       }
-    },
-    {
-      "domain": "coasys:bot-grant",
-      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
-      "signature": "3db7403df6b1cd5abd589a7e8b65ee1b4482f8155fe122e8bf83190fd868ade97502282c32ae8e425e845f18e49380e0a952d34b277716522e10f3630f7cce0a",
-      "signingBytes": "{\"domain\":\"coasys:bot-grant\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:bot-grant\"}",
-      "value": {
-        "nested": {
-          "a": "ü",
-          "b": [
-            1,
-            2
-          ]
-        },
-        "seq": 3,
-        "subject": "coasys:bot-grant"
-      }
     }
   ],
   "description": "The domain-field scheme: Ed25519 over JCS(value + {\"domain\": d}). A signature verifies only under its own domain; labels and coasys:kel are refused.",
@@ -346,11 +312,6 @@
     },
     {
       "name": "coasys:claim",
-      "owner": "device linking",
-      "scheme": "domain-field"
-    },
-    {
-      "name": "coasys:pause",
       "owner": "device linking",
       "scheme": "domain-field"
     },
@@ -397,11 +358,6 @@
     {
       "name": "coasys:room-key",
       "owner": "server link language",
-      "scheme": "domain-field"
-    },
-    {
-      "name": "coasys:bot-grant",
-      "owner": "executor hosting",
       "scheme": "domain-field"
     }
   ],

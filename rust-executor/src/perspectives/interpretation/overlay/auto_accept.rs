@@ -1443,6 +1443,7 @@ mod tests {
             },
             proof: Default::default(),
             status: Some(LinkStatus::Shared),
+            by_bot: None,
             verdict: None,
             person: None,
         };

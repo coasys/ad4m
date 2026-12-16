@@ -583,6 +583,7 @@ impl TryFrom<LinkExpressionInput> for DecoratedLinkExpression {
             status: input.status,
             verdict: None,
             person: None,
+            by_bot: None,
         })
     }
 }
@@ -1182,7 +1183,7 @@ pub struct QuerySubscription {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(untagged)]
 pub enum QuerySubscriptionUpdateEvent {
-    Update(QuerySubscriptionUpdate),
+    Update(Box<QuerySubscriptionUpdate>),
     Lagged(QueryUpdatesLagged),
 }
 

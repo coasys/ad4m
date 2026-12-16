@@ -163,12 +163,32 @@ export const t6PipeHandshake: Scenario = {
       });
       metrics["linksValid"] = linksValid;
 
-      // Phase F: now that the pipe is up and each peer is subscribed
-      // to the renegotiation channel, let media flow for a window and
-      // measure cross-node bandwidth.  Each peer should see bytes from
-      // the OTHER peer arrive via the SFU→pipe→SFU path.
-      await sleep(2000);
+      // Phase F: wait for media to cross the pipe. A signalled pipe is
+      // not enough: the transport may be up with no tracks on it yet
+      // (the renegotiation offer that adds them travels over gossip).
+      // Poll each peer's bytesReceived until every peer has received
+      // media from the other node, and record that wait as the sample.
+      const mediaWaitStart = Date.now();
+      const MEDIA_TIMEOUT_MS = 20_000;
       peers.forEach((p) => p.startStats());
+      let mediaWaitMs = MEDIA_TIMEOUT_MS;
+      while (Date.now() - mediaWaitStart < MEDIA_TIMEOUT_MS) {
+        const rx = peers.map((p) => p.getLastStats()?.bytesReceived ?? 0);
+        if (rx.every((b) => b > 0)) {
+          mediaWaitMs = Date.now() - mediaWaitStart;
+          break;
+        }
+        await sleep(250);
+      }
+      samples.push({
+        name: "pipe_media_wait_ms",
+        durationMs: mediaWaitMs,
+        timestamp: Date.now(),
+      });
+      metrics["mediaWaitMs"] = mediaWaitMs;
+      // The byte counts below are totals since each peer connected, and the
+      // performance history compares them run to run. Keep the 12 s window
+      // they have always had, so a change in the counts means a change in flow.
       await sleep(12_000);
       peers.forEach((p) => p.stopStats());
       const uploads = peers.map((p) => p.getLastStats()?.bytesSent ?? 0);
@@ -207,6 +227,10 @@ export const t6PipeHandshake: Scenario = {
       }
       await disconnectClusterPeers(sessions);
 
+      console.log(
+        `[t6] pipes=${JSON.stringify(perNodePipeCounts)} handshake ${pipeWaitMs} ms, ` +
+          `media on every peer after ${mediaWaitMs} ms, downloads=${JSON.stringify(downloads)}`,
+      );
       const endTime = Date.now();
       return {
         scenario: "t6-pipe-handshake",
@@ -221,7 +245,7 @@ export const t6PipeHandshake: Scenario = {
           `T6: cascade — pipes=${JSON.stringify(perNodePipeCounts)} ` +
           `linksValid=${linksValid} uploadMean=${metrics["uploadMean"]}B ` +
           `downloadMean=${metrics["downloadMean"]}B mediaAcrossPipe=${mediaAcrossPipeOk} ` +
-          `waitMs=${pipeWaitMs}`,
+          `waitMs=${pipeWaitMs} mediaWaitMs=${mediaWaitMs}`,
       };
     } finally {
       try {

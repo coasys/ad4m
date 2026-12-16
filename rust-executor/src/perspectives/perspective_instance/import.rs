@@ -29,7 +29,7 @@ impl PerspectiveInstance {
     /// The import publishes nothing to the link language. In a
     /// neighbourhood perspective the imported Shared links sit in the
     /// store like links written while offline: the normal sync
-    /// (`share_links_missing_remotely`) may publish the ones peers lack
+    /// (`ensure_public_links_are_shared`) may publish the ones peers lack
     /// later. Local links never leave the store.
     ///
     /// The file's signers are read first ([`Resolver::read_import_signers`]),
@@ -96,8 +96,7 @@ impl PerspectiveInstance {
         // for the lazy reload; SdnaOnly already compares SDNA links on
         // every query; Pooled drops the pools so the next query's ensure
         // step rebuilds them from the store. The SHACL shapes were
-        // flushed with the load itself (`clear_shape_cache`, as
-        // `sync_existing_links_to_sparql` does).
+        // flushed with the load itself (`clear_shape_cache`).
         self.mark_prolog_engine_dirty().await;
         // The store is committed: a failed pool removal must not skip the
         // checks below, so its error is held until they are raised.

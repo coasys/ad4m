@@ -73,7 +73,7 @@ describe("registerShapes payload", () => {
     shape.addProperty({ path: "ns://second" });
 
     const nodes = shape.toLinks()
-      .filter(l => l.source === "ns://ThingShape" && l.predicate === "sh://property")
+      .filter(l => l.source === "ns://ThingShape" && l.predicate === "http://www.w3.org/ns/shacl#property")
       .map(l => l.target);
     expect(nodes).toEqual(["ns://Thing.first", "ns://Thing.second"]);
   });
@@ -104,7 +104,7 @@ describe("registerShapes payload", () => {
       interpretation_hint: "what it is called",
       identity: true,
       ordering: "lexorank",
-      datatype: "xsd://string",
+      datatype: "http://www.w3.org/2001/XMLSchema#string",
       min_count: 1,
       max_count: 3,
       writable: true,

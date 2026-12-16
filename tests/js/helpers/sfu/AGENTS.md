@@ -92,6 +92,14 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   packages (`apt-get download`, `dpkg -x`) and list the `.so` files,
   dependencies first, in `WEBKIT_LD_PRELOAD`. `SFU_BROWSERS_DEBUG=1` dumps
   every tab's SDPs when a wait times out.
+- **playwright-core stays at 1.65.2 or later.** The WebKit of 1.63 (build 2359)
+  segfaults mid-call (`Target crashed`) in two over-reads of its GStreamer
+  port: threads race on its shared video frame converter (`orcexec` in the
+  kernel log, [WebKit 320569](https://bugs.webkit.org/show_bug.cgi?id=320569)),
+  and outgoing audio captured at 44.1 kHz, the mock microphone's rate, reads
+  past its input ([WebKit 323217](https://bugs.webkit.org/show_bug.cgi?id=323217)).
+  Safari does not run that code, so the SDK has no workaround for either.
+  `journalctl -k | grep segfault` names the thread and library of a tab crash.
 - CI installs the browsers' system libraries with
   `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity, coasys-spaces,
   feed-scale). Nightly jobs share one runner host and run it at the same time. apt fails at
@@ -370,8 +378,8 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `STEP_DOWN_IMMEDIATE`
-  0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `ESTIMATE_SETTLED` 10 s,
+  `STEP_DOWN_IMMEDIATE` 0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
   estimate strictly under the traffic (E < C + F). At the traffic a link
   with no bottleneck settles, and that is not a cap. At or under 0.50 of
   the traffic the step is immediate and backdated by `STEP_DOWN_CONFIRM`,
@@ -380,7 +388,8 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   have both shown the shortfall. Downlink NACKs are not a separate signal:
   str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
   in that interval can predate the shortfall. An upgrade hold starts at
-  E >= H * (C + F + step), and the step is granted at its end only if the
+  E >= H * (C + F + step), or at E >= C + F + step once no report has replaced
+  E for `ESTIMATE_SETTLED`, and the step is granted at its end only if the
   latest estimate is at E >= C + F + step, so an earlier reading alone never
   buys a layer. With no bottleneck, str0m's estimate settles near the traffic it carries
   (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
@@ -392,14 +401,20 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   or at the traffic itself, undid that grant and the climb back outlasted
   the e2e waits. A shaped downlink still forwarding layers the cap cannot
   carry is far below the immediate line (700 kbit/s against two high layers
-  is about 0.2).
+  is about 0.2). A burst of loss on a loaded host can leave a receiver's
+  estimate standing for the rest of a call, at 1.0 to 1.15 times the traffic
+  with its last step: str0m stops probing a loss-limited estimate, and
+  nothing tells the SFU. H alone kept such a receiver on a low layer, hence
+  `ESTIMATE_SETTLED`, two of str0m's 5 s probe intervals.
 
 Rules, per receiver, run on an estimate event, a track-set or ceiling change,
 a committed switch, a change in a track's set of live layers (a layer starts,
 or stops after `LAYER_TIMEOUT`), a layer or video that resumes after
 `LAYER_TIMEOUT`, or a deadline. There is no periodic tick: the earliest
-deadline (the hold's end, the step-down confirmation's next rate window, or
-the moment a live layer's rate is first measured) lowers the loop's timeout.
+deadline (the hold's end, the step-down confirmation's next rate window, the
+moment a live layer's rate is first measured, or, with a step up left and no
+hold, the moment the estimate settles, then every `RATE_WINDOW`) lowers the
+loop's timeout.
 
 - When E <= 0.50 * (C + F) (`STEP_DOWN_IMMEDIATE`), one video track drops
   one live layer at once (largest saving first, ties by stable id), one per
@@ -416,7 +431,8 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   the timers and never steps.
 - Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
   step. It starts when the estimate fits the cheapest step,
-  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  E >= H * (C + F + step), without H when E is `ESTIMATE_SETTLED` old, and
+  lasts `UPGRADE_HOLD`. A dip does not end it,
   because a loaded host's estimate is a sawtooth: a probe reads far above the
   line and overuse drops it within a second or two. At its end only the
   cheapest step is granted, and only if the latest estimate covers
@@ -450,6 +466,9 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   as a middle layer can measure above the top one).
 - A cap change is logged at `debug` (`rust_executor::sfu::simulcast`:
   receiver, track, old and new layer, estimate, fixed, spent, layer rates).
+  At `trace`, each allocation run with an estimate logs what it judged
+  (`SFU budget`: estimate and its age, traffic, hold, layers and their rates),
+  also when it changes nothing.
 
 The e2e video source (`videoSource`, `tests/js/helpers/sfu/e2e/media.ts`) is
 a drifting gradient with soft moving discs and light noise: it compresses like
@@ -509,6 +528,29 @@ connected pair renegotiates only for an ICE restart (a network change) or for a
 section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
+
+The executor refuses a mesh signal for another node while 8 wait
+(`MAX_PENDING_BROADCASTS`), so a pair costs few signals: a description carries
+the candidates gathered when it leaves (a waiting one leaves when gathering
+completes, at the latest after `GATHERING_BOUND_MS`, unless an accepted incoming
+description discards it first), and the telepresence channel sends a refused signal for
+one peer again. It schedules no resend at or past `HANDSHAKE_GRACE_MS`, but a
+resend still pending then reports later. Never send application data or a beat
+again: the agents on the sender's executor already have it. A resend ends with
+its connection (`publish`'s `signal` aborts on a leave, a roster removal or a
+rebuild), and a `reset` is sent once: the receiver cannot drop a late copy by
+generation when it never heard from that connection, and would replace the pair
+that works. A resend carries the `signal` to the SDK's RPC call, so one that
+waits for the socket is dropped too; a first send does not, or the `reset` would
+be. A result reaches only the registrations made before the publish. A
+new offer replaces an offer still gathering, but an answer still gathering is
+sent first: an impolite peer that waits for it ignores the offer. A resent
+description can arrive after a candidate that belongs to it, so a candidate
+whose ICE username fragment the applied description does not name is held.
+`core/src/neighbourhood/MeshManager.signalling.test.ts` pins these. T21's
+`mixed_audio_ms` is not a pair's handshake time: its clock starts after the
+roster and `sfuServesAllMembers` checks, so it is the audio wait left then, and
+a pair that waited for the sweep can show less than 10 s.
 
 Mesh codecs: the two browsers negotiate with each other. Before the mesh
 applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
