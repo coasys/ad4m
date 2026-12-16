@@ -14,13 +14,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev 
 WORKDIR /src
 # Only the store and the crates it builds on. The repo's workspace also holds the executor,
 # the CLI and the launcher, which the store does not need, so the image builds them out of a
-# one-member workspace on the repo's lockfile.
+# one-member workspace on the repo's lockfile. The crates inherit `[workspace.lints]`, so that
+# workspace repeats the root Cargo.toml's lint table.
 COPY Cargo.lock ./
 COPY ad4m-hash-chain ad4m-hash-chain
 COPY ad4m-identity-core ad4m-identity-core
 COPY ad4m-ldk/rust ad4m-ldk/rust
 COPY identity-store identity-store
-RUN printf '[workspace]\nresolver = "2"\nmembers = ["identity-store"]\nexclude = ["ad4m-ldk/rust"]\n' > Cargo.toml \
+RUN printf '[workspace]\nresolver = "2"\nmembers = ["identity-store"]\nexclude = ["ad4m-ldk/rust"]\n\n[workspace.lints.rust]\nwarnings = "deny"\n' > Cargo.toml \
     && cargo build --release -p identity-store --bin identity-store
 
 FROM debian:bookworm-slim
