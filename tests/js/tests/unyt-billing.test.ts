@@ -288,7 +288,12 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             // Free hosting stops every charge, so the balance moves only by settlements and
             // the credit can be checked exactly. Settlement itself is not gated by it.
             expect(await host.runtime.setFreeHostingEnabled(true)).to.equal(true);
-            const before = await credits();
+            // The user's public view reports "unlimited" while hosting is free.
+            // Operator statistics retain the actual numeric stored balance.
+            const unchargedCredits = async () => Number(
+                (await host.runtime.listUsers()).find((account) => account.email === email)!.remainingCredits,
+            );
+            const before = await unchargedCredits();
             try {
                 let second: any;
                 await pollUntil(async () => {
@@ -304,14 +309,14 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
                         throw e;
                     }
                 }, { timeoutMs: 180_000, intervalMs: 1000, label: "the second commit goes through" });
-                await pollUntil(async () => (await credits()) > before, {
+                await pollUntil(async () => (await unchargedCredits()) > before, {
                     timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the second payment credits",
                 });
-                expect(await credits()).to.equal(before + 1);
+                expect(await unchargedCredits()).to.equal(before + 1);
                 // Wait past a full settlement poll (30 s): a re-settle of either payment would
                 // credit again in it.
                 await new Promise((resolve) => setTimeout(resolve, 35_000));
-                expect(await credits(), "credited exactly once").to.equal(before + 1);
+                expect(await unchargedCredits(), "credited exactly once").to.equal(before + 1);
                 const ledgerFile = path.join(dir, "settlement-ledger.json");
                 expect(await host.runtime.exportDb(ledgerFile)).to.equal(true);
                 const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
