@@ -1,6 +1,6 @@
 {
   "name": "@coasys/ad4m-executor",
-  "version": "0.13.1-staging.25",
+  "version": "0.13.1-staging.29",
   "description": "The files Connect's \"Run ADAM in this browser\" fetches at runtime: the web executor Wasm, its Worker, the host shim and the mainnet seed. Connect resolves the tarball of its own version itself; serving dist/ at webExecutor.assetBaseUrl overrides that.",
   "license": "CAL-1.0",
   "repository": {

@@ -28,11 +28,16 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: |
           VERSION="$(node -p "require('./package.json').version")"
-          UI_VERSION="$(node -p "require('./ui/package.json').version")"
-          if [ "$VERSION" != "$UI_VERSION" ]; then
-            echo "::error::package.json is at $VERSION but ui/package.json is at $UI_VERSION. Set both with setVersion.js."
-            exit 1
-          fi
+          # Every published package ships at the root version (the npm-publish job tags
+          # from ui/package.json, which setVersion.js sets to it); web-executor/npm is one:
+          # connect resolves the executor tarball of its own version.
+          for dir in ui core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
+            PKG_VERSION="$(node -p "require('./$dir/package.json').version")"
+            if [ "$PKG_VERSION" != "$VERSION" ]; then
+              echo "::error::$dir/package.json is at $PKG_VERSION but package.json is at $VERSION. Set all versions with setVersion.js."
+              exit 1
+            fi
+          done
 
           FAIL=0
           # matching-refs answers [] for no tag, so an API failure fails the job rather than reading
