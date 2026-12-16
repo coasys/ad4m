@@ -23,6 +23,7 @@ use oxigraph::store::{Store, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -1711,7 +1712,8 @@ impl TableCachePool {
     }
 }
 
-/// Extra table-cache slots one store holds. The last clone's drop returns them.
+/// Extra table-cache slots one store holds. Drop returns them. [`HeldStore`]
+/// drops the database first, so this runs after RocksDB has closed.
 struct TableCacheGrant {
     extra: u64,
     pool: Arc<TableCachePool>,
@@ -1733,9 +1735,78 @@ impl TableCacheGrant {
 
 impl Drop for TableCacheGrant {
     fn drop(&mut self) {
+        // Before the slots go back: a test can see that RocksDB has already
+        // closed, and that a claim made while the database was still open
+        // still counted this extra.
+        #[cfg(test)]
+        {
+            let hook = GRANT_DROP_HOOK.with(|slot| slot.borrow().clone());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if self.extra > 0 {
             self.pool.extras.fetch_sub(self.extra, Ordering::Release);
         }
+    }
+}
+
+/// The database and the table-cache extras it holds.
+///
+/// `store` is first so Drop closes RocksDB and then `_grant` returns the
+/// extras. Whoever keeps this value (a [`SparqlStore`] clone, a scope-index
+/// build, a compaction) keeps the grant for the whole time the files are
+/// open. A same-path re-open that claims while this value is still closing
+/// sees a pool that still counts it and may get less than its derived value.
+/// That allowance stays until the next open.
+struct HeldStore<S = Store> {
+    store: S,
+    _grant: TableCacheGrant,
+}
+
+impl<S> HeldStore<S> {
+    fn new(store: S, grant: TableCacheGrant) -> Self {
+        Self {
+            store,
+            _grant: grant,
+        }
+    }
+}
+
+impl Deref for HeldStore<Store> {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl std::borrow::Borrow<Store> for HeldStore<Store> {
+    fn borrow(&self) -> &Store {
+        &self.store
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GRANT_DROP_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` from [`TableCacheGrant`]'s drop on this thread, until the guard drops.
+#[cfg(test)]
+fn set_grant_drop_hook(hook: impl Fn() + Send + Sync + 'static) -> GrantDropHookGuard {
+    GRANT_DROP_HOOK.with(|slot| *slot.borrow_mut() = Some(Arc::new(hook)));
+    GrantDropHookGuard
+}
+
+#[cfg(test)]
+struct GrantDropHookGuard;
+
+#[cfg(test)]
+impl Drop for GrantDropHookGuard {
+    fn drop(&mut self) {
+        GRANT_DROP_HOOK.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -1813,11 +1884,9 @@ type CountedLinks = (u64, (u64, u64));
 /// reference-check conflicts when committing their write batches.
 #[derive(Clone)]
 pub struct SparqlStore {
-    /// Extra table-cache slots this store holds. Declared before `store` so
-    /// Drop returns them before RocksDB unlocks: a re-open retry then claims
-    /// against a pool that no longer counts the store it is replacing.
-    _table_cache: Arc<TableCacheGrant>,
-    store: Arc<Store>,
+    /// The database and its table-cache grant. See [`HeldStore`]: the database
+    /// is the first field, so Drop closes RocksDB and then returns the extras.
+    store: Arc<HeldStore>,
     /// Serializes link mutations and clear across every clone of this store.
     writer: Arc<Mutex<()>>,
     /// The scope index in the store's auxiliary space: ordered member lists
@@ -2690,7 +2759,7 @@ impl SparqlStore {
     /// If `data_path` is `Some`, opens a persistent RocksDB-backed store at that path.
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
-        let (store, table_cache) = match data_path {
+        let held = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
@@ -2725,9 +2794,12 @@ impl SparqlStore {
                 let derived = table_cache_files(sst_count);
                 let soft = soft_nofile_limit();
                 let budget = TableCachePool::process();
-                // A just-finished task may still be dropping its last store clone.
-                // Claim inside the retry and drop the grant before sleeping, so
-                // this attempt is not still counted when that clone returns its extra.
+                // Claim inside the retry. An attempt that never opens a store
+                // returns its claim before sleeping, so the pool does not count
+                // it. A store that did open returns its claim only after RocksDB
+                // has closed it ([`HeldStore`]): a same-path re-open that claims
+                // during that close still sees the old extra and may get less
+                // than `derived`. It keeps that allowance until the next open.
                 let mut delay = 1;
                 let (store, grant) = loop {
                     let grant = budget.claim(derived, soft);
@@ -2775,7 +2847,7 @@ impl SparqlStore {
                     sst_count,
                     allowance
                 );
-                (store, Arc::new(grant))
+                HeldStore::new(store, grant)
             }
             #[cfg(target_arch = "wasm32")]
             Some(path) => {
@@ -2784,17 +2856,11 @@ impl SparqlStore {
                     path
                 ))
             }
-            None => (Store::new()?, Arc::new(TableCacheGrant::none())),
+            None => HeldStore::new(Store::new()?, TableCacheGrant::none()),
         };
-        let scope_index = Arc::new(ScopeIndex::open(&store)?);
-        // Compaction upgrades a weak store on its own thread. It holds this
-        // grant for the same stretch, so the pool still counts that store.
-        scope_index
-            .compactor
-            .bind_hold(table_cache.clone() as Arc<dyn Send + Sync>);
+        let scope_index = Arc::new(ScopeIndex::open(&held)?);
         let this = SparqlStore {
-            _table_cache: table_cache,
-            store: Arc::new(store),
+            store: Arc::new(held),
             writer: Arc::new(Mutex::new(())),
             scope_index,
             type_epoch: Default::default(),
@@ -2929,7 +2995,6 @@ impl SparqlStore {
             return;
         }
         let store = Arc::downgrade(&self.store);
-        let grant = Arc::downgrade(&self._table_cache);
         let writer = self.writer.clone();
         let index = self.scope_index.clone();
         let spawned = std::thread::Builder::new()
@@ -2947,11 +3012,9 @@ impl SparqlStore {
                 log::info!("Scope index: build of {} started", rule.class);
                 loop {
                     calls += 1;
-                    // The grant is dropped before the store. Upgrade it
-                    // first, and only for this batch, so a closed perspective
-                    // is not kept open and is not dropped from the fd pool
-                    // while this batch still has the store.
-                    let Some(_grant) = grant.upgrade() else { break };
+                    // `store` is a [`HeldStore`]: this batch keeps the
+                    // table-cache grant until it drops the database. A closed
+                    // perspective fails the upgrade and the build stops.
                     let Some(store) = store.upgrade() else { break };
                     // A few batches per hold of the store, so a closed
                     // perspective's store is not kept open by its build.
@@ -10606,6 +10669,114 @@ mod table_cache_files_tests {
         assert_eq!(table_cache_allowance(4106, None, 0), (266, 0));
         assert_eq!(table_cache_allowance(2260, None, 0), (266, 0));
         assert_eq!(table_cache_extra_pool(None), 0);
+    }
+
+    /// Drop of the inner value, standing in for RocksDB closing its files.
+    struct RecordClose {
+        events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        pool: std::sync::Arc<TableCachePool>,
+        extra: u64,
+    }
+
+    impl Drop for RecordClose {
+        fn drop(&mut self) {
+            let held = self.pool.extras.load(std::sync::atomic::Ordering::Acquire);
+            assert!(
+                held >= self.extra,
+                "store closed after the grant returned ({held} still held, this grant is {})",
+                self.extra
+            );
+            self.events.lock().unwrap().push("store closed");
+        }
+    }
+
+    /// `HeldStore` drops the database and then returns the grant.
+    #[test]
+    fn the_store_closes_before_the_grant_returns() {
+        let pool = TableCachePool::new();
+        let grant = pool.claim(SPARQL_STORE_TABLE_CACHE_CEILING, Some(65_536));
+        let extra = grant.extra;
+        assert!(extra > 0, "the ceiling takes extras from a 65536 limit");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_events = std::sync::Arc::clone(&events);
+        let _guard = super::set_grant_drop_hook(move || {
+            hook_events.lock().unwrap().push("grant returned");
+        });
+        drop(super::HeldStore::new(
+            RecordClose {
+                events: std::sync::Arc::clone(&events),
+                pool: std::sync::Arc::clone(&pool),
+                extra,
+            },
+            grant,
+        ));
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["store closed", "grant returned"]
+        );
+        assert_eq!(pool.extras.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// A second store, at another path, claims while the first is inside its
+    /// close. The pool can fund exactly one ceiling. The claim made while the
+    /// first database is still open sees that ceiling still taken; a claim
+    /// after the drop gets the full share back.
+    #[test]
+    fn a_claim_while_the_store_is_closing_sees_the_pool_still_taken() {
+        let ceiling_extra =
+            u64::from(SPARQL_STORE_TABLE_CACHE_CEILING - SPARQL_STORE_MAX_OPEN_FILES);
+        // `reserve = max(limit/2, 8192)`, so `8192 + one ceiling` leaves a pool
+        // of exactly that ceiling while `limit/2` stays under the reserve floor.
+        let limit = Some(super::TABLE_CACHE_NON_STORE_RESERVE + ceiling_extra);
+        assert!(
+            ceiling_extra <= super::TABLE_CACHE_NON_STORE_RESERVE,
+            "half of this limit must stay under the reserve, or the pool funds more than one ceiling"
+        );
+        assert_eq!(table_cache_extra_pool(limit), ceiling_extra);
+        let pool = TableCachePool::new();
+        let grant = pool.claim(SPARQL_STORE_TABLE_CACHE_CEILING, limit);
+        assert_eq!(grant.allowance(), SPARQL_STORE_TABLE_CACHE_CEILING);
+        let during = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let during_probe = std::sync::Arc::clone(&during);
+        let pool_probe = std::sync::Arc::clone(&pool);
+
+        struct ClaimWhileOpen {
+            pool: std::sync::Arc<TableCachePool>,
+            limit: Option<u64>,
+            during: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        }
+
+        impl Drop for ClaimWhileOpen {
+            fn drop(&mut self) {
+                // The files are still open until this drop returns. A store at
+                // another path claims now.
+                let claim = self
+                    .pool
+                    .claim(SPARQL_STORE_TABLE_CACHE_CEILING, self.limit);
+                self.during
+                    .store(claim.allowance(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        drop(super::HeldStore::new(
+            ClaimWhileOpen {
+                pool: pool_probe,
+                limit,
+                during: during_probe,
+            },
+            grant,
+        ));
+        assert_eq!(
+            during.load(std::sync::atomic::Ordering::Relaxed),
+            SPARQL_STORE_MAX_OPEN_FILES,
+            "a claim while the first store is still closing sees the ceiling still taken"
+        );
+        let after = pool.claim(SPARQL_STORE_TABLE_CACHE_CEILING, limit);
+        assert_eq!(
+            after.allowance(),
+            SPARQL_STORE_TABLE_CACHE_CEILING,
+            "after the drop the full share is back"
+        );
     }
 }
 

@@ -144,11 +144,12 @@ fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     assert_eq!(derived, 310, "200 SST files derive 310");
     assert_eq!(i64::from(table_cache_files(N)), derived);
     let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
-    let extra = store._table_cache.extra;
+    let extra = store.store._grant.extra;
     // Extras other stores in this process still hold. Nextest gives this
     // test its own process, so this is zero; a shared process may not be.
     let held_others = store
-        ._table_cache
+        .store
+        ._grant
         .pool
         .extras
         .load(std::sync::atomic::Ordering::Acquire)
@@ -156,7 +157,7 @@ fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     let (expected, expected_extra) =
         table_cache_allowance(table_cache_files(N), soft_nofile_limit(), held_others);
     assert_eq!(
-        (store._table_cache.allowance(), extra),
+        (store.store._grant.allowance(), extra),
         (expected, expected_extra),
         "allowance is the derived cap cut by the process pool (soft limit {:?}, {held_others} already granted)",
         soft_nofile_limit()
@@ -262,4 +263,35 @@ fn reopening_a_dropped_store_does_not_accumulate_descriptors() {
         counts.iter().all(|&c| c <= SPARQL_STORE_FD_BUDGET),
         "descriptors per reopen: {counts:?}"
     );
+}
+
+/// The table-cache grant returns only after RocksDB has closed this store.
+/// The hook runs from the grant's drop: the descriptors under `dir` are
+/// already gone.
+#[test]
+fn the_grant_returns_after_rocksdb_closes_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let store = SparqlStore::new(Some(path.to_str().unwrap())).unwrap();
+    assert!(
+        !fds_under(&path).is_empty(),
+        "the open store holds descriptors"
+    );
+    let path_for_hook = path.clone();
+    let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_hook = std::sync::Arc::clone(&saw);
+    let _guard = super::set_grant_drop_hook(move || {
+        let open = fds_under(&path_for_hook);
+        assert!(
+            open.is_empty(),
+            "grant returned while the store still held descriptors: {open:?}"
+        );
+        saw_hook.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    drop(store);
+    assert!(
+        saw.load(std::sync::atomic::Ordering::Relaxed),
+        "the grant drop ran"
+    );
+    assert_eq!(fds_under(&path), Vec::<String>::new());
 }
