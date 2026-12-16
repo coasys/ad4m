@@ -342,28 +342,42 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
     // The listing the wipe deletes from is read under the lock: entries created
     // between the evidence check and here are removed too, and an executor that
     // started meanwhile was already refused by `take`.
-    // The seed is the folder's network stamp: it goes last, so a wipe cut short
-    // leaves its state stamped, and the other network's build still refuses it.
-    // Kept by identity too, so a case-insensitive volume's other spelling of it is kept.
+    // The held lock and the seed are told by identity, whatever spelling lists them (a
+    // case-insensitive volume may list the seed in another case).
     let seed = canonical.join(SEED_FILE);
-    for entry in fs::read_dir(&canonical)? {
-        let entry = entry?;
-        let path = entry.path();
-        // The held lock is kept by identity, whatever spelling lists it.
-        if lock.holds_file(&path) || same_entry(&path, &seed).unwrap_or(false) {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
+    let listed = fs::read_dir(&canonical)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let order = wipe_order(
+        listed,
+        |path| lock.holds_file(path),
+        |path| same_entry(path, &seed).unwrap_or(false),
+    );
+    // The first removal that fails ends the wipe.
+    for path in order {
+        if fs::symlink_metadata(&path)?.is_dir() {
             fs::remove_dir_all(&path)?;
         } else {
             fs::remove_file(&path)?;
         }
     }
-    fs::remove_file(&seed).or_else(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e),
-    })?;
     Ok((lock, canonical))
+}
+
+/// What a reset removes, in the order it removes them: every listed entry but the held lock,
+/// with the seed last. The seed is the folder's network stamp, so a wipe cut short leaves the
+/// state it did not remove stamped, and the other network's build still refuses the folder.
+fn wipe_order(
+    listed: Vec<PathBuf>,
+    is_lock: impl Fn(&Path) -> bool,
+    is_seed: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let (seeds, mut rest): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .filter(|path| !is_lock(path))
+        .partition(|path| is_seed(path));
+    rest.extend(seeds);
+    rest
 }
 
 /// Whether `a` and `b` name the same directory entry (no symlink followed).
@@ -385,20 +399,26 @@ fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// folder's network stamp, and a write cut short must not leave it unreadable.
 fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
     // One temporary file per call, created new: two `init`s at once, in one process or two,
-    // never write or rename each other's.
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let partial = app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        fs::OpenOptions::new()
+    // never write or rename each other's. A name a dead process left behind is passed over.
+    use std::io::Write;
+    let (partial, mut file) = loop {
+        let call = SEED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let partial = partial_seed(app_data_path, call);
+        match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&partial)?
-            .write_all(seed_file_data.as_bytes())?;
-        fs::rename(&partial, app_data_path.join(SEED_FILE))
+            .open(&partial)
+        {
+            Ok(file) => break (partial, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     };
-    if let Err(e) = write() {
+    // Only the file this call created is removed on failure.
+    // The handle closes before the rename (Windows renames no open file).
+    let written = file.write_all(seed_file_data.as_bytes());
+    drop(file);
+    if let Err(e) = written.and_then(|_| fs::rename(&partial, app_data_path.join(SEED_FILE))) {
         let _ = fs::remove_file(&partial);
         return Err(e.into());
     }
@@ -407,6 +427,14 @@ fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), B
 }
 
 const SEED_FILE: &str = "mainnet_seed.seed";
+
+/// The seed writes of this process so far: each takes the next number for its temporary file.
+static SEED_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The temporary file of this process's seed write number `call`.
+fn partial_seed(app_data_path: &Path, call: u64) -> PathBuf {
+    app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()))
+}
 
 /// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in one.
 fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn Error>> {
@@ -643,37 +671,62 @@ mod tests {
         assert!(texts.contains(&seed), "{seed}");
     }
 
-    /// A reset cut short (an entry it cannot remove) fails and keeps the seed, the folder's
-    /// network stamp, beside the state it did not remove. Needs a user that file permissions
-    /// bind: as root nothing stops the wipe, and the test says so and checks nothing.
-    #[cfg(unix)]
+    /// A temporary file a dead process left under this process's next names is passed over and
+    /// left as it is: the write takes a name of its own and succeeds.
     #[test]
-    fn a_reset_cut_short_keeps_the_seed() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_seed_write_passes_over_a_leftover_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        // Made first and named last, so that a listing in creation or name order reaches it
-        // after the seed.
-        let stuck = dir.path().join("zz-stuck");
-        fs::create_dir(&stuck).unwrap();
-        fs::write(stuck.join("state"), "x").unwrap();
-        used_data_folder(dir.path());
-        fs::write(dir.path().join(SEED_FILE), MAINNET_JSON).unwrap();
-        let mode = |m| fs::set_permissions(&stuck, fs::Permissions::from_mode(m)).unwrap();
-        mode(0o555);
-        if fs::write(stuck.join("probe"), "").is_ok() {
-            mode(0o755);
-            eprintln!("a_reset_cut_short_keeps_the_seed: permissions do not bind this user (root); nothing checked");
-            return;
+        let next = SEED_WRITES.load(std::sync::atomic::Ordering::Relaxed);
+        let leftovers: Vec<_> = (next..next + 4)
+            .map(|n| partial_seed(dir.path(), n))
+            .collect();
+        for leftover in &leftovers {
+            fs::write(leftover, "left").unwrap();
         }
-        let result = reset_data_folder(dir.path());
-        mode(0o755);
-        assert!(result.is_err(), "the wipe cannot remove stuck/state");
-        assert!(stuck.join("state").exists());
+        write_seed_config(dir.path(), MAINNET_JSON).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
-            MAINNET_JSON,
-            "the stamp stays while state survives"
+            MAINNET_JSON
         );
+        for leftover in &leftovers {
+            assert_eq!(fs::read_to_string(leftover).unwrap(), "left");
+        }
+    }
+
+    /// A reset removes the seed last, found by identity in whatever place and spelling the listing
+    /// gives it, and never the held lock: a wipe that stops at a failed removal leaves the seed
+    /// beside the state it did not remove.
+    #[test]
+    fn a_reset_removes_the_seed_last_and_never_the_lock() {
+        let path = |name: &str| PathBuf::from("/f").join(name);
+        let is_lock = |p: &Path| p == path("executor.lock");
+        // `MAINNET_SEED.SEED`: the seed as a case-insensitive volume may list it.
+        let is_seed = |p: &Path| p == path("MAINNET_SEED.SEED");
+        for listed in [
+            [
+                "MAINNET_SEED.SEED",
+                "ad4m_db.sqlite",
+                "executor.lock",
+                "ad4m",
+            ],
+            [
+                "ad4m",
+                "executor.lock",
+                "MAINNET_SEED.SEED",
+                "ad4m_db.sqlite",
+            ],
+            [
+                "executor.lock",
+                "ad4m_db.sqlite",
+                "ad4m",
+                "MAINNET_SEED.SEED",
+            ],
+        ] {
+            let order = wipe_order(listed.iter().map(|n| path(n)).collect(), is_lock, is_seed);
+            assert_eq!(order.len(), 3, "{listed:?}");
+            assert_eq!(order.last(), Some(&path("MAINNET_SEED.SEED")), "{listed:?}");
+            assert!(!order.contains(&path("executor.lock")), "{listed:?}");
+        }
     }
 
     #[test]
