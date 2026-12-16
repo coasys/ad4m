@@ -85,7 +85,11 @@ pub(crate) fn duplicate_member_refusal(method: &str, frame: &str) -> Option<WsRp
 }
 
 async fn status(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    answer(crate::identity::service()?.status(&ctx.acts_as()).await?)
+    answer(
+        crate::identity::service()?
+            .status_with_store_protocol(&ctx.acts_as())
+            .await?,
+    )
 }
 
 async fn log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
