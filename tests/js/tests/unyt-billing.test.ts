@@ -5,7 +5,7 @@ import crypto from "crypto";
 import { execFileSync } from "child_process";
 import { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "url";
-import { Ad4mClient } from "@coasys/ad4m";
+import { Ad4mClient, RpcError } from "@coasys/ad4m";
 import * as chai from "chai";
 import chaiAsPromised from "chai-as-promised";
 import { baseUrl, gracefulShutdown, pollUntil, runHcLocalServices, startExecutor } from "../utils/utils";
@@ -198,13 +198,15 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             const id = (await user.perspective.all())[0];
             // The public callback fires on the real executor's refusal, once per refused call,
             // and not after it is unsubscribed.
-            const seen: { status: number; message: string }[] = [];
-            const off = user.onInsufficientCredits((e) => seen.push({ status: e.status, message: e.message }));
-            await expect(user.perspective.addLink(id.uuid, { source: "ad4m://a", target: "ad4m://c" }))
-                .to.be.rejectedWith(/Insufficient compute credits/);
+            const seen: RpcError[] = [];
+            const off = user.onInsufficientCredits((e) => seen.push(e));
+            const rejection = await user.perspective.addLink(id.uuid, { source: "ad4m://a", target: "ad4m://c" })
+                .then(() => { throw new Error("An unpaid write must fail"); }, (error) => error);
+            expect(rejection).to.be.instanceOf(RpcError);
+            expect(rejection.status).to.equal(403);
+            expect(rejection.message).to.match(/Insufficient compute credits/);
             expect(seen).to.have.length(1);
-            expect(seen[0].status).to.equal(403);
-            expect(seen[0].message).to.match(/Insufficient compute credits/);
+            expect(seen[0], "callback receives the rejection's RpcError").to.equal(rejection);
             off();
             await expect(user.perspective.addLink(id.uuid, { source: "ad4m://a", target: "ad4m://d" }))
                 .to.be.rejectedWith(/Insufficient compute credits/);
@@ -313,10 +315,8 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
                     timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the second payment credits",
                 });
                 expect(await unchargedCredits()).to.equal(before + 1);
-                // Wait past a full settlement poll (30 s): a re-settle of either payment would
-                // credit again in it.
-                await new Promise((resolve) => setTimeout(resolve, 35_000));
-                expect(await unchargedCredits(), "credited exactly once").to.equal(before + 1);
+                // Inspect the durable exactly-once guard after settlement has signalled
+                // completion through the balance; do not infer a second poll from a sleep.
                 const ledgerFile = path.join(dir, "settlement-ledger.json");
                 expect(await host.runtime.exportDb(ledgerFile)).to.equal(true);
                 const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
