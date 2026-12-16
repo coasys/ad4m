@@ -522,3 +522,10 @@ docker build -f identity-store/Dockerfile --target test .
 Releases: pushing the tag `identity-store-v<version>` (the version in `Cargo.toml`) makes
 `.github/workflows/publish-images.yml` run the tests, push `ghcr.io/coasys/identity-store:<version>`
 and write the image's digest into the tag's GitHub release. Deploy by that digest.
+
+Deploys: `.github/workflows/deploy-services.yml` runs after that workflow and calls
+`deploy/services/deploy.sh` on each environment's host, over SSH with that environment's deploy key: staging
+(`https://store.ad4m.dev`) at once, production (`https://store.coasys.id`) after the
+`production` environment's reviewers approve. The two networks share no database, head key or
+host. The container's settings are the host's env file; its `/v1/health` is the deploy's gate.
+Host setup, the head key's `keygen` and rollback by hand: `deploy/services/README.md`.

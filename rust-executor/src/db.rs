@@ -4269,11 +4269,38 @@ impl Ad4mDb {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
+        Self::set_setting_on(&self.conn, key, value)
+    }
+
+    fn set_setting_on(conn: &Connection, key: &str, value: &str) -> Ad4mDbResult<()> {
+        conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Ad4mDbResult<()> {
+        Self::delete_setting_on(&self.conn, key)
+    }
+
+    fn delete_setting_on(conn: &Connection, key: &str) -> Ad4mDbResult<()> {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Delete `remove` and upsert `write` in one transaction: a failure part-way
+    /// leaves no half-written settings.
+    pub fn replace_settings(&self, remove: &[&str], write: &[(&str, &str)]) -> Ad4mDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for key in remove {
+            Self::delete_setting_on(&tx, key)?;
+        }
+        for (key, value) in write {
+            Self::set_setting_on(&tx, key, value)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
