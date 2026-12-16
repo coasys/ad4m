@@ -407,10 +407,17 @@ pub fn check_network(
 /// a seed over a data folder whose seed file is another network's (a folder without the field is
 /// staging's): the folder holds that network's agents and store.
 fn check_seed_network(seed: &str, app_data_path: &Path) -> Result<(), Box<dyn Error>> {
+    check_seed_text(seed)?;
+    check_data_folder_network(app_data_path)
+}
+
+/// Refuses seed text that does not parse or is another network's than this build's. For a caller
+/// that holds the seed's bytes and must know `init` will take them before it deletes anything.
+pub fn check_seed_text(seed: &str) -> Result<(), Box<dyn Error>> {
     let new = serde_json::from_str::<BootstrapSeed>(seed)
         .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
     check_seed(&new, "the bootstrap seed")?;
-    check_data_folder_network(app_data_path)
+    Ok(())
 }
 
 /// Refuses a data folder whose seed file is another network's. A folder without a seed file is

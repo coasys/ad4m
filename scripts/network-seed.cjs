@@ -84,6 +84,16 @@ function sealSeed(seed, network, env) {
     if (networkOf(seed) !== 'staging') throw new Error('the seed is a production seed, and is not turned into a staging one')
     return seed
   }
+  if (networkOf(seed) === 'production') {
+    // Sealed once already: only the same store again. The staging keys are gone from it, so a
+    // different store cannot be checked against them.
+    const again = productionStore(env, [])
+    const had = seed.identityStore
+    if (had?.url !== again.url || JSON.stringify(had?.keys) !== JSON.stringify(again.keys)) {
+      throw new Error('the seed is sealed to a production store already, and is not sealed to another one')
+    }
+    return seed
+  }
   const { network: _was, ...rest } = seed
   // The staging keys come from the committed seed, which a production build starts from.
   const stagingKeys = networkOf(seed) === 'staging' ? (seed.identityStore?.keys ?? []) : []

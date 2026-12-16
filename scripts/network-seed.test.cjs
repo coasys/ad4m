@@ -18,6 +18,16 @@ test('the committed seeds are staging, with the staging store, and are the same 
   assert.strictEqual(seedText(committed), fs.readFileSync(SEED_FILES[0], 'utf8'), 'the file is written the way seedText writes it')
 })
 
+test('a sealed production seed is sealed again only to the same store, never to a staging key', () => {
+  const sealed = sealSeed(committed, 'production', production)
+  assert.deepStrictEqual(sealSeed(sealed, 'production', production), sealed)
+  const stagingKey = committed.identityStore.keys[0]
+  const withStagingKey = { ...production, PRODUCTION_IDENTITY_STORE_KEYS: `zProdKey,${stagingKey}` }
+  assert.throws(() => sealSeed(sealed, 'production', withStagingKey), /sealed to a production store already/)
+  const otherUrl = { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://other.example' }
+  assert.throws(() => sealSeed(sealed, 'production', otherUrl), /sealed to a production store already/)
+})
+
 test('a staging seal changes nothing and ignores the production variables', () => {
   assert.deepStrictEqual(sealSeed(committed, 'staging', production), committed)
 })

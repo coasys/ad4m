@@ -80,7 +80,8 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 `ad4m-custody --executor-port <port> --network <staging|production> [--custody-dir <dir>]`. The
 network is required (exit 2 without it): a staging app keeps its master keys, pending incepts and
-Secret Service / keychain item names apart from production's (see below). It reaches the executor with the
+Secret Service / keychain item names apart from production's (see below). A `--custody-dir` override must
+name a different directory for each network, or the two share one file vault. It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any
 request. Never an argument (`ps` shows arguments to every user) and never the environment (a process's
