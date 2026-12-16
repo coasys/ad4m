@@ -78,6 +78,39 @@ pub enum UnytFunctions {
     DeleteHost,
     /// The executor's Unyt agent key (created on first call).
     AgentKey,
+    /// Proposals other agents made to this executor's Unyt cell that wait for a commitment.
+    Proposals,
+    /// Commit to an incoming proposal (the payer's step of a payment). Moves funds: it needs
+    /// the admin credential and a local executor.
+    Commit {
+        /// The proposal's action hash, as `proposals` lists it.
+        proposal: String,
+    },
+    /// Private test networks: create the joining signer key file if it is missing and print
+    /// the signer's agent key (`AD4M_UNYT_TRUSTED_SIGNERS` takes it). Needs no executor.
+    TestnetSigner {
+        /// File holding the signer's ed25519 secret (64 hex characters, mode 0600).
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Private test networks: sign a provision for one executor's Unyt agent key, write it to
+    /// --out and print `{signer, dnaHash}`. Join with `unyt join --provision-file`. Needs no
+    /// executor.
+    TestnetProvision {
+        #[arg(long)]
+        key_file: PathBuf,
+        /// The network seed: a new seed is a new network.
+        #[arg(long)]
+        seed: String,
+        /// The progenitor's Unyt agent key (`uhCAk...`).
+        #[arg(long)]
+        progenitor: String,
+        /// The Unyt agent key of the executor that joins (`ad4m unyt agent-key`).
+        #[arg(long)]
+        agent_key: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 impl UnytFunctions {
@@ -104,20 +137,24 @@ impl UnytFunctions {
         if matches!(self, Self::Join { .. }) {
             bail!("unyt join needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
         }
+        if matches!(self, Self::Commit { .. }) {
+            bail!("unyt commit moves funds: it needs the local admin credential (--admin-credential <credential>)");
+        }
         if !tokenless {
             bail!("Unyt wallet commands are operator-only: use --admin-credential <credential>, or explicitly --no-capability for reads on a tokenless loopback executor; app capabilities do not grant wallet access");
         }
         Ok(())
     }
 
-    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof.
+    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof, and
+    /// `commit` calls the local-only `runtime.unytCommit`.
     pub fn needs_local_executor(&self) -> bool {
         matches!(
             self,
             Self::Join {
                 provision_file: None,
                 ..
-            }
+            } | Self::Commit { .. }
         )
     }
 
@@ -129,6 +166,8 @@ impl UnytFunctions {
                 | UnytFunctions::VerifyEmail { .. }
                 | UnytFunctions::Login { .. }
                 | UnytFunctions::DeleteHost
+                | UnytFunctions::TestnetSigner { .. }
+                | UnytFunctions::TestnetProvision { .. }
         )
     }
 }
@@ -1047,6 +1086,46 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .call("runtime.unytAgentKey", json!({}))
                 .await?;
             println!("{key}");
+        }
+        UnytFunctions::Proposals => {
+            let proposals = need_client()?
+                .ws()
+                .call_value("runtime.unytIncomingProposals", json!({}))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&proposals)?);
+        }
+        UnytFunctions::Commit { proposal } => {
+            let commitment: String = need_client()?
+                .ws()
+                .call("runtime.unytCommit", json!({ "proposal": proposal }))
+                .await?;
+            println!("{commitment}");
+        }
+        UnytFunctions::TestnetSigner { key_file } => {
+            let (_, signer) = rust_executor::unyt_join::load_or_create_testnet_signer(&key_file)
+                .map_err(|e| anyhow!("{e}"))?;
+            println!("{signer}");
+        }
+        UnytFunctions::TestnetProvision {
+            key_file,
+            seed,
+            progenitor,
+            agent_key,
+            out,
+        } => {
+            let (signing, signer) =
+                rust_executor::unyt_join::load_or_create_testnet_signer(&key_file)
+                    .map_err(|e| anyhow!("{e}"))?;
+            let (dna_hash, provision) = rust_executor::unyt_join::testnet_provision(
+                &signing,
+                &seed,
+                &progenitor,
+                &agent_key,
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+            export_no_clobber(&out, &provision)?;
+            println!("{}", json!({ "signer": signer, "dnaHash": dna_hash }));
         }
         UnytFunctions::RequestProof { out } => {
             let s = load_session(&path)?;
@@ -1980,6 +2059,68 @@ mod tests {
             replace: false
         }
         .needs_local_executor());
+    }
+
+    #[test]
+    fn commit_needs_the_admin_credential_and_a_local_executor() {
+        let commit = UnytFunctions::Commit {
+            proposal: "uhCkk".into(),
+        };
+        assert!(commit.needs_local_executor());
+        assert!(!commit.index_only());
+        // Not even a tokenless loopback executor lets it through: it moves funds.
+        let err = commit.check_auth(None, true).unwrap_err().to_string();
+        assert!(err.contains("moves funds"), "{err}");
+        assert!(commit.check_auth(Some(""), true).is_err());
+        assert!(commit.check_auth(Some("credential"), false).is_ok());
+    }
+
+    #[test]
+    fn proposals_is_a_read_that_a_tokenless_loopback_executor_allows() {
+        assert!(!UnytFunctions::Proposals.needs_local_executor());
+        assert!(UnytFunctions::Proposals.check_auth(None, true).is_ok());
+        assert!(UnytFunctions::Proposals.check_auth(None, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_testnet_commands_need_no_executor_and_sign_for_the_given_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("signer.key");
+        let signer = UnytFunctions::TestnetSigner {
+            key_file: key_file.clone(),
+        };
+        assert!(signer.index_only());
+        assert!(signer.check_auth(None, false).is_ok());
+        run(None, signer).await.unwrap();
+        assert!(key_file.exists());
+
+        let agent = rust_executor::unyt_join::agent_from_core([11u8; 32]).to_string();
+        let progenitor = rust_executor::unyt_join::agent_from_core([12u8; 32]).to_string();
+        let out = dir.path().join("provision.json");
+        let provision = UnytFunctions::TestnetProvision {
+            key_file: key_file.clone(),
+            seed: "seed-a".into(),
+            progenitor: progenitor.clone(),
+            agent_key: agent.clone(),
+            out: out.clone(),
+        };
+        assert!(provision.index_only());
+        run(None, provision).await.unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        let modifiers = &written["roles"]["alliance"]["dna_modifiers"];
+        assert_eq!(modifiers["network_seed"], "seed-a");
+        assert_eq!(modifiers["properties"]["progenitor_pubkey"], progenitor);
+        assert!(written["roles"]["alliance"]["membrane_proof"].is_string());
+
+        // The file is never overwritten.
+        let again = UnytFunctions::TestnetProvision {
+            key_file,
+            seed: "seed-a".into(),
+            progenitor,
+            agent_key: agent,
+            out,
+        };
+        assert!(run(None, again).await.is_err());
     }
 
     #[tokio::test]

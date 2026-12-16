@@ -168,16 +168,6 @@ pub struct ProposalInput {
     pub lane_definitions: Vec<serde_json::Value>,
 }
 
-/// Input for `create_commitment` zome call.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct CommitmentInput {
-    pub counterparty: String,
-    pub amount: BTreeMap<String, String>,
-    pub note: Option<String>,
-    #[serde(default)]
-    pub lane_definitions: Vec<serde_json::Value>,
-}
-
 /// Input for `create_accept` zome call.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AcceptInput {
@@ -1351,7 +1341,10 @@ async fn running_holochain_service() -> Result<HolochainServiceInterface, AnyErr
 /// locked, conductor down or shut down): it fails at once with [`HolochainNotRunning`]. It
 /// waits only for a conductor start in progress (`holochain_service_once_started`). Only
 /// the background install at start-up waits for the conductor without a limit.
-async fn call_zome(fn_name: &str, payload: Option<ExternIO>) -> Result<JsonValue, AnyError> {
+pub(crate) async fn call_zome(
+    fn_name: &str,
+    payload: Option<ExternIO>,
+) -> Result<JsonValue, AnyError> {
     call_zome_on(fn_name, payload, true).await
 }
 
@@ -1461,7 +1454,9 @@ async fn call_alliance_zome_bound(
     .await
 }
 
-fn encode_payload<T: Serialize + std::fmt::Debug>(val: &T) -> Result<ExternIO, AnyError> {
+pub(crate) fn encode_payload<T: Serialize + std::fmt::Debug>(
+    val: &T,
+) -> Result<ExternIO, AnyError> {
     ExternIO::encode(val).map_err(|e| deno_core::anyhow::anyhow!("Failed to encode payload: {}", e))
 }
 
@@ -1470,7 +1465,7 @@ fn encode_payload<T: Serialize + std::fmt::Debug>(val: &T) -> Result<ExternIO, A
 // ---------------------------------------------------------------------------
 
 /// Convert a `{"__binary": [byte, ...]}` JSON value to a base64 HoloHash string (e.g. "uhCAk...").
-fn binary_json_to_holohash(val: &JsonValue) -> Option<String> {
+pub(crate) fn binary_json_to_holohash(val: &JsonValue) -> Option<String> {
     let bytes = val
         .as_object()
         .and_then(|obj| obj.get("__binary"))
@@ -1668,9 +1663,56 @@ pub async fn get_all_notification_links() -> Result<JsonValue, AnyError> {
     call_zome("get_all_notification_links", None).await
 }
 
-/// Get actionable transactions from notification links.
-pub async fn get_actionable_transactions(links: JsonValue) -> Result<JsonValue, AnyError> {
-    call_zome("get_actionable_transactions", Some(encode_payload(&links)?)).await
+/// The transactions that wait for this cell's answer, as `{proposal_actionable,
+/// commitment_actionable, accept_actionable, reject_actionable}`. The zome takes
+/// `ZomeFnInput<Vec<Link>>`: with no links it reads this agent's notification links itself.
+pub async fn get_actionable_transactions(links: Vec<JsonValue>) -> Result<JsonValue, AnyError> {
+    call_zome(
+        "get_actionable_transactions",
+        Some(encode_payload(&serde_json::json!({ "input": links }))?),
+    )
+    .await
+}
+
+/// The proposals of an actionable-transactions answer (`proposal_actionable`): the offers
+/// other agents made to this cell that wait for its commitment.
+pub fn proposals_in(actionable: &JsonValue) -> Vec<JsonValue> {
+    actionable
+        .get("proposal_actionable")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tx| tx.get("tx_type").and_then(JsonValue::as_str) == Some("Proposal"))
+        .cloned()
+        .collect()
+}
+
+/// The proposals other agents made to this executor's Unyt cell that wait for its commitment.
+pub async fn incoming_proposals() -> Result<Vec<JsonValue>, AnyError> {
+    let actionable = get_actionable_transactions(vec![]).await?;
+    Ok(proposals_in(&actionable))
+}
+
+/// Commit to the proposal `proposal_hash` (`create_commit_to_proposal`): the zome takes the
+/// proposer and the amounts from the proposal. Returns the commitment's action hash.
+pub async fn create_commit_to_proposal(
+    proposal_hash: &str,
+    note: &str,
+) -> Result<String, AnyError> {
+    let input = serde_json::json!({ "proposal": proposal_hash, "note": note });
+    let result = call_zome("create_commit_to_proposal", Some(encode_payload(&input)?)).await?;
+    log::trace!("create_commit_to_proposal raw result: {:?}", result);
+    match &result {
+        JsonValue::String(hash) => Ok(hash.clone()),
+        other => Ok(binary_json_to_holohash(other).unwrap_or_else(|| other.to_string())),
+    }
+}
+
+/// Commit to the incoming proposal with action hash `proposal_hash`, as the payer. The zome
+/// refuses a proposal that does not wait for this cell.
+pub async fn commit_to_proposal(proposal_hash: &str) -> Result<String, AnyError> {
+    ensure_installed().await?;
+    create_commit_to_proposal(proposal_hash, "Committed").await
 }
 
 /// The most decimal places an amount may carry. Finer precision could not settle into the
@@ -1869,40 +1911,15 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
                 "Unyt signal: incoming proposal {}, auto-committing...",
                 proposal_hash
             );
-            // Build commitment input from the proposal
-            let counterparty = tx
-                .get("counterparty")
-                .and_then(|c| c.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str());
-            let amount_obj = tx.get("amount").and_then(|a| a.as_object());
-
-            if let (Some(cp), Some(amt)) = (counterparty, amount_obj) {
-                let mut amount = BTreeMap::new();
-                for (k, v) in amt {
-                    if let Some(val) = v.as_str() {
-                        amount.insert(k.clone(), val.to_string());
-                    }
+            match create_commit_to_proposal(proposal_hash, "Auto-committed").await {
+                Ok(commitment) => {
+                    info!(
+                        "Auto-committed to proposal {}: {}",
+                        proposal_hash, commitment
+                    )
                 }
-                let input = CommitmentInput {
-                    counterparty: cp.to_string(),
-                    amount,
-                    note: Some("Auto-committed".to_string()),
-                    lane_definitions: vec![],
-                };
-                match encode_payload(&input) {
-                    Ok(payload) => match call_zome("create_commitment", Some(payload)).await {
-                        Ok(result) => {
-                            info!("Auto-committed to proposal {}: {:?}", proposal_hash, result)
-                        }
-                        Err(e) => {
-                            warn!("Failed to auto-commit to proposal {}: {}", proposal_hash, e)
-                        }
-                    },
-                    Err(e) => warn!(
-                        "Failed to encode commitment payload for proposal {}: {}",
-                        proposal_hash, e
-                    ),
+                Err(e) => {
+                    warn!("Failed to auto-commit to proposal {}: {}", proposal_hash, e)
                 }
             }
         }
@@ -2819,6 +2836,39 @@ mod tests {
 
     use super::*;
     use crate::db::Ad4mDb;
+
+    /// The answer of `get_actionable_transactions` the executor reads, with the proposal of a
+    /// signal as the live alliance cell shows it.
+    fn actionable_with(proposals: JsonValue, accepts: JsonValue) -> JsonValue {
+        serde_json::json!({
+            "proposal_actionable": proposals,
+            "commitment_actionable": [],
+            "accept_actionable": accepts,
+            "reject_actionable": [],
+        })
+    }
+
+    #[test]
+    fn proposals_in_lists_the_proposals_waiting_for_a_commitment_only() {
+        let proposal = serde_json::json!({
+            "id": "uhCkkbIh5", "tx_type": "Proposal", "amount": {"0": "5"},
+            "counterparty": ["uhCAkpayer"], "creator": "uhCAkhost",
+        });
+        let accept = serde_json::json!({"id": "uhCkkacc", "tx_type": "Accept"});
+        let found = proposals_in(&actionable_with(
+            serde_json::json!([proposal.clone()]),
+            serde_json::json!([accept]),
+        ));
+        assert_eq!(found, vec![proposal]);
+        assert!(proposals_in(&actionable_with(
+            serde_json::json!([]),
+            serde_json::json!([])
+        ))
+        .is_empty());
+        // Not an actionable answer at all: nothing is invented.
+        assert!(proposals_in(&serde_json::json!([])).is_empty());
+        assert!(proposals_in(&JsonValue::Null).is_empty());
+    }
     use crate::holochain_service::interface::{
         Envelope, HolochainServiceRequest, HolochainServiceResponse,
     };

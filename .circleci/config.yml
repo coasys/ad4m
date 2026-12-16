@@ -2261,6 +2261,37 @@ jobs:
           path: test-artifacts
           destination: agent-scale-logs
 
+  # Hosting billed in HoloFuel on a private Unyt network (tests/js/tests/unyt-billing.test.ts): a
+  # host and a payer executor, a kitsune2 bootstrap server, a stub of the joining service's
+  # `/now` and a signer of our own, the bundled alliance DNA. The progenitor sets the network up
+  # (global definition, HF unit), a hosted user is refused with no credits, the host proposes a
+  # payment, the payer commits, the host settles and credits once. No model and no GPU; a real
+  # DHT on loopback. Nightly only, in `nightly-llm-e2e`, in a serial group of its own. It builds
+  # its own binaries: that pipeline has no `build` job.
+  unyt-billing:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          build_binaries: true
+      - run:
+          name: Run the Unyt billing end-to-end test
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-unyt-billing 2>&1 | tee "$TEST_ARTIFACTS/unyt-billing.log"
+          no_output_timeout: 30m
+      - run:
+          name: Collect the executor logs
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            cp tests/js/tst-tmp/unyt-billing/*.log "$TEST_ARTIFACTS/" 2>/dev/null || true
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: unyt-billing-logs
+
   # How the server link language and the link server hold up as a room grows
   # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
   # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
@@ -2473,9 +2504,9 @@ workflows:
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
   # a model. llm-e2e's embeddings stay on Ollama (:11434).
-  # feed-scale, agent-scale, link-scale and the timing tests need no model.
+  # feed-scale, agent-scale, link-scale, unyt-billing and the timing tests need no model.
   # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces,
-  # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
+  # feed-scale, agent-scale, link-scale, unyt-billing and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
   # Each job has its own serial group, so a second trigger waits instead of
@@ -2503,6 +2534,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
       - link-scale:
           serial-group: << pipeline.project.slug >>/nightly-link-scale
+      - unyt-billing:
+          serial-group: << pipeline.project.slug >>/nightly-unyt-billing
       # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
       # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
       - rust-tests-timing:

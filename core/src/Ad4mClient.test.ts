@@ -319,6 +319,9 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.unytHotAgentPubkey': 'unyt-hot-pubkey-456',
     'runtime.unytWalletBalance': { balance: '1000.50' },
     'runtime.unytWalletHistory': [],
+    'runtime.unytIncomingProposals': [{ id: 'uhCkkproposal', tx_type: 'Proposal' }],
+    'runtime.unytCommit': 'uhCkkcommitment',
+    'runtime.unytInitializeNetwork': { globalDefinition: 'uhCkkdefinition', units: [] },
     'runtime.unytVersionInfo': { installed: null, bundled: '0.61.0', installError: 'install failed' },
     'runtime.setUnytMembraneProof': true,
     'runtime.unytReinstallDna': true,
@@ -1711,6 +1714,18 @@ describe('Unyt Integration', () => {
     test('unytWalletBalance() returns balance', async () => {
         const balance = await ad4m.runtime.unytWalletBalance();
         expect(balance).toEqual({ balance: '1000.50' });
+    });
+
+    test('unytIncomingProposals() lists the proposals', async () => {
+        expect(await ad4m.runtime.unytIncomingProposals()).toEqual([{ id: 'uhCkkproposal', tx_type: 'Proposal' }]);
+    });
+
+    test('unytInitializeNetwork() returns the definition and the units', async () => {
+        expect(await ad4m.runtime.unytInitializeNetwork()).toEqual({ globalDefinition: 'uhCkkdefinition', units: [] });
+    });
+
+    test('unytCommit() returns the commitment hash', async () => {
+        expect(await ad4m.runtime.unytCommit('uhCkkproposal')).toBe('uhCkkcommitment');
     });
 
     test('unytWalletHistory() returns history', async () => {
