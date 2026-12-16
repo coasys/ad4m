@@ -266,6 +266,10 @@ pub async fn active_claimants(
     key: &str,
     now_ms: i64,
 ) -> anyhow::Result<Vec<String>> {
+    // Election is consensus, not processing context.
+    let mut election = perspective.clone();
+    election.sparql_store = std::sync::Arc::new(perspective.sparql_store.admitted_shared());
+    let perspective = &election;
     // Nothing has ever claimed on this perspective ⇒ no class, no claims.
     if !subject_class_registered(perspective, PROCESSING_CLAIM_CLASS).await? {
         return Ok(Vec::new());
@@ -500,6 +504,44 @@ mod tests {
         assert!(holders.is_empty(), "unexpected holders: {holders:?}");
     }
 
+    #[tokio::test]
+    async fn widened_default_never_elects_an_unadmitted_claim() {
+        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+        p.sparql_store
+            .set_include_unverified_by_default(true)
+            .unwrap();
+        let items = vec!["i1".to_string()];
+        let key = batch_key(&items);
+        write_claim(&mut p, "proc", &key, "aaa:peer", 60000, &ctx)
+            .await
+            .unwrap();
+        let links = p
+            .get_links(&LinkQuery {
+                source: Some(batch_node("proc", &key)),
+                predicate: Some(P_HAS_CLAIM.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        let mut link: crate::types::LinkExpression = links[0].clone().into();
+        p.sparql_store.remove_link(&link).unwrap();
+        link.proof.signature = "ab".repeat(64);
+        p.sparql_store.add_link(&link).unwrap();
+        assert_eq!(
+            try_claim(&mut p, "proc", &items, 60000, 1000, &ctx)
+                .await
+                .unwrap(),
+            ClaimOutcome::Won
+        );
+        assert_eq!(
+            settle_claim(&p, "proc", &items, &ctx, 0, 1, || 1000)
+                .await
+                .unwrap(),
+            ClaimOutcome::Won
+        );
+    }
+
     /// A peer with a smaller DID already holding an unexpired claim wins the
     /// tiebreak; the local agent backs off. (`did:key:` sorts after `aaa:`.)
     #[tokio::test]
@@ -529,6 +571,9 @@ mod tests {
     #[tokio::test]
     async fn settle_backs_off_when_smaller_claim_arrives_after_local_win() {
         let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+        p.sparql_store
+            .set_include_unverified_by_default(true)
+            .unwrap();
         let items = vec!["i1".to_string(), "i2".to_string()];
         let key = batch_key(&items);
         let won = try_claim(&mut p, "proc", &items, 60_000, 1_000, &ctx)

@@ -1,4 +1,4 @@
-//! The current value of each single-valued property, as two derived graphs.
+//! The current value of each single-valued property, as a derived graph in each store.
 //!
 //! A link set can hold more than one value for a property that a class declares single-valued:
 //! two replicas write it, or a link arrives late. Plain SPARQL on the link triples then gives
@@ -11,10 +11,12 @@
 //! The model query hydration uses the same function.
 //!
 //! **Which properties.** A subject gets a current value for each single-valued property of each
-//! class it is a member of, in the evidence of that graph:
-//! - [`SHARED_GRAPH`]: `Shared` links only. A `local: true` property is not in it.
-//! - [`ALL_GRAPH`]: `Shared` and `Local` links. A `local: true` property takes its `Local`
-//!   links only.
+//! class it is a member of. The shared store works it out from its links; a `local: true`
+//! property has none there, since only `Local` links give its value. A private store works it
+//! out for a subject it holds a link of that a class reads (flag, required or single-valued
+//! property), from its links and the shared ones, and a `local: true` property takes its own
+//! links only. A reader of the private store's agent sees that value in
+//! place of the shared one (`overlay`).
 //!
 //! **When it changes.** With the type index, in the same transaction
 //! ([`type_index::refresh`](super::type_index::refresh)).
@@ -25,9 +27,8 @@ use chrono::{DateTime, FixedOffset};
 use oxigraph::model::*;
 use oxigraph::store::Transaction;
 
-/// Current values from `Shared` links.
-pub const SHARED_GRAPH: &str = "ad4m://derived/current-shared";
-/// Current values from `Shared` and `Local` links.
+/// The current values of the subjects of a store (the shared store: from its links; a private
+/// store: from its links and the shared ones).
 pub const ALL_GRAPH: &str = "ad4m://derived/current";
 
 /// A property that a class declares single-valued.
@@ -80,13 +81,7 @@ pub(super) fn write(
     property: &SingleProperty,
     evidence: &[Evidence],
 ) {
-    let in_graph = evidence.iter().filter(|link| {
-        if name == SHARED_GRAPH {
-            link.shared && !property.local
-        } else {
-            link.local || !property.local
-        }
-    });
+    let in_graph = evidence.iter().filter(|link| link.local || !property.local);
     if let Some(target) = winner(in_graph) {
         tx.insert(QuadRef::new(
             subject.as_ref(),

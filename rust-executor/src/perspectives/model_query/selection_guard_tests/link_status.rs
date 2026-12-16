@@ -171,11 +171,11 @@ async fn selection_link_status_applies_to_a_relation_where() {
     assert_eq!(members(None).await, vec!["sg://m/local", "sg://m/shared"]);
 }
 
-/// `linkStatus: "local"` restricts the values a read returns and filters on to Local links.
-/// Membership is the type index, which counts Shared and Local evidence, so a card flagged
-/// only in a Shared link, with a Local note, is read with that note.
+/// `linkStatus: "local"` reads the caller's private store only, so a node belongs to it only
+/// through a Local class link: a card flagged only in a Shared link, with a Local note, is not
+/// in the dataset. A read without `linkStatus` reads both stores and sees the card with the note.
 #[tokio::test]
-async fn selection_link_status_local_takes_membership_from_every_counting_link() {
+async fn selection_link_status_local_reads_the_private_store_only() {
     let store = SparqlStore::new(None).unwrap();
     let admin = TestSigner::generate();
     let local =
@@ -186,7 +186,7 @@ async fn selection_link_status_local_takes_membership_from_every_counting_link()
             // s: flagged only in a Shared link, with a Local note.
             signed(&admin, "sg://g/s", "ad4m://type", "sg://Grant", 1),
             local("sg://g/s", "sg://agent", "literal:string:secret", 2),
-            // l: flagged in a Local link, so `local` is not empty.
+            // l: flagged in a Local link.
             local("sg://g/l", "ad4m://type", "sg://Grant", 3),
             local("sg://g/l", "sg://agent", "literal:string:mine", 4),
         ],
@@ -196,29 +196,22 @@ async fn selection_link_status_local_takes_membership_from_every_counting_link()
         q["linkStatus"] = json!("local");
         q
     };
-    // An unpaged read is ordered by id, a page by creation time: `s` was flagged first.
-    for (limit, both) in [
-        (json!(null), ["sg://g/l", "sg://g/s"]),
-        (json!(10), ["sg://g/s", "sg://g/l"]),
-    ] {
+    for limit in [json!(null), json!(10)] {
         let query = local_q(json!({ "limit": limit }));
         let got = run(&store, query.clone()).await;
-        assert_eq!(ids(&got), both, "{query}");
-        assert_eq!(got.total_count.unwrap(), 2, "{query}: totalCount");
+        assert_eq!(ids(&got), vec!["sg://g/l"], "{query}");
+        assert_eq!(got.total_count.unwrap(), 1, "{query}: totalCount");
 
         let query = local_q(json!({ "where": { "agent": "secret" }, "limit": limit }));
         let got = run(&store, query.clone()).await;
-        assert_eq!(ids(&got), vec!["sg://g/s"], "{query}");
-        assert_eq!(got.total_count.unwrap(), 1, "{query}: totalCount");
+        assert!(
+            ids(&got).is_empty(),
+            "{query}: the note is on a Shared card"
+        );
+        assert_eq!(got.total_count.unwrap(), 0, "{query}: totalCount");
     }
-    let count = run(
-        &store,
-        local_q(json!({ "where": { "agent": "secret" }, "limit": 0 })),
-    )
-    .await;
-    assert_eq!(count.total_count.unwrap(), 1);
     let count = run(&store, local_q(json!({ "limit": 0 }))).await;
-    assert_eq!(count.total_count.unwrap(), 2);
+    assert_eq!(count.total_count.unwrap(), 1);
 
     // Without linkStatus: my private note on a shared card.
     for limit in [json!(null), json!(10)] {

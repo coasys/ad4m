@@ -32,15 +32,37 @@ use super::test_helpers::StaticShapeResolver;
 use super::types::{ModelQueryInput, ModelQueryResult, ModelShape};
 use super::utils::literal_percent_encode;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
+use crate::types::LinkExpression;
 use anyhow::Error;
 use serde_json::{json, Value};
 
-const ADMIN: &str = "did:key:zAdmin";
-const LEAD: &str = "did:key:zLead";
-const MALLORY: &str = "did:key:zMallory";
-const ALICE: &str = "did:key:zAlice";
-const BOB: &str = "did:key:zBob";
+const ADMIN: &str = "did:key:z6MkksfwHGH1RQCq6qmiMbHoUtdHWt9qn4wKnZNatvKpKikS";
+const LEAD: &str = "did:key:z6MkuJx3xbgigQ4w5oChGwcFW96E9jpVT722TJkremcJdLi3";
+const MALLORY: &str = "did:key:z6MkmzavxZDXV1Et1wfZSwNVUrUWpFY5kNuFpWrQ5S7UUABr";
+const ALICE: &str = "did:key:z6MkruNUZ2fqaupiL2Svo3Y7aARtv4oeH1RgYpNNK4aCXvom";
+const BOB: &str = "did:key:z6Mkie8mbjKZhesf8mqiV1u1NGbkZivWtvTSJEpT7tevHscV";
+
+/// The signer of a fixture author: the key `did` is the DID of, seeded by its position.
+fn signer_of(did: &str) -> &'static crate::agent::signatures::TestSigner {
+    static SIGNERS: std::sync::LazyLock<Vec<(&'static str, crate::agent::signatures::TestSigner)>> =
+        std::sync::LazyLock::new(|| {
+            [ADMIN, LEAD, MALLORY, ALICE, BOB]
+                .into_iter()
+                .enumerate()
+                .map(|(n, did)| {
+                    // Seeds no `TestLog` uses as a master or a device key: a log that lists
+                    // one of these keys would change its verdict.
+                    let seed = [n as u8 + 240; 32];
+                    (did, crate::agent::signatures::TestSigner::from_seed(seed))
+                })
+                .collect()
+        });
+    SIGNERS
+        .iter()
+        .find(|(d, _)| *d == did)
+        .map(|(_, signer)| signer)
+        .unwrap_or_else(|| panic!("{did} is not a fixture author"))
+}
 
 /// `agent` as a literal property (a TS `@Property` holding a DID) and
 /// `member` as a relation to the DID itself (a TS `@HasOne`/`@HasMany`).
@@ -63,21 +85,7 @@ const REVIEWER_SHAPE_JSON: &str = r#"{
 const T0: &str = "2026-01-01T00:00:00.000Z";
 
 fn link(author: &str, source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    LinkExpression {
-        author: author.to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-            anchor: None,
-        },
-        status: Some(LinkStatus::Shared),
-    }
+    super::test_helpers::signed_link_by(signer_of(author), source, predicate, target, ts)
 }
 
 fn lit(value: &str) -> String {
@@ -99,19 +107,9 @@ fn role_instance(store: &SparqlStore, id: &str, creator: &str, links: &[(&str, &
     }
 }
 
-/// `query` as a [`ModelQueryInput`], with the #1113 opt-in set unless the
-/// query sets `includeUnverified` itself.
-///
-/// [`link`] proofs are `key`/`sig`, so no fixture link verifies and the default
-/// `proof_valid_filter` withholds every row. These suites are about which
-/// link's `author` a `where` reads, not signatures, so they read with
-/// `include_unverified`, the same way `integration_tests.rs` does through
-/// `with_unverified`. The default is tested in `proof_valid_tests.rs`.
+/// `query` as a [`ModelQueryInput`].
 fn input(query: Value) -> ModelQueryInput {
     let mut input: ModelQueryInput = serde_json::from_value(query).expect("valid ModelQueryInput");
-    if input.include_unverified.is_none() {
-        input.include_unverified = Some(true);
-    }
     // The tests compare `totalCount` with the rows.
     input.count.get_or_insert(true);
     input
@@ -304,4 +302,13 @@ fn task_review_fixture() -> (SparqlStore, ModelShape, StaticShapeResolver) {
     resolver.register("Task", task_shape.clone());
     resolver.register("Review", review_shape);
     (store, task_shape, resolver)
+}
+
+/// The fixture authors are the DIDs of seeded keys, so their links carry a signature that holds
+/// and the store admits them.
+#[test]
+fn the_fixture_authors_are_the_dids_of_their_seeds() {
+    for (n, did) in [ADMIN, LEAD, MALLORY, ALICE, BOB].iter().enumerate() {
+        assert_eq!(signer_of(did).did, *did, "author {n}");
+    }
 }

@@ -8,7 +8,6 @@
 //! Ignored: a timing is a measurement. Run with
 //! `cargo test --release --lib -- --ignored --nocapture index_read_times`.
 
-use super::sparql_builder::LinkGuard;
 use super::test_helpers::{flag, prop, shape, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelShape, ShapeResolver};
 use super::{execute_model_query, execute_union_query};
@@ -103,27 +102,15 @@ fn seeded(instances: usize) -> (SparqlStore, String) {
 }
 
 /// The patterns that selected a member of `shape` before the type index: its flag, then each other
-/// required property, each on a link the default guard admits.
+/// required property, each a plain triple of the dataset.
 fn join_patterns(shape: &ModelShape) -> String {
-    let guard = LinkGuard::default();
     let mut out = String::new();
     for p in shape.properties.iter().filter(|p| p.is_required) {
-        let (object, reifier) = match &p.initial_value {
-            Some(value) if p.is_flag => (
-                format!("<{value}>"),
-                format!(
-                    "?_rcf{}",
-                    format!("{}<{value}>", p.predicate)
-                        .replace(|c: char| !c.is_alphanumeric(), "_")
-                ),
-            ),
-            _ => (format!("?_cf_{}", p.name), format!("?_rcf_{}", p.name)),
+        let object = match &p.initial_value {
+            Some(value) if p.is_flag => format!("<{value}>"),
+            _ => format!("?_cf_{}", p.name),
         };
-        out.push_str(&format!(
-            "    ?source <{0}> {object} .{1}\n",
-            p.predicate,
-            guard.join(&reifier, "?source", &format!("<{}>", p.predicate), &object)
-        ));
+        out.push_str(&format!("    ?source <{}> {object} .\n", p.predicate));
     }
     out
 }

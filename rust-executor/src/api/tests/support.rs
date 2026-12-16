@@ -22,11 +22,12 @@ impl Drop for Registered {
 }
 
 /// A perspective with `classes` registered in the global registry, so the
-/// handlers find it by uuid.
+/// handlers find it by uuid. Registered as the executor holds a perspective,
+/// reading the shared links alone: a handler takes the caller's view itself.
 pub(crate) async fn registered_perspective(classes: &[(&str, &str)]) -> Registered {
     let (perspective, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(classes).await;
     let uuid = perspective.persisted.load().uuid.clone();
-    crate::perspectives::register_perspective(uuid.clone(), perspective);
+    crate::perspectives::register_perspective(uuid.clone(), perspective.viewed_as(None));
     Registered(uuid)
 }

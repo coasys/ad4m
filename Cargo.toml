@@ -34,6 +34,14 @@ exclude = [
     "we",
 ]
 
+# The coasys/oxigraph fork (Oxigraph 0.5.13 plus `aux-kv` and a spareval cancel
+# token with a deadline). One tag for every member, so the workspace links one
+# oxigraph, spargebra and spareval.
+[workspace.dependencies]
+oxigraph = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", default-features = false }
+spargebra = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+spareval = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+
 # Deny rustc warnings in workspace members only. Dependencies stay
 # cap-linted by cargo. Do not move this to RUSTFLAGS: that also fails
 # the build on warnings inside dependencies. Clippy is a separate gate.

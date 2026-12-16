@@ -26,21 +26,11 @@ Match the triple to read the data. Match the reifier to read who wrote it and wh
 
 | Graph | Holds |
 |---|---|
-| default graph | every link and its reifier |
+| default graph | each link whose signature is valid, with its reifier |
 | `GRAPH <ad4m://derived/all>` | the type index: `?base a <ClassIri>` |
-| `GRAPH <ad4m://derived/shared>` | the type index from shared links only |
 | `GRAPH <ad4m://derived/current>` | the current value of each single-valued property |
-| `GRAPH <ad4m://derived/current-shared>` | the same, from shared links only |
 
-The derived graphs count only links whose signature is valid. The default graph also holds links that are not valid. To read valid links only, filter on the reifier:
-
-```sparql
-SELECT ?s ?o WHERE {
-  ?s <app://follows> ?o .
-  ?link rdf:reifies <<( ?s <app://follows> ?o )>> ;
-        ad4m:proofValid true .
-}
-```
+A query sees the shared links and the caller's own `Local` links, and no other agent's `Local` links, in every graph. The default graph and the derived graphs hold only the links whose signature is valid, so a query needs no `proofValid` pattern to leave out a forged link.
 
 ### Querying with `perspective.querySparql()`
 
@@ -97,13 +87,13 @@ A class declares a property single-valued, but two replicas can each write a val
 ```typescript
 const posts = await perspective.querySparql(`
   SELECT ?post ?title WHERE {
-    GRAPH <ad4m://derived/shared> { ?post a <app://models/Post> }
-    GRAPH <ad4m://derived/current-shared> { ?post <app://title> ?title }
+    GRAPH <ad4m://derived/all> { ?post a <app://models/Post> }
+    GRAPH <ad4m://derived/current> { ?post <app://title> ?title }
   }
 `);
 ```
 
-Collections have no current value: read them from the default graph. A property declared `local: true` is only in `ad4m://derived/current`.
+Collections have no current value: read them from the default graph. The current value of a property declared `local: true` comes from your own `Local` links only.
 
 ## Accessing Metadata
 

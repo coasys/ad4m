@@ -87,10 +87,8 @@ fn note(store: &SparqlStore, id: &str, rank: Option<i64>, ts: &str) {
     add(store, id, "app://body", "literal:string:text", ts);
 }
 
-/// Fixture links carry no verifiable proof, so reads opt in to unverified rows.
 fn query(json: serde_json::Value) -> ModelQueryInput {
     let mut q: ModelQueryInput = serde_json::from_value(json).unwrap();
-    q.include_unverified = Some(true);
     q.count.get_or_insert(true);
     q
 }

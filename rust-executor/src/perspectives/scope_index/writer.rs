@@ -32,9 +32,7 @@ use super::{
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::utils::emittable_iri;
 use crate::perspectives::sparql_store::facts::timestamp_text;
-use crate::perspectives::sparql_store::{
-    is_link_metadata, ONT_PROOF_VALID, ONT_TIMESTAMP, RDF_REIFIES,
-};
+use crate::perspectives::sparql_store::{is_link_metadata, ONT_TIMESTAMP, RDF_REIFIES};
 
 /// How one class is indexed: its members are the subjects of verified links
 /// `<member> <flag_predicate> <flag_value>`.
@@ -534,12 +532,6 @@ pub(crate) fn verified_times<R: QuadReader>(
     ) {
         let quad = quad?;
         let reifier = quad.subject.as_ref();
-        if !literal_values(reader, reifier, ONT_PROOF_VALID)?
-            .iter()
-            .any(|v| v == "true")
-        {
-            continue;
-        }
         times
             .get_or_insert_with(Vec::new)
             .extend(literal_values(reader, reifier, ONT_TIMESTAMP)?);

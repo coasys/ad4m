@@ -205,6 +205,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "neighbourhood.onlineAgents"
         | "neighbourhood.otherAgents"
         | "perspective.get"
+        | "perspective.getIncludeUnverifiedByDefault"
         | "perspective.shapes"
         | "perspective.interpretationOverlays"
         | "perspective.languageLog"

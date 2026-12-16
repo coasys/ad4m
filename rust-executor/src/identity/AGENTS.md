@@ -497,11 +497,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `proofValid` `true`; so does the shape registry (`shape_registry`, behind `shapes`,
   `class_names`, `class_keys`, and the diff `register_shapes` makes), as `load_shape` does, so
   a class a peer sent with links that do not count is no class and a counting copy is written
-  over it. The display reads `perspective.queryLinks` and `perspective.snapshot`
-  (`get_links_shown`) leave out `invalid` links and return `cantCheck` and `flagged` ones with
-  `verdict`; with `includeUnverified: true` on the `LinkQuery` they return `invalid` links too
-  (so an owner can find and remove them; removal does not check the verdict).
-  `PerspectiveInstance::get_links` returns every stored link with its verdict.
+  over it. Caller queries can opt into the unadmitted graph with `includeUnverified` via `with_unadmitted`, retaining each link’s
+  `verdict` (the perspective export does). Removal does not check the verdict.
 
 ## DID resolution (`identity.resolve`)
 
@@ -709,3 +706,15 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 - Do not trust a store's hash or head: `import`/`fold` and `verify_head` decide.
 - Do not pass a `src` to the backend (the agent language reads only its store), and do not
   read a foreign host with another client than `SrcFetch`.
+
+## Evidence selection
+
+Caller queries inherit `includeUnverifiedByDefault` (initially false) unless
+`includeUnverified` explicitly overrides it (`PerspectiveInstance::admitting`).
+A subscription stores the caller's choice, not the resolved one, so it follows
+a change of the setting. Change the setting through
+`PerspectiveInstance::set_include_unverified_by_default`, which runs the
+subscriptions again. Keep the admitted and all-evidence
+membership/current graphs separate. Use `processing_view()` for interpretation
+and processor inputs: shared only, following the perspective setting, never
+a caller override. Keep provenance checks, flows and governance admitted-only.

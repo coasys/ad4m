@@ -37,11 +37,19 @@ impl PerspectiveInstance {
     /// That costs one more pass over the file and, under no lock, one key
     /// index call per signer the key map does not know.
     ///
+    /// `owner` is the agent whose `local` links the file holds: they go to its private store.
+    /// The file does not name it, and the signer of a `local` link need not be the agent that
+    /// stored it. A file with a `local` link and no `owner` is refused.
+    ///
     /// A task of its own runs the load and everything after it: the RPC that
     /// asked may be cancelled (the socket drops the handler's future), and a
     /// committed import must still clear the caches and queue its checks.
-    pub(crate) async fn import_links_file(&self, path: &Path) -> Result<LinkImportStats, Error> {
-        let this = self.clone();
+    pub(crate) async fn import_links_file(
+        &self,
+        path: &Path,
+        owner: Option<&str>,
+    ) -> Result<LinkImportStats, Error> {
+        let this = self.viewed_as(owner);
         let path = path.to_path_buf();
         // Taken here: a test's resolver is local to the calling task.
         let resolver = crate::identity::current_resolver();
