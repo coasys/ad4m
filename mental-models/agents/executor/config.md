@@ -21,7 +21,7 @@ Settings that decide who the operator is and who can connect:
 
 | Setting | Default | Effect |
 |---|---|---|
-| `admin_credential` (`--admin-credential`, else `AD4M_ADMIN_CREDENTIAL[_FILE]`) | `<app_data_path>/admin-credential`, reused when the file exists; when it is missing `run` generates it on `--generate-admin-credential` or an interactive `G` (the default answer; `O` picks open mode, `A` aborts), else `run` refuses to start | the operator's token |
+| `admin_credential` (`--admin-credential`, else `AD4M_ADMIN_CREDENTIAL[_FILE]`) | `<app_data_path>/admin-credential`, reused when the file exists; when it is missing `run` generates it on `--generate-admin-credential` or an interactive `G` (the default answer; `O` picks open mode — not offered with `enable_multi_user`, which requires a credential — `A` aborts), else `run` refuses to start | the operator's token |
 | `insecure_no_admin_credential` | `false` | tests only — or the interactive `O` answer: no token on a loopback listener is the operator |
 | `localhost` | `true` | RPC listener on `127.0.0.1`; `false` binds `0.0.0.0` |
 | `public_origins` (`--public-origin`, `AD4M_PUBLIC_ORIGINS`) | none | the origins that a key login may name; without them, the executor's own loopback origins, and none on a network listener ([Key login](../identity/key-login.md)) |

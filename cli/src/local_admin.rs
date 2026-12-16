@@ -105,6 +105,48 @@ fn is_open_session(value: &serde_json::Value) -> bool {
     value["role"] == "operator" && value["operatorSource"] == "loopback"
 }
 
+/// The answer to the missing-credential prompt.
+#[derive(Debug)]
+enum Choice {
+    Generate,
+    Open,
+}
+
+/// Ask once on the terminal what to do about a missing admin credential.
+/// Multi-user mode gets no open-mode offer: `check_admin_credential` refuses
+/// that start anyway, so the prompt says why and an `o` answer aborts like any
+/// other non-answer.
+fn ask_credential_choice(
+    multi_user: bool,
+    mut input: impl std::io::BufRead,
+    mut prompt: impl Write,
+) -> Result<Choice> {
+    if multi_user {
+        writeln!(
+            prompt,
+            "No admin credential. Multi-user mode requires one, so open local \
+             development mode is unavailable. [G]enerate and save a private \
+             credential (default), [A]bort"
+        )?;
+    } else {
+        writeln!(
+            prompt,
+            "No admin credential. [G]enerate and save a private credential \
+             (default), [O]pen local development mode, [A]bort"
+        )?;
+    }
+    let mut answer = String::new();
+    if input.read_line(&mut answer)? == 0 {
+        bail!("Aborted: no choice received");
+    }
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" | "g" => Ok(Choice::Generate),
+        "o" if multi_user => bail!("Aborted: open mode is unavailable with multi-user mode"),
+        "o" => Ok(Choice::Open),
+        _ => bail!("Aborted"),
+    }
+}
+
 pub fn bootstrap(
     config: &mut rust_executor::config::Ad4mConfig,
     generate_flag: bool,
@@ -126,21 +168,19 @@ pub fn bootstrap(
     let should_generate = if generate_flag {
         true
     } else if interactive {
-        eprintln!("No admin credential. [G]enerate and save a private credential (default), [O]pen local development mode, [A]bort");
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer)? == 0 {
-            bail!("Aborted: no choice received");
-        }
-        match answer.trim().to_ascii_lowercase().as_str() {
-            "" | "g" => true,
-            "o" => {
+        match ask_credential_choice(
+            config.enable_multi_user == Some(true),
+            std::io::stdin().lock(),
+            std::io::stderr(),
+        )? {
+            Choice::Generate => true,
+            Choice::Open => {
                 eprintln!(
                     "WARNING: every local caller gets full admin; only for local development"
                 );
                 config.insecure_no_admin_credential = Some(true);
                 return Ok(());
             }
-            _ => bail!("Aborted"),
         }
     } else {
         return config.check_admin_credential().map_err(anyhow::Error::msg);
@@ -256,6 +296,31 @@ mod tests {
             None
         );
     }
+    /// With multi-user mode the prompt offers only generate and abort and says
+    /// why; without it `o` stays the open-mode choice and Enter generates.
+    #[test]
+    fn multi_user_prompt_offers_no_open_mode() {
+        let mut prompt = Vec::new();
+        let refused = ask_credential_choice(true, &b"o\n"[..], &mut prompt).unwrap_err();
+        assert!(refused.to_string().contains("unavailable"), "{refused}");
+        let text = String::from_utf8(prompt).unwrap();
+        assert!(text.contains("Multi-user"), "{text}");
+        assert!(!text.contains("[O]pen"), "{text}");
+        assert!(matches!(
+            ask_credential_choice(true, &b"\n"[..], Vec::new()).unwrap(),
+            Choice::Generate
+        ));
+        assert!(ask_credential_choice(true, &b""[..], Vec::new()).is_err());
+
+        let mut prompt = Vec::new();
+        assert!(matches!(
+            ask_credential_choice(false, &b"o\n"[..], &mut prompt).unwrap(),
+            Choice::Open
+        ));
+        let text = String::from_utf8(prompt).unwrap();
+        assert!(text.contains("[O]pen"), "{text}");
+    }
+
     #[test]
     fn non_tty_still_refuses() {
         let dir = tempfile::tempdir().unwrap();

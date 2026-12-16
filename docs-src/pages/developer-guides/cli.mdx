@@ -38,7 +38,8 @@ capability. Use `ad4m login` for ordinary remote/app credentials.
 
 The interactive O choice enables open mode with this warning: **every local
 caller gets full admin; only for local development**. This mode is never chosen
-by default. A tokenless loopback executor also works without `--no-capability`;
+by default and is not offered under `--enable-multi-user`, which requires a
+credential. A tokenless loopback executor also works without `--no-capability`;
 remote executors still require explicit credentials or a saved login. The CLI probes `user.currentSession` with an empty token on loopback and uses
 open mode only when the server identifies that session as the loopback operator.
 This bypasses stale local files or app tokens, but never overrides an explicitly
