@@ -1105,6 +1105,21 @@ pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
     Ok(auth_material)
 }
 
+/// `url` with any user name and password removed, for error messages and logs: an
+/// auth-server URL may carry credentials, and an error that names it ends up in the log.
+fn url_without_credentials(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+            }
+            parsed.to_string()
+        }
+        Err(_) => "<unparseable URL>".to_string(),
+    }
+}
+
 /// Create fresh auth material by calling the hc-auth `/now` endpoint, signing
 /// the challenge, and packing everything into base64-encoded JSON.
 async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError> {
@@ -1133,10 +1148,18 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
         .get(&now_url)
         .send()
         .await
-        .map_err(|e| deno_core::anyhow::anyhow!("Failed to GET {}: {}", now_url, e))?
+        .map_err(|e| {
+            deno_core::anyhow::anyhow!(
+                "Failed to GET {}: {}",
+                url_without_credentials(&now_url),
+                e.without_url()
+            )
+        })?
         .text()
         .await
-        .map_err(|e| deno_core::anyhow::anyhow!("Failed to read /now response: {}", e))?;
+        .map_err(|e| {
+            deno_core::anyhow::anyhow!("Failed to read /now response: {}", e.without_url())
+        })?;
 
     let payload_b64url = payload_b64url.trim().to_string();
     info!("Got hc-auth /now challenge: {}", payload_b64url);
@@ -2945,6 +2968,20 @@ mod tests {
     }
 
     use super::*;
+
+    // An auth-server URL with credentials must not reach an error message (and so the log).
+    #[test]
+    fn url_without_credentials_drops_user_and_password() {
+        assert_eq!(
+            url_without_credentials("https://user:secret@auth.example/now"),
+            "https://auth.example/now"
+        );
+        assert_eq!(
+            url_without_credentials("https://auth.example/now"),
+            "https://auth.example/now"
+        );
+        assert_eq!(url_without_credentials("not a url"), "<unparseable URL>");
+    }
     use crate::db::Ad4mDb;
 
     /// The answer of `get_actionable_transactions` the executor reads, with the proposal of a
