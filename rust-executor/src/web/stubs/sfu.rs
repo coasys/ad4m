@@ -2,6 +2,9 @@
 //! payload types and the config types (`IceServer`, `IceServerSetting`), the native `sfu/types.rs` by path, so the
 //! event list keeps its topics and the config file parses as on native.
 
+// The native file carries the whole payload/config surface; the stub re-exports
+// only what ring 2 names.
+#[allow(dead_code)]
 #[path = "../../sfu/types.rs"]
 mod types;
 

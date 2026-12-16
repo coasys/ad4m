@@ -401,19 +401,6 @@ impl RequestDispatch for ConductorDispatch {
                     }
                 }
             }
-            HolochainServiceRequest::Sign(data, response_tx) => {
-                match timeout(std::time::Duration::from_secs(3), service.sign(data))
-                    .await
-                    .map_err(|_| anyhow!("Timeout error; Sign"))
-                {
-                    Ok(result) => {
-                        let _ = response_tx.send(HolochainServiceResponse::Sign(result));
-                    }
-                    Err(err) => {
-                        let _ = response_tx.send(HolochainServiceResponse::Sign(Err(err)));
-                    }
-                }
-            }
             HolochainServiceRequest::Shutdown(response_tx) => {
                 match timeout(std::time::Duration::from_secs(3), service.shutdown())
                     .await

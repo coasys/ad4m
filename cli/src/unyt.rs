@@ -37,8 +37,10 @@ pub enum UnytFunctions {
     },
     /// Enter the 6-digit code from the verification email, or send a new one.
     VerifyEmail {
-        #[arg(long, required_unless_present = "resend")]
+        /// The 6-digit code from the verification email.
+        #[arg(long)]
         code: Option<String>,
+        /// Send a new code to the account's email instead of verifying a code.
         #[arg(long)]
         resend: bool,
     },
@@ -74,6 +76,12 @@ pub enum UnytFunctions {
     Status,
     /// Delete the host account on the index and the local session.
     DeleteHost,
+    /// Delete the host account and wallet source chain, clear proofs and renew only the Unyt key.
+    Reset {
+        /// Confirm the destructive wallet reset without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// The executor's Unyt agent key (created on first call).
     AgentKey,
 }
@@ -81,12 +89,14 @@ pub enum UnytFunctions {
 impl UnytFunctions {
     /// Check local prerequisites before trying to connect to the executor.
     pub fn preflight(&self) -> Result<()> {
+        // The commands that need a hosting session say so before auth and the
+        // executor connection, so a person without one gets login/signup guidance.
         if matches!(
             self,
             Self::Join {
                 provision_file: None,
                 ..
-            }
+            } | Self::RequestProof { .. }
         ) {
             load_session(&session_path())?;
         }
@@ -97,8 +107,8 @@ impl UnytFunctions {
         if self.index_only() || admin.is_some_and(|s| !s.is_empty()) {
             return Ok(());
         }
-        if matches!(self, Self::Join { .. }) {
-            bail!("unyt join needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
+        if matches!(self, Self::Join { .. } | Self::Reset { .. }) {
+            bail!("unyt join/reset needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
         }
         if !tokenless {
             bail!("Unyt wallet commands are operator-only: use --admin-credential <credential>, or explicitly --no-capability for reads on a tokenless loopback executor; app capabilities do not grant wallet access");
@@ -113,7 +123,7 @@ impl UnytFunctions {
             Self::Join {
                 provision_file: None,
                 ..
-            }
+            } | Self::Reset { .. }
         )
     }
 
@@ -181,10 +191,100 @@ fn save_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 /// Remove the session only if it is still the one whose host was deleted: a `login`
 /// that saved another account meanwhile keeps its session.
-fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) {
-    if load_session(path).ok().as_ref() == Some(deleted) {
-        let _ = std::fs::remove_file(path);
+pub(crate) fn remove_session_if_unchanged(path: &Path, deleted: &HostSession) -> SessionRemoval {
+    match load_session(path) {
+        Ok(current) if &current == deleted => match std::fs::remove_file(path) {
+            Ok(()) => SessionRemoval::Removed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SessionRemoval::Removed,
+            Err(e) => SessionRemoval::Failed(format!("{}: {e}", path.display())),
+        },
+        Ok(_) => SessionRemoval::Replaced,
+        Err(e) => {
+            if matches!(std::fs::symlink_metadata(path), Err(m) if m.kind() == std::io::ErrorKind::NotFound)
+            {
+                SessionRemoval::Removed
+            } else {
+                SessionRemoval::Failed(format!("{e:#}"))
+            }
+        }
     }
+}
+
+/// What [`remove_session_if_unchanged`] did with the local session file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionRemoval {
+    /// The deleted host's session is gone (or was already gone).
+    Removed,
+    /// Another account's session was saved meanwhile; it was kept.
+    Replaced,
+    /// The session could not be read or removed; it may still be on disk.
+    Failed(String),
+}
+
+impl SessionRemoval {
+    /// A user-facing sentence for the delete-host notice.
+    pub(crate) fn notice(&self, host_id: &str) -> String {
+        match self {
+            SessionRemoval::Removed => format!("Deleted host {host_id} and the local session."),
+            SessionRemoval::Replaced => format!(
+                "Deleted host {host_id}; the local session now belongs to another login and was kept."
+            ),
+            SessionRemoval::Failed(e) => format!(
+                "Deleted host {host_id}, but the local session could not be removed ({e}); remove it by hand."
+            ),
+        }
+    }
+}
+
+/// A proof the index issued but that could not be cached. The provision is the
+/// only copy; the caller must hand it to the user (print or private export)
+/// so they can run `join --provision-file` instead of requesting another proof.
+#[derive(Debug)]
+pub struct ProvisionNotSaved {
+    pub path: PathBuf,
+    pub provision: Value,
+    pub cause: String,
+}
+
+impl std::fmt::Display for ProvisionNotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not save the fetched provision at {} ({})",
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for ProvisionNotSaved {}
+
+/// Writes a recovered provision to a new private (0600) file inside a private
+/// (0700) directory `dir`, never replacing an existing file. Returns its path.
+pub(crate) fn export_recovered_provision(dir: &Path, provision: &Value) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for n in 0..100u32 {
+        let path = dir.join(format!("recovered-provision-{stamp}-{n}.json"));
+        if path.exists() {
+            continue;
+        }
+        // NamedTempFile is 0600; persist_noclobber keeps the mode.
+        export_no_clobber(&path, provision)?;
+        return Ok(path);
+    }
+    bail!(
+        "no free file name for the recovered provision in {}",
+        dir.display()
+    )
 }
 
 /// The file names of the provision caches beside `session_file`:
@@ -366,13 +466,21 @@ fn export_no_clobber(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
-    let bytes = std::fs::read(path).with_context(|| {
-        format!(
-            "no host session at {} — run `ad4m unyt host-signup` or `ad4m unyt login` first",
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "not logged in (no host session at {}): run `ad4m unyt login --email \
+             <email>` (existing account) or `ad4m unyt host-signup --email \
+             <email>` (new)",
             path.display()
-        )
-    })?;
-    let session: HostSession = serde_json::from_slice(&bytes)?;
+        ),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read the host session at {}", path.display()))
+        }
+    };
+    let session: HostSession = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid host session at {}", path.display()))?;
     validate_index_url(&session.index)?;
     Ok(session)
 }
@@ -424,7 +532,7 @@ fn proof_path(session_file: &Path, session: &HostSession, key: &str) -> PathBuf 
     session_file.with_file_name(format!("{name}.proof-{key_hex}.json"))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct BetaTerms {
     pub version: String,
     pub text: String,
@@ -436,28 +544,89 @@ pub struct IndexClient {
     http: reqwest::Client,
 }
 
+/// A non-success index answer. `status` and the body's optional `code` stay
+/// machine-readable so a caller can add guidance for a known failure (e.g.
+/// signup on a registered email); `message` is the composed user-facing text.
+#[derive(Debug)]
+struct IndexError {
+    status: u16,
+    code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IndexError {}
+
 async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
     let status = res.status();
-    let text = res.text().await.unwrap_or_default();
-    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let path = res.url().path().to_string();
+    let text = res
+        .text()
+        .await
+        .with_context(|| format!("{what}: reading index response body"))?;
+    index_error(status, &path, &text, what)
+}
+
+fn index_error(status: reqwest::StatusCode, path: &str, text: &str, what: &str) -> Result<Value> {
+    let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
-    let msg = body
+    let code = body.get("code").and_then(Value::as_str).map(str::to_string);
+    let status_text = match &code {
+        Some(code) => format!("{} ({code})", status.as_u16()),
+        None => status.as_u16().to_string(),
+    };
+    // A 404 whose body is a router's generic "Not Found" means the index has no
+    // such route. A resource 404 (`{"error":"Host not found"}`) is not that.
+    let route_not_found = body
         .get("error")
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| text.chars().take(300).collect());
-    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-    Err(anyhow!(
-        "{what}: index answered {}{}: {msg}",
-        status.as_u16(),
-        if code.is_empty() {
-            String::new()
+        .is_none_or(|e| e.trim().eq_ignore_ascii_case("not found"));
+    let missing_route = if status.as_u16() == 404 && route_not_found {
+        format!(" — the hosting index has no {path}: is it an older version?")
+    } else {
+        String::new()
+    };
+    let message = if let Some(msg) = body.get("error").and_then(Value::as_str) {
+        format!("{what}: index answered {status_text}: {msg}{missing_route}")
+    } else if !body.is_null() {
+        format!(
+            "{what}: index answered {status_text}: {}{missing_route}",
+            body.to_string().chars().take(300).collect::<String>()
+        )
+    } else {
+        // A non-JSON error body is usually a proxy's or an older index's HTML
+        // error page: report status and a hint, never the raw body.
+        let snippet: String = text
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        if status.as_u16() == 404 {
+            format!("{what}: the hosting index has no {path} (404) — is it an older version?")
+        } else if snippet.is_empty() {
+            format!("{what}: index answered {status_text} with an empty body — is it an older version or behind a proxy?")
+        } else if snippet.contains('<') {
+            format!("{what}: index answered {status_text} with an HTML error page — is it an older version or behind a proxy?")
         } else {
-            format!(" ({code})")
+            format!("{what}: index answered {status_text}: {snippet}")
         }
-    ))
+    };
+    Err(IndexError {
+        status: status.as_u16(),
+        code,
+        message,
+    }
+    .into())
 }
 
 fn validate_index_url(base: &str) -> Result<reqwest::Url> {
@@ -480,8 +649,20 @@ fn validate_index_url(base: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// A dead or slow index must not hang a join or a TUI action.
+pub(crate) const INDEX_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const INDEX_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl IndexClient {
     pub fn new(base: &str) -> Result<Self> {
+        Self::with_timeouts(base, INDEX_CONNECT_TIMEOUT, INDEX_TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: &str,
+        connect: std::time::Duration,
+        total: std::time::Duration,
+    ) -> Result<Self> {
         let base = validate_index_url(base)?;
         Ok(IndexClient {
             base: base.as_str().trim_end_matches('/').to_string(),
@@ -496,6 +677,8 @@ impl IndexClient {
                 } else {
                     builder
                 }
+                .connect_timeout(connect)
+                .timeout(total)
                 .build()?
             },
         })
@@ -631,6 +814,22 @@ impl IndexClient {
         if res.status().as_u16() == 204 {
             return Ok(());
         }
+        // A repeated delete of an already-removed host is idempotent. A generic 404
+        // (no DELETE route on an older index) is not: the account is still there.
+        if res.status().as_u16() == 404 {
+            let status = res.status();
+            let path = res.url().path().to_string();
+            let text = res.text().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let missing_host = body
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case("host not found"));
+            if missing_host {
+                return Ok(());
+            }
+            return index_error(status, &path, &text, "delete host").map(|_| ());
+        }
         json_or_error(res, "delete host").await.map(|_| ())
     }
 }
@@ -697,6 +896,7 @@ async fn proof_for_key(
     session: &HostSession,
     session_file: &Path,
     key: &str,
+    progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Value> {
     let path = proof_path(session_file, session, key);
     match std::fs::read(&path) {
@@ -710,7 +910,7 @@ async fn proof_for_key(
             {
                 bail!("saved proof at {} belongs to another account or index; preserve it and select the original session before retrying", path.display());
             }
-            eprintln!("Reusing saved provision at {}.", path.display());
+            progress(&format!("Reusing saved provision at {}.", path.display()));
             return Ok(saved.provision);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -728,7 +928,7 @@ async fn proof_for_key(
             dir.display()
         )
     })?;
-    eprintln!("Requesting a provision from the hosting index for this agent key...");
+    progress("Requesting a provision from the hosting index for this agent key...");
     let provision = index.request_proof(session, key).await?;
     let saved = SavedProof {
         index: session.index.clone(),
@@ -737,16 +937,44 @@ async fn proof_for_key(
         provision: provision.clone(),
     };
     if let Err(e) = save_private_json(&path, &saved) {
-        // Keep the only copy: print it so it can be used with `join --provision-file`.
-        println!("{}", serde_json::to_string_pretty(&provision)?);
-        bail!("could not save the fetched provision at {} ({e}); it was printed above. Save it to a private file and run `join --provision-file <file>` instead of requesting another proof", path.display());
+        // Keep the only copy: the caller decides how to hand it to the user.
+        return Err(ProvisionNotSaved {
+            path,
+            provision,
+            cause: e.to_string(),
+        }
+        .into());
     }
-    eprintln!("Saved provision at {} before installation.", path.display());
+    progress(&format!(
+        "Saved provision at {} before installation.",
+        path.display()
+    ));
     Ok(provision)
 }
 
-async fn require_verified(index: &IndexClient, session: &HostSession) -> Result<()> {
-    eprintln!("Checking host email verification...");
+/// CLI recovery for [`ProvisionNotSaved`]: print the only copy to stdout.
+fn print_unsaved_provision(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast::<ProvisionNotSaved>() {
+        Ok(lost) => {
+            if let Ok(text) = serde_json::to_string_pretty(&lost.provision) {
+                println!("{text}");
+            }
+            anyhow!("{lost}; it was printed above. Save it to a private file and run `join --provision-file <file>` instead of requesting another proof")
+        }
+        Err(e) => e,
+    }
+}
+
+fn eprint_progress(message: &str) {
+    eprintln!("{message}");
+}
+
+async fn require_verified(
+    index: &IndexClient,
+    session: &HostSession,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<()> {
+    progress("Checking host email verification...");
     let me = index.me(session).await?;
     if me.get("emailVerified").and_then(Value::as_bool) != Some(true) {
         bail!("host email is not verified; run `ad4m unyt verify-email --code <code>` (or `ad4m unyt verify-email --resend`), then `ad4m --admin-credential <credential> unyt join`");
@@ -755,7 +983,15 @@ async fn require_verified(index: &IndexClient, session: &HostSession) -> Result<
 }
 
 /// Save the proof before handing it to the executor; installation failure keeps it for retry.
-pub async fn join_with<A, AF, J, JF>(session_file: &Path, agent_key: A, join: J) -> Result<Value>
+/// `progress` receives each step as a line (the CLI prints to stderr, the TUI
+/// shows it in its status line). A proof that cannot be cached fails with a
+/// [`ProvisionNotSaved`] carrying the provision.
+pub async fn join_with<A, AF, J, JF>(
+    session_file: &Path,
+    agent_key: A,
+    join: J,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value>
 where
     A: FnOnce() -> AF,
     AF: Future<Output = Result<String>>,
@@ -764,12 +1000,114 @@ where
 {
     let session = load_session(session_file)?;
     let index = IndexClient::new(&session.index)?;
-    require_verified(&index, &session).await?;
-    eprintln!("Reading the executor Unyt agent key...");
+    require_verified(&index, &session, progress).await?;
+    progress("Reading the executor Unyt agent key...");
     let key = agent_key().await?;
-    let provision = proof_for_key(&index, &session, session_file, &key).await?;
-    eprintln!("Submitting the provision to the executor for verification and installation...");
+    let provision = proof_for_key(&index, &session, session_file, &key, progress).await?;
+    progress("Submitting the provision to the executor for verification and installation...");
     join(provision).await
+}
+
+/// Reset only the selected host session and its exact provision-cache names.
+/// No data-folder traversal: agent keys, perspectives and the executor DB are not files here.
+fn remove_reset_caches(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("session path must name a file")?
+        .to_string_lossy();
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if dir.is_dir() {
+        let is_proof = proof_file_name(&name);
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if is_proof(&entry.file_name()) && entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `runtime.unytReset` is the one RPC that decides: it is admitted only for the admin
+/// credential on a local connection, and it generates the new Unyt key and removes the
+/// wallet cell. The host account and the local session are deleted only after it
+/// succeeded — a refused or failed reset leaves both in place. A failed remote delete
+/// keeps the session, so the still-existing account stays reachable and reset retries.
+async fn reset_with<R, F>(path: &Path, reset: R) -> Result<String>
+where
+    R: FnOnce() -> F,
+    F: Future<Output = Result<String>>,
+{
+    let key = reset().await.with_context(|| {
+        "the host account and the local session were not deleted because the executor reset failed"
+    })?;
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let session: HostSession = serde_json::from_slice(&bytes)?;
+            IndexClient::new(&session.index)?
+                .delete_host(&session)
+                .await?;
+            // Failed removal is not success: the file still names the deleted host.
+            if let SessionRemoval::Failed(detail) = remove_session_if_unchanged(path, &session) {
+                bail!(
+                    "could not remove the host session at {}; it still names the deleted host ({detail})",
+                    path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    remove_reset_caches(path)?;
+    Ok(key)
+}
+
+/// The balance line shown before the reset warning: what the wallet holds, or
+/// why it cannot be read — the reset does not fail on it.
+async fn wallet_balance_notice(balance: impl Future<Output = Result<Value>>) -> String {
+    match balance.await {
+        Ok(ledger) => format!("Wallet balance: {ledger}"),
+        Err(e) => {
+            format!(
+                "Could not read the wallet balance ({e:#}); the reset deletes the wallet anyway."
+            )
+        }
+    }
+}
+
+fn confirm_reset(yes: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    confirm_reset_with(yes, std::io::stdin().is_terminal(), |answer| {
+        Ok(std::io::stdin().read_line(answer).map(|_| ())?)
+    })
+}
+
+/// The body of [`confirm_reset`] with the terminal check and the answer read
+/// injected (tests).
+fn confirm_reset_with(
+    yes: bool,
+    terminal: bool,
+    read: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    eprintln!("This deletes your hosting account and Unyt wallet source chain. Wallet history and access to its funds are lost. AD4M identity and perspectives are kept.");
+    if yes {
+        return Ok(());
+    }
+    if !terminal {
+        bail!("reset not confirmed; pass --yes to delete the Unyt wallet");
+    }
+    eprint!("Reset Unyt? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    read(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        bail!("reset cancelled");
+    }
+    Ok(())
 }
 
 pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<()> {
@@ -785,11 +1123,21 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             index,
             accept_terms,
         } => {
+            let index_url = index.clone();
             let index = IndexClient::new(&index)?;
             let terms = index.terms().await?;
             accept_beta_terms(&terms, accept_terms)?;
             let password = read_password()?;
-            let s = index.register(&email, &password, &terms).await?;
+            let s = index.register(&email, &password, &terms).await.map_err(|e| {
+                // The index answers 409 {"error": "Email already registered"}.
+                if e.downcast_ref::<IndexError>().is_some_and(|i| {
+                    i.status == 409 || i.message.contains("already registered")
+                }) {
+                    anyhow!("this email already has a host account: use `ad4m unyt login --email {email} --index {index_url}`")
+                } else {
+                    e
+                }
+            })?;
             save_session(&path, &s)?;
             println!(
                 "Registered host {} on {}. A 6-digit code was sent to {}: run `ad4m unyt verify-email --code <code>`.",
@@ -811,13 +1159,35 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             } else if let Some(code) = code {
                 index.verify_email(&s, &code).await?;
                 println!("Email verified. Next, on the executor machine: `ad4m --admin-credential <credential> unyt join`.");
+            } else {
+                bail!("no --code and no --resend: run `ad4m unyt verify-email --resend` to get a code, then `ad4m unyt verify-email --code 123456`");
             }
         }
         UnytFunctions::DeleteHost => {
             let s = load_session(&path)?;
             IndexClient::new(&s.index)?.delete_host(&s).await?;
-            remove_session_if_unchanged(&path, &s);
-            println!("Deleted host {} on {}.", s.host_id, s.index);
+            let removal = remove_session_if_unchanged(&path, &s);
+            println!("{} (index {})", removal.notice(&s.host_id), s.index);
+        }
+        UnytFunctions::Reset { yes } => {
+            // Show what the wallet holds before asking to delete it. The read is
+            // best-effort: a wallet that cannot be read is still reset.
+            if let Some(c) = client.as_ref() {
+                eprintln!(
+                    "{}",
+                    wallet_balance_notice(
+                        c.ws().call_value("runtime.unytWalletBalance", json!({}))
+                    )
+                    .await
+                );
+            }
+            confirm_reset(yes)?;
+            let c = need_client()?;
+            let key = reset_with(&path, || async {
+                c.ws().call::<String>("runtime.unytReset", json!({})).await
+            })
+            .await?;
+            println!("Unyt reset. New Unyt agent key: {key}. AD4M identity and perspectives kept. Run host-signup, verify-email, then join (no --replace needed).");
         }
         UnytFunctions::AgentKey => {
             let key: String = need_client()?
@@ -833,8 +1203,10 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 .call("runtime.unytAgentKey", json!({}))
                 .await?;
             let index = IndexClient::new(&s.index)?;
-            require_verified(&index, &s).await?;
-            let provision = proof_for_key(&index, &s, &path, &key).await?;
+            require_verified(&index, &s, &eprint_progress).await?;
+            let provision = proof_for_key(&index, &s, &path, &key, &eprint_progress)
+                .await
+                .map_err(print_unsaved_provision)?;
             let text = serde_json::to_string_pretty(&provision)?;
             if let Some(out) = out {
                 export_no_clobber(&out, &provision)?;
@@ -870,15 +1242,17 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                             )
                             .await
                     },
+                    &eprint_progress,
                 )
-                .await?
+                .await
+                .map_err(print_unsaved_provision)?
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
             println!("Installing in the background: run `ad4m --admin-credential <credential> unyt status`.");
         }
         UnytFunctions::Status => {
-            if let Ok(s) = load_session(&path) {
-                match IndexClient::new(&s.index)?.me(&s).await {
+            match load_session(&path) {
+                Ok(s) => match IndexClient::new(&s.index)?.me(&s).await {
                     Ok(me) => println!(
                         "host: {} on {} (email verified: {})",
                         s.host_id,
@@ -886,9 +1260,8 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                         me.get("emailVerified").unwrap_or(&Value::Null)
                     ),
                     Err(e) => println!("host: {} on {} ({e})", s.host_id, s.index),
-                }
-            } else {
-                println!("host: not logged in");
+                },
+                Err(e) => println!("host: {e:#}"),
             }
             let status = need_client()?
                 .ws()
@@ -919,6 +1292,26 @@ mod tests {
             "roles": { "alliance": { "membrane_proof": "cHJvb2Y=", "dna_modifiers": { "network_seed": "prod-1-0-0" } } },
             "network_config": { "bootstrap_url": "https://bs.test" }
         })
+    }
+
+    /// `SESSION_ENV` and `PASSWORD_ENV` are process-global: a test that sets
+    /// them holds this lock and clears them on drop so a parallel test never
+    /// sees a stray override.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(SESSION_ENV);
+            std::env::remove_var(PASSWORD_ENV);
+        }
     }
 
     #[tokio::test]
@@ -961,6 +1354,254 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reset_deletes_host_and_exact_caches_but_keeps_ad4m_files() {
+        for (status, body) in [(204, ""), (404, r#"{"error":"Host not found"}"#)] {
+            let mut server = mockito::Server::new_async().await;
+            let session = session(&server);
+            let deleted = server
+                .mock("DELETE", "/hosts/h1")
+                .match_header("authorization", "Bearer tok")
+                .with_status(status)
+                .with_body(body)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosting-session.json");
+            save_session(&path, &session).unwrap();
+            let proof = dir.path().join(format!(
+                "hosting-session.json.proof-{}.json",
+                "a".repeat(64)
+            ));
+            std::fs::write(&proof, "old proof").unwrap();
+            let keep = [
+                "agent.json",
+                "ad4m.sqlite",
+                "operator.json",
+                "perspectives.json",
+                "executor.lock",
+                "hosting-session.json.proof-backup.json",
+                "manual-provision.json",
+            ];
+            for name in keep {
+                std::fs::write(dir.path().join(name), "keep").unwrap();
+            }
+            let result = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
+                .await
+                .unwrap();
+            assert_eq!(result, "fresh-unyt-key");
+            assert!(!path.exists());
+            assert!(!proof.exists());
+            for name in keep {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                    "keep"
+                );
+            }
+            deleted.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_without_session_still_clears_proofs_and_renews_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let proof = dir
+            .path()
+            .join(format!("session.json.proof-{}.json", "b".repeat(64)));
+        std::fs::write(&proof, "stale").unwrap();
+        assert_eq!(
+            reset_with(&path, || async { Ok("new".into()) })
+                .await
+                .unwrap(),
+            "new"
+        );
+        assert!(!proof.exists());
+        // Retry after a disconnected/unavailable executor does not require the deleted login.
+        assert!(
+            reset_with(&path, || async { bail!("executor unavailable") })
+                .await
+                .is_err()
+        );
+    }
+
+    /// The wallet is reset first: an index failure afterwards keeps the session, so the
+    /// still-existing account stays reachable and a retry renews the key again.
+    #[tokio::test]
+    async fn reset_keeps_the_session_when_the_index_delete_fails() {
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .with_status(401)
+            .with_body(r#"{"error":"expired token"}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session).unwrap();
+        let reset_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = reset_ran.clone();
+        let result = reset_with(&path, || async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("fresh-unyt-key".into())
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(reset_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    /// A 404 that does not name a missing host is an older index (or a proxy), not a
+    /// deleted account. The wallet was already reset; the session stays so the account
+    /// remains reachable and the delete can be retried.
+    #[tokio::test]
+    async fn reset_stops_before_cleanup_on_a_generic_delete_404() {
+        for body in ["", "<html>404 Not Found</html>", r#"{"error":"Not Found"}"#] {
+            let mut server = mockito::Server::new_async().await;
+            let session = session(&server);
+            let deleted = server
+                .mock("DELETE", "/hosts/h1")
+                .with_status(404)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.json");
+            save_session(&path, &session).unwrap();
+            let err = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("404") && msg.contains("older version"),
+                "{body}: {msg}"
+            );
+            assert_eq!(load_session(&path).unwrap(), session);
+            deleted.assert_async().await;
+        }
+    }
+
+    /// The session file is readable and its directory is not writable: unlink fails, and
+    /// reset must not report success.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_reports_a_session_file_that_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .match_header("authorization", "Bearer tok")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        save_session(&path, &session).unwrap();
+        let dir_path = dir.path().to_path_buf();
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir_path);
+        let err = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not remove the host session") && msg.contains("deleted host"),
+            "{msg}"
+        );
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    /// The executor reset decides: when it is refused or fails, the host account and the
+    /// session stay — the remote delete is never attempted.
+    #[tokio::test]
+    async fn reset_keeps_the_host_account_when_the_executor_reset_fails() {
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        save_session(&path, &session).unwrap();
+        let err = reset_with(&path, || async {
+            bail!("RPC error 403: Admin credential required")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not deleted"), "{err}");
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    #[test]
+    fn reset_requires_local_admin_and_explicit_confirmation() {
+        let reset = UnytFunctions::Reset { yes: false };
+        assert!(!reset.index_only());
+        assert!(reset.needs_local_executor());
+        assert!(reset.check_auth(None, true).is_err());
+        assert!(reset.check_auth(None, false).is_err());
+        assert!(reset.check_auth(Some("admin"), false).is_ok());
+        confirm_reset(true).unwrap();
+    }
+
+    /// Without --yes on a non-terminal stdin there is no prompt to answer: refuse
+    /// before the executor's reset runs.
+    #[test]
+    fn reset_refuses_without_yes_when_there_is_no_terminal() {
+        let asked = std::cell::Cell::new(false);
+        let err = confirm_reset_with(false, false, |_| {
+            asked.set(true);
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!asked.get(), "no read on a non-terminal stdin");
+        assert!(err.contains("pass --yes"), "{err}");
+
+        let yes = confirm_reset_with(false, true, |a| {
+            *a = "y\n".into();
+            Ok(())
+        });
+        assert!(yes.is_ok());
+        let no = confirm_reset_with(false, true, |a| {
+            *a = "\n".into();
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(no.contains("cancelled"), "{no}");
+        confirm_reset_with(true, false, |_| panic!("no read with --yes")).unwrap();
+    }
+
+    /// The balance line shows the ledger as returned, and a failed read is a
+    /// notice, not a refusal — the reset deletes the wallet anyway.
+    #[tokio::test]
+    async fn reset_balance_notice_shows_the_ledger_or_the_read_error() {
+        assert_eq!(
+            wallet_balance_notice(async { Ok(json!({ "balance": "10 HF" })) }).await,
+            r#"Wallet balance: {"balance":"10 HF"}"#
+        );
+        let err = wallet_balance_notice(async { Err(anyhow!("no unyt cell")) }).await;
+        assert!(
+            err.contains("no unyt cell") && err.contains("deletes the wallet anyway"),
+            "{err}"
+        );
+    }
+
     /// The temp file is created 0600 and a symlink in its place is replaced, not written through.
     #[cfg(unix)]
     #[test]
@@ -1000,6 +1641,66 @@ mod tests {
         m.assert_async().await;
     }
 
+    /// `verify-email` with neither flag does nothing but must say what to do.
+    #[tokio::test]
+    async fn verify_email_without_flags_explains_the_next_step() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(
+            &path,
+            &HostSession {
+                index: DEFAULT_INDEX.into(),
+                host_id: "h1".into(),
+                auth_token: "tok".into(),
+                email: "a@b.c".into(),
+            },
+        )
+        .unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        let err = run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify-email --resend") && err.contains("verify-email --code"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_email_resend_alone_requests_a_new_code() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let resend = server
+            .mock("POST", "/hosts/resend-verification")
+            .match_header("authorization", "Bearer tok")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        std::env::set_var(SESSION_ENV, &path);
+        run(
+            None,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true,
+            },
+        )
+        .await
+        .unwrap();
+        resend.assert_async().await;
+    }
+
     #[tokio::test]
     async fn an_index_error_carries_status_and_message() {
         let mut server = mockito::Server::new_async().await;
@@ -1018,6 +1719,203 @@ mod tests {
         assert!(
             err.contains("401") && err.contains("Invalid credentials"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_json_error_prints_its_code() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(400)
+            .with_body(r#"{"error":"terms out of date","code":"terms_not_accepted"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("400")
+                && err.contains("terms out of date")
+                && err.contains("terms_not_accepted"),
+            "{err}"
+        );
+    }
+
+    /// A proxy's or an old index's HTML error page is summarized, never printed.
+    #[tokio::test]
+    async fn a_missing_endpoint_404_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body><h1>404 Not Found</h1></body></html>")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("404") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+        assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+    }
+
+    /// An index whose router answers 404 with a JSON body gets the same guidance.
+    #[tokio::test]
+    async fn a_json_404_also_says_the_index_may_be_too_old() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"Not Found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Not Found") && err.contains("/terms") && err.contains("older version"),
+            "{err}"
+        );
+    }
+
+    /// A resource 404 (the account is gone) is not a missing route.
+    #[tokio::test]
+    async fn a_resource_404_is_not_called_a_missing_route() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"Host not found"}"#)
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .terms()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host not found"), "{err}");
+        assert!(!err.contains("older version"), "{err}");
+    }
+
+    #[test]
+    fn request_proof_without_a_session_gives_guidance_in_preflight() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(SESSION_ENV, dir.path().join("missing.json"));
+        let err = UnytFunctions::RequestProof { out: None }
+            .preflight()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host-signup") && err.contains("login"),
+            "{err}"
+        );
+        assert!(
+            UnytFunctions::Status.preflight().is_ok(),
+            "status stays best-effort"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_json_error_body_is_never_printed_raw() {
+        for status in [502, 503] {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/hosts/login")
+                .with_status(status)
+                .with_header("content-type", "text/html")
+                .with_body("<html><body><h1>Bad Gateway</h1></body></html>")
+                .create_async()
+                .await;
+            let err = IndexClient::new(&server.url())
+                .unwrap()
+                .login("a@b.c", "x")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(!err.contains('<'), "raw HTML must not be printed: {err}");
+        }
+        // A short plain-text body still surfaces — it is the useful part.
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/hosts/login")
+            .with_status(503)
+            .with_body("upstream unavailable")
+            .create_async()
+            .await;
+        let err = IndexClient::new(&server.url())
+            .unwrap()
+            .login("a@b.c", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("503") && err.contains("upstream unavailable"),
+            "{err}"
+        );
+    }
+
+    /// The index answers 409 {"error": "Email already registered"}.
+    #[tokio::test]
+    async fn signup_on_a_registered_email_points_to_login() {
+        let _env = EnvGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/terms")
+            .with_body(r#"{"version":"beta-v1","text":"Test beta terms"}"#)
+            .create_async()
+            .await;
+        let register = server
+            .mock("POST", "/hosts/register")
+            .with_status(409)
+            .with_body(r#"{"error":"Email already registered"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("session.json");
+        std::env::set_var(SESSION_ENV, &session_file);
+        std::env::set_var(PASSWORD_ENV, "longpassword");
+        let err = run(
+            None,
+            UnytFunctions::HostSignup {
+                email: "a@b.c".into(),
+                index: server.url(),
+                accept_terms: true,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        register.assert_async().await;
+        assert!(
+            err.contains("already has a host account")
+                && err.contains(&format!(
+                    "unyt login --email a@b.c --index {}",
+                    server.url()
+                )),
+            "{err}"
+        );
+        assert!(
+            !session_file.exists(),
+            "no session is saved on a failed signup"
         );
     }
 
@@ -1105,6 +2003,7 @@ mod tests {
                 *seen2.lock().unwrap() = Some(p);
                 Ok(json!({ "dnaHash": "uhC0k" }))
             },
+            &|_| {},
         )
         .await
         .unwrap();
@@ -1118,6 +2017,7 @@ mod tests {
             &dir.path().join("missing.json"),
             || async { panic!("must not contact the executor") },
             |_| async { panic!("must not install") },
+            &|_| {},
         )
         .await
         .unwrap_err()
@@ -1126,6 +2026,32 @@ mod tests {
             err.contains("host-signup") && err.contains("login"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_missing_session_says_to_log_in_or_sign_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_session(&dir.path().join("missing.json"))
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "not logged in",
+            "unyt login --email",
+            "existing account",
+            "unyt host-signup --email",
+        ] {
+            assert!(err.contains(needle), "{needle}\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_or_parsed_is_not_a_login_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let err = load_session(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid host session"), "{err}");
+        assert!(!err.contains("not logged in"), "{err}");
     }
 
     #[tokio::test]
@@ -1143,6 +2069,7 @@ mod tests {
             &path,
             || async { panic!("must not request a key") },
             |_| async { panic!("must not install") },
+            &|_| {},
         )
         .await
         .unwrap_err()
@@ -1184,6 +2111,7 @@ mod tests {
                 assert_eq!(saved.provision, provision());
                 bail!("executor unavailable")
             },
+            &|_| {},
         )
         .await
         .unwrap_err();
@@ -1195,6 +2123,7 @@ mod tests {
                 assert_eq!(p, provision());
                 Ok(json!({"installed":true}))
             },
+            &|_| {},
         )
         .await
         .unwrap();
@@ -1235,7 +2164,9 @@ mod tests {
         .unwrap();
         let index = IndexClient::new(&s.index).unwrap();
         assert_eq!(
-            proof_for_key(&index, &s, &path, "key-b").await.unwrap(),
+            proof_for_key(&index, &s, &path, "key-b", &|_| {})
+                .await
+                .unwrap(),
             provision()
         );
         let mut other = s.clone();
@@ -1251,7 +2182,7 @@ mod tests {
             proof_path(&path, &other, "key-b"),
         )
         .unwrap();
-        let err = proof_for_key(&index, &other, &path, "key-b")
+        let err = proof_for_key(&index, &other, &path, "key-b", &|_| {})
             .await
             .unwrap_err()
             .to_string();
@@ -1291,10 +2222,126 @@ mod tests {
         let mut b = a.clone();
         b.host_id = "b".into();
         save_session(&path, &b).unwrap();
-        remove_session_if_unchanged(&path, &a);
+        assert_eq!(
+            remove_session_if_unchanged(&path, &a),
+            SessionRemoval::Replaced
+        );
         assert_eq!(load_session(&path).unwrap(), b);
-        remove_session_if_unchanged(&path, &b);
+        assert_eq!(
+            remove_session_if_unchanged(&path, &b),
+            SessionRemoval::Removed
+        );
         assert!(!path.exists());
+        // Already gone counts as removed, not as a failure.
+        assert_eq!(
+            remove_session_if_unchanged(&path, &b),
+            SessionRemoval::Removed
+        );
+        // An unreadable session is reported, not silently claimed removed.
+        std::fs::write(&path, "not json").unwrap();
+        assert!(matches!(
+            remove_session_if_unchanged(&path, &b),
+            SessionRemoval::Failed(_)
+        ));
+        assert!(path.exists());
+        assert!(SessionRemoval::Replaced.notice("a").contains("kept"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn join_reports_progress_and_hands_back_an_uncached_proof() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/hosts/me")
+            .with_body(r#"{"emailVerified":true}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("sessions");
+        std::fs::create_dir(&cache_dir).unwrap();
+        let locked = cache_dir.clone();
+        server
+            .mock("POST", "/hosts/h1/request-membrane-proof")
+            .with_body_from_request(move |_| {
+                // Storage breaks after the precheck, while the index issues the proof.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+                provision().to_string().into()
+            })
+            .create_async()
+            .await;
+        let path = cache_dir.join("session.json");
+        save_session(&path, &session(&server)).unwrap();
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let err = join_with(
+            &path,
+            || async { Ok("uhCAkMe".into()) },
+            |_| async { panic!("must not install an uncached proof") },
+            &|m| lines.lock().unwrap().push(m.to_string()),
+        )
+        .await
+        .unwrap_err();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lost = err.downcast::<ProvisionNotSaved>().unwrap();
+        assert_eq!(lost.provision, provision());
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.iter().any(|l| l.contains("Checking host email")));
+        assert!(lines.iter().any(|l| l.contains("Requesting a provision")));
+        // The TUI exports it privately.
+        let recovery = dir.path().join("recovery");
+        let file = export_recovered_provision(&recovery, &lost.provision).unwrap();
+        let back: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(back, provision());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(&recovery), 0o700);
+        }
+        let second = export_recovered_provision(&recovery, &lost.provision).unwrap();
+        assert_ne!(file, second);
+    }
+
+    #[tokio::test]
+    async fn index_deadline_covers_stalled_response_body_reads() {
+        use std::time::Duration;
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/hosts/me")
+            .with_chunked_body(|writer| {
+                writer.write_all(b"{")?;
+                writer.flush()?;
+                std::thread::sleep(Duration::from_millis(300));
+                writer.write_all(b"}")
+            })
+            .create_async()
+            .await;
+        let index = IndexClient::with_timeouts(
+            &server.url(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), index.me(&session(&server)))
+            .await
+            .expect("request deadline must release the caller")
+            .unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_timeout())),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn index_requests_have_connect_and_total_timeouts() {
+        assert_eq!(INDEX_CONNECT_TIMEOUT, std::time::Duration::from_secs(15));
+        assert_eq!(INDEX_TOTAL_TIMEOUT, std::time::Duration::from_secs(30));
     }
 
     #[test]
@@ -1406,6 +2453,26 @@ mod tests {
             help.contains("verify-email") && help.contains("saved proof"),
             "{help}"
         );
+        // Bare `verify-email` and `--resend` without --code both parse; the
+        // command itself then prints what to do.
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: false
+            }
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["ad4m-unyt", "verify-email", "--resend"])
+                .unwrap()
+                .command,
+            UnytFunctions::VerifyEmail {
+                code: None,
+                resend: true
+            }
+        ));
     }
     #[test]
     fn unyt_auth_rejects_app_capabilities_before_the_connect_flow() {
@@ -1753,6 +2820,14 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
+        // Nothing else (no temp file) remains.
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<_> = (0..8).map(|i| format!("a.{i}")).collect();
+        expected.sort();
+        assert_eq!(names, expected);
     }
 }

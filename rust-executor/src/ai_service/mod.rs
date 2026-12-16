@@ -64,7 +64,7 @@ pub struct EmbedBatch {
 /// formula and catch accidental changes.
 pub(crate) fn estimate_token_count(text: &str) -> usize {
     let chars = text.chars().count();
-    (chars + 3) / 4
+    chars.div_ceil(4)
 }
 
 /// At least 10% above a chars/4 estimate, rounded up.

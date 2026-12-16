@@ -77,6 +77,10 @@ rust-executor/src/resources/alliance_*.dna
 
 .npmrc
 docs-src/out
+# The docs site is built and deployed by CI, never committed. Only the CLI TUI snapshots
+# (cli/src/tui/snapshots.rs) live in docs/.
+/docs/*
+!/docs/assets/
 docs-src/api.md
 docs-src/typedoc
 docs-src/_book
@@ -109,3 +113,6 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Multi-machine verification config (contains SSH hosts / network details)
 tests/js/helpers/sfu/multi-machine.config.json
+
+# A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
+/we/

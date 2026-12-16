@@ -9,7 +9,7 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
     let id = format!("{lang}://t1");
     let link_setter = json!([{"action":"setSingleTarget","source":"this","predicate":"test://resolved","target":"value"}]);
     if !abstract_update {
-        shape["constructor_actions"] = json!([{"action":"addLink","source":"this","predicate":"rdf://type","target":"mounttest://MountThing"}]);
+        shape["constructor_actions"] = json!([{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"mounttest://MountThing"}]);
         shape["properties"][2]["setter"] = link_setter.clone();
         shape["properties"][2]["resolve_language"] = json!(resolver);
     }
@@ -36,7 +36,7 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
             )
             .await
             .unwrap();
-        rpc("perspective.addLink", json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}})).await.unwrap();
+        rpc("perspective.addLink", json!({"uuid":p.0,"link":{"source":id,"predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Other"}})).await.unwrap();
     }
     let op = if abstract_update {
         json!({"op":"update","class":"ad4m://TextContent","id":id,"set":{"text":"new"}})
@@ -120,7 +120,7 @@ async fn destructors_keep_distinct_params_and_deduplicate_identical_interactions
         .unwrap();
     rpc(
         "perspective.addLink",
-        json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}}),
+        json!({"uuid":p.0,"link":{"source":id,"predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Other"}}),
     )
     .await
     .unwrap();

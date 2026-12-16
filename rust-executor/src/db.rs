@@ -35,6 +35,7 @@ mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
@@ -808,9 +809,7 @@ impl Ad4mDb {
                 let mut escaped = false;
                 let mut string_char: u8 = 0;
 
-                for i in 0..absolute_pos {
-                    let byte = query_bytes[i];
-
+                for &byte in &query_bytes[..absolute_pos] {
                     match byte {
                         b'\\' if in_string => {
                             escaped = !escaped;
@@ -4270,11 +4269,38 @@ impl Ad4mDb {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
+        Self::set_setting_on(&self.conn, key, value)
+    }
+
+    fn set_setting_on(conn: &Connection, key: &str, value: &str) -> Ad4mDbResult<()> {
+        conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Ad4mDbResult<()> {
+        Self::delete_setting_on(&self.conn, key)
+    }
+
+    fn delete_setting_on(conn: &Connection, key: &str) -> Ad4mDbResult<()> {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Delete `remove` and upsert `write` in one transaction: a failure part-way
+    /// leaves no half-written settings.
+    pub fn replace_settings(&self, remove: &[&str], write: &[(&str, &str)]) -> Ad4mDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for key in remove {
+            Self::delete_setting_on(&tx, key)?;
+        }
+        for (key, value) in write {
+            Self::set_setting_on(&tx, key, value)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

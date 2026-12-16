@@ -684,6 +684,7 @@ pub struct InterpretationOutcome {
 ///
 /// A batch whose prompt does not fit the model window is split in half and
 /// each half is run on its own. See [`super::overflow`].
+#[allow(clippy::too_many_arguments)] // interpretation run wires every pipeline knob from the caller
 pub async fn run_interpretation_with_strategy_and_model(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -1709,7 +1710,7 @@ mod pass_session_tests {
     const NOTE_SDNA: &str = r#"{
       "target_class": "pass://Note",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Note"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Note"}
       ],
       "properties": [
         {"path":"pass://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1720,7 +1721,7 @@ mod pass_session_tests {
     const DIARY_SDNA: &str = r#"{
       "target_class": "pass://Diary",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Diary"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Diary"}
       ],
       "properties": [
         {"path":"pass://diary_entry","name":"entry","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1731,7 +1732,7 @@ mod pass_session_tests {
     const LEDGER_SDNA: &str = r#"{
       "target_class": "pass://Ledger",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Ledger"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Ledger"}
       ],
       "properties": [
         {"path":"pass://ledger_sum","name":"sum","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,

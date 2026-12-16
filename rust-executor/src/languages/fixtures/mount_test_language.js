@@ -131,7 +131,7 @@ export function mountShapes() {
         constructor_actions: [{ action: "interact", source: lang + "://class/" + CLASS, predicate: "create", target: "{}" }],
         destructor_actions: [{ action: "interact", source: "this", predicate: "delete", target: "{}" }],
         properties: [
-          { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+          { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
           { path: "mounttest://title", name: "title", max_count: 1, writable: true, alias: { TextContent: "text" }, setter: update },
           { path: "mounttest://done", name: "done", max_count: 1, writable: true, setter: update },
           { path: "mounttest://tag", name: "tags", collection: true, writable: true, setter: update },

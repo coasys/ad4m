@@ -344,43 +344,6 @@ fn version_links(
         .collect()
 }
 
-/// Test seam: parks a template tool call right after its last read of the record, before it
-/// writes, so a test can land another write in that gap.
-#[cfg(test)]
-pub(crate) mod pause {
-    use std::sync::Mutex;
-    use tokio::sync::oneshot;
-
-    type Pause = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
-    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
-
-    /// Park the next call on `base_uri`: the first receiver fires when it has read the record,
-    /// and it goes on to write when the sender is used or dropped.
-    pub(crate) fn arm(base_uri: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (reached, on_reached) = oneshot::channel();
-        let (go, on_go) = oneshot::channel();
-        *PAUSE.lock().unwrap() = Some((base_uri.to_string(), reached, on_go));
-        (on_reached, go)
-    }
-
-    pub(super) async fn after_last_read(base_uri: &str) {
-        let armed = {
-            let mut pause = PAUSE.lock().unwrap();
-            match pause.take() {
-                Some((uri, reached, go)) if uri == base_uri => Some((reached, go)),
-                other => {
-                    *pause = other;
-                    None
-                }
-            }
-        };
-        if let Some((reached, go)) = armed {
-            let _ = reached.send(());
-            let _ = go.await;
-        }
-    }
-}
-
 /// The perspective's models as the bundle takes them (WE's `EntityManifestEntry`): each class by
 /// name with its properties. WE's own classes are named in its reference already; the bundle
 /// describes the others to the model in full.
@@ -427,4 +390,41 @@ async fn models(perspective: &PerspectiveInstance) -> Vec<Value> {
             }))
         })
         .collect()
+}
+
+/// Test seam: parks a template tool call right after its last read of the record, before it
+/// writes, so a test can land another write in that gap.
+#[cfg(test)]
+pub(crate) mod pause {
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    type Pause = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+    /// Park the next call on `base_uri`: the first receiver fires when it has read the record,
+    /// and it goes on to write when the sender is used or dropped.
+    pub(crate) fn arm(base_uri: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, on_reached) = oneshot::channel();
+        let (go, on_go) = oneshot::channel();
+        *PAUSE.lock().unwrap() = Some((base_uri.to_string(), reached, on_go));
+        (on_reached, go)
+    }
+
+    pub(super) async fn after_last_read(base_uri: &str) {
+        let armed = {
+            let mut pause = PAUSE.lock().unwrap();
+            match pause.take() {
+                Some((uri, reached, go)) if uri == base_uri => Some((reached, go)),
+                other => {
+                    *pause = other;
+                    None
+                }
+            }
+        };
+        if let Some((reached, go)) = armed {
+            let _ = reached.send(());
+            let _ = go.await;
+        }
+    }
 }

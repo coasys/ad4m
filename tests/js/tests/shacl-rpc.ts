@@ -94,7 +94,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                         constructor_actions: command(`${lang}://class/MountThing`, "create"),
                         destructor_actions: command("this", "delete"),
                         properties: [
-                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
                             { path: "mounttest://title", name: "title", writable: true, max_count: 1, setter: command("this", "update") },
                             { path: "mounttest://tag", name: "tags", datatype: "xsd:string", collection: true, writable: true,
                                 setter: command("this", "update"), adder: command("this", "update"), remover: command("this", "update") },
@@ -103,7 +103,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     const { ids } = await p.mutate([{ op: "create", class: "mounttest://MountThing", id: "ignored://id", values: { title: "a" } }]);
                     expect(ids).to.deep.equal([`${lang}://t1`]);
                     // Interaction delta application belongs to mounting; seed its mirror's flag here.
-                    await p.add({ source: ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
+                    await p.add({ source: ids[0], predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "mounttest://MountThing" });
                     await p.mutate([{ op: "update", class: "mounttest://MountThing", id: ids[0], set: { title: "b" } }]);
                     await p.mutate([{ op: "delete", class: "mounttest://MountThing", id: ids[0] }]);
                     const log = await interact("project", "calls");
@@ -120,7 +120,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                         ["class/MountThing", "create"], ["t2", "update"], ["t2", "delete"],
                     ]);
                     await p.mutate([{ op: "create", class: "MountThing", values: { title: "e" } }]);
-                    await p.add({ source: `${lang}://t3`, predicate: "rdf://type", target: "mounttest://MountThing" });
+                    await p.add({ source: `${lang}://t3`, predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "mounttest://MountThing" });
                     let invalid: Error | undefined;
                     try {
                         await p.mutate([{ op: "update", class: "MountThing", id: `${lang}://t3`, set: { title: "invalid" }, add: { unknown: ["test://kid"] } }]);
@@ -152,13 +152,13 @@ export default function shaclRpcTests(testContext: TestContext) {
                         target_class: "mounttest://MountThing",
                         constructor_actions: command(`${lang}://class/MountThing`, "create"),
                         properties: [
-                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
                             { path: "mounttest://child", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
                                 remover: [{ action: "interact", source: `${lang}://project`, predicate: "removeChildren", target: JSON.stringify({ id: "t5" }) }] },
                         ],
                     } as any)]);
                     await interact("project", "outsideChange", { address: "t5", data: { children: ["test://A", "test://B"] } });
-                    await p.add({ source: `${lang}://t5`, predicate: "rdf://type", target: "mounttest://MountThing" });
+                    await p.add({ source: `${lang}://t5`, predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "mounttest://MountThing" });
                     for (const target of ["test://A", "test://B"]) await p.add({ source: `${lang}://t5`, predicate: "mounttest://child", target });
                     const beforeRemovals = (await interact("project", "calls")).length;
                     let stale: Error | undefined;
@@ -180,7 +180,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                         constructor_actions: [{ ...action("create"), source: `${lang}://class/MountThing` }],
                         destructor_actions: [action("update", { component: "a" }), action("update", { component: "b" }), action("update", { component: "a" })],
                         properties: [
-                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
                             { path: "mounttest://title", name: "title", writable: true, max_count: 1, alias: { TextContent: "text" }, setter: [action("update")] },
                             { path: "test://resolved", name: "resolved", writable: true, max_count: 1, resolve_language: lang,
                                 setter: [{ action: "setSingleTarget", source: "this", predicate: "test://resolved", target: "value" }] },
@@ -188,7 +188,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     };
                     await p.registerShapes([SHACLShape.fromJSON(shape)]);
                     const result = await p.mutate([{ op: "create", class: "MountThing", values: { title: "review" } }]);
-                    await p.add({ source: result.ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
+                    await p.add({ source: result.ids[0], predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "mounttest://MountThing" });
                     const before = (await interact("project", "calls")).length;
                     await p.mutate([{ op: "delete", class: "MountThing", id: result.ids[0] }]);
                     expect((await interact("project", "calls")).slice(before).map(c => c.params)).to.deep.equal([{ component: "a" }, { component: "b" }]);
@@ -201,7 +201,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect(empty?.message).to.contain("empty address");
                     expect(empty?.message).to.contain("not safe to repeat");
 
-                    shape.constructor_actions = [{ action: "addLink", source: "this", predicate: "rdf://type", target: "mounttest://MountThing" }];
+                    shape.constructor_actions = [{ action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "mounttest://MountThing" }];
                     await p.registerShapes([SHACLShape.fromJSON(shape)]);
                     const batch = await p.createBatch();
                     const beforeAdmission = (await interact("project", "calls")).length;
@@ -219,7 +219,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     other.properties[1].setter = other.properties[2].setter;
                     other.properties[1].resolve_language = lang;
                     await p.registerShapes([SHACLShape.fromJSON(other)]);
-                    for (const target of ["mounttest://MountThing", "test://Other"]) await p.add({ source: result.ids[0], predicate: "rdf://type", target });
+                    for (const target of ["mounttest://MountThing", "test://Other"]) await p.add({ source: result.ids[0], predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target });
                     const abstractBatch = await p.createBatch();
                     let abstractDenied: Error | undefined;
                     try { await p.mutate([{ op: "update", class: "ad4m://TextContent", id: result.ids[0], set: { text: "denied" } }], { batch: abstractBatch }); }
@@ -231,9 +231,9 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await withPerspective("m1e-interaction-review", async p => {
                     const shape: any = {
                         target_class: "test://Card",
-                        constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Card" }],
+                        constructor_actions: [{ action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "test://Card" }],
                         properties: [
-                            { path: "rdf://type", name: "type", has_value: "test://Card", min_count: 1, max_count: 1 },
+                            { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "test://Card", min_count: 1, max_count: 1 },
                             { path: "test://featured", name: "featured", node_kind: "IRI", relation_kind: "hasOne", max_count: 1, writable: true,
                                 setter: [{ action: "setSingleTarget", source: "this", predicate: "test://featured", target: "value" }] },
                         ],
@@ -264,7 +264,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                         setter: [{ action: "interact", source: "this", predicate: "update", target: "{}" }] });
                     await p.registerShapes([SHACLShape.fromJSON(shape)]);
                     const created = await p.mutate([{ op: "create", class: "Card", values: { children: ["test://A"] } }]);
-                    await p.add({ source: created.ids[0], predicate: "rdf://type", target: "test://Card" });
+                    await p.add({ source: created.ids[0], predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "test://Card" });
                     await p.add({ source: created.ids[0], predicate: "test://children", target: "test://A" });
                     await p.mutate([{ op: "update", class: "Card", id: created.ids[0], set: { children: ["test://B"] }, remove: { children: ["test://A"] } }]);
                     const writes = await interact("project", "calls");
@@ -273,8 +273,8 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await withPerspective("lazy-flow-registration", async p => {
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "test://Ordinary",
-                        constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Ordinary" }],
-                        properties: [{ path: "rdf://type", name: "type", has_value: "test://Ordinary", min_count: 1, max_count: 1 }],
+                        constructor_actions: [{ action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "test://Ordinary" }],
+                        properties: [{ path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: "test://Ordinary", min_count: 1, max_count: 1 }],
                     } as any)]);
                     expect((await p.shapes()).some(shape => shape.shape.targetClass === "ad4m://FlowInstance")).to.equal(false);
                     const result = await p.mutate([
@@ -359,19 +359,19 @@ export default function shaclRpcTests(testContext: TestContext) {
                         shape.addProperty({ name: "text", path: "note://text", datatype, maxCount: 1 });
                         return shape;
                     };
-                    const first = await p.registerShapes([note("xsd://string")]);
+                    const first = await p.registerShapes([note("http://www.w3.org/2001/XMLSchema#string")]);
                     expect(first.written).to.deep.equal(["note://Note"]);
                     // An annotation another app keeps on the property node.
                     await p.add(new Link({ source: "note://Note.text", predicate: "other://label", target: "literal://string:Text" }));
 
-                    const second = await p.registerShapes([note("xsd://integer")]);
+                    const second = await p.registerShapes([note("http://www.w3.org/2001/XMLSchema#integer")]);
                     expect(second.written).to.deep.equal(["note://Note"]);
                     expect(second.generation).to.be.greaterThan(first.generation);
 
                     const [stored] = await p.shapes(["Note"]);
-                    expect(stored.shape.properties.map((prop) => prop.datatype)).to.deep.equal(["xsd://integer"]);
-                    const datatypes = await p.get(new LinkQuery({ source: "note://Note.text", predicate: "sh://datatype" }));
-                    expect(datatypes.map((l) => l.data.target)).to.deep.equal(["xsd://integer"]);
+                    expect(stored.shape.properties.map((prop) => prop.datatype)).to.deep.equal(["http://www.w3.org/2001/XMLSchema#integer"]);
+                    const datatypes = await p.get(new LinkQuery({ source: "note://Note.text", predicate: "http://www.w3.org/ns/shacl#datatype" }));
+                    expect(datatypes.map((l) => l.data.target)).to.deep.equal(["http://www.w3.org/2001/XMLSchema#integer"]);
                     expect(await p.get(new LinkQuery({ source: "note://Note.text", predicate: "other://label" }))).to.have.length(1);
                 });
             });
@@ -380,7 +380,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await withPerspective("shacl-rpc-second-proxy", async (p) => {
                     const note = () => {
                         const shape = new SHACLShape("note://Note");
-                        shape.addProperty({ name: "text", path: "note://text", datatype: "xsd://string", maxCount: 1 });
+                        shape.addProperty({ name: "text", path: "note://text", datatype: "http://www.w3.org/2001/XMLSchema#string", maxCount: 1 });
                         return shape;
                     };
                     expect((await p.registerShapes([note()])).written).to.deep.equal(["note://Note"]);
@@ -556,7 +556,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                 await withPerspective("shacl-rpc-parents", async (p) => {
                     const shape = new SHACLShape("zoo://Dog");
                     shape.addParentShape("zoo://AnimalShape");
-                    shape.addProperty({ name: "name", path: "zoo://name", datatype: "xsd://string", maxCount: 1 });
+                    shape.addProperty({ name: "name", path: "zoo://name", datatype: "http://www.w3.org/2001/XMLSchema#string", maxCount: 1 });
                     await p.registerShapes([shape]);
 
                     const [dog] = await p.shapes(["Dog"]);

@@ -1,0 +1,32 @@
+
+ ┌ad4m tui  [1 Node] 2 Unyt 3 Perspectives 4 Links 5 Settings─────────────────────────────────────┐
+ │Node status  http://127.0.0.1:12000                                                             │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │Executor: http://127.0.0.1:12000                                                                │
+ │DID: did:key:z6MkNode                                                                           │
+ │Initialize┌Keys (Esc closes)─────────────────────────────────────────────────────────┐          │
+ │Unlocked: │Global                                                                    │          │
+ │Version: 0│  1-5 / Tab   switch screen     r   refresh now                           │          │
+ │Commit: ee│  ?           this help         q   quit (Ctrl-C always quits)            │          │
+ │Health: ok│  j/k ↑/↓     move selection                                              │          │
+ │Uptime: un│                                                                          │          │
+ │Network: u│1 Node        version, DID, health; uptime/network not reported           │          │
+ │          │2 Unyt        s signup  l login  v verify code  e resend code             │          │
+ │          │              j join  J join --replace (confirm)  R reset (confirm)       │          │
+ │          │3 Perspectives  metadata only; n neighbourhoods only                      │          │
+ │          │              enter raw links  D remove perspective (confirm)             │          │
+ │          │4 Links       raw debug list (max 200); Esc back                          │          │
+ │          │5 Settings    a add to list  d remove entry (confirm)                     │          │
+ │          │                                                                          │          │
+ │          │Forms: Enter next/submit, Tab next field, Esc cancel                      │          │
+ │          │Confirm: y yes, n/Esc no                                                  │          │
+ │          └──────────────────────────────────────────────────────────────────────────┘          │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌Status──────────────────────────────────────────────────────────────────────────────────────────┐
+ │                                                                                                │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌Keys────────────────────────────────────────────────────────────────────────────────────────────┐
+ │1-5/tab screens  r refresh  ? help  q quit                                                      │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+

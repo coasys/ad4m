@@ -514,6 +514,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "filter": "ws_rpc=debug" }),
     ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
+    ("runtime.unytReset", || json!({})),
     ("runtime.unytJoin", || json!({ "provision": {} })),
     (
         "runtime.unytSendHot",
@@ -866,7 +867,7 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         ),
         Caller::OperatorFromKeyLogin => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login(),
+                .with_key_login(),
         ),
         Caller::AppWithout => RequestContext::app_for_test(vec![]),
         Caller::AppWith => RequestContext::app_for_test(caps()),
@@ -1203,7 +1204,7 @@ async fn no_local_only_method_admits_an_operator_from_a_key_login() {
     let map = build_handler_map();
     let key = RequestContext::for_session(
         crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-            .from_key_login(),
+            .with_key_login(),
     );
     let local_only = map.local_only_methods();
     assert!(!local_only.is_empty());
@@ -1246,6 +1247,7 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "runtime.setUnytMembraneProof",
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
         ]
     );
@@ -1270,7 +1272,7 @@ async fn an_operator_from_a_key_login_moves_the_data_folder_but_stays_off_this_m
     let key_login = |on_network: bool| {
         let session =
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login();
+                .with_key_login();
         RequestContext::for_session(if on_network {
             session.on_network()
         } else {
@@ -1534,6 +1536,7 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.unytHotAgentPubkey",
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
             "runtime.unytStatus",
             "runtime.unytWalletBalance",
