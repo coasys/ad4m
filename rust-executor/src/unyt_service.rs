@@ -1732,6 +1732,10 @@ async fn resolve_hf_unit_index_for(dna_hash: &str) -> Result<String, AnyError> {
     Ok(index)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ProposalNotDispatched(#[source] AnyError);
+
 /// Create a payment proposal targeting a user's HoloFuel agent key.
 /// Returns the proposal action hash.
 pub async fn create_proposal(
@@ -1739,43 +1743,32 @@ pub async fn create_proposal(
     counterparty_agent_key: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
-    let mut amount = BTreeMap::new();
-    // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
-    ensure_installed().await?;
-    let cell = live_alliance_cell().await?;
-    amount.insert(
-        resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?,
-        amount_hot.to_string(),
-    );
+    let (cell, payload) = async {
+        let mut amount = BTreeMap::new();
+        // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
+        ensure_installed().await?;
+        let cell = live_alliance_cell().await?;
+        amount.insert(
+            resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?,
+            amount_hot.to_string(),
+        );
 
-    let input = ProposalInput {
-        counterparty: counterparty_agent_key.to_string(),
-        amount,
-        note: note.map(|n| n.to_string()),
-        lane_definitions: vec![],
-    };
+        let input = ProposalInput {
+            counterparty: counterparty_agent_key.to_string(),
+            amount,
+            note: note.map(|n| n.to_string()),
+            lane_definitions: vec![],
+        };
 
-    let result = call_zome_on_cell(
-        "create_proposal",
-        Some(encode_payload(&input)?),
-        true,
-        Some(cell),
-    )
-    .await?;
+        Ok::<_, AnyError>((cell, encode_payload(&input)?))
+    }
+    .await
+    .map_err(|error| AnyError::new(ProposalNotDispatched(error)))?;
+
+    let result = call_zome_on_cell("create_proposal", Some(payload), true, Some(cell)).await?;
     log::trace!("🐝 create_proposal raw result: {:?}", result);
 
-    // ActionHashB64 comes back as a string like "uhCkk..."
-    match &result {
-        JsonValue::String(hash) => Ok(hash.clone()),
-        // If it comes as binary, convert to HoloHash string
-        other => {
-            if let Some(hash_str) = binary_json_to_holohash(other) {
-                Ok(hash_str)
-            } else {
-                Ok(serde_json::to_string(other)?)
-            }
-        }
-    }
+    created_action_hash(result, "create_proposal")
 }
 
 /// What a failed `create_proposal` means for the paying user. A host that never joined
@@ -1862,10 +1855,7 @@ pub async fn create_commit_to_proposal(
     let input = serde_json::json!({ "proposal": proposal_hash, "note": note });
     let result = call_zome("create_commit_to_proposal", Some(encode_payload(&input)?)).await?;
     log::trace!("create_commit_to_proposal raw result: {:?}", result);
-    match &result {
-        JsonValue::String(hash) => Ok(hash.clone()),
-        other => Ok(binary_json_to_holohash(other).unwrap_or_else(|| other.to_string())),
-    }
+    created_action_hash(result, "create_commit_to_proposal")
 }
 
 /// Commit to the incoming proposal with action hash `proposal_hash`, as the payer. The zome
@@ -1874,26 +1864,39 @@ pub async fn commit_to_proposal(proposal_hash: &str) -> Result<String, AnyError>
     create_commit_to_proposal(proposal_hash, "Committed").await
 }
 
-/// The most decimal places an amount may carry. Finer precision could not settle into the
-/// f64 credits a payment buys anyway.
-const MAX_AMOUNT_DECIMALS: usize = 8;
+pub use crate::billing::amount::is_positive_decimal_amount;
+pub(crate) use crate::billing::amount::{normalize_payment_amount, MAX_AMOUNT_DECIMALS};
 
-/// A positive plain decimal: digits, optionally one `.` and up to
-/// [`MAX_AMOUNT_DECIMALS`] more digits, not zero. No sign, exponent, spaces or separators.
-/// At most 40 characters.
-pub fn is_positive_decimal_amount(amount: &str) -> bool {
-    if amount.is_empty() || amount.len() > 40 {
-        return false;
+/// The action hash returned by a creating zome call, in either wire representation.
+pub(crate) fn created_action_hash(result: JsonValue, operation: &str) -> Result<String, AnyError> {
+    match result {
+        JsonValue::String(hash) => Ok(hash),
+        other => {
+            binary_json_to_holohash(&other).ok_or_else(|| anyhow!("{operation} answered no hash"))
+        }
     }
-    let (int, frac) = match amount.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (amount, None),
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(int) || frac.is_some_and(|f| !digits(f) || f.len() > MAX_AMOUNT_DECIMALS) {
-        return false;
+}
+
+/// Only confirmed pre-dispatch/guest refusals release an intent immediately. Unknown
+/// transport, timeout and decoding failures can follow a committed source-chain write.
+pub(crate) fn proposal_definitely_rejected(error: &AnyError) -> bool {
+    if error.is::<HolochainNotRunning>() || error.is::<ProposalNotDispatched>() {
+        return true;
     }
-    amount.bytes().any(|b| (b'1'..=b'9').contains(&b))
+    let message = error.to_string();
+    [
+        "Error calling zome function:",
+        "Conductor API error: CellError(WorkflowError(RibosomeError(",
+        "Conductor API error: CellError(WorkflowError(SourceChainError(InvalidCommit(",
+        "App not installed with id:",
+        "Cell not installed with name:",
+        "No cells for cell name:",
+        "Cell is not provisioned or cloned",
+        "Unauthorized zome call:",
+        "Authentication failed for zome call:",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
 }
 
 /// Send HoloFuel (HF) to an external address (host withdrawal).
@@ -5769,6 +5772,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn proposal_failure_classification_keeps_ambiguous_dispatches_recoverable() {
+        assert!(proposal_definitely_rejected(&AnyError::new(
+            ProposalNotDispatched(anyhow!("arbitrary preparation failure"))
+        )));
+        assert!(proposal_definitely_rejected(&anyhow!(HolochainNotRunning)));
+        assert!(proposal_definitely_rejected(&anyhow!(
+            "Error calling zome function: Guest(validation refused)"
+        )));
+        assert!(proposal_definitely_rejected(&anyhow!("Conductor API error: CellError(WorkflowError(RibosomeError(WasmError(Guest(validation refused))))")));
+        assert!(proposal_definitely_rejected(&anyhow!(
+            "Unauthorized zome call: create_proposal"
+        )));
+        for message in [
+            "Timeout error; Call Zome Function",
+            "channel closed",
+            "Failed to decode zome response",
+            "unclassified conductor failure",
+        ] {
+            assert!(
+                !proposal_definitely_rejected(&anyhow!(message)),
+                "{message}"
+            );
+        }
+        for (input, expected) in [
+            ("005.000", "5"),
+            ("0.5000", "0.5"),
+            ("000.000001", "0.000001"),
+        ] {
+            assert_eq!(normalize_payment_amount(input).as_deref(), Some(expected));
+        }
+        assert!(created_action_hash(serde_json::json!(7), "create_proposal").is_err());
+    }
+
     /// The amount a payment or a send accepts is a positive plain decimal with at most
     /// [`MAX_AMOUNT_DECIMALS`] decimal places: an `f64` parse would take an exponent the
     /// zome does not ("1e3"), and precision past the bound settles nothing.
@@ -5778,7 +5815,7 @@ mod tests {
             "1",
             "12.5",
             "0.5",
-            "0.00000001",
+            "0.000001",
             "1000000000000000000000000000000.5",
         ] {
             assert!(is_positive_decimal_amount(amount), "{amount}");
@@ -5800,6 +5837,8 @@ mod tests {
             "1,5",
             " 1",
             "1 ",
+            "0.1234567",
+            "0.0000001",
             "0.123456789",
         ] {
             assert!(!is_positive_decimal_amount(amount), "{amount}");

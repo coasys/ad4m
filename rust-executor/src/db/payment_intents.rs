@@ -5,14 +5,23 @@ impl Ad4mDb {
     /// A retry never dispatches a second proposal for an outstanding amount. The
     /// reserved hash is a local identity, also carried in the proposal's public note.
     pub fn reserve_payment_request(&self, did: &str, amount: &str) -> Ad4mDbResult<(String, bool)> {
-        if let Some(hash) = self.conn.query_row(
-            "SELECT proposal_action_hash FROM payment_requests WHERE agent_did = ?1 AND amount_hot = ?2 AND status = 'pending' ORDER BY id LIMIT 1",
-            params![did, amount], |row| row.get::<_, String>(0),
-        ).optional()? {
-            return Ok((hash, false));
+        let amount = crate::billing::amount::normalize_payment_amount(amount)
+            .ok_or_else(|| anyhow!("Invalid HoloFuel amount"))?;
+        // Compare canonically without rewriting legacy amounts: their original
+        // spelling can be part of a recoverable proposal's note.
+        let pending = self.conn.prepare(
+            "SELECT proposal_action_hash, amount_hot FROM payment_requests WHERE agent_did = ?1 AND status = 'pending' ORDER BY id"
+        )?.query_map(params![did], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (hash, stored_amount) in pending {
+            if crate::billing::amount::normalize_payment_amount(&stored_amount).as_deref()
+                == Some(amount.as_str())
+            {
+                return Ok((hash, false));
+            }
         }
         let intent = format!("hosting-intent:{}", Uuid::new_v4());
-        self.create_payment_request(did, amount, &intent)?;
+        self.create_payment_request(did, &amount, &intent)?;
         Ok((intent, true))
     }
 
@@ -54,6 +63,44 @@ impl Ad4mDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equivalent_amount_spellings_share_one_reservation() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let (key, fresh) = db
+            .reserve_payment_request("did:key:canonical", "5.0")
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(
+            db.reserve_payment_request("did:key:canonical", "005.000")
+                .unwrap(),
+            (key.clone(), false)
+        );
+        assert_eq!(
+            db.get_payment_request_by_hash(&key)
+                .unwrap()
+                .unwrap()
+                .amount_hot,
+            "5"
+        );
+        assert_eq!(db.get_pending_payment_requests().unwrap().len(), 1);
+        assert!(db
+            .reserve_payment_request("did:key:canonical", "0.0000001")
+            .is_err());
+        db.create_payment_request("did:key:legacy", "05.0000000", "legacy-hash")
+            .unwrap();
+        assert_eq!(
+            db.reserve_payment_request("did:key:legacy", "5").unwrap(),
+            ("legacy-hash".into(), false)
+        );
+        assert_eq!(
+            db.get_payment_request_by_hash("legacy-hash")
+                .unwrap()
+                .unwrap()
+                .amount_hot,
+            "05.0000000"
+        );
+    }
+
     #[test]
     fn reservation_is_durable_and_attachment_reuses_the_original_row() {
         let dir = tempfile::tempdir().unwrap();

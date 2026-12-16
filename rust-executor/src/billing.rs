@@ -1,3 +1,5 @@
+pub(crate) mod amount;
+
 use crate::pubsub::mark_credits_dirty;
 
 #[derive(Debug, thiserror::Error)]

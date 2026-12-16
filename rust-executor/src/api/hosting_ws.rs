@@ -101,6 +101,20 @@ async fn get_hosting_wallet_history(
     Ok(history)
 }
 
+struct ProposalFailure {
+    error: WsRpcError,
+    definite: bool,
+}
+
+impl From<WsRpcError> for ProposalFailure {
+    fn from(error: WsRpcError) -> Self {
+        Self {
+            error,
+            definite: false,
+        }
+    }
+}
+
 async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     request_payment_prepared_with(
         params,
@@ -113,7 +127,10 @@ async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
         |amount, wallet, note| async move {
             crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
                 .await
-                .map_err(|e| WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)))
+                .map_err(|e| ProposalFailure {
+                    definite: crate::unyt_service::proposal_definitely_rejected(&e),
+                    error: WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)),
+                })
         },
         |intent, hash| crate::db_backend::db_backend().attach_payment_proposal(intent, hash),
     )
@@ -138,7 +155,11 @@ where
         params,
         ctx,
         || async { Ok(()) },
-        create_proposal,
+        |amount, wallet, note| async move {
+            create_proposal(amount, wallet, note)
+                .await
+                .map_err(ProposalFailure::from)
+        },
         track_request,
     )
     .await
@@ -155,7 +176,7 @@ where
     P: FnOnce() -> Prep,
     Prep: std::future::Future<Output = Result<(), WsRpcError>>,
     F: FnOnce(String, String, String) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<String, WsRpcError>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<String, ProposalFailure>> + Send + 'static,
     T: FnOnce(&str, &str) -> crate::db::Ad4mDbResult<()> + Send + 'static,
 {
     let body: RequestPaymentRequest = serde_json::from_value(params)
@@ -193,12 +214,11 @@ where
     // network anyway), never the user's email.
     // Definite pre-dispatch failures (offline, not joined, or syncing) create no intent.
     prepare().await?;
-    let amount = amount.to_string();
+    let amount = crate::unyt_service::normalize_payment_amount(amount).expect("validated amount");
     let did = did.to_string();
     // The durable intent predates dispatch. A retry reuses an outstanding request,
     // including one whose proposal exists but whose hash has not yet been attached.
-    let (intent, fresh) = db
-        .reserve_payment_request(&did, &amount)
+    let (intent, fresh, mut claim) = crate::unyt_service::payment_requests::reserve(&did, &amount)
         .map_err(|e| WsRpcError::internal(format!("Failed to reserve payment request: {e}")))?;
     if !fresh {
         if crate::unyt_service::payment_requests::is_intent(&intent) {
@@ -214,7 +234,20 @@ where
     // creation and attachment. The intent remains recoverable even if attachment fails.
     tokio::spawn(async move {
         let result = async {
-            let hash = create_proposal(amount.clone(), wallet, note).await?;
+            let hash = match create_proposal(amount.clone(), wallet, note).await {
+                Ok(hash) => hash,
+                Err(failure) => {
+                    if failure.definite {
+                        if let Some(ref mut claim) = claim { claim.complete(); }
+                        crate::db_backend::db_backend().reject_payment_request(&intent)
+                            .map_err(|e| WsRpcError::internal(format!("Failed to release rejected payment intent: {e}")))?;
+                    } else if let Some(ref mut claim) = claim {
+                        claim.ambiguous();
+                    }
+                    return Err(failure.error);
+                }
+            };
+            if let Some(ref mut claim) = claim { claim.complete(); }
             track_request(&intent, &hash).map_err(|e| WsRpcError::internal(format!(
                 "Payment proposal created but failed to persist: {e}"
             )))?;
@@ -226,6 +259,7 @@ where
         if result.is_err() {
             log::error!("Hosting payment request did not finish; durable intent retained for reconciliation");
         }
+        drop(claim);
         result
     }).await.map_err(|_| WsRpcError::internal("Hosting payment service task failed"))?
 }
@@ -254,7 +288,7 @@ async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     }
 
     crate::db_backend::db_backend()
-        .set_user_hot_wallet(&email, &body.address)
+        .set_user_hot_wallet(&email, body.address.trim())
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
     Ok(Value::Bool(true))
@@ -537,7 +571,11 @@ mod tests {
             json!({"amountHOT":"6"}),
             ctx,
             || async { Err(WsRpcError::internal("host still syncing")) },
-            proposal_must_not_run,
+            |a, w, n| async move {
+                proposal_must_not_run(a, w, n)
+                    .await
+                    .map_err(ProposalFailure::from)
+            },
             track_must_not_run,
         )
         .await
@@ -548,6 +586,75 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.agent_did == "did:key:hosting-payment-test"));
+    }
+
+    #[tokio::test]
+    async fn definite_proposal_refusal_releases_the_amount_for_retry() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let err = request_payment_prepared_with(
+            json!({"amountHOT":"5.0"}),
+            ctx.clone(),
+            || async { Ok(()) },
+            |_, _, _| async {
+                Err(ProposalFailure {
+                    error: WsRpcError::internal("conductor rejected proposal"),
+                    definite: true,
+                })
+            },
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message, "conductor rejected proposal");
+        assert!(!crate::db_backend::db_backend()
+            .get_pending_payment_requests()
+            .unwrap()
+            .iter()
+            .any(|r| r.agent_did == "did:key:hosting-payment-test"));
+        let result = request_payment_with(
+            json!({"amountHOT":"005.000"}),
+            ctx.clone(),
+            |amount, _, note| async move {
+                assert_eq!(amount, "5");
+                assert!(note.starts_with("AD4M hosting top-up: 5 HF"));
+                Ok("retry-after-rejection".into())
+            },
+            track_in_db,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"success":true,"amountHOT":"5"}));
+        request_payment_with(
+            json!({"amountHOT":"5.0"}),
+            ctx,
+            proposal_must_not_run,
+            track_must_not_run,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_storage_uses_the_same_trimmed_value_as_validation() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        set_hot_wallet(
+            json!({"address":format!("  {} ", payer_key())}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let db = crate::db_backend::db_backend();
+        assert_eq!(
+            db.get_user_hot_wallet("hosting-payment@test").unwrap(),
+            Some(payer_key())
+        );
+        set_hot_wallet(json!({"address":"   "}), ctx).await.unwrap();
+        assert_eq!(
+            db.get_user_hot_wallet("hosting-payment@test").unwrap(),
+            Some(String::new())
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,54 @@
 //! Reconcile durable hosting intents against the cell's own proposal history.
 use super::*;
 
+// true: creator is running; false: its reply was ambiguous. A missing reply may
+// still commit later, so only a new process may disprove it with a complete walk.
+static CREATORS: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
+
+pub(crate) struct IntentClaim {
+    key: String,
+    remove: bool,
+}
+impl IntentClaim {
+    pub(crate) fn complete(&mut self) {
+        self.remove = true;
+    }
+    pub(crate) fn ambiguous(&mut self) {
+        CREATORS.lock().unwrap().insert(self.key.clone(), false);
+        self.remove = false;
+    }
+}
+impl Drop for IntentClaim {
+    fn drop(&mut self) {
+        let mut creators = CREATORS.lock().unwrap();
+        if self.remove {
+            creators.remove(&self.key);
+        } else {
+            creators.insert(self.key.clone(), false);
+        }
+    }
+}
+
+/// Registry and reservation share an ordering: reconciliation never observes a fresh
+/// row before its creator is registered, even when requests use different Tokio threads.
+pub(crate) fn reserve(
+    did: &str,
+    amount: &str,
+) -> crate::db::Ad4mDbResult<(String, bool, Option<IntentClaim>)> {
+    let mut creators = CREATORS.lock().unwrap();
+    let (key, fresh) = crate::db_backend::db_backend().reserve_payment_request(did, amount)?;
+    let claim = if fresh {
+        creators.insert(key.clone(), true);
+        Some(IntentClaim {
+            key: key.clone(),
+            remove: false,
+        })
+    } else {
+        None
+    };
+    Ok((key, fresh, claim))
+}
+
 /// Fail before reserving an identity when the host cannot dispatch a proposal yet.
 pub(crate) async fn prepare() -> Result<(), AnyError> {
     running_holochain_service().await?;
@@ -36,11 +84,17 @@ fn proposal_in<'a>(tx: &'a JsonValue, creator: &str, note: &str) -> Option<&'a s
 }
 
 pub(super) async fn reconcile_intents() {
+    // Active creators are excluded before the snapshot; uncertain replies remain
+    // protected until recovery finds their note or this process restarts.
     let db = crate::db_backend::db_backend();
     let intents = match db.get_pending_payment_requests() {
         Ok(rows) => rows
             .into_iter()
-            .filter(|r| r.proposal_action_hash.as_deref().is_some_and(is_intent))
+            .filter(|r| {
+                r.proposal_action_hash.as_deref().is_some_and(|key| {
+                    is_intent(key) && CREATORS.lock().unwrap().get(key) != Some(&true)
+                })
+            })
             .collect::<Vec<_>>(),
         Err(e) => {
             warn!("Cannot list hosting payment intents: {e}");
@@ -59,7 +113,13 @@ pub(super) async fn reconcile_intents() {
         reconcile_with(
             intents,
             &creator,
-            |boundary| get_history(boundary, 100),
+            |boundary| async move {
+                let pagination = Pagination {
+                    high_boundary: boundary,
+                    per_page: 100,
+                };
+                call_zome_read("get_history", Some(encode_payload(&pagination)?)).await
+            },
             || ensure_live_cell_unchanged(&network, generation),
         )
         .await
@@ -71,7 +131,8 @@ pub(super) async fn reconcile_intents() {
 }
 
 // No proposal is ever recreated here, including when a dispatch failed ambiguously.
-// A missing history item leaves the intent pending rather than risking a second debit.
+// A complete walk can release a stale intent after restart; active or ambiguous
+// creators in this process must remain recoverable even if a snapshot has no note.
 async fn reconcile_with<F, Fut, C, Check>(
     mut intents: Vec<crate::db::PaymentRequest>,
     creator: &str,
@@ -103,13 +164,26 @@ where
                 // Compare-and-swap prevents a concurrent restore or reconciler from
                 // attaching this proposal to a different or already invalidated row.
                 crate::db_backend::db_backend().attach_payment_proposal(key, hash)?;
+                CREATORS.lock().unwrap().remove(key);
             } else {
                 pending.push(intent);
             }
         }
         intents = pending;
-        if intents.is_empty() || page.get("end_of_chain").and_then(JsonValue::as_bool) == Some(true)
-        {
+        if intents.is_empty() {
+            return Ok(());
+        }
+        if page.get("end_of_chain").and_then(JsonValue::as_bool) == Some(true) {
+            let creators = CREATORS.lock().unwrap();
+            for intent in intents {
+                let key = intent
+                    .proposal_action_hash
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Missing hosting intent identity"))?;
+                if !creators.contains_key(key) {
+                    crate::db_backend::db_backend().reject_payment_request(key)?;
+                }
+            }
             return Ok(());
         }
         let next = page
@@ -128,6 +202,85 @@ mod tests {
     use super::*;
     use crate::db::Ad4mDb;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn complete_history_releases_only_disproved_stale_intents() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        let did = format!("did:key:stale-{}", uuid::Uuid::new_v4());
+        let (stale, _) = db.reserve_payment_request(&did, "7").unwrap();
+        let row = db.get_payment_request_by_hash(&stale).unwrap().unwrap();
+        // Failed/incomplete walks are not evidence of absence.
+        assert!(reconcile_with(
+            vec![row.clone()],
+            "cell",
+            |_| async { Err(anyhow!("history timeout")) },
+            || async { Ok(()) }
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            db.get_payment_request_by_hash(&stale)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        reconcile_with(
+            vec![row],
+            "cell",
+            |_| async { Ok(serde_json::json!({"items":[],"end_of_chain":true})) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_payment_request_by_hash(&stale)
+                .unwrap()
+                .unwrap()
+                .status,
+            "rejected"
+        );
+        assert!(db.reserve_payment_request(&did, "7.0").unwrap().1);
+
+        let (active, _, mut claim) = reserve(&did, "8").unwrap();
+        let row = db.get_payment_request_by_hash(&active).unwrap().unwrap();
+        reconcile_with(
+            vec![row.clone()],
+            "cell",
+            |_| async { Ok(serde_json::json!({"items":[],"end_of_chain":true})) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_payment_request_by_hash(&active)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        claim.as_mut().unwrap().ambiguous();
+        drop(claim);
+        reconcile_with(
+            vec![row],
+            "cell",
+            |_| async { Ok(serde_json::json!({"items":[],"end_of_chain":true})) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_payment_request_by_hash(&active)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        CREATORS.lock().unwrap().remove(&active);
+    }
 
     #[tokio::test]
     async fn history_recovers_original_proposal_after_attachment_failure_and_settles_once() {

@@ -104,13 +104,7 @@ fn action_hash(b64: &str) -> Result<ActionHash, AnyError> {
 /// The hash a creating zome function answers: a base64 string (`ActionHashB64`) or raw bytes
 /// (`ActionHash`, which `initialize_global_definition` answers).
 fn string_hash(result: JsonValue, what: &str) -> Result<String, AnyError> {
-    if let Some(hash) = crate::unyt_service::binary_json_to_holohash(&result) {
-        return Ok(hash);
-    }
-    match result {
-        JsonValue::String(hash) => Ok(hash),
-        other => Err(anyhow!("{what} answered no hash: {other}")),
-    }
+    crate::unyt_service::created_action_hash(result, what)
 }
 
 fn credit_limit_template() -> Result<CodeTemplate, AnyError> {
@@ -272,7 +266,7 @@ impl std::fmt::Debug for SmartAgreement {
 /// `initialize_global_definition` creates together with the definition.
 pub fn hf_unit() -> JsonValue {
     json!({
-        "unit_type": {"MonetaryUnit": {"precision": 6, "is_external": false}},
+        "unit_type": {"MonetaryUnit": {"precision": crate::unyt_service::MAX_AMOUNT_DECIMALS, "is_external": false}},
         "unit_symbol": crate::unyt_service::HF_UNIT_SYMBOL,
         "unit_name": "HoloFuel",
         "unit_description": "HoloFuel of the private test network",
