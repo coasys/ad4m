@@ -12,7 +12,6 @@
 
 # Docs and other apps.
 docs-src/
-planning/
 ui/
 ad4m-hooks/
 test-runner/

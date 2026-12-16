@@ -242,10 +242,8 @@ fn count_fenced_blocks(text: &str) -> usize {
 fn as_sole_fenced_block(text: &str) -> Option<&str> {
     let rest = if let Some(r) = text.strip_prefix("```json") {
         r
-    } else if let Some(r) = text.strip_prefix("```") {
-        r
     } else {
-        return None;
+        text.strip_prefix("```")?
     };
     // Strip the newline after the opening fence.
     let inner_and_close = rest.trim_start_matches([' ', '\r', '\n']);
@@ -302,7 +300,7 @@ fn validate_args_against_schema(args: &Value, schema: &Value) -> Result<(), Stri
             let required_empty = schema_obj
                 .get("required")
                 .and_then(|r| r.as_array())
-                .map_or(true, |r| r.is_empty());
+                .is_none_or(|r| r.is_empty());
             if required_empty {
                 return Ok(());
             }
@@ -2582,9 +2580,12 @@ mod tests {
         assert_eq!(llm.call_count(), 3);
     }
 
+    /// One `ToolObserver` callback record: (called|returned, name, arguments, result).
+    type ObservedCall = (String, String, Value, Option<String>);
+
     /// Records every `ToolObserver` callback as (called|returned, name, arguments, result).
     struct RecordingObserver {
-        seen: Mutex<Vec<(String, String, Value, Option<String>)>>,
+        seen: Mutex<Vec<ObservedCall>>,
     }
 
     impl RecordingObserver {

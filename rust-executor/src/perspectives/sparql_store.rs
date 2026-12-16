@@ -1000,7 +1000,7 @@ fn make_direct_triple(link: &LinkExpression) -> (NamedNode, NamedNode, Term) {
     (source_iri, predicate_iri, target_term)
 }
 
-/// The link triples of `links`, for the scope index ([`ScopeIndex`]).
+// The link triples of `links`, for the scope index ([`ScopeIndex`]).
 #[cfg(test)]
 thread_local! {static FAIL_INDEX_COMMIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn diff_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> VerifiedDiff {
@@ -2272,7 +2272,7 @@ enum ImportKind {
     ///
     /// [`EndsKey`]: crate::perspectives::monotonic::EndsKey
     Bulk {
-        link: LinkExpression,
+        link: Box<LinkExpression>,
         quads: Vec<Quad>,
         names_key: Option<u64>,
         /// The members of the ready classes the link may change (see
@@ -2399,7 +2399,7 @@ fn build_segment_quads(
                 ImportKind::Bulk {
                     names_key: crate::perspectives::monotonic::named_ends_key(&link)
                         .map(|key| crate::perspectives::monotonic::ends_key_hash(&key)),
-                    link,
+                    link: Box::new(link),
                     quads: write.quads,
                     candidates,
                 }
@@ -3635,8 +3635,8 @@ impl SparqlStore {
         #[cfg(test)]
         let _eval_count = eval_count::one();
 
-        let source_node = source.map(|s| NamedNode::new_unchecked(s));
-        let predicate_node = predicate.map(|p| NamedNode::new_unchecked(p));
+        let source_node = source.map(NamedNode::new_unchecked);
+        let predicate_node = predicate.map(NamedNode::new_unchecked);
         // Targets pass through the same wire→Term translation used at write
         // time so a wildcard query for a typed-literal target hits the same
         // POS index entry the write created.

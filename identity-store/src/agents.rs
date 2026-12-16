@@ -30,7 +30,7 @@
 //! which the executor verifies on every read.
 
 use ad4m_hash_chain::{decode_ed25519_multikey, decode_proof_value};
-use ad4m_identity_core::{scid_of, verify_signed, AGENT_RECORD_DOMAIN};
+use ad4m_identity_core::{scid_of, verify_signed, KelChain, AGENT_RECORD_DOMAIN};
 use ad4m_ldk::identity::AgentRecord;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -60,6 +60,84 @@ fn record_signed_by(record: &AgentRecord, key: &str) -> bool {
 
 fn signature_refused() -> ApiError {
     ApiError::forbidden("signer", "the record's signature does not verify")
+}
+
+/// The checks of a `did:key` record: the key is an Ed25519 key, signs for itself with no
+/// anchor, and its signature verifies.
+fn check_key_record(did: &str, key: &str, record: &AgentRecord) -> Result<(), ApiError> {
+    if decode_ed25519_multikey(key).is_none() {
+        return Err(ApiError::invalid(
+            "malformed",
+            "a did:key names an Ed25519 key",
+        ));
+    }
+    if record.signed_by != did || record.anchor.is_some() {
+        return Err(ApiError::forbidden(
+            "signer",
+            "a did:key record is signed by that key, with no anchor",
+        ));
+    }
+    if !record_signed_by(record, key) {
+        return Err(signature_refused());
+    }
+    Ok(())
+}
+
+/// The checks of a `did:scid` record against its identity's log `chain`: the anchor at or below
+/// the head, `signedBy` a non-bot device key (never a master) valid at the anchor and, when
+/// `at_head`, at the head, and the signature.
+fn check_scid_record(
+    chain: &KelChain,
+    record: &AgentRecord,
+    at_head: bool,
+) -> Result<(), ApiError> {
+    let anchor = record
+        .anchor
+        .ok_or_else(|| ApiError::invalid("malformed", "a did:scid record names its anchor"))?;
+    let key = record
+        .signed_by
+        .strip_prefix("did:key:")
+        .ok_or_else(|| ApiError::invalid("malformed", "signedBy is a did:key"))?;
+    let head = chain.head().seq;
+    if anchor > head {
+        return Err(ApiError::invalid(
+            "anchor",
+            "the anchor lies past the log's head",
+        ));
+    }
+    let state = chain.state();
+    let valid_at = |id, seq| !state.is_bot(id) && state.key_valid_at(id, seq);
+    // Device keys only, never a master: the master never signs for the person.
+    let device_id = state.device_key_id_of(&key.to_string());
+    let valid =
+        device_id.is_some_and(|id| valid_at(id, anchor) && (!at_head || valid_at(id, head)));
+    if !valid {
+        return Err(ApiError::forbidden(
+            "signer",
+            "signedBy is not a non-bot device key of this log valid at the anchor and at the head",
+        ));
+    }
+    if !record_signed_by(record, key) {
+        return Err(signature_refused());
+    }
+    Ok(())
+}
+
+/// Stores `record` (its JSON `text`) as the record of `did`.
+fn write_agent(
+    tx: &rusqlite::Connection,
+    did: &str,
+    record: &AgentRecord,
+    text: &str,
+    now: u64,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "INSERT INTO agents (did, record, version, stored_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(did) DO UPDATE SET record = excluded.record, version = excluded.version,
+                                        stored_at = excluded.stored_at",
+        params![did, text, to_sql(record.version)?, to_sql(now)?],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -104,58 +182,16 @@ impl Store {
         let mut conn = self.db.lock()?;
         let tx = SignedTx::begin(&mut conn)?;
         if let Some(key) = did.strip_prefix("did:key:") {
-            if decode_ed25519_multikey(key).is_none() {
-                return Err(ApiError::invalid(
-                    "malformed",
-                    "a did:key names an Ed25519 key",
-                ));
-            }
-            if record.signed_by != did || record.anchor.is_some() {
-                return Err(ApiError::forbidden(
-                    "signer",
-                    "a did:key record is signed by that key, with no anchor",
-                ));
-            }
-            if !record_signed_by(record, key) {
-                return Err(signature_refused());
-            }
+            check_key_record(did, key, record)?;
         } else if let Some(scid) = scid_of(did) {
             let verified = self.verify_request_in(&tx, incoming, Some(did), Signer::AnyKey)?;
-            let anchor = record.anchor.ok_or_else(|| {
-                ApiError::invalid("malformed", "a did:scid record names its anchor")
-            })?;
-            let key = record
-                .signed_by
-                .strip_prefix("did:key:")
-                .ok_or_else(|| ApiError::invalid("malformed", "signedBy is a did:key"))?;
-            let chain = &verified.chain;
             if verified.scid != scid {
                 return Err(ApiError::forbidden(
                     "signer",
                     "the signed request is another identity's",
                 ));
             }
-            let head = chain.head().seq;
-            if anchor > head {
-                return Err(ApiError::invalid(
-                    "anchor",
-                    "the anchor lies past the log's head",
-                ));
-            }
-            let state = chain.state();
-            let valid_at = |id, seq| !state.is_bot(id) && state.key_valid_at(id, seq);
-            // Device keys only, never a master: the master never signs for the person.
-            let device_id = state.device_key_id_of(&key.to_string());
-            let valid = device_id.is_some_and(|id| valid_at(id, anchor) && valid_at(id, head));
-            if !valid {
-                return Err(ApiError::forbidden(
-                    "signer",
-                    "signedBy is not a non-bot device key of this log valid at the anchor and at the head",
-                ));
-            }
-            if !record_signed_by(record, key) {
-                return Err(signature_refused());
-            }
+            check_scid_record(&verified.chain, record, true)?;
         } else {
             return Err(ApiError::invalid(
                 "malformed",
@@ -178,12 +214,41 @@ impl Store {
                 ));
             }
         }
-        tx.execute(
-            "INSERT INTO agents (did, record, version, stored_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(did) DO UPDATE SET record = excluded.record, version = excluded.version,
-                                            stored_at = excluded.stored_at",
-            params![did, text, to_sql(record.version)?, to_sql(now)?],
-        )?;
+        write_agent(&tx, did, record, &text, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes `record` of `did` as the replay of an export (`transfer.rs`): the record is taken
+    /// as the old store held it, so it keeps its own `version`. Everything that decides whether
+    /// the record is genuine runs as in [`Store::put_agent`]: the did's form, the signature, the
+    /// anchor, the signer a non-bot device key of the log (never a master) valid at the anchor.
+    /// Three checks of a new write do not apply and are skipped. The signed request: nobody sends
+    /// one, the operator does. The version ceiling and the rule that a version beats the stored
+    /// one: both relate a write to the store's clock and to a record already there, and an
+    /// import holds the last record per did at the version its writer gave it. The signer valid
+    /// at the head: the store took the record before a later revocation of the signer, and a
+    /// record the store accepted then stays valid (readers check the signer at the anchor).
+    /// A did:scid record needs its identity's log in the store, so identities import first.
+    pub(crate) fn import_agent(&self, record: &AgentRecord) -> Result<(), ApiError> {
+        let now = self.now();
+        let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut conn = self.db.lock()?;
+        let tx = SignedTx::begin(&mut conn)?;
+        if let Some(key) = record.did.strip_prefix("did:key:") {
+            check_key_record(&record.did, key, record)?;
+        } else if let Some(scid) = scid_of(&record.did) {
+            let chain = self
+                .held_chain(&tx, scid)?
+                .ok_or_else(|| ApiError::not_found(format!("no log {scid}")))?;
+            check_scid_record(&chain, record, false)?;
+        } else {
+            return Err(ApiError::invalid(
+                "malformed",
+                "an agent record names a did:key or a did:scid",
+            ));
+        }
+        write_agent(&tx, &record.did, record, &text, now)?;
         tx.commit()?;
         Ok(())
     }

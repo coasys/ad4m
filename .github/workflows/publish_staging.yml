@@ -138,7 +138,7 @@ jobs:
           prerelease: true
 
   # ============================================================================
-  # The executor, the CLI client, the Coasys app (desktop, Android, iOS) and we-web, all from
+  # The executor, the CLI client, the Coasys app (desktop, Android, iOS) and the Coasys web app, all from
   # this commit. The release workflows share the jobs: .github/workflows/build-apps.yml.
   # ============================================================================
   build:

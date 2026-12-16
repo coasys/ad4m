@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Builds one WE target (the WE commit that `we.ref` pins, checked out in `we/`) against the ad4m code
-# of this checkout. The release workflows, the PR check and a developer all run this script. A
-# folder without a package.json is filled with a clone of the pinned commit.
+# Builds one target of the Coasys app (the WE commit that `we.ref` pins, checked out in `we/`, built
+# with WE's seed seeds/coasys.seed.json) against the ad4m code of this checkout. The release
+# workflows, the PR check and a developer all run this script. A folder without a package.json is
+# filled with a clone of the pinned commit. WE's own releases and deploys (its default seed, its
+# agent tools) are WE's, not built here.
 #
-#   scripts/build-we.sh <web|electron-linux|electron-mac|android|ios|agent-tools|verify>
+#   scripts/build-we.sh <web|electron-linux|electron-mac|android|ios|verify>
 #
-# `agent-tools` writes the files of an `agent-tools-v<version>` release (the bundle the executor
-# compiles in, its manifest and SHA256SUMS). It needs Deno. `verify` builds nothing to release: it
-# runs WE's live tests (`pnpm verify:ad4m`) against the executor.
+# `verify` builds nothing to release: it runs WE's live tests (`pnpm verify:ad4m`) against the
+# executor.
 #
 # Every `@coasys/*` package comes from this checkout (scripts/link-we.cjs), the phone's Rust is
 # built from this checkout's ad4m-phone-custody, and the desktop app carries the executor and
@@ -57,10 +58,9 @@ fail() {
 
 case "$target" in
   web | android | verify) ;;
-  agent-tools) command -v deno >/dev/null || fail "deno is missing" ;;
   electron-linux) [ "$(uname -s)" = Linux ] || fail "electron-linux builds on Linux" ;;
   electron-mac | ios) [ "$(uname -s)" = Darwin ] || fail "$target builds on macOS" ;;
-  *) fail "usage: build-we.sh <web|electron-linux|electron-mac|android|ios|agent-tools|verify>" ;;
+  *) fail "usage: build-we.sh <web|electron-linux|electron-mac|android|ios|verify>" ;;
 esac
 
 pin="$(tr -d '[:space:]' <"$root/we.ref")"
@@ -172,11 +172,8 @@ echo "── build-we: install WE"
 
 cd "$we"
 mkdir -p "$out"
-# The seed of the Coasys app, for every target that is one (the web site and the agent tools keep
-# WE's default).
-case "$target" in
-  electron-* | android | ios) export WE_SEED=seeds/coasys.seed.json ;;
-esac
+# Every target is the Coasys app: built with its seed, never WE's default.
+export WE_SEED=seeds/coasys.seed.json
 # What the phone app of this network is called and installed as (scripts/seed.cjs of WE reads
 # WE_NETWORK): the application id on Android, the bundle id on iOS.
 mobile_app_id="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.mobileOf(s.readSeed()).appId' "$we")"
@@ -205,21 +202,6 @@ case "$target" in
     AD4M_SHA="$(git -C "$root" rev-parse HEAD)" WE_SHA="$(git -C "$we" rev-parse HEAD)" \
       node "$root/scripts/we-build-info.cjs" "$we"
     echo "── build-we: web build in $we/apps/we-web/dist"
-    ;;
-
-  agent-tools)
-    # The whole workspace, in order: a build of the package and its dependencies alone puts a
-    # different catalogue in the bundle.
-    build_we build
-    drift="$(git status --porcelain)"
-    [ -z "$drift" ] || fail "the build changed tracked files in we/, so the bundle is not what its commit says:
-$drift"
-    pnpm --filter @we/agent-tools test:deno
-    bundle=packages/agent-tools/dist/agent-tools.bundle.js
-    cp "$bundle" "$out/agent-tools.bundle.js"
-    node packages/agent-tools/scripts/release-manifest.mjs "$bundle" "$(git rev-parse HEAD)" >"$out/agent-tools.json"
-    (cd "$out" && sha256sum agent-tools.bundle.js agent-tools.json >SHA256SUMS)
-    cat "$out/SHA256SUMS"
     ;;
 
   verify)

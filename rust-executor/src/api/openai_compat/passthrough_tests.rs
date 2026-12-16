@@ -2623,8 +2623,7 @@ async fn an_embedding_answer_the_executor_cannot_read_names_no_url() {
     let request = serde_json::from_value(json!({ "model": "nomic", "input": ["a"] })).unwrap();
     let error = embeddings::embeddings(user(), OpenAIJson(request))
         .await
-        .err()
-        .expect("an unreadable answer fails");
+        .expect_err("an unreadable answer fails");
     mock.assert_async().await;
     let shown = serde_json::to_string(&error.error).unwrap();
     let address = server.host_with_port();
