@@ -160,8 +160,10 @@ Clients get the store's public head key from the executor's seed, `identityStore
 `keygen`. The new container keeps the old key, so the seed and every signed head stay valid.
 A store file is not upgraded in place (`identity-store/AGENTS.md`, "No migrations; export and
 import instead"): export it with the new image and import it into the empty volume. `<old-dir>` is
-the folder of the old store's `identity-store.sqlite` and `store-key`. Stop the old store first, so
-no write comes after the export.
+the folder of the old store's `identity-store.sqlite` and `store-key`. Do this before the first
+deploy of that environment: `serve` makes a new key and an empty database when the volume has
+none, and a deploy does not wait for an import. Stop the old store first, so no write comes after
+the export.
 
 ```bash
 IMAGE=ghcr.io/coasys/identity-store@sha256:<digest>
@@ -177,6 +179,12 @@ docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < store.ndjson
 Expect `exported <n> identities and <m> did:key agent records` from the export and `imported <n>
 identities and <m> did:key agent records, 0 lines failed` from the import. Keep the old folder
 until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes).
+
+The nonces and the feed do not move. Route traffic to the new store no sooner than 300 seconds
+after the old store stopped: a signed request expires within 300 seconds (`MAX_AHEAD_S`,
+`PRE_AUTH_MAX_AHEAD_S`), so no request the old store took can be used again. The replay rebuilds
+the feed with new cursors, so a mirror (`FEED_TOKEN`) reads it again from the start, not from its
+old `after`.
 
 ### 5. The route to the host port
 
