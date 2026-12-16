@@ -97,6 +97,9 @@ test('a built file is checked against the network it must belong to', () => {
     assert.throws(() => checkBuilt(Buffer.concat([prod, Buffer.from(spelling)]), sealed, 'production'), /staging store/, spelling)
   }
   assert.throws(() => checkBuilt(staging, sealed, 'production'), /store.coasys.id/)
+  // A seed that carries a store URL sealing would refuse fails the check, even when the build holds it.
+  const malformed = { ...sealed, identityStore: { ...sealed.identityStore, url: 'https://example.com:bad' } }
+  assert.throws(() => checkBuilt(Buffer.from(`xx ${seedText(malformed)} yy`), malformed, 'production'), /https identity store URL/)
 })
 
 test('sealing and the built check agree on which stores are staging', () => {

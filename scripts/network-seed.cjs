@@ -50,6 +50,15 @@ function isStagingStore(url) {
   }
 }
 
+/** Whether `url` parses whole as an https URL. */
+function isHttpsUrl(url) {
+  try {
+    return new URL(url).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 /** `{ url, keys }` of the production store from the environment; throws naming what is missing. */
 function productionStore(env, stagingKeys) {
   const url = (env.PRODUCTION_IDENTITY_STORE_URL || '').trim()
@@ -63,13 +72,7 @@ function productionStore(env, stagingKeys) {
         'set them as variables of the repository (Settings > Secrets and variables > Actions > Variables)',
     )
   }
-  let parsed
-  try {
-    parsed = new URL(url)
-  } catch {
-    parsed = null
-  }
-  if (parsed?.protocol !== 'https:') throw new Error(`the production identity store URL ${url} is not an https URL`)
+  if (!isHttpsUrl(url)) throw new Error(`the production identity store URL ${url} is not an https URL`)
   if (isStagingStore(url)) {
     throw new Error('the production identity store URL is the staging store: a production build cannot use it')
   }
@@ -124,6 +127,7 @@ function checkBuilt(bytes, seed, network) {
   for (const key of store.keys) if (!has(key)) missing.push(`the store key ${key}`)
   if (network === 'production') {
     if (!has('"network": "production"')) missing.push('"network": "production"')
+    if (!isHttpsUrl(store.url)) missing.push(`an https identity store URL (${store.url} is not one)`)
     // Every URL in the build, judged by the rule sealing uses: the staging origin in any spelling,
     // and not another port or a longer host name.
     const urls = bytes.toString('latin1').match(/https?:\/\/[a-z0-9.-]+(?::\d+)?/gi) ?? []
