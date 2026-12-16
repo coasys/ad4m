@@ -124,8 +124,10 @@ fn formula_max_open_files(sst_count: u64) -> i64 {
     i64::from(u32::try_from(scaled).unwrap_or(4106).clamp(266, 4106))
 }
 
-/// A store whose directory already holds N SST files persists the cap
-/// derived from that count, not the floor.
+/// A store whose directory already holds N SST files persists the allowance
+/// for that count. 200 SST files derive 310. The extra above 266 comes from
+/// the process fd pool, so a soft limit of 8192 or below persists the floor.
+/// The CI runner's login shell is 1024, which leaves that pool empty.
 #[test]
 fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,15 +140,47 @@ fn store_opened_with_n_ssts_persists_the_derived_max_open_files() {
     for i in 0..N {
         std::fs::write(store_dir.join(format!("extra-{i}.sst")), b"").unwrap();
     }
-    let expected = formula_max_open_files(N);
-    assert_eq!(expected, 310, "200 SST files derive 310");
+    let derived = formula_max_open_files(N);
+    assert_eq!(derived, 310, "200 SST files derive 310");
+    assert_eq!(i64::from(table_cache_files(N)), derived);
     let store = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+    let extra = store._table_cache.extra;
+    // Extras other stores in this process still hold. Nextest gives this
+    // test its own process, so this is zero; a shared process may not be.
+    let held_others = store
+        ._table_cache
+        .pool
+        .extras
+        .load(std::sync::atomic::Ordering::Acquire)
+        .saturating_sub(extra);
+    let (expected, expected_extra) =
+        table_cache_allowance(table_cache_files(N), soft_nofile_limit(), held_others);
+    assert_eq!(
+        (store._table_cache.allowance(), extra),
+        (expected, expected_extra),
+        "allowance is the derived cap cut by the process pool (soft limit {:?}, {held_others} already granted)",
+        soft_nofile_limit()
+    );
     assert_eq!(
         persisted_max_open_files(dir.path()),
-        expected,
-        "max_open_files in OPTIONS is the cap derived from the SST files present at open"
+        i64::from(expected),
+        "max_open_files in OPTIONS is the allowance passed at open, not the unbudgeted derived cap"
     );
-    assert_eq!(i64::from(table_cache_files(N)), expected);
+    if held_others == 0 {
+        let pool = table_cache_extra_pool(soft_nofile_limit());
+        if pool >= 44 {
+            assert_eq!(
+                expected, 310,
+                "a pool with room for 44 extra persists the derived cap"
+            );
+        } else {
+            assert_eq!(
+                expected,
+                SPARQL_STORE_MAX_OPEN_FILES.saturating_add(u32::try_from(pool).unwrap_or(0)),
+                "a short pool persists only what it can fund"
+            );
+        }
+    }
     drop(store);
 }
 

@@ -297,7 +297,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   cost the sum of the SST files they hold open, plus 17 fixed each, not N times the cap.
   The soft fd limit
   must be raised at startup (`fd_limit`, #1462). `sparql_store_fd_tests.rs` (Linux,
-  `/proc/self/fd`) pins the derived option through the OPTIONS file, measures a typical store
+  `/proc/self/fd`) pins the allowance through the OPTIONS file (the derived cap when the
+  pool can fund the extra above 266), measures a typical store
   against the floor budget, and checks the release on drop. Never open a second `SparqlStore`
   on a path that is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
 - **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
