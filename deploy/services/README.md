@@ -169,7 +169,7 @@ the export.
 IMAGE=ghcr.io/coasys/identity-store@sha256:<digest>
 VOLUME=coasys-identity-store-<env>-data
 # The export holds every sealed private record: it goes into a new folder only you can read.
-DIR=$(mktemp -d) && EXPORT=$DIR/store.ndjson   # the commands below stop when EXPORT is unset
+unset EXPORT; DIR=$(mktemp -d) && EXPORT=$DIR/store.ndjson   # the commands below stop when EXPORT is unset
 # The old key, owned by the container's user.
 docker run --rm --user 0 --entrypoint install -v <old-dir>:/old:ro -v "$VOLUME:/data" "$IMAGE" \
   -o identity-store -g identity-store -m 600 /old/store-key /data/store-key
