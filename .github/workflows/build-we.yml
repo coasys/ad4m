@@ -1,5 +1,6 @@
 # A pull request that moves WE or changes how the Coasys app is built builds every target of the
-# app as a release would, unsigned, and uploads nothing.
+# app unsigned and unpublished, on the development network. Linux reuses CircleCI's executor
+# for the exact PR head when available; release workflows still build their own sealed executors.
 name: Build WE
 
 on:
@@ -8,6 +9,9 @@ on:
   pull_request:
     paths:
       - we.ref
+      - scripts/fetch-ci-executor*
+      - .github/actions/fetch-ci-executor/**
+      - .github/actions/seal-network/**
       - scripts/build-we.sh
       - scripts/link-we.cjs
       - scripts/we-build-info.cjs

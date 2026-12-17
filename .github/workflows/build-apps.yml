@@ -1,6 +1,7 @@
 # Every release artefact, built and, when `publish` is set, released. publish_staging.yml and
 # publish.yml call it with a release to upload to; build-we.yml calls it without, for a pull
-# request: the same builds, unsigned, and nothing leaves the run. The executor and the custody
+# request: unsigned, unpublished builds. PRs reuse CircleCI's Linux executor when available.
+# The executor and the custody
 # binary are built once per platform and handed to the desktop app's job as a run artefact.
 name: Build apps
 
@@ -13,9 +14,9 @@ on:
         required: true
       channel:
         description: >-
-          The network every artefact belongs to, staging or production; empty is staging (a pull
-          request). The seed of the build is sealed to it (a build nobody seals is a development
-          build). production writes the production seed (the repository variables
+          The network every release artefact belongs to, staging or production; empty is staging.
+          Unpublished PR checks use the committed development network, matching CircleCI.
+          The seed of the build is sealed to it (a build nobody seals is a development build). production writes the production seed (the repository variables
           PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS) into the build and
           fails without them. Also names the release channel when publishing.
         type: string
@@ -32,18 +33,51 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: symbols
 
 jobs:
+  fetch-executor-linux:
+    permissions:
+      contents: read
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      reused: ${{ steps.executor.outputs.reused }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test executor download contract
+        run: python3 scripts/fetch-ci-executor.test.py
+      - id: executor
+        uses: ./.github/actions/fetch-ci-executor
+        with:
+          sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/upload-artifact@v4
+        if: steps.executor.outputs.reused == 'true'
+        with:
+          name: executor-linux
+          path: target/release/ad4m-executor
+          if-no-files-found: error
+          retention-days: 1
+
   executor-linux:
+    needs: fetch-executor-linux
+    if: ${{ always() && !cancelled() && (inputs.publish || needs.fetch-executor-linux.result != 'success' || needs.fetch-executor-linux.outputs.reused != 'true') }}
     runs-on: ubuntu-latest
     container:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Every job builds one network: the production seed for a production release, else the
-      # committed seed sealed as staging. scripts/network-seed.cjs.
+      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.channel }}
+          channel: ${{ inputs.publish && inputs.channel || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -68,7 +102,7 @@ jobs:
       - name: Check the headless executor
         run: |
           target/release/ad4m-executor --version
-          node scripts/network-seed.cjs check target/release/ad4m-executor "${{ inputs.channel == 'production' && 'production' || 'staging' }}"
+          node scripts/network-seed.cjs check target/release/ad4m-executor "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -107,14 +141,19 @@ jobs:
       # cargo through turbo. ld_classic generates branch island stubs.
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Every job builds one network: the production seed for a production release, else the
-      # committed seed sealed as staging. scripts/network-seed.cjs.
+      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.channel }}
+          channel: ${{ inputs.publish && inputs.channel || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
+
+      - name: Explain source fallback
+        if: ${{ !inputs.publish }}
+        run: echo 'CircleCI publishes Linux x64 only; macOS arm64 executor falls back to source build'
 
       # .cargo/config.toml links aarch64-apple-darwin with the Command Line Tools' ld-classic (the
       # executor is past the B/BL range of ld-prime's output). The runner image's default Xcode is
@@ -180,7 +219,7 @@ jobs:
           bin=target/release/ad4m-executor
           [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
           "$bin" --version
-          node scripts/network-seed.cjs check "$bin" "${{ inputs.channel == 'production' && 'production' || 'staging' }}"
+          node scripts/network-seed.cjs check "$bin" "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -211,16 +250,18 @@ jobs:
           retention-days: 1
 
   electron-linux:
-    needs: executor-linux
-    runs-on: ubuntu-latest
+    needs: [fetch-executor-linux, executor-linux]
+    if: ${{ always() && !cancelled() && (needs.executor-linux.result == 'success' || (needs.fetch-executor-linux.result == 'success' && needs.fetch-executor-linux.outputs.reused == 'true')) }}
+    runs-on: ${{ inputs.publish && 'ubuntu-latest' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Every job builds one network: the production seed for a production release, else the
-      # committed seed sealed as staging. scripts/network-seed.cjs.
+      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.channel }}
+          channel: ${{ inputs.publish && inputs.channel || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
       - uses: ./.github/actions/setup-build-we
@@ -237,8 +278,12 @@ jobs:
       - name: Build the AppImage
         env:
           AD4M_EXECUTOR: ${{ runner.temp }}/executor/ad4m-executor
-          AD4M_CUSTODY: ${{ runner.temp }}/executor/ad4m-custody
-        run: WE_VERSION_NAME="$VERSION" scripts/build-we.sh electron-linux
+        run: |
+          # CircleCI publishes only the executor. The small custody service still builds here.
+          if [ -f "$RUNNER_TEMP/executor/ad4m-custody" ]; then
+            export AD4M_CUSTODY="$RUNNER_TEMP/executor/ad4m-custody"
+          fi
+          WE_VERSION_NAME="$VERSION" scripts/build-we.sh electron-linux
 
       - name: Release the AppImage
         if: inputs.publish
@@ -254,12 +299,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Every job builds one network: the production seed for a production release, else the
-      # committed seed sealed as staging. scripts/network-seed.cjs.
+      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.channel }}
+          channel: ${{ inputs.publish && inputs.channel || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -321,12 +367,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Every job builds one network: the production seed for a production release, else the
-      # committed seed sealed as staging. scripts/network-seed.cjs.
+      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.channel }}
+          channel: ${{ inputs.publish && inputs.channel || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -383,12 +430,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Every job builds one network: the production seed for a production release, else the
-      # committed seed sealed as staging. scripts/network-seed.cjs.
+      # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.channel }}
+          channel: ${{ inputs.publish && inputs.channel || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
