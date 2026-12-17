@@ -219,9 +219,15 @@ impl HostEnv for LiveEnv {
         crate::db_backend::db_backend()
             .unbind_agent_identity(device_did)
             .map_err(db_error)?;
-        crate::wallet::wallet_backend()
-            .destroy_key(key_name)
-            .map_err(db_error)?;
+        let wallet = crate::wallet::wallet_backend();
+        // A locked wallet lists no key: that is not a key that is gone.
+        if !wallet.is_unlocked() {
+            return Err("the wallet is locked".into());
+        }
+        // An earlier run may have destroyed the key and stopped before it finished the leave.
+        if wallet.key_exists(key_name) {
+            wallet.destroy_key(key_name).map_err(db_error)?;
+        }
         save_wallet();
         Ok(())
     }
@@ -237,8 +243,13 @@ impl HostEnv for LiveEnv {
             // person's key: end the key of the person's row, if one exists.
             None => {
                 if let Ok(user) = crate::db_backend::db_backend().get_user(tenant_id) {
-                    if let Ok(name) = AgentService::wallet_key_for_did(&user.did) {
-                        self.end_device(&user.did, &name)?;
+                    match AgentService::wallet_key_for_did(&user.did) {
+                        Ok(name) => self.end_device(&user.did, &name)?,
+                        // A locked wallet cannot name the key: the row stays, for a later try.
+                        Err(_) if !crate::wallet::wallet_backend().is_unlocked() => {
+                            return Err("the wallet is locked".into());
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -449,5 +460,54 @@ mod tests {
         assert!(crate::db_backend::db_backend()
             .get_user("undo-keyed")
             .is_err());
+    }
+
+    /// A key that an earlier run of the teardown already destroyed counts as ended, so a
+    /// leave that stopped after the key went is finished by the retry.
+    #[test]
+    fn ending_a_device_whose_key_is_already_gone_is_done() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let wallet = crate::wallet::wallet_backend();
+        let did = wallet.generate_keypair_named_by_did().unwrap();
+        LiveEnv.end_device(&did, &did).unwrap();
+        assert!(!wallet.key_exists(&did));
+        LiveEnv.end_device(&did, &did).unwrap();
+    }
+
+    /// A locked wallet shows no key: ending a device then fails, so the leave is tried again,
+    /// instead of counting the key as gone.
+    #[test]
+    fn ending_a_device_in_a_locked_wallet_fails() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let wallet = crate::wallet::wallet_backend();
+        let did = wallet.generate_keypair_named_by_did().unwrap();
+        wallet.lock("pw");
+        let ended = LiveEnv.end_device(&did, &did);
+        wallet.unlock("pw").unwrap();
+        assert!(ended.is_err(), "a locked wallet is not a gone key");
+        assert!(wallet.key_exists(&did));
+    }
+
+    /// With no recorded device, a locked wallet cannot say whether the person has a key: the
+    /// undo fails and keeps the person's row, so a later try can still find the key.
+    #[tokio::test]
+    async fn undo_of_a_join_with_no_recorded_device_fails_while_the_wallet_is_locked() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let wallet = crate::wallet::wallet_backend();
+        let did = wallet.generate_keypair_named_by_did().unwrap();
+        crate::db_backend::db_backend()
+            .add_user_prehashed("undo-locked", &did, &unusable_password_hash())
+            .unwrap();
+        wallet.lock("pw");
+        let undone = LiveEnv.undo_first_join("undo-locked", None).await;
+        wallet.unlock("pw").unwrap();
+        assert!(undone.is_err());
+        assert!(crate::db_backend::db_backend()
+            .get_user("undo-locked")
+            .is_ok());
+        assert!(wallet.key_exists(&did), "the key stays");
     }
 }

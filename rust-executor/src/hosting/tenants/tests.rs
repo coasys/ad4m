@@ -23,6 +23,10 @@ struct FakeEnv {
     /// Whether `leave_person` and `end_device` fail now.
     fail_leave: Mutex<bool>,
     fail_end: Mutex<bool>,
+    /// The one key name whose `end_device` fails.
+    fail_end_key: Mutex<Option<String>>,
+    /// Whether `leave_person` never answers.
+    pend_leave: Mutex<bool>,
     made: Mutex<u32>,
 }
 
@@ -44,6 +48,8 @@ impl FakeEnv {
             fail_device: false,
             fail_leave: Mutex::new(false),
             fail_end: Mutex::new(false),
+            fail_end_key: Mutex::new(None),
+            pend_leave: Mutex::new(false),
             made: Mutex::new(0),
         }
     }
@@ -110,7 +116,9 @@ impl HostEnv for FakeEnv {
         Ok(())
     }
     fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String> {
-        if *self.fail_end.lock().unwrap() {
+        if *self.fail_end.lock().unwrap()
+            || self.fail_end_key.lock().unwrap().as_deref() == Some(key_name)
+        {
             return Err("wallet locked".into());
         }
         self.note(format!("end {device_did} {key_name}"));
@@ -133,6 +141,9 @@ impl HostEnv for FakeEnv {
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
         if *self.fail_leave.lock().unwrap() {
             return Err("store busy".into());
+        }
+        if *self.pend_leave.lock().unwrap() {
+            std::future::pending::<()>().await;
         }
         self.note(format!("leave {tenant_id} keep={keep_data}"));
         Ok(LeaveResult {
@@ -902,6 +913,57 @@ async fn a_pending_record_without_a_device_expires_too() {
     assert!(env
         .calls()
         .contains(&"undo t-halfway key=false".to_string()));
+}
+
+/// The caller of `host.leave` may go (the request is cancelled) while the leave awaits: the
+/// running mark goes with it, and the sweep finishes the leave.
+#[tokio::test]
+async fn a_leave_whose_future_is_dropped_is_finished_by_the_sweep() {
+    use futures::FutureExt;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let joined = active(&env, "a").await;
+    *env.pend_leave.lock().unwrap() = true;
+    assert!(leave(&env, &joined.tenant_id, true)
+        .now_or_never()
+        .is_none());
+    assert!(
+        !is_leaving(&joined.tenant_id),
+        "the dropped leave still runs"
+    );
+
+    *env.pend_leave.lock().unwrap() = false;
+    let report = sweep_pending(&env).await.unwrap();
+    assert_eq!(report.left, vec![joined.tenant_id.clone()]);
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Detached);
+}
+
+/// One leave that cannot finish does not stop the sweep: the next row is finished, the failed
+/// one stays for the next pass.
+#[tokio::test]
+async fn a_leave_that_fails_in_the_sweep_does_not_stop_the_others() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    let second = active(&env, "b").await;
+    *env.fail_leave.lock().unwrap() = true;
+    assert!(leave(&env, &first.tenant_id, true).await.is_err());
+    assert!(leave(&env, &second.tenant_id, true).await.is_err());
+    *env.fail_leave.lock().unwrap() = false;
+    let key_of_first = row_of(&first.tenant_id).row.device_key_name.unwrap();
+    *env.fail_end_key.lock().unwrap() = Some(key_of_first);
+
+    let report = sweep_pending(&env).await.unwrap();
+    assert_eq!(report.left, vec![second.tenant_id.clone()]);
+    assert_eq!(row_of(&second.tenant_id).state, TenantState::Detached);
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::LeavingKeep);
+    assert!(!is_leaving(&first.tenant_id));
+
+    *env.fail_end_key.lock().unwrap() = None;
+    let report = sweep_pending(&env).await.unwrap();
+    assert_eq!(report.left, vec![first.tenant_id.clone()]);
 }
 
 #[tokio::test]
