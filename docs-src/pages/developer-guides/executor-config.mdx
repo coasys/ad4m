@@ -270,6 +270,12 @@ is deleted. To keep a staging identity, stop the executor and move its folder:
 The CLI's login tokens move the same way (`ad4m-connect-staging`, `ad4m-connect-dev`, or the
 folder in `AD4M_TOKEN_DIR`), so a staging CLI asks for its logins again.
 
+**Docker.** The image is built from your checkout, which no release has sealed, so it is a
+development build. Its `/data` volume holds that network's data. A volume that an earlier image
+filled has a seed that reads as staging: the new image refuses it and names the network. Start with
+a new volume, or run `node scripts/network-seed.cjs staging` in the checkout before `docker build`
+for a staging image that keeps the old volume.
+
 A seed without `identityStore`, such as one an older `init` wrote, uses the
 store of the seed this build carries, so an upgraded executor keeps its store
 without re-running `init`. With no store at all, `did:scid` identities are

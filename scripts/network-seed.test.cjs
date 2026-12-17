@@ -187,3 +187,26 @@ test('the staging command seals both seed files of a copy as staging, and a prod
   assert.match(refused.stderr, /production seed/)
   assert.strictEqual(networkIn('cli/mainnet_seed.json'), 'production')
 })
+
+test('the test runner packages its seed under the network of the release it downloads', () => {
+  // test-runner downloads `releases/latest`: the newest release that is not a prerelease, which is
+  // production's (staging releases are prereleases), and `init`s it with the packaged seed.
+  const fixture = path.join(__dirname, '..', 'tests', 'js', 'bootstrapSeed.json')
+  assert.strictEqual(networkOf(JSON.parse(fs.readFileSync(fixture, 'utf8'))), 'development', 'the source-built fixture stays development')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-runner-'))
+  const copy = path.join(dir, 'bootstrapSeed.json')
+  const run = (network) => spawnSync(process.execPath, [path.join(__dirname, 'network-seed.cjs'), 'name-network', network, fixture, copy], { encoding: 'utf8' })
+
+  const ok = run('production')
+  assert.strictEqual(ok.status, 0, ok.stderr)
+  const packaged = JSON.parse(fs.readFileSync(copy, 'utf8'))
+  assert.strictEqual(packaged.network, 'production')
+  const { network: _a, ...restPackaged } = packaged
+  const { network: _b, ...restFixture } = JSON.parse(fs.readFileSync(fixture, 'utf8'))
+  assert.deepStrictEqual(restPackaged, restFixture, 'only the network differs')
+
+  assert.strictEqual(run('nowhere').status, 1)
+  // The prepublish step of the package is that command, for production.
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'test-runner', 'package.json'), 'utf8'))
+  assert.match(pkg.scripts.prepublishOnly, /network-seed\.cjs name-network production \.\.\/tests\/js\/bootstrapSeed\.json \.\/bootstrapSeed\.json/)
+})
