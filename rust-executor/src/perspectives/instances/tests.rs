@@ -237,6 +237,23 @@ const EDGE_SDNA: &str = r#"{
   ]
 }"#;
 
+/// A class whose flag shares its predicate with another class's flag (`ns://kind`), and whose
+/// destructor removes its own flag value only.
+const KIND_A_SDNA: &str = r#"{
+  "target_class": "ns://KindA",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"ns://kind","target":"ns://a"}
+  ],
+  "destructor_actions": [
+    {"action":"removeLink","source":"this","predicate":"ns://kind","target":"ns://a"}
+  ],
+  "properties": [
+    {"path":"ns://kind","name":"kind","has_value":"ns://a","min_count":1,"max_count":1},
+    {"path":"ns://kind_a_title","name":"title","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://kind_a_title","target":"value"}]}
+  ]
+}"#;
+
 /// No destructor: a delete removes the links of the declared predicates.
 const MEMO_SDNA: &str = r#"{
   "target_class": "ns://Memo",
@@ -925,6 +942,36 @@ mod mutate_rules {
             );
         }
         assert!(stored_targets(&p, "ns://other", "ns://points_at")
+            .await
+            .is_empty());
+    }
+
+    /// A flag is removed by its own value: a second class's flag on the same predicate and node
+    /// stays, while the class's other declared properties go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_removes_a_flag_by_its_value_and_keeps_another_class_flag() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("KindA", KIND_A_SDNA)]).await;
+        run(
+            &mut p,
+            &ctx,
+            json!([{"op":"create","class":"KindA","id":"ns://k1","values":{"title":"t"}}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.error));
+        link(&mut p, &ctx, "ns://k1", "ns://kind", "ns://b").await;
+
+        run(
+            &mut p,
+            &ctx,
+            json!([{"op":"delete","class":"KindA","id":"ns://k1"}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.error));
+        assert_eq!(
+            stored_targets(&p, "ns://k1", "ns://kind").await,
+            vec!["ns://b".to_string()]
+        );
+        assert!(stored_targets(&p, "ns://k1", "ns://kind_a_title")
             .await
             .is_empty());
     }

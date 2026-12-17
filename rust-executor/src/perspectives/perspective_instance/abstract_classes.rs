@@ -834,7 +834,12 @@ impl PerspectiveInstance {
                 .map(|property| Command {
                     source: Some("this".to_string()),
                     predicate: Some(property.predicate.clone()),
-                    target: Some("*".to_string()),
+                    // A flag removes its own value only: another class on the same node
+                    // may flag the same predicate with another value.
+                    target: Some(match (property.is_flag, &property.initial_value) {
+                        (true, Some(value)) => value.clone(),
+                        _ => "*".to_string(),
+                    }),
                     local: None,
                     action: Action::RemoveLink,
                 })

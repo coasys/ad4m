@@ -2087,7 +2087,8 @@ export class Ad4mModel {
    * Deletes the model instance from the perspective.
    *
    * One `delete` op: the executor runs the class's destructor, then removes
-   * the links of the properties and relations the class declares, then
+   * the links of the properties and relations the class declares (a flag by
+   * its own value; none when the destructor invokes a language), then
    * removes every incoming link (any link whose target is this instance,
    * e.g. a parent's `@HasMany` link to it), so no reference to the deleted
    * instance is left behind.

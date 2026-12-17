@@ -110,8 +110,10 @@ adapters):
   parent created earlier in the same call is read from `Pending`, so it needs no `model`.
 - Delete: for each record class (through an abstract class, else the class itself) run its
   destructor if non-empty, then remove the links of its declared predicates (unless the destructor
-  invokes a language: that lifecycle is the language's); with no destructor, the constructor's
-  flags go too. Then remove every
+  invokes a language: that lifecycle is the language's). A flag is removed by its own value, so
+  another class's flag on the same predicate stays; every other predicate goes whatever its
+  target, which also removes a second class's link on a shared predicate. With no destructor, the
+  constructor's flags go too. Then remove every
   link that targets the instance (`remove_incoming_links_of`). `links_removed` counts both.
   Removing the incoming links does not respect a second class on the same node: a node of
   several classes loses the links that point at it.
