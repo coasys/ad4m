@@ -321,9 +321,10 @@ async fn record_put(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     )
 }
 
-/// `identity.unwrapRecordKey`: the main agent's record key of one version, for the app on this
-/// machine that opens the record (the desktop's custody service).
-async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// `identity.unwrapRecordKey`: the main agent's wallet-encrypted record key of one version,
+/// for a local operator or the desktop custody service when the wallet owns the entry.
+async fn unwrap_record_key(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    crate::identity::custody::require_main_agent(&ctx.acts_as())?;
     let p: UnwrapRecordKeyParams = parse(params)?;
     answer(
         crate::identity::service()?
@@ -1174,6 +1175,7 @@ mod tests {
         register_ws_handlers(&mut map);
         crate::config::set_global_config(crate::Ad4mConfig {
             custody_channel: Some(true),
+            enable_multi_user: Some(true),
             ..Default::default()
         });
         let answer = map
@@ -1195,6 +1197,39 @@ mod tests {
         assert_eq!(
             keys.enc,
             crate::identity::device::enc_key_of(&signing).unwrap()
+        );
+    }
+
+    /// Tenants may link a device but cannot ask this host to keep a master key, even
+    /// when its owner's desktop custody channel is open alongside hosting.
+    #[tokio::test]
+    async fn a_managed_users_claim_never_enters_host_custody() {
+        use crate::agent::session::{Principal, Session};
+        let saved = crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap().clone();
+        crate::config::set_global_config(crate::Ad4mConfig {
+            custody_channel: Some(true),
+            enable_multi_user: Some(true),
+            ..Default::default()
+        });
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let session = Session::for_test(Principal::Agent(AgentContext::managed(
+            "did:key:tenant".to_string(),
+        )))
+        .with_caps(vec![crate::agent::capabilities::ALL_CAPABILITY.clone()]);
+        let refused = map
+            .dispatch(
+                "identity.claimOffer",
+                serde_json::json!({"offer": "invalid", "canKeepMaster": true, "enc": CUSTODY_ENC}),
+                Arc::new(RequestContext::for_session(session)),
+            )
+            .await
+            .unwrap_err();
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = saved;
+        assert_eq!(refused.code, 403);
+        assert_eq!(
+            refused.message,
+            crate::identity::custody::MANAGED_USER_CUSTODY_ERROR
         );
     }
 

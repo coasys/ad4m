@@ -3946,8 +3946,8 @@ mod remote_stream_tests {
         let service = AIService::empty();
         let id = open(&service, Some("did:key:broke")).await;
         Ad4mDb::with_global_instance(|db| {
-            db.add_user("broke@example.com", "did:key:broke", "password")?;
-            db.set_user_credits("broke@example.com", 0.0)?;
+            db.add_user("did:key:broke", Some("broke@example.com"), Some("password"))?;
+            db.set_agent_credits("did:key:broke", 0.0)?;
             db.set_free_hosting_enabled(false)
         })
         .unwrap();

@@ -968,8 +968,10 @@ mod resolution_tests {
         let mut sessions = open();
         let multi_user = MultiUserMode::on();
         // Multi-user mode starts on a fresh database: the user signs up there too.
-        crate::db::Ad4mDb::with_global_instance(|db| db.add_user(email, &expected_did, "pw"))
-            .unwrap();
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.add_user(&expected_did, Some(email), Some("pw"))
+        })
+        .unwrap();
         sessions.extend(open());
         drop(multi_user);
 

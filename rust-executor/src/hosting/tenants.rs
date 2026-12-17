@@ -484,14 +484,16 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         if let Some((did, key)) = device {
             env.end_device(did, key).map_err(HostRefusal::internal)?;
         }
+        // The record keeps the DID that owns the kept account and data: the new key's once
+        // `make_device` moved them to it, else the key the tenant had.
         let back = TenantRow {
             device_key_name: None,
-            device_did: match &route {
+            device_did: row.device_did.clone().or(match &route {
                 JoinRoute::Rejoin {
                     previous_device_did,
                 } if !previous_device_did.is_empty() => Some(previous_device_did.clone()),
                 _ => None,
-            },
+            }),
             state: TenantState::Detached.as_str().into(),
             pending_expires_at: None,
             detached_at: Some(env.now()),
@@ -678,7 +680,13 @@ pub async fn join(
     }
 
     // The device key and, for a first join, the person; then the claim.
-    let key = match env.make_device(&row.id, !rejoin).await {
+    let previous_did = match JoinRoute::of(&row)? {
+        JoinRoute::Rejoin {
+            previous_device_did,
+        } => Some(previous_device_did),
+        _ => None,
+    };
+    let key = match env.make_device(&row.id, previous_did.as_deref()).await {
         Ok(key) => key,
         Err(e) => {
             abandon(env, &row).await?;
@@ -975,11 +983,11 @@ pub async fn remove_tenant(env: &dyn HostEnv, tenant_id: &str) -> Result<bool, H
 
 /// The gate for a guest who kept their work (AR-05 4.5.7): checks 1, 3, 5, then 6 (only
 /// `Anyone` admits: a claim carries no invite) and 7. Called by the guest claim inside the
-/// executor, not an RPC method. The record keeps the guest's `users` row (`username` is its
-/// id) and wallet key.
+/// executor, not an RPC method. The record keeps the guest's `users` account and wallet key;
+/// the guest's DID is its id.
 pub async fn admit_claimed_guest(
     env: &dyn HostEnv,
-    username: &str,
+    guest_did: &str,
     did_scid: &str,
 ) -> ClaimAdmission {
     if let Err(refusal) = identity_gate(env, did_scid).await {
@@ -990,7 +998,7 @@ pub async fn admit_claimed_guest(
         Ok(Some(_)) => return ClaimAdmission::Refused(HostRefusal::AlreadyATenant),
         Err(e) => return ClaimAdmission::Refused(e),
     }
-    let (key_name, device_did) = match env.guest_device(username) {
+    let (key_name, device_did) = match env.guest_device(guest_did) {
         Ok(device) => device,
         Err(e) => return ClaimAdmission::Refused(HostRefusal::internal(e)),
     };
@@ -1011,7 +1019,7 @@ pub async fn admit_claimed_guest(
         TenantState::Active
     };
     let row = TenantRow {
-        id: username.to_string(),
+        id: guest_did.to_string(),
         did_scid: did_scid.to_string(),
         device_key_name: Some(key_name),
         device_did: Some(device_did),

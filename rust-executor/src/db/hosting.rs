@@ -401,11 +401,11 @@ impl Ad4mDb {
         Ok(())
     }
 
-    /// Deletes the `users` row `username` (a tenant's legacy row, at its delete).
-    pub fn delete_user(&self, username: &str) -> Ad4mDbResult<bool> {
+    /// Deletes the `users` row of the agent `did` (a tenant's account, at its delete).
+    pub fn delete_user(&self, did: &str) -> Ad4mDbResult<bool> {
         Ok(self
             .conn
-            .execute("DELETE FROM users WHERE username = ?1", [username])?
+            .execute("DELETE FROM users WHERE did = ?1", [did])?
             == 1)
     }
 
