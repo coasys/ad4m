@@ -204,12 +204,12 @@ describe("thresholds.json", () => {
     assert.deepEqual(limits("sfu.t6.downloadBytesPerPeer.min"), { factor: 1.5, min_delta: 500 });
   });
 
-  test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 3 ms more at 8 and 16", () => {
+  test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 6 ms at 8, 3 ms at 16", () => {
     const rules = loadThresholds();
     const limits = (metric, participants) =>
       limitsFor({ job: "integration-tests-sfu-capacity", metric, params: { participants, video: "320x240" } }, rules);
     assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 3), { factor: 1.2, min_delta: 50 });
-    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 8), { factor: 1.2, min_delta: 3 });
+    assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 8), { factor: 1.2, min_delta: 6 });
     assert.deepEqual(limits("sfu_capacity.cpu_ms_per_kdatagram", 16), { factor: 1.2, min_delta: 3 });
     assert.deepEqual(limits("sfu_capacity.cpu_percent", 3), { factor: 1.2, min_delta: 3 });
   });
