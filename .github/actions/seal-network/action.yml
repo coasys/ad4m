@@ -1,0 +1,36 @@
+name: Seal the network
+description: >-
+  Gives the checkout of this job the network its build belongs to, before anything is built: a
+  production build compiles in the production seed (the production identity store and
+  `"network": "production"`), every other build the committed staging seed. Fails the job, naming the
+  repository variables, when a production build has no production identity store. See
+  scripts/network-seed.cjs.
+
+inputs:
+  channel:
+    description: production, or anything else for staging.
+    required: true
+  production_store_url:
+    description: The repository variable PRODUCTION_IDENTITY_STORE_URL.
+    required: false
+    default: ''
+  production_store_keys:
+    description: The repository variable PRODUCTION_IDENTITY_STORE_KEYS, comma-separated.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Write the seed of the network
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        PRODUCTION_IDENTITY_STORE_URL: ${{ inputs.production_store_url }}
+        PRODUCTION_IDENTITY_STORE_KEYS: ${{ inputs.production_store_keys }}
+      run: |
+        if [ "$CHANNEL" = production ]; then network=production; else network=staging; fi
+        if ! node scripts/network-seed.cjs "$network"; then
+          echo "::error::The $network seed could not be written. A production release needs the repository variables PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS (Settings > Secrets and variables > Actions > Variables)."
+          exit 1
+        fi
