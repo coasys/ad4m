@@ -15,7 +15,14 @@ export type LocalListing = {
  * The index this listing was published to (its normalized base URL). The record is the
  * intent to keep that index's listing renewed: it is never sent to another index.
  */
-indexUrl: string, listingId: string, draft: ListingText, 
+indexUrl: string, 
+/**
+ * The id the index assigned, taken from its answer; empty until the record's own index has
+ * answered with this listing (a publish moved to a new index stores it empty: that index
+ * may hold a listing whose answer was lost). A `withdrawn` record may move to another
+ * index only once this is set.
+ */
+listingId: string, draft: ListingText, 
 /**
  * `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
  * `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).

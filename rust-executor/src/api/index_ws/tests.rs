@@ -580,25 +580,177 @@ async fn a_publish_waits_until_the_old_index_has_withdrawn_the_listing() {
         assert_eq!(*fb.sessions_opened.lock().unwrap(), 0);
         assert_eq!(load_local().unwrap().unwrap().index_url, a.url());
     }
-    // Withdrawn there: the publish goes on to sign in at the new index (it fails here: no
-    // operator), not to the refusal.
+    // Withdrawn there, but the index never answered for this record (no listing id): a publish
+    // it took whose answer was lost may stand there, so the record does not move.
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        listing_id: String::new(),
+        ..stored_listing("withdrawn")
+    })
+    .unwrap();
+    let err = publish_text("n").await.unwrap_err();
+    assert!(err.message.contains(a.url()), "{}", err.message);
+    assert_eq!(load_local().unwrap().unwrap().index_url, a.url());
+    // Withdrawn there and confirmed: the publish goes on to sign in at the new index (it fails
+    // here: no operator), not to the refusal.
     store_local(&LocalListing {
         index_url: a.url().into(),
         ..stored_listing("withdrawn")
     })
     .unwrap();
-    let err = call(
-        "index.publish",
-        json!({ "name": "n", "description": "", "location": "l", "url": "https://h.example" }),
-        RequestContext::operator_for_test(),
-    )
-    .await
-    .unwrap_err();
+    let err = publish_text("n").await.unwrap_err();
     assert!(!err.message.contains(a.url()), "{}", err.message);
-    // The record names the new index before the publish is sent: had the new index taken the
-    // publish and its answer been lost, index.withdraw and index.status would reach it.
+    // The record names the new index, with the text about to be sent and no listing id, before
+    // the publish is sent: had the new index taken the publish and its answer been lost,
+    // index.withdraw and index.status would reach it.
     let local = load_local().unwrap().unwrap();
     assert_eq!(local.index_url, b.url());
     assert_eq!(local.state, "withdrawn");
+    assert_eq!(local.listing_id, "");
+    assert_eq!(local.draft.name, "n");
+    configure("", false).await;
+}
+
+async fn publish_text(name: &str) -> Result<Value, WsRpcError> {
+    call(
+        "index.publish",
+        json!({ "name": name, "description": "", "location": "l", "url": "https://h.example" }),
+        RequestContext::operator_for_test(),
+    )
+    .await
+}
+
+/// A record withdrawn at `a` (confirmed), the operator at `b` with a session there.
+async fn moving_to(a: &IndexClient, b: &IndexClient) {
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        listing_id: "old".into(),
+        ..stored_listing("withdrawn")
+    })
+    .unwrap();
+    configure(b.url(), true).await;
+    *SESSION.lock().await = Some(session_at(b).await);
+}
+
+#[tokio::test]
+async fn a_publish_the_new_index_took_but_did_not_answer_is_found_and_withdrawn() {
+    init_db();
+    let (a, _fa) = start().await;
+    let (b, fb) = start().await;
+    let (c, fc) = start().await;
+    moving_to(&a, &b).await;
+    *fb.lose_publish_answer.lock().unwrap() = true;
+    publish_text("new").await.unwrap_err();
+    assert!(fb.listing.lock().unwrap().is_some());
+    let kept = load_local().unwrap().unwrap();
+    assert_eq!(
+        (kept.index_url.as_str(), kept.listing_id.as_str()),
+        (b.url(), "")
+    );
+
+    // A publish at C is refused: the listing at B has no record that could withdraw it.
+    configure(c.url(), true).await;
+    let err = publish_text("third").await.unwrap_err();
+    assert!(err.message.contains(b.url()), "{}", err.message);
+    assert_eq!(load_local().unwrap().unwrap().index_url, b.url());
+    assert!(fc.listing.lock().unwrap().is_none());
+
+    // The status at B adopts B's listing: its id and its text, not the old index's.
+    configure(b.url(), true).await;
+    *SESSION.lock().await = Some(session_at(&b).await);
+    call(
+        "index.status",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    let adopted = load_local().unwrap().unwrap();
+    assert_eq!(adopted.listing_id, "l1");
+    assert_eq!(adopted.draft.name, "new");
+    assert_eq!(adopted.state, "listed");
+    // A republish sends B's text.
+    fb.listing.lock().unwrap().as_mut().unwrap()["name"] = json!("changed at the index");
+    call(
+        "index.status",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    republish_listing().await.unwrap();
+    assert_eq!(
+        fb.listing.lock().unwrap().as_ref().unwrap()["name"],
+        "changed at the index"
+    );
+
+    // The operator moves on: the withdrawal goes to B, then the publish at C goes through.
+    configure(c.url(), true).await;
+    *SESSION.lock().await = Some(session_at(&b).await);
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fb.listing.lock().unwrap().as_ref().unwrap()["state"],
+        "withdrawn"
+    );
+    *SESSION.lock().await = Some(session_at(&c).await);
+    publish_text("third").await.unwrap();
+    assert_eq!(load_local().unwrap().unwrap().index_url, c.url());
+    assert!(fc.listing.lock().unwrap().is_some());
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn a_publish_the_new_index_never_received_is_recovered_by_a_withdrawal() {
+    init_db();
+    let (a, _fa) = start().await;
+    let (b, fb) = start().await;
+    let (c, fc) = start().await;
+    // B was named in the record, and the request never reached it.
+    moving_to(&a, &b).await;
+    store_local(&LocalListing {
+        index_url: b.url().into(),
+        listing_id: String::new(),
+        ..stored_listing("withdrawn")
+    })
+    .unwrap();
+    configure(c.url(), true).await;
+    publish_text("third").await.unwrap_err();
+    assert_eq!(load_local().unwrap().unwrap().index_url, b.url());
+
+    // The status at B finds no listing: nothing is confirmed.
+    configure(b.url(), true).await;
+    *SESSION.lock().await = Some(session_at(&b).await);
+    call(
+        "index.status",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_local().unwrap().unwrap().listing_id, "");
+
+    // The withdrawal goes to B, which holds nothing: the record no longer blocks the move.
+    configure(c.url(), true).await;
+    *SESSION.lock().await = Some(session_at(&b).await);
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert!(fb.listing.lock().unwrap().is_none());
+    *SESSION.lock().await = Some(session_at(&c).await);
+    publish_text("third").await.unwrap();
+    assert_eq!(load_local().unwrap().unwrap().index_url, c.url());
+    assert!(fc.listing.lock().unwrap().is_some());
+    *SESSION.lock().await = None;
     configure("", false).await;
 }

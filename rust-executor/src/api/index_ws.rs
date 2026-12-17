@@ -135,9 +135,20 @@ fn emit_listing(listing: &OwnListing) {
     ));
 }
 
-/// Keeps the listing the index answered: the stored record follows its state and reason, and
-/// the operator hears of a change (`force`: whatever the stored record says, as after a
-/// publish or a withdraw). Returns whether the listing changed.
+/// The operator's text as the index shows it.
+fn listing_text(listing: &OwnListing) -> ListingText {
+    ListingText {
+        name: listing.name.clone(),
+        description: listing.description.clone(),
+        location: listing.location.clone(),
+        url: listing.url.clone(),
+    }
+}
+
+/// Keeps the listing the index answered: the stored record follows its state, reason, listing id
+/// and text (what the index shows is what was last sent), and the operator hears of a change
+/// (`force`: whatever the stored record says, as after a publish or a withdraw). Returns whether
+/// the listing changed.
 fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, WsRpcError> {
     let known = load_local()?;
     // The record belongs to the index it was published to: another index's answer is not its.
@@ -153,14 +164,21 @@ fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, W
         return Ok(false);
     }
     let changed = force
-        || known
-            .as_ref()
-            .is_none_or(|k| k.state != listing.state || k.reason != listing.reason);
+        || known.as_ref().is_none_or(|k| {
+            k.state != listing.state
+                || k.reason != listing.reason
+                || k.listing_id != listing.listing_id
+                || k.draft != listing_text(listing)
+        });
     if !changed {
         return Ok(false);
     }
     let local = match known {
+        // The index's word on the listing, including the id it assigned: an answer from the
+        // record's own index confirms the record (a listing id is never empty once it has spoken).
         Some(known) => LocalListing {
+            listing_id: listing.listing_id.clone(),
+            draft: listing_text(listing),
             state: listing.state.clone(),
             reason: listing.reason.clone(),
             ..known
@@ -170,12 +188,7 @@ fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, W
         None => LocalListing {
             index_url: index_url.to_string(),
             listing_id: listing.listing_id.clone(),
-            draft: ListingText {
-                name: listing.name.clone(),
-                description: listing.description.clone(),
-                location: listing.location.clone(),
-                url: listing.url.clone(),
-            },
+            draft: listing_text(listing),
             state: listing.state.clone(),
             reason: listing.reason.clone(),
             published_at: now(),
@@ -408,26 +421,34 @@ async fn publish_listing(text: ListingText) -> Result<OwnListing, WsRpcError> {
 /// [`publish_listing`] for a caller that holds [`LISTING_LOCK`].
 async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     let client = configured_client()?;
-    // The old index may still hold a listing: the record is the only way to withdraw it.
-    if let Some(old) =
-        load_local()?.filter(|k| k.index_url != client.url() && k.state != "withdrawn")
-    {
+    let (ai_models, rates) = models_and_rates()?;
+    let sent_hash = rates_hash(&ai_models, &rates);
+    // The old index may still hold a listing: the record is the only way to withdraw it. The
+    // record may move only when it is `withdrawn` and its index has confirmed that (a listing id:
+    // the index assigns them, so an empty one means it never answered for this record, and a
+    // publish it took whose answer was lost may stand there).
+    if let Some(old) = load_local()?.filter(|k| {
+        k.index_url != client.url() && (k.state != "withdrawn" || k.listing_id.is_empty())
+    }) {
         return Err(WsRpcError::bad_request(format!(
             "the listing is still at {}; call index.withdraw first (it withdraws there)",
             old.index_url
         )));
     }
-    // Withdrawn at the old index: the record moves to this one before the publish is sent, so a
-    // publish this index takes but whose answer is lost is still withdrawn here and read by
-    // `index.status` here. `withdrawn` is not renewed until the index says otherwise.
+    // Withdrawn at the old index: the record moves to this one before the publish is sent, with
+    // the text about to be sent and no listing id, so a publish this index takes but whose
+    // answer is lost is withdrawn here, read by `index.status` here, and blocks a move to a
+    // third index until this one has answered. `withdrawn` is not renewed until the index says
+    // otherwise.
     if let Some(old) = load_local()?.filter(|k| k.index_url != client.url()) {
         store_local(&LocalListing {
             index_url: client.url().to_string(),
+            listing_id: String::new(),
+            draft: text.clone(),
+            rates_hash: sent_hash.clone(),
             ..old
         })?;
     }
-    let (ai_models, rates) = models_and_rates()?;
-    let sent_hash = rates_hash(&ai_models, &rates);
     let draft = ListingDraft {
         text,
         ai_models,
@@ -519,8 +540,17 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
             ..known
         })?;
     }
-    if let Err(e) = refresh_listing(&client, true).await {
-        log::warn!("index.withdraw: the listing could not be read back: {e}");
+    match refresh_listing(&client, true).await {
+        // The index holds no listing for this executor and never answered for this record (a
+        // publish whose answer was lost, never taken): nothing stands there, so no record is
+        // kept that would block a move to another index.
+        Ok(None) if load_local()?.is_some_and(|k| k.listing_id.is_empty()) => {
+            crate::db_backend::db_backend()
+                .delete_setting(LISTING_KEY)
+                .map_err(|e| WsRpcError::internal(e.to_string()))?;
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("index.withdraw: the listing could not be read back: {e}"),
     }
     Ok(Value::Bool(true))
 }

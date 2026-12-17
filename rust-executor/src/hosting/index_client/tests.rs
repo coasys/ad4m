@@ -64,6 +64,8 @@ pub(crate) struct Fake {
     expire_next: Mutex<bool>,
     /// Refuse sign-in as `not-allowed`.
     refuse_sign_in: Mutex<bool>,
+    /// Keep the next published listing, then answer 500: the index took it, the answer is lost.
+    pub(crate) lose_publish_answer: Mutex<bool>,
 }
 
 pub(crate) type Shared = Arc<Fake>;
@@ -172,6 +174,9 @@ async fn put_listing(
     authorise(&f, &h)?;
     let view = own(&draft);
     *f.listing.lock().unwrap() = Some(view.clone());
+    if std::mem::take(&mut *f.lose_publish_answer.lock().unwrap()) {
+        return Err(error(500, "answer-lost"));
+    }
     Ok(Json(view))
 }
 
@@ -181,9 +186,14 @@ async fn delete_listing(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorise(&f, &h)?;
     let mut listing = f.listing.lock().unwrap();
-    if let Some(l) = listing.as_mut() {
-        l["state"] = json!("withdrawn");
-    }
+    // As the index does: a withdrawal with no listing is a 404.
+    let Some(l) = listing.as_mut() else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "NOT_FOUND", "message": "Listing not found" } })),
+        ));
+    };
+    l["state"] = json!("withdrawn");
     Ok(Json(json!({ "state": "withdrawn" })))
 }
 
@@ -261,6 +271,19 @@ async fn signs_in_publishes_reads_and_withdraws() {
         "withdrawn"
     );
     assert_eq!(*fake.sessions_opened.lock().unwrap(), 1);
+}
+
+/// The index answers `404` to a withdrawal when it holds no listing: none stands there, which is
+/// what the withdrawal asks for.
+#[tokio::test]
+async fn a_withdrawal_with_no_listing_at_the_index_succeeds() {
+    let (client, _fake) = start().await;
+    let session = client
+        .sign_in(&signer(), SCID, 1_760_500_000)
+        .await
+        .unwrap();
+    client.withdraw(&session).await.unwrap();
+    assert!(client.me(&session).await.unwrap().listing.is_none());
 }
 
 #[tokio::test]

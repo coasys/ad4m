@@ -72,6 +72,10 @@ pub struct LocalListing {
     /// The index this listing was published to (its normalized base URL). The record is the
     /// intent to keep that index's listing renewed: it is never sent to another index.
     pub index_url: String,
+    /// The id the index assigned, taken from its answer; empty until the record's own index has
+    /// answered with this listing (a publish moved to a new index stores it empty: that index
+    /// may hold a listing whose answer was lost). A `withdrawn` record may move to another
+    /// index only once this is set.
     pub listing_id: String,
     pub draft: ListingText,
     /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
@@ -446,14 +450,19 @@ impl IndexClient {
 
     /// `DELETE /listing`: withdraws the listing; it is hidden at once.
     pub async fn withdraw(&self, session: &IndexSession) -> Result<(), IndexError> {
-        let _: Value = self
+        let sent: Result<Value, _> = self
             .send(
                 self.http
                     .delete(format!("{}/listing", self.base))
                     .bearer_auth(&session.token),
             )
-            .await?;
-        Ok(())
+            .await;
+        match sent {
+            // The index holds no listing for this executor (`404`): none stands there, which is
+            // what a withdrawal asks for.
+            Ok(_) | Err(IndexError::Refused { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
