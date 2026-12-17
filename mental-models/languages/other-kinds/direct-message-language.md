@@ -14,6 +14,7 @@ The **direct message language** is a language template for one agent's inbox. Ap
 4. `perspectiveSyncSync` copies new inbox messages onto the recipient's private chain and opens them with `agentOpenSealed`; `perspectiveSyncRender` opens all of them. Both refuse any acting agent but the recipient.
 5. A signalled message reaches the language as the recipient, which opens it and passes the message to the runtime with `emitTelepresenceSignal`.
 6. No entry or link of the network is ever updated or deleted.
+7. The executor templates an inbox itself from the seed's template and the recipient's DID, for its own agents and for the agents they write to: the address is the same on every executor. An agent's own inbox is also named in its profile (`directMessageLanguage`).
 
 </details>
 
@@ -22,6 +23,7 @@ The **direct message language** is a language template for one agent's inbox. Ap
 - [bootstrap-languages/direct-message-language/index.ts](../../../bootstrap-languages/direct-message-language/index.ts): the capabilities.
 - [bootstrap-languages/direct-message-language/src/messages.ts](../../../bootstrap-languages/direct-message-language/src/messages.ts), [src/seal.ts](../../../bootstrap-languages/direct-message-language/src/seal.ts): message links and sealing.
 - [bootstrap-languages/direct-message-language/hc-dna/](../../../bootstrap-languages/direct-message-language/hc-dna): the DNA, its validation and its sweettest.
+- [rust-executor/src/direct_messages/](../../../rust-executor/src/direct_messages): the runtime calls on it (`runtime.sendFriendMessage`, `runtime.inbox`, status).
 - [docs-src/ad4m-social-conventions.md](../../../docs-src/ad4m-social-conventions.md): the inbox pattern it follows.
 
 </details>

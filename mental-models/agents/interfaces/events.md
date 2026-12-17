@@ -37,6 +37,7 @@ socket: /api/v1/ws (the only event socket)
 | `ai-endpoint-status` | the main agent |
 | `ai-local-progress`, `config-changed` | the operator |
 | `identity-fork` | the local agents bound to the identity, bots included ([Person identity](../identity/person-identity/README.md)) |
+| `direct-message` ([Direct message language](../../languages/other-kinds/direct-message-language.md)) | the recipient DID, with `runtime.messages` READ |
 | `link-ticket`, `inbox-message` ([Person identity](../identity/person-identity/README.md)) | the operator on this machine, and the custody service |
 | `model-status`, other exceptions | everyone |
 
