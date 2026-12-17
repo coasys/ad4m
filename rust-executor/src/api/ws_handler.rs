@@ -603,14 +603,15 @@ impl HandlerMap {
                 crate::identity::custody::admit_call(msg_type, &ctx.session)
             }
             Some(guard) => {
-                // A `Held` tenant's session is limited to reads, exports, its usage and
-                // leaving (AR-05 R64). The one place a session is admitted.
-                if let Some(did) = ctx.session.managed_did() {
-                    crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
-                }
                 guard.admit(msg_type, params, ctx).await?;
                 if entry.local_only && !ctx.session.is_operator_on_this_machine() {
                     return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
+                }
+                // A `Held` tenant's session is limited to reads, exports, its usage and
+                // leaving (AR-05 R64). The one place a session is admitted. It reads the
+                // tenant table, so it comes after every refusal that needs no database.
+                if let Some(did) = ctx.session.managed_did() {
+                    crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
                 }
                 Ok(())
             }

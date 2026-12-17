@@ -62,7 +62,7 @@ fn not_admitted(answer: &Result<(), WsRpcError>) -> bool {
 /// Calls of each kind a tenant makes: writes, AI calls, joining a space.
 fn refused_calls() -> Vec<(&'static str, Value)> {
     vec![
-        ("perspective.createBatch", json!({ "uuid": "p" })),
+        ("perspective.create", json!({ "name": "p" })),
         ("ai.embed", json!({ "modelId": "m", "text": "t" })),
         ("neighbourhood.join", json!({ "url": "neighbourhood://Qm" })),
     ]

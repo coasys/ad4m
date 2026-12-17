@@ -679,6 +679,8 @@ mod tests {
     /// before any handler runs; a user's session on its own agent passes the guard.
     #[tokio::test]
     async fn an_app_with_the_default_capabilities_does_not_speak_for_this_device() {
+        // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+        crate::perspectives::interpretation_test_support::ensure_db_init();
         let mut map = HandlerMap::new();
         register_ws_handlers(&mut map);
         let defaults = crate::agent::capabilities::get_user_default_capabilities();
