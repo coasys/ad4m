@@ -7,14 +7,23 @@ echo "============================="
 # Function to kill any AD4M processes belonging to THIS test run (by port, not by name).
 # Do NOT use pkill/killall by name — that would kill executors from other concurrent CI jobs
 # running on the same machine. Each test suite uses a unique port range.
+# Only a listener: `lsof -ti:<port>` also matches a client whose local port is that number.
 cleanup_processes() {
     echo "🧹 Killing any existing AD4M processes on our ports..."
     # publishTestLangs.ts now uses random ports (getFreePorts) and cleans
     # up its own executor in a finally block — no fixed setup ports to kill.
     # multi-user-simple.test.ts: 15900-15902
-    lsof -ti:15900 | xargs -r kill -9 2>/dev/null || true
-    lsof -ti:15901 | xargs -r kill -9 2>/dev/null || true
-    lsof -ti:15902 | xargs -r kill -9 2>/dev/null || true
+    local port pid comm
+    for port in 15900 15901 15902; do
+        # lsof exits 1 when nothing listens; that must not fail the job.
+        while IFS= read -r pid; do
+            [ -n "$pid" ] || continue
+            comm=$(ps -o comm= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
+            if kill -9 "$pid" 2>/dev/null; then
+                echo "cleanup: port ${port} -> kill pid ${pid} (${comm})"
+            fi
+        done < <(lsof -ti "tcp:${port}" -sTCP:LISTEN 2>/dev/null || true)
+    done
     sleep 1
 }
 
