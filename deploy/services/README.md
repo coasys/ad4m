@@ -64,8 +64,10 @@ A deploy never takes a snapshot of the data: the stores have no migrations, and 
 to the previous image on the same volume. Back the volumes up yourself (step 8).
 
 By hand: Actions → Services → Run workflow. Choose the branch `staging` or `main`, the service and
-the full sha of a commit whose image is in `ghcr.io`. The run deploys that image to the environment
-of the branch. An older commit is a rollback by workflow. Another branch is refused. One deploy per service and environment runs at a time; a running one is never cancelled.
+an image digest (`sha256:…`). The step summary of every deploy shows its digest; for any pushed
+commit, `docker buildx imagetools inspect ghcr.io/coasys/<service>:<commit sha>` shows it too. The run
+deploys that digest to the environment of the branch, and the production reviewer sees it in the
+run's inputs before approving. An older digest is a rollback by workflow. Another branch is refused. One deploy per service and environment runs at a time; a running one is never cancelled.
 GitHub keeps one waiting run per group, so a newer request replaces an older one still waiting.
 
 ## First-time setup of a host
@@ -304,7 +306,7 @@ open-source code. A host that must pull private images needs its own `docker log
 ### 8. The first deploy, and a backup
 
 Push to the branch `staging`, or Actions → Services → Run workflow on the branch `staging` with
-`identity-store` and the full sha of a commit whose image is pushed. Then on the host:
+`identity-store` and the digest of a pushed image. Then on the host:
 
 ```bash
 sudo -u coasys-deploy ~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh status identity-store staging
@@ -338,7 +340,7 @@ sudo -u coasys-deploy ~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh roll
 
 Expect `deploy: pulling …`, `deploy: starting … as coasys-identity-store-production on 127.0.0.1:18081`,
 `deploy: rolled_back: ghcr.io/coasys/identity-store@sha256:…`. A second `rollback` goes forward
-again (the image it left is now the previous one). Or run Services (Run workflow) on the branch of the environment with the sha of an older commit.
+again (the image it left is now the previous one). Or run Services (Run workflow) on the branch of the environment with the digest of an older image.
 
 When a deploy says `failed_down`, nothing runs: `status` shows `"last_result": "failed_down"` and
 `last_failed_image`. The script removes the failed container first, so read its last 20 log lines in
