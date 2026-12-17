@@ -27,7 +27,7 @@ depend on `ad4m-custody` (which keeps master keys on a computer) or on the execu
 | `src/identity.rs`, `src/holder.rs`, `src/claim.rs`, `src/session.rs`, `src/ports.rs`, `src/steps.rs` | The flows over the store, the holder's answers, the claim, the session signature, the ports, the step machines |
 | `src/bin/uniffi-bindgen.rs` | The bindings generator (feature `bindgen`), built with this crate's uniffi version |
 | `tests/store.rs`, `tests/real_store.rs` | The flows against an in-process identity store, and against the store binary |
-| `tests/origin_vectors.json` | The origins a session is signed for; read by `src/tests.rs`, by the phone app's JVM test and by `ad4m-browser-custody/tests/store.rs` |
+| `tests/origin_vectors.json` | The origins a session is signed for; read by `src/tests.rs` and by the phone app's JVM test |
 
 `clippy.toml` bans `std::fs::File::lock` and its siblings: the pinned std has no Android
 implementation for them. Lock with `crate::file::flock_exclusive`.

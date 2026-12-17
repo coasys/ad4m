@@ -32,6 +32,5 @@ flow ──► ViaExecutor ─────┼─► WithEncKey ──► executo
 - [ad4m-identity-client/src/lib.rs](../../../../../ad4m-identity-client/src/lib.rs): `Clock`, `Random`.
 - [ad4m-identity-client/AGENTS.md](../../../../../ad4m-identity-client/AGENTS.md): the file map and the rules of the crate.
 - [ad4m-custody/AGENTS.md](../../../../../ad4m-custody/AGENTS.md), [ad4m-phone-custody/AGENTS.md](../../../../../ad4m-phone-custody/AGENTS.md), [ad4m-identity-steps/AGENTS.md](../../../../../ad4m-identity-steps/AGENTS.md): the apps' custody crates that run the flows (the desktop service, the phone's library, the steps both share).
-- [ad4m-browser-custody/AGENTS.md](../../../../../ad4m-browser-custody/AGENTS.md): a browser page as a linked device: the join and the key-login signature, in wasm.
 
 </details>

@@ -116,7 +116,3 @@ tests/js/helpers/sfu/multi-machine.config.json
 
 # A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
 /we/
-
-# The browser custody package: its hand-written glue is source; `pkg/` is the build's output
-!ad4m-browser-custody/js/*.js
-/ad4m-browser-custody/pkg/

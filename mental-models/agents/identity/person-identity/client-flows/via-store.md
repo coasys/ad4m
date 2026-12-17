@@ -1,6 +1,6 @@
 # ViaStore
 
-**ViaStore** answers the `identity.*` calls of the [client flows](README.md) from the routes of the identity store. A device without an executor, such as a phone or a browser page, runs the flows with it and signs with its own device key. A browser page keeps no master key, so it runs only the join, the status and the device list.
+**ViaStore** answers the `identity.*` calls of the [client flows](README.md) from the routes of the identity store. A device without an executor, such as a phone, runs the flows with it and signs with its own device key.
 
 **Why:** A phone has no executor that signs, opens messages and checks logs for it. `ViaStore` does that work in the app, and the app keeps the secret keys behind the ports that it passes.
 

@@ -1,6 +1,6 @@
 # Joining an identity
 
-**Joining** makes a device's key a device key of a person's identity, after a holder of that identity confirms the device's claim of its offer. The device is an agent of an executor, or an app without one, such as a phone or a browser page (a browser claims an offer link and says it cannot keep the master key). The offer arrives as an offer link, or, for an executor's main agent or an app without an executor, as a ticket in the pre-join inbox of its **device string**.
+**Joining** makes a device's key a device key of a person's identity, after a holder of that identity confirms the device's claim of its offer. The device is an agent of an executor, or an app without one, such as a phone. The offer arrives as an offer link, or, for an executor's main agent or an app without an executor, as a ticket in the pre-join inbox of its **device string**.
 
 **Why:** On an executor with an operator record, the operator names the identity before the first link. A desktop executor can lack that record at its first link, and a phone has none, so the person accepts the claim before the device binds.
 
