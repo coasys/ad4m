@@ -307,7 +307,9 @@ jobs:
               echo "::error::$GITHUB_SHA is not in the last 200 commits of $BRANCH; deploy by hand if it must run"
               exit 1
             fi
-            newer=$(git rev-list --count "$GITHUB_SHA..origin/$BRANCH" -- identity-store ad4m-hash-chain \
+            # --full-history: count every such commit, also one on a merged side whose change a merge
+            # later undid (default simplification hides it).
+            newer=$(git rev-list --full-history --count "$GITHUB_SHA..origin/$BRANCH" -- identity-store ad4m-hash-chain \
               ad4m-identity-core ad4m-ldk/rust link-server Cargo.toml Cargo.lock \
               .github/workflows/services.yml .github/actions/deploy-service)
             if [ "$newer" != 0 ]; then
