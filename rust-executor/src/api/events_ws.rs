@@ -2499,6 +2499,18 @@ mod event_spec_tests {
                 Topic::InboxMessage,
                 serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
             ),
+            (
+                Topic::BootProgress,
+                serde_json::to_value(super::BootProgressEvent {
+                    phase: "languages".into(),
+                    language: Some("l".into()),
+                    status: Some("loaded".into()),
+                    index: Some(1),
+                    total: Some(2),
+                    pending: Some(vec!["p".into()]),
+                    error: None,
+                }),
+            ),
         ];
         let unscoped: BTreeSet<&str> = event_specs()
             .iter()
