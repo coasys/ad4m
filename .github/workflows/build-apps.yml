@@ -77,7 +77,7 @@ jobs:
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.publish && inputs.channel || 'development' }}
+          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -147,7 +147,7 @@ jobs:
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.publish && inputs.channel || 'development' }}
+          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -261,7 +261,7 @@ jobs:
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.publish && inputs.channel || 'development' }}
+          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
       - uses: ./.github/actions/setup-build-we
@@ -305,7 +305,7 @@ jobs:
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.publish && inputs.channel || 'development' }}
+          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -373,7 +373,7 @@ jobs:
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.publish && inputs.channel || 'development' }}
+          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
@@ -436,7 +436,7 @@ jobs:
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
         with:
-          channel: ${{ inputs.publish && inputs.channel || 'development' }}
+          channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
