@@ -230,8 +230,8 @@ export class RuntimeClient {
         return this.#apiClient.call('user.list', {})
     }
 
-    async userWalletAddress(email: string): Promise<string | null> {
-        return this.#apiClient.call('user.wallet', { email })
+    async userWalletAddress(did: string): Promise<string | null> {
+        return this.#apiClient.call('user.wallet', { did })
     }
 
     async emailTestModeEnable(): Promise<boolean> {
@@ -307,12 +307,30 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.unytSendHot', { recipient, amount })
     }
 
-    async setUserCredits(email: string, amount: number): Promise<boolean> {
-        return this.#apiClient.call('user.credits', { email, amount })
+    /** Sets up a private test network as its progenitor: the credit-limit rules, the global
+     *  definition and the HF unit. Only the executor whose Unyt key is the DNA's
+     *  `progenitor_pubkey` can do it. Answers `{ globalDefinition, units }`. */
+    async unytInitializeNetwork(): Promise<JsonValue> {
+        return this.#apiClient.call('runtime.unytInitializeNetwork', {})
     }
 
-    async setUserFreeAccess(email: string, enabled: boolean): Promise<boolean> {
-        return this.#apiClient.call('user.freeAccess', { email, enabled })
+    /** The proposals other agents made to this wallet that still wait for a commitment. */
+    async unytIncomingProposals(): Promise<JsonValue[]> {
+        return this.#apiClient.call('runtime.unytIncomingProposals', {})
+    }
+
+    /** Commits this wallet to an incoming proposal (it pays once the proposer accepts).
+     *  Moves funds: needs the admin credential. Returns the commitment hash. */
+    async unytCommit(proposal: string): Promise<string> {
+        return this.#apiClient.call('runtime.unytCommit', { proposal })
+    }
+
+    async setUserCredits(did: string, amount: number): Promise<boolean> {
+        return this.#apiClient.call('user.credits', { did, amount })
+    }
+
+    async setUserFreeAccess(did: string, enabled: boolean): Promise<boolean> {
+        return this.#apiClient.call('user.freeAccess', { did, enabled })
     }
 
     async setHostRates(rates: HostRate[]): Promise<boolean> {

@@ -561,7 +561,7 @@ mod auth_status_tests {
     fn user() -> Session {
         crate::test_utils::ensure_test_db();
         crate::db::Ad4mDb::with_global_instance(|db| {
-            db.add_user_prehashed("agent@example.org", "did:key:agent", "")
+            db.add_user_prehashed("did:key:agent", Some("agent@example.org"), None)
         })
         .expect("the agent's account");
         Session::for_test(Principal::Agent(AgentContext::managed(

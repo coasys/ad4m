@@ -217,7 +217,8 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 recorded in the perf history),
 `coasys-spaces`, `feed-scale`, `agent-scale`
 (see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
-wind tunnel" there; it builds its own binaries), and the two timing jobs
+wind tunnel" there; it builds its own binaries), `unyt-billing` (see "Unyt billing
+end to end" below), and the two timing jobs
 (see "PR pipeline" above): `rust-tests-timing` and
 `integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
 Both build their own binaries. A red run of either opens or comments the GitHub issue
@@ -335,7 +336,23 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all nine nightly jobs.
+This runs all the nightly jobs.
+
+### Unyt billing end to end
+
+`unyt-billing` (`tests/js/tests/unyt-billing.test.ts`, `pnpm run test-unyt-billing`) runs the
+hosting-and-HoloFuel path on a private network, with no model and no GPU: a
+`kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
+`ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
+(`ad4m unyt testnet-provision` signs each provision). The host is the progenitor:
+`runtime.unytInitializeNetwork` writes the global definition and the HF unit. It then checks
+the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
+a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
+`runtime.unytCommit` on the payer, the host's settlement within its 30 s poll, one credit
+only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and starts
+`ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. The executor logs are in
+`tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
+`mental-models/agents/executor/services/billing-and-hosting.md`.
 
 ### Nightly suites before a merge
 
@@ -355,6 +372,7 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
 | The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
 | MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` (in no workflow now) | the job's commands (needs Docker) |
+| Hosting and Unyt billing: `rust-executor/src/{unyt_service,unyt_join,unyt_testnet}.rs`, the Unyt methods of `rust-executor/src/api/runtime_ws.rs`, `rust-executor/src/api/hosting_ws.rs`, `check_credits` in `api/perspectives_ws.rs`, `tests/js/tests/unyt-billing.test.ts` | `unyt-billing` | in `tests/js`: `pnpm run test-unyt-billing` (needs `kitsune2-bootstrap-srv`; to test another build, set both `AD4M_PATH` to its `ad4m` binary and `EXECUTOR_PATH` to its `ad4m-executor` binary) |
 | A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
 
 Two cases the table does not catch by path:
