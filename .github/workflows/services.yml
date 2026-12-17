@@ -283,7 +283,6 @@ jobs:
           ENVIRONMENT: ${{ needs.plan.outputs.environment }}
           INPUT_DIGEST: ${{ inputs.digest }}
           BRANCH: ${{ github.ref_name }}
-          GH_TOKEN: ${{ github.token }}
           IDENTITY_STORE_DIGEST: ${{ needs.identity-store.outputs.digest }}
           LINK_SERVER_DIGEST: ${{ needs.link-server.outputs.digest }}
           STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store.ad4m.dev' }}
@@ -298,11 +297,19 @@ jobs:
             source="by hand"
           else
             source="commit \`$GITHUB_SHA\`"
-            # GitHub does not start runs in push order. When a newer commit on the branch changes a
-            # service source (the paths of on.push), its own run deploys both services, so this
-            # older run must not replace them. Keep the pattern in step with on.push.paths.
-            newer=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$BRANCH" --jq \
-              '[.files[]?.filename | select(test("^(identity-store|ad4m-hash-chain|ad4m-identity-core|ad4m-ldk/rust|link-server)/|^Cargo\\.(toml|lock)$|^\\.github/(workflows/services\\.yml$|actions/deploy-service/)"))] | length')
+            # GitHub does not start runs in push order. When any commit on the branch after this one
+            # changes a service source (the paths of on.push), that commit's own run deploys both
+            # services, so this older run must not replace them. The check reads the branch's recent
+            # history and fails closed when this commit is not in it. Keep the paths in step with
+            # on.push.paths.
+            git fetch --quiet --no-tags --filter=blob:none --depth=200 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"; then
+              echo "::error::$GITHUB_SHA is not in the last 200 commits of $BRANCH; deploy by hand if it must run"
+              exit 1
+            fi
+            newer=$(git rev-list --count "$GITHUB_SHA..origin/$BRANCH" -- identity-store ad4m-hash-chain \
+              ad4m-identity-core ad4m-ldk/rust link-server Cargo.toml Cargo.lock \
+              .github/workflows/services.yml .github/actions/deploy-service)
             if [ "$newer" != 0 ]; then
               echo "::notice::$BRANCH moved past $GITHUB_SHA with a service change; that run deploys $SERVICE"
               echo "skip=true" >> "$GITHUB_OUTPUT"

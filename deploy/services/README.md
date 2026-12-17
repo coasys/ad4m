@@ -51,9 +51,10 @@ push to the branch staging (or main) that touches a service's sources
 
 Each run deploys both services from its commit, so a host comes back to the branch head at the
 next run even after a failed deploy. One run per branch runs at a time, and a newer push replaces
-a run that still waits. GitHub does not start runs in push order, so each push deploy first asks
-GitHub whether the branch has moved past its commit with a change to a service source. If it has,
-the deploy does nothing: the newer commit's own run deploys both services. So an older image never
+a run that still waits. GitHub does not start runs in push order, so each push deploy first reads
+the last 200 commits of the branch. If any commit after its own changes a service source, the
+deploy does nothing: that commit's own run deploys both services. If its own commit is not among
+those 200, the deploy fails; deploy by hand if it must run. So an older image never
 replaces a newer one. A deploy by hand skips this check, so a rollback still works.
 
 `deploy.sh` pulls the image by digest, replaces the container (same name, the environment's
