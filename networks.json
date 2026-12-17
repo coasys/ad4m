@@ -1,0 +1,50 @@
+{
+  "$comment": "The public endpoints of each AD4M network. scripts/build-network-seeds.mjs writes seeds/<network>.json from this file and the language hashes of rust-executor/src/mainnet_seed.json. Only public URLs and public keys belong here. A value that starts with TODO is not decided yet; see todo.",
+  "todo": [
+    "development.unytTrustedSigners: Marvin's dev joining-service signer public key is not known yet.",
+    "development.identityStore.keys: the store-dev.coasys.app public key is not known yet; the staging key is kept until it is.",
+    "production.identityStore: store.coasys.app or store.coasys.id is undecided; store.coasys.id is what #2206 uses. Its keys come from the repository variable PRODUCTION_IDENTITY_STORE_KEYS when a production build is sealed.",
+    "staging: the -staging.coasys.app services of the design are not live yet, so staging keeps today's live services."
+  ],
+  "networks": {
+    "development": {
+      "identityStore": {
+        "url": "https://store-dev.coasys.app",
+        "keys": ["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]
+      },
+      "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+      "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+      "hostingIndex": "https://hosting-dev.coasys.app",
+      "linkServer": "https://link-dev.coasys.app",
+      "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
+      "unytTrustedSigners": ["TODO-development-unyt-signer"],
+      "webApp": "https://dev.coasys.app"
+    },
+    "staging": {
+      "identityStore": {
+        "url": "https://store.ad4m.dev",
+        "keys": ["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]
+      },
+      "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+      "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+      "hostingIndex": "https://hosting.ad4m.dev",
+      "linkServer": "https://link.ad4m.dev",
+      "bootstrapStoreGateway": "https://bootstrap-store-gateway.perspect3vism.workers.dev",
+      "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
+      "webApp": "https://staging.coasys.app"
+    },
+    "production": {
+      "identityStore": {
+        "url": "https://store.coasys.id",
+        "keys": []
+      },
+      "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+      "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+      "hostingIndex": "https://hosting.coasys.app",
+      "linkServer": "https://link.coasys.app",
+      "bootstrapStoreGateway": "https://bootstrap.coasys.app",
+      "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
+      "webApp": "https://beta.coasys.app"
+    }
+  }
+}

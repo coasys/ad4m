@@ -1,11 +1,13 @@
 name: Seal the network
 description: >-
-  Gives the checkout of this job the network its build belongs to, before anything is built: a
-  production build compiles in the production seed (the production identity store and
-  `"network": "production"`), every other build the committed seed sealed as staging
-  (`"network": "staging"`), never as the development seed a source build is. Fails the job, naming the
-  repository variables, when a production build has no production identity store. See
-  scripts/network-seed.cjs.
+  Gives the checkout of this job the default network of its build, before anything is built. Every
+  build compiles in all three network seeds (seeds/*.json); this writes seeds/default-network.txt
+  (compiled in as the marker `ad4m-default-network:<network>`): production for a production
+  release, staging for every other release, never the development default a source build has. A
+  production seal also writes the production identity store keys into seeds/production.json, and
+  the legacy mainnet_seed.json files are sealed as before for one release. Fails the job, naming the
+  repository variables, when a production build has no production identity store. `network-seed.cjs
+  check` then inspects the built binary's default marker. See scripts/network-seed.cjs.
 
 inputs:
   channel:
