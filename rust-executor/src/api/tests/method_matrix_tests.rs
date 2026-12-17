@@ -1412,6 +1412,8 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
 /// with an unrelated narrow capability cannot end the user's logins and apps.
 #[tokio::test]
 async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = context(Caller::UserAppWithout, None);
     let refused = map
@@ -1432,6 +1434,8 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 /// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = RequestContext::app_for_test(vec![
         crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
