@@ -10,7 +10,7 @@
 
 `ad4m login <url>` stores one token per executor URL for the app "AD4M cli", in `sessions.json` under the package version (`TokenStore` in [connect.rs](../../../rust-client/src/connect.rs)). A missing `sessions.json` is filled from `tokens.json` on the next write, and `tokens.json` stays as it was. `--email` and `--admin-credential` cannot be combined. `--admin-credential` checks the credential with `agent.status` and stores it; that dial waits at most 10 seconds. Otherwise `Ad4mConnect` runs the capability request or, on a multi-user executor, the email sign-in. An explicit email is not the anonymous operator session. At the email-code prompt, `resend` asks for a new code; a cooldown refusal leaves the current code in place and shows the executor's message.
 
-A plaintext executor that is not on loopback is refused before a credential is sent, unless `--allow-insecure-remote` is set. `ad4m log` reads `~/.ad4m/ad4m.log` and does not open a socket.
+A plaintext executor that is not on loopback is refused before a credential is sent, unless `--allow-insecure-remote` is set. `ad4m log` reads `ad4m.log` in the executor's data folder (`~/.ad4m`; `~/.ad4m-staging` or `~/.ad4m-dev` for a CLI of another network) and does not open a socket. The CLI's own folders (`~/.ad4m-cli`, `~/.ad4m-publish`, the token folder `ad4m-connect`) take the same `-staging` / `-dev` suffix.
 
 Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime`, `expression`) use the token in this order:
 

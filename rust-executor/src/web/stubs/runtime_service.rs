@@ -13,6 +13,12 @@ pub(crate) mod notification_access;
 
 use crate::agent::did;
 
+/// The web executor has no seed and no data folder to name: staging, the network of a
+/// seed without the field.
+pub fn built_for() -> ad4m_ldk::network::Network {
+    ad4m_ldk::network::Network::default()
+}
+
 pub struct RuntimeService;
 
 static RUNTIME: RuntimeService = RuntimeService;
