@@ -406,33 +406,14 @@ fn a_log_folder_that_cannot_be_made_fails_the_start_and_says_why() {
 }
 
 /// A start the executor refuses exits 78, whether the CLI refuses it (the custody channel with
-/// multi-user mode on the command line, the custody channel with stdin closed before its line, a
-/// config file with an unknown key, an empty `AD4M_*` variable) or `run` does (the custody channel with multi-user mode left on in the database
-/// by an earlier run).
+/// stdin closed before its line, a config file with an unknown key, an empty `AD4M_*`
+/// variable) or `run` does. The custody channel with multi-user mode left on in the database
+/// by an earlier run starts: custody serves the owner's main agent only, never a tenant.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_start_exits_78() {
     let _serial = SERIAL.lock().await;
     let folder = DataFolder::new();
     let credential = [("AD4M_ADMIN_CREDENTIAL", ADMIN)];
-
-    let port = free_port();
-    let args = run_args(
-        &folder,
-        port,
-        &["--custody-channel", "--enable-multi-user", "true"],
-    );
-    let mut flags = spawn(&folder, port, args, Stdio::null(), "flags.log", &credential);
-    assert_eq!(
-        code(flags.exit_within(EXIT)),
-        Some(78),
-        "{}",
-        flags.output()
-    );
-    assert!(
-        flags.output().contains("custody channel"),
-        "{}",
-        flags.output()
-    );
 
     let port = free_port();
     let args = run_args(&folder, port, &["--custody-channel"]);
@@ -536,17 +517,7 @@ async fn a_refused_start_exits_78() {
         "custody.log",
         &credential,
     );
-    assert_eq!(
-        code(custody.exit_within(READY)),
-        Some(78),
-        "{}",
-        custody.output()
-    );
-    assert!(
-        custody.output().contains("custody channel"),
-        "{}",
-        custody.output()
-    );
+    custody.ready();
 }
 
 /// The custody channel over a real WebSocket on a loopback listener: with `--custody-channel`
@@ -561,7 +532,11 @@ async fn the_custody_channel_answers_only_the_custody_credential_on_loopback_wit
     let credential = [("AD4M_ADMIN_CREDENTIAL", ADMIN)];
 
     let port = free_port();
-    let args = run_args(&folder, port, &["--custody-channel"]);
+    let args = run_args(
+        &folder,
+        port,
+        &["--custody-channel", "--enable-multi-user", "true"],
+    );
     let mut on = spawn_with_stdin(
         &folder,
         port,
@@ -576,6 +551,19 @@ async fn the_custody_channel_answers_only_the_custody_credential_on_loopback_wit
         .call("agent.generate", json!({ "passphrase": "run-contract" }))
         .await
         .unwrap();
+    // Both flags start together; the live hosting switch works while owner's custody is on.
+    for enabled in [false, true] {
+        let set: bool = admin
+            .call("user.setMultiUserEnabled", json!({"enabled": enabled}))
+            .await
+            .unwrap();
+        assert!(set);
+        let mode: bool = admin
+            .call("user.multiUserEnabled", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(mode, enabled);
+    }
     for method in ["identity.custodyStatus", "identity.inboxSealed"] {
         let refused = refusal(admin.call::<Value>(method, json!({})).await);
         assert!(
@@ -606,6 +594,11 @@ async fn the_custody_channel_answers_only_the_custody_credential_on_loopback_wit
             .await,
     );
     assert_eq!(refused, "RPC error 403: Admin credential required");
+    // The following no-admin case must not inherit multi-user mode in its database.
+    let _: bool = admin
+        .call("user.setMultiUserEnabled", json!({"enabled": false}))
+        .await
+        .unwrap();
     drop((admin, custody, app, anonymous));
     drop(on);
 

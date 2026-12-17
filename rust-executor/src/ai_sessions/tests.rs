@@ -870,8 +870,8 @@ fn account(credits: f64) -> String {
     let email = format!("user-{id}@example.org");
     let did = format!("did:key:user-{id}");
     Ad4mDb::with_global_instance(|db| {
-        db.add_user(&email, &did, "pw")?;
-        db.set_user_credits(&email, credits)?;
+        db.add_user(&did, Some(&email), Some("pw"))?;
+        db.set_agent_credits(&did, credits)?;
         Ok::<_, anyhow::Error>(())
     })
     .unwrap();

@@ -94,14 +94,14 @@ impl HostEnv for FakeEnv {
     async fn make_device(
         &self,
         tenant_id: &str,
-        first_join: bool,
+        previous_did: Option<&str>,
     ) -> Result<(String, String), String> {
         if self.fail_device {
             return Err("wallet locked".into());
         }
         *self.made.lock().unwrap() += 1;
         let n = *self.made.lock().unwrap();
-        self.note(format!("make {tenant_id} first={first_join}"));
+        self.note(format!("make {tenant_id} first={}", previous_did.is_none()));
         Ok((format!("key-{n}"), format!("did:key:dev{n}")))
     }
     async fn claim(&self, device_did: &str, _offer: &str) -> Result<ClaimFacts, HostRefusal> {
@@ -132,11 +132,8 @@ impl HostEnv for FakeEnv {
         self.note(format!("undo {tenant_id} key={}", device.is_some()));
         Ok(())
     }
-    fn guest_device(&self, username: &str) -> Result<(String, String), String> {
-        Ok((
-            format!("guest-{username}"),
-            format!("did:key:guest-{username}"),
-        ))
+    fn guest_device(&self, guest_did: &str) -> Result<(String, String), String> {
+        Ok((format!("guest-{guest_did}"), guest_did.to_string()))
     }
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
         if *self.fail_leave.lock().unwrap() {
@@ -730,6 +727,11 @@ async fn an_abandoned_rejoin_returns_to_detached_with_its_data() {
         !env.calls().iter().any(|c| c.starts_with("undo ")),
         "the person stays"
     );
+    // The rejoin moved the account and data to the new key, so the record names that key.
+    assert_eq!(
+        row_of(&again.tenant_id).row.device_did,
+        Some(again.device_did.clone())
+    );
 }
 
 // ---- Leave and removal ----------------------------------------------------------------------
@@ -1047,25 +1049,25 @@ async fn remove_tenant_deletes_a_detached_tenants_data_and_refuses_the_others() 
 // ---- A claimed guest ----------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_claimed_guest_is_admitted_under_anyone_and_keeps_its_username_as_the_id() {
+async fn a_claimed_guest_is_admitted_under_anyone_and_keeps_its_did_as_the_id() {
     fresh();
     open(SignupPolicy::Anyone);
     let env = FakeEnv::new();
     env.knows(&did("g"));
-    let admitted = admit_claimed_guest(&env, "guest-1", &did("g")).await;
+    let admitted = admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
     assert_eq!(
         admitted,
         ClaimAdmission::Admitted {
-            tenant_id: "guest-1".into()
+            tenant_id: "did:key:guest-1".into()
         }
     );
-    let t = row_of("guest-1");
+    let t = row_of("did:key:guest-1");
     assert_eq!(t.state, TenantState::Active);
     assert_eq!(JoinRoute::of(&t.row).unwrap(), JoinRoute::GuestClaim);
-    assert_eq!(t.row.device_did.as_deref(), Some("did:key:guest-guest-1"));
+    assert_eq!(t.row.device_did.as_deref(), Some("did:key:guest-1"));
     assert!(env
         .calls()
-        .contains(&format!("bind did:key:guest-guest-1 {}", did("g"))));
+        .contains(&format!("bind did:key:guest-1 {}", did("g"))));
     assert_eq!(env.events().len(), 1);
 }
 
@@ -1075,15 +1077,15 @@ async fn a_claimed_guest_is_held_when_the_setting_or_the_capacity_does_not_admit
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("g"));
-    let held = admit_claimed_guest(&env, "guest-1", &did("g")).await;
+    let held = admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
     assert_eq!(
         held,
         ClaimAdmission::HeldOnly {
-            tenant_id: "guest-1".into(),
+            tenant_id: "did:key:guest-1".into(),
             reason: HostRefusal::SignupsClosed
         }
     );
-    assert_eq!(row_of("guest-1").state, TenantState::Held);
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Held);
     assert!(
         env.events().is_empty(),
         "a held guest is not a joined tenant"
@@ -1096,14 +1098,14 @@ async fn a_claimed_guest_is_held_when_the_setting_or_the_capacity_does_not_admit
     })
     .unwrap();
     env.knows(&did("h"));
-    let first = admit_claimed_guest(&env, "guest-2", &did("h")).await;
+    let first = admit_claimed_guest(&env, "did:key:guest-2", &did("h")).await;
     assert!(matches!(first, ClaimAdmission::Admitted { .. }));
     env.knows(&did("i"));
-    let full = admit_claimed_guest(&env, "guest-3", &did("i")).await;
+    let full = admit_claimed_guest(&env, "did:key:guest-3", &did("i")).await;
     assert_eq!(
         full,
         ClaimAdmission::HeldOnly {
-            tenant_id: "guest-3".into(),
+            tenant_id: "did:key:guest-3".into(),
             reason: HostRefusal::HostFull
         }
     );
@@ -1117,24 +1119,24 @@ async fn a_claimed_guest_makes_no_record_for_checks_1_3_and_5() {
     off.multi_user = false;
     off.knows(&did("g"));
     assert_eq!(
-        admit_claimed_guest(&off, "g1", &did("g")).await,
+        admit_claimed_guest(&off, "did:key:g1", &did("g")).await,
         ClaimAdmission::Refused(HostRefusal::NotAHost)
     );
     let env = FakeEnv::new();
     assert_eq!(
-        admit_claimed_guest(&env, "g1", &did("g")).await,
+        admit_claimed_guest(&env, "did:key:g1", &did("g")).await,
         ClaimAdmission::Refused(HostRefusal::UnknownIdentity)
     );
     env.knows(&did("g"));
     assert!(matches!(
-        admit_claimed_guest(&env, "g1", &did("g")).await,
+        admit_claimed_guest(&env, "did:key:g1", &did("g")).await,
         ClaimAdmission::Admitted { .. }
     ));
     assert_eq!(
-        admit_claimed_guest(&env, "g2", &did("g")).await,
+        admit_claimed_guest(&env, "did:key:g2", &did("g")).await,
         ClaimAdmission::Refused(HostRefusal::AlreadyATenant)
     );
-    assert!(tenant("g2").unwrap().is_none());
+    assert!(tenant("did:key:g2").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1143,7 +1145,7 @@ async fn a_held_tenant_turns_active_on_a_join_that_passes_the_gate_with_no_new_k
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("g"));
-    admit_claimed_guest(&env, "guest-1", &did("g")).await;
+    admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
     let calls_before = env.calls().len();
     // Still ByInvite and no invite: refused.
     assert_eq!(
@@ -1152,9 +1154,9 @@ async fn a_held_tenant_turns_active_on_a_join_that_passes_the_gate_with_no_new_k
     );
     open(SignupPolicy::Anyone);
     let joined = join_as(&env, "g", None).await.unwrap();
-    assert_eq!(joined.tenant_id, "guest-1");
-    assert_eq!(joined.device_did, "did:key:guest-guest-1");
-    assert_eq!(row_of("guest-1").state, TenantState::Active);
+    assert_eq!(joined.tenant_id, "did:key:guest-1");
+    assert_eq!(joined.device_did, "did:key:guest-1");
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Active);
     assert!(
         !env.calls()[calls_before..]
             .iter()

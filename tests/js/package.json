@@ -25,6 +25,7 @@
     "test-auth": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/authentication.test.ts",
     "test-config-file": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/executor-config-file.test.ts",
     "test-multi-user-connect": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/multi-user-connect.test.ts",
+    "test-unyt-billing": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/unyt-billing.test.ts",
     "test-multi-user-simple": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/multi-user-simple.test.ts",
     "test-multi-user-with-setup": "./test-multi-user-with-setup.sh",
     "test-email-verification": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/email-verification.test.ts",

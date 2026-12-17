@@ -8,7 +8,7 @@ import { AIClient } from './ai/AIClient'
 import { IdentityClient } from './identity/IdentityClient'
 import { HostClient } from './host/HostClient'
 import { DataClient } from './data/DataClient'
-import { ApiClient, EventFilter } from './apiClient'
+import { ApiClient, EventFilter, RpcError } from './apiClient'
 import type { EventMap, EventName } from './generated/api/Events'
 import { Ad4mModel } from './model/Ad4mModel'
 
@@ -134,6 +134,16 @@ export class Ad4mClient {
      */
     onAuthFailed(callback: (reason: string) => void): () => void {
         return this.#apiClient.onAuthFailed(callback)
+    }
+
+    /**
+     * Call `callback` with the `RpcError` of every reply that refuses a call
+     * for lack of compute credits — how a hosted executor answers metered
+     * calls once the user's balance is gone. Returns a function that removes
+     * the callback.
+     */
+    onInsufficientCredits(callback: (error: RpcError) => void): () => void {
+        return this.#apiClient.onInsufficientCredits(callback)
     }
 
     /**

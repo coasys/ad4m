@@ -318,6 +318,38 @@ ad4m expression get <url>
 ad4m expression get-raw <url>
 ```
 
+### Hosting payments in HoloFuel (`ad4m unyt`)
+
+A host that charges for hosting is paid in HoloFuel (HF) through the Unyt DNA. `ad4m unyt` joins
+the network (`host-signup`, `verify-email`, `join`) and shows its state (`status`, `agent-key`).
+Two more commands are the payer's side of a payment. A host asks a hosted user for a payment
+(`hosting.requestPayment`); the proposal then waits in the payer's wallet:
+
+```bash
+# Proposals made to this executor's wallet that wait for a commitment
+ad4m unyt proposals
+
+# Commit to one (it pays once the host accepts). It moves funds, so it needs the admin
+# credential and an executor on this machine.
+ad4m unyt commit <proposal-action-hash>
+```
+
+For a private test network (your own seed, progenitor and joining signer; no Unyt service
+needed) two commands need no executor:
+
+```bash
+# Create the joining signer's key file if missing and print its agent key. Set it as
+# AD4M_UNYT_TRUSTED_SIGNERS on the executors that join.
+ad4m unyt testnet-signer --key-file signer.key
+
+# Sign a provision for the Unyt agent key of one executor, then `ad4m unyt join --provision-file`
+ad4m unyt testnet-provision --key-file signer.key --seed my-network \
+  --progenitor <progenitor-agent-key> --agent-key <agent-key> --out provision.json
+```
+
+The progenitor then calls `runtime.unytInitializeNetwork` once. It writes the network's credit
+limit and fee agreements and its global definition, which creates the HF unit.
+
 ## Advanced Features
 
 For development and testing:

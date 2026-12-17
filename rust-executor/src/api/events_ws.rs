@@ -1736,7 +1736,8 @@ mod audience_matrix_tests {
         sessions.push(("user manager", Arc::new(app("users", vec![users.clone()]))));
 
         let info = crate::types::HostingUserInfo {
-            email: email.clone(),
+            did: did.clone(),
+            email: Some(email.clone()),
             remaining_credits: "7".into(),
             hot_wallet_address: None,
             free_access: false,
@@ -1772,7 +1773,7 @@ mod audience_matrix_tests {
         crate::test_utils::setup_agent();
         database();
         let real = format!("hosting-real-{}@example.org", uuid::Uuid::new_v4());
-        crate::test_utils::create_test_user(&real);
+        let real_did = crate::test_utils::create_test_user(&real);
         let ghost_did = "did:key:ghost";
         assert!(crate::agent::AgentService::email_for_did(ghost_did).is_err());
 
@@ -1783,7 +1784,8 @@ mod audience_matrix_tests {
         let mut operator_stream = open(Arc::new(Session::for_test(Principal::Operator))).await;
 
         let info = crate::types::HostingUserInfo {
-            email: real.clone(),
+            did: real_did,
+            email: Some(real.clone()),
             remaining_credits: "5".into(),
             hot_wallet_address: None,
             free_access: false,

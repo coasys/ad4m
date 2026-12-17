@@ -73,6 +73,10 @@ const DEFAULT_TIMEOUT_MS = 30_000
 /** Default timeout for calls that can run for minutes: LLM work, Holochain, publishing. */
 export const LONG_TIMEOUT_MS = 20 * 60 * 1000
 
+/** The executor's words in a refused metered call once the caller's credit
+ *  balance is gone (any status: 400, 403 or an internal wrap of it). */
+const INSUFFICIENT_CREDITS = 'Insufficient compute credits'
+
 const INITIAL_RECONNECT_DELAY_MS = 500
 const MAX_RECONNECT_DELAY_MS = 30_000
 
@@ -304,6 +308,7 @@ export class ApiClient {
     private _handlers = new Map<string, Set<Registration>>()
     private _reconnectCallbacks = new Set<() => void>()
     private _authFailedCallbacks = new Set<(reason: string) => void>()
+    private _insufficientCreditsCallbacks = new Set<(error: RpcError) => void>()
     /** Set once the executor refused the token: the reason. The client then
      *  does not connect again until `setToken` gives it another token. */
     private _authFailed: string | null = null
@@ -421,6 +426,9 @@ export class ApiClient {
                 // Read the socket's standing before the settle lets a drained superseded one go.
                 const superseded = this._superseded.has(ws)
                 pending.reject(rpcError)
+                if (rpcError.body.includes(INSUFFICIENT_CREDITS)) {
+                    for (const cb of [...this._insufficientCreditsCallbacks]) callSafely(cb, 'Error in insufficient-credits callback:', rpcError)
+                }
                 // The executor answers 401 only when the token stopped working, then closes the
                 // socket. On a superseded socket the verdict is the token it dialed with, never
                 // the current one: the new token stands or falls by its own socket.
@@ -1230,6 +1238,15 @@ export class ApiClient {
         return () => { this._authFailedCallbacks.delete(callback) }
     }
 
+    /** Register a callback that fires on every reply that refuses a call for
+     *  lack of compute credits ("Insufficient compute credits", whatever the
+     *  status): the hosted executor's metered calls fail this way once the
+     *  balance is gone. Returns an unsubscribe function. */
+    onInsufficientCredits(callback: (error: RpcError) => void): () => void {
+        this._insufficientCreditsCallbacks.add(callback)
+        return () => { this._insufficientCreditsCallbacks.delete(callback) }
+    }
+
     /** Close the WebSocket and reject pending calls. */
     closeAll(): void {
         this._handlers.clear()
@@ -1242,6 +1259,7 @@ export class ApiClient {
         this._closeWs()
         this._reconnectCallbacks.clear()
         this._authFailedCallbacks.clear()
+        this._insufficientCreditsCallbacks.clear()
         this._networkCallbacks.clear()
         this._unlistenNetwork?.()
         this._unlistenNetwork = null

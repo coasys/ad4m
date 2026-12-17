@@ -24,30 +24,28 @@ fn save_wallet() -> Result<(), String> {
     })
 }
 
-/// A password hash nobody can match: a tenant logs in with its key, never a password.
-fn unusable_password_hash() -> String {
-    let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
-    format!("!{}", bs58::encode(bytes).into_string())
+/// The DID of the account of the tenant `tenant_id`: the device key its record names, kept
+/// by a `Detached` or leaving record. `None` when there is no record or no key yet.
+fn account_did(tenant_id: &str) -> Result<Option<String>, String> {
+    Ok(crate::db_backend::db_backend()
+        .tenant(tenant_id)
+        .map_err(db_error)?
+        .and_then(|row| row.device_did)
+        .filter(|did| !did.is_empty()))
 }
 
-/// Deletes the data of the tenant `tenant_id`: every perspective it solely owns (files and
-/// store rows, as `perspectives::remove_perspective` does), and its name out of the owners
-/// of every perspective it shares. The caller has ended the tenant's sessions first, so no
-/// write of the tenant runs meanwhile.
-async fn delete_tenant_data(tenant_id: &str) -> Result<LeaveResult, String> {
+/// Deletes the data of the tenant whose account is `did`: every perspective it solely owns
+/// (files and store rows, as `perspectives::remove_perspective` does), and its name out of the
+/// owners of every perspective it shares. The caller has ended the tenant's sessions first, so
+/// no write of the tenant runs meanwhile.
+async fn delete_tenant_data(did: Option<&str>) -> Result<LeaveResult, String> {
     let db = crate::db_backend::db_backend();
     let mut left = LeaveResult {
         kept: false,
         removed_perspectives: 0,
         left_shared_perspectives: 0,
     };
-    let Some(did) = db
-        .get_user(tenant_id)
-        .ok()
-        .map(|user| user.did)
-        .filter(|did| !did.is_empty())
-    else {
+    let Some(did) = did.map(str::to_string) else {
         return Ok(left);
     };
     for handle in db.get_all_perspectives().map_err(db_error)? {
@@ -129,35 +127,34 @@ impl HostEnv for LiveEnv {
     async fn make_device(
         &self,
         tenant_id: &str,
-        first_join: bool,
+        previous_did: Option<&str>,
     ) -> Result<(String, String), String> {
         crate::user_management::check_executor_unlocked()?;
-        let did = AgentService::create_managed_agent_key(tenant_id)
+        // A shared wallet names the key by the tenant's id: a tenant has no email.
+        let did = AgentService::create_managed_agent_key(Some(tenant_id))
             .map_err(|e| format!("Failed to create the tenant's key: {e}"))?;
         save_wallet()?;
         let name = AgentService::wallet_key_for_did(&did).map_err(db_error)?;
         let db = crate::db_backend::db_backend();
-        if first_join {
-            db.add_user_prehashed(tenant_id, &did, &unusable_password_hash())
-                .map_err(db_error)?;
-        } else {
-            // A rejoin: the kept data is owned by the key the tenant had. The new key takes
-            // its perspectives, notifications, flow bookkeeping, tasks, AI sessions and billing
-            // rows over, as a re-key does.
-            let previous = db
-                .get_user(tenant_id)
-                .map(|user| user.did)
-                .ok()
-                .filter(|old| !old.is_empty() && *old != did);
-            db.set_user_did(tenant_id, &did).map_err(db_error)?;
-            if let Some(old) = previous {
-                let failed = crate::identity::rekey::move_from_retired(&[old], &did).await;
-                if !failed.is_empty() {
-                    return Err(format!(
-                        "the kept data did not move to the new key: {}",
-                        failed.join("; ")
-                    ));
-                }
+        // A rejoin: the kept data is owned by the key the tenant had. The account takes the
+        // new key, and the new key takes its perspectives, notifications, flow bookkeeping,
+        // tasks, AI sessions and billing rows over, as a re-key does. A rejoin with no kept
+        // account is made as a first join is.
+        let previous = previous_did.filter(|old| !old.is_empty() && *old != did);
+        let rekeyed = match previous {
+            Some(old) => db.rekey_user(old, &did).map_err(db_error)?,
+            None => false,
+        };
+        if !rekeyed {
+            db.add_user(&did, None, None).map_err(db_error)?;
+        }
+        if let Some(old) = previous.filter(|_| rekeyed) {
+            let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], &did).await;
+            if !failed.is_empty() {
+                return Err(format!(
+                    "the kept data did not move to the new key: {}",
+                    failed.join("; ")
+                ));
             }
         }
         Ok((name, did))
@@ -239,39 +236,24 @@ impl HostEnv for LiveEnv {
 
     async fn undo_first_join(
         &self,
-        tenant_id: &str,
+        _tenant_id: &str,
         device: Option<(&str, &str)>,
     ) -> Result<(), String> {
-        match device {
-            Some((did, name)) => self.end_device(did, name)?,
-            // A join that stopped before its device was recorded may still have made the
-            // person's key: end the key of the person's row, if one exists.
-            None => {
-                if let Ok(user) = crate::db_backend::db_backend().get_user(tenant_id) {
-                    match AgentService::wallet_key_for_did(&user.did) {
-                        Ok(name) => self.end_device(&user.did, &name)?,
-                        // A locked wallet cannot name the key: the row stays, for a later try.
-                        Err(_) if !crate::wallet::wallet_backend().is_unlocked() => {
-                            return Err("the wallet is locked".into());
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-        }
-        delete_tenant_data(tenant_id).await?;
+        // An account is keyed by its device DID: with no recorded device there is none to find.
+        let Some((did, name)) = device else {
+            return Ok(());
+        };
+        self.end_device(did, name)?;
+        delete_tenant_data(Some(did)).await?;
         crate::db_backend::db_backend()
-            .delete_user(tenant_id)
+            .delete_user(did)
             .map_err(db_error)?;
         Ok(())
     }
 
-    fn guest_device(&self, username: &str) -> Result<(String, String), String> {
-        let user = crate::db_backend::db_backend()
-            .get_user(username)
-            .map_err(db_error)?;
-        let name = AgentService::wallet_key_for_did(&user.did).map_err(db_error)?;
-        Ok((name, user.did))
+    fn guest_device(&self, guest_did: &str) -> Result<(String, String), String> {
+        let name = AgentService::wallet_key_for_did(guest_did).map_err(db_error)?;
+        Ok((name, guest_did.to_string()))
     }
 
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
@@ -282,10 +264,13 @@ impl HostEnv for LiveEnv {
                 left_shared_perspectives: 0,
             });
         }
-        let left = delete_tenant_data(tenant_id).await?;
-        crate::db_backend::db_backend()
-            .delete_user(tenant_id)
-            .map_err(db_error)?;
+        let did = account_did(tenant_id)?;
+        let left = delete_tenant_data(did.as_deref()).await?;
+        if let Some(did) = did {
+            crate::db_backend::db_backend()
+                .delete_user(&did)
+                .map_err(db_error)?;
+        }
         Ok(left)
     }
 
@@ -318,17 +303,29 @@ mod tests {
             .map(|h| h.owners.unwrap_or_default())
     }
 
-    /// A tenant's `users` row with `did`, and three perspectives: its own, one it shares with
-    /// `other`, and one of `other` alone.
+    /// A tenant's record `tenant` with the device `did`, its `users` account, and three
+    /// perspectives: its own, one it shares with `other`, and one of `other` alone.
     fn tenant_with_data(
         tenant: &str,
         did: &str,
         other: &str,
     ) -> (PerspectiveHandle, PerspectiveHandle, PerspectiveHandle) {
         ensure_db_init();
-        crate::db_backend::db_backend()
-            .add_user_prehashed(tenant, did, &unusable_password_hash())
-            .unwrap();
+        let db = crate::db_backend::db_backend();
+        db.add_user(did, None, None).unwrap();
+        db.insert_tenant(&crate::db::TenantRow {
+            id: tenant.into(),
+            did_scid: format!("did:scid:coasys:1:{tenant}"),
+            device_key_name: None,
+            device_did: Some(did.into()),
+            state: "detached".into(),
+            joined_via: "{\"kind\":\"anyone\"}".into(),
+            created_at: 1,
+            activated_at: Some(1),
+            detached_at: Some(2),
+            pending_expires_at: None,
+        })
+        .unwrap();
         (
             owned_by("sole", &[did]),
             owned_by("shared", &[did, other]),
@@ -362,8 +359,9 @@ mod tests {
             Some(vec!["did:key:leave-delete-other".to_string()])
         );
         assert!(crate::db_backend::db_backend()
-            .get_user("leave-delete")
-            .is_err());
+            .get_user_by_did("did:key:leave-delete")
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -394,8 +392,9 @@ mod tests {
             ])
         );
         assert!(crate::db_backend::db_backend()
-            .get_user("leave-keep")
-            .is_ok());
+            .get_user_by_did("did:key:leave-keep")
+            .unwrap()
+            .is_some());
     }
 
     /// A rejoin after `leave(keep_data)` gives the tenant a new device DID; the kept task and
@@ -437,34 +436,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undo_first_join_deletes_the_tenant_data_and_row() {
-        crate::test_utils::setup_wallet();
-        let (sole, _, _) = tenant_with_data("undo-join", "did:key:undo-join", "did:key:undo-other");
-        LiveEnv.undo_first_join("undo-join", None).await.unwrap();
-        assert_eq!(owners_of(&sole.uuid), None);
-        assert!(crate::db_backend::db_backend()
-            .get_user("undo-join")
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn undo_of_a_join_with_no_recorded_device_ends_the_key_of_the_row() {
+    async fn undo_first_join_deletes_the_key_the_tenant_data_and_the_account() {
         ensure_db_init();
         AgentService::init_global_test_instance();
         let wallet = crate::wallet::wallet_backend();
         let did = wallet.generate_keypair_named_by_did().unwrap();
-        crate::db_backend::db_backend()
-            .add_user_prehashed("undo-keyed", &did, &unusable_password_hash())
+        let (sole, _, _) = tenant_with_data("undo-join", &did, "did:key:undo-other");
+        let name = AgentService::wallet_key_for_did(&did).unwrap();
+        LiveEnv
+            .undo_first_join("undo-join", Some((&did, &name)))
+            .await
             .unwrap();
-        assert!(AgentService::wallet_key_for_did(&did).is_ok());
-        LiveEnv.undo_first_join("undo-keyed", None).await.unwrap();
+        assert_eq!(owners_of(&sole.uuid), None);
         assert!(
             wallet.get_secret_key(&did).is_none(),
             "the key outlived the undo"
         );
         assert!(crate::db_backend::db_backend()
-            .get_user("undo-keyed")
-            .is_err());
+            .get_user_by_did(&did)
+            .unwrap()
+            .is_none());
+    }
+
+    /// An account is keyed by its device DID: a join that stopped before its device was
+    /// recorded names none, so the undo touches no account.
+    #[tokio::test]
+    async fn undo_of_a_join_with_no_recorded_device_touches_no_account() {
+        crate::test_utils::setup_wallet();
+        let (sole, _, _) =
+            tenant_with_data("undo-nodev", "did:key:undo-nodev", "did:key:undo-other");
+        LiveEnv.undo_first_join("undo-nodev", None).await.unwrap();
+        assert!(owners_of(&sole.uuid).is_some());
+        assert!(crate::db_backend::db_backend()
+            .get_user_by_did("did:key:undo-nodev")
+            .unwrap()
+            .is_some());
+    }
+
+    /// A rejoin gives the kept account (its credits, its tasks) the new key, and the account
+    /// of the old key is gone.
+    #[tokio::test]
+    async fn a_rejoin_moves_the_account_to_the_new_key() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let db = crate::db_backend::db_backend();
+        let old = "did:key:rejoin-acct-old";
+        db.add_user(old, None, None).unwrap();
+        db.set_agent_credits(old, 7.5).unwrap();
+
+        let (_, new) = LiveEnv
+            .make_device("t-rejoin-acct", Some(old))
+            .await
+            .unwrap();
+
+        assert_ne!(new, old);
+        assert!(db.get_user_by_did(old).unwrap().is_none());
+        assert!(db.get_user_by_did(&new).unwrap().is_some());
+        assert_eq!(db.get_agent_credits(&new).unwrap(), 7.5);
+    }
+
+    /// A first join makes the account of the new key, with no email and no password.
+    #[tokio::test]
+    async fn a_first_join_makes_an_account_keyed_by_the_new_key() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let (_, did) = LiveEnv.make_device("t-first-acct", None).await.unwrap();
+        let user = crate::db_backend::db_backend()
+            .get_user_by_did(&did)
+            .unwrap()
+            .expect("the account exists");
+        assert_eq!(user.email, None);
     }
 
     /// A key that an earlier run of the teardown already destroyed counts as ended, so a
@@ -529,24 +570,25 @@ mod tests {
         assert!(wallet.key_exists(&did));
     }
 
-    /// With no recorded device, a locked wallet cannot say whether the person has a key: the
-    /// undo fails and keeps the person's row, so a later try can still find the key.
+    /// A locked wallet cannot end the key: the undo fails and keeps the account, so a later
+    /// try can still find the key.
     #[tokio::test]
-    async fn undo_of_a_join_with_no_recorded_device_fails_while_the_wallet_is_locked() {
+    async fn undo_of_a_join_fails_while_the_wallet_is_locked() {
         ensure_db_init();
         AgentService::init_global_test_instance();
         let wallet = crate::wallet::wallet_backend();
         let did = wallet.generate_keypair_named_by_did().unwrap();
-        crate::db_backend::db_backend()
-            .add_user_prehashed("undo-locked", &did, &unusable_password_hash())
-            .unwrap();
+        tenant_with_data("undo-locked", &did, "did:key:undo-other");
         wallet.lock("pw");
-        let undone = LiveEnv.undo_first_join("undo-locked", None).await;
+        let undone = LiveEnv
+            .undo_first_join("undo-locked", Some((&did, &did)))
+            .await;
         wallet.unlock("pw").unwrap();
         assert!(undone.is_err());
         assert!(crate::db_backend::db_backend()
-            .get_user("undo-locked")
-            .is_ok());
+            .get_user_by_did(&did)
+            .unwrap()
+            .is_some());
         assert!(wallet.key_exists(&did), "the key stays");
     }
 }

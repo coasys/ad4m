@@ -142,17 +142,19 @@ impl Ad4mDb {
         Ok(rows)
     }
 
-    /// Credits `email` with `amount`, marks the settlement `id` settled and completes the
-    /// tracked payment request `request_hash` — all in one transaction, so no restart or
-    /// redelivery can land between the credit and its marks. A settlement that is
-    /// `settled` already adds no credit (`false`); a `settled` row may still complete its
-    /// request, which the settle that won may not have known. The row must have been
-    /// recorded ([`Ad4mDb::record_unyt_settlement`]); a missing row is an error, so the
-    /// caller keeps the payment pending instead of crediting without a dedup guard.
+    /// Credits the account of the agent `did` with `amount`, marks the settlement `id` settled
+    /// and completes the tracked payment request `request_hash` — all in one transaction, so no
+    /// restart or redelivery can land between the credit and its marks. The account is named by
+    /// DID, and resolved inside this transaction: an account with no email is credited like any
+    /// other. A settlement that is `settled` already adds no credit (`false`); a `settled` row
+    /// may still complete its request, which the settle that won may not have known. The row
+    /// must have been recorded ([`Ad4mDb::record_unyt_settlement`]); a missing row is an error,
+    /// so the caller keeps the payment pending instead of crediting without a dedup guard. No
+    /// account with that DID is an error too, and the payment stays pending.
     pub fn settle_incoming_payment(
         &self,
         id: &str,
-        email: &str,
+        did: &str,
         amount: f64,
         request_hash: Option<&str>,
     ) -> Ad4mDbResult<bool> {
@@ -170,7 +172,7 @@ impl Ad4mDb {
             tx.commit()?;
             return Ok(false);
         }
-        Self::add_user_credits_on(&tx, email, amount)?;
+        Self::add_agent_credits_on(&tx, did, amount)?;
         tx.execute(
             "UPDATE unyt_settlements SET status = 'settled', updated_at = datetime('now') WHERE id = ?1",
             params![id],
@@ -180,52 +182,6 @@ impl Ad4mDb {
         }
         tx.commit()?;
         Ok(true)
-    }
-
-    /// [`Ad4mDb::settle_incoming_payment`] for a tracked request, whose payer is named by
-    /// DID: the DID's user is resolved inside the settle transaction, so an import that
-    /// moves a username to another DID cannot redirect the credit between the lookup and
-    /// the write. `Some(username)` when this call credited it, `None` when the settlement
-    /// was settled already; no user with that DID is an error and the payment stays pending.
-    pub fn settle_incoming_payment_for_did(
-        &self,
-        id: &str,
-        did: &str,
-        amount: f64,
-        request_hash: Option<&str>,
-    ) -> Ad4mDbResult<Option<String>> {
-        Self::validate_credit_amount(amount)?;
-        let tx = self.conn.unchecked_transaction()?;
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM unyt_settlements WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let status = status.ok_or_else(|| anyhow::anyhow!("No Unyt settlement {}", id))?;
-        if !Self::settle_needs_credit_on(&tx, id, &status, request_hash)? {
-            tx.commit()?;
-            return Ok(None);
-        }
-        let username: String = tx
-            .query_row(
-                "SELECT username FROM users WHERE did = ?1 AND did != '' ORDER BY username LIMIT 1",
-                params![did],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("No user row for agent {}", did))?;
-        Self::add_user_credits_on(&tx, &username, amount)?;
-        tx.execute(
-            "UPDATE unyt_settlements SET status = 'settled', updated_at = datetime('now') WHERE id = ?1",
-            params![id],
-        )?;
-        if let Some(hash) = request_hash {
-            Self::complete_payment_request_on(&tx, hash)?;
-        }
-        tx.commit()?;
-        Ok(Some(username))
     }
 
     /// The compare-and-set step of a settle, run inside the settle transaction on the
@@ -409,10 +365,14 @@ mod tests {
         Ad4mDb::new(":memory:").unwrap()
     }
 
-    fn user(db: &Ad4mDb, email: &str) {
-        db.add_user(email, "did:key:unyt-settle-test", "hash")
-            .unwrap();
-        db.set_user_credits(email, 0.0).unwrap();
+    /// The host's account, which has no email.
+    const HOST: &str = "did:key:unyt-settle-test";
+    const PAYER: &str = "did:key:payer";
+    const IDLE: &str = "did:key:idle";
+
+    fn user(db: &Ad4mDb, did: &str) {
+        db.add_user(did, None, None).unwrap();
+        db.set_agent_credits(did, 0.0).unwrap();
     }
 
     fn settlement(db: &Ad4mDb, id: &str) -> UnytSettlement {
@@ -438,17 +398,17 @@ mod tests {
     #[test]
     fn settling_credits_once_and_completes_the_request_atomically() {
         let db = db();
-        user(&db, "host@t");
-        db.add_user("payer@t", "did:key:payer", "hash").unwrap();
+        user(&db, HOST);
+        db.add_user(PAYER, Some("payer@t"), Some("hash")).unwrap();
         db.create_payment_request("did:key:payer", "12.5", "uhCkkproposal")
             .unwrap();
         db.record_unyt_settlement("net:uhCkkproposal", "net", "{}")
             .unwrap();
 
         assert!(db
-            .settle_incoming_payment("net:uhCkkproposal", "host@t", 12.5, Some("uhCkkproposal"))
+            .settle_incoming_payment("net:uhCkkproposal", HOST, 12.5, Some("uhCkkproposal"))
             .unwrap());
-        assert_eq!(db.get_user_credits("host@t").unwrap(), 12.5);
+        assert_eq!(db.get_agent_credits(HOST).unwrap(), 12.5);
         assert_eq!(settlement(&db, "net:uhCkkproposal").status, "settled");
         assert_eq!(
             db.get_payment_request_by_hash("uhCkkproposal")
@@ -460,9 +420,9 @@ mod tests {
 
         // A redelivery settles as a no-op: no second credit, no status change.
         assert!(!db
-            .settle_incoming_payment("net:uhCkkproposal", "host@t", 12.5, Some("uhCkkproposal"))
+            .settle_incoming_payment("net:uhCkkproposal", HOST, 12.5, Some("uhCkkproposal"))
             .unwrap());
-        assert_eq!(db.get_user_credits("host@t").unwrap(), 12.5);
+        assert_eq!(db.get_agent_credits(HOST).unwrap(), 12.5);
     }
 
     /// A settle that cannot credit (the user's row is gone) leaves the row pending, so the
@@ -472,7 +432,7 @@ mod tests {
         let db = db();
         db.record_unyt_settlement("net:tx-1", "net", "{}").unwrap();
         assert!(db
-            .settle_incoming_payment("net:tx-1", "nobody@t", 1.0, None)
+            .settle_incoming_payment("net:tx-1", "did:key:nobody", 1.0, None)
             .is_err());
         assert_eq!(settlement(&db, "net:tx-1").status, "pending");
     }
@@ -504,11 +464,11 @@ mod tests {
     #[test]
     fn a_settle_without_a_row_is_refused() {
         let db = db();
-        user(&db, "host@t");
+        user(&db, HOST);
         assert!(db
-            .settle_incoming_payment("net:never-recorded", "host@t", 1.0, None)
+            .settle_incoming_payment("net:never-recorded", HOST, 1.0, None)
             .is_err());
-        assert_eq!(db.get_user_credits("host@t").unwrap(), 0.0);
+        assert_eq!(db.get_agent_credits(HOST).unwrap(), 0.0);
     }
 
     /// Only due pending rows are retried, oldest first, and a failed attempt backs off the
@@ -561,22 +521,22 @@ mod tests {
     #[test]
     fn export_and_import_keep_the_dedup_guard() {
         let db = db();
-        user(&db, "host@t");
+        user(&db, HOST);
         db.record_unyt_settlement("net:tx-1", "net", r#"{"id":"tx-1"}"#)
             .unwrap();
-        db.settle_incoming_payment("net:tx-1", "host@t", 5.0, None)
+        db.settle_incoming_payment("net:tx-1", HOST, 5.0, None)
             .unwrap();
 
         let snapshot = db.export_all_to_json().unwrap();
         let moved = Ad4mDb::new(":memory:").unwrap();
         moved.import_from_json(snapshot, None).unwrap();
         assert_eq!(settlement(&moved, "net:tx-1").status, "settled");
-        assert_eq!(moved.get_user_credits("host@t").unwrap(), 5.0);
+        assert_eq!(moved.get_agent_credits(HOST).unwrap(), 5.0);
 
         assert!(!moved
-            .settle_incoming_payment("net:tx-1", "host@t", 5.0, None)
+            .settle_incoming_payment("net:tx-1", HOST, 5.0, None)
             .unwrap());
-        assert_eq!(moved.get_user_credits("host@t").unwrap(), 5.0);
+        assert_eq!(moved.get_agent_credits(HOST).unwrap(), 5.0);
     }
 
     /// The poll's path over a pending row: what `retry_due_settlements` does per due row
@@ -596,31 +556,31 @@ mod tests {
         const B: f64 = 10.0;
         const X: f64 = 2.5;
         let old = db();
-        user(&old, "host@t");
-        old.set_user_credits("host@t", B).unwrap();
+        user(&old, HOST);
+        old.set_agent_credits(HOST, B).unwrap();
         old.record_unyt_settlement("net:x", "net", "{}").unwrap();
         let snapshot = old.export_all_to_json().unwrap();
 
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", B).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, B).unwrap();
         target.record_unyt_settlement("net:x", "net", "{}").unwrap();
         assert!(target
-            .settle_incoming_payment("net:x", "host@t", X, None)
+            .settle_incoming_payment("net:x", HOST, X, None)
             .unwrap());
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
 
         target.import_from_json(snapshot, None).unwrap();
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B);
         assert_eq!(settlement(&target, "net:x").status, "pending");
 
-        poll(&target, "host@t", X);
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
-        poll(&target, "host@t", X);
+        poll(&target, HOST, X);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
+        poll(&target, HOST, X);
         assert!(!target
-            .settle_incoming_payment("net:x", "host@t", X, None)
+            .settle_incoming_payment("net:x", HOST, X, None)
             .unwrap());
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
     }
 
     /// Restore direction 2: the target has X pending (balance B); the snapshot has X
@@ -631,30 +591,30 @@ mod tests {
         const B: f64 = 10.0;
         const X: f64 = 2.5;
         let newer = db();
-        user(&newer, "host@t");
-        newer.set_user_credits("host@t", B).unwrap();
+        user(&newer, HOST);
+        newer.set_agent_credits(HOST, B).unwrap();
         newer.record_unyt_settlement("net:x", "net", "{}").unwrap();
         newer
-            .settle_incoming_payment("net:x", "host@t", X, None)
+            .settle_incoming_payment("net:x", HOST, X, None)
             .unwrap();
         let snapshot = newer.export_all_to_json().unwrap();
 
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", B).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, B).unwrap();
         target.record_unyt_settlement("net:x", "net", "{}").unwrap();
 
         target.import_from_json(snapshot, None).unwrap();
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
         assert_eq!(settlement(&target, "net:x").status, "settled");
 
         // Redelivery: the signal is recorded already and settles as a no-op.
         assert!(!target.record_unyt_settlement("net:x", "net", "{}").unwrap());
         assert!(!target
-            .settle_incoming_payment("net:x", "host@t", X, None)
+            .settle_incoming_payment("net:x", HOST, X, None)
             .unwrap());
-        poll(&target, "host@t", X);
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+        poll(&target, HOST, X);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
     }
 
     /// A target-only settlement row does not survive a restore: the ledger is the
@@ -662,29 +622,29 @@ mod tests {
     #[test]
     fn a_restore_replaces_the_ledger_and_fails_as_a_whole() {
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", 7.0).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, 7.0).unwrap();
         target
             .record_unyt_settlement("net:local", "net", "{}")
             .unwrap();
 
         let snapshot = serde_json::json!({
-            "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+            "users": [{"did": "did:key:unyt-settle-test",
                        "password_hash": "x", "remaining_credits": 1.0}],
             "unyt_settlements": [{"id": "net:bad", "status": "bogus", "tx_json": "{}",
                                   "network_id": "net"}],
         });
         assert!(target.import_from_json(snapshot, None).is_err());
-        assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), 7.0);
         assert_eq!(settlement(&target, "net:local").status, "pending");
 
         let snapshot = serde_json::json!({
-            "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+            "users": [{"did": "did:key:unyt-settle-test",
                        "password_hash": "x", "remaining_credits": 1.0}],
             "unyt_settlements": [],
         });
         target.import_from_json(snapshot, None).unwrap();
-        assert_eq!(target.get_user_credits("host@t").unwrap(), 1.0);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), 1.0);
         assert!(target.get_unyt_settlement("net:local").unwrap().is_none());
     }
 
@@ -694,8 +654,8 @@ mod tests {
     #[test]
     fn a_row_missing_a_required_field_fails_the_import() {
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", 7.0).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, 7.0).unwrap();
         let row = serde_json::json!({"id": "net:x", "status": "pending", "tx_json": "{}",
             "network_id": "net", "attempts": 0, "next_attempt_at": null,
             "created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"});
@@ -737,20 +697,20 @@ mod tests {
         }
         // The complete rows import.
         let snapshot = serde_json::json!({
-            "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+            "users": [{"did": "did:key:unyt-settle-test",
                        "password_hash": "x", "remaining_credits": 7.0}],
             "unyt_settlements": [row], "payment_requests": [request],
         });
         target.import_from_json(snapshot, None).unwrap();
         for (bad_row, bad_request) in bad {
             let snapshot = serde_json::json!({
-                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                "users": [{"did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": 1.0}],
                 "unyt_settlements": [bad_row],
                 "payment_requests": [bad_request],
             });
             assert!(target.import_from_json(snapshot, None).is_err());
-            assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), 7.0);
             assert_eq!(settlement(&target, "net:x").status, "pending");
         }
     }
@@ -761,8 +721,8 @@ mod tests {
     #[test]
     fn a_settlement_row_without_a_status_string_fails_the_import() {
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", 7.0).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, 7.0).unwrap();
         target
             .record_unyt_settlement("net:local", "net", "{}")
             .unwrap();
@@ -773,7 +733,7 @@ mod tests {
             serde_json::json!({"id": "net:x", "status": true, "tx_json": "{}", "network_id": "net"}),
         ] {
             let snapshot = serde_json::json!({
-                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                "users": [{"did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": 1.0}],
                 "unyt_settlements": [bad],
             });
@@ -781,7 +741,7 @@ mod tests {
                 target.import_from_json(snapshot, None).is_err(),
                 "{bad} must fail"
             );
-            assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), 7.0);
             assert_eq!(settlement(&target, "net:local").status, "pending");
         }
     }
@@ -795,35 +755,35 @@ mod tests {
         const B: f64 = 10.0;
         const X: f64 = 2.5;
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", B).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, B).unwrap();
         target.record_unyt_settlement("net:x", "net", "{}").unwrap();
         assert!(target
-            .settle_incoming_payment("net:x", "host@t", X, None)
+            .settle_incoming_payment("net:x", HOST, X, None)
             .unwrap());
-        assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+        assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
 
         // The older export: the balance that already contains the payment, no ledger.
         for no_ledger in [
             serde_json::json!({
-                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                "users": [{"did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": B + X}],
             }),
             serde_json::json!({
-                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                "users": [{"did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": B + X}],
                 "unyt_settlements": null,
             }),
         ] {
             assert!(target.import_from_json(no_ledger, None).is_err());
-            assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
             assert_eq!(settlement(&target, "net:x").status, "settled");
             // The dedup guard still holds: a redelivery pays nothing.
             assert!(!target.record_unyt_settlement("net:x", "net", "{}").unwrap());
             assert!(!target
-                .settle_incoming_payment("net:x", "host@t", X, None)
+                .settle_incoming_payment("net:x", HOST, X, None)
                 .unwrap());
-            assert_eq!(target.get_user_credits("host@t").unwrap(), B + X);
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), B + X);
         }
     }
 
@@ -832,8 +792,8 @@ mod tests {
     #[test]
     fn a_non_numeric_remaining_credits_fails_the_import() {
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", 7.0).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, 7.0).unwrap();
         target
             .record_unyt_settlement("net:local", "net", "{}")
             .unwrap();
@@ -843,7 +803,7 @@ mod tests {
             serde_json::json!({}),
         ] {
             let snapshot = serde_json::json!({
-                "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+                "users": [{"did": "did:key:unyt-settle-test",
                            "password_hash": "x", "remaining_credits": bad}],
                 "unyt_settlements": [],
             });
@@ -851,11 +811,11 @@ mod tests {
                 target.import_from_json(snapshot, None).is_err(),
                 "{bad} must fail"
             );
-            assert_eq!(target.get_user_credits("host@t").unwrap(), 7.0);
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), 7.0);
             assert!(target.get_unyt_settlement("net:local").unwrap().is_some());
         }
         let snapshot = serde_json::json!({
-            "users": [{"username": "host@t", "did": "did:key:unyt-settle-test",
+            "users": [{"did": "did:key:unyt-settle-test",
                        "password_hash": "x", "remaining_credits": null}],
             "unyt_settlements": [],
         });
@@ -869,17 +829,17 @@ mod tests {
     #[test]
     fn the_settle_transaction_decides_on_the_request_state_it_reads() {
         let db = db();
-        db.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        db.set_user_credits("payer@t", 0.0).unwrap();
+        db.add_user(PAYER, Some("payer@t"), Some("hash")).unwrap();
+        db.set_agent_credits(PAYER, 0.0).unwrap();
         db.create_payment_request("did:key:payer", "4", "uhCkkC")
             .unwrap();
         db.complete_payment_request("uhCkkC").unwrap();
         db.record_unyt_settlement("net:uhCkkC", "net", "{}")
             .unwrap();
         assert!(!db
-            .settle_incoming_payment("net:uhCkkC", "payer@t", 4.0, Some("uhCkkC"))
+            .settle_incoming_payment("net:uhCkkC", PAYER, 4.0, Some("uhCkkC"))
             .unwrap());
-        assert_eq!(db.get_user_credits("payer@t").unwrap(), 0.0);
+        assert_eq!(db.get_agent_credits(PAYER).unwrap(), 0.0);
         assert_eq!(settlement(&db, "net:uhCkkC").status, "settled");
     }
 
@@ -887,7 +847,7 @@ mod tests {
     /// decides on the state it reads itself whether to credit or only close the row.
     fn poll_tracked(db: &Ad4mDb, hash: &str, did: &str, amount: f64) {
         for row in db.due_unyt_settlements("net", 10).unwrap() {
-            db.settle_incoming_payment_for_did(&row.id, did, amount, Some(hash))
+            db.settle_incoming_payment(&row.id, did, amount, Some(hash))
                 .unwrap();
         }
     }
@@ -907,8 +867,8 @@ mod tests {
         const B: f64 = 10.0;
         const X: f64 = 4.0;
         let setup = |db: &Ad4mDb| {
-            db.add_user("payer@t", "did:key:payer", "hash").unwrap();
-            db.set_user_credits("payer@t", B).unwrap();
+            db.add_user(PAYER, Some("payer@t"), Some("hash")).unwrap();
+            db.set_agent_credits(PAYER, B).unwrap();
             db.create_payment_request("did:key:payer", "4", "uhCkkR")
                 .unwrap();
             db.record_unyt_settlement("net:uhCkkR", "net", "{}")
@@ -921,18 +881,18 @@ mod tests {
         let target = db();
         setup(&target);
         poll_tracked(&target, "uhCkkR", "did:key:payer", X);
-        assert_eq!(target.get_user_credits("payer@t").unwrap(), B + X);
+        assert_eq!(target.get_agent_credits(PAYER).unwrap(), B + X);
         assert_eq!(request_status(&target, "uhCkkR"), "completed");
         assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
 
         target.import_from_json(snapshot, None).unwrap();
-        assert_eq!(target.get_user_credits("payer@t").unwrap(), B);
+        assert_eq!(target.get_agent_credits(PAYER).unwrap(), B);
         assert_eq!(request_status(&target, "uhCkkR"), "pending");
         assert_eq!(settlement(&target, "net:uhCkkR").status, "pending");
 
         poll_tracked(&target, "uhCkkR", "did:key:payer", X);
         poll_tracked(&target, "uhCkkR", "did:key:payer", X);
-        assert_eq!(target.get_user_credits("payer@t").unwrap(), B + X);
+        assert_eq!(target.get_agent_credits(PAYER).unwrap(), B + X);
         assert_eq!(request_status(&target, "uhCkkR"), "completed");
         assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
     }
@@ -943,16 +903,18 @@ mod tests {
     #[test]
     fn a_snapshot_without_a_target_user_with_history_is_refused_and_changes_nothing() {
         let old = db();
-        user(&old, "host@t");
-        old.set_user_credits("host@t", 3.0).unwrap();
+        user(&old, HOST);
+        old.set_agent_credits(HOST, 3.0).unwrap();
         old.record_unyt_settlement("net:old", "net", "{}").unwrap();
         let snapshot = old.export_all_to_json().unwrap();
 
         let target = db();
-        user(&target, "host@t");
-        target.set_user_credits("host@t", 3.0).unwrap();
-        target.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        target.set_user_credits("payer@t", 0.0).unwrap();
+        user(&target, HOST);
+        target.set_agent_credits(HOST, 3.0).unwrap();
+        target
+            .add_user(PAYER, Some("payer@t"), Some("hash"))
+            .unwrap();
+        target.set_agent_credits(PAYER, 0.0).unwrap();
         target
             .create_payment_request("did:key:payer", "4", "uhCkkT")
             .unwrap();
@@ -960,9 +922,8 @@ mod tests {
             .record_unyt_settlement("net:uhCkkT", "net", "{}")
             .unwrap();
         assert!(target
-            .settle_incoming_payment_for_did("net:uhCkkT", "did:key:payer", 4.0, Some("uhCkkT"))
-            .unwrap()
-            .is_some());
+            .settle_incoming_payment("net:uhCkkT", PAYER, 4.0, Some("uhCkkT"))
+            .unwrap());
 
         let mut no_users = snapshot.clone();
         no_users.as_object_mut().unwrap().remove("users");
@@ -971,8 +932,8 @@ mod tests {
         for snap in [snapshot, no_users, empty_users] {
             let err = target.import_from_json(snap, None).unwrap_err().to_string();
             assert!(err.contains("payer@t"), "{err}");
-            assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
-            assert_eq!(target.get_user_credits("host@t").unwrap(), 3.0);
+            assert_eq!(target.get_agent_credits(PAYER).unwrap(), 4.0);
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), 3.0);
             assert_eq!(settlement(&target, "net:uhCkkT").status, "settled");
             assert!(target.get_unyt_settlement("net:old").unwrap().is_none());
             assert_eq!(request_status(&target, "uhCkkT"), "completed");
@@ -981,11 +942,10 @@ mod tests {
         assert!(!target
             .record_unyt_settlement("net:uhCkkT", "net", "{}")
             .unwrap());
-        assert!(target
-            .settle_incoming_payment_for_did("net:uhCkkT", "did:key:payer", 4.0, Some("uhCkkT"))
-            .unwrap()
-            .is_none());
-        assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
+        assert!(!target
+            .settle_incoming_payment("net:uhCkkT", PAYER, 4.0, Some("uhCkkT"))
+            .unwrap());
+        assert_eq!(target.get_agent_credits(PAYER).unwrap(), 4.0);
     }
 
     /// Positive case: a snapshot that names every target user restores, including a
@@ -993,23 +953,27 @@ mod tests {
     #[test]
     fn a_snapshot_naming_every_target_user_restores() {
         let newer = db();
-        user(&newer, "host@t");
-        newer.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        newer.set_user_credits("payer@t", 4.0).unwrap();
-        newer.add_user("idle@t", "did:key:idle", "hash").unwrap();
-        newer.set_user_credits("idle@t", 0.0).unwrap();
+        user(&newer, HOST);
+        newer
+            .add_user(PAYER, Some("payer@t"), Some("hash"))
+            .unwrap();
+        newer.set_agent_credits(PAYER, 4.0).unwrap();
+        newer.add_user(IDLE, Some("idle@t"), Some("hash")).unwrap();
+        newer.set_agent_credits(IDLE, 0.0).unwrap();
         newer.record_unyt_settlement("net:a", "net", "{}").unwrap();
         let snapshot = newer.export_all_to_json().unwrap();
 
         let target = db();
-        user(&target, "host@t");
-        target.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        target.set_user_credits("payer@t", 9.0).unwrap();
-        target.add_user("idle@t", "did:key:idle", "hash").unwrap();
-        target.set_user_credits("idle@t", 0.0).unwrap();
+        user(&target, HOST);
+        target
+            .add_user(PAYER, Some("payer@t"), Some("hash"))
+            .unwrap();
+        target.set_agent_credits(PAYER, 9.0).unwrap();
+        target.add_user(IDLE, Some("idle@t"), Some("hash")).unwrap();
+        target.set_agent_credits(IDLE, 0.0).unwrap();
 
         target.import_from_json(snapshot, None).unwrap();
-        assert_eq!(target.get_user_credits("payer@t").unwrap(), 4.0);
+        assert_eq!(target.get_agent_credits(PAYER).unwrap(), 4.0);
         assert_eq!(settlement(&target, "net:a").status, "pending");
     }
 
@@ -1017,13 +981,13 @@ mod tests {
     /// a db with host@t only.
     fn target_with_idle_user_and_snapshot() -> (Ad4mDb, serde_json::Value) {
         let old = db();
-        user(&old, "host@t");
+        user(&old, HOST);
         old.record_unyt_settlement("net:old", "net", "{}").unwrap();
         let snapshot = old.export_all_to_json().unwrap();
         let target = db();
-        user(&target, "host@t");
-        target.add_user("idle@t", "did:key:idle", "hash").unwrap();
-        target.set_user_credits("idle@t", 0.0).unwrap();
+        user(&target, HOST);
+        target.add_user(IDLE, Some("idle@t"), Some("hash")).unwrap();
+        target.set_agent_credits(IDLE, 0.0).unwrap();
         (target, snapshot)
     }
 
@@ -1052,10 +1016,9 @@ mod tests {
             .record_unyt_settlement("net:spent", "net", "{}")
             .unwrap();
         assert!(target
-            .settle_incoming_payment_for_did("net:spent", "did:key:idle", 2.0, None)
-            .unwrap()
-            .is_some());
-        target.set_user_credits("idle@t", 0.0).unwrap();
+            .settle_incoming_payment("net:spent", IDLE, 2.0, None)
+            .unwrap());
+        target.set_agent_credits(IDLE, 0.0).unwrap();
         let err = target
             .import_from_json(snapshot, None)
             .unwrap_err()
@@ -1063,18 +1026,17 @@ mod tests {
         assert!(err.contains("idle@t"), "{err}");
         assert_eq!(settlement(&target, "net:spent").status, "settled");
         // The redelivery still credits nothing.
-        assert!(target
-            .settle_incoming_payment_for_did("net:spent", "did:key:idle", 2.0, None)
-            .unwrap()
-            .is_none());
-        assert_eq!(target.get_user_credits("idle@t").unwrap(), 0.0);
+        assert!(!target
+            .settle_incoming_payment("net:spent", IDLE, 2.0, None)
+            .unwrap());
+        assert_eq!(target.get_agent_credits(IDLE).unwrap(), 0.0);
     }
 
     /// A missing or empty `users` section is refused atomically when the target has users.
     #[test]
     fn missing_or_empty_users_are_refused_with_nothing_changed() {
         let (target, snapshot) = target_with_idle_user_and_snapshot();
-        target.set_user_credits("host@t", 5.0).unwrap();
+        target.set_agent_credits(HOST, 5.0).unwrap();
         target
             .record_unyt_settlement("net:keep", "net", "{}")
             .unwrap();
@@ -1084,8 +1046,8 @@ mod tests {
         empty_users["users"] = serde_json::json!([]);
         for snap in [no_users, empty_users] {
             let err = target.import_from_json(snap, None).unwrap_err().to_string();
-            assert!(err.contains("host@t") && err.contains("idle@t"), "{err}");
-            assert_eq!(target.get_user_credits("host@t").unwrap(), 5.0);
+            assert!(err.contains(HOST) && err.contains("idle@t"), "{err}");
+            assert_eq!(target.get_agent_credits(HOST).unwrap(), 5.0);
             assert_eq!(settlement(&target, "net:keep").status, "pending");
             assert!(target.get_unyt_settlement("net:old").unwrap().is_none());
         }
@@ -1095,8 +1057,10 @@ mod tests {
     #[test]
     fn a_bad_user_row_rolls_back_the_whole_billing_restore() {
         let target = db();
-        target.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        target.set_user_credits("payer@t", 7.0).unwrap();
+        target
+            .add_user(PAYER, Some("payer@t"), Some("hash"))
+            .unwrap();
+        target.set_agent_credits(PAYER, 7.0).unwrap();
         target
             .create_payment_request("did:key:payer", "4", "uhCkkR")
             .unwrap();
@@ -1104,7 +1068,7 @@ mod tests {
             .record_unyt_settlement("net:uhCkkR", "net", "{}")
             .unwrap();
         target
-            .settle_incoming_payment_for_did("net:uhCkkR", "did:key:payer", 4.0, Some("uhCkkR"))
+            .settle_incoming_payment("net:uhCkkR", "did:key:payer", 4.0, Some("uhCkkR"))
             .unwrap();
         target
             .record_unyt_settlement("net:local", "net", "{}")
@@ -1116,7 +1080,7 @@ mod tests {
         ] {
             let snapshot = serde_json::json!({
                 "users": [
-                    {"username": "payer@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 1.0},
+                    {"email": "payer@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 1.0},
                     bad_user,
                 ],
                 "unyt_settlements": [{"id": "net:uhCkkR", "status": "pending", "tx_json": "{}", "network_id": "net"}],
@@ -1125,7 +1089,7 @@ mod tests {
                                       "created_at": "2026-01-01 00:00:00"}],
             });
             assert!(target.import_from_json(snapshot, None).is_err());
-            assert_eq!(target.get_user_credits("payer@t").unwrap(), 11.0);
+            assert_eq!(target.get_agent_credits(PAYER).unwrap(), 11.0);
             assert_eq!(settlement(&target, "net:uhCkkR").status, "settled");
             assert_eq!(settlement(&target, "net:local").status, "pending");
             assert_eq!(request_status(&target, "uhCkkR"), "completed");
@@ -1136,63 +1100,44 @@ mod tests {
     #[test]
     fn an_import_with_invalid_tx_json_rolls_back() {
         let db = db();
-        db.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        db.set_user_credits("payer@t", 7.0).unwrap();
+        db.add_user(PAYER, Some("payer@t"), Some("hash")).unwrap();
+        db.set_agent_credits(PAYER, 7.0).unwrap();
         db.create_payment_request("did:key:payer", "4", "uhCkkZ")
             .unwrap();
         db.record_unyt_settlement("net:keep", "net", "{}").unwrap();
 
         let snapshot = serde_json::json!({
-            "users": [{"username": "payer@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 99.0}],
+            "users": [{"email": "payer@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 99.0}],
             "unyt_settlements": [{"id": "net:bad", "status": "pending", "tx_json": "{", "network_id": "net"}],
             "payment_requests": [],
         });
         assert!(db.import_from_json(snapshot, None).is_err());
-        assert_eq!(db.get_user_credits("payer@t").unwrap(), 7.0);
+        assert_eq!(db.get_agent_credits(PAYER).unwrap(), 7.0);
         assert_eq!(settlement(&db, "net:keep").status, "pending");
         assert_eq!(request_status(&db, "uhCkkZ"), "pending");
     }
 
-    /// A tracked payment credits the user that holds the payer's DID at settle time, in
-    /// the settle transaction: a username moved to another DID gets nothing.
+    /// A tracked payment credits the account that holds the payer's DID, whether or not the
+    /// account has an email, and credits it once.
     #[test]
-    fn a_tracked_payment_credits_the_did_not_a_stale_username() {
+    fn a_tracked_payment_credits_an_account_without_an_email_by_its_did() {
         let db = db();
-        db.add_user("payer@t", "did:key:payer", "hash").unwrap();
-        db.set_user_credits("payer@t", 0.0).unwrap();
-        db.create_payment_request("did:key:payer", "4", "uhCkkp")
-            .unwrap();
+        db.add_user(PAYER, None, None).unwrap();
+        db.set_agent_credits(PAYER, 0.0).unwrap();
+        db.create_payment_request(PAYER, "4", "uhCkkp").unwrap();
         db.record_unyt_settlement("net:uhCkkp", "net", "{}")
             .unwrap();
 
-        // An import replaces payer@t with another agent; the payer now has a new name.
-        db.import_from_json(
-            serde_json::json!({ "users": [
-                {"username": "payer@t", "did": "did:key:other", "password_hash": "x", "remaining_credits": 0.0},
-                {"username": "renamed@t", "did": "did:key:payer", "password_hash": "x", "remaining_credits": 0.0},
-            ], "unyt_settlements": [{"id": "net:uhCkkp", "status": "pending", "tx_json": "{}", "network_id": "net",
-                "attempts": 0, "next_attempt_at": null,
-                "created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"}] }),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            db.settle_incoming_payment_for_did("net:uhCkkp", "did:key:payer", 4.0, Some("uhCkkp"))
-                .unwrap()
-                .as_deref(),
-            Some("renamed@t")
-        );
-        assert_eq!(db.get_user_credits("renamed@t").unwrap(), 4.0);
-        assert_eq!(db.get_user_credits("payer@t").unwrap(), 0.0);
-        assert_eq!(
-            db.settle_incoming_payment_for_did("net:uhCkkp", "did:key:payer", 4.0, Some("uhCkkp"))
-                .unwrap(),
-            None
-        );
-        assert_eq!(db.get_user_credits("renamed@t").unwrap(), 4.0);
         assert!(db
-            .settle_incoming_payment_for_did("net:none", "did:key:nobody", 1.0, None)
+            .settle_incoming_payment("net:uhCkkp", PAYER, 4.0, Some("uhCkkp"))
+            .unwrap());
+        assert_eq!(db.get_agent_credits(PAYER).unwrap(), 4.0);
+        assert!(!db
+            .settle_incoming_payment("net:uhCkkp", PAYER, 4.0, Some("uhCkkp"))
+            .unwrap());
+        assert_eq!(db.get_agent_credits(PAYER).unwrap(), 4.0);
+        assert!(db
+            .settle_incoming_payment("net:none", "did:key:nobody", 1.0, None)
             .is_err());
     }
 
