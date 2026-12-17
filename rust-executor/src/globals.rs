@@ -40,5 +40,6 @@ pub const MAINNET_JSON: &str = match include_str!("../../seeds/default-network.t
 #[used]
 pub static DEFAULT_NETWORK_MARKER: &str = concat!(
     "ad4m-default-network:",
-    include_str!("../../seeds/default-network.txt")
+    include_str!("../../seeds/default-network.txt"),
+    "\0"
 );
