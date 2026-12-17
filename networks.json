@@ -1,8 +1,7 @@
 {
   "$comment": "The public endpoints of each AD4M network. scripts/build-network-seeds.mjs writes seeds/<network>.json from this file and the language hashes of rust-executor/src/mainnet_seed.json. Only public URLs and public keys belong here. A value that starts with TODO is not decided yet; see todo.",
   "todo": [
-    "development.unytTrustedSigners: Marvin's dev joining-service signer public key is not known yet.",
-    "development.identityStore.keys: the store-dev.coasys.app public key is not known yet; the staging key is kept until it is.",
+    "development.identityStore.keys: the store-dev.coasys.app key was made on the dev host under Nico's dev-only exception; Josh may ask for a human-made key, which would replace it.",
     "production.identityStore: store.coasys.app or store.coasys.id is undecided; store.coasys.id is what #2206 uses. Its keys come from the repository variable PRODUCTION_IDENTITY_STORE_KEYS when a production build is sealed.",
     "staging: the -staging.coasys.app services of the design are not live yet, so staging keeps today's live services."
   ],
@@ -10,14 +9,14 @@
     "development": {
       "identityStore": {
         "url": "https://store-dev.coasys.app",
-        "keys": ["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]
+        "keys": ["z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166"]
       },
       "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
       "holochainRelay": "http://bootstrap.ad4m.dev:4433",
       "hostingIndex": "https://hosting-dev.coasys.app",
       "linkServer": "https://link-dev.coasys.app",
       "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
-      "unytTrustedSigners": ["TODO-development-unyt-signer"],
+      "unytTrustedSigners": ["uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"],
       "webApp": "https://dev.coasys.app"
     },
     "staging": {

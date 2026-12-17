@@ -16,7 +16,7 @@
   "identityStore": {
     "url": "https://store-dev.coasys.app",
     "keys": [
-      "z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"
+      "z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166"
     ]
   },
   "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
@@ -25,7 +25,7 @@
   "linkServer": "https://link-dev.coasys.app",
   "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
   "unytTrustedSigners": [
-    "TODO-development-unyt-signer"
+    "uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"
   ],
   "webApp": "https://dev.coasys.app"
 }

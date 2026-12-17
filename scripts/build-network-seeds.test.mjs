@@ -25,12 +25,13 @@ test('every seed names its network and shares today\'s language hashes', () => {
 test('the network values: development on coasys.app, staging on today\'s services, production on #2206\'s store', () => {
   const s = (n) => JSON.parse(fs.readFileSync(seedPath(n), 'utf8'))
   assert.strictEqual(s('development').hostingIndex, 'https://hosting-dev.coasys.app')
-  assert.match(s('development').unytTrustedSigners[0], /^TODO/, 'the dev signer is a marked placeholder')
+  assert.deepStrictEqual(s('development').unytTrustedSigners, ['uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy'], 'the dev signer is hosting-dev\'s test signer')
+  assert.deepStrictEqual(s('development').identityStore.keys, ['z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166'], 'the dev store key is store-dev\'s head key')
   assert.strictEqual(s('staging').identityStore.url, 'https://store.ad4m.dev')
   assert.strictEqual(s('staging').hostingIndex, 'https://hosting.ad4m.dev')
   assert.strictEqual(s('production').identityStore.url, 'https://store.coasys.id')
   assert.deepStrictEqual(s('production').identityStore.keys, [], 'production keys come from the seal step')
-  for (const n of ['staging', 'production']) assert.ok(!s(n).unytTrustedSigners.some((k) => k.startsWith('TODO')))
+  for (const n of ['development', 'staging', 'production']) assert.ok(!s(n).unytTrustedSigners.some((k) => k.startsWith('TODO')))
 })
 
 test('a profile that lacks a field, or names a plain-http service, is refused', () => {

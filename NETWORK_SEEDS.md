@@ -59,12 +59,14 @@ fields inherit the explicitly selected network's embedded defaults for one relea
 Development hosting index `https://hosting-dev.coasys.app` is running in test-signer mode
 (private Unyt network seed `coasys-dev-hf-1`). The signed provision carries that payment
 network's modifiers; this AD4M seed does not invent a second source of Unyt DNA modifiers.
-Until its signer key is committed, development-only `AD4M_UNYT_TRUSTED_SIGNERS` and URL
-overrides remain available for intentional testing, with a warning.
+Development-only `AD4M_UNYT_TRUSTED_SIGNERS` and URL overrides remain available for
+intentional testing, with a warning.
 
-- Development Unyt signer: `TODO-development-unyt-signer` until Marvin supplies the public
-  key. It is not replaced with the production signer; development joining fails closed.
-- Development identity-store key: today's staging public key pending the dev store's key.
+- Development Unyt signer: `uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy`, the
+  signer hosting-dev.coasys.app signs with.
+- Development identity-store key: `z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166`, the head
+  key store-dev.coasys.app serves. It was made on the dev host under the dev-only exception; if a
+  human-made key replaces it, update `networks.json` and regenerate the development seed.
 - Staging deliberately keeps today's live `*.ad4m.dev` services and current worker gateway;
   the proposed `*-staging.coasys.app` services are not live yet.
 - Production store remains `https://store.coasys.id` as #2206 uses; `.app` versus `.id` is

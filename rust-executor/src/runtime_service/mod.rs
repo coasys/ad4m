@@ -782,7 +782,7 @@ mod tests {
             store,
             IdentityStoreSeed {
                 url: "https://store-dev.coasys.app".into(),
-                keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
+                keys: vec!["z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166".into()],
             }
         );
         let seed_source = crate::identity::StoreSource::Seed;
