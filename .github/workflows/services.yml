@@ -2,12 +2,17 @@ name: Services
 
 # The identity store and the link server as container images, deployed on push to a branch:
 #
-#   push to `staging` or `main`
-#     -> changes:     which of the two services the push changed
+#   push to `staging` or `main` that touches a service's sources
+#     -> plan:        the environment of the branch
 #     -> per service: tests, then the image ghcr.io/coasys/<service>:<commit sha> is built and pushed
-#     -> deploy:      `deploy <service> <image>` by digest over SSH to the environment of the branch
-#                     (`staging` -> staging, `main` -> production), then the public health URL.
-#                     Production waits for a reviewer of the `production` environment.
+#     -> deploy:      each service whose image was pushed, by digest over SSH to the environment of
+#                     the branch (`staging` -> staging, `main` -> production), then the public
+#                     health URL. Production waits for a reviewer of the `production` environment.
+#
+# Every push run deploys both services from the commit it ran for, so the hosts follow the
+# branch head even when an earlier deploy failed. One run per branch at a time: a newer push
+# replaces a run still waiting, and an older run never deploys after a newer one. A service whose
+# build fails is not deployed; the other one still is.
 #
 # By hand (Run workflow): pick the branch `staging` or `main`, a service and the full commit
 # sha whose image is in ghcr.io. The run deploys that image to the branch's environment: a
@@ -65,43 +70,36 @@ on:
         required: true
         type: string
 
-# A pull request run replaces the older run of its branch. A push or dispatch run is never
-# cancelled or replaced.
+# One run per branch at a time. A pull request run cancels the older run of its branch. A push or
+# dispatch run is never cancelled while it runs; a newer one replaces it while it waits.
 concurrency:
-  group: services-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: services-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  changes:
+  plan:
     runs-on: ubuntu-latest
     outputs:
-      identity_store: ${{ steps.plan.outputs.identity_store }}
-      link_server: ${{ steps.plan.outputs.link_server }}
+      # true unless a dispatch: build and test both images.
+      build: ${{ steps.plan.outputs.build }}
       # JSON list of the services to deploy; [] on a pull request.
       services: ${{ steps.plan.outputs.services }}
       # The GitHub environment of the branch; empty on a pull request.
       environment: ${{ steps.plan.outputs.environment }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
       - name: Plan
         id: plan
         env:
           EVENT: ${{ github.event_name }}
           BRANCH: ${{ github.ref_name }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
           INPUT_SERVICE: ${{ inputs.service }}
           INPUT_COMMIT: ${{ inputs.commit }}
         run: |
           set -euo pipefail
-          identity_store=false
-          link_server=false
+          build=true
           services='[]'
           environment=''
 
@@ -116,45 +114,26 @@ jobs:
           fi
 
           case "$EVENT" in
-            pull_request)
-              # The paths filter already limited the run: build and test both.
-              identity_store=true
-              link_server=true ;;
+            pull_request) ;;
             workflow_dispatch)
+              build=false
               if ! printf '%s' "$INPUT_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
                 echo "::error::'$INPUT_COMMIT' is not a full commit sha (40 lower-case hex digits)"
                 exit 1
               fi
               services=$(jq -nc --arg s "$INPUT_SERVICE" '[$s]') ;;
-            *)
-              # Shared by both images: the workflow and the deploy action.
-              common=(.github/workflows/services.yml .github/actions/deploy-service)
-              identity_store_paths=(identity-store ad4m-hash-chain ad4m-identity-core ad4m-ldk/rust Cargo.toml Cargo.lock "${common[@]}")
-              link_server_paths=(link-server "${common[@]}")
-              # A new branch (all-zero `before`) or a `before` that cannot be fetched: both changed.
-              if printf '%s' "$BEFORE" | grep -Eq '^0+$' ||
-                 ! git fetch --no-tags --depth=1 origin "$BEFORE"; then
-                identity_store=true
-                link_server=true
-              else
-                git diff --quiet "$BEFORE" "$AFTER" -- "${identity_store_paths[@]}" || identity_store=true
-                git diff --quiet "$BEFORE" "$AFTER" -- "${link_server_paths[@]}" || link_server=true
-              fi
-              services=$(jq -nc --arg a "$identity_store" --arg b "$link_server" \
-                '[if $a == "true" then "identity-store" else empty end,
-                  if $b == "true" then "link-server" else empty end]') ;;
+            *) services='["identity-store","link-server"]' ;;
           esac
 
           {
-            echo "identity_store=$identity_store"
-            echo "link_server=$link_server"
+            echo "build=$build"
             echo "services=$services"
             echo "environment=$environment"
           } >> "$GITHUB_OUTPUT"
 
   identity-store:
-    needs: changes
-    if: needs.changes.outputs.identity_store == 'true'
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -206,8 +185,8 @@ jobs:
           cache-from: type=gha,scope=identity-store
 
   link-server:
-    needs: changes
-    if: needs.changes.outputs.link_server == 'true'
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -262,25 +241,24 @@ jobs:
           cache-to: type=gha,mode=max,scope=link-server
 
   deploy:
-    needs: [changes, identity-store, link-server]
-    # The services this run built and pushed (push), or the dispatched one. A failed build
-    # blocks every deploy of the run; a skipped build job is no failure.
+    needs: [plan, identity-store, link-server]
+    # Both services on a push, or the dispatched one. Each matrix leg needs only its own image:
+    # a service whose build failed has no digest, and its leg fails in Plan.
     if: >-
-      !cancelled() && needs.changes.result == 'success' &&
-      needs.changes.outputs.services != '[]' &&
-      !contains(needs.*.result, 'failure')
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.services != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        service: ${{ fromJSON(needs.changes.outputs.services) }}
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
     # The environment's secrets and variables: the deploy key, the host and its key. Production
     # waits here for its required reviewers.
-    environment: ${{ needs.changes.outputs.environment }}
+    environment: ${{ needs.plan.outputs.environment }}
     # One deploy per service and environment; a running deploy is never cancelled. A third
     # request replaces the one waiting (GitHub keeps one pending run per group).
     concurrency:
-      group: deploy-${{ matrix.service }}-${{ needs.changes.outputs.environment }}
+      group: deploy-${{ matrix.service }}-${{ needs.plan.outputs.environment }}
       cancel-in-progress: false
     timeout-minutes: 20
     permissions:
@@ -307,7 +285,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           SERVICE: ${{ matrix.service }}
-          ENVIRONMENT: ${{ needs.changes.outputs.environment }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
           COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.commit || github.sha }}
           IDENTITY_STORE_DIGEST: ${{ needs.identity-store.outputs.digest }}
           LINK_SERVER_DIGEST: ${{ needs.link-server.outputs.digest }}

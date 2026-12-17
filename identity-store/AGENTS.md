@@ -520,7 +520,7 @@ cargo fmt -p identity-store --check
 docker build -f identity-store/Dockerfile --target test .
 ```
 
-Images: a push to the branch `staging` or `main` that changes the store's sources makes
+Images: a push to the branch `staging` or `main` that touches the store's or the link server's sources makes
 `.github/workflows/services.yml` run the tests and push `ghcr.io/coasys/identity-store:<commit sha>`.
 Deploy by the digest.
 

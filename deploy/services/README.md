@@ -40,14 +40,19 @@ if present) into that volume before the first deploy.
 ## How a deploy runs
 
 ```
-push to the branch staging (or main), which changes a service
-  -> Services (.github/workflows/services.yml)
-       changes     which services the push changed
-       <service>   tests, then pushes ghcr.io/coasys/<service>:<commit sha>
+push to the branch staging (or main) that touches a service's sources
+  -> Services (.github/workflows/services.yml), one run per branch at a time
+       plan        the environment of the branch
+       <service>   both services: tests, then pushes ghcr.io/coasys/<service>:<commit sha>
        deploy      environment staging (branch staging) or production (branch main; waits for
                    its reviewers): ssh <host> deploy <service> <image>@<digest>, then the
-                   public health URL
+                   public health URL (a service whose build failed is not deployed)
 ```
+
+Each run deploys both services from its commit, so a host comes back to the branch head at the
+next run even after a failed deploy. A newer push replaces a run that still waits, and a run
+never starts while an older one of the same branch runs, so an older image never replaces a
+newer one.
 
 `deploy.sh` pulls the image by digest, replaces the container (same name, the environment's
 volume and port), waits for it to run and answer its health URL (`/v1/health` for the store,
