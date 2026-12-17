@@ -2,16 +2,15 @@
 const test = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
-const { execFileSync, spawnSync } = require('node:child_process')
+const { spawnSync } = require('node:child_process')
 const os = require('node:os')
 const path = require('node:path')
 const {
-  SEED_FILES,
+  SEEDS_DIR,
   DEFAULT_FILE,
   DEFAULT_MARKER,
   STAGING_STORE_URL,
   networkOf,
-  sealSeed,
   sealNetworkSeed,
   parseDefault,
   seedText,
@@ -19,98 +18,69 @@ const {
 } = require('./network-seed.cjs')
 const { storeConfig } = require('./we-store-config.cjs')
 
-const committed = JSON.parse(fs.readFileSync(SEED_FILES[0], 'utf8'))
+const seedsDir = SEEDS_DIR
+const networkSeed = (n) => JSON.parse(fs.readFileSync(path.join(seedsDir, `${n}.json`), 'utf8'))
+const stagingKeys = networkSeed('staging').identityStore.keys
+const committed = networkSeed('development')
 const production = { PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.id', PRODUCTION_IDENTITY_STORE_KEYS: ' zProdKey , zNext ' }
 
-test('the committed seeds are development, with the staging store, and are the same file twice', () => {
-  assert.strictEqual(committed.network, 'development', 'the committed seed names the network, so a build nobody sealed is a development one')
-  assert.strictEqual(networkOf(committed), 'development')
-  assert.strictEqual(committed.identityStore.url, STAGING_STORE_URL)
-  assert.strictEqual(fs.readFileSync(SEED_FILES[0], 'utf8'), fs.readFileSync(SEED_FILES[1], 'utf8'))
-  assert.strictEqual(seedText(committed), fs.readFileSync(SEED_FILES[0], 'utf8'), 'the file is written the way seedText writes it')
-})
-
-test('a sealed production seed is sealed again only to the same store, never to a staging key', () => {
-  const sealed = sealSeed(committed, 'production', production)
-  assert.deepStrictEqual(sealSeed(sealed, 'production', production), sealed)
-  const stagingKey = committed.identityStore.keys[0]
-  const withStagingKey = { ...production, PRODUCTION_IDENTITY_STORE_KEYS: `zProdKey,${stagingKey}` }
-  assert.throws(() => sealSeed(sealed, 'production', withStagingKey), /sealed to a production store already/)
-  const otherUrl = { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://other.example' }
-  assert.throws(() => sealSeed(sealed, 'production', otherUrl), /sealed to a production store already/)
-})
-
-test('a staging seal names staging and nothing else, and ignores the production variables', () => {
-  const sealed = sealSeed(committed, 'staging', production)
-  assert.strictEqual(sealed.network, 'staging')
-  const { network: _a, ...rest } = sealed
-  const { network: _b, ...original } = committed
-  assert.deepStrictEqual(rest, original)
-  assert.deepStrictEqual(sealSeed(sealed, 'staging', {}), sealed, 'sealing twice changes nothing')
-  assert.strictEqual(networkOf(sealSeed(sealed, 'development', {})), 'development', 'a staging seed can be sealed back to development')
-})
-
-test('a seed from before the field is staging, and a development seal names development', () => {
-  const { network: _was, ...old } = committed
-  assert.strictEqual(networkOf(old), 'staging')
-  assert.strictEqual(sealSeed(old, 'development', {}).network, 'development')
-})
-
-test('a production seal swaps the store and names the network, and nothing else', () => {
-  const sealed = sealSeed(committed, 'production', production)
-  assert.deepStrictEqual(sealed.identityStore, { url: 'https://store.coasys.id', keys: ['zProdKey', 'zNext'] })
-  assert.strictEqual(sealed.network, 'production')
-  const { identityStore: _a, network: _b, ...rest } = sealed
-  const { identityStore: _c, network: _d, ...original } = committed
-  assert.deepStrictEqual(rest, original)
-})
-
-test('a production seal fails, naming the variables, when the store is not given', () => {
-  for (const env of [{}, { PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.id' }, { PRODUCTION_IDENTITY_STORE_KEYS: 'zProdKey' }, { ...production, PRODUCTION_IDENTITY_STORE_KEYS: ' , ' }]) {
-    assert.throws(() => sealSeed(committed, 'production', env), /PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS/)
-  }
-})
-
-test('a production seal refuses the staging store, its keys and a plain-http store', () => {
-  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: `${STAGING_STORE_URL}/` }), /is the staging store/)
-  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_KEYS: committed.identityStore.keys[0] }), /staging key/)
-  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'http://store.coasys.id' }), /not an https URL/)
-  assert.throws(() => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://example.com:bad' }), /not an https URL/)
-})
-
-test('a production seal refuses the staging store in any spelling of its origin', () => {
-  for (const spelling of ['https://STORE.AD4M.DEV', 'https://store.ad4m.dev:443', 'https://Store.Ad4m.Dev:443/', 'https://store.ad4m.dev/some/path']) {
-    assert.throws(
-      () => sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: spelling }),
-      /is the staging store/,
-      spelling,
+test('every committed seed names its own network, and the default is development', () => {
+  for (const network of ['development', 'staging', 'production']) {
+    assert.strictEqual(networkOf(networkSeed(network)), network)
+    assert.strictEqual(
+      seedText(networkSeed(network)),
+      fs.readFileSync(path.join(seedsDir, `${network}.json`), 'utf8'),
+      `${network}.json is written the way seedText writes it`,
     )
   }
-  // Another port is another origin, and another host is another store.
-  sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev:8443' })
-  sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev.example' })
+  assert.strictEqual(parseDefault(fs.readFileSync(DEFAULT_FILE, 'utf8')), 'development', 'a build nobody sealed is a development build')
+  assert.strictEqual(committed.identityStore.url, 'https://store-dev.coasys.app')
+  assert.strictEqual(networkSeed('staging').identityStore.url, STAGING_STORE_URL)
 })
 
-test('a production seed is never turned into a staging or development one', () => {
-  const sealed = sealSeed(committed, 'production', production)
-  assert.throws(() => sealSeed(sealed, 'staging', {}), /production seed/)
-  assert.throws(() => sealSeed(sealed, 'development', {}), /production seed/)
-  assert.throws(() => sealSeed(committed, 'testnet', {}), /development, staging or production/)
+test('a seed without a network, or with a network that is none of the three, is refused', () => {
+  assert.throws(() => networkOf({}), /development, staging or production/)
   assert.throws(() => networkOf({ network: 'testnet' }), /development, staging or production/)
 })
 
-test('an environment store override works on a staging seed and is refused on a production one', () => {
+test('a production network seed is sealed only to the store networks.json names, never with a staging key', () => {
+  const prod = sealNetworkSeed(networkSeed('production'), 'production', production, stagingKeys)
+  assert.deepStrictEqual(prod.identityStore, { url: 'https://store.coasys.id', keys: ['zProdKey', 'zNext'] })
+  const { identityStore: _a, ...rest } = prod
+  const { identityStore: _b, ...original } = networkSeed('production')
+  assert.deepStrictEqual(rest, original, 'sealing replaces the store and nothing else')
+  assert.deepStrictEqual(sealNetworkSeed(prod, 'production', production, stagingKeys), prod, 'sealing twice changes nothing')
+  assert.throws(() => sealNetworkSeed(networkSeed('production'), 'production', {}, stagingKeys), /PRODUCTION_IDENTITY_STORE_URL/)
+  assert.throws(
+    () => sealNetworkSeed(networkSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.app' }, stagingKeys),
+    /not the one networks.json names/,
+  )
+  assert.throws(
+    () => sealNetworkSeed(networkSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_KEYS: stagingKeys[0] }, stagingKeys),
+    /staging key/,
+  )
+  assert.throws(
+    () => sealNetworkSeed(networkSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: `${STAGING_STORE_URL}/` }, stagingKeys),
+    /is the staging store/,
+  )
+  assert.throws(
+    () => sealNetworkSeed(networkSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'http://store.coasys.id' }, stagingKeys),
+    /not an https URL/,
+  )
+  assert.deepStrictEqual(sealNetworkSeed(networkSeed('staging'), 'staging', {}, stagingKeys), networkSeed('staging'))
+  assert.throws(() => sealNetworkSeed(networkSeed('staging'), 'production', production, stagingKeys), /names the network "staging"/)
+  assert.throws(() => sealNetworkSeed(networkSeed('staging'), 'testnet', production, stagingKeys), /names the network "staging"/)
+})
+
+test('an environment store override works on a development seed and is refused on a production one', () => {
   const env = { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787', AD4M_IDENTITY_STORE_KEYS: 'zLocal' }
   assert.deepStrictEqual(storeConfig(committed, env), { url: 'http://localhost:8787', keys: 'zLocal' })
-  const sealed = sealSeed(committed, 'production', production)
+  const sealed = sealNetworkSeed(networkSeed('production'), 'production', production, stagingKeys)
   assert.throws(() => storeConfig(sealed, env), /production seed/)
   assert.throws(() => storeConfig(sealed, { AD4M_IDENTITY_STORE_URL: 'http://localhost:8787' }), /production seed/)
   assert.deepStrictEqual(storeConfig(sealed, {}), { url: 'https://store.coasys.id', keys: 'zProdKey,zNext' })
 })
 
-const seedsDir = path.join(__dirname, '..', 'seeds')
-const networkSeed = (n) => JSON.parse(fs.readFileSync(path.join(seedsDir, `${n}.json`), 'utf8'))
-const stagingKeys = networkSeed('staging').identityStore.keys
 /** A fake build: all three seeds compiled in, and the default marker of `network`. */
 const fakeBuild = (network, seeds = {}) =>
   Buffer.from(
@@ -138,104 +108,74 @@ test('a built file is checked by its default marker, and every build holds all t
   assert.throws(() => checkBuilt(Buffer.from(`${seedText(networkSeed('staging'))} ${DEFAULT_MARKER}stagingx`), networkSeed('staging'), 'staging'), /default marker/)
 })
 
-test('a production network seed is sealed only to the store networks.json names, never with a staging key', () => {
-  const prod = sealNetworkSeed(networkSeed('production'), 'production', production, stagingKeys)
-  assert.deepStrictEqual(prod.identityStore, { url: 'https://store.coasys.id', keys: ['zProdKey', 'zNext'] })
-  assert.deepStrictEqual(sealNetworkSeed(prod, 'production', production, stagingKeys), prod, 'sealing twice changes nothing')
-  assert.throws(() => sealNetworkSeed(networkSeed('production'), 'production', {}, stagingKeys), /PRODUCTION_IDENTITY_STORE_URL/)
-  assert.throws(
-    () => sealNetworkSeed(networkSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.app' }, stagingKeys),
-    /not the one networks.json names/,
-  )
-  assert.throws(
-    () => sealNetworkSeed(networkSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_KEYS: stagingKeys[0] }, stagingKeys),
-    /staging key/,
-  )
-  assert.deepStrictEqual(sealNetworkSeed(networkSeed('staging'), 'staging', {}, stagingKeys), networkSeed('staging'))
-  assert.throws(() => sealNetworkSeed(networkSeed('staging'), 'production', production, stagingKeys), /names the network "staging"/)
-})
-
 test('the committed default network is development', () => {
   assert.strictEqual(parseDefault(fs.readFileSync(DEFAULT_FILE, 'utf8')), 'development')
   assert.throws(() => parseDefault('testnet'), /development, staging or production/)
 })
 
-test('the command seals a copy of the seed files for production and fails without the variables', () => {
+/** A copy of the repo the script can seal: scripts/network-seed.cjs and seeds/. */
+const repoCopy = () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-'))
   fs.mkdirSync(path.join(root, 'scripts'))
-  fs.mkdirSync(path.join(root, 'rust-executor', 'src'), { recursive: true })
-  fs.mkdirSync(path.join(root, 'cli'))
   fs.copyFileSync(path.join(__dirname, 'network-seed.cjs'), path.join(root, 'scripts', 'network-seed.cjs'))
-  for (const file of SEED_FILES) fs.copyFileSync(file, path.join(root, path.relative(path.join(__dirname, '..'), file)))
   fs.cpSync(seedsDir, path.join(root, 'seeds'), { recursive: true })
-  const run = (env) =>
-    spawnSync(process.execPath, [path.join(root, 'scripts', 'network-seed.cjs'), 'production'], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
+  return root
+}
+const runIn = (root, network, env = {}) =>
+  spawnSync(process.execPath, [path.join(root, 'scripts', 'network-seed.cjs'), network], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
 
-  const failed = run({})
+test('the command seals seeds/production.json and the default, and fails without the variables', () => {
+  const root = repoCopy()
+
+  const failed = runIn(root, 'production')
   assert.strictEqual(failed.status, 1)
   assert.match(failed.stderr, /PRODUCTION_IDENTITY_STORE_URL/)
-  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(root, 'cli', 'mainnet_seed.json'), 'utf8')).network, 'development', 'nothing written on failure')
   assert.strictEqual(fs.readFileSync(path.join(root, 'seeds', 'default-network.txt'), 'utf8'), 'development', 'default unchanged on failure')
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(root, 'seeds', 'production.json'), 'utf8')).identityStore.keys, [], 'seed unchanged on failure')
 
-  const ok = run(production)
+  const ok = runIn(root, 'production', production)
   assert.strictEqual(ok.status, 0, ok.stderr)
-  for (const file of ['cli/mainnet_seed.json', 'rust-executor/src/mainnet_seed.json']) {
-    const seed = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'))
-    assert.strictEqual(seed.network, 'production')
-    assert.strictEqual(seed.identityStore.url, 'https://store.coasys.id')
-  }
+  const sealed = JSON.parse(fs.readFileSync(path.join(root, 'seeds', 'production.json'), 'utf8'))
+  assert.strictEqual(sealed.network, 'production')
+  assert.deepStrictEqual(sealed.identityStore, { url: 'https://store.coasys.id', keys: ['zProdKey', 'zNext'] })
   assert.strictEqual(fs.readFileSync(path.join(root, 'seeds', 'default-network.txt'), 'utf8'), 'production')
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(root, 'seeds', 'production.json'), 'utf8')).identityStore.keys, ['zProdKey', 'zNext'])
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(root, 'seeds', 'staging.json'), 'utf8')), networkSeed('staging'), 'other seeds untouched')
   // The run twice: a sealed seed is sealed again to the same store.
-  assert.strictEqual(run(production).status, 0)
+  assert.strictEqual(runIn(root, 'production', production).status, 0)
 })
 
-test('the staging command seals both seed files of a copy as staging, and a production seed is refused', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-staging-'))
-  fs.mkdirSync(path.join(root, 'scripts'))
-  fs.mkdirSync(path.join(root, 'rust-executor', 'src'), { recursive: true })
-  fs.mkdirSync(path.join(root, 'cli'))
-  fs.copyFileSync(path.join(__dirname, 'network-seed.cjs'), path.join(root, 'scripts', 'network-seed.cjs'))
-  for (const file of SEED_FILES) fs.copyFileSync(file, path.join(root, path.relative(path.join(__dirname, '..'), file)))
-  fs.cpSync(seedsDir, path.join(root, 'seeds'), { recursive: true })
-  const run = (network, env = {}) =>
-    spawnSync(process.execPath, [path.join(root, 'scripts', 'network-seed.cjs'), network], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
-  const networkIn = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8')).network
+test('the staging command seals the default, and a production default is not turned back', () => {
+  const root = repoCopy()
 
-  const ok = run('staging')
-  assert.strictEqual(ok.status, 0, ok.stderr)
-  for (const file of ['cli/mainnet_seed.json', 'rust-executor/src/mainnet_seed.json']) assert.strictEqual(networkIn(file), 'staging')
+  assert.strictEqual(runIn(root, 'staging').status, 0)
   assert.strictEqual(fs.readFileSync(path.join(root, 'seeds', 'default-network.txt'), 'utf8'), 'staging')
-  assert.strictEqual(fs.readFileSync(path.join(root, 'cli', 'mainnet_seed.json'), 'utf8'), fs.readFileSync(path.join(root, 'rust-executor', 'src', 'mainnet_seed.json'), 'utf8'))
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(root, 'seeds', 'staging.json'), 'utf8')), networkSeed('staging'), 'the seed is not rewritten')
 
-  assert.strictEqual(run('production', production).status, 0)
-  const refused = run('staging')
+  assert.strictEqual(runIn(root, 'production', production).status, 0)
+  const refused = runIn(root, 'staging')
   assert.strictEqual(refused.status, 1)
-  assert.match(refused.stderr, /production seed/)
-  assert.strictEqual(networkIn('cli/mainnet_seed.json'), 'production')
+  assert.match(refused.stderr, /production already/)
   assert.strictEqual(fs.readFileSync(path.join(root, 'seeds', 'default-network.txt'), 'utf8'), 'production')
+  const devRefused = runIn(root, 'development')
+  assert.strictEqual(devRefused.status, 1)
 })
 
-test('the test runner packages its seed under the network of the release it downloads', () => {
+test('the test runner packages the production seed for the release it downloads', () => {
   // test-runner downloads `releases/latest`: the newest release that is not a prerelease, which is
-  // production's (staging releases are prereleases), and `init`s it with the packaged seed.
-  const fixture = path.join(__dirname, '..', 'tests', 'js', 'bootstrapSeed.json')
-  assert.strictEqual(networkOf(JSON.parse(fs.readFileSync(fixture, 'utf8'))), 'development', 'the source-built fixture stays development')
+  // production's (staging releases are prereleases), and `init`s it with the packaged seed. A
+  // production executor pins its service URLs to its compiled-in production seed, so the packaged
+  // seed is seeds/production.json itself: name-network checks it names production.
+  const fixture = path.join(__dirname, '..', 'seeds', 'production.json')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-runner-'))
   const copy = path.join(dir, 'bootstrapSeed.json')
   const run = (network) => spawnSync(process.execPath, [path.join(__dirname, 'network-seed.cjs'), 'name-network', network, fixture, copy], { encoding: 'utf8' })
 
   const ok = run('production')
   assert.strictEqual(ok.status, 0, ok.stderr)
-  const packaged = JSON.parse(fs.readFileSync(copy, 'utf8'))
-  assert.strictEqual(packaged.network, 'production')
-  const { network: _a, ...restPackaged } = packaged
-  const { network: _b, ...restFixture } = JSON.parse(fs.readFileSync(fixture, 'utf8'))
-  assert.deepStrictEqual(restPackaged, restFixture, 'only the network differs')
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(copy, 'utf8')), networkSeed('production'))
 
   assert.strictEqual(run('nowhere').status, 1)
   // The prepublish step of the package is that command, for production.
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'test-runner', 'package.json'), 'utf8'))
-  assert.match(pkg.scripts.prepublishOnly, /network-seed\.cjs name-network production \.\.\/tests\/js\/bootstrapSeed\.json \.\/bootstrapSeed\.json/)
+  assert.match(pkg.scripts.prepublishOnly, /network-seed\.cjs name-network production \.\.\/seeds\/production\.json \.\/bootstrapSeed\.json/)
 })

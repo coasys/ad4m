@@ -50,7 +50,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds plain JavaScript system languages that need no Holochain and no central service. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
-**Bootstrap seed** (`BootstrapSeed`, `mainnet_seed.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
+**Bootstrap seed** (`BootstrapSeed`, `seeds/<network>.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 

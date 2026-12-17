@@ -2,7 +2,7 @@
 // Writes seeds/<network>.json for one or every network from two sources:
 //   - networks.json: the public endpoints of the network (identity store, Holochain bootstrap and
 //     relay, hosting index, link server, bootstrap store gateway, Unyt trusted signers, web app);
-//   - a language seed (default rust-executor/src/mainnet_seed.json): the language hashes and the
+//   - a language seed (default seeds/development.json): the language hashes and the
 //     language-language bundle.
 // Every executor and CLI build compiles in all three seeds; seeds/default-network.txt names the one
 // a build uses when `init` is not given --network (scripts/network-seed.cjs writes it).
@@ -21,7 +21,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const NETWORKS = ['development', 'staging', 'production']
 export const SEEDS_DIR = path.join(ROOT, 'seeds')
 export const NETWORKS_FILE = path.join(ROOT, 'networks.json')
-export const LANGUAGE_SEED = path.join(ROOT, 'rust-executor', 'src', 'mainnet_seed.json')
+export const LANGUAGE_SEED = path.join(SEEDS_DIR, 'development.json')
 /** The fields a seed takes from the language seed, in the order they are written. */
 export const LANGUAGE_FIELDS = [
   'trustedAgents',
@@ -84,7 +84,7 @@ export function buildSeed(network, profile, languages) {
   return seed
 }
 
-/** How a seed file is written: two-space JSON and no final newline, like mainnet_seed.json. */
+/** How a seed file is written: two-space JSON and no final newline, like the committed seeds. */
 export const seedText = (seed) => JSON.stringify(seed, null, 2)
 
 /** Writes (or with `check`, compares) the seeds of `networks`; returns the names that differ. */

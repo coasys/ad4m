@@ -10,11 +10,11 @@ The **bootstrap seed** (`BootstrapSeed`) is a JSON file that names the languages
 
 When the seed languages load (the executor's whole boot order is on [Executor startup](../../agents/executor/startup.md)):
 
-1. `init` writes the seed to `<data>/mainnet_seed.seed` (the built-in `mainnet_seed.json`, or `--network-bootstrap-seed <file>`). `RuntimeService::init_global_instance` reads it.
+1. `init` writes the seed to `<data>/mainnet_seed.seed` (the built-in `seeds/<network>.json`, or `--network-bootstrap-seed <file>`). `RuntimeService::init_global_instance` reads it.
 2. On agent generate or unlock (`agent_ws.rs`), `load_core_system_languages` loads the language language from the inline bundle, then the agent, neighbourhood and perspective languages by address, in parallel, and registers the aliases.
 3. With `run_holochain`, `conductor_startup.rs` starts the Holochain conductor in the background and, once the system languages have loaded, runs `load_link_and_installed_languages` (not with `language_language_only`): the known link languages, then every other `languages/<addr>/bundle.js`. Without `run_holochain`, neither runs at unlock.
 
-`ad4m dev generate-bootstrap` builds the default seed from [cli/seed_proto.json](../../../cli/seed_proto.json). The proto's `trustedAgents` must include the publishing agent, and its `seedOutputs` are the two seed copies, `cli/mainnet_seed.json` and `rust-executor/src/mainnet_seed.json`. The seed it writes names the network of the build that ran it (`development` for an unsealed build). It works in `~/.ad4m-publish` with the network's suffix, which holds a copy of the publishing agent. On every push to dev that changes the proto or a language it names, the [bootstrap-publish.yml](../../../.github/workflows/bootstrap-publish.yml) workflow publishes the languages and commits the seed:
+`ad4m dev generate-bootstrap` builds the development seed from [cli/seed_proto.json](../../../cli/seed_proto.json). The proto's `trustedAgents` must include the publishing agent, and its `seedOutputs` is `seeds/development.json`. The seed it writes names the network of the build that ran it (`development` for an unsealed build) and takes its services and identity store from that network's compiled-in seed; `scripts/build-network-seeds.mjs` then propagates the language fields to the other networks' seeds. It works in `~/.ad4m-publish` with the network's suffix, which holds a copy of the publishing agent. On every push to dev that changes the proto or a language it names, the [bootstrap-publish.yml](../../../.github/workflows/bootstrap-publish.yml) workflow publishes the languages and commits the seed:
 
 | Role | Package |
 |---|---|
@@ -33,7 +33,7 @@ On the default seed, the language language and the neighbourhood language use on
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/mainnet_seed.json](../../../rust-executor/src/mainnet_seed.json), [rust-executor/src/globals.rs](../../../rust-executor/src/globals.rs) (`MAINNET_JSON`), [rust-executor/src/init.rs](../../../rust-executor/src/init.rs) (`write_seed_config`).
+- [seeds/](../../../seeds), [rust-executor/src/globals.rs](../../../rust-executor/src/globals.rs) (`MAINNET_JSON`), [rust-executor/src/init.rs](../../../rust-executor/src/init.rs) (`write_seed_config`).
 - [rust-executor/src/runtime_service/mod.rs](../../../rust-executor/src/runtime_service/mod.rs): `BootstrapSeed`, `RuntimeService`, known link languages (seed + DB table `known_link_languages`).
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `load_core_system_languages`; [conductor_languages.rs](../../../rust-executor/src/languages/conductor_languages.rs).
 - [rust-executor/src/holochain_service/conductor_startup.rs](../../../rust-executor/src/holochain_service/conductor_startup.rs), [rust-executor/src/api/agent_ws.rs](../../../rust-executor/src/api/agent_ws.rs): when the loads run.

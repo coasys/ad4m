@@ -1,31 +1,30 @@
 #!/usr/bin/env node
 // The network a build belongs to, fixed when it is built. Every ad4m and WE build is for exactly one
-// network, development, staging or production, named by the `network` of the seed it compiles in
-// (rust-executor/src/mainnet_seed.json, copied to cli/mainnet_seed.json). The committed seed is
-// development's: a source build and every build nobody sealed is a development build, with its own
-// data folder and custody keys, and the staging identity store. A staging release runs
+// network, development, staging or production. The seeds of all three networks live in
+// seeds/<network>.json and are all compiled into every build; seeds/default-network.txt names the
+// one a build uses when `init` is not given --network, and is what a release seals. The committed
+// default is development: a source build and every build nobody sealed is a development build, with
+// its own data folder and custody keys. A staging release runs
 //
 //   node scripts/network-seed.cjs staging
 //
-// before it builds anything, which writes `"network": "staging"` into both seed files of that
-// job's checkout. A production release (publish.yml) runs
+// before it builds anything, which writes `staging` into seeds/default-network.txt of that job's
+// checkout. A production release (publish.yml) runs
 //
 //   node scripts/network-seed.cjs production
 //
-// which writes the production identity store and `"network": "production"` instead. The store comes from the repository variables
-// PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS (comma-separated); the command
-// fails, and so the release, when either is unset. There is no command that turns a production seed
-// into a staging or development one: the executor refuses a seed of the other network (rust-executor
-// runtime_service::Network), and a production executor refuses a store set by config or environment.
+// which also writes the production identity store into seeds/production.json. The store comes from
+// the repository variables PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS
+// (comma-separated); the command fails, and so the release, when either is unset. There is no
+// command that turns a production seed or default into a staging or development one: the executor
+// refuses a seed of the other network (rust-executor runtime_service::Network), and a production
+// executor refuses a store set by config or environment.
 //
-// Since the network seeds (seeds/<network>.json, all three compiled into every build), sealing also
-// writes seeds/default-network.txt: the network a build uses when `init` is not given --network.
-// The executor and CLI compile it in as the marker `ad4m-default-network:<network>` (DEFAULT_MARKER),
-// which `check` looks for. A production seal also writes the production store keys into
-// seeds/production.json. The legacy mainnet_seed.json files are still sealed for one release.
+// The executor and CLI compile default-network.txt in as the marker
+// `ad4m-default-network:<network>` (DEFAULT_MARKER), which `check` looks for.
 //
-//   node scripts/network-seed.cjs development|staging|production   seal the default network, the legacy
-//                                                       seed files and (production) the production seed
+//   node scripts/network-seed.cjs development|staging|production   seal the default network and
+//                                                       (production) the production seed
 //   node scripts/network-seed.cjs name-network <network> <seed file> <copy to write>
 //                                                       write a copy of a seed file that names that
 //                                                       network (a test fixture that a release executor
@@ -38,10 +37,6 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const ROOT = path.join(__dirname, '..')
-const SEED_FILES = [
-  path.join(ROOT, 'rust-executor', 'src', 'mainnet_seed.json'),
-  path.join(ROOT, 'cli', 'mainnet_seed.json'),
-]
 const SEEDS_DIR = path.join(ROOT, 'seeds')
 const DEFAULT_FILE = path.join(SEEDS_DIR, 'default-network.txt')
 /** The text a build compiles in to name its default network; `check` looks for it. */
@@ -53,9 +48,9 @@ const STAGING_STORE_URL = 'https://store.ad4m.dev'
 const STAGING_STORE_ORIGIN = new URL(STAGING_STORE_URL).origin
 const PRODUCTION_VARIABLES = 'PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS'
 
-/** The network a seed belongs to: its `network`, staging when it has none (a seed from before the field). */
+/** The network a seed belongs to: its required `network`. */
 function networkOf(seed) {
-  const network = seed.network ?? 'staging'
+  const network = seed.network
   if (!NETWORKS.includes(network)) {
     throw new Error(`the seed's network is ${JSON.stringify(network)}: it is ${NETWORKS_TEXT}`)
   }
@@ -102,34 +97,6 @@ function productionStore(env, stagingKeys) {
     throw new Error(`the production identity store keys include a staging key (${shared[0]}): a production build cannot trust it`)
   }
   return { url: url.replace(/\/+$/, ''), keys }
-}
-
-/**
- * The seed sealed for `network`. Development and staging keep the committed seed's identity store and
- * take nothing from the environment; they only name the network. Production replaces the identity
- * store with the production one.
- */
-function sealSeed(seed, network, env) {
-  if (!NETWORKS.includes(network)) throw new Error(`the network is ${JSON.stringify(network)}: it is ${NETWORKS_TEXT}`)
-  if (network !== 'production') {
-    if (networkOf(seed) === 'production') throw new Error(`the seed is a production seed, and is not turned into a ${network} one`)
-    const { network: _was, ...rest } = seed
-    return { ...rest, network }
-  }
-  if (networkOf(seed) === 'production') {
-    // Sealed once already: only the same store again. The staging keys are gone from it, so a
-    // different store cannot be checked against them.
-    const again = productionStore(env, [])
-    const had = seed.identityStore
-    if (had?.url !== again.url || JSON.stringify(had?.keys) !== JSON.stringify(again.keys)) {
-      throw new Error('the seed is sealed to a production store already, and is not sealed to another one')
-    }
-    return seed
-  }
-  const { network: _was, ...rest } = seed
-  // The staging keys come from the committed seed, which a production build starts from.
-  const stagingKeys = seed.identityStore?.keys ?? []
-  return { ...rest, identityStore: productionStore(env, stagingKeys), network: 'production' }
 }
 
 /** What a seed file holds, as text: how the committed files are written (no final newline). */
@@ -181,14 +148,12 @@ function checkBuilt(bytes, seed, network) {
 }
 
 module.exports = {
-  SEED_FILES,
   SEEDS_DIR,
   DEFAULT_FILE,
   DEFAULT_MARKER,
   NETWORKS,
   STAGING_STORE_URL,
   networkOf,
-  sealSeed,
   sealNetworkSeed,
   parseDefault,
   seedText,
@@ -213,17 +178,15 @@ if (require.main === module) {
       console.log(`network-seed: ${to} is ${network}'s`)
     } else if (NETWORKS.includes(command)) {
       // Everything is computed before anything is written, so a refusal leaves the checkout as it was.
-      const legacy = SEED_FILES.map((file) => [file, seedText(sealSeed(JSON.parse(fs.readFileSync(file, 'utf8')), command, process.env))])
       const own = path.join(SEEDS_DIR, `${command}.json`)
       const stagingKeys = JSON.parse(fs.readFileSync(path.join(SEEDS_DIR, 'staging.json'), 'utf8')).identityStore?.keys ?? []
       const sealed = sealNetworkSeed(JSON.parse(fs.readFileSync(own, 'utf8')), command, process.env, stagingKeys)
       if (fs.existsSync(DEFAULT_FILE) && parseDefault(fs.readFileSync(DEFAULT_FILE, 'utf8')) === 'production' && command !== 'production') {
         throw new Error(`the default network is production already, and is not turned into ${command}`)
       }
-      for (const [file, text] of legacy) fs.writeFileSync(file, text)
       fs.writeFileSync(own, seedText(sealed))
       fs.writeFileSync(DEFAULT_FILE, command)
-      console.log(`network-seed: the default network is ${command} (seeds/default-network.txt, ${SEED_FILES.length} legacy seed files)`)
+      console.log(`network-seed: the default network is ${command} (seeds/default-network.txt, seeds/${command}.json)`)
     } else {
       throw new Error('usage: network-seed.cjs <development|staging|production> | check <binary> <development|staging|production> | name-network <network> <seed file> <copy>')
     }

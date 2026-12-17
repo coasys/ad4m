@@ -4,8 +4,8 @@ description: >-
   are compiled in; seeds/default-network.txt chooses production for production releases,
   development for unpublished PR checks (matching CircleCI), and staging for other releases.
   A production seal fills seeds/production.json with the production identity store keys and
-  refuses missing production repository variables. Legacy mainnet_seed.json files remain sealed
-  for one release. network-seed.cjs check verifies the binary's default-network marker.
+  refuses missing production repository variables. network-seed.cjs check verifies the binary's
+  default-network marker.
 
 inputs:
   channel:

@@ -149,12 +149,12 @@ gh variable set PRODUCTION_IDENTITY_STORE_URL --repo coasys/ad4m --body https://
 gh variable set PRODUCTION_IDENTITY_STORE_KEYS --repo coasys/ad4m --body 'z6Mk…'
 ```
 
-The staging network's key is the one in the committed seed (`rust-executor/src/mainnet_seed.json`
-and `cli/mainnet_seed.json`, `identityStore.keys`): a new staging key is a change to those two files.
+The staging network's key is the one in the committed seed (`seeds/staging.json`,
+`identityStore.keys`): a new staging key is a change to that file.
 Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
 Clients get the store's public head key from the executor's seed, `identityStore.keys`
-(`rust-executor/src/mainnet_seed.json`), so the seed must name the store's key before clients use it.
+(`seeds/<network>.json`), so the seed must name the store's key before clients use it.
 
 **Moving a store that already runs** (for example a store outside these containers): do not run
 `keygen`. The new container keeps the old key, so the seed and every signed head stay valid.

@@ -200,8 +200,8 @@ fn dangerous_reset_target(canonical: &Path) -> bool {
 /// file — a symlink at a marker name is refused outright (an executor writes no
 /// symlinks there), and anything else is skipped: a directory, so a parent that
 /// merely contains a folder named `ad4m` (a checkout, the CLI's config dir) is
-/// not the executor's, and `mainnet_seed.json` is no marker (the source tree
-/// ships a file by that name).
+/// not the executor's, and `mainnet_seed.json` is no marker (executors before
+/// the networks split wrote a file by that name).
 fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), AnyError> {
     let mut primary = false;
     let mut secondary = 0;
@@ -688,17 +688,15 @@ mod tests {
         check_data_folder_network(dir.path()).unwrap();
     }
 
-    /// A folder whose seed has no `network` is staging's: only a staging build takes it.
+    /// A folder whose seed has no `network` does not parse: its network is unknown, so every
+    /// build refuses it.
     #[test]
-    fn a_data_folder_without_a_network_is_staging() {
+    fn a_data_folder_seed_without_a_network_is_refused() {
         let mut seed: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
         seed.as_object_mut().unwrap().remove("network");
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SEED_FILE), seed.to_string()).unwrap();
-        assert_eq!(
-            check_data_folder_network(dir.path()).is_ok(),
-            built_for() == Network::Staging
-        );
+        assert!(check_data_folder_network(dir.path()).is_err());
     }
 
     /// A data folder with state `init`'s cleanup deletes, a last-seen version old enough to
@@ -983,9 +981,9 @@ mod tests {
         assert!(dir.path().join("other-app/config.toml").exists());
     }
 
-    /// One weak file is no evidence: `mainnet_seed.json` (the name the source
-    /// tree ships its seed under) or a lone `ad4m.log` does not prove the
-    /// folder is the executor's own.
+    /// One weak file is no evidence: `mainnet_seed.json` (the name executors
+    /// before the networks split wrote their seed under) or a lone `ad4m.log`
+    /// does not prove the folder is the executor's own.
     #[test]
     fn reset_refuses_a_single_weak_marker() {
         for marker in ["mainnet_seed.json", "ad4m.log", "last-seen-version"] {

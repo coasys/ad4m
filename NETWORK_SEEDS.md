@@ -1,5 +1,11 @@
 # Network seeds
 
+This first PR separates the identity store, the hosting index and the Unyt signers per
+network, but all three seeds still share the Holochain bootstrap/relay and the same language
+hashes and language-language bundle — so dev and production can still find each other's
+neighbourhoods and share the link server and file gateway that live inside those bundles —
+until PR 2.
+
 Every native executor and CLI contains the development, staging and production seeds in
 `seeds/`. `networks.json` is the public service manifest; regenerate a seed with:
 
@@ -19,8 +25,8 @@ reports the intended per-network values, not proof that these legacy bundles use
 `seeds/default-network.txt` chooses the default, not which seeds are compiled. Release jobs
 continue to use `node scripts/network-seed.cjs staging|production`; the production seal still
 requires `PRODUCTION_IDENTITY_STORE_URL` and `PRODUCTION_IDENTITY_STORE_KEYS`, rejects the
-staging store and its keys, and fills the compiled production seed. The two legacy
-`mainnet_seed.json` files remain available for one release. No CI job auto-commits seeds.
+staging store and its keys, and fills the compiled production seed. `seeds/` is the one
+source of seeds. No CI job auto-commits seeds.
 
 ```sh
 ad4m-executor init --network development
@@ -38,9 +44,9 @@ compiled production seed. The CLI's default hosting index comes from the selecte
 
 ## Runtime descriptor and seed hash
 
-`runtime.info` includes a `network` descriptor with the selected network name, `seedHash`,
+`runtime.info` includes a required `network` descriptor with the selected network name, `seedHash`,
 Holochain bootstrap and relay URLs, hosting index, identity store, link server, bootstrap-store
-gateway and trusted Unyt signers. Older clients may ignore this additive field. Effective
+gateway and trusted Unyt signers. Effective
 Holochain configuration overrides are reflected in the descriptor; the hash identifies the
 seed, not the process configuration.
 
@@ -51,8 +57,8 @@ newline. This restricted contract is not general RFC 8785. The result is `sha256
 hex>`. Example: `{}` hashes to
 `sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`.
 Whitespace and object-key order do not affect the hash; array order and exact bundle/string
-contents do. For legacy seeds the raw JSON file is hashed, while newly introduced missing
-fields inherit the explicitly selected network's embedded defaults for one release.
+contents do. Every seed field is required: a seed file that lacks one does not parse, and the
+executor refuses it rather than filling it from a default.
 
 ## Deployment limits / open decisions
 
