@@ -503,7 +503,10 @@ mod tests {
         std::fs::remove_file(&agent_file).unwrap();
         std::fs::create_dir(&agent_file).unwrap();
 
-        assert!(LiveEnv.end_device(&did, &did).is_err(), "a failed save fails the end");
+        assert!(
+            LiveEnv.end_device(&did, &did).is_err(),
+            "a failed save fails the end"
+        );
         assert!(!wallet.key_exists(&did));
 
         std::fs::remove_dir(&agent_file).unwrap();
