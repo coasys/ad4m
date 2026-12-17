@@ -196,8 +196,10 @@ pub struct RestoreStats {
 /// head of [`restore`] and [`restore_boot`]. Reads the perspective's link
 /// rows, pairs each with the verdict the row kept (trusted only when this
 /// judge's version wrote it, [`crate::identity::verdict::LinkVerdict::from_versioned`])
-/// and its receipt, and resets the verify meter so the rebuild's own checks are
-/// the only ones counted. `progress_label` becomes the boot phase (`perspective <name>`)
+/// and its receipt, and builds the rebuild's own verify meter (the rejudged
+/// rows are its goal) — a local [`crate::agent::signatures::verify_meter::Meter`],
+/// never the thread's, so another restore's plan cannot reset its counts or
+/// goal. `progress_label` becomes the boot phase (`perspective <name>`)
 /// the `restoring`/`verifying` counters post under.
 #[cfg(target_arch = "wasm32")]
 fn plan_restore(
@@ -214,6 +216,7 @@ fn plan_restore(
         )>,
         Vec<(LinkExpression, bool)>,
         Option<String>,
+        crate::agent::signatures::verify_meter::Meter,
     ),
     anyhow::Error,
 > {
@@ -221,7 +224,6 @@ fn plan_restore(
     let rows = crate::db_backend::db_backend().get_link_rows(perspective_uuid)?;
     let read_ms = read_at.elapsed().as_millis() as u64;
 
-    crate::agent::signatures::verify_meter::take();
     let mut rejudged = Vec::new();
     let mut reloads = Vec::with_capacity(rows.len());
     for row in rows {
@@ -238,19 +240,19 @@ fn plan_restore(
         reloads.push((row.link, row.own, verdict, receipt));
     }
     let phase = progress_label.map(|label| format!("perspective {label}"));
+    let mut meter = crate::agent::signatures::verify_meter::Meter::default();
     if let Some(phase) = &phase {
         if !rejudged.is_empty() {
-            crate::agent::signatures::verify_meter::goal(rejudged.len() as u64, phase);
+            meter.goal(rejudged.len() as u64, phase);
         }
     }
-    Ok((read_ms, reloads, rejudged, phase))
+    Ok((read_ms, reloads, rejudged, phase, meter))
 }
 
 /// The shared tail of [`restore`] and [`restore_boot`]: `result` is the
-/// rebuild's return — the verify goal is cleared on it either way — then the
-/// rows the rebuild had to judge get their verdict persisted, so the next
-/// start trusts them too. A reload-skipped link (the metadata vocabulary)
-/// has no row update.
+/// rebuild's return; then the rows the rebuild had to judge get their verdict
+/// persisted, so the next start trusts them too. A reload-skipped link (the
+/// metadata vocabulary) has no row update.
 #[cfg(target_arch = "wasm32")]
 fn finish_restore(
     perspective_uuid: &str,
@@ -259,15 +261,12 @@ fn finish_restore(
     read_ms: u64,
     count: usize,
     rejudged: Vec<(LinkExpression, bool)>,
-    phase: Option<String>,
+    meter: crate::agent::signatures::verify_meter::Meter,
     result: Result<(), anyhow::Error>,
 ) -> Result<RestoreStats, anyhow::Error> {
-    if phase.is_some() {
-        crate::agent::signatures::verify_meter::clear_goal();
-    }
     result?;
     let rebuild_ms = rebuild_at.elapsed().as_millis() as u64;
-    let (verified, verify_ns) = crate::agent::signatures::verify_meter::take();
+    let (verified, verify_ns) = meter.counts();
 
     if !rejudged.is_empty() {
         let mut updates = Vec::with_capacity(rejudged.len());
@@ -301,6 +300,21 @@ fn restore_progress(phase: &String, count: usize) -> impl Fn(usize) + '_ {
     }
 }
 
+/// Runs `f` with this restore's meter installed in the thread's slot, taking
+/// it back before returning: the meter is never the thread's across an
+/// `await`, so restores interleaved on the Worker's one thread keep their own
+/// counts and goals (the thread's tally between their slices is nobody's).
+#[cfg(target_arch = "wasm32")]
+fn with_meter<T>(
+    meter: &mut crate::agent::signatures::verify_meter::Meter,
+    f: impl FnOnce() -> T,
+) -> T {
+    meter.swap();
+    let out = f();
+    meter.swap();
+    out
+}
+
 /// Rebuild `store` from the perspective's rows in one transaction; answers
 /// what it paid ([`RestoreStats`]). `latched`'s live-store rollback needs the
 /// atomicity: the rebuild the boot runs per perspective is [`restore_boot`].
@@ -315,13 +329,16 @@ pub fn restore(
     store: &SparqlStore,
     progress_label: Option<&str>,
 ) -> Result<RestoreStats, anyhow::Error> {
-    let (read_ms, reloads, rejudged, phase) = plan_restore(perspective_uuid, progress_label)?;
+    let (read_ms, reloads, rejudged, phase, mut meter) =
+        plan_restore(perspective_uuid, progress_label)?;
     let count = reloads.len();
     let rebuild_at = crate::rt::time::Instant::now();
-    let result = store.reload_rows_progress(
-        reloads,
-        phase.as_ref().map(|phase| restore_progress(phase, count)),
-    );
+    let result = with_meter(&mut meter, move || {
+        store.reload_rows_progress(
+            reloads,
+            phase.as_ref().map(|phase| restore_progress(phase, count)),
+        )
+    });
     finish_restore(
         perspective_uuid,
         store,
@@ -329,30 +346,59 @@ pub fn restore(
         read_ms,
         count,
         rejudged,
-        phase,
+        meter,
         result,
     )
 }
 
 /// [`restore`] for the perspective opens at boot: the same rows and the same
-/// verdict handling, but the rebuild is sliced ([`SparqlStore::reload_rows_boot`])
+/// verdict handling, but the rebuild is sliced ([`SparqlStore::sliced_reload`])
 /// so a several-hundred-thousand-row perspective does not hold the Worker's
-/// single thread for seconds while RPC frames and the other opens wait.
+/// single thread for seconds while RPC frames and the other opens wait. The
+/// restore's verify meter is installed only across each synchronous slice,
+/// never an `await`, so the opens interleaved on the one thread keep their
+/// own counts and goals.
 #[cfg(target_arch = "wasm32")]
 pub async fn restore_boot(
     perspective_uuid: &str,
     store: &SparqlStore,
     progress_label: Option<&str>,
 ) -> Result<RestoreStats, anyhow::Error> {
-    let (read_ms, reloads, rejudged, phase) = plan_restore(perspective_uuid, progress_label)?;
+    /// One slice of the boot rebuild: a ~30 ms transaction lets the
+    /// Worker's queued frames and other tasks run between slices.
+    const RESTORE_SLICE: std::time::Duration = std::time::Duration::from_millis(30);
+    restore_boot_sliced(perspective_uuid, store, progress_label, RESTORE_SLICE).await
+}
+
+/// [`restore_boot`] with the slice length given: a test runs one row per
+/// slice (`Duration::ZERO`) so restores interleaved on the thread's tasks are
+/// deterministic.
+#[cfg(target_arch = "wasm32")]
+pub async fn restore_boot_sliced(
+    perspective_uuid: &str,
+    store: &SparqlStore,
+    progress_label: Option<&str>,
+    slice: std::time::Duration,
+) -> Result<RestoreStats, anyhow::Error> {
+    let (read_ms, reloads, rejudged, phase, mut meter) =
+        plan_restore(perspective_uuid, progress_label)?;
     let count = reloads.len();
     let rebuild_at = crate::rt::time::Instant::now();
-    let result = store
-        .reload_rows_boot(
-            reloads,
-            phase.as_ref().map(|phase| restore_progress(phase, count)),
-        )
-        .await;
+    let progress = phase.as_ref().map(|phase| restore_progress(phase, count));
+    let mut reload = store.sliced_reload(reloads, slice);
+    let result = loop {
+        let finished = match with_meter(&mut meter, || reload.run_slice()) {
+            Ok(finished) => finished,
+            Err(e) => break Err(e),
+        };
+        if let Some(report) = &progress {
+            report(reload.done());
+        }
+        if finished {
+            break Ok(());
+        }
+        crate::rt::time::yield_now().await;
+    };
     finish_restore(
         perspective_uuid,
         store,
@@ -360,7 +406,7 @@ pub async fn restore_boot(
         read_ms,
         count,
         rejudged,
-        phase,
+        meter,
         result,
     )
 }

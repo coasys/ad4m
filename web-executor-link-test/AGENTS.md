@@ -23,6 +23,11 @@ wasm32-unknown-unknown`, which also gives the Wasm size.
   (<https://github.com/nodejs/node/issues/64274>). `tests/node_flags.rs` pins the flags. A
   `NODE_ARGS` of your own replaces them. This covers every wasm-bindgen test crate of the
   workspace.
+- `wasm-bindgen-test-runner` must be the `wasm-bindgen` version in `Cargo.lock`; a
+  mismatch fails the wasm file on a schema-version error before any test runs. CI installs
+  the locked one into `target/wasm-tools` (`cargo install wasm-bindgen-cli --version
+  <locked> --locked --root target/wasm-tools`); put that `bin/` on `PATH` or set
+  `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER` to the binary.
 - Native: `#![cfg(target_arch = "wasm32")]` and a wasm32-only dependency, so it is an empty
   lib with no dependencies and changes no native build.
 - Not the web executor's entry crate (that is S9's `web-executor/`), and never published.

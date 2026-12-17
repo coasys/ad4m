@@ -1037,7 +1037,7 @@ fn restore_receipt(
 }
 
 /// One row's write inside a reload transaction ([`SparqlStore::reload_rows_progress`],
-/// wasm32 [`SparqlStore::reload_rows_boot`]): the row's receipt goes back first, then the
+/// wasm32 [`SlicedReload::run_slice`]): the row's receipt goes back first, then the
 /// verdict its row kept (`write_link_quads_kept`) or a fresh check of the proof
 /// (`write_link_quads`). A link in the store's metadata vocabulary is skipped, as
 /// [`SparqlStore::reload`] does.
@@ -1061,6 +1061,62 @@ fn restore_link_row(
     match verdict {
         Some(verdict) => write_link_quads_kept(tx, link, explicit_status(link)?, verdict),
         None => write_link_quads(tx, link, explicit_status(link)?, own),
+    }
+}
+
+/// A [`SparqlStore::sliced_reload`] in progress: the rest of the rows, the
+/// slice length, how many wrote, whether the first pass cleared the store.
+/// `run_slice` is synchronous; the caller owns whatever must hold across the
+/// yield between slices.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct SlicedReload<'a> {
+    store: &'a SparqlStore,
+    rows: std::iter::Peekable<
+        std::vec::IntoIter<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+    >,
+    done: usize,
+    cleared: bool,
+    slice: std::time::Duration,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SlicedReload<'_> {
+    /// One slice's transaction: the first pass clears the store, each pass
+    /// writes at least one row then as many as fit in the slice, and commits.
+    /// `true` when no rows remain (an empty reload still runs its first pass,
+    /// so an empty rebuild still empties the store).
+    pub fn run_slice(&mut self) -> Result<bool, Error> {
+        {
+            let _writer = self
+                .store
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.store.start_transaction()?;
+            if !self.cleared {
+                tx.clear_graph(GraphNameRef::DefaultGraph)?;
+                self.cleared = true;
+            }
+            let slice_at = crate::rt::time::Instant::now();
+            while let Some((link, own, verdict, receipt)) = self.rows.next() {
+                self.done += 1;
+                restore_link_row(&mut tx, &link, own, verdict.as_ref(), receipt)?;
+                if slice_at.elapsed() >= self.slice {
+                    break;
+                }
+            }
+            tx.commit()?;
+        }
+        if self.rows.peek().is_none() {
+            self.store.note_write(WriteDelta::Other);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The rows written so far — the progress report's `n`.
+    pub fn done(&self) -> usize {
+        self.done
     }
 }
 
@@ -4208,14 +4264,12 @@ impl SparqlStore {
         Ok(())
     }
 
-    /// [`Self::reload_rows_progress`] for the web executor's boot restore:
-    /// the same clear and the same per-row writes, but the rebuild runs in
-    /// time-sliced transactions — `RESTORE_SLICE` of work, a commit, an
-    /// event-loop yield — instead of one transaction for the whole store.
-    /// A several-hundred-thousand-row rebuild otherwise holds the Worker's
-    /// single thread for seconds, starving every task that shares it: the
-    /// other perspectives' opens, the RPC frames of the page (Connect's
-    /// progress reads included), the progress emits themselves.
+    /// The sliced rebuild [`Self::reload_rows_sliced`] runs, taken a slice at
+    /// a time: the caller runs each slice ([`SlicedReload::run_slice`],
+    /// synchronous) and yields the thread between slices itself. For a caller
+    /// with its own work at each boundary — `link_rows::restore_boot`, which
+    /// installs the restore's verify meter for the slice and takes it back
+    /// before the `await`.
     ///
     /// Only the boot restore may use it: a slice commits before the next
     /// runs, so a failed reload leaves a partly written store — acceptable
@@ -4224,26 +4278,30 @@ impl SparqlStore {
     /// registers, so no reader can have seen it. `link_rows::latched`'s
     /// live-store rollback keeps [`Self::reload_rows_progress`].
     #[cfg(target_arch = "wasm32")]
-    pub async fn reload_rows_boot<F>(
+    pub(crate) fn sliced_reload(
         &self,
         links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
-        progress: Option<F>,
-    ) -> Result<(), Error>
-    where
-        F: Fn(usize),
-    {
-        /// One slice of the boot rebuild: a ~30 ms transaction lets the
-        /// Worker's queued frames and other tasks run between slices.
-        const RESTORE_SLICE: std::time::Duration = std::time::Duration::from_millis(30);
-        self.reload_rows_sliced(links, progress, RESTORE_SLICE)
-            .await
+        slice: std::time::Duration,
+    ) -> SlicedReload<'_> {
+        SlicedReload {
+            store: self,
+            rows: links.into_iter().peekable(),
+            done: 0,
+            cleared: false,
+            slice,
+        }
     }
 
-    /// [`Self::reload_rows_boot`] with the slice length given: each slice
-    /// runs at least one row, then commits, reports progress and gives the
-    /// host event loop a real turn (`rt::time::yield_now`, a `setTimeout`).
-    /// Public so the link test can run one row per slice
-    /// (`Duration::ZERO`) and observe a host task between slices.
+    /// [`Self::reload_rows_progress`] for the web executor's boot restore:
+    /// the same clear and the same per-row writes, but the rebuild runs in
+    /// time-sliced transactions — `slice` of work, a commit, an event-loop
+    /// yield (`rt::time::yield_now`, a `setTimeout`) — instead of one
+    /// transaction for the whole store. A several-hundred-thousand-row
+    /// rebuild otherwise holds the Worker's single thread for seconds,
+    /// starving every task that shares it: the other perspectives' opens, the
+    /// RPC frames of the page (Connect's progress reads included), the
+    /// progress emits themselves. Public so the link test can run one row per
+    /// slice (`Duration::ZERO`) and observe a host task between slices.
     #[cfg(target_arch = "wasm32")]
     pub async fn reload_rows_sliced<F>(
         &self,
@@ -4254,41 +4312,17 @@ impl SparqlStore {
     where
         F: Fn(usize),
     {
-        let mut rows = links.iter().peekable();
-        let mut done = 0usize;
-        let mut cleared = false;
-        // With no rows at all the first pass still runs, so the clear keeps
-        // its place (an empty reload still empties the store).
+        let mut reload = self.sliced_reload(links, slice);
         loop {
-            {
-                let _writer = self
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-                let mut tx = self.store.start_transaction()?;
-                if !cleared {
-                    tx.clear_graph(GraphNameRef::DefaultGraph)?;
-                    cleared = true;
-                }
-                let slice_at = crate::rt::time::Instant::now();
-                while let Some((link, own, verdict, receipt)) = rows.next() {
-                    done += 1;
-                    restore_link_row(&mut tx, link, *own, verdict.as_ref(), *receipt)?;
-                    if slice_at.elapsed() >= slice {
-                        break;
-                    }
-                }
-                tx.commit()?;
-            }
+            let finished = reload.run_slice()?;
             if let Some(report) = &progress {
-                report(done);
+                report(reload.done());
             }
-            if rows.peek().is_none() {
+            if finished {
                 break;
             }
             crate::rt::time::yield_now().await;
         }
-        self.note_write(WriteDelta::Other);
         Ok(())
     }
 

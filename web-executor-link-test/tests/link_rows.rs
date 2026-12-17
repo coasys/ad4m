@@ -10,6 +10,11 @@ use rust_executor::perspectives::link_rows;
 use rust_executor::perspectives::sparql_store::SparqlStore;
 use rust_executor::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
 use rust_executor::web::{boot, db};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 fn link(target: &str, status: LinkStatus) -> LinkExpression {
@@ -180,5 +185,135 @@ async fn a_removal_by_the_canonical_spelling_removes_the_row() {
             .expect("restore")
             .rows,
         0
+    );
+}
+
+/// A row whose store kept no verdict (`verdict: None` — a row written before
+/// verdicts were persisted): the rebuild judges its proof again, so it counts
+/// on the restore's verify meter and, for a labelled restore, its goal.
+fn unverdicted_row(link: &LinkExpression) -> LinkRow {
+    LinkRow {
+        link: link.clone(),
+        target_key: rust_executor::perspectives::sparql_store::canonical_target(&link.data.target),
+        own: false,
+        verdict: None,
+        received_at: Some(1_765_000_000_000),
+    }
+}
+
+/// Interleaved boot restores each keep their own verify meter.
+/// `Duration::ZERO` slices run one row per slice, so the futures polled
+/// together alternate slice for slice; the second restore with no rows
+/// interleaves its plan and finish just the same. A tally or goal left in
+/// the thread across a yield would let one restore's plan reset another's
+/// counts and its goal replace or clear another's.
+#[wasm_bindgen_test]
+async fn interleaved_boot_restores_keep_their_own_verify_meters() {
+    booted().await;
+
+    // The page's progress callback, captured as the BootProgressEvent JSONs.
+    let emitted = Rc::new(RefCell::new(Vec::<serde_json::Value>::new()));
+    let seen = emitted.clone();
+    let sink = Closure::wrap(Box::new(move |json: JsValue| {
+        let json = json.as_string().expect("progress json is a string");
+        seen.borrow_mut()
+            .push(serde_json::from_str(&json).expect("progress json"));
+    }) as Box<dyn FnMut(JsValue)>);
+    rust_executor::language_host::install::register_progress_sink(
+        sink.as_ref().unchecked_ref::<js_sys::Function>().clone(),
+    )
+    .expect("register progress sink");
+    sink.forget();
+
+    // How many checks one rejudged row costs, measured on a restore of its
+    // own, so the assertions below do not hardcode the rebuild's internals.
+    let calibrate = SparqlStore::new(None).expect("in-memory store");
+    rust_executor::db_backend::db_backend()
+        .apply_link_rows(
+            "meter-calibrate",
+            &[],
+            &[unverdicted_row(&link(
+                "test://meter/calibrate",
+                LinkStatus::Shared,
+            ))],
+        )
+        .expect("seed row");
+    let per_row = link_rows::restore("meter-calibrate", &calibrate, None)
+        .expect("calibration restore")
+        .verified;
+    assert!(per_row > 0, "a rejudged row is checked");
+
+    for (uuid, n) in [("meter-a", 3), ("meter-b", 2)] {
+        let rows: Vec<_> = (0..n)
+            .map(|i| {
+                unverdicted_row(&link(
+                    &format!("test://meter/{uuid}/{i}"),
+                    LinkStatus::Shared,
+                ))
+            })
+            .collect();
+        rust_executor::db_backend::db_backend()
+            .apply_link_rows(uuid, &[], &rows)
+            .expect("seed rows");
+    }
+    // "meter-e" seeds no rows: the second, empty restore.
+
+    let store_a = SparqlStore::new(None).expect("in-memory store");
+    let store_b = SparqlStore::new(None).expect("in-memory store");
+    let store_e = SparqlStore::new(None).expect("in-memory store");
+    let (a, b, e) = futures::future::join3(
+        link_rows::restore_boot_sliced("meter-a", &store_a, Some("interleave-a"), Duration::ZERO),
+        link_rows::restore_boot_sliced("meter-b", &store_b, Some("interleave-b"), Duration::ZERO),
+        link_rows::restore_boot_sliced("meter-e", &store_e, Some("interleave-e"), Duration::ZERO),
+    )
+    .await;
+    let (a, b, e) = (
+        a.expect("a restored"),
+        b.expect("b restored"),
+        e.expect("e restored"),
+    );
+
+    // Each restore's counts are its own slices' checks — not what was in the
+    // thread's tally when its neighbours yielded.
+    assert_eq!((a.rows, a.rejudged), (3, 3));
+    assert_eq!((b.rows, b.rejudged), (2, 2));
+    assert_eq!((e.rows, e.rejudged), (0, 0));
+    assert_eq!(a.verified, 3 * per_row, "a's verified counts a's checks");
+    assert_eq!(b.verified, 2 * per_row, "b's verified counts b's checks");
+    assert_eq!(e.verified, 0, "the empty restore checked nothing");
+
+    // The goal its `add`s report against is the restore's own too: every
+    // `verifying` step of a phase counts to that phase's own goal, and the
+    // empty restore (no rejudged rows, no goal) posts none.
+    let emitted = emitted.borrow();
+    let verify: Vec<_> = emitted
+        .iter()
+        .filter(|event| event["status"].as_str() == Some("verifying"))
+        .collect();
+    for (phase, goal) in [
+        ("perspective interleave-a", 3u64),
+        ("perspective interleave-b", 2u64),
+    ] {
+        assert!(
+            verify
+                .iter()
+                .all(|event| event["phase"].as_str() != Some(phase)
+                    || event["total"].as_u64() == Some(goal)),
+            "a verifying step of {phase} under another goal: {verify:?}"
+        );
+        assert!(
+            verify
+                .iter()
+                .any(|event| event["phase"].as_str() == Some(phase)
+                    && event["total"].as_u64() == Some(goal)
+                    && event["index"].as_u64() == Some(goal)),
+            "{phase} did not report its own goal of {goal}: {verify:?}"
+        );
+    }
+    assert!(
+        verify
+            .iter()
+            .all(|event| event["phase"].as_str() != Some("perspective interleave-e")),
+        "the empty restore posted a verifying step: {verify:?}"
     );
 }
