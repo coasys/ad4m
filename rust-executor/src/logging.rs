@@ -70,7 +70,8 @@ impl Drop for Span {
 /// Get default log configuration as HashMap - single source of truth
 pub fn get_default_log_config() -> std::collections::HashMap<String, String> {
     let mut defaults = std::collections::HashMap::new();
-    defaults.insert("holochain".to_string(), "warn".to_string());
+    defaults.insert("holochain".to_string(), "info".to_string());
+    defaults.insert("kitsune2".to_string(), "info".to_string());
     defaults.insert("wasmer_compiler_cranelift".to_string(), "warn".to_string());
     defaults.insert("rust_executor".to_string(), "info".to_string());
     defaults.insert("warp::server".to_string(), "info".to_string());
@@ -279,7 +280,8 @@ mod tests {
         assert_eq!(
             rust_log,
             [
-                "holochain=warn",
+                "holochain=info",
+                "kitsune2=info",
                 "rust_executor=debug",
                 "warp::server=info",
                 "wasmer_compiler_cranelift=warn"
