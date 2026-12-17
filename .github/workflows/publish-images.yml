@@ -27,6 +27,8 @@ on:
       - 'ad4m-identity-core/**'
       - 'ad4m-ldk/rust/**'
       - 'link-server/**'
+      # The image's one-member workspace repeats the root's workspace tables (lints).
+      - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/publish-images.yml'
       - '.github/actions/record-image-release/**'

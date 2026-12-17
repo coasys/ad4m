@@ -13,7 +13,7 @@ The identity store admits a new key log in one of two ways: with a **vouching no
 3. The proof is solved over the SCID and the nonce of a challenge from `GET /v1/pow`. The challenge carries its bits and its `expires` under a tag, so it is checked at the cost it was issued at, and the store spends it once.
 4. With `vouch`, the store redeems the token at `VOUCH_URL` and keeps a signed **note** beside the log (`vouched`, `note` in a log page). A note can also be attached later (`identity.attachNote`, `POST /v1/notes/{scid}`) by a device key without the bot mark or by the current master key. A client reads a note as vouched only under a key of `VOUCH_KEYS`.
 5. `GET /v1/metrics` shows the bucket levels and no address.
-6. On an executor, `identity.powParams` reads the cost and a challenge, and `identity.publish` passes the `pow` to the store unchanged. A refusal comes back as data (`error.data`), never as text to parse.
+6. On an executor, `identity.powParams` reads the cost and a challenge, and `identity.publish` passes the `pow` to the store unchanged. A refusal comes back as data (`error.data`), never as text to parse. The desktop identity window solves the proof in `create` and reaches a note through its email check ([ad4m-custody](../../../../ad4m-custody/AGENTS.md)).
 
 </details>
 

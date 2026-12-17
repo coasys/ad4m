@@ -12,6 +12,7 @@ impl PerspectiveInstance {
     /// whole. `Err` is the language's failure (a diff that does not serialize fails as
     /// the language call would). Writes nothing: `checkpoint_pending_row` does.
     pub(super) async fn send_pending_row(
+        &self,
         link_language: &mut Language,
         id: u64,
         diff: &PerspectiveDiff,
@@ -21,8 +22,7 @@ impl PerspectiveInstance {
             None => (diff.clone(), None),
         };
         let links = batch.additions.len() + batch.removals.len();
-        link_language
-            .commit(batch)
+        self.commit_to_language(link_language, batch)
             .await
             .map_err(|e| e.context(format!("{} links of pending diff {}", links, id)))?;
         if let Some(rest) = &rest {

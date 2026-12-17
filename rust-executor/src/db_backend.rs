@@ -26,15 +26,20 @@ use anyhow::anyhow;
 use anyhow::Error as AnyError;
 use serde_json::Value;
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::RwLock;
 use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
     Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
-    JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest,
+    JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest, PendingDiffCounts,
+    UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -56,6 +61,12 @@ macro_rules! ad4m_db_methods {
             // Settings
             fn get_setting(&self, key: &str) -> Ad4mDbResult<Option<String>>;
             fn set_setting(&self, key: &str, value: &str) -> Ad4mDbResult<()>;
+            fn delete_setting(&self, key: &str) -> Ad4mDbResult<()>;
+            fn replace_settings(
+                &self,
+                remove: &[&str],
+                write: &[(&str, &str)]
+            ) -> Ad4mDbResult<()>;
             fn get_multi_user_enabled(&self) -> Ad4mDbResult<bool>;
             fn set_multi_user_enabled(&self, enabled: bool) -> Ad4mDbResult<()>;
             fn get_free_hosting_enabled(&self) -> Ad4mDbResult<bool>;
@@ -81,8 +92,6 @@ macro_rules! ad4m_db_methods {
             // Credits, free access and hot wallets of users and agents
             fn get_user_credits(&self, email: &str) -> Ad4mDbResult<f64>;
             fn set_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
-            fn add_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
-            fn add_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<String>;
             fn deduct_agent_credits_if_available(
                 &self,
                 agent_did: &str,
@@ -126,7 +135,6 @@ macro_rules! ad4m_db_methods {
             fn set_host_rates(&self, rates: &[(String, f64)]) -> Ad4mDbResult<()>;
             fn get_host_rates(&self) -> Ad4mDbResult<Vec<(String, f64)>>;
             fn get_host_rate(&self, description: &str) -> Ad4mDbResult<Option<f64>>;
-            fn complete_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn get_payment_request_by_hash(
                 &self,
@@ -146,6 +154,33 @@ macro_rules! ad4m_db_methods {
                 proposal_hash: &str
             ) -> Ad4mDbResult<Option<(String, String, String)>>;
             fn get_pending_sends(&self) -> Ad4mDbResult<Vec<(String, String, String)>>;
+
+            // Unyt settlements (db/unyt_settlements.rs): the durable queue and dedup
+            // guard for HoloFuel (HF) Accept/Receipt payments.
+            fn record_unyt_settlement(
+                &self,
+                id: &str,
+                network_id: &str,
+                tx_json: &str
+            ) -> Ad4mDbResult<bool>;
+            fn get_unyt_settlement(&self, id: &str) -> Ad4mDbResult<Option<UnytSettlement>>;
+            fn due_unyt_settlements(&self, network_id: &str, limit: i64) -> Ad4mDbResult<Vec<UnytSettlement>>;
+            fn settle_incoming_payment(
+                &self,
+                id: &str,
+                email: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<bool>;
+            fn settle_incoming_payment_for_did(
+                &self,
+                id: &str,
+                did: &str,
+                amount: f64,
+                request_hash: Option<&str>
+            ) -> Ad4mDbResult<Option<String>>;
+            fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
+            fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;
 
             // Email verification and rate limits
             fn create_verification_code(
@@ -395,6 +430,7 @@ macro_rules! ad4m_db_methods {
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn pending_diff_counts(&self, perspective_uuid: &str) -> Ad4mDbResult<PendingDiffCounts>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
             // Identity: the operator record, the identity each local agent speaks for, the
@@ -516,6 +552,7 @@ macro_rules! run_on_ad4m_db {
 }
 
 /// Implements the listed methods with the backend's `local` field, a [`LocalDb`].
+#[cfg(not(target_arch = "wasm32"))]
 macro_rules! run_on_local_db {
     ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;)*) => {
         $(fn $name(&self $(, $arg: $ty)*) -> $ret {

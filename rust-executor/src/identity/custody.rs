@@ -147,7 +147,7 @@ mod tests {
         let on_network = Session::for_test(Principal::Operator).on_network();
         assert_eq!(code(admit(&on_network, true)), Err((403, true)));
 
-        let key_login = Session::for_test(Principal::Operator).from_key_login();
+        let key_login = Session::for_test(Principal::Operator).with_key_login();
         assert_eq!(code(admit(&key_login, true)), Err((403, true)));
 
         let tokenless = Session::for_test(Principal::Operator).without_credential();

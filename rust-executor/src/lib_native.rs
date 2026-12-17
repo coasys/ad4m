@@ -26,6 +26,7 @@ pub mod rt;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod unyt_join;
 pub mod unyt_service;
 pub mod user_management;
 pub mod utils;
@@ -106,17 +107,7 @@ async fn holochain_signal_receiver() {
                     } => {
                         let dna_hash_raw = cell_id.dna_hash().get_raw_39().to_vec();
                         let agent_pubkey_raw = cell_id.agent_pubkey().get_raw_39().to_vec();
-                        let cell_id_key = format!(
-                            "{}:{}",
-                            dna_hash_raw
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>(),
-                            agent_pubkey_raw
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>()
-                        );
+                        let cell_id_key = unyt_service::cell_id_key(&cell_id);
 
                         // Decode the signal payload from msgpack to JSON using rmpv
                         // for proper Binary type handling
@@ -143,14 +134,8 @@ async fn holochain_signal_receiver() {
                                 }
                             }
                         };
-                        // Check if this signal is from the Unyt alliance DNA
-                        if unyt_service::is_alliance_cell(&cell_id_key).await {
-                            let payload_json: serde_json::Value =
-                                serde_json::from_str(&payload_str)
-                                    .unwrap_or(serde_json::Value::Null);
-                            tokio::spawn(async move {
-                                unyt_service::handle_signal(&payload_json).await;
-                            });
+                        // A signal from the Unyt alliance DNA goes to the Unyt service.
+                        if unyt_service::route_alliance_signal(&cell_id, &payload_str).await {
                             continue;
                         }
 
@@ -323,6 +308,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // The graceful stop: `runtime.quit`, `runtime.restart`, the signals and `--watch-stdin`
     // start it (`exit::request_shutdown`), and it exits with the reason they give.
     let shutdown_rx = exit::graceful_stop_channel();
+
+    // A data folder of another network is not run, and nothing in it is opened or swept first:
+    // it holds that network's identities and store. A seed file whose network cannot be read
+    // refuses the same way. With no `app_data_path`, the folder checked is the default that
+    // `prepare` picks later.
+    if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
+        return failed_start(e.to_string());
+    }
 
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
     // It is the process's only handler for them: the executor binaries install none of their
@@ -877,9 +870,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 return;
             }
             // Wait for the conductor without a limit: the agent unlock may take a while.
-            while !crate::holochain_service::maybe_get_holochain_service()
+            while crate::holochain_service::maybe_get_holochain_service()
                 .await
-                .is_some_and(|service| !service.is_stopped())
+                .is_none_or(|service| service.is_stopped())
             {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             }

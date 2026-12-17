@@ -35,6 +35,7 @@ pub mod private;
 pub mod request;
 pub mod request_box;
 pub mod routes;
+pub mod transfer;
 pub mod vouch;
 
 pub use error::ApiError;

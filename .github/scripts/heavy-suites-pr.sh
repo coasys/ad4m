@@ -10,12 +10,18 @@
 # never ran. This script:
 #
 # - asks the same should-run-heavy.sh the same question. Skip: the commit
-#   status `ci/heavy-suites` goes pending at once. A PR that is ready but
+#   status `ci/heavy-suites` goes pending at once (a draft), or success at once for
+#   a ready PR stacked on another base (not merged into dev by itself; the PR into
+#   dev runs the suites, and a retarget re-runs this). A PR that is ready but
 #   stacked (the heavy suites are not due) still gets its light jobs: it polls
 #   this commit's newest pipeline's `build` (the same bounded wait and retries)
 #   until it ran past the Draft gate (nothing to start) or halted there (it
 #   starts one pipeline for the branch and does not wait for it). Its status
-#   stays pending.
+#   stays the stacked success (the light-job poll posts none). On a retarget the
+#   workflow posts pending before this runs, once a runner starts the job. Gap:
+#   until then (queued, or never scheduled) the old base's success stays
+#   visible on the head commit. The status is per commit, shared by every PR
+#   of the branch; the success arm checks the event's own PR (ready, base not dev).
 # - Run: it watches this commit's newest CircleCI pipeline (the project is
 #   public, so reads need no token) and sets success only when its heavy jobs
 #   are past heavy_gate, running or done. Their ci/circleci checks stay the
@@ -25,7 +31,7 @@
 #   on (a pipeline that checks out another commit never counts for this one),
 #   and waits for that, up to HEAVY_SUITES_WAIT_SECS of wall time.
 #
-# Never a green without a run: every other outcome is pending, and each pending
+# Never a green without a run, except the stacked case above: every other outcome is pending, and each pending
 # description names what clears it (a push, the PR getting ready, or a re-run of
 # this workflow, which looks again and starts what is missing). That includes
 # the ones posted while it waits: a cancel or the job's timeout can end the run
@@ -301,7 +307,24 @@ RERUN="Re-run the Heavy suites workflow (Details)."
 stays="If this stays, $rerun"
 
 if [ "$verdict" = skip ]; then
-  post pending "Not run: $reason. Runs when the PR is ready and targets dev."
+  # A ready PR stacked on another branch is not merged into dev by itself: the PR that
+  # carries its branch into dev runs the heavy suites, and retargeting this PR to dev
+  # fires `edited`: the workflow posts pending at once (the head commit, and so this
+  # status, is unchanged), then runs this script again. So the stacked case is green; a draft
+  # (not mergeable anyway) and an unknown state stay pending.
+  # The gate's reason covers every open PR of the branch, and the status is
+  # per commit, shared by them all. Decide from this event's own PR: success only
+  # when it is ready and targets a base other than dev (a draft of a mixed stack
+  # stays pending).
+  own_draft="$(jq -r '.pull_request.draft | tostring' "$ev")"; own_base="$(field .pull_request.base.ref)"
+  case "$own_draft/$own_base" in
+    false/dev|true/*|/*) own_stacked=0 ;;
+    *) own_stacked=1 ;;
+  esac
+  case "$own_stacked$reason" in
+    1*", not dev"*) post success "Not needed: $reason. The PR into dev runs them; retargeting this PR to dev runs them here." ;;
+    *) post pending "Not run: $reason. Runs when the PR is ready and targets dev." ;;
+  esac
   # The heavy suites are not due, but a ready PR still gets the light jobs. They
   # halted if the commit's pipeline was made while the PR was a draft, and no
   # push comes when it turns ready. `build` alone is enough to look at: a workflow has
@@ -309,7 +332,7 @@ if [ "$verdict" = skip ]; then
   # every light job halts or runs exactly as `build` does. It may still be at its
   # Draft gate when the PR turns ready, so it takes the poll below (same wait,
   # reads and retries) until build ran (nothing to start) or halted (start one
-  # pipeline, no wait). The status stays pending: the poll posts none.
+  # pipeline, no wait). The poll posts no status: the one above stands.
   lrc=0
   gate light >/dev/null || lrc=$?
   [ "$lrc" = 10 ] && exit 0

@@ -165,6 +165,7 @@ pub async fn run(command: DevFunctions) -> Result<()> {
                 known_link_languages: vec![],
                 language_language_bundle: lang_lang_source.clone(),
                 identity_store: None,
+                network: rust_executor::runtime_service::built_for(),
                 direct_message_language: String::from(""),
                 agent_language: String::from(""),
                 perspective_language: String::from(""),
@@ -372,6 +373,14 @@ fn exit_with(outcome: Result<()>, workflow: &str) -> ! {
     }
 }
 
+/// 32 random bytes, hex-encoded.
+fn random_admin_credential() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,12 +512,4 @@ mod tests {
         assert!(report.contains("could not connect"), "{report}");
         assert!(report.contains("port taken"), "{report}");
     }
-}
-
-/// 32 random bytes, hex-encoded.
-fn random_admin_credential() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

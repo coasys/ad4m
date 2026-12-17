@@ -42,6 +42,11 @@ pub struct LogPage {
     pub vouched: bool,
 }
 
+/// The interface number a store serves in `GET /v1/health` (`protocol`), and the lowest one this
+/// build of the executor works with. A store gains a number whenever a route or a rule the
+/// executor needs is added, so an executor can tell a store too old for it before a flow fails
+/// with an empty 404.
+pub const STORE_PROTOCOL: u32 = 1;
 /// The most events a log page carries.
 pub const LOG_PAGE_EVENTS: u32 = 256;
 /// The largest request body a store takes, so the largest one event can be.
@@ -112,7 +117,7 @@ pub struct KeyIndexEntry {
     /// "d3".
     pub key_id: String,
     pub added: u64,
-    /// Seq of the revoke that ended it, the rotate that replaced it (a master key), or the event
+    /// Seq of the revoke that ended it, the rotate that rotated it out (a master key), or the event
     /// that ended the log. `None` for a key that was only unlinked.
     #[serde(default)]
     pub revoked: Option<u64>,

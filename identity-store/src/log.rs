@@ -15,6 +15,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use crate::db::{self, to_sql, KEL};
 use crate::error::ApiError;
 use crate::held::{fold_bytes_of, state_before, FoldBytes};
+use crate::transfer::LogImport;
 use crate::{brake, inbox, offers, vouch};
 use crate::{Fault, Store, Topic};
 
@@ -350,6 +351,20 @@ impl Store {
                 }
             }
         }
+        self.authenticate_unfrozen(conn, scid, head, first)
+    }
+
+    /// [`Store::authenticate_first`] without its freeze guard: the checks of the event itself.
+    /// The import of a recorded fork (`import_log`) calls it directly: the guard asks whether the
+    /// identity is frozen at the head, and a fork filed while its signer was current is still a
+    /// genuine fork after the owner rotated on.
+    fn authenticate_unfrozen(
+        &self,
+        conn: &Connection,
+        scid: &str,
+        head: &Head,
+        first: &Event,
+    ) -> Result<First, ApiError> {
         if first.seq == head.seq + 1 && first.prev.as_ref() == Some(&head.hash) {
             let refusal = |e: FoldError| chain_error(&ChainError::Policy(e));
             let (id, key) = match self_unlink_signer(conn, scid, first)? {
@@ -400,6 +415,64 @@ fn current_head(conn: &Connection, scid: &str) -> Result<SignedHead, ApiError> {
 }
 
 impl Store {
+    /// Records `first`, a rival the key index found signed by the master that signs at its seq
+    /// ([`First::Rival`]), as a fork of the stored log, and answers the fork's evidence; a rival
+    /// that does not replay on the stored events before it is `409` with the stored head.
+    fn record_rival(
+        &self,
+        tx: &Connection,
+        scid: &str,
+        first: &Event,
+    ) -> Result<ForkEvidence, ApiError> {
+        let Some((fork, signer)) = self.competing_event(tx, scid, first)? else {
+            return Err(ApiError::conflict(&current_head(tx, scid)?));
+        };
+        let theirs = ad4m_hash_chain::entry_json(first)
+            .map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
+        db::record_fork(tx, fork, &theirs, &signer)
+    }
+
+    /// The per-log budget the append of `events` leaves `chain` within: the live part of the
+    /// fold (without the records of keys revoked at the head) at most `log_fold_bytes`, so after a
+    /// thief pads a log with the keys of a stolen master, the owner's `rotate` and the revocation
+    /// of those keys free the budget again; the whole fold at most twice it, so no log grows past
+    /// what one fold may take in memory by padding and revoking over and over: every log the
+    /// store takes can be held, and a miss on any of them costs a bounded replay. An append of
+    /// `rotate`s only is refused by neither: a `rotate` is the recovery from a stolen master,
+    /// which a thief holding that master could otherwise lock out by padding the log to the
+    /// budget. A `rotate` adds one master record to the fold, and the length cap bounds how many
+    /// there are.
+    pub(crate) fn check_fold_budget(
+        &self,
+        chain: &KelChain,
+        events: &[Event],
+    ) -> Result<(), ApiError> {
+        if events.iter().all(|e| matches!(e.op, Op::Rotate { .. })) {
+            return Ok(());
+        }
+        let budget = self.settings.log_fold_bytes;
+        let FoldBytes { total, live } = fold_bytes_of(chain);
+        if total > budget.saturating_mul(2) {
+            return Err(ApiError::invalid(
+                "log-too-large",
+                format!(
+                    "the log's whole fold would take {total} bytes, above twice the store's \
+                     budget of {budget} bytes per log"
+                ),
+            ));
+        }
+        if live > budget {
+            return Err(ApiError::invalid(
+                "log-too-large",
+                format!(
+                    "the live part of the log's fold (without revoked keys) would take {live} \
+                     bytes, above the store's budget of {budget} bytes per log"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// `POST /v1/logs/{scid}/events` from the address `sender` (`brake::Sender`).
     /// `body` is the text `req` was parsed from: the events are parsed again from their own
     /// text there, so an event that names a member twice is refused (`DuplicateMember`), which
@@ -522,12 +595,7 @@ impl Store {
                 // current master (`db::freezing_fork`). One fork is kept per signing master:
                 // a further rival by the same master is answered with the recorded fork and
                 // adds nothing (`authenticate_first`). Anything else is a plain conflict.
-                let Some((fork, signer)) = self.competing_event(&tx, scid, first)? else {
-                    return Err(ApiError::conflict(&current_head(&tx, scid)?));
-                };
-                let theirs = ad4m_hash_chain::entry_json(first)
-                    .map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
-                let fork = db::record_fork(&tx, fork, &theirs, &signer)?;
+                let fork = self.record_rival(&tx, scid, first)?;
                 let head = current_head(&tx, scid)?;
                 tx.commit()?;
                 drop(conn);
@@ -626,39 +694,7 @@ impl Store {
                 .appended(&KelPolicy, event)
                 .map_err(|e| chain_error(&e))?;
         }
-        // The per-log budget, two bounds. The live part of the fold (without the records of
-        // keys revoked at the head) stays within `log_fold_bytes`, so after a thief pads a log
-        // with the keys of a stolen master, the owner's `rotate` and the revocation of those
-        // keys free the budget again. The whole fold stays within twice it, so no log grows
-        // past what one fold may take in memory by padding and revoking over and over: every
-        // log the store takes can be held, and a miss on any of them costs a bounded replay.
-        // An append of `rotate`s only is refused by neither: a `rotate` is the recovery from a
-        // stolen master, which a thief holding that master could otherwise lock out by padding
-        // the log to the budget. A `rotate` adds one master record to the fold, and the length
-        // cap bounds how many there are.
-        let only_rotates = events.iter().all(|e| matches!(e.op, Op::Rotate { .. }));
-        if !only_rotates {
-            let budget = self.settings.log_fold_bytes;
-            let FoldBytes { total, live } = fold_bytes_of(&chain);
-            if total > budget.saturating_mul(2) {
-                return Err(ApiError::invalid(
-                    "log-too-large",
-                    format!(
-                        "the log's whole fold would take {total} bytes, above twice the store's \
-                         budget of {budget} bytes per log"
-                    ),
-                ));
-            }
-            if live > budget {
-                return Err(ApiError::invalid(
-                    "log-too-large",
-                    format!(
-                        "the live part of the log's fold (without revoked keys) would take {live} \
-                         bytes, above the store's budget of {budget} bytes per log"
-                    ),
-                ));
-            }
-        }
+        self.check_fold_budget(&chain, &events)?;
 
         // The one-key check and the claim check.
         let mut spends = Vec::new();
@@ -748,7 +784,7 @@ impl Store {
         if supersede {
             offers::supersede(&tx, scid, now)?;
         }
-        // The inboxes and requests of keys this append ended, and the messages of a replaced
+        // The inboxes and requests of keys this append ended, and the messages of a rotated-out
         // master, go with it.
         let first_seq = entries.first().map_or(head.seq, |e| e.seq);
         inbox::purge_ended(&tx, chain.state(), first_seq, head.seq)?;
@@ -765,6 +801,188 @@ impl Store {
         }
         self.changed(&topics);
         Ok(Some(signed))
+    }
+
+    /// Writes the log of an export (`transfer.rs`) into a store that holds none of `scid`, in one
+    /// transaction: `events` (seq 0 to the head) in appends of at most [`MAX_EVENTS`], each with
+    /// the time the old store appended it (`appended_at`, parallel to `events`), then the head
+    /// signed at `head_time`, then each of `rivals` recorded as a fork, in the order given.
+    /// Every check of [`Store::append`] that decides whether the events are genuine runs as in the
+    /// route: the genesis replay, the authentication of each batch's first event against the key
+    /// index, the full replay of every event, the revoke's `since` against the times the old
+    /// store recorded, the one-key check, and for a rival the fork rules (the signature of the
+    /// master that signs at its seq, the replay on the log below its seq, one fork per master:
+    /// `authenticate_unfrozen`, `competing_event`). What a replay cannot meet is replaced or
+    /// skipped, because the old store already ran the check at the moment of the write:
+    /// - Admission of event #0 (proof of work or a vouching token, `admit_new_log`): the old store
+    ///   admitted the log, so `admitted_by` keeps what it recorded.
+    /// - The clock: an event is stored at its own `appended_at` (the log page serves it), and a
+    ///   revoke's `since` is checked against that time and the times of the adds, not against
+    ///   the clock of the import. The head is signed at `head_time`, so it is the head the old
+    ///   store signed (the signature is deterministic) when the head key is the same.
+    /// - The claim check of an `add` against its offer and the offers a `rotate` supersedes:
+    ///   offers are not exported, so there is none to check or end. Inbox messages are not
+    ///   exported either, so no purge follows an event that ends a key.
+    /// - The per-log fold budget (`check_fold_budget`): the old store enforced it at each append,
+    ///   and the batches here are not its appends (a `rotate`-only append is exempt from it), so
+    ///   a log it took could be refused. The length cap (`MAX_LOG_EVENTS`) stays: a reader limit.
+    /// - The freeze guard of a rival (`409 forked` for a non-`rotate` while the master current at
+    ///   the head has a fork): the rivals are checked against the head of the whole log, not the
+    ///   head they were filed against, so a later rotation would refuse a fork the old store took.
+    ///   The freeze after the import is derived from the recorded forks and the log, as in the
+    ///   old store.
+    ///
+    /// Fails with `409 exists` when the store holds an event of `scid`.
+    pub(crate) fn import_log(&self, log: &LogImport<'_>) -> Result<SignedHead, ApiError> {
+        let LogImport {
+            scid,
+            events,
+            appended_at,
+            rivals,
+            admitted_by,
+            created_at,
+            head_time,
+        } = *log;
+        if events.is_empty() || events.len() != appended_at.len() {
+            return Err(ApiError::invalid(
+                "malformed",
+                "an identity has at least one event, and one appendedAt per event",
+            ));
+        }
+        if appended_at.windows(2).any(|w| w[1] < w[0]) {
+            return Err(ApiError::invalid(
+                "malformed",
+                "appendedAt never goes back: the old store appended the events in order",
+            ));
+        }
+        if events.len() as u64 > MAX_LOG_EVENTS {
+            return Err(ApiError::invalid(
+                "log-full",
+                format!("a log holds at most {MAX_LOG_EVENTS} events"),
+            ));
+        }
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?.is_some() {
+            return Err(ApiError::conflict_with(
+                "exists",
+                serde_json::json!({ "scid": scid }),
+            ));
+        }
+        let mut chain: Option<KelChain> = None;
+        for (batch, times) in events
+            .chunks(MAX_EVENTS)
+            .zip(appended_at.chunks(MAX_EVENTS))
+        {
+            let first = &batch[0];
+            let genesis = chain.is_none();
+            let mut staged = match chain.take() {
+                None => {
+                    if first.seq != 0 || first.scid != scid {
+                        return Err(ApiError::invalid(
+                            "wrong-chain",
+                            format!(
+                                "event #0 must name {scid}, it is seq {} of {}",
+                                first.seq, first.scid
+                            ),
+                        ));
+                    }
+                    tx.execute(
+                        "INSERT INTO logs (scid, created_at, admitted_by) VALUES (?1, ?2, ?3)",
+                        params![scid, to_sql(created_at)?, admitted_by.as_str()],
+                    )?;
+                    KelChain::genesis(&KelPolicy, first).map_err(|e| chain_error(&e))?
+                }
+                Some(chain) => {
+                    let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
+                        .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;
+                    match self.authenticate_first(&tx, scid, &head, first)? {
+                        First::Continues => chain,
+                        First::Rival => {
+                            return Err(ApiError::conflict(&current_head(&tx, scid)?));
+                        }
+                    }
+                }
+            };
+            // The genesis replay took event #0; every other event steps on the staged chain.
+            for (event, at) in batch.iter().zip(times).skip(usize::from(genesis)) {
+                check_since(event, staged.state(), *at, &mut |seq| {
+                    Ok(usize::try_from(seq)
+                        .ok()
+                        .and_then(|i| appended_at.get(i).copied()))
+                })?;
+                staged = staged
+                    .appended(&KelPolicy, event)
+                    .map_err(|e| chain_error(&e))?;
+            }
+            for event in batch {
+                for key in listed_keys(event) {
+                    if db::key_owner(&tx, key)?.is_some() {
+                        return Err(ApiError::key_taken(key));
+                    }
+                }
+            }
+            let entries = batch
+                .iter()
+                .zip(times)
+                .map(|(e, at)| StoredEntry::from_entry(e, *at))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
+            let expect = batch[0]
+                .prev
+                .as_ref()
+                .filter(|_| batch[0].seq > 0)
+                .map(|prev| Head {
+                    seq: batch[0].seq - 1,
+                    hash: prev.clone(),
+                });
+            match SqliteChainStore::append_in(
+                &tx,
+                KEL,
+                &scid.to_string(),
+                expect.as_ref(),
+                &entries,
+            ) {
+                Ok(_) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Err(ApiError::conflict(&current_head(&tx, scid)?))
+                }
+                Err(e) => return Err(e.into()),
+            }
+            db::put_keys(&tx, staged.state())?;
+            for entry in &entries {
+                tx.execute(
+                    "INSERT INTO feed (scid, seq, hash) VALUES (?1, ?2, ?3)",
+                    params![scid, to_sql(entry.seq)?, entry.hash],
+                )?;
+            }
+            chain = Some(staged);
+        }
+        let chain = chain.ok_or_else(|| ApiError::internal("no batch"))?;
+        let head = chain.head();
+        let signed = self.key.sign_head(scid, head.seq, &head.hash, head_time);
+        db::put_head(&tx, &signed)?;
+        for rival in rivals {
+            let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
+                .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;
+            match self.authenticate_unfrozen(&tx, scid, &head, rival) {
+                Ok(First::Rival) => {
+                    self.record_rival(&tx, scid, rival)?;
+                }
+                Ok(First::Continues) => {
+                    return Err(ApiError::invalid(
+                        "malformed",
+                        "a rival event continues the log instead of competing with it",
+                    ))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        tx.commit()?;
+        self.held.put(scid, Arc::new(chain));
+        drop(conn);
+        self.changed(&[Topic::offers(scid)]);
+        Ok(signed)
     }
 
     /// `GET /v1/logs/{scid}?from=`: at most 256 events from `from`, with the signed head.

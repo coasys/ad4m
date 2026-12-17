@@ -80,10 +80,10 @@ pub fn get_global_config() -> Ad4mConfig {
 /// Set the global SMTP config (called during server initialization)
 pub fn set_smtp_config(config: Option<SmtpConfig>) -> Result<(), AnyError> {
     let mut smtp_config = SMTP_CONFIG.lock().map_err(|e| {
-        AnyError::from(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("Failed to acquire SMTP config mutex lock: {}", e),
-        ))
+        AnyError::from(std::io::Error::other(format!(
+            "Failed to acquire SMTP config mutex lock: {}",
+            e
+        )))
     })?;
     *smtp_config = config;
     Ok(())
@@ -749,8 +749,7 @@ pub fn validate_shared_backend_url(url: &str, label: &str) -> Result<(), String>
     }
 
     // HTTP only allowed for local/Docker addresses
-    if lower.starts_with("http://") {
-        let host_part = &lower["http://".len()..];
+    if let Some(host_part) = lower.strip_prefix("http://") {
         // Strip path, query, fragment to get host:port
         let host_and_port = host_part.split('/').next().unwrap_or(host_part);
         // IPv6 addresses use [addr]:port — extract the bracketed address intact
@@ -914,6 +913,18 @@ mod tests {
         };
         assert!(prepared(None).check_admin_credential().is_err());
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
+    }
+
+    /// The start checks the network of `data_folder()` before `prepare()` runs: with no
+    /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
+    /// one folder and the executor open another.
+    #[test]
+    fn the_data_folder_checked_before_prepare_is_the_one_prepare_picks() {
+        let mut config = Ad4mConfig::unprepared();
+        assert!(config.app_data_path.is_none());
+        let checked = config.data_folder();
+        config.prepare();
+        assert_eq!(PathBuf::from(config.app_data_path.unwrap()), checked);
     }
 
     /// `prepare()` turns an empty credential into `None`, so every reader after
@@ -1080,16 +1091,14 @@ mod tests {
             b"\xff\xfe\n",
         ] {
             let error = read_custody_credential(&mut std::io::Cursor::new(refused), &admin)
-                .err()
-                .expect("refused");
+                .expect_err("refused");
             assert_eq!(
                 error, CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR,
                 "{refused:?}"
             );
         }
         let error = read_custody_credential(&mut std::io::Cursor::new(b"admin\n"), &admin)
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert_eq!(error, CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR);
         assert!(!error.contains("admin\n"));
     }
@@ -1103,7 +1112,7 @@ mod tests {
             read_custody_credential(&mut std::io::Cursor::new(format!("{value}\n")), &None)
         };
         for short in ["x", &"x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES - 1)] {
-            let error = read(short).err().expect("refused");
+            let error = read(short).expect_err("refused");
             assert_eq!(error, CUSTODY_CREDENTIAL_TOO_SHORT_ERROR, "{short}");
             assert_eq!(
                 refuse_custody_channel_without_its_credential(true, &Some(short.into()), &None)

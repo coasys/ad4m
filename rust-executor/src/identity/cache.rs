@@ -620,8 +620,9 @@ impl Drop for FetchGate<'_> {
 /// Test seam: [`KelCache::fetch`] stores the time of the store's answer in `at` and notifies
 /// right after it takes that time, for the log `id`.
 #[cfg(test)]
-static ANSWERED_AT: StdMutex<Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>> =
-    StdMutex::new(None);
+type AnsweredAtSlot = Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>;
+#[cfg(test)]
+static ANSWERED_AT: StdMutex<AnsweredAtSlot> = StdMutex::new(None);
 
 /// The verified key logs, by SCID.
 pub struct KelCache {

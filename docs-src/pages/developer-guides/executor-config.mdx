@@ -246,9 +246,13 @@ the rest wait (default: no limit). A `model_type` is `LLM`, `EMBEDDING`,
 `--identity-store-url`, `--identity-store-keys`) names the `did:scid`
 identity store and the keys its signed heads must carry. Leave both out to
 use the store of the executor's network: the `identityStore` of the seed
-`ad4m-executor init` writes into the data folder (the seed this build
-carries names `https://store.ad4m.dev`; `--network-bootstrap-seed` gives
-another network's seed, whose `identityStore` names that network's store). A
+`ad4m-executor init` writes into the data folder. A build belongs to
+one network, fixed when it is built: a production release carries the seed with
+`"network": "production"` and `https://store.coasys.id`; every other build,
+source builds included, carries the staging seed and `https://store.ad4m.dev`.
+A production build refuses `identity.storeUrl`, `identity.storeKeys` and a
+`--network-bootstrap-seed` of another network, and exits naming the setting; a
+staging build accepts them (tests, a local store). A
 seed without `identityStore`, such as one an older `init` wrote, uses the
 store of the seed this build carries, so an upgraded executor keeps its store
 without re-running `init`. With no store at all, `did:scid` identities are

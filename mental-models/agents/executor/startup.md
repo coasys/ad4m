@@ -23,7 +23,7 @@ A refused start returns a thread that ends at once with the reason; `exit_when_a
 
 1. Create keys (generate) or decrypt the keystore (unlock). See [Wallet and keys](../identity/wallet-and-keys.md).
 2. With `run_holochain`, `spawn_conductor_startup(passphrase)` starts Holochain and `load_core_languages` loads the system languages ([Bootstrap languages](../../languages/runtime/bootstrap-languages.md)). Without it, only `load_core_system_languages` runs.
-3. `spawn_main_agent_publish()` publishes the profile to the agent language in the background.
+3. `agent.generate` calls `spawn_main_agent_publish()`, which publishes the main agent's profile to the agent language in the background and wakes the device inbox. `agent.unlock` publishes the main agent's profile and then every managed profile, in the background.
 4. Emit the `agent-status-changed` event with `AgentStatus`. Its `error` field reports a service or language load that failed.
 
 **Shutdown:**

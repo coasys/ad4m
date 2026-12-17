@@ -514,6 +514,8 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "filter": "ws_rpc=debug" }),
     ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
+    ("runtime.unytReset", || json!({})),
+    ("runtime.unytJoin", || json!({ "provision": {} })),
     (
         "runtime.unytSendHot",
         || json!({ "recipient": "r", "amount": "1" }),
@@ -866,7 +868,7 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         ),
         Caller::OperatorFromKeyLogin => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login(),
+                .with_key_login(),
         ),
         Caller::AppWithout => RequestContext::app_for_test(vec![]),
         Caller::AppWith => RequestContext::app_for_test(caps()),
@@ -1203,7 +1205,7 @@ async fn no_local_only_method_admits_an_operator_from_a_key_login() {
     let map = build_handler_map();
     let key = RequestContext::for_session(
         crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-            .from_key_login(),
+            .with_key_login(),
     );
     let local_only = map.local_only_methods();
     assert!(!local_only.is_empty());
@@ -1243,6 +1245,11 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "identity.unwrapRecordKey",
             "runtime.quit",
             "runtime.restart",
+            "runtime.setUnytMembraneProof",
+            "runtime.unytJoin",
+            "runtime.unytReinstallDna",
+            "runtime.unytReset",
+            "runtime.unytSendHot",
         ]
     );
 }
@@ -1266,7 +1273,7 @@ async fn an_operator_from_a_key_login_moves_the_data_folder_but_stays_off_this_m
     let key_login = |on_network: bool| {
         let session =
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login();
+                .with_key_login();
         RequestContext::for_session(if on_network {
             session.on_network()
         } else {
@@ -1528,8 +1535,11 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.setUnytMembraneProof",
             "runtime.unytAgentKey",
             "runtime.unytHotAgentPubkey",
+            "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
+            "runtime.unytStatus",
             "runtime.unytWalletBalance",
             "runtime.unytWalletHistory",
             "sfu.ensureMembership",
@@ -1706,6 +1716,98 @@ async fn perspective_get_answers_null_and_query_links_404_for_another_users_pers
         (err.code, err.message),
         (404, format!("Perspective {theirs} not found")),
         "not the caller's answers as a missing one does"
+    );
+    world.remove().await;
+}
+
+/// `perspective.status` answers the perspective's owner and the operator, and another user
+/// as if the perspective were missing.
+#[tokio::test]
+async fn perspective_status_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+
+    let status = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::User),
+        )
+        .await
+        .expect("its owner reads its status");
+    assert_eq!(status["uuid"], json!(mine));
+    assert_eq!(status["state"], json!("PRIVATE"));
+    assert_eq!(status["sharedWith"], json!(1));
+    assert_eq!(status["outbound"]["queuedDiffs"], json!(0));
+    assert_eq!(status["store"]["links"], json!(0));
+    assert!(
+        status.get("language").is_none(),
+        "a private perspective has no link language: {status}"
+    );
+
+    let operator = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::Operator),
+        )
+        .await
+        .expect("the operator reads any perspective's status");
+    assert_eq!(operator["uuid"], json!(mine));
+
+    let err = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::OtherUser),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
+    );
+    world.remove().await;
+}
+
+/// `perspective.languageLog` has the access of `perspective.status`: its owner and the
+/// operator get past the access check (to the answer for a perspective with no link
+/// language), another user gets a 404.
+#[tokio::test]
+async fn perspective_language_log_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+    let params = json!({ "uuid": mine, "after": 0, "minLevel": "warn" });
+
+    for who in [Caller::User, Caller::Operator] {
+        let err = map
+            .dispatch("perspective.languageLog", params.clone(), caller(who))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.message),
+            (
+                400,
+                format!("Perspective {mine} is not a neighbourhood: it has no link language")
+            ),
+        );
+    }
+
+    let err = map
+        .dispatch("perspective.languageLog", params, caller(Caller::OtherUser))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
     );
     world.remove().await;
 }
