@@ -27,6 +27,7 @@ A **tenant** is a person whose identity a multi-user executor (a **host**) serve
 - [rust-executor/src/api/host_ws.rs](../../../rust-executor/src/api/host_ws.rs), [rust-executor/src/api/data_ws.rs](../../../rust-executor/src/api/data_ws.rs): the `host.*` and `data.*` methods.
 - [rust-executor/src/db/hosting.rs](../../../rust-executor/src/db/hosting.rs): the tenant, invite and AI-run tables.
 - [rust-executor/src/identity/claim.rs](../../../rust-executor/src/identity/claim.rs): `claim_for_tenant`.
+- [ad4m-custody/src/cloud.rs](../../../ad4m-custody/src/cloud.rs), [ad4m-custody/AGENTS.md](../../../ad4m-custody/AGENTS.md): the `add-cloud-device` step, how a person's desktop app joins a host (`host.info`, `host.join`, `host.joinStatus`).
 - [deploy/coasys-cloud/README.md](../../../deploy/coasys-cloud/README.md): the deploy of Coasys cloud.
 
 </details>
