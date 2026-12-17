@@ -1,17 +1,15 @@
 name: Seal the network
 description: >-
-  Gives the checkout of this job the default network of its build, before anything is built. Every
-  build compiles in all three network seeds (seeds/*.json); this writes seeds/default-network.txt
-  (compiled in as the marker `ad4m-default-network:<network>`): production for a production
-  release, staging for every other release, never the development default a source build has. A
-  production seal also writes the production identity store keys into seeds/production.json, and
-  the legacy mainnet_seed.json files are sealed as before for one release. Fails the job, naming the
-  repository variables, when a production build has no production identity store. `network-seed.cjs
-  check` then inspects the built binary's default marker. See scripts/network-seed.cjs.
+  Gives the checkout its build's default network before building. All three seeds (seeds/*.json)
+  are compiled in; seeds/default-network.txt chooses production for production releases,
+  development for unpublished PR checks (matching CircleCI), and staging for other releases.
+  A production seal fills seeds/production.json with the production identity store keys and
+  refuses missing production repository variables. Legacy mainnet_seed.json files remain sealed
+  for one release. network-seed.cjs check verifies the binary's default-network marker.
 
 inputs:
   channel:
-    description: production, or anything else for staging.
+    description: development for PR checks, production, or anything else for staging.
     required: true
   production_store_url:
     description: The repository variable PRODUCTION_IDENTITY_STORE_URL.
@@ -32,7 +30,10 @@ runs:
         PRODUCTION_IDENTITY_STORE_URL: ${{ inputs.production_store_url }}
         PRODUCTION_IDENTITY_STORE_KEYS: ${{ inputs.production_store_keys }}
       run: |
-        if [ "$CHANNEL" = production ]; then network=production; else network=staging; fi
+        case "$CHANNEL" in
+          production|development) network="$CHANNEL" ;;
+          *) network=staging ;;
+        esac
         if ! node scripts/network-seed.cjs "$network"; then
           echo "::error::The $network seed could not be written. A production release needs the repository variables PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS (Settings > Secrets and variables > Actions > Variables)."
           exit 1
