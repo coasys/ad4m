@@ -778,12 +778,14 @@ async fn sweep_with(env: &dyn HostEnv, check_active: bool) -> Result<SweepReport
                 }
             }
             TenantState::LeavingKeep | TenantState::LeavingDelete => {
-                if begin_leaving(&t.row.id) {
-                    let done =
-                        complete_leave(env, &t.row, t.state == TenantState::LeavingKeep).await;
-                    end_leaving(&t.row.id);
-                    done?;
-                    report.left.push(t.row.id.clone());
+                if let Some(_running) = begin_leaving(&t.row.id) {
+                    match complete_leave(env, &t.row, t.state == TenantState::LeavingKeep).await {
+                        Ok(_) => report.left.push(t.row.id.clone()),
+                        // The record stays a leave for the next pass; the other rows go on.
+                        Err(e) => {
+                            log::warn!("The leave of tenant {} did not finish: {e:?}", t.row.id)
+                        }
+                    }
                 }
             }
             TenantState::Active
@@ -852,45 +854,47 @@ pub async fn leave(
     if !matches!(t.state, TenantState::Active | TenantState::Held) {
         return Err(HostRefusal::NotATenant);
     }
-    if !begin_leaving(tenant_id) {
+    let Some(_running) = begin_leaving(tenant_id) else {
+        return Err(HostRefusal::NotATenant);
+    };
+    let state = if keep_data {
+        TenantState::LeavingKeep
+    } else {
+        TenantState::LeavingDelete
+    };
+    let leaving = TenantRow {
+        state: state.as_str().into(),
+        ..t.row.clone()
+    };
+    let moved = db_backend()
+        .transition_tenant(&t.row.id, &["active", "held"], &leaving)
+        .map_err(db_err)?;
+    if !moved {
         return Err(HostRefusal::NotATenant);
     }
-    let done = async {
-        let state = if keep_data {
-            TenantState::LeavingKeep
-        } else {
-            TenantState::LeavingDelete
-        };
-        let leaving = TenantRow {
-            state: state.as_str().into(),
-            ..t.row.clone()
-        };
-        let moved = db_backend()
-            .transition_tenant(&t.row.id, &["active", "held"], &leaving)
-            .map_err(db_err)?;
-        if !moved {
-            return Err(HostRefusal::NotATenant);
-        }
-        complete_leave(env, &t.row, keep_data).await
-    }
-    .await;
-    end_leaving(tenant_id);
-    done
+    complete_leave(env, &t.row, keep_data).await
 }
 
-/// Marks `tenant_id`'s leave as running. `false` when one runs already.
-fn begin_leaving(tenant_id: &str) -> bool {
+/// Marks `tenant_id`'s leave as running until the returned guard drops, also when the caller's
+/// future is dropped half way. `None` when one runs already.
+fn begin_leaving(tenant_id: &str) -> Option<Leaving> {
     leaving()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(tenant_id.to_string())
+        .then(|| Leaving(tenant_id.to_string()))
 }
 
-fn end_leaving(tenant_id: &str) {
-    leaving()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(tenant_id);
+/// The mark of a running leave; dropping it clears the mark.
+struct Leaving(String);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        leaving()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
 }
 
 /// Runs the steps of a leave in order: the person's data, the key and its sessions, then the
