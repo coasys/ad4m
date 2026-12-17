@@ -1,5 +1,6 @@
 import { PerspectiveExpression } from "../perspectives/Perspective";
 import { ExceptionType } from "../Exception";
+import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 
 export class SentMessage {
     recipient: string;
@@ -12,21 +13,9 @@ export class RuntimeInfo {
     ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
-    /** Public network in use (name, seed hash, service URLs). Missing on older executors. */
-    network?: NetworkInfo;
-}
-
-export class NetworkInfo {
-    network?: string;
-    seedHash?: string;
-    holochainBootstrap?: string;
-    holochainRelay?: string;
-    hostingIndex?: string;
-    identityStore?: string;
-    linkServer?: string;
-    bootstrapStoreGateway?: string;
-    unytTrustedSigners?: string[];
-    [key: string]: unknown;
+    /** Public network descriptor, using the executor's generated JSON wire contract.
+     * Missing on older executors. Narrow JSON fields before consuming them. */
+    network?: JsonValue;
 }
 
 export class ExceptionInfo {
