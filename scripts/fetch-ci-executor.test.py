@@ -5,8 +5,9 @@ import importlib.util
 import json
 import pathlib
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from io import BytesIO
 
 spec = importlib.util.spec_from_file_location('fetcher', pathlib.Path(__file__).with_name('fetch-ci-executor.py'))
@@ -61,9 +62,9 @@ class FetchTests(unittest.TestCase):
         data = gzip.compress(BINARY)
         manifest = dict(commit=SHA, platform='linux-x64', file='ad4m-executor.gz', sha256=hashlib.sha256(data).hexdigest(), size=len(BINARY))
         responses = [m.urllib.error.URLError('not published yet'), BytesIO(json.dumps(manifest).encode()), BytesIO(data)]
-        with tempfile.TemporaryDirectory() as tmp, patch.object(m.urllib.request, 'urlopen', side_effect=responses), patch.object(m.time, 'sleep') as sleep:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m.urllib.request, 'urlopen', side_effect=responses), patch.object(m, 'time', Mock(monotonic=time.monotonic, sleep=Mock())) as clock:
             m.fetch(SHA, pathlib.Path(tmp) / 'executor', timeout=60)
-            sleep.assert_called_once()
+            clock.sleep.assert_called_once()
 
     def test_bad_sha(self):
         with self.assertRaisesRegex(ValueError, 'full commit SHA'):
