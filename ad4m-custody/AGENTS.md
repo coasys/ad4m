@@ -6,7 +6,7 @@ here: the Tauri app links this crate into its main process, and the Electron app
 the flows, reading the identity store from the executor — for both shells.
 
 `DesktopVault` keeps master keys over the macOS keychain, or sealed under a passphrase (Argon2id,
-XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-production/custody` for a production app)
+XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-production/custody` for a production app, `<data dir>/coasys-dev/custody` for a development build)
 (mode 0600) — on Linux where there is no Secret Service (`$XDG_DATA_HOME`), and on macOS where the
 build lacks the `keychain-access-groups` entitlement (`~/Library/Application Support`), which the
 data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev build is (the app
@@ -15,6 +15,7 @@ finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
 account and every desktop app of the same network on the computer (a production app has its own folder,
 and its names in the keychain and the Secret Service start with `production:`, `host::secret_namespace`;
+a development build, one nobody sealed, has the folder `coasys-dev` and the prefix `development:`;
 staging keeps the folder and the bare names of the builds made before the networks split, which
 were staging builds, so their keys stay found and a production build never sees them; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
@@ -78,9 +79,9 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> --network <staging|production> [--custody-dir <dir>]`. The
-network is required (exit 2 without it): a staging app keeps its master keys, pending incepts and
-Secret Service / keychain item names apart from production's (see below). A `--custody-dir` override must
+`ad4m-custody --executor-port <port> --network <development|staging|production> [--custody-dir <dir>]`. The
+network is required (exit 2 without it): an app of one network keeps its master keys, pending incepts and
+Secret Service / keychain item names apart from the other two's (see below). A `--custody-dir` override must
 name a different directory for each network, or the two share one file vault. It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any

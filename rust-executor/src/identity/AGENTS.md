@@ -155,7 +155,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `--network-bootstrap-seed`); the seed's optional `identityStore` (`{ url, keys }`,
   `runtime_service::IdentityStoreSeed`, carried from `cli/seed_proto.json` by
   `dev generate-bootstrap`) names its store. The compiled-in seed names
-  `https://store.ad4m.dev` and is staging's (no `network` field); a production release seals
+  `https://store.ad4m.dev` and is development's (`"network": "development"`; a staging release seals
+  it as `staging`, and a seed with no field is staging's); a production release seals
   it to `https://store.coasys.id` and `"network": "production"` before the build
   (`scripts/network-seed.cjs`). A build belongs to that one network:
   `IdentitySettings::check_for(Network)` refuses `identity.storeUrl`/`storeKeys` in a

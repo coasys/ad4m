@@ -1,20 +1,29 @@
 #!/usr/bin/env node
 // The network a build belongs to, fixed when it is built. Every ad4m and WE build is for exactly one
-// network, staging or production, named by the `network` of the seed it compiles in
+// network, development, staging or production, named by the `network` of the seed it compiles in
 // (rust-executor/src/mainnet_seed.json, copied to cli/mainnet_seed.json). The committed seed is
-// staging's: a source build and every dev build is staging. A production release (publish.yml) runs
+// development's: a source build and every build nobody sealed is a development build, with its own
+// data folder and custody keys, and the staging identity store. A staging release runs
+//
+//   node scripts/network-seed.cjs staging
+//
+// before it builds anything, which writes `"network": "staging"` into both seed files of that
+// job's checkout. A production release (publish.yml) runs
 //
 //   node scripts/network-seed.cjs production
 //
-// before it builds anything, which writes the production identity store and `"network": "production"`
-// into both seed files of that job's checkout. The store comes from the repository variables
+// which writes the production identity store and `"network": "production"` instead. The store comes from the repository variables
 // PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS (comma-separated); the command
 // fails, and so the release, when either is unset. There is no command that turns a production seed
-// into a staging one: the executor refuses a seed of the other network (rust-executor
+// into a staging or development one: the executor refuses a seed of the other network (rust-executor
 // runtime_service::Network), and a production executor refuses a store set by config or environment.
 //
-//   node scripts/network-seed.cjs staging|production   seal both seed files for that network
-//   node scripts/network-seed.cjs check <binary> <staging|production>
+//   node scripts/network-seed.cjs development|staging|production   seal both seed files for that network
+//   node scripts/network-seed.cjs name-network <network> <seed file> <copy to write>
+//                                                       write a copy of a seed file that names that
+//                                                       network (a test fixture that a release executor
+//                                                       reads: test-runner's packaged seed)
+//   node scripts/network-seed.cjs check <binary> <development|staging|production>
 //                                                       fail unless the built executor (or any
 //                                                       file) compiles in that network's seed
 
@@ -26,17 +35,18 @@ const SEED_FILES = [
   path.join(ROOT, 'rust-executor', 'src', 'mainnet_seed.json'),
   path.join(ROOT, 'cli', 'mainnet_seed.json'),
 ]
-const NETWORKS = ['staging', 'production']
+const NETWORKS = ['development', 'staging', 'production']
+const NETWORKS_TEXT = 'development, staging or production'
 /** The staging identity store, which a production seed must never name. */
 const STAGING_STORE_URL = 'https://store.ad4m.dev'
 const STAGING_STORE_ORIGIN = new URL(STAGING_STORE_URL).origin
 const PRODUCTION_VARIABLES = 'PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS'
 
-/** The network a seed belongs to: its `network`, staging when it has none. */
+/** The network a seed belongs to: its `network`, staging when it has none (a seed from before the field). */
 function networkOf(seed) {
   const network = seed.network ?? 'staging'
   if (!NETWORKS.includes(network)) {
-    throw new Error(`the seed's network is ${JSON.stringify(network)}: it is staging or production`)
+    throw new Error(`the seed's network is ${JSON.stringify(network)}: it is ${NETWORKS_TEXT}`)
   }
   return network
 }
@@ -84,14 +94,16 @@ function productionStore(env, stagingKeys) {
 }
 
 /**
- * The seed sealed for `network`. Staging is the committed seed and takes nothing from the environment.
- * Production replaces the identity store with the production one.
+ * The seed sealed for `network`. Development and staging keep the committed seed's identity store and
+ * take nothing from the environment; they only name the network. Production replaces the identity
+ * store with the production one.
  */
 function sealSeed(seed, network, env) {
-  if (!NETWORKS.includes(network)) throw new Error(`the network is ${JSON.stringify(network)}: it is staging or production`)
-  if (network === 'staging') {
-    if (networkOf(seed) !== 'staging') throw new Error('the seed is a production seed, and is not turned into a staging one')
-    return seed
+  if (!NETWORKS.includes(network)) throw new Error(`the network is ${JSON.stringify(network)}: it is ${NETWORKS_TEXT}`)
+  if (network !== 'production') {
+    if (networkOf(seed) === 'production') throw new Error(`the seed is a production seed, and is not turned into a ${network} one`)
+    const { network: _was, ...rest } = seed
+    return { ...rest, network }
   }
   if (networkOf(seed) === 'production') {
     // Sealed once already: only the same store again. The staging keys are gone from it, so a
@@ -105,7 +117,7 @@ function sealSeed(seed, network, env) {
   }
   const { network: _was, ...rest } = seed
   // The staging keys come from the committed seed, which a production build starts from.
-  const stagingKeys = networkOf(seed) === 'staging' ? (seed.identityStore?.keys ?? []) : []
+  const stagingKeys = seed.identityStore?.keys ?? []
   return { ...rest, identityStore: productionStore(env, stagingKeys), network: 'production' }
 }
 
@@ -123,10 +135,10 @@ function checkBuilt(bytes, seed, network) {
   const missing = []
   if (networkOf(seed) !== network) missing.push(`the seed is ${networkOf(seed)}, not ${network}`)
   const has = (text) => bytes.includes(Buffer.from(text))
+  if (!has(`"network": "${network}"`)) missing.push(`"network": "${network}"`)
   if (!has(store.url)) missing.push(`the identity store ${store.url}`)
   for (const key of store.keys) if (!has(key)) missing.push(`the store key ${key}`)
   if (network === 'production') {
-    if (!has('"network": "production"')) missing.push('"network": "production"')
     if (!isHttpsUrl(store.url)) missing.push(`an https identity store URL (${store.url} is not one)`)
     // Every URL in the build, judged by the rule sealing uses: the staging origin in any spelling,
     // and not another port or a longer host name.
@@ -145,10 +157,17 @@ if (require.main === module) {
     const [command, ...rest] = process.argv.slice(2)
     if (command === 'check') {
       const [binary, network] = rest
-      if (!binary || !NETWORKS.includes(network)) throw new Error('usage: network-seed.cjs check <binary> <staging|production>')
+      if (!binary || !NETWORKS.includes(network)) throw new Error('usage: network-seed.cjs check <binary> <development|staging|production>')
       const seed = JSON.parse(fs.readFileSync(SEED_FILES[0], 'utf8'))
       checkBuilt(fs.readFileSync(binary), seed, network)
       console.log(`network-seed: ${binary} is a ${network} build (store ${seed.identityStore.url})`)
+    } else if (command === 'name-network') {
+      const [network, from, to] = rest
+      if (!NETWORKS.includes(network) || !from || !to) {
+        throw new Error('usage: network-seed.cjs name-network <development|staging|production> <seed file> <copy to write>')
+      }
+      fs.writeFileSync(to, JSON.stringify({ ...JSON.parse(fs.readFileSync(from, 'utf8')), network }))
+      console.log(`network-seed: ${to} is ${network}'s`)
     } else if (NETWORKS.includes(command)) {
       for (const file of SEED_FILES) {
         const sealed = sealSeed(JSON.parse(fs.readFileSync(file, 'utf8')), command, process.env)
@@ -156,7 +175,7 @@ if (require.main === module) {
       }
       console.log(`network-seed: ${SEED_FILES.length} seed files are ${command}'s`)
     } else {
-      throw new Error('usage: network-seed.cjs <staging|production> | check <binary> <staging|production>')
+      throw new Error('usage: network-seed.cjs <development|staging|production> | check <binary> <development|staging|production> | name-network <network> <seed file> <copy>')
     }
   } catch (error) {
     console.error(`network-seed: ${error.message}`)

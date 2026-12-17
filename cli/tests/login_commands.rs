@@ -565,9 +565,12 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     executor.child.wait().unwrap();
     let session = executor._root.path().join("hosting-session.json");
     // The reset child must not inherit this process's home: cleanup deletes
-    // `~/.ad4m-cli/cap_token` there.
+    // `~/.ad4m-cli/cap_token` (this build's network's folder) there.
     let home = tempfile::tempdir().unwrap();
-    let cli_dir = home.path().join(".ad4m-cli");
+    let cli_dir = home.path().join(format!(
+        ".ad4m-cli{}",
+        rust_executor::runtime_service::built_for().folder_suffix()
+    ));
     std::fs::create_dir_all(&cli_dir).unwrap();
     std::fs::write(cli_dir.join("cap_token"), "legacy").unwrap();
     let reset = Command::new(EXECUTOR)

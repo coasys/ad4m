@@ -1,6 +1,6 @@
 # Executor data
 
-The executor keeps all its state under one **app data path** (default `~/.ad4m`). It holds the agent file with the encrypted keystore, one SQLite database (`ad4m_db.sqlite`), one Oxigraph store per perspective, the installed languages, and the Holochain conductor's data. In **hosted mode** the wallet, and the users and perspective metadata that executors share, come from a **hosting service** over HTTP (`SharedWallet`, `SharedDb`); every other table stays in the executor's SQLite database, and the executor backs up perspective stores as snapshots.
+The executor keeps all its state under one **app data path** (default `~/.ad4m`; `~/.ad4m-staging` for a staging build, `~/.ad4m-dev` for a development build: a build runs only its own network's folder). It holds the agent file with the encrypted keystore, one SQLite database (`ad4m_db.sqlite`), one Oxigraph store per perspective, the installed languages, and the Holochain conductor's data. In **hosted mode** the wallet, and the users and perspective metadata that executors share, come from a **hosting service** over HTTP (`SharedWallet`, `SharedDb`); every other table stays in the executor's SQLite database, and the executor backs up perspective stores as snapshots.
 
 **Why:** All state sits under one directory, so moving or backing up an executor is a copy of one folder. Hosted mode lets several executors of one hosting service share keys, users and perspective metadata.
 
@@ -16,7 +16,7 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`)
 | `ad4m/users/<email>/profile.json` | managed agent profile | `AgentService::store_managed_agent_profile` |
 | `ad4m_db.sqlite` | `Ad4mDb`: perspective handles, diffs, users, grants, settings, trusted agents, friends, entanglement proofs, notifications, AI endpoints, models, tasks and sessions, billing, email codes, identity rows; and the key-log cache | `Ad4mDb`; the cache: `identity::cache` |
 | `executor.lock` | the lock that lets one executor at a time use the folder | `exit::DataFolderLock` ([exit.rs](../../../rust-executor/src/exit.rs)) |
-| `executor-port` | the cleartext API port the process bound, including when the configured port was 0 | `api::start_server` after the listener binds ([api/mod.rs](../../../rust-executor/src/api/mod.rs)); the UI launcher writes the same file |
+| `executor-port` | the cleartext API port the process bound, including when the configured port was 0 | `api::start_server` after the listener binds ([api/mod.rs](../../../rust-executor/src/api/mod.rs)); the UI launcher writes the same file. The Rust client's discovery reads this file in the data folder of each network |
 | `perspectives/<uuid>/` | Oxigraph (RocksDB) store of one perspective | see [Oxigraph store](../../perspectives/links/oxigraph-store.md) |
 | `ad4m/languages/` | installed language bundles and settings | see [Installing languages](../../languages/runtime/installing/README.md) |
 | `ad4m/h/c` | Holochain conductor data (its `data_root_path`) | Holochain service |

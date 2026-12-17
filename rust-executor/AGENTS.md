@@ -255,9 +255,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `identity.storeUrl` and `identity.storeKeys` become the agent language's `storeUrl` and
   `storeKeys` settings at every start (unset removes them; with neither set, the store and
   keys are the network seed's `identityStore` (the compiled-in `mainnet_seed.json` names
-  `https://store.ad4m.dev` and no `network`, which is staging; a production release seals it
+  `https://store.ad4m.dev` and `"network": "development"`; a staging release seals it
+  with `scripts/network-seed.cjs staging` (`"network": "staging"`, same store), a production release
   with `scripts/network-seed.cjs production` to `store.coasys.id` and `"network": "production"`,
-  and that executor refuses a store from config and a seed of the other network
+  and a production executor refuses a store from config, and every executor a seed of another
+  network; a seed with no `network` is staging's. Each network has its own default data folder
+  (`~/.ad4m` production, `~/.ad4m-staging`, `~/.ad4m-dev`: `utils::ad4m_data_directory`, from
+  `Network::folder_suffix`), so a hand-built executor never touches the installed apps'
   (`ad4m_ldk::network::Network`, checked by `runtime_service::check_seed`); a seed file without one, as an older
   `init` wrote, gets the compiled-in seed's), and without one there is no store; a
   `storeUrl` without `storeKeys` has no key; without a key the executor warns at start: no
