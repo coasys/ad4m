@@ -2342,7 +2342,11 @@ mod tests {
                 Box::new(Shared(platform.clone())),
             )
         };
-        let (production, staging) = (on(Network::Production), on(Network::Staging));
+        let (production, staging, development) = (
+            on(Network::Production),
+            on(Network::Staging),
+            on(Network::Development),
+        );
         let name = item_name("QmScid");
 
         // A build made before the networks split kept its key under the bare name: it was a
@@ -2363,6 +2367,12 @@ mod tests {
         staging.delete(&name).unwrap();
         assert_eq!(production.get(&name).unwrap().unwrap(), b"production key");
         assert!(platform.contains(&format!("production:{name}")).unwrap());
+
+        assert!(!development.contains(&name).unwrap());
+        development.put(&name, b"development key").unwrap();
+        assert!(platform.contains(&format!("development:{name}")).unwrap());
+        assert_eq!(production.get(&name).unwrap().unwrap(), b"production key");
+        assert_eq!(development.get(&name).unwrap().unwrap(), b"development key");
     }
 
     #[test]
