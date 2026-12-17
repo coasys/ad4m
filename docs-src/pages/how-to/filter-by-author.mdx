@@ -103,7 +103,7 @@ A per-link `author` is answered in the store, where each link still has its own 
 A bare `{ author: A }` beside only `timestamp` or getter properties is not refused: there is no link-backed property beside it, so it keeps its per-instance meaning.
 
 <Callout type="warning">
-For a permission check, always use the nested form. Anyone in a neighbourhood can add a link to a record someone else created. `{ agent: peer, author: admin }` and `{ author: admin }` only prove who created the record; the nested `{ agent: { eq: peer, author: admin } }` proves admin signed the `agent → peer` link itself.
+For a permission check, always use the nested form. Anyone in a neighbourhood can add a link to a record someone else created. `{ author: admin }` only proves who created the record. `{ agent: peer, author: admin }` requires admin to have created the record and signed the `agent → peer` link. The nested `{ agent: { eq: peer, author: admin } }` proves admin signed the `agent → peer` link itself.
 </Callout>
 
 ## Next
