@@ -108,8 +108,10 @@ adapters):
 - `ParentRef::Relation.model` is optional: without it the class is the one of the parent
   instance that declares the relation (`ParentClassUnresolved` unless exactly one does). A
   parent created earlier in the same call is read from `Pending`, so it needs no `model`.
-- Delete: run the class's destructor if it has a non-empty one; else follow each record class
-  through an abstract class, or remove the class's own declared predicates; then remove every
+- Delete: for each record class (through an abstract class, else the class itself) run its
+  destructor if non-empty, then remove the links of its declared predicates (unless the destructor
+  invokes a language: that lifecycle is the language's); with no destructor, the constructor's
+  flags go too. Then remove every
   link that targets the instance (`remove_incoming_links_of`). `links_removed` counts both.
   Removing the incoming links does not respect a second class on the same node: a node of
   several classes loses the links that point at it.

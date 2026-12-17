@@ -12,7 +12,7 @@
 //! Write rules, the same for every caller: `null` or `""` clears a property (on a create it
 //! writes nothing); an array on a relation sets its members; an undeclared property is refused;
 //! a relation write keeps the relation's ordering entries; a delete runs the class's
-//! destructor, else removes the declared predicates, then every link that points at the
+//! destructor, removes the declared predicates it left, then every link that points at the
 //! instance.
 //!
 //! The functions here return typed results and a typed [`InstanceError`]; the callers write the

@@ -109,7 +109,7 @@ pub enum MutateOp {
         #[ts(optional, type = "Record<string, string[]>")]
         remove: BTreeMap<String, Vec<String>>,
     },
-    /// Remove an instance: run its class's destructor, else remove its declared predicates,
+    /// Remove an instance: run its class's destructor, then remove its declared predicates,
     /// then every link that points at it.
     Delete { class: String, id: String },
 }

@@ -820,6 +820,25 @@ impl PerspectiveInstance {
         let mut commands: Vec<Command> = Vec::new();
         let mut interactions: Vec<LanguageInteractionRun> = Vec::new();
         for class in &classes {
+            // The links of the class's declared predicates go whatever the destructor lists:
+            // the SDK's generated destructor names only the flags and the properties with an
+            // initial value, and an instance must not keep the rest.
+            let declared = self
+                .get_shape(class)?
+                .properties
+                .iter()
+                // A reverse property is stored on the other node: its predicate here
+                // may be another class's outgoing link, and the incoming cascade
+                // removes the links that point at this node.
+                .filter(|property| property.direction.as_deref() != Some("reverse"))
+                .map(|property| Command {
+                    source: Some("this".to_string()),
+                    predicate: Some(property.predicate.clone()),
+                    target: Some("*".to_string()),
+                    local: None,
+                    action: Action::RemoveLink,
+                })
+                .collect::<Vec<_>>();
             let destructor = match self
                 .get_shape_actions_from_shacl(class, "ad4m://destructor")
                 .await?
@@ -840,29 +859,18 @@ impl PerspectiveInstance {
                             action: Action::RemoveLink,
                             ..command
                         });
-                    let declared = self
-                        .get_shape(class)?
-                        .properties
-                        .iter()
-                        // A reverse property is stored on the other node: its predicate here
-                        // may be another class's outgoing link, and the incoming cascade
-                        // removes the links that point at this node.
-                        .filter(|property| property.direction.as_deref() != Some("reverse"))
-                        .map(|property| Command {
-                            source: Some("this".to_string()),
-                            predicate: Some(property.predicate.clone()),
-                            target: Some("*".to_string()),
-                            local: None,
-                            action: Action::RemoveLink,
-                        })
-                        .collect::<Vec<_>>();
-                    constructor.chain(declared).collect()
+                    constructor.collect()
                 }
             };
             // An `interact` destructor is invoked, not written: it runs before
             // the destructor's links and outside any batch.
             let where_ = format!("{class}.destructor");
-            let (interact_commands, link_commands) = Self::partition_actions(destructor, &where_)?;
+            let (interact_commands, mut link_commands) =
+                Self::partition_actions(destructor, &where_)?;
+            // A destructor that invokes a language leaves the record's lifecycle to it.
+            if interact_commands.is_empty() {
+                link_commands.extend(declared);
+            }
             for command in &interact_commands {
                 // Only its own `target` params: there are no values.
                 let interaction = Self::language_interaction_run(
