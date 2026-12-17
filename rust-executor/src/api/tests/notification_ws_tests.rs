@@ -60,6 +60,24 @@ fn user_ctx(email: &str) -> RequestContext {
     )
 }
 
+/// A managed user's session within a grant: the user's own login (the grant answers itself),
+/// or an app the user approved (it answers a capability request).
+fn user_grant_ctx(email: &str, login: bool) -> RequestContext {
+    use crate::agent::grants::LiveGrant;
+    let did = AgentService::did_for_email(email).unwrap();
+    let agent = AgentContext::managed(did.clone());
+    let mut grant = LiveGrant::for_test("token-1", agent.clone(), u64::MAX);
+    if !login {
+        grant.request_id = "request-1".to_string();
+    }
+    RequestContext::for_session(
+        Session::for_test(Principal::Agent(agent))
+            .with_caps(get_user_default_capabilities())
+            .with_did(&did)
+            .with_grant(Arc::new(grant)),
+    )
+}
+
 /// The launcher's admin credential.
 fn admin_ctx() -> RequestContext {
     RequestContext::operator_for_test()
@@ -290,21 +308,125 @@ async fn notification_never_fires_for_a_perspective_its_owner_cannot_read() {
     assert!(!firing(&bobs).await.contains(&alices_id));
 }
 
+// A user's notification posts the user's data to a webhook an app chose, so it waits for the
+// user's own approval, as the main agent's waits for the operator's.
 #[tokio::test]
-async fn users_own_notification_fires_once_created() {
+async fn users_own_notification_fires_once_the_user_approves_it() {
     setup();
     let alice_did = user(ALICE);
     let mut perspectives = Perspectives::default();
     let mut alices = perspectives.add(Some(vec![alice_did]));
 
-    // Managed users have no grant step: their own-data notifications are
-    // granted when they are created.
     let id = create(user_ctx(ALICE), &[&alices.uuid])
         .await
         .expect("Alice lists their own perspective");
     add_matching_link(&mut alices).await;
+    assert!(firing(&alices).await.is_empty(), "not approved yet");
 
+    let err = call(
+        "runtime.grantNotification",
+        json!({ "id": id, "granted": true }),
+        user_grant_ctx(ALICE, false),
+    )
+    .await
+    .expect_err("an app of Alice's may not approve it");
+    assert_eq!(err.code, 403, "{}", err.message);
+
+    call(
+        "runtime.grantNotification",
+        json!({ "id": id, "granted": true }),
+        user_grant_ctx(ALICE, true),
+    )
+    .await
+    .expect("Alice approves her own notification");
     assert_eq!(firing(&alices).await, vec![id]);
+}
+
+#[tokio::test]
+async fn a_user_approves_only_their_own_notification() {
+    setup();
+    let alice_did = user(ALICE);
+    user(BOB);
+    let mut perspectives = Perspectives::default();
+    let alices = perspectives.add(Some(vec![alice_did]));
+    let main = perspectives.add(None);
+    let alice_id = create(user_ctx(ALICE), &[&alices.uuid]).await.unwrap();
+    let main_id = create(admin_ctx(), &[&main.uuid]).await.unwrap();
+
+    for id in [&alice_id, &main_id] {
+        let err = call(
+            "runtime.grantNotification",
+            json!({ "id": id, "granted": true }),
+            user_grant_ctx(BOB, true),
+        )
+        .await
+        .expect_err("Bob may approve only his own");
+        assert_eq!(err.code, 404, "{}", err.message);
+        assert!(!stored(id).unwrap().granted);
+    }
+}
+
+// The install request reaches the owner's sessions that approve apps: the user's for the
+// user's notification, never the operator's.
+#[tokio::test]
+async fn a_users_install_request_goes_to_the_user() {
+    setup();
+    let alice_did = user(ALICE);
+    let mut perspectives = Perspectives::default();
+    let alices = perspectives.add(Some(vec![alice_did.clone()]));
+    let all = crate::api::event_interest::watching_all;
+    let mut alice = build_event_stream(user_session(&alice_did), all(), None).await;
+    let mut main = build_event_stream(
+        Arc::new(Session::for_test(Principal::Operator)),
+        all(),
+        None,
+    )
+    .await;
+
+    let id = create(user_ctx(ALICE), &[&alices.uuid]).await.unwrap();
+    let request = next_containing(&mut alice, "INSTALL_NOTIFICATION_REQUEST")
+        .await
+        .expect("Alice gets the install request");
+    assert!(request.contains(&id), "{request}");
+    assert!(!request.contains(WEBHOOK_AUTH), "{request}");
+    assert_eq!(
+        next_containing(&mut main, &id).await,
+        None,
+        "the operator got Alice's request"
+    );
+}
+
+#[tokio::test]
+async fn a_users_webhook_must_name_a_public_host() {
+    setup();
+    let alice_did = user(ALICE);
+    let mut perspectives = Perspectives::default();
+    let alices = perspectives.add(Some(vec![alice_did]));
+    let main = perspectives.add(None);
+
+    let mut params = input(&[&alices.uuid]);
+    params["webhookUrl"] = json!("http://169.254.169.254/latest/meta-data");
+    let err = call("runtime.createNotification", params, user_ctx(ALICE))
+        .await
+        .expect_err("a user's webhook may not name the executor's network");
+    assert_eq!(err.code, 400, "{}", err.message);
+    assert!(all_stored().is_empty());
+
+    let id = create(user_ctx(ALICE), &[&alices.uuid]).await.unwrap();
+    let mut params = update_params(&id, &[&alices.uuid]);
+    params["webhookUrl"] = json!("http://localhost:8080/");
+    params["webhookAuth"] = json!("new");
+    let err = call("runtime.updateNotification", params, user_ctx(ALICE))
+        .await
+        .expect_err("nor may an update");
+    assert_eq!(err.code, 400, "{}", err.message);
+
+    // The operator's local relay is the operator's to approve.
+    let mut params = input(&[&main.uuid]);
+    params["webhookUrl"] = json!("http://localhost:8080/");
+    call("runtime.createNotification", params, admin_ctx())
+        .await
+        .expect("the main agent's webhook may be local");
 }
 
 // ── Create ──
@@ -345,7 +467,7 @@ async fn create_refuses_a_perspective_the_caller_cannot_read() {
         .expect("Alice lists their own perspective");
     let notification = stored(&id).unwrap();
     assert_eq!(notification.owner_did, alice_did);
-    assert!(notification.granted);
+    assert!(!notification.granted, "it waits for Alice's approval");
 }
 
 #[tokio::test]
@@ -447,8 +569,16 @@ async fn update_cannot_change_granted_or_owner() {
         .unwrap();
     assert!(!stored(&main_id).unwrap().granted);
 
-    // A user's notification keeps its owner and grant through their own update.
+    // A user's notification keeps its owner and grant through their own update of what the
+    // approval did not cover.
     let alice_id = create(user_ctx(ALICE), &[&alices.uuid]).await.unwrap();
+    call(
+        "runtime.grantNotification",
+        json!({ "id": alice_id, "granted": true }),
+        user_grant_ctx(ALICE, true),
+    )
+    .await
+    .unwrap();
     let mut params = update_params(&alice_id, &[&alices.uuid]);
     params["description"] = json!("edited");
     params["ownerDid"] = json!(main_agent_did());
@@ -560,9 +690,10 @@ async fn operator_may_update_and_delete_any_notification() {
 }
 
 // An app token with AGENT_UPDATE could approve the notification it had just created, so the
-// operator's approval meant nothing.
+// operator's approval meant nothing. The main agent's notification is the operator's to
+// approve: no app, and no user, whose own login reaches only the user's notifications.
 #[tokio::test]
-async fn only_the_admin_credential_grants_notifications() {
+async fn only_the_admin_credential_grants_the_main_agents_notifications() {
     setup();
     let mut perspectives = Perspectives::default();
     let main = perspectives.add(None);
@@ -570,9 +701,14 @@ async fn only_the_admin_credential_grants_notifications() {
     let id = create(app.clone(), &[&main.uuid]).await.unwrap();
 
     user(ALICE);
-    for (who, ctx) in [
-        ("an app granting its own notification", app),
-        ("a managed user", user_ctx(ALICE)),
+    for (who, ctx, code) in [
+        ("an app granting its own notification", app, 403),
+        (
+            "an app the user approved",
+            user_grant_ctx(ALICE, false),
+            403,
+        ),
+        ("a managed user's login", user_grant_ctx(ALICE, true), 404),
     ] {
         let err = call(
             "runtime.grantNotification",
@@ -581,11 +717,7 @@ async fn only_the_admin_credential_grants_notifications() {
         )
         .await
         .expect_err(who);
-        assert_eq!(
-            (err.code, err.message.as_str()),
-            (403, crate::api::guards::OPERATOR_ONLY),
-            "{who}"
-        );
+        assert_eq!(err.code, code, "{who}: {}", err.message);
     }
     assert!(!stored(&id).unwrap().granted);
 
@@ -977,7 +1109,7 @@ async fn moving_the_webhook_needs_the_credential_again() {
 }
 
 // Redaction stops at the executor's own outputs: the webhook still gets the credential as
-// its bearer token. The body is the triggered event, so it shows only `hasWebhookAuth`.
+// its bearer token. The body holds only ids: no matches, no credential.
 #[tokio::test]
 async fn a_firing_notification_still_sends_the_credential_to_its_webhook() {
     setup();
@@ -1007,6 +1139,43 @@ async fn a_firing_notification_still_sends_the_credential_to_its_webhook() {
         .expect("the webhook was called")
         .unwrap();
     assert_eq!(auth, format!("Bearer {WEBHOOK_AUTH}"));
-    assert!(!body.contains(WEBHOOK_AUTH), "{body}");
-    assert!(body.contains("hasWebhookAuth"), "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["notificationId", "perspectiveUuid"],
+        "{body}"
+    );
+    assert_eq!(body["perspectiveUuid"], "perspective");
+}
+
+// A user's notification never posts into the executor's own network, even one stored before
+// the address check (an import, an older executor).
+#[tokio::test]
+async fn a_users_notification_never_posts_to_a_local_webhook() {
+    setup();
+    let alice_did = user(ALICE);
+    let (posted, mut received) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move || async move {
+            let _ = posted.send(());
+            "ok"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    fire_to(&alice_did, &format!("http://{addr}/hook")).await;
+    fire_to(
+        &alice_did,
+        &format!("http://localhost:{}/hook", addr.port()),
+    )
+    .await;
+
+    let posted = tokio::time::timeout(std::time::Duration::from_millis(500), received.recv()).await;
+    assert!(
+        posted.is_err(),
+        "a user's notification posted to a local webhook"
+    );
 }

@@ -48,6 +48,7 @@ pub mod memory_diagnostics;
 pub mod migration;
 pub mod model_query;
 pub(crate) mod monotonic;
+pub(crate) mod notification_webhook;
 pub mod ordering;
 pub mod perspective_instance;
 #[cfg(test)]

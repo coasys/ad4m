@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-259 methods: Cap 90, CapAnyPointer 1, Executor 39, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+259 methods: Cap 90, CapAnyPointer 1, Executor 39, Open 9, Operator 44, Owns 66, UserLoginOrOperator 2, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -396,7 +396,7 @@ the guard checked:
 | `runtime.freeHostingEnabled` | `Open` |
 | `runtime.friendStatus` | `Cap(runtime.friend_status:READ)` |
 | `runtime.friends` | `Cap(runtime.friends:READ)` |
-| `runtime.grantNotification` | `Operator` |
+| `runtime.grantNotification` | `UserLoginOrOperator(agent:PERMIT)` |
 | `runtime.hcAgentInfos` | `Cap(runtime.hc_agent_info:READ)` |
 | `runtime.hostRates` | `Cap(runtime.hosting:READ)` |
 | `runtime.importData` | `Operator` |
