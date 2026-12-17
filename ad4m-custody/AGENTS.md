@@ -306,6 +306,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | ---------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `add-device`     | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                           |
 | `add-bot`        | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                               |
+| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts) |
 | `scan-device`    | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer                                                                      |
 | `show-code`      | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                          |
 | `take-master`    | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                              |
@@ -586,6 +587,36 @@ they are not listed. The device list (`deviceRows`) follows the same rule. A `co
 request that also asks to rotate the master key goes on, after the yes, to the 12 words, and the
 answer is the same: a `rotate` that unlinks the targets, then a `revoke` of them signed by the new
 master key.
+
+## Cloud devices and hosts
+
+A host is an executor that takes tenants. The `add-cloud-device` step adds one as a device of the
+identity, and the same identity then signs in to it as a tenant. The step is
+`{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
+`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. The
+identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
+up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`).
+The master key stays on the person's own devices: the host gets a device key only.
+
+`host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
+carries its own proof (`src/cloud.rs`). The service reads an invite from a link or from its code
+alone, words every refusal of `host.join` for the person, and follows the join until the host serves
+them (`ACTIVATION_WAIT`). **The host's sign-up policy alone decides who joins**: the service asks for
+an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed, full
+or not a host is refused before the person unlocks anything.
+
+**Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
+`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`
+replaces it (a staging host, or one on this computer); a value that is not an address is an error,
+not a fall back to the default. The service passes the address to the app as `cloudUrl` in its public
+state, so the app holds no copy.
+
+**The tenant session is the app's, not the service's.** The app signs in to a host with its own
+executor's `agent.signSessionStatement` under `coasys:session`. The token stays in the page's memory
+and never reaches a store or storage. Usage, leaving, export and import all go through that one
+session. A host that holds a tenant answers every call except reading, exporting, usage and leaving
+with `not-admitted`, and the app then shows the held state. The host side is in
+`mental-models/agents/executor/tenants.md`.
 
 ## Known limits
 

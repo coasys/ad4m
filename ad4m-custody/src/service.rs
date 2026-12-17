@@ -123,6 +123,13 @@ pub enum IdentityStep {
     Create,
     /// The holder adds a server by an offer link it gives.
     AddDevice,
+    /// The holder adds a host (Coasys cloud, or one by its address) as a device: the host's
+    /// managed agent claims an offer, the person confirms the match code, and the key log lists the
+    /// host's key (AR-05 4.5). Asks for an invite where the host wants one; the host's sign-up
+    /// policy alone decides who joins.
+    AddCloudDevice {
+        host: crate::cloud::CloudHost,
+    },
     /// The holder adds a device by the code that device shows ("Enter code").
     ScanDevice,
     /// This computer, a device of no identity yet, shows its code for a holder to scan.
@@ -204,6 +211,15 @@ pub enum Screen {
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// The host asks for an invite. `error`: why the last one did not work.
+    CloudInvite { host: String, error: Option<String> },
+    /// Nothing to ask: the window sends `WaitClaim`, and the host is asked to claim the offer.
+    CloudJoining { host: String },
+    /// The host claimed the offer. Both show this code; the person confirms when they match.
+    CloudMatch { code: String, host: String },
+    /// The key log lists the host's key. `active`: the host serves the person now; false while it
+    /// is still setting up, which the Devices page shows too.
+    CloudAdded { host: String, active: bool },
     /// The offer link to give the new device, and its QR code as SVG. `bot`, here and on the two
     /// screens after it: the offer adds a bot.
     Offer {
@@ -439,7 +455,8 @@ impl Screen {
             | Screen::Renamed { .. }
             | Screen::MasterRotated { .. }
             | Screen::Restored { .. }
-            | Screen::MasterRemoved => Some(StepOutcome::Done),
+            | Screen::MasterRemoved
+            | Screen::CloudAdded { .. } => Some(StepOutcome::Done),
             Screen::Failed { .. } => Some(StepOutcome::Failed),
             _ => None,
         }
@@ -525,6 +542,10 @@ pub enum StepInput {
         #[serde(default)]
         this_name: Option<String>,
     },
+    /// On `CloudInvite`: the invite link, or its secret alone.
+    Invite {
+        code: String,
+    },
     /// The code the new device shows, pasted.
     Code {
         code: String,
@@ -601,6 +622,7 @@ impl std::fmt::Debug for StepInput {
             StepInput::Passphrase { .. } => "passphrase",
             StepInput::WaitClaim => "wait-claim",
             StepInput::Confirm { .. } => "confirm",
+            StepInput::Invite { .. } => "invite",
             StepInput::Code { .. } => "code",
             StepInput::WaitLink => "wait-link",
             StepInput::WaitJoin => "wait-join",
@@ -655,6 +677,8 @@ pub struct CustodyPublic {
     /// warns by: the record's `holdsMaster` alone is any linked device's to write. False when the
     /// record or the log cannot be read now.
     pub another_copy: bool,
+    /// Coasys cloud's address ([`crate::cloud::coasys_url`]), for the window's tenant view of it.
+    pub cloud_url: String,
     /// The key log lets this computer keep the master key but lists an enc key for it that is not
     /// the one kept here ([`CustodyEncKey`]): lost or replaced. Nothing sealed to this computer
     /// opens any more — no master key it is sent, no device list — and that key cannot be made
@@ -1224,6 +1248,10 @@ async fn run_step(step: IdentityStep, reads: &mut StateReads<'_>, rx: &mut Rx, r
             let flow = run_link(vault, address, &mut flow_rx, reply, OfferKind::Node);
             beside(reads, rx, to_flow, flow).await
         }
+        IdentityStep::AddCloudDevice { host } => {
+            let flow = run_cloud_link(vault, address, &mut flow_rx, reply, &host);
+            beside(reads, rx, to_flow, flow).await
+        }
         IdentityStep::ScanDevice => {
             let flow = run_scan(vault, address, &mut flow_rx, reply);
             beside(reads, rx, to_flow, flow).await
@@ -1564,6 +1592,7 @@ async fn public_state_on<R: ExecutorRpc>(
         record_owed,
         another_copy,
         enc_mismatch,
+        cloud_url: crate::cloud::coasys_url().unwrap_or_default(),
     }
 }
 
@@ -2230,10 +2259,81 @@ async fn run_link(
     link_on(&executor, vault, address, rx, reply, &CLOCK, kind).await
 }
 
+/// The holder adds a host the person chose as a device: the host's managed agent claims the
+/// offer ([`follow_cloud`]) where [`run_link`] shows it as a link.
+async fn run_cloud_link(
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+    host: &crate::cloud::CloudHost,
+) {
+    let executor = match connect(address, vault).await {
+        Ok(e) => e,
+        Err(message) => return answer(reply, Ok(Screen::Failed { message })),
+    };
+    let target = match connect_host(host).await {
+        Ok(target) => target,
+        Err(message) => return answer(reply, Ok(Screen::Failed { message })),
+    };
+    link_with(
+        &executor,
+        Some(target),
+        vault,
+        address,
+        rx,
+        reply,
+        &CLOCK,
+        OfferKind::Node,
+    )
+    .await
+}
+
+/// The host a person chose, reached with no credential: `host.info`, `host.join` and
+/// `host.joinStatus` are open to anyone and carry their own proof.
+struct CloudTarget<H> {
+    rpc: H,
+    url: String,
+    coasys: bool,
+}
+
+/// Reaches the host at its address (Coasys cloud's is [`crate::cloud::DEFAULT_CLOUD_URL`]).
+async fn connect_host(host: &crate::cloud::CloudHost) -> Result<CloudTarget<WsRpcClient>, String> {
+    let url = match host {
+        crate::cloud::CloudHost::Coasys => crate::cloud::coasys_url()?,
+        address => address.url(None)?,
+    };
+    let rpc = WsRpcClient::connect(&url, "").await.map_err(|e| {
+        log::warn!("custody: the host at {url} did not answer: {e}");
+        crate::cloud::UNREACHABLE.to_string()
+    })?;
+    Ok(CloudTarget {
+        rpc,
+        url,
+        coasys: matches!(host, crate::cloud::CloudHost::Coasys),
+    })
+}
+
 /// [`run_link`] once the executor answers. `clock` is the offer's clock: the claim deadline is the
 /// time the offer opened plus its lifetime, checked while [`LinkFlow::wait_for_claim`] is polled.
 async fn link_on<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+    clock: &dyn Clock,
+    kind: OfferKind,
+) {
+    link_with::<R, WsRpcClient>(executor, None, vault, address, rx, reply, clock, kind).await
+}
+
+/// [`link_on`], or with a `target` host the offer is handed to ([`follow_cloud`]) instead of
+/// being shown as a link.
+#[allow(clippy::too_many_arguments)]
+async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    target: Option<CloudTarget<H>>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
@@ -2249,6 +2349,15 @@ async fn link_on<R: ExecutorRpc>(
     let (did, own_key) = match holder_of(executor, vault).await {
         Ok(holder) => holder,
         Err(screen) => return answer(reply, Ok(screen)),
+    };
+    // A host is asked before the person unlocks anything: one that is closed, full or not a host
+    // costs no passphrase.
+    let cloud = match target {
+        Some(target) => match cloud_prelude(target, reply).await {
+            Some(cloud) => Some(cloud),
+            None => return,
+        },
+        None => None,
     };
 
     // The one unlock of the flow — a flow asks the person to unlock once, not per signature: where
@@ -2285,6 +2394,12 @@ async fn link_on<R: ExecutorRpc>(
             Err(e) => return answer(reply, Ok(failed(&e))),
         }
     };
+    if let Some(cloud) = cloud {
+        return follow_cloud(
+            &flow, executor, &unlocking, &did, cloud, vault, address, rx, reply,
+        )
+        .await;
+    }
     let link = flow.link();
     let bot = kind == OfferKind::Bot;
     answer(
@@ -2309,6 +2424,175 @@ async fn link_on<R: ExecutorRpc>(
         bot,
     )
     .await
+}
+
+/// The host a person adds, asked what anyone may ask before the flow goes on.
+struct CloudJoin<H> {
+    target: CloudTarget<H>,
+    name: String,
+    needs_invite: bool,
+}
+
+/// Reads what the host says of itself (`host.info`). `None` when the host refuses the join (a
+/// screen said why). The host's sign-up policy alone decides who joins: nothing here checks the
+/// person's email.
+async fn cloud_prelude<H: ExecutorRpc>(
+    target: CloudTarget<H>,
+    reply: &mut Reply,
+) -> Option<CloudJoin<H>> {
+    let info = match crate::cloud::info(&target.rpc).await {
+        Ok(info) => info,
+        Err(message) => {
+            answer(reply, Ok(Screen::Failed { message }));
+            return None;
+        }
+    };
+    if let Some(message) = info.refuses() {
+        answer(reply, Ok(Screen::Failed { message }));
+        return None;
+    }
+    Some(CloudJoin {
+        target,
+        name: info.name,
+        needs_invite: info.signup == crate::cloud::Signup::ByInvite,
+    })
+}
+
+/// The link to a host after its offer is open: the invite where it is asked, then `host.join`
+/// (the host's managed agent claims the offer), the match code, and the holder's confirm, which
+/// publishes the add. Ends when the host serves the person, or says it is still setting up.
+#[allow(clippy::too_many_arguments)]
+async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
+    flow: &LinkFlow<'_, R>,
+    executor: &ViaExecutor<R>,
+    unlocking: &Unlocking<'_>,
+    did: &str,
+    cloud: CloudJoin<H>,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+) {
+    use crate::cloud::{self, JoinRefused};
+    let host = cloud.name.clone();
+    let mut invite: Option<String> = None;
+    let ask_invite = |error: Option<&str>| Screen::CloudInvite {
+        host: host.clone(),
+        error: error.map(str::to_string),
+    };
+    answer(
+        reply,
+        Ok(if cloud.needs_invite {
+            ask_invite(None)
+        } else {
+            Screen::CloudJoining { host: host.clone() }
+        }),
+    );
+    let mut claimed: Option<(Claimed, String)> = None;
+    loop {
+        let Some(input) = next_input(vault, address, rx, reply).await else {
+            return;
+        };
+        match input {
+            StepInput::Invite { code } if cloud.needs_invite && claimed.is_none() => {
+                match cloud::invite_secret(&code) {
+                    Some(secret) => {
+                        invite = Some(secret);
+                        answer(reply, Ok(Screen::CloudJoining { host: host.clone() }));
+                    }
+                    None => answer(
+                        reply,
+                        Ok(ask_invite(Some(
+                            "That is not an invite. Check it and try again.",
+                        ))),
+                    ),
+                }
+            }
+            StepInput::WaitClaim
+                if claimed.is_none() && (invite.is_some() || !cloud.needs_invite) =>
+            {
+                let joined = match cloud::join(
+                    &cloud.target.rpc,
+                    did,
+                    &flow.offer_string(),
+                    invite.as_deref(),
+                )
+                .await
+                {
+                    Ok(joined) => joined,
+                    Err(e) => match cloud::join_refused(&e) {
+                        JoinRefused::Invite => {
+                            invite = None;
+                            answer(
+                                reply,
+                                Ok(ask_invite(Some(
+                                    "That invite does not work. Ask for a new one.",
+                                ))),
+                            );
+                            continue;
+                        }
+                        JoinRefused::Stopped(message) => {
+                            return answer(reply, Ok(Screen::Failed { message }))
+                        }
+                    },
+                };
+                let outcome = tokio::select! {
+                    claim = flow.wait_for_claim() => Some(claim),
+                    () = wait_cancel(vault, address, rx) => None,
+                };
+                match outcome {
+                    Some(Ok(claim)) => {
+                        let screen = Screen::CloudMatch {
+                            code: claim.match_code.clone(),
+                            host: host.clone(),
+                        };
+                        claimed = Some((claim, joined.join_handle));
+                        answer(reply, Ok(screen));
+                    }
+                    Some(Err(e)) => return answer(reply, Ok(failed(&e))),
+                    None => return answer(reply, Err(CustodyError::NoStep)),
+                }
+            }
+            StepInput::Confirm { name, .. } if claimed.is_some() => {
+                let (claim, handle) = claimed.take().expect("checked above");
+                let (kind, place) = if cloud.target.coasys {
+                    (DeviceKind::CoasysCloud, Place::CoasysCloud)
+                } else {
+                    (DeviceKind::CommunityHost, Place::CommunityHost)
+                };
+                let entry = DeviceEntry {
+                    name: given_name(name).unwrap_or_else(|| host.clone()),
+                    kind,
+                    place: Some(place),
+                    address: Some(cloud.target.url.clone()),
+                    runs_executor: true,
+                    holds_master: Holds::No,
+                    master_index: None,
+                    vault: None,
+                    operator: None,
+                    holder_fact: None,
+                };
+                // A host never keeps the master key: it serves the person with its own agent.
+                if let Err(e) = flow.confirm(&claim, entry, false).await {
+                    return answer(reply, Ok(failed(&e)));
+                }
+                retry_quietly(executor, unlocking, did).await;
+                let active = cloud::until_active(
+                    &cloud.target.rpc,
+                    &handle,
+                    std::time::Duration::from_secs(2),
+                    cloud::ACTIVATION_WAIT,
+                )
+                .await
+                .unwrap_or_else(|why| {
+                    log::warn!("custody: the host's join was not followed to its end: {why}");
+                    false
+                });
+                return answer(reply, Ok(Screen::CloudAdded { host, active }));
+            }
+            _ => answer(reply, Err(CustodyError::WrongInput)),
+        }
+    }
 }
 
 /// The identity this computer speaks for and this computer's key id in its log, finishing a
@@ -5986,6 +6270,7 @@ async fn may_hold_master<R: ExecutorRpc>(
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
     use ad4m_identity_client::vault::KeySigner;
@@ -7200,6 +7485,7 @@ mod tests {
             record_owed: true,
             another_copy: true,
             enc_mismatch: true,
+            cloud_url: "https://cloud.example.org".into(),
             pending: Some("did:scid:coasys:1:Qm".into()),
             unsent: true,
             master_left: true,
@@ -7209,6 +7495,7 @@ mod tests {
         assert_eq!(public["unsent"], true);
         assert_eq!(public["masterLeft"], true);
         assert_eq!(public["anotherCopy"], true);
+        assert_eq!(public["cloudUrl"], "https://cloud.example.org");
         assert_eq!(public["devices"][0]["keyId"], "d1");
         assert_eq!(public["devices"][0]["kind"], "desktop-app");
         assert_eq!(public["devices"][0]["holdsMaster"], "offered");
@@ -12593,6 +12880,259 @@ mod tests {
         assert_eq!(opened[0]["signedOffer"]["offer"]["kind"], "bot");
         assert!(matches!(&ended, Screen::Failed { .. }), "{ended:?}");
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
+    }
+
+    #[test]
+    fn the_add_cloud_device_step_and_its_screens_cross_ipc_in_the_windows_shapes() {
+        let step: IdentityStep = serde_json::from_value(
+            json!({ "kind": "add-cloud-device", "host": { "kind": "address", "url": "h.example.org" } }),
+        )
+        .unwrap();
+        assert!(matches!(
+            &step,
+            IdentityStep::AddCloudDevice { host: crate::cloud::CloudHost::Address { url } } if url == "h.example.org"
+        ));
+        let coasys: IdentityStep = serde_json::from_value(
+            json!({ "kind": "add-cloud-device", "host": { "kind": "coasys" } }),
+        )
+        .unwrap();
+        assert!(matches!(
+            coasys,
+            IdentityStep::AddCloudDevice {
+                host: crate::cloud::CloudHost::Coasys
+            }
+        ));
+        let input: StepInput =
+            serde_json::from_value(json!({ "kind": "invite", "code": "https://x#abc" })).unwrap();
+        assert!(matches!(&input, StepInput::Invite { code } if code == "https://x#abc"));
+        // The invite is a credential: the debug form never prints it.
+        assert_eq!(format!("{input:?}"), "invite");
+        assert_eq!(
+            serde_json::to_value(Screen::CloudInvite {
+                host: "Coasys cloud".into(),
+                error: None
+            })
+            .unwrap(),
+            json!({ "screen": "cloud-invite", "host": "Coasys cloud", "error": null })
+        );
+        assert_eq!(
+            serde_json::to_value(Screen::CloudJoining { host: "H".into() }).unwrap(),
+            json!({ "screen": "cloud-joining", "host": "H" })
+        );
+        assert_eq!(
+            serde_json::to_value(Screen::CloudMatch {
+                code: "R7K Q2M".into(),
+                host: "H".into()
+            })
+            .unwrap(),
+            json!({ "screen": "cloud-match", "code": "R7K Q2M", "host": "H" })
+        );
+        let added = Screen::CloudAdded {
+            host: "H".into(),
+            active: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&added).unwrap(),
+            json!({ "screen": "cloud-added", "host": "H", "active": true })
+        );
+        assert_eq!(added.outcome(), Some(StepOutcome::Done));
+        for open in [
+            Screen::CloudInvite {
+                host: "H".into(),
+                error: None,
+            },
+            Screen::CloudJoining { host: "H".into() },
+            Screen::CloudMatch {
+                code: "c".into(),
+                host: "H".into(),
+            },
+        ] {
+            assert_eq!(open.outcome(), None, "{open:?}");
+        }
+    }
+
+    /// A host the test keeps a hand on while the flow holds it.
+    struct SharedHost(Rc<FakeExecutor>);
+
+    #[async_trait::async_trait(?Send)]
+    impl ExecutorRpc for SharedHost {
+        fn keys(&self) -> &dyn KeyCalls {
+            self.0.keys()
+        }
+
+        async fn call(&self, method: &str, p: Value) -> Result<Value, RpcError> {
+            self.0.call(method, p).await
+        }
+    }
+
+    /// A host that answers `host.info` as `signup` says.
+    fn host_with(signup: &'static str, full: bool) -> (CloudTarget<SharedHost>, Rc<FakeExecutor>) {
+        let host = Rc::new(FakeExecutor::new());
+        host.answer(
+            "host.info",
+            json!({ "multiUser": true, "signup": signup, "name": "Garden host",
+                    "runByCoasys": false, "full": full }),
+        );
+        let target = CloudTarget {
+            rpc: SharedHost(host.clone()),
+            url: "https://garden.example".into(),
+            coasys: false,
+        };
+        (target, host)
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_full_is_refused_before_anything_is_opened() {
+        let (executor, vault) = holder_with_head();
+        let (target, _host) = host_with("anyone", true);
+        let (address, mut rx, mut reply, _window, first) = opened();
+        let ((), shown) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async { first.await.unwrap().unwrap() }
+        );
+        assert!(
+            matches!(&shown, Screen::Failed { message } if message.contains("is full")),
+            "{shown:?}"
+        );
+        assert!(executor.rpc().rpc().called("identity.openOffer").is_empty());
+        assert_eq!(executor.rpc().rpc().publishes.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_wants_an_invite_asks_for_it_and_asks_again_when_it_does_not_work() {
+        let (executor, vault) = holder_with_head();
+        let (target, host) = host_with("by_invite", false);
+        host.refuse("host.join", 403, "invite-invalid: no such invite");
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), screens) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                let mut shown = vec![first.await.unwrap().unwrap()];
+                shown.push(
+                    window
+                        .step(StepInput::Invite {
+                            code: "not an invite".into(),
+                        })
+                        .await,
+                );
+                assert!(host.called("host.join").is_empty());
+                shown.push(
+                    window
+                        .step(StepInput::Invite {
+                            code: "https://coasys.id/i#abc-123".into(),
+                        })
+                        .await,
+                );
+                shown.push(window.step(StepInput::WaitClaim).await);
+                // A refusal other than the invite ends the step.
+                host.refuse("host.join", 403, "host-full: no room");
+                shown.push(
+                    window
+                        .step(StepInput::Invite {
+                            code: "abc-123".into(),
+                        })
+                        .await,
+                );
+                shown.push(window.step(StepInput::WaitClaim).await);
+                shown
+            }
+        );
+        assert!(
+            matches!(&screens[0], Screen::CloudInvite { host, error: None } if host == "Garden host"),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("not an invite")),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[2], Screen::CloudJoining { .. }),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[3], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[4], Screen::CloudJoining { .. }),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[5], Screen::Failed { message } if message.contains("full")),
+            "{screens:?}"
+        );
+        let joins = host.called("host.join");
+        assert_eq!(joins.len(), 2);
+        assert_eq!(joins[0]["inviteSecret"], "abc-123");
+        assert!(
+            joins[0]["offer"]
+                .as_str()
+                .unwrap()
+                .starts_with("coasys:offer:1:"),
+            "{}",
+            joins[0]
+        );
+        assert!(joins[0]["didScid"]
+            .as_str()
+            .unwrap()
+            .starts_with("did:scid:"));
+        assert_eq!(executor.rpc().rpc().publishes.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_asks_for_no_invite_is_asked_to_claim_the_offer_with_none() {
+        let (executor, vault) = holder_with_head();
+        // No claim ever reaches the store: the wait ends as the offer did.
+        executor.rpc().rpc().answer("identity.offers", json!([]));
+        let (target, host) = host_with("anyone", false);
+        host.answer(
+            "host.join",
+            json!({ "joinHandle": "h1", "tenantId": "t1", "deviceDid": "did:key:zD", "rejoin": false }),
+        );
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), (first_screen, last)) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                (
+                    first.await.unwrap().unwrap(),
+                    window.step(StepInput::WaitClaim).await,
+                )
+            }
+        );
+        assert!(
+            matches!(&first_screen, Screen::CloudJoining { host } if host == "Garden host"),
+            "{first_screen:?}"
+        );
+        assert!(matches!(last, Screen::Failed { .. }), "{last:?}");
+        assert_eq!(host.called("host.join")[0]["inviteSecret"], Value::Null);
+        assert_eq!(executor.rpc().rpc().called("identity.openOffer").len(), 1);
     }
 
     /// A vault in the keychain (no passphrase) with its custody lists in `dir`, where a file can
