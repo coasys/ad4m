@@ -56,6 +56,12 @@ fields inherit the explicitly selected network's embedded defaults for one relea
 
 ## Deployment limits / open decisions
 
+Development hosting index `https://hosting-dev.coasys.app` is running in test-signer mode
+(private Unyt network seed `coasys-dev-hf-1`). The signed provision carries that payment
+network's modifiers; this AD4M seed does not invent a second source of Unyt DNA modifiers.
+Until its signer key is committed, development-only `AD4M_UNYT_TRUSTED_SIGNERS` and URL
+overrides remain available for intentional testing, with a warning.
+
 - Development Unyt signer: `TODO-development-unyt-signer` until Marvin supplies the public
   key. It is not replaced with the production signer; development joining fails closed.
 - Development identity-store key: today's staging public key pending the dev store's key.
