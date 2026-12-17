@@ -412,11 +412,18 @@ impl Ad4mConfig {
         if self.run_holochain.is_none() {
             self.run_holochain = Some(true);
         }
-        if self.hc_proxy_url.is_none() {
-            self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
-        }
-        if self.hc_bootstrap_url.is_none() {
-            self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+        // Holochain bootstrap and relay default to the active network seed's. `active_seed`
+        // falls back to the compiled-in seed of the selected network when no seed file is
+        // loaded yet (prepare runs before the runtime service starts), and it takes the
+        // runtime lock only for the clone, so calling it here cannot deadlock.
+        if self.hc_proxy_url.is_none() || self.hc_bootstrap_url.is_none() {
+            let seed = crate::runtime_service::active_seed();
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some(seed.holochain_relay.clone());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some(seed.holochain_bootstrap.clone());
+            }
         }
         if self.hc_use_bootstrap.is_none() {
             self.hc_use_bootstrap = Some(true);

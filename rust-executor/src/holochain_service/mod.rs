@@ -291,7 +291,11 @@ impl HolochainService {
         if local_config.use_bootstrap {
             network_config.bootstrap_url = Url2::parse(local_config.bootstrap_url.as_str());
         } else {
-            network_config.bootstrap_url = Url2::parse("http://bootstrap.ad4m.dev:4433");
+            network_config.bootstrap_url = Url2::parse(
+                crate::runtime_service::active_seed()
+                    .holochain_bootstrap
+                    .as_str(),
+            );
         }
 
         // HC 0.7.0 dropped NetworkConfig.signal_url — the signal-server
@@ -1051,13 +1055,13 @@ impl HolochainService {
 /// (History: PR #907 appended `/relay`; this reverses that for iroh 1.5.)
 ///
 /// CodeRabbit review PR #907 finding #4.
-fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
+pub(crate) fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
     let url = if local_config.use_proxy && !local_config.proxy_url.is_empty() {
         local_config.proxy_url.clone()
     } else if let Some(ref relay_url) = local_config.relay_url {
         relay_url.clone()
     } else {
-        "http://bootstrap.ad4m.dev:4433/".to_string()
+        crate::runtime_service::active_seed().holochain_relay
     };
     let url = normalize_relay_scheme(&url);
     relay_base_url(&url)
