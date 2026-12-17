@@ -42,9 +42,9 @@ The fetch job has an additional 50-minute job limit; failed fetch/upload jobs al
 the source producer. There is no CircleCI token or other new secret. A checksum is an
 integrity check, not an independent signature: trust remains the existing HTTPS publisher.
 
-The published Linux binary currently requires glibc 2.39. Fetch/startup and unpublished
-Linux Electron packaging run on Ubuntu 24.04, **outside** the existing Ubuntu 22.04 source
-container. Reused PR AppImages therefore inherit that higher glibc floor; release
+The published Linux binary currently requires glibc 2.39. Fetch/startup runs on Ubuntu 24.04; unpublished Linux Electron packaging uses
+`ubuntu-latest` (currently Ubuntu 24.04) or the opted-in Marvin runner with glibc >=2.39,
+**outside** the existing Ubuntu 22.04 source container. Reused PR AppImages therefore inherit that higher glibc floor; release
 artifacts do not. Unsupported older binaries fail the network/startup checks and rebuild.
 
 ## Network and release boundaries
