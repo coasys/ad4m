@@ -11,12 +11,17 @@ use crate::identity::types::OfferKind;
 /// The executor's real [`HostEnv`].
 pub struct LiveEnv;
 
-fn save_wallet() {
-    AgentService::with_global_instance(|s| {
-        if let Some(p) = &s.passphrase {
-            s.save(p.clone());
-        }
-    });
+/// Writes the wallet to the agent file, so a key made or destroyed here outlives a restart. A
+/// failed write is the caller's error: a leave then stays in its leaving state and the sweep
+/// saves again. Without a passphrase there is nothing to write with: an unlocked executor
+/// always has one (`unlock` keeps it), so that is a wallet that only lives in memory.
+fn save_wallet() -> Result<(), String> {
+    AgentService::with_global_instance(|s| match &s.passphrase {
+        Some(p) => s
+            .try_save(p)
+            .map_err(|e| format!("Failed to save the wallet: {e}")),
+        None => Ok(()),
+    })
 }
 
 /// A password hash nobody can match: a tenant logs in with its key, never a password.
@@ -129,7 +134,7 @@ impl HostEnv for LiveEnv {
         crate::user_management::check_executor_unlocked()?;
         let did = AgentService::create_managed_agent_key(tenant_id)
             .map_err(|e| format!("Failed to create the tenant's key: {e}"))?;
-        save_wallet();
+        save_wallet()?;
         let name = AgentService::wallet_key_for_did(&did).map_err(db_error)?;
         let db = crate::db_backend::db_backend();
         if first_join {
@@ -228,8 +233,8 @@ impl HostEnv for LiveEnv {
         if wallet.key_exists(key_name) {
             wallet.destroy_key(key_name).map_err(db_error)?;
         }
-        save_wallet();
-        Ok(())
+        // Also when the key was already gone: the earlier run may have stopped before its save.
+        save_wallet()
     }
 
     async fn undo_first_join(
@@ -473,6 +478,37 @@ mod tests {
         LiveEnv.end_device(&did, &did).unwrap();
         assert!(!wallet.key_exists(&did));
         LiveEnv.end_device(&did, &did).unwrap();
+    }
+
+    /// A wallet that cannot be saved fails the key's end, so the leave stays to be tried again;
+    /// the retry, with the key already gone from memory, saves and finishes.
+    #[test]
+    fn ending_a_device_whose_wallet_cannot_be_saved_fails_then_the_retry_saves() {
+        ensure_db_init();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ad4m")).unwrap();
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        AgentService::init_global_instance(dir.path().to_string_lossy().into_owned());
+        AgentService::with_mutable_global_instance(|svc| {
+            svc.create_new_keys();
+            svc.passphrase = Some("p".into());
+            svc.store_agent_profile();
+            svc.save("p".into());
+        });
+        let wallet = crate::wallet::wallet_backend();
+        let did = wallet.generate_keypair_named_by_did().unwrap();
+        // A folder where the agent file is: the save cannot replace it.
+        let agent_file = dir.path().join("ad4m/agent.json");
+        std::fs::remove_file(&agent_file).unwrap();
+        std::fs::create_dir(&agent_file).unwrap();
+
+        assert!(LiveEnv.end_device(&did, &did).is_err(), "a failed save fails the end");
+        assert!(!wallet.key_exists(&did));
+
+        std::fs::remove_dir(&agent_file).unwrap();
+        LiveEnv.end_device(&did, &did).unwrap();
+        assert!(agent_file.is_file(), "the retry saved the wallet");
     }
 
     /// A locked wallet shows no key: ending a device then fails, so the leave is tried again,
