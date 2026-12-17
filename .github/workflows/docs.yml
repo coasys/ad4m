@@ -18,6 +18,11 @@ on:
       - "rust-executor/src/mcp/docs/**"
       - ".github/workflows/docs.yml"
 
+# The job checks out the repo, builds the site and uploads an artifact.
+# It does not push. Artifact upload in the same run does not use this token.
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build, portability and link check
@@ -25,6 +30,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v4
 
