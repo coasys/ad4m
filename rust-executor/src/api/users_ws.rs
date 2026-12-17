@@ -57,10 +57,10 @@ async fn list_users(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
 }
 
 async fn get_user_wallet(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let email = params.require_str("email")?;
+    let did = params.require_str("did")?;
 
     let wallet = crate::db_backend::db_backend()
-        .get_user_hot_wallet(&email)
+        .get_agent_hot_wallet(&did)
         .map_err(|e| WsRpcError::internal(e.to_string()))?
         .ok_or_else(|| WsRpcError::not_found("Wallet not found"))?;
 
@@ -74,9 +74,8 @@ async fn set_user_free_access(
     let body: SetUserFreeAccessRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let email = body.email.trim().to_lowercase();
     crate::db_backend::db_backend()
-        .set_user_free_access(&email, body.enabled)
+        .set_agent_free_access(body.did.trim(), body.enabled)
         .map_err(|e| {
             let message = e.to_string();
             if message.contains("User not found") {
@@ -405,8 +404,8 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // Operator until implemented: set the real guard with the handler.
     map.method::<UsersSetCreditsParams, bool>("user.credits", users_credits)
         .guard(Guard::Operator);
-    // Any user's hot-wallet address, named by email (404 when none).
-    map.method::<UsersEmailParams, String>("user.wallet", get_user_wallet)
+    // Any account's hot-wallet address, named by the managed agent's DID (404 when none).
+    map.method::<UsersDidParams, String>("user.wallet", get_user_wallet)
         .read()
         .guard(Guard::Executor(
             RUNTIME_USER_MANAGEMENT_READ_CAPABILITY.clone(),
@@ -429,15 +428,17 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct UsersSetCreditsParams {
-    pub email: String,
+    /// The managed agent's DID.
+    pub did: String,
     pub amount: f64,
 }
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct UsersEmailParams {
-    pub email: String,
+pub struct UsersDidParams {
+    /// The managed agent's DID.
+    pub did: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -554,12 +555,9 @@ mod operator_tests {
             ("user.setMultiUserEnabled", json!({ "enabled": true })),
             (
                 "user.freeAccess",
-                json!({ "email": "a@example.org", "enabled": true }),
+                json!({ "did": "did:key:a", "enabled": true }),
             ),
-            (
-                "user.credits",
-                json!({ "email": "a@example.org", "amount": 1.0 }),
-            ),
+            ("user.credits", json!({ "did": "did:key:a", "amount": 1.0 })),
         ] {
             for ctx in &callers {
                 let err = map
@@ -572,6 +570,57 @@ mod operator_tests {
         }
     }
 
+    // An account with no email is named by its DID: the operator turns its free access on and
+    // reads its wallet, and a DID no account holds is not found.
+    #[tokio::test]
+    async fn free_access_and_wallet_of_an_account_without_an_email_go_by_did() {
+        crate::test_utils::ensure_test_db();
+        let did = "did:key:users-ws-no-email";
+        let db = crate::db_backend::db_backend();
+        db.add_user(did, None, None).unwrap();
+        db.set_agent_hot_wallet(did, "uhCAkusersws").unwrap();
+        let mut map = HandlerMap::new();
+        super::register_ws_handlers(&mut map);
+        let operator = || Arc::new(RequestContext::operator_for_test());
+
+        assert!(!db.get_agent_free_access(did).unwrap());
+        let on = map
+            .dispatch(
+                "user.freeAccess",
+                json!({ "did": did, "enabled": true }),
+                operator(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on, json!(true));
+        assert!(db.get_agent_free_access(did).unwrap());
+
+        let wallet = map
+            .dispatch("user.wallet", json!({ "did": did }), operator())
+            .await
+            .unwrap();
+        assert_eq!(wallet, json!("uhCAkusersws"));
+
+        let missing = map
+            .dispatch(
+                "user.wallet",
+                json!({ "did": "did:key:nobody" }),
+                operator(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, 404, "{}", missing.message);
+        let missing = map
+            .dispatch(
+                "user.freeAccess",
+                json!({ "did": "did:key:nobody", "enabled": true }),
+                operator(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, 404, "{}", missing.message);
+    }
+
     // `user.credits` has no implementation yet: the operator reaches the handler and gets
     // its 501.
     #[tokio::test]
@@ -581,7 +630,7 @@ mod operator_tests {
         let err = map
             .dispatch(
                 "user.credits",
-                json!({ "email": "a@example.org", "amount": 1.0 }),
+                json!({ "did": "did:key:a", "amount": 1.0 }),
                 Arc::new(RequestContext::operator_for_test()),
             )
             .await

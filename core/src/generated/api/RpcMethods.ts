@@ -268,7 +268,7 @@ import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
 import type { UserCreationResult } from "./UserCreationResult";
 import type { UserStatistics } from "./UserStatistics";
-import type { UsersEmailParams } from "./UsersEmailParams";
+import type { UsersDidParams } from "./UsersDidParams";
 import type { UsersEmailTestParams } from "./UsersEmailTestParams";
 import type { UsersEmailTestResult } from "./UsersEmailTestResult";
 import type { UsersLoginParams } from "./UsersLoginParams";
@@ -542,7 +542,7 @@ export interface RpcMethods {
   "user.sessionChallenge": { params: Record<string, never>; result: SessionChallenge };
   "user.setMultiUserEnabled": { params: SetMultiUserRequest; result: boolean };
   "user.verifyEmail": { params: UsersVerifyEmailParams; result: string };
-  "user.wallet": { params: UsersEmailParams; result: string };
+  "user.wallet": { params: UsersDidParams; result: string };
 }
 
 export type RpcMethod = keyof RpcMethods;

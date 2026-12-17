@@ -555,7 +555,7 @@ pub(crate) fn is_local_agent(did: &str) -> bool {
         .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
     main.as_deref() == Some(did)
         || crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_user_by_did(did)
             .ok()
             .flatten()
             .is_some()

@@ -642,8 +642,8 @@ async fn get_tls_domain(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 }
 
 async fn get_compute_log(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let Some(agent_did) = compute_log_agent(params.opt_str("userEmail"), &ctx)? else {
-        // No such user: an empty log, as before agents were keyed by DID.
+    let Some(agent_did) = compute_log_agent(params.opt_str("userDid"), &ctx)? else {
+        // No agent named: an empty log.
         return Ok(serde_json::json!([]));
     };
     let since = params.opt_str("since");
@@ -656,13 +656,10 @@ async fn get_compute_log(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(logs).unwrap_or_default())
 }
 
-/// Whose compute log a `runtime.computeLog` call reads, by agent DID. `requested` names a
-/// user by email and resolves to that user's agent here. A user session reads only its own
-/// log, and an omitted `userEmail` means its own. The operator may read any user's log; an
-/// app on the main agent is not the operator and names no user. `None`: no user of this
-/// executor has that email. The email resolves in the local `users` table only, writing
-/// nothing: the compute log is this executor's, and a user it holds entries for has logged
-/// in here, which imported them; a user only in a shared database has none to read.
+/// Whose compute log a `runtime.computeLog` call reads, by agent DID. `requested` is the DID
+/// of the user whose log to read. A user session reads only its own log, and an omitted
+/// `userDid` means its own. The operator may read any user's log; an app on the main agent
+/// is not the operator and names no user. `None`: the operator named no user.
 fn compute_log_agent(
     requested: Option<String>,
     ctx: &RequestContext,
@@ -672,15 +669,12 @@ fn compute_log_agent(
             "Only the operator may read a user's compute log",
         ));
     }
-    let requested_did = requested
-        .as_deref()
-        .map(crate::agent::AgentService::local_did_for_email);
-    match (ctx.user_did().map(str::to_string), requested_did) {
-        (Some(own), Some(requested)) if requested.as_deref() != Some(own.as_str()) => Err(
-            WsRpcError::forbidden("A user session may read only its own compute log"),
-        ),
+    match (ctx.user_did().map(str::to_string), requested) {
+        (Some(own), Some(requested)) if requested != own => Err(WsRpcError::forbidden(
+            "A user session may read only its own compute log",
+        )),
         (Some(own), _) => Ok(Some(own)),
-        (None, requested) => Ok(requested.flatten()),
+        (None, requested) => Ok(requested),
     }
 }
 
@@ -1068,7 +1062,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .guard(Guard::Open);
     // A user reads only its own log, and only the operator names another user's; the handler
-    // checks a named `userEmail`.
+    // checks a named `userDid`.
     map.method::<RuntimeComputeLogParams, Vec<ComputeLogEntry>>(
         "runtime.computeLog",
         get_compute_log,
@@ -1364,9 +1358,9 @@ pub struct LogTail {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeComputeLogParams {
-    /// Defaults to the caller's own email.
+    /// Defaults to the caller's own DID.
     #[ts(optional)]
-    pub user_email: Option<String>,
+    pub user_did: Option<String>,
     /// ISO 8601; only entries after this timestamp.
     #[ts(optional)]
     pub since: Option<String>,

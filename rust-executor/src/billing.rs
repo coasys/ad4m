@@ -295,8 +295,8 @@ pub fn bill_compute(
         .deduct_credits_and_log(agent_did, amount, operation, summary);
 
     match result {
-        Ok((_, _, email)) => {
-            mark_credits_dirty(&email);
+        Ok(_) => {
+            mark_credits_dirty(agent_did);
             Ok(())
         }
         Err(e) => {

@@ -7763,7 +7763,7 @@ mod tests {
             .iter()
             .map(|(email, did, last_seen)| {
                 serde_json::json!({
-                    "username": email, "did": did, "password_hash": "x", "last_seen": last_seen,
+                    "email": email, "did": did, "password_hash": "x", "last_seen": last_seen,
                 })
             })
             .collect();
@@ -7773,7 +7773,7 @@ mod tests {
         Ad4mDb::with_global_instance(|db| {
             rows.extend(db.list_users().unwrap().iter().map(|u| {
                 serde_json::json!({
-                    "username": u.username, "did": u.did,
+                    "email": u.email, "did": u.did,
                     "last_seen": u.last_seen,
                 })
             }));
@@ -9563,8 +9563,10 @@ mod tests {
             }
         };
         // The key is a managed user's agent on this executor.
-        Ad4mDb::with_global_instance(|db| db.add_user("own@test", &format!("did:key:{key}"), "pw"))
-            .unwrap();
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(&format!("did:key:{key}"), Some("own@test"), Some("pw"))
+        })
+        .unwrap();
         let mine = signed("mine");
         let theirs = signed("theirs");
         perspective.sparql_store.add_link(&mine).unwrap();
@@ -9648,7 +9650,11 @@ mod tests {
         stale(&foreign);
         stale(&own);
         Ad4mDb::with_global_instance(|db| {
-            db.add_user("own96@test", &format!("did:key:{}", own.device.key()), "pw")
+            db.add_user(
+                &format!("did:key:{}", own.device.key()),
+                Some("own96@test"),
+                Some("pw"),
+            )
         })
         .unwrap();
 

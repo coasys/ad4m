@@ -129,12 +129,11 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
   `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
-  `managed(did)` (`managed_did()`). An email is only the login name of the user account that owns a managed
-  agent: it resolves to the DID once, where a caller names an address (login, signup, email
-  verification, `runtime.computeLog { userEmail }`, the language host's `*ForUser(email)` ops) via
-  `AgentService::did_for_email` / `managed_agent_for_email`. Code that needs an address (SMTP,
-  hosting info, the profile directory) looks it up with `AgentService::email_for_did`; nothing
-  else carries an email. `users.did` is unique (partial index, empty DIDs excluded).
+  `managed(did)` (`managed_did()`). An email is only the optional login name of the user account that owns a managed
+  agent (`users.did` is the primary key, `users.email` is nullable and unique): it resolves to the DID once, where a caller names an address (login, signup, email
+  verification, the language host's `*ForUser(email)` ops) via
+  `AgentService::did_for_email` / `managed_agent_for_email`. The operator's `user.*` calls and `runtime.computeLog { userDid }` name the user by DID, so an account with no email is reachable. Code that needs an address (SMTP,
+  hosting info) looks it up with `AgentService::email_for_did` and handles `None`; the profile directory is named by the email, else by the DID with `:` as `_` (`profile_dir_name`). A wallet that cannot rename keys (a shared wallet) names a managed key by email, so it refuses an account with none.
   `agent/session.rs` opens one `Session` per connection: `Principal::Operator` (the admin
   credential: the executor's administrator role, not an agent), `Principal::Agent(AgentContext)`
   (a grant on the main agent or on a managed agent, by DID), or `Principal::Anonymous`.

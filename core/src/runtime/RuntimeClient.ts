@@ -230,8 +230,8 @@ export class RuntimeClient {
         return this.#apiClient.call('user.list', {})
     }
 
-    async userWalletAddress(email: string): Promise<string | null> {
-        return this.#apiClient.call('user.wallet', { email })
+    async userWalletAddress(did: string): Promise<string | null> {
+        return this.#apiClient.call('user.wallet', { did })
     }
 
     async emailTestModeEnable(): Promise<boolean> {
@@ -325,12 +325,12 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.unytCommit', { proposal })
     }
 
-    async setUserCredits(email: string, amount: number): Promise<boolean> {
-        return this.#apiClient.call('user.credits', { email, amount })
+    async setUserCredits(did: string, amount: number): Promise<boolean> {
+        return this.#apiClient.call('user.credits', { did, amount })
     }
 
-    async setUserFreeAccess(email: string, enabled: boolean): Promise<boolean> {
-        return this.#apiClient.call('user.freeAccess', { email, enabled })
+    async setUserFreeAccess(did: string, enabled: boolean): Promise<boolean> {
+        return this.#apiClient.call('user.freeAccess', { did, enabled })
     }
 
     async setHostRates(rates: HostRate[]): Promise<boolean> {

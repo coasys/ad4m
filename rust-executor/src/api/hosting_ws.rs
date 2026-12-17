@@ -16,27 +16,31 @@ async fn get_hosting_info(_params: Value, ctx: Arc<RequestContext>) -> Result<Va
     let global_free = crate::db_backend::db_backend()
         .get_free_hosting_enabled()
         .unwrap_or(true);
-    // The account of the session's managed agent: its email is the address shown to the user.
-    let account = ctx
-        .user_did()
-        .and_then(|did| crate::agent::AgentService::email_for_did(did).ok());
-    let user_info = if let Some(user_email) = account {
-        let credits = crate::db_backend::db_backend()
-            .get_user_credits(&user_email)
-            .ok();
+    // The account of the session's managed agent, addressed by its DID. The email is optional
+    // data on it: an account made with a device key has none.
+    let account = ctx.user_did().and_then(|did| {
+        crate::db_backend::db_backend()
+            .get_user_by_did(did)
+            .ok()
+            .flatten()
+    });
+    let user_info = if let Some(account) = account {
+        let did = account.did.clone();
+        let credits = crate::db_backend::db_backend().get_agent_credits(&did).ok();
         let hot_wallet_address = crate::db_backend::db_backend()
-            .get_user_hot_wallet(&user_email)
+            .get_agent_hot_wallet(&did)
             .ok()
             .flatten();
         let free_access = if global_free {
             true
         } else {
             crate::db_backend::db_backend()
-                .get_user_free_access(&user_email)
+                .get_agent_free_access(&did)
                 .unwrap_or(false)
         };
         Some(HostingInfoUser {
-            email: user_email,
+            did,
+            email: account.email,
             credits,
             hot_wallet_address,
             free_access,
@@ -193,8 +197,6 @@ where
     let did = ctx.user_did().ok_or_else(|| {
         WsRpcError::forbidden("Payment requests require multi-user authentication")
     })?;
-    let email = crate::agent::AgentService::email_for_did(did)
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
     let amount = body.amount_hot.trim();
     if !crate::unyt_service::is_positive_decimal_amount(amount) {
         return Err(WsRpcError::bad_request(
@@ -202,7 +204,7 @@ where
         ));
     }
     let wallet = db
-        .get_user_hot_wallet(&email)
+        .get_agent_hot_wallet(did)
         .map_err(|e| WsRpcError::internal(e.to_string()))?
         .map(|address| address.trim().to_string())
         .filter(|address| !address.is_empty())
@@ -278,9 +280,7 @@ async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 
     let did = ctx
         .user_did()
-        .ok_or_else(|| WsRpcError::forbidden("User email required"))?;
-    let email = crate::agent::AgentService::email_for_did(did)
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+        .ok_or_else(|| WsRpcError::forbidden("A hosted account is required"))?;
 
     // A blank address clears the wallet; anything else must be an agent key.
     if !body.address.trim().is_empty() {
@@ -288,7 +288,7 @@ async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     }
 
     crate::db_backend::db_backend()
-        .set_user_hot_wallet(&email, body.address.trim())
+        .set_agent_hot_wallet(did, body.address.trim())
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
     Ok(Value::Bool(true))
@@ -338,7 +338,10 @@ pub struct HostingInfoResult {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HostingInfoUser {
-    pub email: String,
+    /// The managed agent's DID: the key of every account record.
+    pub did: String,
+    /// `null` for an account made without an email.
+    pub email: Option<String>,
     /// `null` when the credits cannot be read.
     pub credits: Option<f64>,
     pub hot_wallet_address: Option<String>,
@@ -415,20 +418,20 @@ mod tests {
         let db = crate::db_backend::db_backend();
         let paid = PaidHosting::on();
         Ad4mDb::with_global_instance(|db| db.clear_hosting_test_requests());
+        // An account without an email: payments are addressed by DID alone.
         if db
-            .get_username_by_did("did:key:hosting-payment-test")
+            .get_user_by_did("did:key:hosting-payment-test")
             .unwrap()
             .is_none()
         {
-            db.add_user(
-                "hosting-payment@test",
-                "did:key:hosting-payment-test",
-                "hash",
-            )
-            .unwrap();
+            db.add_user("did:key:hosting-payment-test", None, None)
+                .unwrap();
         }
-        db.set_user_hot_wallet("hosting-payment@test", &format!(" {} ", payer_key()))
-            .unwrap();
+        db.set_agent_hot_wallet(
+            "did:key:hosting-payment-test",
+            &format!(" {} ", payer_key()),
+        )
+        .unwrap();
         (
             Arc::new(RequestContext::user_for_test(
                 "did:key:hosting-payment-test",
@@ -502,7 +505,8 @@ mod tests {
             .unwrap_err();
             assert!(err.message.contains("positive decimal"), "{}", err.message);
         }
-        db.set_user_hot_wallet("hosting-payment@test", " ").unwrap();
+        db.set_agent_hot_wallet("did:key:hosting-payment-test", " ")
+            .unwrap();
         let err = request_payment_with(
             json!({"amountHOT":"1"}),
             ctx,
@@ -541,11 +545,12 @@ mod tests {
         assert_eq!(request.agent_did, "did:key:hosting-payment-test");
         assert_eq!(request.amount_hot, "12.5");
         assert_eq!(request.status, "pending");
-        db.set_user_credits("hosting-payment@test", 0.0).unwrap();
+        db.set_agent_credits("did:key:hosting-payment-test", 0.0)
+            .unwrap();
         db.record_unyt_settlement("test-net:hosting-test-proposal", "test-net", "{}")
             .unwrap();
         for _ in 0..2 {
-            db.settle_incoming_payment_for_did(
+            db.settle_incoming_payment(
                 "test-net:hosting-test-proposal",
                 &request.agent_did,
                 12.5,
@@ -553,7 +558,11 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.get_user_credits("hosting-payment@test").unwrap(), 12.5);
+        assert_eq!(
+            db.get_agent_credits("did:key:hosting-payment-test")
+                .unwrap(),
+            12.5
+        );
         assert_eq!(
             db.get_payment_request_by_hash("hosting-test-proposal")
                 .unwrap()
@@ -647,12 +656,14 @@ mod tests {
         .unwrap();
         let db = crate::db_backend::db_backend();
         assert_eq!(
-            db.get_user_hot_wallet("hosting-payment@test").unwrap(),
+            db.get_agent_hot_wallet("did:key:hosting-payment-test")
+                .unwrap(),
             Some(payer_key())
         );
         set_hot_wallet(json!({"address":"   "}), ctx).await.unwrap();
         assert_eq!(
-            db.get_user_hot_wallet("hosting-payment@test").unwrap(),
+            db.get_agent_hot_wallet("did:key:hosting-payment-test")
+                .unwrap(),
             Some(String::new())
         );
     }
@@ -940,11 +951,46 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, 403, "{}", err.message);
             assert!(
-                err.message.contains("User email required"),
+                err.message.contains("hosted account is required"),
                 "{}",
                 err.message
             );
         }
+    }
+
+    // An account made without an email is still a hosted account: info, credits and gating
+    // all find it by its DID.
+    #[tokio::test]
+    async fn an_account_without_an_email_has_hosting_info_credits_and_gating_by_did() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let did = "did:key:hosting-payment-test";
+        let db = crate::db_backend::db_backend();
+        db.set_agent_credits(did, 4.5).unwrap();
+        db.set_agent_free_access(did, false).unwrap();
+
+        let info = get_hosting_info(Value::Null, ctx.clone()).await.unwrap();
+        let user = &info["userInfo"];
+        assert_eq!(user["did"], did);
+        assert!(user["email"].is_null(), "{user}");
+        assert_eq!(user["credits"], 4.5);
+        assert_eq!(user["freeAccess"], false);
+        assert_eq!(
+            user["hotWalletAddress"].as_str().map(str::trim),
+            Some(payer_key().as_str())
+        );
+
+        // Gating: the account pays from its credits and is refused when they run out.
+        crate::billing::bill_compute(did, 1.5, "prompt", None).unwrap();
+        assert_eq!(db.get_agent_credits(did).unwrap(), 3.0);
+        // A balance above zero is charged and floors at zero; an empty one is refused.
+        db.set_agent_credits(did, 0.5).unwrap();
+        crate::billing::bill_compute(did, 1.5, "prompt", None).unwrap();
+        assert_eq!(db.get_agent_credits(did).unwrap(), 0.0);
+        assert!(crate::billing::bill_compute(did, 1.5, "prompt", None).is_err());
+        db.set_agent_free_access(did, true).unwrap();
+        crate::billing::bill_compute(did, 1.5, "prompt", None).unwrap();
+        db.set_agent_free_access(did, false).unwrap();
     }
 
     #[tokio::test]
@@ -960,7 +1006,7 @@ mod tests {
         assert_eq!(err.message, plain);
         // Nothing was stored: the key from the fixture is still the wallet.
         assert_eq!(
-            db.get_user_hot_wallet("hosting-payment@test")
+            db.get_agent_hot_wallet("did:key:hosting-payment-test")
                 .unwrap()
                 .unwrap()
                 .trim(),
@@ -975,14 +1021,14 @@ mod tests {
             Value::Bool(true)
         );
         assert_eq!(
-            db.get_user_hot_wallet("hosting-payment@test")
+            db.get_agent_hot_wallet("did:key:hosting-payment-test")
                 .unwrap()
                 .unwrap(),
             other
         );
 
         // An address stored before the check gets the same plain message, not a zome error.
-        db.set_user_hot_wallet("hosting-payment@test", "uhCAktestwallettenant1")
+        db.set_agent_hot_wallet("did:key:hosting-payment-test", "uhCAktestwallettenant1")
             .unwrap();
         let err = request_payment_with(
             json!({"amountHOT":"1"}),

@@ -455,7 +455,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "user.requestVerification",
         || json!({ "email": "new@example.org" }),
     ),
-    ("user.wallet", || json!({ "email": "new@example.org" })),
+    ("user.wallet", || json!({ "did": "did:key:new" })),
     ("user.emailTest", || json!({ "action": "clear" })),
     (
         "neighbourhood.join",
@@ -524,11 +524,11 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("user.setMultiUserEnabled", || json!({ "enabled": true })),
     (
         "user.freeAccess",
-        || json!({ "email": "new@example.org", "enabled": true }),
+        || json!({ "did": "did:key:new", "enabled": true }),
     ),
     (
         "user.credits",
-        || json!({ "email": "new@example.org", "amount": 1.0 }),
+        || json!({ "did": "did:key:new", "amount": 1.0 }),
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
@@ -915,8 +915,10 @@ impl World {
         }
         // The two users' accounts: an email names its user's agent only through `users`.
         for (email, did) in [(USER_EMAIL, USER_DID), (OTHER_USER_EMAIL, OTHER_USER_DID)] {
-            crate::db::Ad4mDb::with_global_instance(|db| db.add_user_prehashed(email, did, ""))
-                .expect("a user account");
+            crate::db::Ad4mDb::with_global_instance(|db| {
+                db.add_user_prehashed(did, Some(email), None)
+            })
+            .expect("a user account");
         }
         let main_did = AgentService::with_global_instance(|a| a.did.clone()).expect("main DID");
         let run = uuid::Uuid::new_v4();

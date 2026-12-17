@@ -2084,19 +2084,17 @@ fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue, 
         error!("Failed to record Unyt settlement {}: {}", id, e);
         return;
     }
-    // The payer is resolved by DID inside the settle transaction, never by a username
-    // looked up before it: an import in between cannot redirect the credit.
-    match crate::db_backend::db_backend().settle_incoming_payment_for_did(
+    match crate::db_backend::db_backend().settle_incoming_payment(
         &id,
         &request.agent_did,
         amount,
         Some(action_hash),
     ) {
-        Ok(Some(email)) => {
-            mark_credits_dirty(&email);
-            info!("Credited user {} with {} HF", email, amount);
+        Ok(true) => {
+            mark_credits_dirty(&request.agent_did);
+            info!("Credited agent {} with {} HF", request.agent_did, amount);
         }
-        Ok(None) => info!("Unyt settlement {} was settled already", id),
+        Ok(false) => info!("Unyt settlement {} was settled already", id),
         Err(e) => error!(
             "Failed to settle the payment of {} HF to agent {}: {}",
             amount, request.agent_did, e
@@ -2433,13 +2431,8 @@ fn incoming_proposal_hash(tx: &JsonValue) -> Option<&str> {
 /// Credit an Accept/Receipt transaction and mark its settlement settled. Only the amount
 /// under the network's HF unit index counts; no other unit and no positional fallback is
 /// accepted. `settlement_id` is the payment's durable dedup key: the credit, the settled
-/// mark and a tracked request's completion land in one database transaction.
-/// Test hook: runs once between the payer lookup by wallet and the settle, the window in
-/// which an import can move the looked-up username to another DID.
-#[cfg(test)]
-static AFTER_PAYER_LOOKUP: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
-
+/// mark and a tracked request's completion land in one database transaction. The payer is
+/// the agent whose hot wallet is the counterparty, addressed by DID.
 async fn process_incoming_payment(
     tx: &JsonValue,
     settlement_id: &str,
@@ -2502,8 +2495,8 @@ async fn process_incoming_payment(
     };
 
     // Look up user by their HoloFuel wallet address (= agent pubkey).
-    let (email, agent_did) =
-        match crate::db_backend::db_backend().get_user_by_hot_wallet_address(counterparty) {
+    let agent_did =
+        match crate::db_backend::db_backend().get_agent_by_hot_wallet_address(counterparty) {
             Ok(Some(user)) => user,
             Ok(None) => {
                 info!(
@@ -2517,11 +2510,6 @@ async fn process_incoming_payment(
                 return IncomingPaymentOutcome::Retry;
             }
         };
-
-    #[cfg(test)]
-    if let Some(hook) = AFTER_PAYER_LOOKUP.lock().unwrap().take() {
-        hook();
-    }
 
     let amount_f64 = match hot_amount.parse::<f64>() {
         Ok(amount) => amount,
@@ -2552,50 +2540,22 @@ async fn process_incoming_payment(
 
     // Settle in one database transaction: the credit, the settlement's settled mark and
     // the tracked request's completion land together, so no restart or redelivery can pay
-    // this twice. A settlement settled already adds no credit.
-    //
-    // A tracked request names its payer by DID: that DID's user is resolved inside the
-    // settle transaction, never by the username looked up above, so an import that moves
-    // the username to another DID in between cannot redirect the credit.
-    if let Some(req) = tracked_request {
-        return match crate::db_backend::db_backend().settle_incoming_payment_for_did(
-            settlement_id,
-            &req.agent_did,
-            amount_f64,
-            req.proposal_action_hash.as_deref(),
-        ) {
-            Ok(Some(username)) => {
-                mark_credits_dirty(&username);
-                info!(
-                    "Credited user {} with {} HF from a HoloFuel payment",
-                    username, amount_f64
-                );
-                IncomingPaymentOutcome::Completed
-            }
-            Ok(None) => {
-                info!("Unyt settlement {} was settled already", settlement_id);
-                IncomingPaymentOutcome::Completed
-            }
-            Err(e) => {
-                error!(
-                    "Failed to settle the payment of {} HF to agent {}: {}",
-                    amount_f64, req.agent_did, e
-                );
-                IncomingPaymentOutcome::Retry
-            }
-        };
-    }
+    // this twice. A settlement settled already adds no credit. The payer is the DID found by
+    // its wallet address; a tracked request's payer was checked to be the same DID above.
+    let request_hash = tracked_request
+        .as_ref()
+        .and_then(|req| req.proposal_action_hash.as_deref());
     match crate::db_backend::db_backend().settle_incoming_payment(
         settlement_id,
-        &email,
+        &agent_did,
         amount_f64,
-        None,
+        request_hash,
     ) {
         Ok(true) => {
-            mark_credits_dirty(&email);
+            mark_credits_dirty(&agent_did);
             info!(
-                "Credited user {} with {} HF from a HoloFuel payment",
-                email, amount_f64
+                "Credited agent {} with {} HF from a HoloFuel payment",
+                agent_did, amount_f64
             );
             IncomingPaymentOutcome::Completed
         }
@@ -2605,8 +2565,8 @@ async fn process_incoming_payment(
         }
         Err(e) => {
             error!(
-                "Failed to settle the payment of {} HF to user {}: {}",
-                amount_f64, email, e
+                "Failed to settle the payment of {} HF to agent {}: {}",
+                amount_f64, agent_did, e
             );
             IncomingPaymentOutcome::Retry
         }
@@ -3760,19 +3720,19 @@ mod tests {
         );
     }
 
-    /// A user with a hot wallet, as a payment's counterparty names it: its email, DID and
-    /// wallet address.
-    fn unyt_user(tag: &str) -> (String, String, String) {
-        let email = format!("unyt-{tag}@example.org");
+    /// An account without an email and with a hot wallet, as a payment's counterparty names
+    /// it: its DID and wallet address. Every credit, wallet and payment of it is addressed by
+    /// the DID.
+    fn unyt_user(tag: &str) -> (String, String) {
         let did = format!("did:key:unyt-{tag}");
         let wallet = format!("uhCAkUnytWallet{tag}");
         crate::db_backend::db_backend()
-            .add_user_prehashed(&email, &did, "test-hash")
+            .add_user_prehashed(&did, None, None)
             .unwrap();
         crate::db_backend::db_backend()
-            .set_user_hot_wallet(&email, &wallet)
+            .set_agent_hot_wallet(&did, &wallet)
             .unwrap();
-        (email, did, wallet)
+        (did, wallet)
     }
 
     /// The DNA hash of the installed alliance cell: the network this fixture's
@@ -4044,17 +4004,14 @@ mod tests {
         reached.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    /// Polls the user's credits at 100 ms until they reach `expected`.
-    async fn wait_for_credits(email: &str, expected: f64) {
-        wait_until(
-            &format!("the credits of {email} to reach {expected}"),
-            || {
-                crate::db_backend::db_backend()
-                    .get_user_credits(email)
-                    .map(|credits| credits == expected)
-                    .unwrap_or(false)
-            },
-        )
+    /// Polls the agent's credits at 100 ms until they reach `expected`.
+    async fn wait_for_credits(did: &str, expected: f64) {
+        wait_until(&format!("the credits of {did} to reach {expected}"), || {
+            crate::db_backend::db_backend()
+                .get_agent_credits(did)
+                .map(|credits| credits == expected)
+                .unwrap_or(false)
+        })
         .await;
     }
 
@@ -4071,7 +4028,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytRetry{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4117,7 +4074,7 @@ mod tests {
 
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         let credits_after_failure = crate::db_backend::db_backend()
-            .get_user_credits(&email)
+            .get_agent_credits(&did)
             .unwrap();
         let pending = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
@@ -4128,7 +4085,7 @@ mod tests {
         // No tracked payment request exists, so this poll can only succeed by retrying
         // the settlement recorded by handle_signal.
         poll_and_await_retries().await;
-        wait_for_credits(&email, 12.5).await;
+        wait_for_credits(&did, 12.5).await;
         let settled = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
             .unwrap()
@@ -4138,7 +4095,7 @@ mod tests {
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
-            .get_user_credits(&email)
+            .get_agent_credits(&did)
             .unwrap();
 
         restore_conductor(running, was_installed).await;
@@ -4167,7 +4124,7 @@ mod tests {
         Ad4mDb::init_global_instance(db_path.to_str().unwrap()).unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytRestart{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4212,7 +4169,7 @@ mod tests {
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0
         );
@@ -4229,14 +4186,14 @@ mod tests {
             "pending"
         );
         poll_and_await_retries().await;
-        wait_for_credits(&email, 7.25).await;
+        wait_for_credits(&did, 7.25).await;
 
         // Redelivery after another restart finds the settled row and pays nothing.
         Ad4mDb::init_global_instance(db_path.to_str().unwrap()).unwrap();
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
-            .get_user_credits(&email)
+            .get_agent_credits(&did)
             .unwrap();
 
         restore_conductor(running, was_installed).await;
@@ -4262,7 +4219,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network_a = set_installed_network(&format!("uhC0kUnytNetworkA{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4308,7 +4265,7 @@ mod tests {
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0
         );
@@ -4330,7 +4287,7 @@ mod tests {
         assert_eq!(row.attempts, 0, "a foreign network does not even try");
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0,
             "no credit under the other network's unit index"
@@ -4339,7 +4296,7 @@ mod tests {
         // Back on its own network, the same pending settlement settles correctly.
         set_installed_network(&network_a);
         poll_and_await_retries().await;
-        wait_for_credits(&email, 12.5).await;
+        wait_for_credits(&did, 12.5).await;
 
         restore_conductor(running, was_installed).await;
         let lookup_calls = *lookup_calls.lock().unwrap();
@@ -4362,7 +4319,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytStall{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4443,7 +4400,7 @@ mod tests {
         .await;
 
         release_tx.send(()).unwrap();
-        wait_for_credits(&email, 12.0).await;
+        wait_for_credits(&did, 12.0).await;
 
         restore_conductor(running, was_installed).await;
         for (id, which) in [(id_a, "A"), (id_b, "B")] {
@@ -4477,7 +4434,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let seed = set_installed_network(&format!("uhC0kUnytRestore{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4543,7 +4500,7 @@ mod tests {
         // another path, its settlement row still pending.
         Ad4mDb::with_global_instance(|db| {
             db.complete_payment_request(request_hash).unwrap();
-            db.set_user_credits(&email, 3.25).unwrap();
+            db.set_agent_credits(&did, 3.25).unwrap();
         });
 
         // The retry reads that state and stalls in the conductor.
@@ -4557,7 +4514,7 @@ mod tests {
         Ad4mDb::with_global_instance(|db| db.import_from_json(snapshot, None).unwrap());
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0
         );
@@ -4569,7 +4526,7 @@ mod tests {
         // Settled only together with its credit.
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             3.25,
             "the restored pending row is never closed without its credit"
@@ -4591,7 +4548,7 @@ mod tests {
         }
         let db = crate::db_backend::db_backend();
         assert_eq!(
-            db.get_user_credits(&email).unwrap(),
+            db.get_agent_credits(&did).unwrap(),
             3.25,
             "credited exactly once"
         );
@@ -4624,7 +4581,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let seed = set_installed_network(&format!("uhC0kUnytPriority{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4710,7 +4667,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .status;
-        let credits_while_stalled = db.get_user_credits(&email).unwrap();
+        let credits_while_stalled = db.get_agent_credits(&did).unwrap();
         let lookup_still_stalled = *arrivals.lock().unwrap() == 1;
 
         release_tx.send(()).unwrap();
@@ -4718,7 +4675,7 @@ mod tests {
             retry.await.unwrap();
         }
         let settled = db.get_unyt_settlement(&id).unwrap().unwrap().status;
-        let credits_after_release = db.get_user_credits(&email).unwrap();
+        let credits_after_release = db.get_agent_credits(&did).unwrap();
 
         restore_conductor(running, was_installed).await;
 
@@ -4743,7 +4700,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytBacklog{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4810,7 +4767,7 @@ mod tests {
         );
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             3.25
         );
@@ -4888,7 +4845,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let old_cell = set_old_installed_network(&format!("uhC0kOldDna{tag}"));
         let db = crate::db_backend::db_backend();
         db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
@@ -4903,7 +4860,7 @@ mod tests {
         poll_and_await_retries().await;
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4934,7 +4891,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let old_cell_id = CellId::new(
             DnaHash::from_raw_32(uuid::Uuid::new_v4().as_bytes().repeat(2)),
             AgentPubKey::from_raw_32(vec![0xAB; 32]),
@@ -5007,7 +4964,7 @@ mod tests {
         poll_and_await_retries().await;
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         *ALLIANCE_DNA_HASH.write().await = routed_before;
         restore_conductor(running, was_installed).await;
 
@@ -5042,7 +4999,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let old_cell = set_installed_network(&format!("uhC0kOldCell{tag}"));
         let new_cell = format!("uhC0kNewCell{tag}");
         let db = crate::db_backend::db_backend();
@@ -5063,7 +5020,7 @@ mod tests {
         let id = old_id.clone();
         process_settlement(&id, &from_old, SettlementDriver::PollRetry).await;
         let old_row = db.get_unyt_settlement(&old_id).unwrap().unwrap();
-        let credits_while_b_runs = db.get_user_credits(&email).unwrap();
+        let credits_while_b_runs = db.get_agent_credits(&did).unwrap();
 
         let from_new = json!({ "id": format!("new-tx-{tag}"), "proposal": format!("new-{tag}"),
             "tx_type": "Accept", "amount": { "0": "999", "2": "1.5" }, "counterparty": [wallet] });
@@ -5072,7 +5029,7 @@ mod tests {
             .get_unyt_settlement(&namespaced_settlement_id(&new_cell, &format!("new-{tag}")))
             .unwrap()
             .unwrap();
-        let credits_after_new = db.get_user_credits(&email).unwrap();
+        let credits_after_new = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -5108,7 +5065,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kAbaA{tag}"));
         let cell_b = format!("uhC0kAbaB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -5144,7 +5101,7 @@ mod tests {
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -5166,7 +5123,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kSwErA{tag}"));
         let cell_b = format!("uhC0kSwErB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -5201,7 +5158,7 @@ mod tests {
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -5224,7 +5181,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kBndA{tag}"));
         let cell_b = format!("uhC0kBndB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -5262,7 +5219,7 @@ mod tests {
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -5284,7 +5241,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, _wallet) = unyt_user(&tag);
+        let (did, _wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kAbaStA{tag}"));
         let cell_b = format!("uhC0kAbaStB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -5316,7 +5273,7 @@ mod tests {
         });
         poll_and_await_retries().await;
         let pending = db.get_pending_payment_requests().unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -5341,7 +5298,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let source = format!("uhC0kSource{tag}");
         let other = set_installed_network(&format!("uhC0kOther{tag}"));
         let db = crate::db_backend::db_backend();
@@ -5358,7 +5315,7 @@ mod tests {
         handle_signal(&source, &tx).await;
         poll_and_await_retries().await;
         let waiting = db.get_unyt_settlement(&id).unwrap().unwrap();
-        let credits_waiting = db.get_user_credits(&email).unwrap();
+        let credits_waiting = db.get_agent_credits(&did).unwrap();
         drop(live);
 
         // A join back to the source cell makes it current and running again: the poll
@@ -5370,7 +5327,7 @@ mod tests {
             db.get_unyt_settlement(&id).unwrap().unwrap().status == "settled"
         })
         .await;
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -5421,7 +5378,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         // MainNet positive control: no provision stored, the gate is MainNet.
         let network = set_old_installed_network(MAINNET_DNA_HASH);
         let db = crate::db_backend::db_backend();
@@ -5447,13 +5404,13 @@ mod tests {
         for n in 1..2000 {
             let id = namespaced_settlement_id(&network, &format!("bulk-{n}-{tag}"));
             assert!(db.record_unyt_settlement(&id, &network, "{}").unwrap());
-            assert!(db.settle_incoming_payment(&id, &email, 1.0, None).unwrap());
+            assert!(db.settle_incoming_payment(&id, &did, 1.0, None).unwrap());
         }
-        let before = db.get_user_credits(&email).unwrap();
+        let before = db.get_agent_credits(&did).unwrap();
 
         handle_signal(&installed_network_dna_hash().unwrap(), &first).await;
         poll_and_await_retries().await;
-        let after = db.get_user_credits(&email).unwrap();
+        let after = db.get_agent_credits(&did).unwrap();
         let first_status = db.get_unyt_settlement(&first_id).unwrap().unwrap().status;
         let claims = SETTLEMENT_CLAIMS.lock().unwrap().len();
         restore_conductor(running, was_installed).await;
@@ -5480,7 +5437,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let installed = set_installed_network(&format!("uhC0kUnytInstalled{tag}"));
         // The DNA hash the next install would have: another network entirely.
         let next = format!("uhC0kUnytNext{tag}");
@@ -5547,13 +5504,13 @@ mod tests {
             .unwrap()
             .expect("the signal row exists");
         let gated_pending = db.get_unyt_settlement(&pending_id).unwrap().unwrap();
-        let gated_credits = db.get_user_credits(&email).unwrap();
+        let gated_credits = db.get_agent_credits(&did).unwrap();
 
         // The intended current cell is the installed one again (the join is reverted to
         // it): the poll credits both rows under the installed network's HF index.
         set_installed_network(&installed);
         poll_and_await_retries().await;
-        wait_for_credits(&email, 8.0).await;
+        wait_for_credits(&did, 8.0).await;
         let pending_status = db.get_unyt_settlement(&pending_id).unwrap().unwrap().status;
         let signal_status = db
             .get_unyt_settlement(&namespaced_settlement_id(
@@ -5586,7 +5543,7 @@ mod tests {
             pending_status, "settled",
             "the poll retries the installed network's row"
         );
-        assert_eq!(db.get_user_credits(&email).unwrap(), 8.0);
+        assert_eq!(db.get_agent_credits(&did).unwrap(), 8.0);
         assert_eq!(*calls.lock().unwrap(), 0);
     }
 
@@ -5605,7 +5562,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let installed = set_installed_network(&format!("uhC0kUnytFirstWrite{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
         let units = json!([
@@ -5649,7 +5606,7 @@ mod tests {
         handle_signal(&installed, &transaction).await;
         // A redelivery while writes still fail is kept once, not twice.
         handle_signal(&installed, &transaction).await;
-        let credits_after_failure = db.get_user_credits(&email).unwrap();
+        let credits_after_failure = db.get_agent_credits(&did).unwrap();
         let row_after_failure = db.get_unyt_settlement(&id).unwrap();
         let buffered = UNRECORDED_SETTLEMENTS
             .lock()
@@ -5666,13 +5623,13 @@ mod tests {
         });
         poll_and_await_retries().await;
         let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
-        let credits_after_poll = db.get_user_credits(&email).unwrap();
+        let credits_after_poll = db.get_agent_credits(&did).unwrap();
         let still_buffered = UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id);
 
         // A redelivery and another poll add nothing.
         handle_signal(&installed, &transaction).await;
         poll_and_await_retries().await;
-        let credits_after_duplicate = db.get_user_credits(&email).unwrap();
+        let credits_after_duplicate = db.get_agent_credits(&did).unwrap();
 
         restore_conductor(running, was_installed).await;
 
@@ -5687,89 +5644,6 @@ mod tests {
         assert_eq!(credits_after_poll, 4.5);
         assert!(!still_buffered, "a recorded signal leaves the buffer");
         assert_eq!(credits_after_duplicate, 4.5, "no second credit");
-    }
-
-    /// A signal for a tracked request credits the request's payer DID, resolved inside
-    /// the settle transaction. An import that moves the username looked up by wallet to
-    /// another DID, between that lookup and the settle, cannot redirect the credit to the
-    /// username's new owner.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_username_moved_after_the_payer_lookup_does_not_redirect_a_signal_credit() {
-        let _restore_db = DbRestore(
-            Ad4mDb::global_instance()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take(),
-        );
-        Ad4mDb::init_global_instance(":memory:").unwrap();
-
-        let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
-        let network = format!("uhC0kUnytMovedName{tag}");
-        let db = crate::db_backend::db_backend();
-        // The HF index is known, so no conductor call is needed.
-        db.set_setting(&hf_unit_index_key(&network), "2").unwrap();
-
-        let request_hash = format!("uhCkkMovedName{tag}");
-        let id = namespaced_settlement_id(&network, &request_hash);
-        let tx = json!({
-            "id": format!("moved-tx-{tag}"),
-            "proposal": request_hash,
-            "tx_type": "Accept",
-            "amount": { "2": "5" },
-            "counterparty": [wallet]
-        });
-        Ad4mDb::with_global_instance(|d| {
-            d.create_payment_request(&did, "5", &request_hash).unwrap();
-            d.record_unyt_settlement(&id, &network, &tx.to_string())
-                .unwrap();
-        });
-
-        // After the wallet lookup has read (email, did): the import gives `email` to
-        // another agent, and the payer DID now belongs to `payer`.
-        let payer = format!("payer-{tag}@example.org");
-        let other_did = format!("did:key:other-{tag}");
-        let (moved_email, moved_payer, moved_did, moved_other) =
-            (email.clone(), payer.clone(), did.clone(), other_did.clone());
-        *AFTER_PAYER_LOOKUP.lock().unwrap() = Some(Box::new(move || {
-            Ad4mDb::with_global_instance(|d| {
-                d.execute_batch(&format!(
-                    "UPDATE users SET did = '{moved_other}' WHERE username = '{moved_email}';"
-                ))
-                .unwrap();
-                d.add_user_prehashed(&moved_payer, &moved_did, "test-hash")
-                    .unwrap();
-            });
-        }));
-
-        let outcome = process_incoming_payment(&tx, &id, &network).await;
-        assert!(
-            AFTER_PAYER_LOOKUP.lock().unwrap().is_none(),
-            "the move ran in the lookup-to-settle window"
-        );
-
-        assert!(matches!(outcome, IncomingPaymentOutcome::Completed));
-        assert_eq!(
-            db.get_user_credits(&email).unwrap(),
-            0.0,
-            "the username's new owner is not credited"
-        );
-        assert_eq!(
-            db.get_user_credits(&payer).unwrap(),
-            5.0,
-            "the payer DID is"
-        );
-        assert_eq!(
-            db.get_unyt_settlement(&id).unwrap().unwrap().status,
-            "settled"
-        );
-        assert_eq!(
-            db.get_payment_request_by_hash(&request_hash)
-                .unwrap()
-                .unwrap()
-                .status,
-            "completed"
-        );
     }
 
     #[test]

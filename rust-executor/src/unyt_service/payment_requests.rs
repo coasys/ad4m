@@ -289,8 +289,7 @@ mod tests {
         }
         let db = crate::db_backend::db_backend();
         let did = format!("did:key:recover-{}", uuid::Uuid::new_v4());
-        let username = format!("recover-{}", uuid::Uuid::new_v4());
-        db.add_user(&username, &did, "hash").unwrap();
+        db.add_user(&did, None, None).unwrap();
         let (key, fresh) = db.reserve_payment_request(&did, "3.25").unwrap();
         assert!(fresh);
         let request = db.get_payment_request_by_hash(&key).unwrap().unwrap();
@@ -326,9 +325,9 @@ mod tests {
         assert_eq!(row.agent_did, did);
         db.record_unyt_settlement("test-net:recovered-proposal", "test-net", "{}")
             .unwrap();
-        db.set_user_credits(&username, 0.0).unwrap();
+        db.set_agent_credits(&did, 0.0).unwrap();
         for _ in 0..2 {
-            db.settle_incoming_payment_for_did(
+            db.settle_incoming_payment(
                 "test-net:recovered-proposal",
                 &did,
                 3.25,
@@ -336,7 +335,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.get_user_credits(&username).unwrap(), 3.25);
+        assert_eq!(db.get_agent_credits(&did).unwrap(), 3.25);
         assert_eq!(
             db.get_payment_request_by_hash("recovered-proposal")
                 .unwrap()

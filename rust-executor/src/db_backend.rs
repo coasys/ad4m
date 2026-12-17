@@ -73,47 +73,45 @@ macro_rules! ad4m_db_methods {
             fn set_free_hosting_enabled(&self, enabled: bool) -> Ad4mDbResult<()>;
 
             // Users
-            fn add_user(&self, username: &str, did: &str, password: &str) -> Ad4mDbResult<()>;
+            fn add_user(&self, did: &str, email: Option<&str>, password: Option<&str>) -> Ad4mDbResult<()>;
             fn add_user_prehashed(
                 &self,
-                username: &str,
                 did: &str,
-                password_hash: &str
+                email: Option<&str>,
+                password_hash: Option<&str>
             ) -> Ad4mDbResult<()>;
-            fn get_user(&self, username: &str) -> Ad4mDbResult<UserInfo>;
-            fn get_username_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>>;
+            fn get_user(&self, email: &str) -> Ad4mDbResult<UserInfo>;
+            fn get_email_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>>;
             fn update_user_last_seen(&self, email: &str) -> Ad4mDbResult<()>;
             fn update_agent_last_seen(&self, agent_did: &str) -> Ad4mDbResult<()>;
             fn get_user_by_did(&self, agent_did: &str) -> Ad4mDbResult<Option<UserInfo>>;
             fn list_users(&self) -> Ad4mDbResult<Vec<UserInfo>>;
             fn list_user_statistics(&self) -> Ad4mDbResult<Vec<UserStatistics>>;
-            fn verify_user_password(&self, username: &str, password: &str) -> Ad4mDbResult<bool>;
+            fn verify_user_password(&self, email: &str, password: &str) -> Ad4mDbResult<bool>;
 
             // Credits, free access and hot wallets of users and agents
-            fn get_user_credits(&self, email: &str) -> Ad4mDbResult<f64>;
-            fn set_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()>;
+            fn set_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<()>;
             fn deduct_agent_credits_if_available(
                 &self,
                 agent_did: &str,
                 amount: f64
-            ) -> Ad4mDbResult<String>;
+            ) -> Ad4mDbResult<()>;
             fn deduct_credits_and_log(
                 &self,
                 agent_did: &str,
                 amount: f64,
                 operation: &str,
                 summary: Option<&str>
-            ) -> Ad4mDbResult<(i64, f64, String)>;
+            ) -> Ad4mDbResult<(i64, f64)>;
             fn get_agent_credits(&self, agent_did: &str) -> Ad4mDbResult<f64>;
             fn get_agent_free_access(&self, agent_did: &str) -> Ad4mDbResult<bool>;
-            fn get_user_free_access(&self, email: &str) -> Ad4mDbResult<bool>;
-            fn set_user_free_access(&self, email: &str, enabled: bool) -> Ad4mDbResult<()>;
-            fn get_user_hot_wallet(&self, email: &str) -> Ad4mDbResult<Option<String>>;
-            fn set_user_hot_wallet(&self, email: &str, address: &str) -> Ad4mDbResult<()>;
-            fn get_user_by_hot_wallet_address(
+            fn set_agent_free_access(&self, agent_did: &str, enabled: bool) -> Ad4mDbResult<()>;
+            fn get_agent_hot_wallet(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
+            fn set_agent_hot_wallet(&self, agent_did: &str, address: &str) -> Ad4mDbResult<()>;
+            fn get_agent_by_hot_wallet_address(
                 &self,
                 address: &str
-            ) -> Ad4mDbResult<Option<(String, String)>>;
+            ) -> Ad4mDbResult<Option<String>>;
 
             // Compute log
             fn insert_compute_log(
@@ -176,17 +174,10 @@ macro_rules! ad4m_db_methods {
             fn settle_incoming_payment(
                 &self,
                 id: &str,
-                email: &str,
-                amount: f64,
-                request_hash: Option<&str>
-            ) -> Ad4mDbResult<bool>;
-            fn settle_incoming_payment_for_did(
-                &self,
-                id: &str,
                 did: &str,
                 amount: f64,
                 request_hash: Option<&str>
-            ) -> Ad4mDbResult<Option<String>>;
+            ) -> Ad4mDbResult<bool>;
             fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
             fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;
 
@@ -1396,12 +1387,12 @@ mod tests {
         let did = format!("did:key:z6MkLocal{tag}");
 
         // Users
-        db.add_user_prehashed(&email, &did, "hash")
+        db.add_user_prehashed(&did, Some(&email), Some("hash"))
             .expect("add_user_prehashed runs on SQLite");
         let user = db.get_user(&email).expect("get_user runs on SQLite");
         assert_eq!(user.did, did);
         assert_eq!(
-            db.get_user_by_did(&did).unwrap().map(|u| u.username),
+            db.get_user_by_did(&did).unwrap().and_then(|u| u.email),
             Some(email.clone())
         );
 
@@ -1509,7 +1500,7 @@ mod tests {
         let email = format!("remote-{tag}@example.org");
         let did = format!("did:key:z6MkRemote{tag}");
         let record = serde_json::json!({
-            "username": &email,
+            "email": &email,
             "did": &did,
             "password_hash": "hash",
         });
@@ -1528,7 +1519,8 @@ mod tests {
 
         // Login adopts it into SQLite with `add_user_prehashed` (`adopt_shared_user`); the
         // login path itself (`verify_credentials`) is not run here.
-        db.add_user_prehashed(&email, &did, "hash").unwrap();
+        db.add_user_prehashed(&did, Some(&email), Some("hash"))
+            .unwrap();
         assert_eq!(db.get_user(&email).unwrap().did, did);
 
         // Perspective metadata
