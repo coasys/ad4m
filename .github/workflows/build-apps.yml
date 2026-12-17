@@ -12,6 +12,10 @@ on:
         description: Sign, and upload to the release and Netlify.
         type: boolean
         required: true
+      macos:
+        description: Include macOS in unpublished builds; releases always include it.
+        type: boolean
+        default: false
       channel:
         description: >-
           The network every release artefact belongs to, staging or production; empty is staging.
@@ -133,6 +137,7 @@ jobs:
           retention-days: 1
 
   executor-macos:
+    if: ${{ inputs.publish || inputs.macos }}
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -295,6 +300,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   electron-mac:
+    if: ${{ inputs.publish || inputs.macos }}
     needs: executor-macos
     runs-on: macos-15
     steps:

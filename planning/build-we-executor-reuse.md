@@ -1,6 +1,10 @@
 # Build WE: commit-addressed executor reuse
 
-`Build WE` calls `build-apps.yml` with `publish: false`. All its jobs check out the PR
+`Build WE` calls `build-apps.yml` with `publish: false`. Its normal PR matrix is Linux
+executor/Electron, Android and web. macOS executor/Electron jobs run only for a manual
+`workflow_dispatch` or a PR carrying `build:macos`; label changes retrigger the workflow.
+The reusable boolean `macos` defaults false, but `publish: true` always builds macOS.
+All its jobs check out the PR
 **head SHA**, not GitHub's synthetic merge SHA: CircleCI builds the head, and the app's
 packages and native code must agree. A workflow dispatch uses `github.sha`.
 
@@ -59,7 +63,8 @@ substituting a development binary into a signed/sealed release.
 
 A cache hit eliminates one Linux executor/CLI build, not the macOS build. The >1-hour
 `Build / executor-macos` on ad4m#2224 motivated investigation but **cannot** be removed by
-Linux artifact reuse; macOS may still determine end-to-end wall time. A hit downloads
+Linux artifact reuse. Default PR checks now skip macOS, removing that >1-hour job
+from their critical path; explicitly opted-in macOS runs may still determine wall time. A hit downloads
 roughly 90 MB rather than compiling the executor; a miss can add up to 45 minutes before
 fallback. Native macOS publication is separate future infrastructure work.
 
