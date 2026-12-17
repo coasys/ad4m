@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -116,7 +116,8 @@ pub struct ConnectOptions {
     pub email: Option<String>,
     /// The directory holding [`SESSIONS_FILE`]; `None` = `{config}/ad4m-connect`.
     pub token_dir: Option<PathBuf>,
-    /// `~/.ad4m/executor-port` (tests point it elsewhere).
+    /// The one port file to read; `None` = the port file of each network's data folder
+    /// ([`default_executor_port_files`]). Tests point it elsewhere.
     pub executor_port_file: Option<PathBuf>,
     /// Allow a plaintext (`http://`/`ws://`) executor that is not on
     /// loopback. Off by default: the flow sends tokens (in the socket URL),
@@ -427,13 +428,29 @@ pub fn default_token_dir() -> PathBuf {
         .join("ad4m-connect")
 }
 
-/// `~/.ad4m/executor-port` — the cleartext API port the executor bound
-/// (`api::start_server`). The UI launcher writes the same file.
-pub fn default_executor_port_file() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".ad4m")
-        .join("executor-port")
+/// The data folders of the three networks under `home`, production first (the executor's
+/// `ad4m_data_directory`: `.ad4m`, `.ad4m-staging`, `.ad4m-dev`), each with its `executor-port`.
+/// The client is not built for a network, so discovery looks in every one.
+fn executor_port_files_under(home: &Path) -> Vec<PathBuf> {
+    [".ad4m", ".ad4m-staging", ".ad4m-dev"]
+        .iter()
+        .map(|folder| home.join(folder).join("executor-port"))
+        .collect()
+}
+
+/// The `executor-port` file of each network's data folder under the home directory — the
+/// cleartext API port the executor bound (`api::start_server`) into the data folder of its
+/// network. The UI launcher writes `~/.ad4m/executor-port`.
+pub fn default_executor_port_files() -> Vec<PathBuf> {
+    executor_port_files_under(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+/// The ports the files name, in file order; a missing or unparsable file names none.
+fn read_executor_ports(files: &[PathBuf]) -> Vec<u16> {
+    files
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok()?.trim().parse().ok())
+        .collect()
 }
 
 /// Tokens in [`SESSIONS_FILE`], one per executor-URL + app pair, under the
@@ -1591,7 +1608,8 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
     /// Ordered candidates, each with whether it was chosen (pinned) rather
     /// than discovered. An explicit URL is the only candidate. Otherwise:
     /// explicit port → this app's pinned remembered URL →
-    /// `~/.ad4m/executor-port` → this app's discovered remembered URL →
+    /// the `executor-port` file of each network's data folder (`~/.ad4m`,
+    /// `~/.ad4m-staging`, `~/.ad4m-dev`) → this app's discovered remembered URL →
     /// the default port. First `/health` win.
     fn candidates(&self) -> Result<Vec<(String, bool)>> {
         if let Some(url) = &self.opts.url {
@@ -1614,15 +1632,12 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         if let Some(r) = remembered.as_ref().filter(|r| r.pinned) {
             push(normalize_base_url(&r.url), true);
         }
-        let port_file = self
-            .opts
-            .executor_port_file
-            .clone()
-            .unwrap_or_else(default_executor_port_file);
-        if let Ok(port) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = port.trim().parse::<u16>() {
-                push(format!("http://127.0.0.1:{port}"), false);
-            }
+        let port_files = match &self.opts.executor_port_file {
+            Some(file) => vec![file.clone()],
+            None => default_executor_port_files(),
+        };
+        for port in read_executor_ports(&port_files) {
+            push(format!("http://127.0.0.1:{port}"), false);
         }
         if let Some(r) = remembered.as_ref().filter(|r| !r.pinned) {
             push(normalize_base_url(&r.url), false);
@@ -2293,6 +2308,31 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(newer.last_url("cli").unwrap().is_some());
+    }
+
+    /// A development or staging executor writes its port into its own network's data folder;
+    /// discovery without an explicit port file must find it there, production's first.
+    #[test]
+    fn discovery_reads_the_port_file_of_every_network_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let files = executor_port_files_under(home.path());
+        assert_eq!(
+            files,
+            vec![
+                home.path().join(".ad4m/executor-port"),
+                home.path().join(".ad4m-staging/executor-port"),
+                home.path().join(".ad4m-dev/executor-port"),
+            ]
+        );
+        // Only a development executor runs, on a non-default port; staging's file is garbage.
+        std::fs::create_dir_all(home.path().join(".ad4m-dev")).unwrap();
+        std::fs::write(&files[2], "14777\n").unwrap();
+        std::fs::create_dir_all(home.path().join(".ad4m-staging")).unwrap();
+        std::fs::write(&files[1], "not a port").unwrap();
+        assert_eq!(read_executor_ports(&files), vec![14777]);
+        std::fs::create_dir_all(home.path().join(".ad4m")).unwrap();
+        std::fs::write(&files[0], "12001").unwrap();
+        assert_eq!(read_executor_ports(&files), vec![12001, 14777]);
     }
 
     #[test]

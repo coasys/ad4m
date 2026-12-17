@@ -32,18 +32,20 @@ pub struct BootstrapSeed {
         skip_serializing_if = "Option::is_none"
     )]
     pub identity_store: Option<IdentityStoreSeed>,
-    /// The network this seed belongs to. Absent means staging: the committed seed and every
-    /// seed written before the field existed. A production release writes `production` into
-    /// the seed it compiles in, and the executor then refuses any other network's seed and any
-    /// identity store setting ([`Network`]).
+    /// The network this seed belongs to. Absent means staging: every seed written before the
+    /// field existed. The committed seed names `development`, a staging release seals it as
+    /// `staging`, and a production release writes `production` (and the production store) into
+    /// the seed it compiles in. The executor refuses any other network's seed, and a production
+    /// build any identity store setting ([`Network`]).
     #[serde(default, skip_serializing_if = "is_staging")]
     pub network: Network,
 }
 
 /// The network a build belongs to, fixed when it is built: the `network` of the seed compiled
-/// in. There is no setting that changes it. A staging artifact never talks to the production
-/// identity store, and a production artifact never to staging's, because the store comes from
-/// the seed and a production build refuses any other source of one.
+/// in. There is no setting that changes it. A development or staging artifact never talks to the
+/// production identity store, and a production artifact never to staging's, because the store
+/// comes from the seed and a production build refuses any other source of one. Each network has
+/// its own default data folder ([`Network::folder_suffix`]).
 use ad4m_ldk::network::Network;
 
 fn is_staging(network: &Network) -> bool {
@@ -82,8 +84,8 @@ pub struct IdentityStoreSeed {
 }
 
 /// The store a build of `network` uses: production's is the compiled-in one, never the loaded
-/// seed's (a seed labelled production may still name another store); staging and dev builds take
-/// the loaded seed's, so a test seed can name a test store.
+/// seed's (a seed labelled production may still name another store); development and staging
+/// builds take the loaded seed's, so a test seed can name a test store.
 fn store_for(
     network: Network,
     seed: Option<&IdentityStoreSeed>,
@@ -91,7 +93,7 @@ fn store_for(
 ) -> Option<IdentityStoreSeed> {
     match network {
         Network::Production => embedded.cloned(),
-        Network::Staging => seed.or(embedded).cloned(),
+        Network::Staging | Network::Development => seed.or(embedded).cloned(),
     }
 }
 
@@ -332,23 +334,30 @@ impl RuntimeService {
 mod tests {
     use super::*;
 
-    /// A seed without `network` is staging's; `production` survives a round trip.
+    /// A seed without `network` is staging's; every network survives a round trip, and the
+    /// committed seed is development's.
     #[test]
     fn the_network_of_a_seed_defaults_to_staging_and_round_trips() {
         let committed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
+        assert_eq!(committed.network, Network::Development);
         let mut value: serde_json::Value = serde_json::to_value(&committed).unwrap();
+        assert_eq!(value["network"], "development");
+        for network in [Network::Development, Network::Production] {
+            value["network"] = network.as_str().into();
+            let seed: BootstrapSeed = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(seed.network, network);
+            assert_eq!(
+                serde_json::to_value(&seed).unwrap()["network"],
+                network.as_str()
+            );
+        }
+        value.as_object_mut().unwrap().remove("network");
+        let old: BootstrapSeed = serde_json::from_value(value).unwrap();
+        assert_eq!(old.network, Network::Staging);
         assert!(
-            value.get("network").is_none(),
+            serde_json::to_value(&old).unwrap().get("network").is_none(),
             "staging is the absent field"
         );
-        value["network"] = "production".into();
-        let production: BootstrapSeed = serde_json::from_value(value).unwrap();
-        assert_eq!(production.network, Network::Production);
-        assert_eq!(
-            serde_json::to_value(&production).unwrap()["network"],
-            "production"
-        );
-        assert_eq!(committed.network.as_str(), "staging");
     }
 
     #[test]
@@ -356,19 +365,21 @@ mod tests {
         let built_for = built_for();
         let mut seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
         assert_eq!(check_seed(&seed, "seed"), Ok(()));
-        seed.network = match built_for {
-            Network::Staging => Network::Production,
-            Network::Production => Network::Staging,
-        };
-        let err = check_seed(&seed, "seed").unwrap_err();
-        assert!(
-            err.contains(seed.network.as_str()) && err.contains(built_for.as_str()),
-            "{err}"
-        );
+        for other in [Network::Development, Network::Staging, Network::Production] {
+            if other == built_for {
+                continue;
+            }
+            seed.network = other;
+            let err = check_seed(&seed, "seed").unwrap_err();
+            assert!(
+                err.contains(other.as_str()) && err.contains(built_for.as_str()),
+                "{err}"
+            );
+        }
     }
 
     /// A seed labelled production that names another store does not move a production build off
-    /// its compiled-in store; a staging build takes the seed's, for test stores.
+    /// its compiled-in store; a development or staging build takes the seed's, for test stores.
     #[test]
     fn a_production_build_uses_the_compiled_in_store_whatever_the_seed_names() {
         let store = |url: &str| IdentityStoreSeed {
@@ -387,10 +398,18 @@ mod tests {
         );
         assert_eq!(
             store_for(Network::Staging, Some(&other), Some(&embedded)),
-            Some(other)
+            Some(other.clone())
         );
         assert_eq!(
             store_for(Network::Staging, None, Some(&embedded)),
+            Some(embedded.clone())
+        );
+        assert_eq!(
+            store_for(Network::Development, Some(&other), Some(&embedded)),
+            Some(other)
+        );
+        assert_eq!(
+            store_for(Network::Development, None, Some(&embedded)),
             Some(embedded)
         );
     }

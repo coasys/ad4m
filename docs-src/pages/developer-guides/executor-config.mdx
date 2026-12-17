@@ -40,7 +40,7 @@ ignored, and the error names the key by its path, e.g.
 
 | Key | Type | Default | Flag / variable |
 |---|---|---|---|
-| `app_data_path` | string | `~/.ad4m` | `--app-data-path` / `AD4M_APP_DATA_PATH` |
+| `app_data_path` | string | `~/.ad4m` (production; see the networks below) | `--app-data-path` / `AD4M_APP_DATA_PATH` |
 | `port` | number | `12000` | `--port` / `AD4M_PORT` |
 | `public_origins` | list of origins | none: only this executor's loopback origins as a key statement's audience — and none on a network listener, so key login is refused there | `--public-origin` (repeat it, or separate with `,`) / `AD4M_PUBLIC_ORIGINS` |
 | `hc_admin_port` | number | first free from 2000 | `--hc-admin-port` / `AD4M_HC_ADMIN_PORT` |
@@ -248,12 +248,35 @@ identity store and the keys its signed heads must carry. Leave both out to
 use the store of the executor's network: the `identityStore` of the seed
 `ad4m-executor init` writes into the data folder. A build belongs to
 one network, fixed when it is built: a production release carries the seed with
-`"network": "production"` and `https://store.coasys.id`; every other build,
-source builds included, carries the staging seed and `https://store.ad4m.dev`.
-A production build refuses `identity.storeUrl`, `identity.storeKeys` and a
-`--network-bootstrap-seed` of another network, and exits naming the setting; a
-staging build accepts them (tests, a local store). A
-seed without `identityStore`, such as one an older `init` wrote, uses the
+`"network": "production"` and `https://store.coasys.id`; a staging release carries
+`"network": "staging"` and `https://store.ad4m.dev`; every other build, source
+builds included, is a development build: `"network": "development"` and the staging store.
+A production build refuses `identity.storeUrl`, `identity.storeKeys`, and every build a
+`--network-bootstrap-seed` or data folder of another network, and exits naming the setting; a
+staging or development build accepts the store settings (tests, a local store). The three
+networks do not share a default data folder, so one computer can keep all three:
+
+| Build | Data folder |
+|---|---|
+| production | `~/.ad4m` |
+| staging | `~/.ad4m-staging` |
+| development | `~/.ad4m-dev` |
+
+**Upgrade from an earlier build.** Earlier builds of every network used `~/.ad4m`. A staging
+executor now starts in an empty `~/.ad4m-staging`, and a production executor refuses an existing
+`~/.ad4m` whose seed has no `network` (that reads as staging) and exits naming the network. Nothing
+is deleted. To keep a staging identity, stop the executor and move its folder:
+`mv ~/.ad4m ~/.ad4m-staging`, or start it with `--app-data-path ~/.ad4m` (`init --data-path`).
+The CLI's login tokens move the same way (`ad4m-connect-staging`, `ad4m-connect-dev`, or the
+folder in `AD4M_TOKEN_DIR`), so a staging CLI asks for its logins again.
+
+**Docker.** The image is built from your checkout, which no release has sealed, so it is a
+development build. Its `/data` volume holds that network's data. A volume that an earlier image
+filled has a seed that reads as staging: the new image refuses it and names the network. Start with
+a new volume, or run `node scripts/network-seed.cjs staging` in the checkout before `docker build`
+for a staging image that keeps the old volume.
+
+A seed without `identityStore`, such as one an older `init` wrote, uses the
 store of the seed this build carries, so an upgraded executor keeps its store
 without re-running `init`. With no store at all, `did:scid` identities are
 off: `identity.status` answers `store: null`, and `identity.publish` /

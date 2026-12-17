@@ -11,8 +11,9 @@ const { storeConfig } = require('./we-store-config.cjs')
 const committed = JSON.parse(fs.readFileSync(SEED_FILES[0], 'utf8'))
 const production = { PRODUCTION_IDENTITY_STORE_URL: 'https://store.coasys.id', PRODUCTION_IDENTITY_STORE_KEYS: ' zProdKey , zNext ' }
 
-test('the committed seeds are staging, with the staging store, and are the same file twice', () => {
-  assert.strictEqual(networkOf(committed), 'staging')
+test('the committed seeds are development, with the staging store, and are the same file twice', () => {
+  assert.strictEqual(committed.network, 'development', 'the committed seed names the network, so a build nobody sealed is a development one')
+  assert.strictEqual(networkOf(committed), 'development')
   assert.strictEqual(committed.identityStore.url, STAGING_STORE_URL)
   assert.strictEqual(fs.readFileSync(SEED_FILES[0], 'utf8'), fs.readFileSync(SEED_FILES[1], 'utf8'))
   assert.strictEqual(seedText(committed), fs.readFileSync(SEED_FILES[0], 'utf8'), 'the file is written the way seedText writes it')
@@ -28,8 +29,20 @@ test('a sealed production seed is sealed again only to the same store, never to 
   assert.throws(() => sealSeed(sealed, 'production', otherUrl), /sealed to a production store already/)
 })
 
-test('a staging seal changes nothing and ignores the production variables', () => {
-  assert.deepStrictEqual(sealSeed(committed, 'staging', production), committed)
+test('a staging seal names staging and nothing else, and ignores the production variables', () => {
+  const sealed = sealSeed(committed, 'staging', production)
+  assert.strictEqual(sealed.network, 'staging')
+  const { network: _a, ...rest } = sealed
+  const { network: _b, ...original } = committed
+  assert.deepStrictEqual(rest, original)
+  assert.deepStrictEqual(sealSeed(sealed, 'staging', {}), sealed, 'sealing twice changes nothing')
+  assert.strictEqual(networkOf(sealSeed(sealed, 'development', {})), 'development', 'a staging seed can be sealed back to development')
+})
+
+test('a seed from before the field is staging, and a development seal names development', () => {
+  const { network: _was, ...old } = committed
+  assert.strictEqual(networkOf(old), 'staging')
+  assert.strictEqual(sealSeed(old, 'development', {}).network, 'development')
 })
 
 test('a production seal swaps the store and names the network, and nothing else', () => {
@@ -37,7 +50,7 @@ test('a production seal swaps the store and names the network, and nothing else'
   assert.deepStrictEqual(sealed.identityStore, { url: 'https://store.coasys.id', keys: ['zProdKey', 'zNext'] })
   assert.strictEqual(sealed.network, 'production')
   const { identityStore: _a, network: _b, ...rest } = sealed
-  const { identityStore: _c, ...original } = committed
+  const { identityStore: _c, network: _d, ...original } = committed
   assert.deepStrictEqual(rest, original)
 })
 
@@ -67,10 +80,12 @@ test('a production seal refuses the staging store in any spelling of its origin'
   sealSeed(committed, 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://store.ad4m.dev.example' })
 })
 
-test('a production seed is never turned into a staging one', () => {
-  assert.throws(() => sealSeed(sealSeed(committed, 'production', production), 'staging', {}), /production seed/)
-  assert.throws(() => sealSeed(committed, 'testnet', {}), /staging or production/)
-  assert.throws(() => networkOf({ network: 'testnet' }), /staging or production/)
+test('a production seed is never turned into a staging or development one', () => {
+  const sealed = sealSeed(committed, 'production', production)
+  assert.throws(() => sealSeed(sealed, 'staging', {}), /production seed/)
+  assert.throws(() => sealSeed(sealed, 'development', {}), /production seed/)
+  assert.throws(() => sealSeed(committed, 'testnet', {}), /development, staging or production/)
+  assert.throws(() => networkOf({ network: 'testnet' }), /development, staging or production/)
 })
 
 test('an environment store override works on a staging seed and is refused on a production one', () => {
@@ -83,9 +98,17 @@ test('an environment store override works on a staging seed and is refused on a 
 })
 
 test('a built file is checked against the network it must belong to', () => {
-  const staging = Buffer.from(`xx ${seedText(committed)} yy`)
-  checkBuilt(staging, committed, 'staging')
-  assert.throws(() => checkBuilt(staging, committed, 'production'), /seed is staging, not production/)
+  const development = Buffer.from(`xx ${seedText(committed)} yy`)
+  checkBuilt(development, committed, 'development')
+  assert.throws(() => checkBuilt(development, committed, 'staging'), /seed is development, not staging/)
+  assert.throws(() => checkBuilt(development, committed, 'production'), /seed is development, not production/)
+  const stagingSeed = sealSeed(committed, 'staging', {})
+  const staging = Buffer.from(`xx ${seedText(stagingSeed)} yy`)
+  checkBuilt(staging, stagingSeed, 'staging')
+  assert.throws(() => checkBuilt(staging, stagingSeed, 'development'), /seed is staging, not development/)
+  assert.throws(() => checkBuilt(staging, stagingSeed, 'production'), /seed is staging, not production/)
+  // A build whose seed file says staging but whose binary compiled in the development seed is not staging.
+  assert.throws(() => checkBuilt(development, stagingSeed, 'staging'), /"network": "staging"/)
 
   const sealed = sealSeed(committed, 'production', production)
   const prod = Buffer.from(`xx ${seedText(sealed)} yy`)
@@ -97,6 +120,7 @@ test('a built file is checked against the network it must belong to', () => {
     assert.throws(() => checkBuilt(Buffer.concat([prod, Buffer.from(spelling)]), sealed, 'production'), /staging store/, spelling)
   }
   assert.throws(() => checkBuilt(staging, sealed, 'production'), /store.coasys.id/)
+  assert.throws(() => checkBuilt(development, sealed, 'production'), /"network": "production"/)
   // A seed that carries a store URL sealing would refuse fails the check, even when the build holds it.
   const malformed = { ...sealed, identityStore: { ...sealed.identityStore, url: 'https://example.com:bad' } }
   assert.throws(() => checkBuilt(Buffer.from(`xx ${seedText(malformed)} yy`), malformed, 'production'), /https identity store URL/)
@@ -128,7 +152,7 @@ test('the command seals a copy of the seed files for production and fails withou
   const failed = run({})
   assert.strictEqual(failed.status, 1)
   assert.match(failed.stderr, /PRODUCTION_IDENTITY_STORE_URL/)
-  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(root, 'cli', 'mainnet_seed.json'), 'utf8')).network, undefined, 'nothing written on failure')
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(root, 'cli', 'mainnet_seed.json'), 'utf8')).network, 'development', 'nothing written on failure')
 
   const ok = run(production)
   assert.strictEqual(ok.status, 0, ok.stderr)
@@ -139,4 +163,50 @@ test('the command seals a copy of the seed files for production and fails withou
   }
   // The run twice: a sealed seed is sealed again to the same store.
   assert.strictEqual(run(production).status, 0)
+})
+
+test('the staging command seals both seed files of a copy as staging, and a production seed is refused', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-staging-'))
+  fs.mkdirSync(path.join(root, 'scripts'))
+  fs.mkdirSync(path.join(root, 'rust-executor', 'src'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'cli'))
+  fs.copyFileSync(path.join(__dirname, 'network-seed.cjs'), path.join(root, 'scripts', 'network-seed.cjs'))
+  for (const file of SEED_FILES) fs.copyFileSync(file, path.join(root, path.relative(path.join(__dirname, '..'), file)))
+  const run = (network, env = {}) =>
+    spawnSync(process.execPath, [path.join(root, 'scripts', 'network-seed.cjs'), network], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
+  const networkIn = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8')).network
+
+  const ok = run('staging')
+  assert.strictEqual(ok.status, 0, ok.stderr)
+  for (const file of ['cli/mainnet_seed.json', 'rust-executor/src/mainnet_seed.json']) assert.strictEqual(networkIn(file), 'staging')
+  assert.strictEqual(fs.readFileSync(path.join(root, 'cli', 'mainnet_seed.json'), 'utf8'), fs.readFileSync(path.join(root, 'rust-executor', 'src', 'mainnet_seed.json'), 'utf8'))
+
+  assert.strictEqual(run('production', production).status, 0)
+  const refused = run('staging')
+  assert.strictEqual(refused.status, 1)
+  assert.match(refused.stderr, /production seed/)
+  assert.strictEqual(networkIn('cli/mainnet_seed.json'), 'production')
+})
+
+test('the test runner packages its seed under the network of the release it downloads', () => {
+  // test-runner downloads `releases/latest`: the newest release that is not a prerelease, which is
+  // production's (staging releases are prereleases), and `init`s it with the packaged seed.
+  const fixture = path.join(__dirname, '..', 'tests', 'js', 'bootstrapSeed.json')
+  assert.strictEqual(networkOf(JSON.parse(fs.readFileSync(fixture, 'utf8'))), 'development', 'the source-built fixture stays development')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-runner-'))
+  const copy = path.join(dir, 'bootstrapSeed.json')
+  const run = (network) => spawnSync(process.execPath, [path.join(__dirname, 'network-seed.cjs'), 'name-network', network, fixture, copy], { encoding: 'utf8' })
+
+  const ok = run('production')
+  assert.strictEqual(ok.status, 0, ok.stderr)
+  const packaged = JSON.parse(fs.readFileSync(copy, 'utf8'))
+  assert.strictEqual(packaged.network, 'production')
+  const { network: _a, ...restPackaged } = packaged
+  const { network: _b, ...restFixture } = JSON.parse(fs.readFileSync(fixture, 'utf8'))
+  assert.deepStrictEqual(restPackaged, restFixture, 'only the network differs')
+
+  assert.strictEqual(run('nowhere').status, 1)
+  // The prepublish step of the package is that command, for production.
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'test-runner', 'package.json'), 'utf8'))
+  assert.match(pkg.scripts.prepublishOnly, /network-seed\.cjs name-network production \.\.\/tests\/js\/bootstrapSeed\.json \.\/bootstrapSeed\.json/)
 })

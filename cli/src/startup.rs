@@ -2,9 +2,20 @@ use ad4m_client::connect::TokenStore;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+/// `name` for the network this CLI is built for: unchanged for production, with `-staging` or
+/// `-dev` after it otherwise, so a development, a staging and a production copy on one computer
+/// keep their own folders.
+fn per_network(name: &str) -> String {
+    format!(
+        "{name}{}",
+        rust_executor::runtime_service::built_for().folder_suffix()
+    )
+}
+
+/// The CLI's own folder: `~/.ad4m-cli`, `~/.ad4m-cli-staging` or `~/.ad4m-cli-dev`.
 pub fn data_path() -> Result<PathBuf> {
     let home_dir = dirs::home_dir().expect("Could not get home directory");
-    let data_path = home_dir.join(".ad4m-cli");
+    let data_path = home_dir.join(per_network(".ad4m-cli"));
     if !data_path.exists() {
         std::fs::create_dir_all(&data_path)
             .with_context(|| format!("Could not create directory `{}`", data_path.display()))?;
@@ -15,10 +26,19 @@ pub fn data_path() -> Result<PathBuf> {
 /// The CLI app identity shared by login and fresh-init cleanup.
 pub const CLI_APP_NAME: &str = "AD4M cli";
 
+/// `AD4M_TOKEN_DIR`, else the `ad4m-connect` folder of the config directory, with the network's
+/// suffix (`ad4m-connect-staging`, `ad4m-connect-dev`) so logins of one network never reach
+/// another's executor.
 pub fn token_dir() -> PathBuf {
     match std::env::var_os("AD4M_TOKEN_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => ad4m_client::connect::default_token_dir(),
+        _ => {
+            let default = ad4m_client::connect::default_token_dir();
+            match default.file_name() {
+                Some(name) => default.with_file_name(per_network(&name.to_string_lossy())),
+                None => default,
+            }
+        }
     }
 }
 
@@ -42,10 +62,10 @@ pub fn reset_executor_port(data_path: Option<&str>) -> Result<Option<u16>> {
     }
 }
 
+/// The executor's default data folder for this build's network (`~/.ad4m`, `~/.ad4m-staging`,
+/// `~/.ad4m-dev`): the one the executor of the same build uses.
 pub fn executor_data_path() -> PathBuf {
-    let home_dir = dirs::home_dir().expect("Could not get home directory");
-
-    home_dir.join(".ad4m")
+    rust_executor::utils::ad4m_data_directory()
 }
 
 /// The `ad4m` side of `ad4m-executor init --reset`: the cached capability token

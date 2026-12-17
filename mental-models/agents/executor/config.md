@@ -36,7 +36,7 @@ Settings that decide who the operator is and who can connect:
 
 The multi-user flag lives in a `settings` row of SQLite. `run()` sets it when `enable_multi_user` is true; `user.setMultiUserEnabled` changes it at runtime. A restart with `enable_multi_user` off leaves the row as it is ([lib.rs](../../../rust-executor/src/lib.rs)).
 
-Other defaults from `Ad4mConfig::prepare`: `app_data_path = ~/.ad4m`, `run_holochain = true`, `run_dapp_server = true`, Holochain bootstrap and proxy at `bootstrap.ad4m.dev`.
+Other defaults from `Ad4mConfig::prepare`: `app_data_path = ~/.ad4m` (`~/.ad4m-staging` for a staging build, `~/.ad4m-dev` for a development build), `run_holochain = true`, `run_dapp_server = true`, Holochain bootstrap and proxy at `bootstrap.ad4m.dev`.
 
 `ad4m-executor config print` prints the merged result with secrets redacted. At runtime the operator reads the config file with `runtime.config` and writes it with `runtime.setConfig`; a key that a flag or an environment variable pins is refused, and without `--config` nothing is written.
 

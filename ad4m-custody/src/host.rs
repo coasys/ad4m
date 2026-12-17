@@ -20,12 +20,14 @@ pub fn secret_namespace(network: Network) -> &'static str {
     match network {
         Network::Production => "production:",
         Network::Staging => "",
+        Network::Development => "development:",
     }
 }
 
 /// `<data dir>/coasys/custody` (staging, the folder every build made before the networks split
-/// already uses) or `<data dir>/coasys-production/custody` (production), shared by every account
-/// and every desktop app of that network on this computer: `$XDG_DATA_HOME` (or
+/// already uses), `<data dir>/coasys-production/custody` (production) or
+/// `<data dir>/coasys-dev/custody` (development), shared by every account and every desktop app
+/// of that network on this computer: `$XDG_DATA_HOME` (or
 /// `~/.local/share`) on Linux, `~/Library/Application Support` on macOS.
 pub fn custody_dir(home: &Path, network: Network) -> PathBuf {
     dirs::data_dir()
@@ -33,6 +35,7 @@ pub fn custody_dir(home: &Path, network: Network) -> PathBuf {
         .join(match network {
             Network::Production => "coasys-production",
             Network::Staging => "coasys",
+            Network::Development => "coasys-dev",
         })
         .join("custody")
 }
@@ -46,6 +49,10 @@ mod tests {
         let home = Path::new("/home/someone");
         let production = custody_dir(home, Network::Production);
         let staging = custody_dir(home, Network::Staging);
+        let development = custody_dir(home, Network::Development);
+        assert!(development.ends_with("coasys-dev/custody"));
+        assert_ne!(development, staging);
+        assert_ne!(development, production);
         // Staging keeps the folder of the builds made before the split: their keys stay found.
         assert!(staging.ends_with("coasys/custody"));
         assert!(production.ends_with("coasys-production/custody"));
@@ -56,5 +63,6 @@ mod tests {
     fn production_names_in_the_secret_store_are_prefixed() {
         assert_eq!(secret_namespace(Network::Staging), "");
         assert_eq!(secret_namespace(Network::Production), "production:");
+        assert_eq!(secret_namespace(Network::Development), "development:");
     }
 }
