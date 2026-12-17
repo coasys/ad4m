@@ -10,6 +10,7 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 - [Store data](store-data/README.md): what the identity store holds for the devices besides key logs.
 - [Joining](joining.md): how a device claims an offer, by link or device string, and binds.
 - [Bots](bots.md): device keys with the bot mark.
+- [Log admission](log-admission.md): how the store admits a new log, by a vouching note or by the brake.
 - [Client flows](client-flows/README.md): the steps that an app runs, through its executor or through the identity store.
 - [Master key](master-key/README.md): who keeps it, and how it is rotated, restored or removed.
 

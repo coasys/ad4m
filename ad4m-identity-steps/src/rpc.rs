@@ -7,9 +7,69 @@
 
 use ad4m_identity_client::RpcError;
 
+/// A refusal the flows act on, read from an executor answer.
+///
+/// `RpcError` carries the executor's `error.data` beside the code and the message, and
+/// [`refusal`] reads only that and the code, never the message's words:
+/// `{error: "rate-limited", scope, retryAfter}` on `429`, `{error: "forbidden", reason: "pow"}` on
+/// `403`, `{error: "already-vouched"}` and `{error: "no-identity"}` on `409`. An answer without
+/// that data is no refusal a flow acts on; it is quoted as the executor says it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// `429`: the wait in seconds.
+    Wait(u64),
+    /// `403 forbidden: "pow"`: the store refused the proof of work sent with a new identity (its
+    /// cost went up after the proof was solved, or the proof is wrong). A new proof can pass.
+    Proof,
+    /// `409`: the store keeps a vouch note for the identity already.
+    AlreadyVouched,
+    /// `409`: the agent speaks for no identity.
+    NoIdentity,
+}
+
+/// The refusal `e` is, when it is one of [`Refusal`].
+pub fn refusal(e: &RpcError) -> Option<Refusal> {
+    let data = e.data.as_ref()?;
+    match (e.code, data["error"].as_str()?) {
+        (429, "rate-limited") => data["retryAfter"].as_u64().map(Refusal::Wait),
+        (403, "forbidden") if data["reason"].as_str() == Some("pow") => Some(Refusal::Proof),
+        (409, "already-vouched") => Some(Refusal::AlreadyVouched),
+        (409, "no-identity") => Some(Refusal::NoIdentity),
+        _ => None,
+    }
+}
+
+/// `seconds` as a person reads a wait: in minutes up to an hour, else in hours, rounded up.
+fn a_wait(seconds: u64) -> String {
+    let count = |n: u64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{n} {unit}s")
+        }
+    };
+    if seconds <= 3600 {
+        count(seconds.div_ceil(60).max(1), "minute")
+    } else {
+        count(seconds.div_ceil(3600), "hour")
+    }
+}
+
 /// The sentence a screen shows for `e`; the raw code and message go to the log.
 pub fn rpc_sentence(e: &RpcError) -> String {
     log::warn!("custody: the identity service answered {e}");
+    match refusal(e) {
+        Some(Refusal::Wait(seconds)) => {
+            return format!(
+                "The identity store has had too many requests. Try again in {}.",
+                a_wait(seconds)
+            )
+        }
+        Some(Refusal::Proof) => {
+            return "The identity store did not accept the proof of work. Try again.".to_string()
+        }
+        _ => {}
+    }
     let name = e.message.split([':', ' ']).next().unwrap_or_default();
     match (e.code, name) {
         (409, "cancelled") => "That link was cancelled. Nothing changed.",
@@ -88,6 +148,7 @@ mod tests {
         RpcError {
             code,
             message: message.into(),
+            data: None,
         }
     }
 
@@ -168,5 +229,105 @@ mod tests {
         assert!(rpc_sentence(&rpc(429, "rate-limited: x")).contains("Wait"));
         assert!(rpc_sentence(&rpc(409, "conflict: x")).contains("Try again"));
         assert!(rpc_sentence(&rpc(403, "forbidden: x")).contains("isn't allowed"));
+    }
+
+    fn with_data(code: u16, data: serde_json::Value) -> RpcError {
+        RpcError {
+            code,
+            message: "the words do not matter".into(),
+            data: Some(data),
+        }
+    }
+
+    /// The four answers of the executor the flows act on are read in `refusal`, and nowhere else.
+    #[test]
+    fn a_refusal_is_read_from_the_executors_data_in_one_place() {
+        use serde_json::json;
+        assert_eq!(
+            refusal(&with_data(
+                429,
+                json!({ "error": "rate-limited", "scope": "address", "retryAfter": 3600 })
+            )),
+            Some(Refusal::Wait(3600))
+        );
+        // A rate limit that names no wait is none a flow can act on.
+        assert_eq!(
+            refusal(&with_data(429, json!({ "error": "rate-limited" }))),
+            None
+        );
+        assert_eq!(
+            refusal(&with_data(
+                403,
+                json!({ "error": "forbidden", "reason": "pow" })
+            )),
+            Some(Refusal::Proof)
+        );
+        assert_eq!(
+            refusal(&with_data(
+                403,
+                json!({ "error": "forbidden", "reason": "vouch" })
+            )),
+            None
+        );
+        assert_eq!(
+            refusal(&with_data(409, json!({ "error": "already-vouched" }))),
+            Some(Refusal::AlreadyVouched)
+        );
+        assert_eq!(
+            refusal(&with_data(409, json!({ "error": "no-identity" }))),
+            Some(Refusal::NoIdentity)
+        );
+        // The same data under another code is another refusal.
+        assert_eq!(
+            refusal(&with_data(500, json!({ "error": "already-vouched" }))),
+            None
+        );
+    }
+
+    /// The English message alone is no refusal: an answer without `error.data` is quoted, never
+    /// parsed.
+    #[test]
+    fn the_english_message_alone_is_no_refusal() {
+        for (code, message) in [
+            (429, "rate-limited: Address, retry after 3600 s"),
+            (403, "forbidden: \"pow\""),
+            (409, "already-vouched: the store keeps a note for x already"),
+            (409, "no-identity: the agent speaks for no identity"),
+        ] {
+            assert_eq!(refusal(&rpc(code, message)), None, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_says_how_long_to_wait() {
+        use serde_json::json;
+        for (seconds, wait) in [
+            (20, "1 minute"),
+            (90, "2 minutes"),
+            (3600, "60 minutes"),
+            (3601, "2 hours"),
+            (86_400, "24 hours"),
+        ] {
+            let limited = with_data(
+                429,
+                json!({ "error": "rate-limited", "scope": "address", "retryAfter": seconds }),
+            );
+            assert_eq!(
+                rpc_sentence(&limited),
+                format!("The identity store has had too many requests. Try again in {wait}.")
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_proof_is_said() {
+        use serde_json::json;
+        assert_eq!(
+            rpc_sentence(&with_data(
+                403,
+                json!({ "error": "forbidden", "reason": "pow" })
+            )),
+            "The identity store did not accept the proof of work. Try again."
+        );
     }
 }

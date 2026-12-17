@@ -23,19 +23,41 @@ use agent::{Device, Person, TEST_STORE_SECRET, UNOPENABLE_SEALED};
 
 const NOW: u64 = 1_800_000_000;
 
+/// The proof of work these stores ask for, cheap enough to solve in a test.
+const POW_BITS: u8 = 8;
+
 fn open_store(dir: &tempfile::TempDir) -> Arc<Store> {
     Store::new(
         Db::open(dir.path().join("store.sqlite")).unwrap(),
         StoreKey::from_secret(TEST_STORE_SECRET),
         Arc::new(|| NOW),
-        Settings::default(),
+        Settings {
+            pow_bits: POW_BITS,
+            ..Settings::default()
+        },
     )
 }
 
+/// Appends `event`; a #0 for a log the store does not hold carries a proof of work over a fresh
+/// challenge, as a client's does.
 fn append(store: &Store, scid: &str, event: &Event) -> Result<(), ApiError> {
-    let body = serde_json::to_vec(&json!({ "events": [event] })).unwrap();
+    let mut body = json!({ "events": [event] });
+    if event.seq == 0 && store.head(scid).unwrap().is_none() {
+        let challenge = store.pow_challenge();
+        body["pow"] = serde_json::to_value(ad4m_identity_core::pow::solve(
+            scid,
+            &challenge.nonce,
+            POW_BITS,
+        ))
+        .unwrap();
+    }
+    let body = serde_json::to_vec(&body).unwrap();
     let request: AppendRequest = serde_json::from_slice(&body).unwrap();
-    store.append(scid, &request, &body).map(drop)
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(store.append(scid, &request, &body, "10.0.0.1"))
+        .map(drop)
 }
 
 fn bytes(value: &Value) -> Vec<u8> {

@@ -1501,6 +1501,7 @@ mod tests {
             let reason = after_publish(ClientError::Rpc(RpcError {
                 code,
                 message: message.into(),
+                data: None,
             }));
             for claim in ["Nothing", "nothing"] {
                 assert!(!reason.contains(claim), "{code} {message}: {reason}");
@@ -1513,6 +1514,7 @@ mod tests {
         let behind = after_publish(ClientError::Rpc(RpcError {
             code: 409,
             message: "store-behind: x".into(),
+            data: None,
         }));
         assert!(behind.contains("old copy of your key log"), "{behind}");
         assert!(behind.contains("Try again"), "{behind}");

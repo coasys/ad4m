@@ -90,6 +90,8 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
                 key_taken: false,
             })
         }
+        // The store's cost went up after the proof was solved: a new proof can pass.
+        ClientError::Rpc(e) if crate::rpc::refusal(e) == Some(crate::rpc::Refusal::Proof) => None,
         ClientError::Rpc(e) if e.code == 400 || e.code == 403 => Some(Refused {
             message: format!(
                 "The identity store refused {did}. {}",
@@ -264,6 +266,7 @@ mod tests {
         let e = ClientError::Rpc(RpcError {
             code: 400,
             message: "invalid: malformed".into(),
+            data: None,
         });
         let refused = refused_for_good(&e, "did:scid:coasys:1:x").expect("a 400 is for good");
         assert!(
@@ -272,5 +275,23 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// The store's cost went up after the proof was solved: a new proof can pass, so the incept
+    /// is not remembered as refused. Another `403` is for good.
+    #[test]
+    fn a_refused_proof_is_not_for_good() {
+        let rpc = |data: serde_json::Value| {
+            ClientError::Rpc(RpcError {
+                code: 403,
+                message: "forbidden".into(),
+                data: Some(data),
+            })
+        };
+        let did = "did:scid:coasys:1:x";
+        let proof = rpc(serde_json::json!({ "error": "forbidden", "reason": "pow" }));
+        assert!(refused_for_good(&proof, did).is_none());
+        let cosig = rpc(serde_json::json!({ "error": "forbidden", "reason": "cosig" }));
+        assert!(refused_for_good(&cosig, did).is_some());
     }
 }

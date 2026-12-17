@@ -72,6 +72,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
           - [Request box](agents/identity/person-identity/store-data/request-box.md)
         - [Joining](agents/identity/person-identity/joining.md)
         - [Bots](agents/identity/person-identity/bots.md)
+        - [Log admission](agents/identity/person-identity/log-admission.md)
         - [Client flows](agents/identity/person-identity/client-flows/README.md)
           - [Custody channel](agents/identity/person-identity/client-flows/custody-channel.md)
           - [ViaStore](agents/identity/person-identity/client-flows/via-store.md)

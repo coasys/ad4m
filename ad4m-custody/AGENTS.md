@@ -220,6 +220,20 @@ The executor's agent language has to serve identity: the default mainnet agent l
 publish with "the agent language does not serve identity-append". ad4m's identity suite, and
 `tests/live.rs`, run the executor with the centralized agent language for that reason.
 
+## Proof of work and the email check
+
+A `create` solves the proof of work of a new log at the store's cost (`identity.powParams`) after the
+person names the passphrase: the window shows `preparing { bits }` until the person sends
+`wait-created`, and an identity-ready screen carries `vouched`. A cost above what the client solves
+(`MAX_POW_BITS`) ends the create before anything is kept. A store that refuses the proof (`403`,
+`error.data.reason` `pow`) leaves the incept pending, to be finished with a new proof.
+
+The `check-email` step vouches for an identity with an email address: the custody service (not the
+window, whose CSP reaches only its host's IPC) asks the platform for a code (`src/platform.rs`,
+base URL `WE_PLATFORM_URL`), takes the token it gives for the right code, and hands it to the executor
+(`identity.attachNote`). The token never goes to the identity store from here. Refusals are read from
+`error.data` (`ad4m-identity-steps`' `refusal`), never from the message text.
+
 ## Pending identities
 
 `create` keeps the identity's incept in `<custody dir>/pending-incepts.json` until its publish is

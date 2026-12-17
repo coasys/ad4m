@@ -18,7 +18,7 @@ depend on `ad4m-custody` (which keeps master keys on a computer) or on the execu
   and how an app shows each.
 - **Without a computer.** It makes an identity from new words, restores one from its 12 words and
   rotates the master key with them (`src/steps.rs`, over the steps `ad4m-identity-steps` shares
-  with the desktop). It sends no proof of work: the store requires none.
+  with the desktop). A new identity's incept goes out with the proof of work at the store's cost, solved by the shared make (`ad4m-identity-client`'s `pow`).
 
 | Path | What it holds |
 |---|---|

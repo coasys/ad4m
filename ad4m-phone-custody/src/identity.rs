@@ -1040,6 +1040,7 @@ mod tests {
             let e = RpcError {
                 code,
                 message: message.into(),
+                data: None,
             };
             let shown = match phone_error(ClientError::Rpc(e.clone())) {
                 PhoneKeyError::Refused { reason }

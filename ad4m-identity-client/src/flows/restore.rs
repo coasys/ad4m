@@ -655,7 +655,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     async fn bind_listed(&self, added: u64) -> Result<(), ClientError> {
         let mut events = self.executor.events(&self.did).await?;
         events.retain(|event| event.seq == added);
-        self.executor.publish(&events).await?;
+        self.executor.publish(&events, None).await?;
         if self.executor.status().await?.did.as_deref() != Some(self.did.as_str()) {
             return Err(ClientError::Protocol(format!(
                 "the log of {} lists this device's key, but its executor does not speak for it yet",

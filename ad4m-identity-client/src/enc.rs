@@ -210,6 +210,7 @@ pub struct WithEncKey<R: ExecutorRpc> {
 
 fn answered<T: serde::de::DeserializeOwned>(method: &str, value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|e| RpcError {
+        data: None,
         code: 502,
         message: format!("{method} answered {e}"),
     })
@@ -217,6 +218,7 @@ fn answered<T: serde::de::DeserializeOwned>(method: &str, value: Value) -> Resul
 
 fn unavailable(message: String) -> RpcError {
     RpcError {
+        data: None,
         code: 503,
         message: format!("unavailable: {message}"),
     }
@@ -256,6 +258,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 .await?,
         )?;
         let chain = ad4m_identity_core::fold_json(&log.events).map_err(|e| RpcError {
+            data: None,
             code: 502,
             message: format!(
                 "{METHOD} served a log that does not fold: {}",
@@ -265,6 +268,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
         // A valid log of another identity would check that identity's messages.
         if chain.state().did != did {
             return Err(RpcError {
+                data: None,
                 code: 502,
                 message: format!("{METHOD} served the log of {} for {did}", chain.state().did),
             });
@@ -297,6 +301,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 "the enc key is locked, so the inbox does not open: {m}"
             )),
             EncOpenError::Sealed(e) => RpcError {
+                data: None,
                 code: 400,
                 message: format!("open: {e}"),
             },
@@ -345,10 +350,12 @@ impl<R: ExecutorRpc> WithEncKey<R> {
     /// lists that one and the executor's wallet opens the entry.
     async fn unwrap_key(&self, wrapped: &str) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
         let did = self.status().await?.did.ok_or(RpcError {
+            data: None,
             code: 404,
             message: "the executor's device key is in no log".into(),
         })?;
         let scid = ad4m_identity_core::scid_of(&did).ok_or(RpcError {
+            data: None,
             code: 502,
             message: format!("identity.status answered {did}, not a did:scid:coasys:1"),
         })?;
@@ -410,6 +417,7 @@ impl<R: ExecutorRpc> ExecutorRpc for WithEncKey<R> {
             "identity.takeMaster" | "identity.unwrapRecordKey" => Err(RpcError {
                 code: 404,
                 message: format!("not-found: {method} has no JSON answer"),
+                data: None,
             }),
             "identity.status" => self.with_enc_answered(method, params, "deviceEnc").await,
             "identity.custodyStatus" => self.with_enc_answered(method, params, "enc").await,
