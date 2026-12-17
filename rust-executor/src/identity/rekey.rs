@@ -165,6 +165,8 @@ pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<Stri
 
     let db = db_backend();
     for did in retired {
+        // A turn still running for `did` could not settle its row once the session is `new`'s.
+        crate::ai_sessions::service::cancel_turns_of(did);
         if let Err(e) = db.move_notification_owner(did, new) {
             failed.push(format!("the notifications of {did}: {e}"));
         }
