@@ -136,6 +136,8 @@ macro_rules! ad4m_db_methods {
             fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()>;
             fn reserve_payment_request(&self, agent_did: &str, amount_hot: &str) -> Ad4mDbResult<(String, bool)>;
             fn attach_payment_proposal(&self, intent: &str, action_hash: &str) -> Ad4mDbResult<()>;
+            fn bind_payment_intent_cell(&self, intent: &str, cell: &str) -> Ad4mDbResult<()>;
+            fn payment_intent_cell(&self, intent: &str) -> Ad4mDbResult<Option<String>>;
             fn create_payment_request(
                 &self,
                 agent_did: &str,

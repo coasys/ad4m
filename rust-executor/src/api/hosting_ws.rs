@@ -158,7 +158,7 @@ where
     request_payment_prepared_with(
         params,
         ctx,
-        || async { Ok(()) },
+        || async { Ok("test-cell".to_string()) },
         |amount, wallet, note| async move {
             create_proposal(amount, wallet, note)
                 .await
@@ -178,7 +178,7 @@ async fn request_payment_prepared_with<P, Prep, F, Fut, T>(
 ) -> Result<Value, WsRpcError>
 where
     P: FnOnce() -> Prep,
-    Prep: std::future::Future<Output = Result<(), WsRpcError>>,
+    Prep: std::future::Future<Output = Result<String, WsRpcError>>,
     F: FnOnce(String, String, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<String, ProposalFailure>> + Send + 'static,
     T: FnOnce(&str, &str) -> crate::db::Ad4mDbResult<()> + Send + 'static,
@@ -215,13 +215,14 @@ where
     // The note goes to the counterparty and the network: it names the DID (public on the
     // network anyway), never the user's email.
     // Definite pre-dispatch failures (offline, not joined, or syncing) create no intent.
-    prepare().await?;
+    let cell = prepare().await?;
     let amount = crate::unyt_service::normalize_payment_amount(amount).expect("validated amount");
     let did = did.to_string();
     // The durable intent predates dispatch. A retry reuses an outstanding request,
     // including one whose proposal exists but whose hash has not yet been attached.
-    let (intent, fresh, mut claim) = crate::unyt_service::payment_requests::reserve(&did, &amount)
-        .map_err(|e| WsRpcError::internal(format!("Failed to reserve payment request: {e}")))?;
+    let (intent, fresh, mut claim) =
+        crate::unyt_service::payment_requests::reserve(&did, &amount, &cell)
+            .map_err(|e| WsRpcError::internal(format!("Failed to reserve payment request: {e}")))?;
     if !fresh {
         if crate::unyt_service::payment_requests::is_intent(&intent) {
             return Err(WsRpcError::internal("Your payment request is still being reconciled. Try again later; no additional proposal was created."));
@@ -604,7 +605,7 @@ mod tests {
         let err = request_payment_prepared_with(
             json!({"amountHOT":"5.0"}),
             ctx.clone(),
-            || async { Ok(()) },
+            || async { Ok("test-cell".to_string()) },
             |_, _, _| async {
                 Err(ProposalFailure {
                     error: WsRpcError::internal("conductor rejected proposal"),

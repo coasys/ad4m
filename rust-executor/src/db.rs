@@ -575,6 +575,13 @@ impl Ad4mDb {
                 completed_at TEXT
             )",
         )?;
+        // The cell a hosting intent was dispatched on; no row means unbound
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS payment_intent_cells (
+                intent TEXT PRIMARY KEY,
+                cell TEXT NOT NULL
+            )",
+        )?;
         // Pending outgoing sends (proposals we created to send funds)
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pending_sends (
@@ -2905,6 +2912,7 @@ impl Ad4mDb {
                 .map_err(|e| anyhow::anyhow!("Invalid payment_requests in import: {}", e))?,
         };
         self.conn.execute("DELETE FROM payment_requests", [])?;
+        self.conn.execute("DELETE FROM payment_intent_cells", [])?;
         log::debug!("Importing {} payment_requests", rows.len());
         for req in rows {
             let field = |name: &str| {
@@ -4139,6 +4147,10 @@ impl Ad4mDb {
     pub fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()> {
         self.conn.execute(
             "UPDATE payment_requests SET status = 'rejected', completed_at = datetime('now') WHERE proposal_action_hash = ?1 AND status = 'pending'",
+            params![action_hash],
+        )?;
+        self.conn.execute(
+            "DELETE FROM payment_intent_cells WHERE intent = ?1",
             params![action_hash],
         )?;
         Ok(())

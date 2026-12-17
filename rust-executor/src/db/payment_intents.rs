@@ -25,6 +25,28 @@ impl Ad4mDb {
         Ok((intent, true))
     }
 
+    /// Records the cell (DNA hash and agent key) an intent is dispatched on. Only a
+    /// complete history walk of that cell can disprove the intent.
+    pub fn bind_payment_intent_cell(&self, intent: &str, cell: &str) -> Ad4mDbResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO payment_intent_cells (intent, cell) VALUES (?1, ?2)",
+            params![intent, cell],
+        )?;
+        Ok(())
+    }
+
+    /// None for an intent without a recorded cell: it is unbound and never disproved.
+    pub fn payment_intent_cell(&self, intent: &str) -> Ad4mDbResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cell FROM payment_intent_cells WHERE intent = ?1",
+                params![intent],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Attach only to the same still-pending intent. A restore that removed or
     /// invalidated it must not resurrect a payer-visible proposal as a new request.
     pub fn attach_payment_proposal(&self, intent: &str, hash: &str) -> Ad4mDbResult<()> {
@@ -35,6 +57,10 @@ impl Ad4mDb {
         if changed != 1 {
             return Err(anyhow!("Payment intent is no longer pending"));
         }
+        self.conn.execute(
+            "DELETE FROM payment_intent_cells WHERE intent = ?1",
+            params![intent],
+        )?;
         Ok(())
     }
 

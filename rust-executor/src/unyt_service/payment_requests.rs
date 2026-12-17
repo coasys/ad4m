@@ -34,10 +34,14 @@ impl Drop for IntentClaim {
 pub(crate) fn reserve(
     did: &str,
     amount: &str,
+    cell: &str,
 ) -> crate::db::Ad4mDbResult<(String, bool, Option<IntentClaim>)> {
     let mut creators = CREATORS.lock().unwrap();
-    let (key, fresh) = crate::db_backend::db_backend().reserve_payment_request(did, amount)?;
+    let db = crate::db_backend::db_backend();
+    let (key, fresh) = db.reserve_payment_request(did, amount)?;
     let claim = if fresh {
+        // Unbound until this succeeds, which keeps the intent conservative.
+        db.bind_payment_intent_cell(&key, cell)?;
         creators.insert(key.clone(), true);
         Some(IntentClaim {
             key: key.clone(),
@@ -50,12 +54,19 @@ pub(crate) fn reserve(
 }
 
 /// Fail before reserving an identity when the host cannot dispatch a proposal yet.
-pub(crate) async fn prepare() -> Result<(), AnyError> {
+pub(crate) async fn prepare() -> Result<String, AnyError> {
     running_holochain_service().await?;
     ensure_installed().await?;
     let cell = live_alliance_cell().await?;
-    resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?;
-    Ok(())
+    let dna = cell.dna_hash().to_string();
+    resolve_hf_unit_index_for(&dna).await?;
+    Ok(cell_identity(&dna, &get_or_create_agent_key().await?))
+}
+
+/// The cell an intent is dispatched on: its DNA and the agent key that authors
+/// its proposals. A replacement of either makes a different cell.
+fn cell_identity(dna: &str, agent: &str) -> String {
+    format!("{dna}/{agent}")
 }
 
 pub(crate) fn is_intent(hash: &str) -> bool {
@@ -113,6 +124,7 @@ pub(super) async fn reconcile_intents() {
         reconcile_with(
             intents,
             &creator,
+            &cell_identity(&network, &creator),
             |boundary| async move {
                 let pagination = Pagination {
                     high_boundary: boundary,
@@ -131,11 +143,12 @@ pub(super) async fn reconcile_intents() {
 }
 
 // No proposal is ever recreated here, including when a dispatch failed ambiguously.
-// A complete walk can release a stale intent after restart; active or ambiguous
+// A complete walk of the intent's own cell can release a stale intent after restart; active or ambiguous
 // creators in this process must remain recoverable even if a snapshot has no note.
 async fn reconcile_with<F, Fut, C, Check>(
     mut intents: Vec<crate::db::PaymentRequest>,
     creator: &str,
+    cell: &str,
     mut history: F,
     mut check: C,
 ) -> Result<(), AnyError>
@@ -180,7 +193,10 @@ where
                     .proposal_action_hash
                     .as_deref()
                     .ok_or_else(|| anyhow!("Missing hosting intent identity"))?;
-                if !creators.contains_key(key) {
+                // An intent bound to another cell, or to none, is not disproved by
+                // this cell's history: it stays pending.
+                let bound = crate::db_backend::db_backend().payment_intent_cell(key)?;
+                if !creators.contains_key(key) && bound.as_deref() == Some(cell) {
                     crate::db_backend::db_backend().reject_payment_request(key)?;
                 }
             }
@@ -211,11 +227,13 @@ mod tests {
         let db = crate::db_backend::db_backend();
         let did = format!("did:key:stale-{}", uuid::Uuid::new_v4());
         let (stale, _) = db.reserve_payment_request(&did, "7").unwrap();
+        db.bind_payment_intent_cell(&stale, "dna/cell").unwrap();
         let row = db.get_payment_request_by_hash(&stale).unwrap().unwrap();
         // Failed/incomplete walks are not evidence of absence.
         assert!(reconcile_with(
             vec![row.clone()],
             "cell",
+            "dna/cell",
             |_| async { Err(anyhow!("history timeout")) },
             || async { Ok(()) }
         )
@@ -231,6 +249,7 @@ mod tests {
         reconcile_with(
             vec![row],
             "cell",
+            "dna/cell",
             |_| async { Ok(serde_json::json!({"items":[],"end_of_chain":true})) },
             || async { Ok(()) },
         )
@@ -245,11 +264,12 @@ mod tests {
         );
         assert!(db.reserve_payment_request(&did, "7.0").unwrap().1);
 
-        let (active, _, mut claim) = reserve(&did, "8").unwrap();
+        let (active, _, mut claim) = reserve(&did, "8", "dna/cell").unwrap();
         let row = db.get_payment_request_by_hash(&active).unwrap().unwrap();
         reconcile_with(
             vec![row.clone()],
             "cell",
+            "dna/cell",
             |_| async { Ok(serde_json::json!({"items":[],"end_of_chain":true})) },
             || async { Ok(()) },
         )
@@ -267,6 +287,7 @@ mod tests {
         reconcile_with(
             vec![row],
             "cell",
+            "dna/cell",
             |_| async { Ok(serde_json::json!({"items":[],"end_of_chain":true})) },
             || async { Ok(()) },
         )
@@ -280,6 +301,51 @@ mod tests {
             "pending"
         );
         CREATORS.lock().unwrap().remove(&active);
+    }
+
+    async fn walk_empty(cell: &str, row: crate::db::PaymentRequest) {
+        reconcile_with(
+            vec![row],
+            "creator",
+            cell,
+            |_| async { Ok(json!({"items":[],"end_of_chain":true})) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn absence_disproves_only_an_intent_of_the_walked_cell() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        let did = format!("did:key:bound-{}", uuid::Uuid::new_v4());
+        let status = |key: &str| db.get_payment_request_by_hash(key).unwrap().unwrap().status;
+        // Dispatched on cell A, then the conductor runs cell B (another DNA, or the same
+        // DNA with a new agent key) whose complete history is empty and holds no creator.
+        for (amount, replaced) in [("1", "dnaB/agent"), ("2", "dnaA/agentB")] {
+            let (key, _) = db.reserve_payment_request(&did, amount).unwrap();
+            db.bind_payment_intent_cell(&key, "dnaA/agent").unwrap();
+            let row = db.get_payment_request_by_hash(&key).unwrap().unwrap();
+            walk_empty(replaced, row.clone()).await;
+            assert_eq!(status(&key), "pending");
+            // The reservation holds: the same amount is not reserved a second time.
+            assert_eq!(
+                db.reserve_payment_request(&did, amount).unwrap(),
+                (key.clone(), false)
+            );
+            // The walk of its own cell still disproves it.
+            walk_empty("dnaA/agent", row).await;
+            assert_eq!(status(&key), "rejected");
+            assert!(db.payment_intent_cell(&key).unwrap().is_none());
+        }
+        // An intent with no recorded cell is never disproved by absence.
+        let (unbound, _) = db.reserve_payment_request(&did, "3").unwrap();
+        let row = db.get_payment_request_by_hash(&unbound).unwrap().unwrap();
+        walk_empty("dnaA/agent", row).await;
+        assert_eq!(status(&unbound), "pending");
     }
 
     #[tokio::test]
@@ -305,7 +371,7 @@ mod tests {
         );
         let note = intent_note(&key, &did, "3.25");
         let mut pages = 0;
-        reconcile_with(vec![request], "local-cell", |boundary| {
+        reconcile_with(vec![request], "local-cell", "dna/local-cell", |boundary| {
             pages += 1;
             let page = if boundary.is_none() {
                 json!({"items":[{"id":"spoof","tx_type":"Proposal","creator":"other-cell","details":{"Proposal":{"payload":{"SimpleNote":note}}}}],"low_boundary":10,"end_of_chain":false})
