@@ -57,8 +57,6 @@ importers:
         specifier: latest
         version: 2.11.3
 
-  ad4m-browser-custody: {}
-
   ad4m-hooks/helpers:
     dependencies:
       '@coasys/ad4m':
