@@ -1,0 +1,38 @@
+{
+  "name": "@coasys/browser-custody",
+  "description": "A browser as a linked device of a person's did:scid:coasys:1 identity: device key and enc key sealed at rest, join by offer link, key-login signatures. WASM; it never holds a master key",
+  "license": "CAL-1.0",
+  "type": "module",
+  "main": "pkg/index.js",
+  "module": "pkg/index.js",
+  "types": "pkg/index.d.ts",
+  "sideEffects": false,
+  "files": [
+    "pkg/index.js",
+    "pkg/index.d.ts",
+    "pkg/storage.js",
+    "pkg/sealer.js",
+    "pkg/browser_custody.js",
+    "pkg/browser_custody.d.ts",
+    "pkg/browser_custody_bg.wasm",
+    "pkg/browser_custody_bg.wasm.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./pkg/index.d.ts",
+      "import": "./pkg/index.js",
+      "default": "./pkg/index.js"
+    },
+    "./browser_custody_bg.wasm": "./pkg/browser_custody_bg.wasm"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests-js/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coasys/ad4m.git",
+    "directory": "ad4m-browser-custody"
+  },
+  "version": "0.13.1-staging.29"
+}

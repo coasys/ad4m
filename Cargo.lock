@@ -36,6 +36,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ad4m-browser-custody"
+version = "0.1.0"
+dependencies = [
+ "ad4m-hash-chain",
+ "ad4m-identity-client",
+ "ad4m-identity-core",
+ "ad4m-identity-steps",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bs58 0.5.1",
+ "console_error_panic_hook",
+ "ed25519-dalek 2.2.0",
+ "futures-executor",
+ "getrandom 0.2.17",
+ "http-body-util",
+ "identity-store",
+ "js-sys",
+ "rand_core 0.6.4",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tower",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "zeroize",
+]
+
+[[package]]
 name = "ad4m-client"
 version = "0.13.1-staging.29"
 dependencies = [
