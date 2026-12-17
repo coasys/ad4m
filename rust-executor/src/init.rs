@@ -586,9 +586,49 @@ mod tests {
 
     fn other_network() -> &'static str {
         match built_for() {
-            Network::Staging => "production",
+            Network::Development | Network::Staging => "production",
             Network::Production => "staging",
         }
+    }
+
+    /// Every network but this build's.
+    fn other_networks() -> Vec<Network> {
+        [Network::Development, Network::Staging, Network::Production]
+            .into_iter()
+            .filter(|n| *n != built_for())
+            .collect()
+    }
+
+    /// A build refuses the seed and the data folder of each of the other two networks, with the
+    /// network named, and a folder without a seed file or with this build's seed is taken.
+    #[test]
+    fn a_build_refuses_the_seed_and_folder_of_every_other_network() {
+        assert_eq!(other_networks().len(), 2);
+        for other in other_networks() {
+            let err = check_seed_text(&seed_of(other.as_str())).unwrap_err();
+            assert!(err.to_string().contains(other.as_str()), "{err}");
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SEED_FILE), seed_of(other.as_str())).unwrap();
+            let err = check_data_folder_network(dir.path()).unwrap_err();
+            assert!(err.to_string().contains(other.as_str()), "{err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        check_data_folder_network(dir.path()).unwrap();
+        fs::write(dir.path().join(SEED_FILE), seed_of(built_for().as_str())).unwrap();
+        check_data_folder_network(dir.path()).unwrap();
+    }
+
+    /// A folder whose seed has no `network` is staging's: only a staging build takes it.
+    #[test]
+    fn a_data_folder_without_a_network_is_staging() {
+        let mut seed: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
+        seed.as_object_mut().unwrap().remove("network");
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SEED_FILE), seed.to_string()).unwrap();
+        assert_eq!(
+            check_data_folder_network(dir.path()).is_ok(),
+            built_for() == Network::Staging
+        );
     }
 
     /// A data folder with state `init`'s cleanup deletes, a last-seen version old enough to
@@ -628,9 +668,13 @@ mod tests {
     fn init_writes_its_own_seed() {
         let dir = tempfile::tempdir().unwrap();
         init(Some(dir.path().to_string_lossy().into_owned()), None).unwrap();
+        let written = fs::read_to_string(dir.path().join(SEED_FILE)).unwrap();
+        assert_eq!(written, MAINNET_JSON);
+        let seed: BootstrapSeed = serde_json::from_str(&written).unwrap();
         assert_eq!(
-            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
-            MAINNET_JSON
+            seed.network,
+            built_for(),
+            "a new folder records its network"
         );
     }
 

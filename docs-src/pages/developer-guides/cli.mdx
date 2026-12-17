@@ -51,7 +51,8 @@ ad4m-executor run \
   --run-dapp-server true
 # --port: API port (default: 12000)
 # AD4M_ADMIN_CREDENTIAL (or --admin-credential): required, see above
-# --app-data-path: Custom data directory (default: ~/.ad4m)
+# --app-data-path: Custom data directory (default: ~/.ad4m; ~/.ad4m-staging for a staging build,
+#   ~/.ad4m-dev for a development build, such as one built from source)
 # --run-dapp-server: Run the DApp server (default: false)
 
 # Holochain-related configuration
@@ -103,7 +104,9 @@ ad4m --executor-url http://localhost:14000 agent me
 ```bash
 ad4m-executor init
 ```
-This creates the necessary directory structure and configuration in `~/.ad4m`.
+This creates the necessary directory structure and configuration in `~/.ad4m`
+(`~/.ad4m-staging` or `~/.ad4m-dev` for a staging or development build; the `ad4m` CLI of the
+same build keeps its own folders under the same suffix, `~/.ad4m-cli-dev` for one).
 On a folder that already holds state, `init` keeps it. To start over —
 agent, database, perspectives and conductor data deleted — use
 `ad4m-executor init --reset`. The folder's lock is held from the wipe
