@@ -1,50 +1,113 @@
-mod test_inspect;
+//! Zome functions of one agent's direct-message network.
+//!
+//! Senders call `send_p2p` (a remote signal to the recipient's registered agents, for a
+//! recipient that is online) or `send_inbox` (a public entry linked from the recipient's
+//! anchor, which waits for the recipient). Both carry a box the sender's language sealed to
+//! the recipient's DID. The recipient's agent registers itself (`register_recipient_agent`),
+//! moves its inbox onto its private chain (`fetch_inbox`), reads it (`inbox`) and sets its
+//! status (`set_status`); anyone reads that status (`get_status`), which a non-recipient asks
+//! of the recipient's agents. The DNA never sees a message in the clear.
 
-use direct_message_integrity::ad4m::*;
 use direct_message_integrity::{
-    EntryTypes, LinkTypes, Properties, PublicMessage, Recipient, Signal, StatusUpdate,
-    StoredMessage,
+    recipient_agent_payload, recipient_anchor, EntryTypes, InboxMessage, LinkTypes, RecipientAgent,
+    SealedBox, StatusUpdate, StoredMessage, UnitEntryTypes,
 };
 use hdk::prelude::*;
-use test_inspect::get_test_recipient;
+use std::collections::HashSet;
+
+fn err(message: impl Into<String>) -> WasmError {
+    wasm_error!(WasmErrorInner::Guest(message.into()))
+}
 
 #[hdk_extern]
 fn init(_: ()) -> ExternResult<InitCallbackResult> {
     let mut functions = HashSet::new();
-    functions.insert((
-        ZomeName::from("direct-message"),
-        "recv_remote_signal".into(),
-    ));
-    functions.insert((ZomeName::from("direct-message"), "get_status".into()));
-    let granted_functions: GrantedFunctions = GrantedFunctions::Listed(functions);
-
-    //Create open cap grant to allow agents to send signals of links to each other
-    create_cap_grant(CapGrantEntry {
-        tag: "".into(),
-        // empty access converts to unrestricted
-        access: ().into(),
-        functions: granted_functions,
-    })?;
+    functions.insert((zome_info()?.name, "recv_remote_signal".into()));
+    functions.insert((zome_info()?.name, "get_status".into()));
+    // Any agent may signal a message to the recipient and ask for its status.
+    create_cap_grant(CapGrantEntry::new_zome_call_grant(
+        "".into(),
+        ().into(),
+        GrantedFunctions::Listed(functions),
+    ))?;
     Ok(InitCallbackResult::Pass)
 }
 
-fn recipient() -> ExternResult<Recipient> {
-    //debug!("RECIPIENT");
-    if let Some(recipient) = get_test_recipient(())? {
-        //debug!("TEST RECIPIENT");
-        Ok(Recipient(recipient.get()))
-    } else {
-        //debug!("RECIPIENT from properties");
-        let properties = Properties::try_from(dna_info()?.modifiers.properties)
-            .map_err(|err| wasm_error!(WasmErrorInner::Host(err.to_string())))?;
-        let bytes = hex::decode(properties.recipient_hc_agent_pubkey).or_else(|_| {
-            Err(wasm_error!(WasmErrorInner::Host(
-                "Could not hex-decode property".to_string()
-            )))
-        })?;
-        //debug!("RECIPIENT hex decoded");
-        Ok(Recipient(AgentPubKey::from_raw_39(bytes)))
+fn my_agent() -> ExternResult<AgentPubKey> {
+    Ok(agent_info()?.agent_initial_pubkey)
+}
+
+/// The agents the recipient registered, each validated as signed by the recipient's DID.
+fn recipient_agents() -> ExternResult<Vec<AgentPubKey>> {
+    let query = LinkQuery::try_new(recipient_anchor()?, LinkTypes::RecipientAgent)?;
+    let mut agents = Vec::new();
+    for link in get_links(query, GetStrategy::Local)? {
+        // Validation lets an agent link only its own registration.
+        if !agents.contains(&link.author) {
+            agents.push(link.author);
+        }
     }
+    Ok(agents)
+}
+
+fn is_recipient_agent() -> ExternResult<bool> {
+    Ok(recipient_agents()?.contains(&my_agent()?))
+}
+
+fn require_recipient_agent() -> ExternResult<()> {
+    if is_recipient_agent()? {
+        Ok(())
+    } else {
+        Err(err(
+            "only the recipient's registered agent may do this: register it first",
+        ))
+    }
+}
+
+fn check_box(sealed: &SealedBox) -> ExternResult<()> {
+    match sealed.malformed() {
+        Some(reason) => Err(err(reason)),
+        None => Ok(()),
+    }
+}
+
+//---------------------------------------------------------
+//----Recipient agent--------------------------------------
+//---------------------------------------------------------
+
+/// The bytes the recipient's DID key signs to register this agent.
+#[hdk_extern]
+pub fn recipient_agent_registration_payload(_: ()) -> ExternResult<Vec<u8>> {
+    Ok(recipient_agent_payload(&my_agent()?))
+}
+
+/// Registers this agent as one of the recipient's, with the recipient DID's signature over
+/// `recipient_agent_registration_payload`. Does nothing when this agent is registered
+/// already. Validation refuses a signature by any other key.
+#[hdk_extern]
+pub fn register_recipient_agent(signature: Vec<u8>) -> ExternResult<()> {
+    if is_recipient_agent()? {
+        return Ok(());
+    }
+    let registration = EntryTypes::RecipientAgent(RecipientAgent {
+        agent: my_agent()?,
+        signature,
+    });
+    let hash = hash_entry(&registration)?;
+    create_entry(&registration)?;
+    create_link(
+        recipient_anchor()?,
+        hash,
+        LinkTypes::RecipientAgent,
+        LinkTag::new("agent"),
+    )?;
+    Ok(())
+}
+
+/// Whether this agent is registered as the recipient's.
+#[hdk_extern]
+pub fn is_registered(_: ()) -> ExternResult<bool> {
+    is_recipient_agent()
 }
 
 //---------------------------------------------------------
@@ -52,207 +115,149 @@ fn recipient() -> ExternResult<Recipient> {
 //---------------------------------------------------------
 
 #[hdk_extern]
-pub fn set_status(new_status: PerspectiveExpression) -> ExternResult<()> {
-    // TODO: should be agent_latest_pubkey, but that was made unstable behind dpki feature flag
-    if Recipient(agent_info()?.agent_initial_pubkey) == recipient()? {
-        create_entry(EntryTypes::StatusUpdate(StatusUpdate(new_status)))?;
-        Ok(())
-    } else {
-        Err(wasm_error!(WasmErrorInner::Host(
-            "Only recipient can set their status".to_string()
-        )))
+pub fn set_status(status: String) -> ExternResult<()> {
+    require_recipient_agent()?;
+    create_entry(EntryTypes::StatusUpdate(StatusUpdate(status)))?;
+    Ok(())
+}
+
+fn own_status() -> ExternResult<Option<String>> {
+    let filter = ChainQueryFilter::new()
+        .entry_type(UnitEntryTypes::StatusUpdate.try_into()?)
+        .include_entries(true);
+    match query(filter)?.pop() {
+        Some(record) => Ok(Some(StatusUpdate::try_from(record)?.0)),
+        None => Ok(None),
     }
 }
 
+/// The recipient's latest status. On a recipient agent, its own; elsewhere, the first answer
+/// of a registered recipient agent that is reachable. `None` when none answers: offline.
 #[hdk_extern]
-pub fn get_status(_: ()) -> ExternResult<Option<PerspectiveExpression>> {
-    //debug!("GET STATUS");
-    // TODO: should be agent_latest_pubkey, but that was made unstable behind dpki feature flag
-    if Recipient(agent_info()?.agent_initial_pubkey) == recipient()? {
-        // If called on the recipient node
-        // (either from local ad4m-executor or via remote_call)
-        // we retrieve the latest status entry from source chain
-        let mut filter = QueryFilter::new();
-        filter.entry_type = Some(vec![EntryType::App(AppEntryDef::new(
-            0.into(),
-            0.into(),
-            EntryVisibility::Private,
-        ))]);
-        filter.include_entries = true;
-        if let Some(element) = query(filter)?.pop() {
-            let status = StatusUpdate::try_from(element)?;
-            Ok(Some(status.into()))
-        } else {
-            Ok(None)
-        }
-    } else {
-        // Otherwise proxy to recipient
-        match call_remote(
-            recipient()?.0,
-            "direct-message",
-            "get_status".into(),
-            None,
-            (),
-        )? {
-            ZomeCallResponse::Ok(extern_io) => Ok(extern_io
-                .decode()
-                .map_err(|err| wasm_error!(WasmErrorInner::Host(err.to_string())))?),
-            ZomeCallResponse::Unauthorized(_, _, _, _) => Err(wasm_error!(
-                WasmErrorInner::Host("Unauthorized error".to_string())
-            )),
-            ZomeCallResponse::NetworkError(error) => Err(wasm_error!(WasmErrorInner::Host(error))),
-            ZomeCallResponse::CountersigningSession(session) => {
-                Err(wasm_error!(WasmErrorInner::Host(session)))
+pub fn get_status(_: ()) -> ExternResult<Option<String>> {
+    let me = my_agent()?;
+    let agents = recipient_agents()?;
+    if agents.contains(&me) {
+        return own_status();
+    }
+    let zome = zome_info()?.name;
+    for agent in agents {
+        match call_remote(agent, zome.clone(), "get_status".into(), None, ())? {
+            ZomeCallResponse::Ok(io) => {
+                let status: Option<String> = io.decode().map_err(|e| err(e.to_string()))?;
+                if status.is_some() {
+                    return Ok(status);
+                }
             }
-            ZomeCallResponse::AuthenticationFailed(_, _) => Err(wasm_error!(
-                WasmErrorInner::Host("Authentication failed".to_string())
-            )),
+            other => debug!("get_status: a recipient agent did not answer: {:?}", other),
         }
     }
+    Ok(None)
 }
 
 //---------------------------------------------------------
 //----Messages---------------------------------------------
 //---------------------------------------------------------
 
+/// What this zome signals its own language when a message arrives live.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct MessageSignal {
+    pub direct_message: SealedBox,
+}
+
+/// A message signalled by a sender: kept on the private chain and handed to the language.
 #[hdk_extern]
-fn recv_remote_signal(signal: SerializedBytes) -> ExternResult<()> {
-    debug!("RECEIVEING MESSAGE...");
-    match PerspectiveExpression::try_from(signal) {
-        Ok(message) => {
-            let json = serde_json::to_string(&message).unwrap();
-            emit_signal(
-                &SerializedBytes::try_from(Signal { json })
-                    .map_err(|err| wasm_error!(WasmErrorInner::Host(err.to_string())))?,
-            )?;
-            create_entry(EntryTypes::StoredMessage(StoredMessage(message)))?;
-            Ok(())
-        }
-        Err(error) => {
-            let error_message = format!(
-                "Received signal that does not parse to PerspectiveExpression: {}",
-                error
-            );
-            debug!("Error in recv_remote_sigal: {}", error_message);
-            Err(wasm_error!(WasmErrorInner::Host(error_message)))
-        }
+fn recv_remote_signal(sealed: SealedBox) -> ExternResult<()> {
+    check_box(&sealed)?;
+    if !is_recipient_agent()? {
+        return Err(err("this agent is not the recipient's"));
     }
-}
-
-#[hdk_extern]
-fn inbox(did_filter: Option<String>) -> ExternResult<Vec<PerspectiveExpression>> {
-    //debug!("INBOX({:?})", did_filter);
-    let mut filter = QueryFilter::new();
-    filter.entry_type = Some(vec![EntryType::App(AppEntryDef::new(
-        1.into(),
-        0.into(),
-        EntryVisibility::Private,
-    ))]);
-    filter.include_entries = true;
-    Ok(query(filter)?
-        .into_iter()
-        .map(|val| {
-            val.entry()
-                .to_app_option::<PerspectiveExpression>()
-                .map_err(|err| wasm_error!(WasmErrorInner::Host(err.to_string())))?
-                .ok_or(wasm_error!(WasmErrorInner::Host(
-                    "Expected entry to contain data".to_string()
-                )))
-        })
-        .filter_map(|m| match &did_filter {
-            None => Some(m),
-            Some(did) => match m.clone() {
-                Ok(pers) => {
-                    if &pers.author == did {
-                        Some(m)
-                    } else {
-                        None
-                    }
-                }
-                Err(_err) => None,
-            },
-        })
-        .collect::<Result<Vec<_>, _>>()?)
-}
-
-#[hdk_extern]
-pub fn send_p2p(message: PerspectiveExpression) -> ExternResult<()> {
-    //debug!("SENDING MESSAGE...");
-    send_remote_signal(
-        SerializedBytes::try_from(message)
-            .map_err(|err| wasm_error!(WasmErrorInner::Host(err.to_string())))?,
-        vec![recipient()?.0],
-    )
-}
-
-#[hdk_extern]
-pub fn send_inbox(message: PerspectiveExpression) -> ExternResult<()> {
-    //debug!("SEND INBOX");
-    let entry = PublicMessage(message);
-    let entry_hash = hash_entry(&entry)?;
-    create_entry(EntryTypes::PublicMessage(entry))?;
-    create_link(
-        hash_entry(recipient()?)?,
-        entry_hash,
-        LinkTypes::Message,
-        LinkTag::new(String::from("message")),
-    )?;
-    //debug!("Link created");
+    create_entry(EntryTypes::StoredMessage(StoredMessage {
+        sealed: sealed.clone(),
+        origin: None,
+    }))?;
+    emit_signal(MessageSignal {
+        direct_message: sealed,
+    })?;
     Ok(())
 }
 
+/// Signals `sealed` to every registered recipient agent. Fails when the recipient has none;
+/// a signal is not acknowledged, so success does not mean it arrived.
 #[hdk_extern]
-pub fn fetch_inbox(_: ()) -> ExternResult<()> {
-    let agent_address: EntryHash = hash_entry(recipient()?)?;
-    //debug!("fetch_inbox");
-    // TODO: should be agent_latest_pubkey, but that was made unstable behind dpki feature flag
-    if Recipient(agent_info()?.agent_initial_pubkey) == recipient()? {
-        //debug!("fetch_inbox agent");
-        //debug!("agent_address: {}", agent_address);
-        let query = LinkQuery::try_new(
-            agent_address,
-            LinkTypes::Message
-        )?
-        .tag_prefix(LinkTag::new("message"));
+pub fn send_p2p(sealed: SealedBox) -> ExternResult<()> {
+    check_box(&sealed)?;
+    let agents = recipient_agents()?;
+    if agents.is_empty() {
+        return Err(err("the recipient has registered no agent"));
+    }
+    send_remote_signal(sealed, agents)
+}
 
-        for link in get_links(query, GetStrategy::Local)? {
-            //debug!("fetch_inbox link");
-            if let Some(message_entry) = get(
-                link.target
-                    .into_entry_hash()
-                    .expect("Could not get entry hash"),
-                GetOptions::network(),
-            )? {
-                //debug!("fetch_inbox link got");
-                let header_address = message_entry.action_address().clone();
-                let public_message = PublicMessage::try_from(message_entry)?;
-                let message: PerspectiveExpression = public_message.into();
-                create_entry(EntryTypes::StoredMessage(StoredMessage(message)))?;
-                delete_link(link.create_link_hash, GetOptions::network())?;
-                delete_entry(header_address)?;
-            } else {
-                error!("Message linked in inbox not retrievable")
-            }
+/// Leaves `sealed` in the recipient's inbox on the network.
+#[hdk_extern]
+pub fn send_inbox(sealed: SealedBox) -> ExternResult<()> {
+    check_box(&sealed)?;
+    let entry = EntryTypes::InboxMessage(InboxMessage(sealed));
+    let hash = hash_entry(&entry)?;
+    create_entry(&entry)?;
+    create_link(
+        recipient_anchor()?,
+        hash,
+        LinkTypes::Message,
+        LinkTag::new("message"),
+    )?;
+    Ok(())
+}
+
+fn stored_messages() -> ExternResult<Vec<StoredMessage>> {
+    let filter = ChainQueryFilter::new()
+        .entry_type(UnitEntryTypes::StoredMessage.try_into()?)
+        .include_entries(true);
+    query(filter)?
+        .into_iter()
+        .map(|record| StoredMessage::try_from(record).map_err(|e| err(e.to_string())))
+        .collect()
+}
+
+/// Copies the inbox messages this agent has not copied yet onto its private chain and
+/// returns them. Recipient agents only. Links stay: no agent may delete them.
+#[hdk_extern]
+pub fn fetch_inbox(_: ()) -> ExternResult<Vec<SealedBox>> {
+    require_recipient_agent()?;
+    let fetched: HashSet<ActionHash> = stored_messages()?
+        .into_iter()
+        .filter_map(|stored| stored.origin)
+        .collect();
+    let query = LinkQuery::try_new(recipient_anchor()?, LinkTypes::Message)?;
+    let mut new_messages = Vec::new();
+    for link in get_links(query, GetStrategy::Local)? {
+        if fetched.contains(&link.create_link_hash) {
+            continue;
         }
-        Ok(())
-    } else {
-        Err(wasm_error!(WasmErrorInner::Guest(
-            "Only recipient can fetch the inbox".to_string()
-        )))
+        let Some(target) = link.target.into_entry_hash() else {
+            continue;
+        };
+        let Some(record) = get(target, GetOptions::network())? else {
+            error!("fetch_inbox: a linked message is not retrievable yet");
+            continue;
+        };
+        let InboxMessage(sealed) = InboxMessage::try_from(record)?;
+        create_entry(EntryTypes::StoredMessage(StoredMessage {
+            sealed: sealed.clone(),
+            origin: Some(link.create_link_hash),
+        }))?;
+        new_messages.push(sealed);
     }
+    Ok(new_messages)
 }
 
-/*
+/// Every message on this agent's private chain, oldest first, still sealed.
 #[hdk_extern]
-fn validate_delete_link(
-    validate_delete_link: ValidateDeleteLinkData,
-) -> ExternResult<ValidateLinkCallbackResult> {
-    let delete_link = validate_delete_link.delete_link;
-    let recipient = recipient()?;
-    if delete_link.author == recipient {
-        Ok(ValidateLinkCallbackResult::Valid)
-    } else {
-        Ok(ValidateLinkCallbackResult::Invalid("Only recipient is allowed to delete inbox links".to_string()),)
-    }
+pub fn inbox(_: ()) -> ExternResult<Vec<SealedBox>> {
+    require_recipient_agent()?;
+    Ok(stored_messages()?
+        .into_iter()
+        .map(|stored| stored.sealed)
+        .collect())
 }
- */

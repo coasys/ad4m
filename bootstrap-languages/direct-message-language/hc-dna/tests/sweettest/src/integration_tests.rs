@@ -1,8 +1,6 @@
-//! Integration tests for direct-message-language
+//! Integration tests for the direct-message DNA.
 //!
-//! This file imports all test modules and runs them as integration tests.
+//! Build the DNA first (`../../build.sh`), then run: cargo test --test integration
 
-mod utils;
 mod test_direct_message;
-
-pub use utils::*;
+mod utils;
