@@ -12,6 +12,7 @@
 //! - [`inbox`], [`set_status`]: the caller's own inbox ([`own_inbox`]), which names it in the
 //!   caller's profile.
 //! - [`friend_status`]: the status the recipient set, signed by the recipient.
+//! - [`befriend`]: readies a new friend's inbox (`runtime.addFriends`).
 //! - [`received`]: a message signalled to a local recipient, announced on `direct-message`.
 
 pub mod message;
@@ -289,6 +290,20 @@ pub async fn friend_status(
         return Ok(None);
     }
     Ok(Some(status))
+}
+
+/// Readies each friend's inbox for `agent`, in the background: templates and loads the
+/// friend's inbox language, then reads the friend's status as `agent`, which gives a managed
+/// user its own cell in that language. A friendship is one-sided: nothing is asked of the
+/// friend. A failure is logged; the first message or status read tries again.
+pub fn befriend(agent: AgentContext, friends: Vec<String>) {
+    crate::rt::spawn(async move {
+        for friend in friends {
+            if let Err(e) = friend_status(&agent, &friend).await {
+                log::warn!("Direct messages: could not ready {friend}'s inbox: {e}");
+            }
+        }
+    });
 }
 
 /// The local recipient `language` is the inbox of, when it is `recipient`'s: from

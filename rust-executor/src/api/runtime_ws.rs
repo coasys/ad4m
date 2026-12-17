@@ -311,14 +311,16 @@ async fn get_friend_status(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     Ok(serde_json::to_value(status)?)
 }
 
-/// Adds friends to the caller's own list.
+/// Adds friends to the caller's own list, then readies each friend's inbox in the background
+/// (`direct_messages::befriend`): a friendship is one-sided, nothing is asked of the friend.
 async fn add_friends(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: FriendsListRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let owner = ctx.user_did();
-    RuntimeService::add_friend(owner, body.dids);
+    RuntimeService::add_friend(owner, body.dids.clone());
     let friends = RuntimeService::get_friends(owner);
+    crate::direct_messages::befriend(ctx.acts_as(), body.dids);
     Ok(serde_json::to_value(friends)?)
 }
 
