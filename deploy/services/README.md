@@ -153,13 +153,45 @@ The staging network's key is the one in the committed seed (`rust-executor/src/m
 and `cli/mainnet_seed.json`, `identityStore.keys`): a new staging key is a change to those two files.
 Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
-A store file from before the current schema is not upgraded (`identity-store/AGENTS.md`, "No
-migrations; export and import instead"): the first store on a host starts on an empty volume, and the hand-made store behind
-`store.ad4m.dev` does not move into it. Pointing `store.ad4m.dev` at the new container is a
-deliberate reset of staging: the new store starts empty, and identities made against the old
-staging store are not carried over (the team makes its test identities again). Clients get the
-store's public head key from the executor's seed, `identityStore.keys` (`rust-executor/src/mainnet_seed.json`),
-so the seed must name the new store's key (the output of `keygen`) before clients use it.
+Clients get the store's public head key from the executor's seed, `identityStore.keys`
+(`rust-executor/src/mainnet_seed.json`), so the seed must name the store's key before clients use it.
+
+**Moving a store that already runs** (for example a store outside these containers): do not run
+`keygen`. The new container keeps the old key, so the seed and every signed head stay valid.
+A store file is not upgraded in place (`identity-store/AGENTS.md`, "No migrations; export and
+import instead"): export it with the new image and import it into the empty volume. `<old-dir>` is
+the folder of the old store's `identity-store.sqlite` and `store-key`. Do this before the first
+deploy of that environment: `serve` makes a new key and an empty database when the volume has
+none, and a deploy does not wait for an import. Stop the old store first, so no write comes after
+the export.
+
+```bash
+IMAGE=ghcr.io/coasys/identity-store@sha256:<digest>
+VOLUME=coasys-identity-store-<env>-data
+# The export holds every sealed private record: it goes into a new folder only you can read.
+unset EXPORT; DIR=$(mktemp -d) && EXPORT=$DIR/store.ndjson   # the commands below stop when EXPORT is unset
+# The old key, owned by the container's user.
+docker run --rm --user 0 --entrypoint install -v <old-dir>:/old:ro -v "$VOLUME:/data" "$IMAGE" \
+  -o identity-store -g identity-store -m 600 /old/store-key /data/store-key
+# Export opens the file read-only, but SQLite writes the `-shm` file of a WAL database beside it:
+# run it as the old folder's owner, so the old store can still open its files after a rollback.
+docker run --rm --user "$(stat -c %u:%g <old-dir>)" -v <old-dir>:/old "$IMAGE" export --db /old/identity-store.sqlite > "${EXPORT:?}" &&
+  docker run --rm -i -v "$VOLUME:/data" "$IMAGE" import < "${EXPORT:?}"
+```
+
+Expect `exported <n> identities and <m> did:key agent records` from the export and `imported <n>
+identities and <m> did:key agent records, 0 lines failed` from the import, with the same `<n>` and
+`<m>`. If they differ, nothing serves the new volume yet: remove it (`docker volume rm "$VOLUME"`)
+and run the block again. Keep the old folder
+until the new store serves the same heads (`GET /v1/heads/<scid>` gives the same bytes), then
+delete `$DIR` (also after a failed run).
+
+The nonces and the feed do not move. A signed request expires within 300 seconds by the clock of
+the store that checks it (`MAX_AHEAD_S`, `PRE_AUTH_MAX_AHEAD_S`). The commands above run the old
+and the new store on one host, so both stores read one clock. Route traffic to the new store no
+sooner than 300 seconds after the old store stopped: no request the old store took can then be used
+again. The replay rebuilds the feed with new cursors, so a mirror (`FEED_TOKEN`) reads it again from
+the start, not from its old `after`.
 
 ### 5. The route to the host port
 
