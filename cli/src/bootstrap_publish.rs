@@ -59,10 +59,25 @@ pub fn check_seed_outputs(outputs: &[String]) -> Result<(), String> {
 /// staging, so a development build's publish would otherwise turn the committed seed into
 /// staging's).
 pub fn seed_text(proto: &SeedProto, published: &BootstrapSeed) -> String {
+    // The network's services (bootstrap, relay, hosting index, link server, gateway, Unyt
+    // signers) come from the compiled-in seed of the selected network: a publish replaces the
+    // languages and agents, never where the network lives.
+    let network = rust_executor::runtime_service::selected_network();
+    let base = serde_json::from_str::<BootstrapSeed>(
+        rust_executor::runtime_service::embedded_seed(network),
+    )
+    .expect("the compiled-in seed parses");
     let seed = BootstrapSeed {
+        trusted_agents: published.trusted_agents.clone(),
+        known_link_languages: published.known_link_languages.clone(),
+        direct_message_language: published.direct_message_language.clone(),
+        agent_language: published.agent_language.clone(),
+        perspective_language: published.perspective_language.clone(),
+        neighbourhood_language: published.neighbourhood_language.clone(),
+        language_language_bundle: published.language_language_bundle.clone(),
         identity_store: proto.identity_store.clone(),
-        network: rust_executor::runtime_service::built_for(),
-        ..published.clone()
+        network,
+        ..base
     };
     serde_json::to_string_pretty(&seed).expect("a seed serialises")
 }
@@ -158,6 +173,7 @@ pub async fn start_publishing(
         neighbourhood_language: String::from(""),
         identity_store: None,
         network: Default::default(),
+        ..Default::default()
     };
 
     //Publish the core bootstrap languages
@@ -310,19 +326,31 @@ mod tests {
         );
     }
 
-    /// The committed seed is exactly what a publish of its languages writes from the proto
-    /// ([`seed_text`]), `identityStore` included; a seed whose languages came from an earlier
-    /// publish gets the proto's `identityStore` in place of its own.
+    /// Publishing preserves language material and the proto's explicit identity store, but
+    /// adds the selected network's services instead of reproducing the legacy JSON bytes.
     #[test]
-    fn the_committed_seed_is_what_the_proto_writes() {
-        let committed = include_str!("../../rust-executor/src/mainnet_seed.json");
-        // `start_publishing` builds its seed with the default network (staging) and no store.
-        let published = BootstrapSeed {
-            identity_store: None,
-            network: Default::default(),
-            ..serde_json::from_str::<BootstrapSeed>(committed).unwrap()
-        };
-        assert_eq!(seed_text(&repo_proto(), &published), committed);
+    fn a_publish_preserves_languages_and_selected_network_services() {
+        let published: BootstrapSeed =
+            serde_json::from_str(include_str!("../../rust-executor/src/mainnet_seed.json"))
+                .unwrap();
+        let written: BootstrapSeed =
+            serde_json::from_str(&seed_text(&repo_proto(), &published)).unwrap();
+        let network = rust_executor::runtime_service::selected_network();
+        let profile: BootstrapSeed =
+            serde_json::from_str(rust_executor::runtime_service::embedded_seed(network)).unwrap();
+        assert_eq!(written.network, network);
+        assert_eq!(written.identity_store, repo_proto().identity_store);
+        assert_eq!(written.trusted_agents, published.trusted_agents);
+        assert_eq!(written.known_link_languages, published.known_link_languages);
+        assert_eq!(written.agent_language, published.agent_language);
+        assert_eq!(
+            written.language_language_bundle,
+            published.language_language_bundle
+        );
+        assert_eq!(written.holochain_bootstrap, profile.holochain_bootstrap);
+        assert_eq!(written.holochain_relay, profile.holochain_relay);
+        assert_eq!(written.hosting_index, profile.hosting_index);
+        assert_eq!(written.unyt_trusted_signers, profile.unyt_trusted_signers);
     }
 
     #[test]

@@ -142,7 +142,7 @@ pub async fn run(command: DevFunctions) -> Result<()> {
                 .expect("Could not get home directory")
                 .join(format!(
                     ".ad4m-publish{}",
-                    rust_executor::runtime_service::built_for().folder_suffix()
+                    rust_executor::runtime_service::selected_network().folder_suffix()
                 ));
             let data_path_files = std::fs::read_dir(&data_path);
             if data_path_files.is_ok() {
@@ -169,11 +169,12 @@ pub async fn run(command: DevFunctions) -> Result<()> {
                 known_link_languages: vec![],
                 language_language_bundle: lang_lang_source.clone(),
                 identity_store: None,
-                network: rust_executor::runtime_service::built_for(),
+                network: rust_executor::runtime_service::selected_network(),
                 direct_message_language: String::from(""),
                 agent_language: String::from(""),
                 perspective_language: String::from(""),
                 neighbourhood_language: String::from(""),
+                ..Default::default()
             };
             let temp_publish_bootstrap_path = data_path.join("publishing_bootstrap.json");
             green_ln!(

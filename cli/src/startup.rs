@@ -2,13 +2,13 @@ use ad4m_client::connect::TokenStore;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// `name` for the network this CLI is built for: unchanged for production, with `-staging` or
+/// `name` for the network this CLI runs on (selected, else built for): unchanged for production, with `-staging` or
 /// `-dev` after it otherwise, so a development, a staging and a production copy on one computer
 /// keep their own folders.
 fn per_network(name: &str) -> String {
     format!(
         "{name}{}",
-        rust_executor::runtime_service::built_for().folder_suffix()
+        rust_executor::runtime_service::selected_network().folder_suffix()
     )
 }
 

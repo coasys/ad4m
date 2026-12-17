@@ -886,6 +886,7 @@ mod tests {
             language_language_bundle: String::new(),
             identity_store: None,
             network: Default::default(),
+            ..Default::default()
         })
         .unwrap();
         seed["network"] = network.into();
@@ -893,7 +894,7 @@ mod tests {
     }
 
     fn own_network() -> &'static str {
-        rust_executor::runtime_service::built_for().as_str()
+        rust_executor::runtime_service::selected_network().as_str()
     }
 
     fn other_network() -> &'static str {

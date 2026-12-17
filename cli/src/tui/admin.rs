@@ -35,7 +35,7 @@ impl CliSettings {
         let session = unyt::session_path();
         let unyt_index = unyt::load_session(&session)
             .map(|s| s.index)
-            .unwrap_or_else(|_| format!("{} (default)", unyt::DEFAULT_INDEX));
+            .unwrap_or_else(|_| format!("{} (default)", unyt::default_index()));
         Self {
             executor_url: super::display_executor_url(executor_url),
             auth,
@@ -470,7 +470,9 @@ async fn perform(
     let path: PathBuf = unyt::session_path();
     Ok(match action {
         Action::UnytFetchTerms { email, password } => {
-            let terms = IndexClient::new(unyt::DEFAULT_INDEX)?.terms().await?;
+            let terms = IndexClient::new(&unyt::executor_index(client).await)?
+                .terms()
+                .await?;
             ActionResult::Terms {
                 email,
                 password,
@@ -482,7 +484,7 @@ async fn perform(
             password,
             terms,
         } => {
-            let s = IndexClient::new(unyt::DEFAULT_INDEX)?
+            let s = IndexClient::new(&unyt::executor_index(client).await)?
                 .register(&email, &password, &terms)
                 .await?;
             unyt::save_session(&path, &s)?;
@@ -492,7 +494,7 @@ async fn perform(
             ))
         }
         Action::UnytLogin { email, password } => {
-            let s = IndexClient::new(unyt::DEFAULT_INDEX)?
+            let s = IndexClient::new(&unyt::executor_index(client).await)?
                 .login(&email, &password)
                 .await?;
             unyt::save_session(&path, &s)?;
@@ -610,11 +612,11 @@ impl Form {
         };
         let (title, fields) = match kind {
             FormKind::UnytSignup => (
-                format!("Unyt host signup on {}", unyt::DEFAULT_INDEX),
+                format!("Unyt host signup on {}", unyt::default_index()),
                 vec![field("Email", false), field("Password (min. 8)", true)],
             ),
             FormKind::UnytLogin => (
-                format!("Unyt host login on {}", unyt::DEFAULT_INDEX),
+                format!("Unyt host login on {}", unyt::default_index()),
                 vec![field("Email", false), field("Password", true)],
             ),
             FormKind::UnytVerify => (

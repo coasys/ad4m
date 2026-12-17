@@ -8,6 +8,7 @@ version = "0.13.1-staging.29"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
+ "ad4m-ldk",
  "anyhow",
  "chrono",
  "clap",

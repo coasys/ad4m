@@ -6,6 +6,7 @@
 //! `--admin-credential`): see [`ExecutorSecrets::from_env`].
 //! `ad4m-executor config print` shows the merged result, secrets redacted.
 
+use ad4m_ldk::network::Network;
 use anyhow::{bail, Context, Result};
 use clap::builder::{BoolValueParser, PathBufValueParser, StringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
@@ -97,6 +98,10 @@ pub struct RunArgs {
         value_parser = non_empty(StringValueParser::new())
     )]
     pub network_bootstrap_seed: Option<String>,
+    /// The network to run on: development, staging or production. Default: the network this
+    /// build is for. Must match the data folder's network (as `init --network`).
+    #[arg(long, value_parser = Network::parse)]
+    pub network: Option<Network>,
     #[arg(
         short,
         long,

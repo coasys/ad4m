@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use super::utils::ad4m_data_directory;
 use crate::exit::DataFolderLock;
-use crate::globals::{AD4M_VERSION, MAINNET_JSON, OLDEST_VERSION};
+#[cfg(test)]
+use crate::globals::MAINNET_JSON;
+use crate::globals::{AD4M_VERSION, OLDEST_VERSION};
 use crate::runtime_service::{check_seed, BootstrapSeed};
 
 /// Sets up the ad4m data directory and config files ready for the executor to consume
@@ -436,12 +438,54 @@ fn partial_seed(app_data_path: &Path, call: u64) -> PathBuf {
     app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()))
 }
 
-/// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in one.
+/// Selects the network this process runs on (`init --network`, `run --network`), before any data
+/// folder or seed is looked at: the default data folder, the compiled-in seed and every seed check
+/// follow it. `None` keeps the build's own network. Choosing production on a build that is not a
+/// production build is allowed, and said loudly on stderr; so is choosing it explicitly at all.
+/// A data folder of another network stays refused: the selection must match the folder.
+pub fn select_network(network: Option<ad4m_ldk::network::Network>) -> Result<(), String> {
+    let Some(network) = network else {
+        return Ok(());
+    };
+    if let Some(warning) = selection_warning(network, crate::runtime_service::built_for()) {
+        eprintln!("{warning}");
+        warn!("{warning}");
+    }
+    crate::runtime_service::select_network(network)
+}
+
+/// What to tell the operator when `selected` is chosen on a build of `built`. Production always
+/// gets a banner: it is the network with real agents and real money.
+fn selection_warning(
+    selected: ad4m_ldk::network::Network,
+    built: ad4m_ldk::network::Network,
+) -> Option<String> {
+    use ad4m_ldk::network::Network;
+    match (selected, built) {
+        (Network::Production, Network::Production) => Some(
+            "*** NETWORK: PRODUCTION (selected explicitly). Real agents, real identities, \
+             real HoloFuel. ***"
+                .to_string(),
+        ),
+        (Network::Production, built) => Some(format!(
+            "*** NETWORK: PRODUCTION, selected on a {built} build. This executor joins the \
+             production network with its production identity store and services. ***"
+        )),
+        (selected, built) if selected != built => Some(format!(
+            "Network: {selected} (selected explicitly; this build defaults to {built})."
+        )),
+        _ => None,
+    }
+}
+
+/// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in seed of the
+/// selected network.
 fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn Error>> {
     Ok(match network_bootstrap_seed {
         None => {
-            info!("No bootstrap seed supplied... using the one found in local files");
-            MAINNET_JSON.to_string()
+            let network = crate::runtime_service::selected_network();
+            info!("No bootstrap seed supplied: using the compiled-in {network} seed");
+            crate::runtime_service::embedded_seed(network).to_string()
         }
         Some(seed_path) => fs::read_to_string(PathBuf::from(seed_path))?,
     })
@@ -574,6 +618,32 @@ fn clean_ad4m_data(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn choosing_production_is_always_said_loudly() {
+        use ad4m_ldk::network::Network::*;
+        for built in [Development, Staging, Production] {
+            let warning = super::selection_warning(Production, built).unwrap();
+            assert!(warning.contains("PRODUCTION"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn choosing_another_network_than_the_build_is_said_and_the_own_one_is_quiet() {
+        use ad4m_ldk::network::Network::*;
+        assert!(super::selection_warning(Development, Staging)
+            .unwrap()
+            .contains("development"));
+        assert_eq!(super::selection_warning(Staging, Staging), None);
+        assert_eq!(super::selection_warning(Development, Development), None);
+    }
+
+    #[test]
+    fn no_selection_keeps_the_build_network() {
+        let before = crate::runtime_service::selected_network();
+        super::select_network(None).unwrap();
+        assert_eq!(crate::runtime_service::selected_network(), before);
+    }
+
     use super::*;
     use crate::runtime_service::built_for;
     use ad4m_ldk::network::Network;
@@ -784,7 +854,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("cannot run another's"), "{err}");
+        assert!(err.contains("Refusing to mix network data"), "{err}");
         assert_untouched(dir.path(), None);
     }
 
