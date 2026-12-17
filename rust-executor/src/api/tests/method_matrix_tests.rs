@@ -1681,20 +1681,21 @@ async fn dispatch_runs_the_guard_after_the_params_and_before_the_handler() {
     world.remove().await;
 }
 
-/// D6: only `perspective.get` and `perspective.snapshot` answer `null` for a perspective that
-/// is missing or not the caller's; every other method that names one answers 404.
+/// D6: only `perspective.get`, `perspective.linkCount` and `perspective.snapshot` answer
+/// `null` for a perspective that is missing or not the caller's; every other method that
+/// names one answers 404.
 #[tokio::test]
 async fn perspective_get_answers_null_and_query_links_404_for_another_users_perspective() {
     let world = World::new().await;
     let map = build_handler_map();
     assert_eq!(
         map.or_null_methods(),
-        vec!["perspective.get", "perspective.snapshot"]
+        vec!["perspective.get", "perspective.linkCount", "perspective.snapshot"]
     );
     let query = perspective_query_capability(vec!["*".into()]);
     let other = Arc::new(context(Caller::OtherUser, Some(query)));
     let theirs = world.users_own.clone();
-    for method in ["perspective.get", "perspective.snapshot"] {
+    for method in ["perspective.get", "perspective.linkCount", "perspective.snapshot"] {
         assert_eq!(
             map.dispatch(method, json!({ "uuid": theirs }), other.clone())
                 .await
