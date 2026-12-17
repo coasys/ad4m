@@ -37,6 +37,12 @@ pub enum TenantState {
     /// A claimed guest the setting or the capacity did not admit: reads, exports, usage and
     /// leave only.
     Held,
+    /// The person left (or the key was revoked) and the leave is not done: the record keeps
+    /// the device key and the choice, and the sweep finishes it. Reads only. `LeavingKeep`
+    /// ends as `Detached`.
+    LeavingKeep,
+    /// As `LeavingKeep`, ending as `Deleted`.
+    LeavingDelete,
     /// The person left with keep, or the key was revoked elsewhere: no device key, data stays.
     Detached,
     /// The data, its key and the record's content are gone; a tombstone stays.
@@ -44,11 +50,18 @@ pub enum TenantState {
 }
 
 impl TenantState {
+    /// Whether the record is a leave that is not done.
+    pub fn is_leaving(self) -> bool {
+        matches!(self, TenantState::LeavingKeep | TenantState::LeavingDelete)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             TenantState::Pending => "pending",
             TenantState::Active => "active",
             TenantState::Held => "held",
+            TenantState::LeavingKeep => "leaving_keep",
+            TenantState::LeavingDelete => "leaving_delete",
             TenantState::Detached => "detached",
             TenantState::Deleted => "deleted",
         }
@@ -59,6 +72,8 @@ impl TenantState {
             "pending" => TenantState::Pending,
             "active" => TenantState::Active,
             "held" => TenantState::Held,
+            "leaving_keep" => TenantState::LeavingKeep,
+            "leaving_delete" => TenantState::LeavingDelete,
             "detached" => TenantState::Detached,
             "deleted" => TenantState::Deleted,
             other => {
@@ -204,8 +219,8 @@ pub fn live_tenant_of_device(device_did: &str) -> Result<Option<Tenant>, HostRef
 
 /// Whether a call by the managed agent `device_did` is admitted (AR-05 4.5.7, R64): a `Held`
 /// tenant's session may only read, export (`data.export*`), see its usage and leave; every
-/// other call answers `not-admitted`. While a tenant's leave runs, its session may only read
-/// (AR-05 4.9.2 step 1). `read` is whether the method is an idempotent read. Every other
+/// other call answers `not-admitted`. A tenant that is leaving (its record says so, so a
+/// restart keeps it) may only read (AR-05 4.9.2 step 1). `read` is whether the method is an idempotent read. Every other
 /// agent, and a tenant in any other state, is admitted here.
 pub fn admit_call(device_did: &str, method: &str, read: bool) -> Result<(), HostRefusal> {
     if read {
@@ -214,7 +229,7 @@ pub fn admit_call(device_did: &str, method: &str, read: bool) -> Result<(), Host
     let held_may =
         method.starts_with("data.export") || method == "host.usage" || method == "host.leave";
     match live_tenant_of_device(device_did)? {
-        Some(t) if is_leaving(&t.row.id) => Err(HostRefusal::NotAdmitted),
+        Some(t) if t.state.is_leaving() || is_leaving(&t.row.id) => Err(HostRefusal::NotAdmitted),
         Some(t) if t.state == TenantState::Held && !held_may => Err(HostRefusal::NotAdmitted),
         _ => Ok(()),
     }
@@ -430,7 +445,7 @@ pub fn join_status(handle: &str) -> Result<HostJoinStatus, HostRefusal> {
         Some(t) => match t.state {
             TenantState::Pending => state("pending", None),
             TenantState::Active | TenantState::Held => state("active", None),
-            TenantState::Detached => {
+            TenantState::LeavingKeep | TenantState::LeavingDelete | TenantState::Detached => {
                 state("failed", Some("the tenant left or its key was revoked"))
             }
             TenantState::Deleted => state("failed", Some("the tenant was removed")),
@@ -714,11 +729,14 @@ pub struct SweepReport {
     pub activated: Vec<String>,
     pub expired: Vec<String>,
     pub detached: Vec<String>,
+    /// Leaves that had stopped and were finished.
+    pub left: Vec<String>,
 }
 
 /// One pass over the records (AR-05 4.5.5, 4.5.6): a `Pending` tenant whose key holds
 /// validity becomes `Active`, one past its time is removed with its key, person and invite,
-/// and an `Active` or `Held` tenant whose key is no longer valid becomes `Detached`.
+/// an `Active` or `Held` tenant whose key is no longer valid becomes `Detached`, and a leave
+/// that stopped is finished.
 pub async fn sweep(env: &dyn HostEnv) -> Result<SweepReport, HostRefusal> {
     sweep_with(env, true).await
 }
@@ -735,10 +753,11 @@ async fn sweep_with(env: &dyn HostEnv, check_active: bool) -> Result<SweepReport
     for t in live_tenants()? {
         match t.state {
             TenantState::Pending => {
-                let Some(device) = t.row.device_did.clone() else {
-                    continue;
+                let standing = match &t.row.device_did {
+                    Some(device) => env.key_standing(&t.row.did_scid, device).await,
+                    None => KeyStanding::Unknown,
                 };
-                if env.key_standing(&t.row.did_scid, &device).await == KeyStanding::Valid {
+                if standing == KeyStanding::Valid {
                     if activate_row(env, &t.row, &["pending"])? {
                         let route = JoinRoute::of(&t.row)?;
                         bind_and_announce(env, &t.row, &route)?;
@@ -756,6 +775,15 @@ async fn sweep_with(env: &dyn HostEnv, check_active: bool) -> Result<SweepReport
                 if env.key_standing(&t.row.did_scid, &device).await == KeyStanding::Gone {
                     detach(env, &t.row, "revoked").await?;
                     report.detached.push(t.row.id.clone());
+                }
+            }
+            TenantState::LeavingKeep | TenantState::LeavingDelete => {
+                if begin_leaving(&t.row.id) {
+                    let done =
+                        complete_leave(env, &t.row, t.state == TenantState::LeavingKeep).await;
+                    end_leaving(&t.row.id);
+                    done?;
+                    report.left.push(t.row.id.clone());
                 }
             }
             TenantState::Active
@@ -812,8 +840,9 @@ fn did_hash(did_scid: &str) -> String {
     hex::encode(Sha256::digest(did_scid.as_bytes()))
 }
 
-/// `host.leave` (AR-05 4.9.2): the tenant takes no new writes, its data stays (`Detached`)
-/// or is deleted (`Deleted`), then its sessions and key end.
+/// `host.leave` (AR-05 4.9.2): the record turns `leaving_keep` or `leaving_delete` first, with
+/// its key name and the choice, so a leave that stops half way is finished by the sweep. Then
+/// the tenant's data stays (`Detached`) or is deleted (`Deleted`), and its sessions and key end.
 pub async fn leave(
     env: &dyn HostEnv,
     tenant_id: &str,
@@ -823,53 +852,81 @@ pub async fn leave(
     if !matches!(t.state, TenantState::Active | TenantState::Held) {
         return Err(HostRefusal::NotATenant);
     }
+    if !begin_leaving(tenant_id) {
+        return Err(HostRefusal::NotATenant);
+    }
+    let done = async {
+        let state = if keep_data {
+            TenantState::LeavingKeep
+        } else {
+            TenantState::LeavingDelete
+        };
+        let leaving = TenantRow {
+            state: state.as_str().into(),
+            ..t.row.clone()
+        };
+        let moved = db_backend()
+            .transition_tenant(&t.row.id, &["active", "held"], &leaving)
+            .map_err(db_err)?;
+        if !moved {
+            return Err(HostRefusal::NotATenant);
+        }
+        complete_leave(env, &t.row, keep_data).await
+    }
+    .await;
+    end_leaving(tenant_id);
+    done
+}
+
+/// Marks `tenant_id`'s leave as running. `false` when one runs already.
+fn begin_leaving(tenant_id: &str) -> bool {
     leaving()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(tenant_id.to_string());
-    let done = finish_leave(env, &t, keep_data).await;
+        .insert(tenant_id.to_string())
+}
+
+fn end_leaving(tenant_id: &str) {
     leaving()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(tenant_id);
-    done
 }
 
-async fn finish_leave(
+/// Runs the steps of a leave in order: the person's data, the key and its sessions, then the
+/// final state. A failed step leaves the record in its leaving state, key name kept, for the
+/// sweep to run again.
+async fn complete_leave(
     env: &dyn HostEnv,
-    t: &Tenant,
+    row: &TenantRow,
     keep_data: bool,
 ) -> Result<LeaveResult, HostRefusal> {
-    let detached = TenantRow {
-        device_key_name: None,
-        state: TenantState::Detached.as_str().into(),
-        detached_at: Some(env.now()),
-        ..t.row.clone()
-    };
-    db_backend()
-        .transition_tenant(&t.row.id, &["active", "held"], &detached)
-        .map_err(db_err)?;
-    let left = async {
-        let result = env
-            .leave_person(&t.row.id, keep_data)
-            .await
-            .map_err(HostRefusal::internal)?;
-        if !keep_data {
-            tombstone(&t.row, env.now())?;
-        }
-        Ok(result)
-    }
-    .await;
-    // The key and its sessions end last, after a failed step too, with nothing awaited
-    // after: ending the session drops the session's calls in flight at their next await,
-    // and this call must still answer. Until here `leaving` refuses the tenant's writes.
-    if let (Some(did), Some(key)) = (&t.row.device_did, &t.row.device_key_name) {
+    let result = env
+        .leave_person(&row.id, keep_data)
+        .await
+        .map_err(HostRefusal::internal)?;
+    // The key and its sessions end last, with nothing awaited after: ending the session drops
+    // the session's calls in flight at their next await, and this call must still answer.
+    if let (Some(did), Some(key)) = (&row.device_did, &row.device_key_name) {
         env.end_device(did, key).map_err(HostRefusal::internal)?;
     }
-    let result = left?;
+    let now = env.now();
+    if keep_data {
+        let detached = TenantRow {
+            device_key_name: None,
+            state: TenantState::Detached.as_str().into(),
+            detached_at: Some(now),
+            ..row.clone()
+        };
+        db_backend()
+            .transition_tenant(&row.id, &["leaving_keep"], &detached)
+            .map_err(db_err)?;
+    } else {
+        tombstone(row, now)?;
+    }
     env.emit(HostEvent::TenantLeft {
-        tenant_id: t.row.id.clone(),
-        did_scid: t.row.did_scid.clone(),
+        tenant_id: row.id.clone(),
+        did_scid: row.did_scid.clone(),
         kept: keep_data,
         cause: "leave".into(),
     });

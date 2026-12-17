@@ -231,8 +231,17 @@ impl HostEnv for LiveEnv {
         tenant_id: &str,
         device: Option<(&str, &str)>,
     ) -> Result<(), String> {
-        if let Some((did, name)) = device {
-            self.end_device(did, name)?;
+        match device {
+            Some((did, name)) => self.end_device(did, name)?,
+            // A join that stopped before its device was recorded may still have made the
+            // person's key: end the key of the person's row, if one exists.
+            None => {
+                if let Ok(user) = crate::db_backend::db_backend().get_user(tenant_id) {
+                    if let Ok(name) = AgentService::wallet_key_for_did(&user.did) {
+                        self.end_device(&user.did, &name)?;
+                    }
+                }
+            }
         }
         delete_tenant_data(tenant_id).await?;
         crate::db_backend::db_backend()
@@ -413,11 +422,32 @@ mod tests {
 
     #[tokio::test]
     async fn undo_first_join_deletes_the_tenant_data_and_row() {
+        crate::test_utils::setup_wallet();
         let (sole, _, _) = tenant_with_data("undo-join", "did:key:undo-join", "did:key:undo-other");
         LiveEnv.undo_first_join("undo-join", None).await.unwrap();
         assert_eq!(owners_of(&sole.uuid), None);
         assert!(crate::db_backend::db_backend()
             .get_user("undo-join")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn undo_of_a_join_with_no_recorded_device_ends_the_key_of_the_row() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let wallet = crate::wallet::wallet_backend();
+        let did = wallet.generate_keypair_named_by_did().unwrap();
+        crate::db_backend::db_backend()
+            .add_user_prehashed("undo-keyed", &did, &unusable_password_hash())
+            .unwrap();
+        assert!(AgentService::wallet_key_for_did(&did).is_ok());
+        LiveEnv.undo_first_join("undo-keyed", None).await.unwrap();
+        assert!(
+            wallet.get_secret_key(&did).is_none(),
+            "the key outlived the undo"
+        );
+        assert!(crate::db_backend::db_backend()
+            .get_user("undo-keyed")
             .is_err());
     }
 }

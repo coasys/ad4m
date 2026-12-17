@@ -8,7 +8,7 @@
 //! Limits: one export and one import at a time per person, 4 exports per hour per person,
 //! chunks of 1 MiB, an import file over [`MAX_IMPORT_BYTES`] refused at `begin`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
@@ -89,6 +89,8 @@ pub struct Prepared {
 struct Export {
     person: String,
     bytes: Vec<u8>,
+    /// The perspectives the file holds: only a caller that may read all of them reads it.
+    perspectives: Vec<String>,
     expires_at: u64,
 }
 
@@ -134,6 +136,7 @@ impl Transfers {
         &mut self,
         person: &str,
         bytes: Vec<u8>,
+        perspectives: Vec<String>,
         now: u64,
     ) -> Result<Prepared, TransferError> {
         self.may_prepare(person, now)?;
@@ -153,6 +156,7 @@ impl Transfers {
             Export {
                 person: person.to_string(),
                 bytes,
+                perspectives,
                 expires_at: prepared.expires_at,
             },
         );
@@ -164,6 +168,7 @@ impl Transfers {
         person: &str,
         export_id: &str,
         index: u32,
+        readable: Option<&BTreeSet<String>>,
         now: u64,
     ) -> Result<String, TransferError> {
         self.purge(now);
@@ -171,6 +176,9 @@ impl Transfers {
             .exports
             .get_mut(export_id)
             .filter(|e| e.person == person)
+            .filter(|e| {
+                readable.is_none_or(|scope| e.perspectives.iter().all(|p| scope.contains(p)))
+            })
             .ok_or(TransferError::NotFound)?;
         let start = (index as usize)
             .checked_mul(CHUNK_BYTES)
@@ -332,15 +340,28 @@ pub fn may_prepare(person: &str, now: u64) -> Result<(), TransferError> {
     transfers().may_prepare(person, now)
 }
 
-/// Keeps `bytes` for `person` to read in chunks. Counts against the hourly limit.
-pub fn prepare(person: &str, bytes: Vec<u8>, now: u64) -> Result<Prepared, TransferError> {
-    transfers().prepare(person, bytes, now)
+/// Keeps `bytes`, the export of `perspectives`, for `person` to read in chunks. Counts against
+/// the hourly limit.
+pub fn prepare(
+    person: &str,
+    bytes: Vec<u8>,
+    perspectives: Vec<String>,
+    now: u64,
+) -> Result<Prepared, TransferError> {
+    transfers().prepare(person, bytes, perspectives, now)
 }
 
-/// Chunk `index` of `person`'s export, base64. Reading the last chunk ends the export; any
-/// chunk renews its 15 minutes.
-pub fn chunk(person: &str, export_id: &str, index: u32, now: u64) -> Result<String, TransferError> {
-    transfers().chunk(person, export_id, index, now)
+/// Chunk `index` of `person`'s export, base64, for a caller that may read the perspectives
+/// in `readable` (`None`: all); an export of others is `NotFound`. Reading the last chunk ends
+/// the export; any chunk renews its 15 minutes.
+pub fn chunk(
+    person: &str,
+    export_id: &str,
+    index: u32,
+    readable: Option<&BTreeSet<String>>,
+    now: u64,
+) -> Result<String, TransferError> {
+    transfers().chunk(person, export_id, index, readable, now)
 }
 
 /// Opens an import of `size` bytes that hash to `sha256`.
