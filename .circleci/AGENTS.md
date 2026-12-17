@@ -190,10 +190,10 @@ signing or deploy secret is not set fails and names it (`.github/actions/require
 unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built. `bump-we.yml`
 keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor
 compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
-downloads it). `publish-images.yml` tests and pushes the `identity-store`
-and `link-server` images on their own tags, and writes the digest into the tag's release
-(`.github/actions/record-image-release`). `deploy-services.yml` deploys those digests to staging and,
-after approval, production, over SSH with a per-environment deploy key (`deploy/services/README.md`).
+downloads it). `services.yml` runs on a push to `staging` or `main`: it tests and pushes the changed `identity-store`
+and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
+deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
+`deploy/services/README.md`). A pull request runs the tests and image builds only.
 The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
 `deploy/services/test/http-ok.test.sh`,
 and shellchecks `deploy/services/`; it does not run
