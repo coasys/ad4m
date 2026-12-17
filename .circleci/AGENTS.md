@@ -159,9 +159,10 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
 
 The APK is built with the identity store (`identityStore`: URL and keys) of
 `rust-executor/src/mainnet_seed.json`, the seed the executor compiles in. Each job belongs to one
-network: the committed seed is staging's, and a production release (`publish.yml`) first runs
-`.github/actions/seal-network`, which writes the production store and `"network": "production"`
-into the seed from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
+network: the committed seed is development's (a build nobody sealed), a staging release
+(`publish_staging.yml`) first runs `.github/actions/seal-network`, which writes `"network": "staging"`
+into it, and a production release (`publish.yml`) the production store and `"network": "production"`
+from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
 `PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
 executor jobs run `scripts/network-seed.cjs check` on the built binary. `build-we.sh` fails on an
 empty store, and when the built app does not hold it.

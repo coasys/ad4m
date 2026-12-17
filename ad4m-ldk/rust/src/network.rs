@@ -1,19 +1,23 @@
 //! The network a build belongs to, shared by the executor and the desktop custody service.
 //!
-//! A build is fixed to one network when it is built. Staging and production keep separate
-//! identity stores, data folders and custody keys, so nothing of one is read by the other. What
-//! each side does with the network (the executor's seed check, custody's folder and secret-store
-//! names) lives in that side's crate.
+//! A build is fixed to one network when it is built. Development, staging and production keep
+//! separate data folders and custody keys, so nothing of one is read by the other, and
+//! three copies can run on one computer at once. The names every side derives from the network
+//! (data folder suffix) live here; what each side does with the network (the
+//! executor's seed check, custody's folder and secret-store names) lives in that side's crate.
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// `staging` or `production`; the JSON form is the lowercase name.
+/// `development`, `staging` or `production`; the JSON form is the lowercase name. A seed or data
+/// folder that names none is staging's. A development build is any build nobody sealed: the
+/// committed seed names `development`, and a release seals it as `staging` or `production`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
+    Development,
     #[default]
     Staging,
     Production,
@@ -22,17 +26,31 @@ pub enum Network {
 impl Network {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Network::Development => "development",
             Network::Staging => "staging",
             Network::Production => "production",
         }
     }
 
+    /// What a per-network folder name appends to its production name: nothing for production
+    /// (which keeps the names every build made before the networks split uses), `-staging` and
+    /// `-dev` for the others. The executor's data folder (`.ad4m`), the CLI's own
+    /// folders (`.ad4m-cli`, `.ad4m-publish`, `ad4m-connect`) take it.
+    pub fn folder_suffix(&self) -> &'static str {
+        match self {
+            Network::Development => "-dev",
+            Network::Staging => "-staging",
+            Network::Production => "",
+        }
+    }
+
     pub fn parse(name: &str) -> Result<Network, String> {
         match name {
+            "development" => Ok(Network::Development),
             "staging" => Ok(Network::Staging),
             "production" => Ok(Network::Production),
             other => Err(format!(
-                "unknown network `{other}`: it is `staging` or `production`"
+                "unknown network `{other}`: it is `development`, `staging` or `production`"
             )),
         }
     }
@@ -58,6 +76,7 @@ mod tests {
 
     #[test]
     fn the_network_is_named_or_refused() {
+        assert_eq!(Network::parse("development"), Ok(Network::Development));
         assert_eq!(Network::parse("staging"), Ok(Network::Staging));
         assert_eq!(Network::parse("production"), Ok(Network::Production));
         assert_eq!("production".parse(), Ok(Network::Production));
@@ -68,12 +87,25 @@ mod tests {
 
     #[test]
     fn the_name_round_trips_through_json_and_display() {
-        for network in [Network::Staging, Network::Production] {
+        for network in [Network::Development, Network::Staging, Network::Production] {
             let json = serde_json::to_string(&network).unwrap();
             assert_eq!(json, format!("\"{}\"", network.as_str()));
             assert_eq!(serde_json::from_str::<Network>(&json).unwrap(), network);
             assert_eq!(network.to_string(), network.as_str());
         }
         assert_eq!(Network::default(), Network::Staging);
+    }
+
+    #[test]
+    fn each_network_has_its_own_folder_suffix() {
+        let all = [Network::Development, Network::Staging, Network::Production];
+        assert_eq!(Network::Production.folder_suffix(), "");
+        assert_eq!(Network::Staging.folder_suffix(), "-staging");
+        assert_eq!(Network::Development.folder_suffix(), "-dev");
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.folder_suffix(), b.folder_suffix());
+            }
+        }
     }
 }

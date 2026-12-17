@@ -516,7 +516,8 @@ mod client_transport_tests {
         assert_shared_check(true);
     }
 
-    /// `ad4m log` reads `~/.ad4m/ad4m.log`. A plaintext remote URL must not
+    /// `ad4m log` reads `ad4m.log` in the executor's default data folder (`~/.ad4m`, or the
+    /// folder of the network this build belongs to). A plaintext remote URL must not
     /// refuse it, and the command must not dial.
     #[tokio::test]
     async fn log_reads_the_file_without_connecting() {
@@ -524,7 +525,8 @@ mod client_transport_tests {
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("HOME");
         std::env::set_var("HOME", home.path());
-        let log_dir = home.path().join(".ad4m");
+        let log_dir = executor_data_path();
+        assert!(log_dir.starts_with(home.path()));
         std::fs::create_dir_all(&log_dir).unwrap();
         std::fs::write(log_dir.join("ad4m.log"), "hello-from-log\n").unwrap();
         let app = ClapApp {
