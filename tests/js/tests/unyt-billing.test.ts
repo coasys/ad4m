@@ -146,54 +146,64 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         });
     }
 
-    /** The host's stored credits of the hosted user, a number whether hosting is free or not. */
-    async function hostCredits(): Promise<number> {
-        return Number((await host.runtime.listUsers()).find((account) => account.email === email)!.remainingCredits);
+    /** The host's stored credits of a hosted user, a number whether hosting is free or not. */
+    async function hostCredits(address: string = email): Promise<number> {
+        return Number((await host.runtime.listUsers()).find((account) => account.email === address)!.remainingCredits);
+    }
+
+    /**
+     * `call`, repeated while it fails with an error that matches `transient`, for up to 180 s. Any
+     * other error fails the test at once (`pollUntil` would treat it as "not yet" and retry it).
+     */
+    async function retryingOn<T>(transient: RegExp, label: string, call: () => Promise<T>): Promise<T> {
+        const deadline = Date.now() + 180_000;
+        for (;;) {
+            try {
+                return await call();
+            } catch (e: any) {
+                if (!transient.test(String(e?.message ?? e)) || Date.now() > deadline) {
+                    throw new Error(`${label}: ${e?.message ?? e}`);
+                }
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
     }
 
     /**
      * The user's payment request of `amount`. Just after an executor start the conductor can still
-     * lack its relay URL, which fails the proposal's DHT read; the executor refuses such a request
-     * before it writes anything, so it is repeated until the network answers.
+     * lack its relay URL ("Connection attempted before home relay URL is known" in the host's log),
+     * which fails the proposal's DHT read; the executor refuses such a request before it writes
+     * anything and answers with its plain "could not create the payment request" (or "still
+     * syncing" before the network definition arrives), so only those are repeated.
      */
-    async function requestPaymentWhenReachable(amount: string) {
-        let result: Awaited<ReturnType<typeof user.agent.requestPayment>> | undefined;
-        await pollUntil(async () => {
-            try {
-                result = await user.agent.requestPayment(amount);
-                return true;
-            } catch (e: any) {
-                if (String(e?.message ?? e).includes("home relay URL is known")) return false;
-                throw e;
-            }
-        }, { timeoutMs: 180_000, intervalMs: 1000, label: `the host proposes ${amount} HF` });
-        return result!;
+    async function requestPaymentWhenReachable(amount: string, asUser: Ad4mClient = user) {
+        return retryingOn(
+            /could not create the payment request|still syncing the Unyt currency network/,
+            `the host proposes ${amount} HF`,
+            () => asUser.agent.requestPayment(amount),
+        );
     }
 
     /** The payer's incoming proposal of `amount` HF, once it is listed. */
-    async function proposalOf(amount: string): Promise<string> {
+    async function proposalOf(amount: string, who: Ad4mClient = payer): Promise<string> {
         let found: any;
         await pollUntil(async () => {
-            const proposals = (await payer.runtime.unytIncomingProposals()) as any[];
+            const proposals = (await who.runtime.unytIncomingProposals()) as any[];
             found = proposals.find((p) => p.amount && Number(Object.values(p.amount)[0]) === Number(amount));
             return !!found;
         }, { timeoutMs: 180_000, intervalMs: 1000, label: `the payer sees the host's proposal of ${amount}` });
         return found.id;
     }
 
-    /** Commits the payer to `proposal`; its cell may not have fetched the global definition yet. */
-    async function commitWhenReady(proposal: string): Promise<string> {
-        let commitment = "";
-        await pollUntil(async () => {
-            try {
-                commitment = await payer.runtime.unytCommit(proposal);
-                return true;
-            } catch (e: any) {
-                if (String(e?.message ?? e).includes("No Global Definition found")) return false;
-                throw e;
-            }
-        }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer's cell sees the global definition" });
-        return commitment;
+    /**
+     * Commits the payer to `proposal`. Its cell may not have fetched the global definition yet, or
+     * the proposal itself (`DepMissingFromDht`: the commitment's dependency has not reached its DHT
+     * view); both pass once gossip arrives, so only those are repeated.
+     */
+    async function commitWhenReady(proposal: string, who: Ad4mClient = payer): Promise<string> {
+        return retryingOn(/No Global Definition found|DepMissingFromDht/, "the payer commits", () =>
+            who.runtime.unytCommit(proposal),
+        );
     }
 
     /** The host's settlement rows of `proposal`: the durable exactly-once guard, read from an export. */
@@ -436,8 +446,8 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             await stopExecutor("host", "SIGKILL");
             expect(await commitWhenReady(proposal)).to.match(/^uhCkk/);
             await startAgain("host");
-            expect(await hostCredits(), "the restart alone credits nothing").to.equal(before);
-
+            // No read between the start and the settlement: the host's 30 s poll may settle the
+            // payment before the test can look, so only the final count and the one row are checked.
             await pollUntil(async () => (await hostCredits()) > before, {
                 timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the restarted host credits the payment",
             });
@@ -542,6 +552,117 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             const rows = await settlementRows(open);
             expect(rows).to.have.length(1);
             expect(rows[0].status).to.equal("settled");
+        });
+    });
+
+    describe("the credit limit of the network", () => {
+        const OVER = "1000001";
+
+        it("does not credit a payment above the limit of the payer", async () => {
+            const credits = await hostCredits();
+            expect((await requestPaymentWhenReachable(OVER)).success).to.equal(true);
+            const proposal = await proposalOf(OVER);
+            const refusal = await payer.runtime.unytCommit(proposal).then(() => null, (e: any) => e);
+            expect(refusal, "the payer's commit above the limit is refused").to.be.instanceOf(RpcError);
+            expect(refusal.message).to.match(/exceeds credit limit/);
+            expect(await hostCredits()).to.equal(credits);
+            expect(await settlementRows(proposal)).to.have.length(0);
+        });
+    });
+
+    describe("payments that are requested at the same time", () => {
+        const email2 = "second-hosted@example.com";
+        let second: Ad4mClient;
+        let secondPayer: Ad4mClient;
+        let secondPayerProcess: ChildProcess;
+
+        before(async () => {
+            // A wallet address belongs to one hosted user, so the second user pays from a third executor.
+            const [api, admin, app] = await getFreePorts(3);
+            ports.push(api, admin, app);
+            registerPorts([api, admin, app]);
+            secondPayerProcess = await startExecutor(
+                path.join(dir, "second-payer"), seedPath, api, admin, app, false, "unyt-billing-second-payer-admin",
+                services.proxyUrl!, services.bootstrapUrl!, services.relayUrl ?? undefined,
+                false, undefined, false, true, true, executorEnv, [], undefined, path.join(dir, "second-payer.log"),
+            );
+            secondPayer = new Ad4mClient(baseUrl(api), "unyt-billing-second-payer-admin");
+            await secondPayer.agent.generate("passphrase");
+            const secondKey = await secondPayer.runtime.unytAgentKey();
+            await secondPayer.runtime.unytJoin(provisionFor(secondKey, "second-payer"));
+            await joined(secondPayer);
+            await pollUntil(async () => ((await secondPayer.runtime.unytStatus()).peers ?? 0) >= 1, {
+                timeoutMs: 180_000, intervalMs: 500, label: "the second payer has a peer",
+            });
+
+            const created = await host.agent.createUser(email2, "password123");
+            expect(created.success, created.error).to.equal(true);
+            second = new Ad4mClient(baseUrl(hostApiPort), await host.agent.loginUser(email2, "password123"));
+            expect(await second.agent.setHotWalletAddress(secondKey)).to.equal(true);
+        });
+
+        after(async () => {
+            await gracefulShutdown(secondPayerProcess, "second payer executor");
+        });
+
+        /** The payer's incoming proposals of `amount` HF. */
+        async function proposalsOf(amount: string): Promise<string[]> {
+            return ((await payer.runtime.unytIncomingProposals()) as any[])
+                .filter((p) => p.amount && Number(Object.values(p.amount)[0]) === Number(amount))
+                .map((p) => p.id);
+        }
+
+        /** Waits for the proposal of each amount, commits to all of them at once, and waits for the credits. */
+        async function commitAllAndWait(amounts: string[], expected: Array<[string, number]>, payers: Ad4mClient[] = amounts.map(() => payer)) {
+            const proposals = await Promise.all(amounts.map((amount, i) => proposalOf(amount, payers[i])));
+            await Promise.all(proposals.map((proposal, i) => commitWhenReady(proposal, payers[i])));
+            for (const [address, credits] of expected) {
+                await pollUntil(async () => (await hostCredits(address)) >= credits, {
+                    timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: `${address} is credited ${credits}`,
+                });
+            }
+            for (const proposal of proposals) {
+                const rows = await settlementRows(proposal);
+                expect(rows, `one settlement row for ${proposal}`).to.have.length(1);
+                expect(rows[0].status).to.equal("settled");
+            }
+            return proposals;
+        }
+
+        it("proposes two requests of one user once each and credits both", async () => {
+            const before = await hostCredits();
+            const results = await Promise.all([requestPaymentWhenReachable("31"), requestPaymentWhenReachable("32")]);
+            expect(results.map((r) => r.amountHOT)).to.deep.equal(["31", "32"]);
+            await commitAllAndWait(["31", "32"], [[email, before + 63]]);
+            expect(await proposalsOf("31"), "answered").to.have.length(0);
+            expect(await hostCredits()).to.equal(before + 63);
+        });
+
+        it("proposes two identical requests of one user once and credits it once", async () => {
+            const before = await hostCredits();
+            const results = await Promise.allSettled([requestPaymentWhenReachable("33"), requestPaymentWhenReachable("33")]);
+            expect(results.some((r) => r.status === "fulfilled"), "one of the requests is served").to.equal(true);
+            for (const r of results) {
+                if (r.status === "rejected") expect(String(r.reason?.message ?? r.reason)).to.match(/no additional proposal was created/);
+            }
+            await pollUntil(async () => (await proposalsOf("33")).length > 0, {
+                timeoutMs: 180_000, intervalMs: 1000, label: "the payer sees the proposal of 33",
+            });
+            expect(await proposalsOf("33"), "one proposal for two identical requests").to.have.length(1);
+            await commitAllAndWait(["33"], [[email, before + 33]]);
+            expect(await hostCredits()).to.equal(before + 33);
+        });
+
+        it("credits two users who pay at the same time, each their own payment", async () => {
+            const [first, other] = [await hostCredits(), await hostCredits(email2)];
+            const results = await Promise.all([
+                requestPaymentWhenReachable("41", user),
+                requestPaymentWhenReachable("42", second),
+            ]);
+            expect(results.map((r) => r.amountHOT)).to.deep.equal(["41", "42"]);
+            await commitAllAndWait(["41", "42"], [[email, first + 41], [email2, other + 42]], [payer, secondPayer]);
+            expect(await hostCredits()).to.equal(first + 41);
+            expect(await hostCredits(email2)).to.equal(other + 42);
         });
     });
 });
