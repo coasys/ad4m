@@ -476,3 +476,124 @@ async fn the_hourly_read_waits_for_a_withdrawal_in_flight() {
     *SESSION.lock().await = None;
     configure("", false).await;
 }
+
+#[test]
+fn the_calls_that_sign_in_and_reach_the_index_are_long() {
+    let map = map();
+    let long: Vec<(&str, bool)> = map
+        .specs()
+        .into_iter()
+        .filter(|s| s.name.starts_with("index."))
+        .map(|s| (s.name.as_str(), s.long))
+        .collect();
+    assert_eq!(
+        long,
+        [
+            ("index.configure", false),
+            ("index.publish", true),
+            ("index.status", true),
+            ("index.withdraw", true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_status_answers_from_one_config_and_one_record() {
+    init_db();
+    configure("http://127.0.0.1:1/v1/index", true).await;
+    store_local(&stored_listing("listed")).unwrap();
+    // A configure and a withdrawal are in flight and hold the lock; the status starts now.
+    let held = LISTING_LOCK.lock().await;
+    let mut status = tokio::spawn(call(
+        "index.status",
+        json!({}),
+        RequestContext::operator_for_test(),
+    ));
+    assert!(tokio::time::timeout(HELD, &mut status).await.is_err());
+    store_config(IndexConfig {
+        url: String::new(),
+        enabled: false,
+    })
+    .unwrap();
+    store_local(&stored_listing("withdrawn")).unwrap();
+    drop(held);
+    let status = status.await.unwrap().unwrap();
+    assert_eq!(status["config"]["enabled"], false);
+    assert_eq!(status["local"]["state"], "withdrawn");
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_fails_at_the_index_is_not_renewed() {
+    init_db();
+    // No index listens: the remote call fails after the stop was recorded.
+    configure("http://127.0.0.1:1/v1/index", true).await;
+    store_local(&stored_listing("listed")).unwrap();
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
+    // A republish does nothing; an answer of the index that still lists it does not undo it.
+    republish_listing().await.unwrap();
+    assert!(!observe(
+        &own_listing("listed", None),
+        false,
+        "http://127.0.0.1:1/v1/index"
+    )
+    .unwrap());
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
+    // The index's own word that it is withdrawn completes it.
+    assert!(observe(
+        &own_listing("withdrawn", None),
+        false,
+        "http://127.0.0.1:1/v1/index"
+    )
+    .unwrap());
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn a_publish_waits_until_the_old_index_has_withdrawn_the_listing() {
+    init_db();
+    let (a, _fa) = start().await;
+    let (b, fb) = start().await;
+    configure(b.url(), true).await;
+    for state in ["listed", "unreachable", "delisted", "withdrawing"] {
+        store_local(&LocalListing {
+            index_url: a.url().into(),
+            ..stored_listing(state)
+        })
+        .unwrap();
+        let err = call(
+            "index.publish",
+            json!({ "name": "n", "description": "", "location": "l", "url": "https://h.example" }),
+            RequestContext::operator_for_test(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 400, "{state}: {}", err.message);
+        assert!(err.message.contains(a.url()), "{}", err.message);
+        assert_eq!(*fb.sessions_opened.lock().unwrap(), 0);
+        assert_eq!(load_local().unwrap().unwrap().index_url, a.url());
+    }
+    // Withdrawn there: the publish goes on to sign in at the new index (it fails here: no
+    // operator), not to the refusal.
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        ..stored_listing("withdrawn")
+    })
+    .unwrap();
+    let err = call(
+        "index.publish",
+        json!({ "name": "n", "description": "", "location": "l", "url": "https://h.example" }),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.message.contains(a.url()), "{}", err.message);
+    configure("", false).await;
+}

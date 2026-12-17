@@ -427,3 +427,16 @@ fn a_listing_is_published_daily_while_it_is_on_the_index() {
         assert_eq!(pending, None);
     }
 }
+
+#[test]
+fn a_url_with_a_query_or_a_fragment_is_refused() {
+    for url in [
+        "https://api.coasys.app/v1/index?x=1",
+        "https://api.coasys.app/v1/index#top",
+        "http://127.0.0.1:9/v1/index?",
+        "http://127.0.0.1:9/v1/index#",
+    ] {
+        let err = IndexClient::new(url).err().unwrap();
+        assert!(matches!(err, IndexError::Malformed(_)), "{url}: {err}");
+    }
+}

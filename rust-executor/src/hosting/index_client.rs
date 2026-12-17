@@ -74,7 +74,8 @@ pub struct LocalListing {
     pub index_url: String,
     pub listing_id: String,
     pub draft: ListingText,
-    /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered.
+    /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
+    /// `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
     pub state: String,
     pub reason: Option<String>,
     /// Unix seconds of the last publish.
@@ -289,6 +290,12 @@ impl IndexClient {
         if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
             return Err(IndexError::Malformed(format!(
                 "the index URL {base} must be https (http only on loopback)"
+            )));
+        }
+        // The endpoint paths are appended to the base: a query or fragment would swallow them.
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(IndexError::Malformed(format!(
+                "the index URL {base} must have no query or fragment"
             )));
         }
         let http = reqwest::Client::builder()

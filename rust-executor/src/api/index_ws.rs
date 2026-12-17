@@ -144,6 +144,14 @@ fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, W
     if known.as_ref().is_some_and(|k| k.index_url != index_url) {
         return Ok(false);
     }
+    // A withdrawal that has begun ends only with the index's word that it is withdrawn: an
+    // answer that still lists it must not make the record renewable again.
+    if known
+        .as_ref()
+        .is_some_and(|k| k.state == "withdrawing" && listing.state != "withdrawn")
+    {
+        return Ok(false);
+    }
     let changed = force
         || known
             .as_ref()
@@ -179,9 +187,8 @@ fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, W
     Ok(true)
 }
 
-/// The client of the configured index; refuses while none is set or it is off.
-fn configured_client() -> Result<IndexClient, WsRpcError> {
-    let config = load_config()?;
+/// The client of the index `config` names; refuses while none is set or it is off.
+fn client_for(config: &IndexConfig) -> Result<IndexClient, WsRpcError> {
     if !config.enabled {
         return Err(WsRpcError::bad_request(
             "the hosting index is off; call index.configure with a url and enabled: true",
@@ -191,6 +198,11 @@ fn configured_client() -> Result<IndexClient, WsRpcError> {
         return Err(WsRpcError::bad_request("no hosting index URL is set"));
     }
     IndexClient::new(&config.url).map_err(index_failure)
+}
+
+/// The client of the configured index.
+fn configured_client() -> Result<IndexClient, WsRpcError> {
+    client_for(&load_config()?)
 }
 
 /// The identity this executor lists for: the operator record's `did:scid`.
@@ -337,6 +349,9 @@ async fn index_configure(params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 }
 
 async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    // One config and one record: the answer is read with the lock a configure, a publish and a
+    // withdrawal hold.
+    let _held = LISTING_LOCK.lock().await;
     let config = load_config()?;
     let scid = crate::db_backend::db_backend()
         .operator_record()
@@ -353,9 +368,7 @@ async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
         index_error: None,
     };
     if config.enabled {
-        let client = configured_client()?;
-        // The read and its observation are one step against a publish or a withdraw.
-        let held = LISTING_LOCK.lock().await;
+        let client = client_for(&config)?;
         let asked = with_session(&client, |s| {
             let client = &client;
             async move { client.me(&s).await }
@@ -381,7 +394,6 @@ async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
             // The index cannot be asked: the status still shows what is known.
             Err(e) => status.index_error = Some(e.message),
         }
-        drop(held);
     }
     Ok(serde_json::to_value(status)?)
 }
@@ -396,6 +408,15 @@ async fn publish_listing(text: ListingText) -> Result<OwnListing, WsRpcError> {
 /// [`publish_listing`] for a caller that holds [`LISTING_LOCK`].
 async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     let client = configured_client()?;
+    // The old index may still hold a listing: the record is the only way to withdraw it.
+    if let Some(old) =
+        load_local()?.filter(|k| k.index_url != client.url() && k.state != "withdrawn")
+    {
+        return Err(WsRpcError::bad_request(format!(
+            "the listing is still at {}; call index.withdraw first (it withdraws there)",
+            old.index_url
+        )));
+    }
     let (ai_models, rates) = models_and_rates()?;
     let sent_hash = rates_hash(&ai_models, &rates);
     let draft = ListingDraft {
@@ -467,6 +488,14 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
         }
         _ => configured,
     };
+    // The renewal stops first: when the index's answer is lost, nothing publishes again. A later
+    // withdraw or status completes it.
+    if let Some(known) = load_local()?.filter(|k| k.state != "withdrawn") {
+        store_local(&LocalListing {
+            state: "withdrawing".into(),
+            ..known
+        })?;
+    }
     with_session(&client, |s| {
         let client = &client;
         async move { client.withdraw(&s).await }
@@ -565,14 +594,18 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // The operator sets which index to use and whether to call it.
     map.method::<IndexConfig, IndexConfig>("index.configure", index_configure)
         .guard(Guard::Operator);
+    // The three calls below may sign in (three requests) and then send one, each up to 15 s.
     // Reads the listing from the index (signing in when needed).
     map.method::<NoParams, IndexStatus>("index.status", index_status)
         .read()
+        .long()
         .guard(Guard::Operator);
     // Publishes the listing, or updates it: models and rates come from this executor.
     map.method::<ListingText, OwnListing>("index.publish", index_publish)
+        .long()
         .guard(Guard::Operator);
     map.method::<NoParams, bool>("index.withdraw", index_withdraw)
+        .long()
         .guard(Guard::Operator);
 }
 

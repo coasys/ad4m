@@ -17,7 +17,8 @@ export type LocalListing = {
  */
 indexUrl: string, listingId: string, draft: ListingText, 
 /**
- * `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered.
+ * `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
+ * `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
  */
 state: string, reason: string | null, 
 /**
