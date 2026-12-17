@@ -92,7 +92,7 @@ async fn set_user_free_access(
     Ok(Value::Bool(true))
 }
 
-async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn create_user(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     use crate::user_management as um;
 
     let body: CreateUserRequest = serde_json::from_value(params)
@@ -125,6 +125,12 @@ async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
                 }));
             }
         }
+    }
+
+    // A new person on a host comes in by the host's sign-up setting; the operator adds
+    // accounts as before.
+    if !ctx.is_operator() {
+        crate::hosting::policy::email_signup()?;
     }
 
     let did =

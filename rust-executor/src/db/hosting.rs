@@ -51,7 +51,7 @@ pub(crate) fn create_hosting_tables(conn: &Connection) -> rusqlite::Result<()> {
             did_scid TEXT NOT NULL,
             device_key_name TEXT,
             device_did TEXT,
-            state TEXT NOT NULL CHECK (state IN ('pending','active','held','detached','deleted')),
+            state TEXT NOT NULL CHECK (state IN ('pending','active','held','leaving_keep','leaving_delete','detached','deleted')),
             joined_via TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             activated_at INTEGER,

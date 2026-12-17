@@ -20,6 +20,9 @@ struct FakeEnv {
     calls: Mutex<Vec<String>>,
     events: Mutex<Vec<HostEvent>>,
     fail_device: bool,
+    /// Whether `leave_person` and `end_device` fail now.
+    fail_leave: Mutex<bool>,
+    fail_end: Mutex<bool>,
     made: Mutex<u32>,
 }
 
@@ -39,6 +42,8 @@ impl FakeEnv {
             calls: Mutex::new(vec![]),
             events: Mutex::new(vec![]),
             fail_device: false,
+            fail_leave: Mutex::new(false),
+            fail_end: Mutex::new(false),
             made: Mutex::new(0),
         }
     }
@@ -105,6 +110,9 @@ impl HostEnv for FakeEnv {
         Ok(())
     }
     fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String> {
+        if *self.fail_end.lock().unwrap() {
+            return Err("wallet locked".into());
+        }
         self.note(format!("end {device_did} {key_name}"));
         Ok(())
     }
@@ -123,6 +131,9 @@ impl HostEnv for FakeEnv {
         ))
     }
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
+        if *self.fail_leave.lock().unwrap() {
+            return Err("store busy".into());
+        }
         self.note(format!("leave {tenant_id} keep={keep_data}"));
         Ok(LeaveResult {
             kept: keep_data,
@@ -761,6 +772,136 @@ async fn leave_keep_detaches_and_keeps_the_data_then_ends_the_key() {
             cause: "leave".into()
         })
     );
+}
+
+/// A leave that stopped before it ended (the data step failed, or the process went down)
+/// stays a leave: the record keeps the key name and the keep or delete choice, writes are
+/// refused from the record alone, and the sweep finishes it.
+#[tokio::test]
+async fn a_leave_that_fails_is_finished_by_the_sweep_with_its_choice_and_key() {
+    for keep in [true, false] {
+        fresh();
+        open(SignupPolicy::Anyone);
+        let env = FakeEnv::new();
+        let joined = active(&env, "a").await;
+        let key = row_of(&joined.tenant_id).row.device_key_name.clone();
+        assert!(key.is_some());
+        *env.fail_leave.lock().unwrap() = true;
+        assert!(leave(&env, &joined.tenant_id, keep).await.is_err());
+
+        let stopped = row_of(&joined.tenant_id);
+        assert!(
+            !matches!(stopped.state, TenantState::Detached | TenantState::Deleted),
+            "keep={keep}: a leave that did not finish is not done: {:?}",
+            stopped.state
+        );
+        assert_eq!(
+            stopped.row.device_key_name, key,
+            "keep={keep}: the key stays"
+        );
+        assert!(!env.calls().iter().any(|c| c.starts_with("end ")));
+        assert!(!is_leaving(&joined.tenant_id));
+        let device = joined.device_did.clone();
+        assert_eq!(
+            admit_call(&device, "perspective.addLink", false),
+            Err(HostRefusal::NotAdmitted),
+            "keep={keep}: a leaving tenant takes no writes, whatever this process remembers"
+        );
+        assert!(admit_call(&device, "perspective.queryLinks", true).is_ok());
+
+        *env.fail_leave.lock().unwrap() = false;
+        sweep_pending(&env).await.unwrap();
+        let done = row_of(&joined.tenant_id);
+        assert_eq!(
+            done.state,
+            if keep {
+                TenantState::Detached
+            } else {
+                TenantState::Deleted
+            }
+        );
+        assert_eq!(done.row.device_key_name, None);
+        let calls = env.calls();
+        assert!(calls.contains(&format!("leave {} keep={keep}", joined.tenant_id)));
+        assert!(
+            calls.contains(&format!(
+                "end {} {}",
+                joined.device_did,
+                key.clone().unwrap()
+            )),
+            "keep={keep}: the sweep ends the key the record kept: {calls:?}"
+        );
+        assert!(matches!(
+            env.events().last(),
+            Some(HostEvent::TenantLeft { kept, cause, .. }) if *kept == keep && cause == "leave"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_leave_whose_key_does_not_end_keeps_its_key_name_until_it_does() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let joined = active(&env, "a").await;
+    let key = row_of(&joined.tenant_id).row.device_key_name.clone();
+    *env.fail_end.lock().unwrap() = true;
+    assert!(leave(&env, &joined.tenant_id, true).await.is_err());
+    let stopped = row_of(&joined.tenant_id);
+    assert_ne!(stopped.state, TenantState::Detached);
+    assert_eq!(stopped.row.device_key_name, key);
+
+    *env.fail_end.lock().unwrap() = false;
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Detached);
+    assert!(env
+        .calls()
+        .contains(&format!("end {} {}", joined.device_did, key.unwrap())));
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_a_leave_that_is_running_to_its_caller() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let joined = active(&env, "a").await;
+    *env.fail_leave.lock().unwrap() = true;
+    assert!(leave(&env, &joined.tenant_id, true).await.is_err());
+    *env.fail_leave.lock().unwrap() = false;
+    leaving().lock().unwrap().insert(joined.tenant_id.clone());
+    sweep_pending(&env).await.unwrap();
+    assert!(!env.calls().iter().any(|c| c.starts_with("leave ")));
+    leaving().lock().unwrap().remove(&joined.tenant_id);
+}
+
+/// A join that stopped between making the person and recording its key has no device DID:
+/// its time still runs out, and the person goes with it.
+#[tokio::test]
+async fn a_pending_record_without_a_device_expires_too() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let row = TenantRow {
+        id: "t-halfway".into(),
+        did_scid: did("a"),
+        device_key_name: None,
+        device_did: None,
+        state: TenantState::Pending.as_str().into(),
+        joined_via: JoinRoute::Anyone.json(),
+        created_at: T0,
+        activated_at: None,
+        detached_at: None,
+        pending_expires_at: Some(T0 + PENDING_SECS),
+    };
+    db_backend().insert_tenant(&row).unwrap();
+    assert!(sweep_pending(&env).await.unwrap().expired.is_empty());
+    env.advance(PENDING_SECS);
+    let report = sweep_pending(&env).await.unwrap();
+    assert_eq!(report.expired, vec!["t-halfway".to_string()]);
+    assert!(tenant("t-halfway").unwrap().is_none());
+    assert!(env
+        .calls()
+        .contains(&"undo t-halfway key=false".to_string()));
 }
 
 #[tokio::test]

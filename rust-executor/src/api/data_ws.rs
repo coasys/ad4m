@@ -2,7 +2,8 @@
 //!
 //! The file is gzip JSON, kept in memory for the client to read in 1 MiB chunks (it never
 //! rests on the host's disk). Each call acts for the caller's own agent: a managed agent's
-//! perspectives, or the main agent's. A `Held` tenant may export (the dispatcher lets
+//! perspectives, or the main agent's, and only those the caller's token may read (an export
+//! of the rest is refused, and its chunks answer only to a token that reads all of them). A `Held` tenant may export (the dispatcher lets
 //! `data.export*` through) but not import. See `hosting/transfer.rs` for the limits.
 
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,12 @@ impl From<TransferError> for WsRpcError {
     }
 }
 
+/// The perspectives the caller's token may read (`None`: all). The guard admits a token with
+/// READ on any one perspective, so an export narrows to this scope, as `perspective.all` does.
+fn readable_perspectives(ctx: &RequestContext) -> Option<std::collections::BTreeSet<String>> {
+    pointers_covered(&ctx.session.capabilities(), PERSPECTIVE, READ)
+}
+
 async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: DataExportPrepareParams = params(raw)?;
     let who = person(&ctx);
@@ -190,6 +197,7 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     let file = export_owned(
         ctx.user_did(),
         p.perspectives.as_deref(),
+        readable_perspectives(&ctx).as_ref(),
         &crate::agent::did(),
         did_scid,
         &who,
@@ -200,7 +208,12 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
         ExportError::NotYours(uuid) => TransferError::NotYours(uuid).into(),
         ExportError::Failed(why) => WsRpcError::internal(why),
     })?;
-    let prepared = transfer::prepare(&who, transfer::encode(&file)?, now)?;
+    let prepared = transfer::prepare(
+        &who,
+        transfer::encode(&file)?,
+        file.perspectives.iter().map(|p| p.uuid.clone()).collect(),
+        now,
+    )?;
     value(DataExportPrepared {
         export_id: prepared.export_id,
         size: prepared.size,
@@ -212,7 +225,13 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
 
 async fn export_chunk(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: DataExportChunkParams = params(raw)?;
-    let data = transfer::chunk(&person(&ctx), &p.export_id, p.index, now_secs())?;
+    let data = transfer::chunk(
+        &person(&ctx),
+        &p.export_id,
+        p.index,
+        readable_perspectives(&ctx).as_ref(),
+        now_secs(),
+    )?;
     value(DataChunk { data })
 }
 
