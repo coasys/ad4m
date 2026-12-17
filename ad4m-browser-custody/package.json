@@ -27,7 +27,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test tests-js/"
+    "test:fixture": "node --test tests-js/"
   },
   "repository": {
     "type": "git",

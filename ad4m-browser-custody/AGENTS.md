@@ -64,6 +64,9 @@ checked in Chrome: serve `pkg/` over HTTP (any static server, `.wasm` as `applic
 `openDeviceKey({ storeUrl, storeKeys })` with the `url` and `storeKeys` the fixture prints, then
 `create`, `join({ link })`, `waitJoined`, `devices`, `signSession`.
 
+`tests-js` needs the built `pkg/` and cargo, so its script is `test:fixture`, not `test`: the
+workspace's `pnpm test` (CI's js-unit-tests, Node only) does not run it.
+
 ## Loading it
 
 ```js
