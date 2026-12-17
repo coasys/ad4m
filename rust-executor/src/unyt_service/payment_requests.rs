@@ -53,20 +53,28 @@ pub(crate) fn reserve(
     Ok((key, fresh, claim))
 }
 
-/// Fail before reserving an identity when the host cannot dispatch a proposal yet.
-pub(crate) async fn prepare() -> Result<String, AnyError> {
+/// Fail before reserving an identity when the host cannot dispatch a proposal yet. Returns
+/// the exact cell the proposal must be dispatched on; the intent is bound to its identity.
+pub(crate) async fn prepare() -> Result<holochain::prelude::CellId, AnyError> {
     running_holochain_service().await?;
     ensure_installed().await?;
     let cell = live_alliance_cell().await?;
-    let dna = cell.dna_hash().to_string();
-    resolve_hf_unit_index_for(&dna).await?;
-    Ok(cell_identity(&dna, &get_or_create_agent_key().await?))
+    resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?;
+    Ok(cell)
 }
 
 /// The cell an intent is dispatched on: its DNA and the agent key that authors
 /// its proposals. A replacement of either makes a different cell.
 fn cell_identity(dna: &str, agent: &str) -> String {
     format!("{dna}/{agent}")
+}
+
+/// [`cell_identity`] of a cell the conductor runs.
+pub(crate) fn cell_identity_of(cell: &holochain::prelude::CellId) -> String {
+    cell_identity(
+        &cell.dna_hash().to_string(),
+        &cell.agent_pubkey().to_string(),
+    )
 }
 
 pub(crate) fn is_intent(hash: &str) -> bool {
@@ -346,6 +354,83 @@ mod tests {
         let row = db.get_payment_request_by_hash(&unbound).unwrap().unwrap();
         walk_empty("dnaA/agent", row).await;
         assert_eq!(status(&unbound), "pending");
+    }
+
+    fn cell(dna: u8, agent: u8) -> holochain::prelude::CellId {
+        holochain::prelude::CellId::new(
+            holochain::prelude::DnaHash::from_raw_32(vec![dna; 32]),
+            holochain::prelude::AgentPubKey::from_raw_32(vec![agent; 32]),
+        )
+    }
+
+    #[test]
+    fn dispatch_refuses_any_cell_but_the_prepared_one() {
+        let a = cell(1, 1);
+        ensure_proposal_cell(&a, &cell(1, 1)).unwrap();
+        for live in [cell(2, 1), cell(1, 2)] {
+            let error = ensure_proposal_cell(&a, &live).unwrap_err();
+            assert!(proposal_definitely_rejected(&error), "{error}");
+        }
+        assert!(proposal_definitely_rejected(&anyhow!(
+            "Unyt cell changed before dispatch; no zome call was sent, retry on the current cell"
+        )));
+    }
+
+    #[tokio::test]
+    async fn proposal_made_on_a_survives_replacement_to_b_and_back() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        let did = format!("did:key:aba-{}", uuid::Uuid::new_v4());
+        let (a, b) = (cell(1, 1), cell(2, 1));
+        // The proposal was created on A (the cell the intent is bound to); attaching its
+        // hash failed and the process restarted. The conductor ran B, then A again.
+        let (key, fresh, claim) = reserve(&did, "6", &cell_identity_of(&a)).unwrap();
+        assert!(fresh);
+        drop(claim);
+        CREATORS.lock().unwrap().remove(&key);
+        let row = db.get_payment_request_by_hash(&key).unwrap().unwrap();
+        let note = intent_note(&key, &did, "6");
+        let creator = a.agent_pubkey().to_string();
+        let a_history = json!({"items":[{"id":"made-on-a","tx_type":"Proposal","creator":creator,"details":{"Proposal":{"payload":{"SimpleNote":note}}}}],"end_of_chain":true});
+        // B's complete history has no note: the row stays.
+        reconcile_with(
+            vec![row.clone()],
+            &creator,
+            &cell_identity_of(&b),
+            |_| async { Ok(json!({"items":[],"end_of_chain":true})) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_payment_request_by_hash(&key)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        // Back on A, its history holds the note: the proposal is attached, not rejected.
+        reconcile_with(
+            vec![row],
+            &creator,
+            &cell_identity_of(&a),
+            |_| {
+                let page = a_history.clone();
+                async move { Ok(page) }
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_payment_request_by_hash("made-on-a")
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
     }
 
     #[tokio::test]

@@ -128,17 +128,29 @@ async fn request_payment(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
                 .await
                 .map_err(|e| WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)))
         },
-        |amount, wallet, note| async move {
-            crate::unyt_service::create_proposal(&amount, &wallet, Some(&note))
+        |cell, amount, wallet, note| async move {
+            crate::unyt_service::create_proposal(cell, &amount, &wallet, Some(&note))
                 .await
-                .map_err(|e| ProposalFailure {
-                    definite: crate::unyt_service::proposal_definitely_rejected(&e),
-                    error: WsRpcError::internal(crate::unyt_service::proposal_error_message(&e)),
-                })
+                .map_err(|e| proposal_failure(&e))
         },
         |intent, hash| crate::db_backend::db_backend().attach_payment_proposal(intent, hash),
     )
     .await
+}
+
+fn proposal_failure(e: &deno_core::anyhow::Error) -> ProposalFailure {
+    ProposalFailure {
+        definite: crate::unyt_service::proposal_definitely_rejected(e),
+        error: WsRpcError::internal(crate::unyt_service::proposal_error_message(e)),
+    }
+}
+
+#[cfg(test)]
+fn test_cell(dna: u8, agent: u8) -> holochain::prelude::CellId {
+    holochain::prelude::CellId::new(
+        holochain::prelude::DnaHash::from_raw_32(vec![dna; 32]),
+        holochain::prelude::AgentPubKey::from_raw_32(vec![agent; 32]),
+    )
 }
 
 // Keep the external calls replaceable in tests; validation and durable tracking are the
@@ -158,8 +170,8 @@ where
     request_payment_prepared_with(
         params,
         ctx,
-        || async { Ok("test-cell".to_string()) },
-        |amount, wallet, note| async move {
+        || async { Ok(test_cell(1, 1)) },
+        |_, amount, wallet, note| async move {
             create_proposal(amount, wallet, note)
                 .await
                 .map_err(ProposalFailure::from)
@@ -178,8 +190,8 @@ async fn request_payment_prepared_with<P, Prep, F, Fut, T>(
 ) -> Result<Value, WsRpcError>
 where
     P: FnOnce() -> Prep,
-    Prep: std::future::Future<Output = Result<String, WsRpcError>>,
-    F: FnOnce(String, String, String) -> Fut + Send + 'static,
+    Prep: std::future::Future<Output = Result<holochain::prelude::CellId, WsRpcError>>,
+    F: FnOnce(holochain::prelude::CellId, String, String, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<String, ProposalFailure>> + Send + 'static,
     T: FnOnce(&str, &str) -> crate::db::Ad4mDbResult<()> + Send + 'static,
 {
@@ -216,12 +228,13 @@ where
     // network anyway), never the user's email.
     // Definite pre-dispatch failures (offline, not joined, or syncing) create no intent.
     let cell = prepare().await?;
+    let identity = crate::unyt_service::payment_requests::cell_identity_of(&cell);
     let amount = crate::unyt_service::normalize_payment_amount(amount).expect("validated amount");
     let did = did.to_string();
     // The durable intent predates dispatch. A retry reuses an outstanding request,
     // including one whose proposal exists but whose hash has not yet been attached.
     let (intent, fresh, mut claim) =
-        crate::unyt_service::payment_requests::reserve(&did, &amount, &cell)
+        crate::unyt_service::payment_requests::reserve(&did, &amount, &identity)
             .map_err(|e| WsRpcError::internal(format!("Failed to reserve payment request: {e}")))?;
     if !fresh {
         if crate::unyt_service::payment_requests::is_intent(&intent) {
@@ -237,7 +250,7 @@ where
     // creation and attachment. The intent remains recoverable even if attachment fails.
     tokio::spawn(async move {
         let result = async {
-            let hash = match create_proposal(amount.clone(), wallet, note).await {
+            let hash = match create_proposal(cell, amount.clone(), wallet, note).await {
                 Ok(hash) => hash,
                 Err(failure) => {
                     if failure.definite {
@@ -454,6 +467,120 @@ mod tests {
         crate::db_backend::db_backend().attach_payment_proposal(intent, hash)
     }
 
+    /// The dispatch the real closure makes, with a live cell the test controls: the same
+    /// refusal (`ensure_proposal_cell`) and the same failure classification.
+    async fn dispatch_on_live(
+        live: &std::sync::Mutex<holochain::prelude::CellId>,
+        dispatched_on: &std::sync::Mutex<Vec<holochain::prelude::CellId>>,
+        cell: holochain::prelude::CellId,
+    ) -> Result<String, ProposalFailure> {
+        let live = live.lock().unwrap().clone();
+        crate::unyt_service::ensure_proposal_cell(&cell, &live)
+            .map_err(|e| proposal_failure(&e))?;
+        dispatched_on.lock().unwrap().push(cell);
+        Ok("cell-bound-proposal".to_string())
+    }
+
+    fn pending_intent_of(did: &str) -> Option<String> {
+        crate::db_backend::db_backend()
+            .get_pending_payment_requests()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.agent_did == did)
+            .and_then(|r| r.proposal_action_hash)
+    }
+
+    #[tokio::test]
+    async fn replacement_between_prepare_and_dispatch_refuses_and_releases_the_intent() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let did = "did:key:hosting-payment-test";
+        let (a, b) = (test_cell(1, 1), test_cell(2, 1));
+        let live = Arc::new(std::sync::Mutex::new(a.clone()));
+        let dispatched_on = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bound_at_dispatch = Arc::new(std::sync::Mutex::new(None));
+        let err = request_payment_prepared_with(
+            json!({"amountHOT":"4"}),
+            ctx,
+            {
+                let (live, a) = (live.clone(), a.clone());
+                move || async move {
+                    // The conductor replaces the cell after prepare observed A.
+                    *live.lock().unwrap() = b;
+                    Ok(a)
+                }
+            },
+            {
+                let (live, dispatched_on, bound) = (
+                    live.clone(),
+                    dispatched_on.clone(),
+                    bound_at_dispatch.clone(),
+                );
+                move |cell, _, _, _| async move {
+                    let intent = pending_intent_of("did:key:hosting-payment-test").unwrap();
+                    *bound.lock().unwrap() = crate::db_backend::db_backend()
+                        .payment_intent_cell(&intent)
+                        .unwrap();
+                    dispatch_on_live(&live, &dispatched_on, cell).await
+                }
+            },
+            track_must_not_run,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("could not create"), "{}", err.message);
+        assert!(dispatched_on.lock().unwrap().is_empty(), "no proposal on B");
+        assert_eq!(
+            bound_at_dispatch.lock().unwrap().as_deref(),
+            Some(crate::unyt_service::payment_requests::cell_identity_of(&a).as_str()),
+            "the intent stayed bound to the prepared cell"
+        );
+        assert!(
+            pending_intent_of(did).is_none(),
+            "the refusal released the intent"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_failure_leaves_the_intent_bound_to_the_cell_the_proposal_was_made_on() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let did = "did:key:hosting-payment-test";
+        let a = test_cell(1, 1);
+        let live = Arc::new(std::sync::Mutex::new(a.clone()));
+        let dispatched_on = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err =
+            request_payment_prepared_with(
+                json!({"amountHOT":"9"}),
+                ctx,
+                {
+                    let a = a.clone();
+                    move || async move { Ok(a) }
+                },
+                {
+                    let (live, dispatched_on) = (live.clone(), dispatched_on.clone());
+                    move |cell, _, _, _| async move {
+                        dispatch_on_live(&live, &dispatched_on, cell).await
+                    }
+                },
+                |_, _| Err(deno_core::anyhow::anyhow!("disk")),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("failed to persist"), "{}", err.message);
+        let created_on = dispatched_on.lock().unwrap().clone();
+        assert_eq!(created_on, vec![a]);
+        let intent = pending_intent_of(did).expect("the intent stays for recovery");
+        assert_eq!(
+            crate::db_backend::db_backend()
+                .payment_intent_cell(&intent)
+                .unwrap()
+                .as_deref(),
+            Some(crate::unyt_service::payment_requests::cell_identity_of(&created_on[0]).as_str()),
+            "the durable row names the cell of the created proposal"
+        );
+    }
+
     #[tokio::test]
     async fn payment_validation_refuses_free_host_missing_identity_invalid_amount_and_wallet() {
         let _serial = PAYMENT_TEST_LOCK.lock().await;
@@ -581,7 +708,7 @@ mod tests {
             json!({"amountHOT":"6"}),
             ctx,
             || async { Err(WsRpcError::internal("host still syncing")) },
-            |a, w, n| async move {
+            |_, a, w, n| async move {
                 proposal_must_not_run(a, w, n)
                     .await
                     .map_err(ProposalFailure::from)
@@ -605,8 +732,8 @@ mod tests {
         let err = request_payment_prepared_with(
             json!({"amountHOT":"5.0"}),
             ctx.clone(),
-            || async { Ok("test-cell".to_string()) },
-            |_, _, _| async {
+            || async { Ok(test_cell(1, 1)) },
+            |_, _, _, _| async {
                 Err(ProposalFailure {
                     error: WsRpcError::internal("conductor rejected proposal"),
                     definite: true,

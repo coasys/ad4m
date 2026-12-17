@@ -1736,18 +1736,21 @@ async fn resolve_hf_unit_index_for(dna_hash: &str) -> Result<String, AnyError> {
 #[error("{0}")]
 struct ProposalNotDispatched(#[source] AnyError);
 
-/// Create a payment proposal targeting a user's HoloFuel agent key.
-/// Returns the proposal action hash.
+/// Create a payment proposal targeting a user's HoloFuel agent key, on `cell` and no other.
+/// The caller chose `cell` (for a payment request, the cell its intent is bound to); a live
+/// cell that is no longer `cell` refuses the call before any zome call, with the HF unit
+/// resolved for `cell`'s DNA. Returns the proposal action hash.
 pub async fn create_proposal(
+    cell: holochain::prelude::CellId,
     amount_hot: &str,
     counterparty_agent_key: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
-    let (cell, payload) = async {
+    let payload = async {
         let mut amount = BTreeMap::new();
         // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
         ensure_installed().await?;
-        let cell = live_alliance_cell().await?;
+        ensure_proposal_cell(&cell, &live_alliance_cell().await?)?;
         amount.insert(
             resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?,
             amount_hot.to_string(),
@@ -1760,15 +1763,34 @@ pub async fn create_proposal(
             lane_definitions: vec![],
         };
 
-        Ok::<_, AnyError>((cell, encode_payload(&input)?))
+        encode_payload(&input)
     }
     .await
     .map_err(|error| AnyError::new(ProposalNotDispatched(error)))?;
 
+    // The conductor compares the cell once more when it dispatches, closing the gap between
+    // the check above and the call.
     let result = call_zome_on_cell("create_proposal", Some(payload), true, Some(cell)).await?;
     log::trace!("🐝 create_proposal raw result: {:?}", result);
 
     created_action_hash(result, "create_proposal")
+}
+
+/// A proposal is created on the cell it was prepared for. A live cell that differs (another
+/// DNA, or the same DNA under another agent key) refuses before dispatch: the proposal would
+/// land on a chain the caller's durable record does not name. The refusal is definite.
+pub(crate) fn ensure_proposal_cell(
+    expected: &holochain::prelude::CellId,
+    live: &holochain::prelude::CellId,
+) -> Result<(), AnyError> {
+    if expected != live {
+        return Err(AnyError::new(ProposalNotDispatched(anyhow!(
+            "the alliance cell {} was replaced by {} before dispatch; no proposal was created",
+            payment_requests::cell_identity_of(expected),
+            payment_requests::cell_identity_of(live)
+        ))));
+    }
+    Ok(())
 }
 
 /// What a failed `create_proposal` means for the paying user. A host that never joined
@@ -1894,6 +1916,7 @@ pub(crate) fn proposal_definitely_rejected(error: &AnyError) -> bool {
         "Cell is not provisioned or cloned",
         "Unauthorized zome call:",
         "Authentication failed for zome call:",
+        "Unyt cell changed before dispatch;",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))
@@ -1928,7 +1951,9 @@ async fn send_hot_inner(
 ) -> Result<String, AnyError> {
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
-    let proposal_hash = create_proposal(&neg_amount, recipient_agent_key, note).await?;
+    ensure_installed().await?;
+    let cell = live_alliance_cell().await?;
+    let proposal_hash = create_proposal(cell, &neg_amount, recipient_agent_key, note).await?;
 
     // Track in DB so the poller can auto-accept when commitment arrives
     crate::db_backend::db_backend()
