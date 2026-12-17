@@ -73,3 +73,53 @@ shellcheck on composite action scripts, and `node --test scripts/network-seed.te
 A real public download at dev `5d2dc16e9ecbdda0331169549174ab751cd58976` verified checksum,
 400778160-byte decompressed size, startup (`ad4m 0.13.1-staging.29`) and development seed.
 No signing or full multi-platform app build is claimed by those checks.
+
+## Optional Marvin GitHub runners
+
+The four Linux build jobs (`executor-linux`, `electron-linux`, `android`, `web`) select
+`[self-hosted, linux, x64, marvin-gh]` **only** when unpublished, repository variable
+`USE_SELF_HOSTED` is exactly `true`, and either there is no PR event (push/dispatch) or
+the PR head repository's full name equals `github.repository`. Missing PR-head metadata
+fails closed. The reusable workflow's `github` context belongs to its caller, so no
+caller-supplied trusted/fork boolean is needed. Fork PRs, a missing/false variable, and
+all `publish: true` releases select `ubuntu-latest`. The hosted fetch-only probe stays
+on Ubuntu 24.04; macOS routing is unchanged. Builds remain GitHub Actions jobs, not
+CircleCI jobs. Three matching slots can execute at most three jobs concurrently.
+
+**A human must enable this** in coasys/ad4m → Settings → Secrets and variables → Actions
+→ Variables → repository variable `USE_SELF_HOSTED=true`. It is a nonsecret switch;
+this PR does not set it. Delete it or change its value to disable new self-hosted jobs.
+Already-running or queued jobs are not migrated automatically.
+
+Runner provisioning prerequisites (operator-owned, not global installs in build jobs):
+- Separate runner installations/work directories/tool caches and unique runner names
+  for the three slots. Do not share `_work`/`_tool` between installations. Each slot
+  needs Docker access for the existing executor build container.
+- Ubuntu 24.04-compatible x64 userspace (glibc >= 2.39 for the downloaded executor),
+  Bash, Python 3, Git, curl/unzip, rustup on PATH, native build tools/CMake/pkg-config,
+  OpenSSL development headers, and `libfuse.so.2` for AppImage packaging. No runtime
+  apt install is done on the persistent host; missing FUSE fails with an operator hint.
+- The source executor container keeps its existing toolchain/image. Its always-cleanup
+  uses root or the image's passwordless sudo to restore checkout ownership to the host
+  work-directory owner; the host-native job must not inherit container-owned files.
+
+Checkout explicitly cleans/reset state, and always-cleanup removes ignored/untracked
+products (including WE, node_modules and targets). Shared workspaces are prohibited;
+cleaning is scoped to the runner's own checkout. Cleanup after a lost runner process
+is not guaranteed; the next checkout cleans again. Host-native jobs disable persisted
+checkout credentials. Bare-runner mutable Cargo/Rustup/npm/pnpm/Gradle/Electron/XDG and
+Android state goes under `<runner-work-root>/.we-runner-cache/<runner-name>/`, outside
+the cleaned checkout. GitHub's setup-node/setup-java tool cache remains the slot's own
+runner-provisioned tool cache (no reserved `RUNNER_*` overrides). pnpm installs into
+`runner.temp`; cargo-ndk 4.1.2 installs/checks a slot-local `--root`, not shared Cargo bin.
+
+Android setup idempotently installs command-line tools, API 36, build-tools 36.0.0 and
+NDK 27.2.12479018 in the slot's SDK; SDK user state/licenses and Gradle state are isolated
+as well. The source executor's mutable tool state remains in its per-job container,
+not the host's default Rust/npm directories. Three slots therefore do not concurrently
+modify a global cargo install, SDK, Gradle cache or package-manager configuration.
+
+`bash scripts/setup-we-runner.test.sh` verifies three disjoint slot caches and repeatable
+setup. Actual runner provisioning, SDK downloads and complete apps still require a live
+GitHub run after the operator enables the variable; local syntax/unit tests are not proof
+that Marvin's runner fleet is provisioned correctly.
