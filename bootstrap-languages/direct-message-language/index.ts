@@ -1,139 +1,172 @@
 /**
  * # Direct Message Language
  *
- * DM language backed by Holochain DNA. Implements the direct-message
- * capability (directMessage* flat exports) which is a runtime-retained
- * feature not in the v1.0 capability spec — so those exports sit
- * alongside the `defineLanguage()` ones.
+ * One agent's inbox, as a template: `recipient_did` names the agent, and
+ * applying the template gives each agent a language (and a Holochain network)
+ * of its own. It composes the standard capabilities
+ * (docs-src/ad4m-social-conventions.md, "The DM inbox pattern"):
+ *
+ * - perspective-commit: a sender leaves message links in the inbox, where
+ *   they wait while the recipient is offline.
+ * - telepresence: a sender signals message links to the recipient while it
+ *   is online, and reads its status; the recipient sets that status.
+ * - perspective-sync: the recipient reads its inbox. Recipient only.
+ *
+ * A message link is sealed to the recipient's DID before it leaves the
+ * sender (src/messages.ts), so the network holds only ciphertext and only
+ * the recipient's executor, acting as the recipient, opens it.
  */
 
 import {
     defineLanguage,
     agentDid,
-    agentCreateSignedExpression,
+    agentSign,
+    agentOpenSealed,
     holochainRegisterDnas,
     holochainCall,
+    emitTelepresenceSignal,
 } from "@coasys/ad4m-ldk";
 import { BUNDLE, DNA_ROLE, ZOME_NAME } from "./build/happ.js";
+import {
+    messageOf,
+    openMessage,
+    openMessages,
+    sealMessage,
+    type LinkExpression,
+    type PerspectiveExpression,
+    type SealedBox,
+} from "./src/messages.ts";
 
 //!@ad4m-template-variable
 const recipient_did = "<not templated yet>";
 
-let messageCallbacks: ((msg: any) => Promise<void>)[] = [];
+const dnaBundle = Buffer.from(BUNDLE, "base64");
 
-async function handleSignal(signal: any): Promise<void> {
-    console.debug("DM Language got HC signal:", signal);
-    let payload = signal.payload;
-    try {
-        const str = signal.payload.toString();
-        const cropped = str.substring(str.indexOf("{"));
-        payload = JSON.parse(cropped);
-    } catch (e) {
-        console.error(e);
-    }
-    for (const cb of messageCallbacks) {
-        await cb(payload);
+function call(fnName: string, payload: unknown = null): Promise<any> {
+    return holochainCall(DNA_ROLE, ZOME_NAME, fnName, payload);
+}
+
+function onlyRecipient(what: string): void {
+    if (agentDid() !== recipient_did) {
+        throw new Error(`Only the recipient ${recipient_did} may ${what}`);
     }
 }
 
-function onlyRecipient(): void {
-    const did = agentDid();
-    console.log(recipient_did, did);
-    if (recipient_did !== did) throw new Error("Only recipient can call this function!");
+/**
+ * Registers the recipient's Holochain agent in this network, signed with the
+ * recipient's DID key, so senders can signal it and ask for its status. Once
+ * per agent: the DNA skips an agent it knows.
+ */
+async function ensureRegistered(): Promise<void> {
+    if (await call("is_registered")) return;
+    const payload: number[] = await call("recipient_agent_registration_payload");
+    const signature = agentSign(Uint8Array.from(payload));
+    await call("register_recipient_agent", Array.from(signature as ArrayLike<number>));
+}
+
+/** Seals each message link and hands the box to `send`. */
+async function deliver(links: LinkExpression[], send: "send_inbox" | "send_p2p"): Promise<void> {
+    const sealed = links.map((link) => sealMessage(link, recipient_did));
+    for (const box of sealed) await call(send, box);
+}
+
+function open(box: SealedBox): string {
+    return agentOpenSealed(box);
 }
 
 const language = defineLanguage({
     name: "direct-message-language",
-    version: "0.1.0",
+    version: "0.2.0",
+    isPublic: false,
 
     async init() {
-        const dnaBundle = Buffer.from(BUNDLE, "base64");
-        await holochainRegisterDnas([
-            {
-                file: dnaBundle,
-                nick: DNA_ROLE,
-                zomeCalls: [
-                    [ZOME_NAME, "send_p2p"],
-                    [ZOME_NAME, "send_inbox"],
-                    [ZOME_NAME, "set_status"],
-                    [ZOME_NAME, "get_status"],
-                    [ZOME_NAME, "fetch_inbox"],
-                    [ZOME_NAME, "inbox"],
-                ],
-            } as any,
-        ]);
+        await holochainRegisterDnas([{ nick: DNA_ROLE, bundle: dnaBundle } as any]);
     },
 
-    async teardown() {
-        messageCallbacks = [];
+    async teardown() {},
+
+    commit: {
+        async commit(diff) {
+            if (diff.removals?.length) {
+                throw new Error("An inbox takes no removals: nothing sent can be taken back");
+            }
+            await deliver(diff.additions as LinkExpression[], "send_inbox");
+        },
     },
 
-    interactions() { return []; },
+    sync: {
+        async sync() {
+            onlyRecipient("read the inbox");
+            await ensureRegistered();
+            const sealed: SealedBox[] = await call("fetch_inbox");
+            return { additions: openMessages(sealed, recipient_did, open), removals: [] };
+        },
+        async render() {
+            onlyRecipient("read the inbox");
+            await ensureRegistered();
+            const sealed: SealedBox[] = await call("inbox");
+            return { links: openMessages(sealed, recipient_did, open) };
+        },
+        currentRevision() {
+            return null;
+        },
+    },
 
-    handleHolochainSignal: handleSignal,
+    telepresence: {
+        async setOnlineStatus(status) {
+            onlyRecipient("set the status");
+            await ensureRegistered();
+            await call("set_status", JSON.stringify(status));
+        },
+        async getOnlineAgents() {
+            const status: string | null = await call("get_status");
+            return status ? [{ did: recipient_did, status: JSON.parse(status) }] : [];
+        },
+        async sendSignal(remoteDid, payload) {
+            if (remoteDid !== recipient_did) {
+                throw new Error(`This inbox signals only its recipient ${recipient_did}`);
+            }
+            await deliver((payload as PerspectiveExpression).data.links, "send_p2p");
+            return {};
+        },
+        async sendBroadcast(payload) {
+            // The recipient is the network's only listener.
+            await deliver((payload as PerspectiveExpression).data.links, "send_p2p");
+            return {};
+        },
+    },
+
+    /**
+     * A message signalled to the recipient: the zome kept it, sealed, on the
+     * recipient's chain. The signal of a user's cell arrives as that user, so
+     * the recipient opens it here and hands the message to the runtime.
+     */
+    async handleHolochainSignal(signal: any) {
+        const sealed = signal?.payload?.direct_message as SealedBox | undefined;
+        if (!sealed || agentDid() !== recipient_did) return;
+        try {
+            const link = openMessage(sealed, recipient_did, open);
+            emitTelepresenceSignal(messageOf(link, recipient_did), recipient_did);
+        } catch (e) {
+            console.warn(`direct-message-language: a signalled message does not open: ${e}`);
+        }
+    },
 });
 
 export const {
     name,
     version,
+    isPublic,
     init,
     teardown,
-    interactions,
+    perspectiveCommit,
+    perspectiveSyncSync,
+    perspectiveSyncRender,
+    perspectiveSyncCurrentRevision,
+    telepresenceSetOnlineStatus,
+    telepresenceGetOnlineAgents,
+    telepresenceSendSignal,
+    telepresenceSendBroadcast,
     handleHolochainSignal,
 } = language;
 
-// =============================================================================
-// Direct Message capability — runtime-retained flat exports, not in the v1 spec
-// =============================================================================
-
-export function directMessageRecipient(): string {
-    return recipient_did;
-}
-
-export async function directMessageStatus(): Promise<any> {
-    let status = null;
-    try {
-        status = await holochainCall(DNA_ROLE, ZOME_NAME, "get_status", null);
-    } catch (e) {
-        console.debug("DirectMessage Language couldn't get status:", e);
-    }
-    return status;
-}
-
-export async function directMessageSendP2P(message: any): Promise<any> {
-    try {
-        const messageExpression = agentCreateSignedExpression(message);
-        await holochainCall(DNA_ROLE, ZOME_NAME, "send_p2p", messageExpression);
-        return messageExpression;
-    } catch (e) {
-        console.error("Direct Message Language: Error sending p2p to", recipient_did);
-    }
-}
-
-export async function directMessageSendInbox(message: any): Promise<any> {
-    try {
-        const messageExpression = agentCreateSignedExpression(message);
-        await holochainCall(DNA_ROLE, ZOME_NAME, "send_inbox", messageExpression);
-        return messageExpression;
-    } catch (e) {
-        console.error("Direct Message Language: Error sending to inbox of", recipient_did);
-    }
-}
-
-export async function directMessageSetStatus(status: any): Promise<void> {
-    onlyRecipient();
-    const statusExpression = agentCreateSignedExpression(status);
-    await holochainCall(DNA_ROLE, ZOME_NAME, "set_status", statusExpression);
-}
-
-export async function directMessageInbox(filter?: string): Promise<any[]> {
-    onlyRecipient();
-    await holochainCall(DNA_ROLE, ZOME_NAME, "fetch_inbox", null);
-    return (await holochainCall(DNA_ROLE, ZOME_NAME, "inbox", filter)) as any[];
-}
-
-export function directMessageAddMessageCallback(callback: (msg: any) => Promise<void>): void {
-    console.log("adding callback on dm language");
-    onlyRecipient();
-    messageCallbacks.push(callback);
-}
