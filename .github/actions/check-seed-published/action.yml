@@ -50,7 +50,7 @@ runs:
         }
 
         mapfile -t trusted < <(jq -r '.trustedAgents[]' "$SEED")
-        mapfile -t pinned < <(jq -r '(.knownLinkLanguages[], .agentLanguage, .perspectiveLanguage, .neighbourhoodLanguage, .fileStorageLanguage) | select(. != "")' "$SEED")
+        mapfile -t pinned < <(jq -r '(.knownLinkLanguages[], .agentLanguage, .directMessageLanguage, .perspectiveLanguage, .neighbourhoodLanguage, .fileStorageLanguage) | select(. != "")' "$SEED")
         if [ "${#trusted[@]}" -eq 0 ] || [ "${#pinned[@]}" -eq 0 ]; then
           echo "::error::$SEED has no trustedAgents or no language addresses"
           exit 1
