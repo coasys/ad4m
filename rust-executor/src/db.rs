@@ -26,6 +26,7 @@ use uuid::Uuid;
 mod ai_sessions;
 mod commit_batches;
 mod endpoints;
+mod friends;
 pub(crate) mod grants;
 mod identity;
 mod model_migration;
@@ -356,13 +357,8 @@ impl Ad4mDb {
             [],
         )?;
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS friends (
-                id INTEGER PRIMARY KEY,
-                friend TEXT NOT NULL
-             )",
-            [],
-        )?;
+        // Each agent's friends: see db::friends.
+        Self::create_friends_table(&conn)?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS perspective_link_migration (
@@ -1219,38 +1215,6 @@ impl Ad4mDb {
             outbox.push(message?);
         }
         Ok(outbox)
-    }
-
-    pub fn add_friends(&self, friends: Vec<String>) -> Result<(), rusqlite::Error> {
-        for friend in friends {
-            self.conn
-                .execute("INSERT INTO friends (friend) VALUES (?)", [friend])?;
-        }
-        Ok(())
-    }
-
-    pub fn remove_friends(&self, friends: Vec<String>) -> Result<(), rusqlite::Error> {
-        for friend in friends {
-            self.conn
-                .execute("DELETE FROM friends WHERE friend = ?", [friend])?;
-        }
-        Ok(())
-    }
-
-    pub fn get_all_friends(&self) -> Result<Vec<String>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT friend FROM friends")?;
-        let friend_iter = stmt.query_map([], |row| row.get(0))?;
-
-        let mut friends = Vec::new();
-        for friend in friend_iter {
-            friends.push(friend?);
-        }
-
-        friends.sort();
-
-        friends.dedup();
-
-        Ok(friends)
     }
 
     pub fn add_known_link_languages(&self, languages: Vec<String>) -> Result<(), rusqlite::Error> {
@@ -2687,8 +2651,10 @@ impl Ad4mDb {
             .collect::<Result<Vec<_>, _>>()?;
         export_data.insert("users".to_string(), serde_json::to_value(users)?);
 
-        // Export friends
-        let mut stmt = self.conn.prepare("SELECT friend FROM friends")?;
+        // Export the main agent's friends; a user's friends are not in an export.
+        let mut stmt = self
+            .conn
+            .prepare("SELECT friend FROM friends WHERE owner_did IS NULL")?;
         let friends: Vec<String> = stmt
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -4714,10 +4680,10 @@ mod tests {
             .unwrap();
 
         // Add friends
-        db.add_friends(vec![
-            "test-friend-1".to_string(),
-            "test-friend-2".to_string(),
-        ])
+        db.add_friends(
+            None,
+            vec!["test-friend-1".to_string(), "test-friend-2".to_string()],
+        )
         .unwrap();
 
         // Add known link languages
@@ -4841,7 +4807,7 @@ mod tests {
         assert_eq!(trusted_agents, vec!["test-agent-1", "test-agent-2"]);
 
         // Verify friends
-        let friends = import_db.get_all_friends().unwrap();
+        let friends = import_db.get_all_friends(None).unwrap();
         assert_eq!(friends, vec!["test-friend-1", "test-friend-2"]);
 
         // Verify known link languages

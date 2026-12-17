@@ -526,22 +526,24 @@ impl RuntimeService {
             .map_err(|e| e.to_string());
     }
 
-    pub fn get_friends(&self) -> Vec<String> {
+    /// The friends of `owner`: a managed agent's DID, or `None` for the main agent. Friends
+    /// are in the database, not the seed, so these need no runtime service.
+    pub fn get_friends(owner: Option<&str>) -> Vec<String> {
         crate::db_backend::db_backend()
-            .get_all_friends()
+            .get_all_friends(owner)
             .map_err(|e| e.to_string())
             .unwrap_or_default()
     }
 
-    pub fn add_friend(&self, friends: Vec<String>) {
+    pub fn add_friend(owner: Option<&str>, friends: Vec<String>) {
         let _ = crate::db_backend::db_backend()
-            .add_friends(friends)
+            .add_friends(owner, friends)
             .map_err(|e| e.to_string());
     }
 
-    pub fn remove_friend(&self, friend_to_remove: Vec<String>) {
+    pub fn remove_friend(owner: Option<&str>, friend_to_remove: Vec<String>) {
         let _ = crate::db_backend::db_backend()
-            .remove_friends(friend_to_remove)
+            .remove_friends(owner, friend_to_remove)
             .map_err(|e| e.to_string());
     }
 

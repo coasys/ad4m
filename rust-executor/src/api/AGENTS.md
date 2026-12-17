@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-259 methods: Cap 87, CapAnyPointer 1, Executor 42, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+259 methods: Cap 90, CapAnyPointer 1, Executor 39, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -385,7 +385,7 @@ the guard checked:
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |
-| `runtime.addFriends` | `Executor(runtime.friends:CREATE)` |
+| `runtime.addFriends` | `Cap(runtime.friends:CREATE)` |
 | `runtime.addHcAgentInfos` | `Executor(runtime.hc_agent_info:CREATE)` |
 | `runtime.addLinkLanguageTemplates` | `Executor(runtime.known_link_languages:CREATE)` |
 | `runtime.computeLog` | `Cap(agent:READ)` |
@@ -395,7 +395,7 @@ the guard checked:
 | `runtime.exportData` | `Executor(agent:UPDATE)` |
 | `runtime.freeHostingEnabled` | `Open` |
 | `runtime.friendStatus` | `Cap(runtime.friend_status:READ)` |
-| `runtime.friends` | `Executor(runtime.friends:READ)` |
+| `runtime.friends` | `Cap(runtime.friends:READ)` |
 | `runtime.grantNotification` | `Operator` |
 | `runtime.hcAgentInfos` | `Cap(runtime.hc_agent_info:READ)` |
 | `runtime.hostRates` | `Cap(runtime.hosting:READ)` |
@@ -410,7 +410,7 @@ the guard checked:
 | `runtime.openLink` | `Operator` |
 | `runtime.outbox` | `Executor(runtime.messages:READ)` |
 | `runtime.quit` | `Executor(runtime:QUIT)`, local only |
-| `runtime.removeFriends` | `Executor(runtime.friends:DELETE)` |
+| `runtime.removeFriends` | `Cap(runtime.friends:DELETE)` |
 | `runtime.removeLinkLanguageTemplates` | `Executor(runtime.known_link_languages:DELETE)` |
 | `runtime.restart` | `Operator`, local only |
 | `runtime.restartHolochain` | `Operator` |

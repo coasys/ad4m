@@ -505,6 +505,65 @@ async fn a_user_may_send_a_friend_message() {
     );
 }
 
+/// Each agent has its own friends: a user's addition is the user's alone, and the main
+/// agent's list does not show it.
+#[tokio::test]
+async fn a_user_and_the_main_agent_each_have_their_own_friends() {
+    use crate::agent::capabilities::{
+        RUNTIME_FRIENDS_CREATE_CAPABILITY, RUNTIME_FRIENDS_DELETE_CAPABILITY,
+        RUNTIME_FRIENDS_READ_CAPABILITY,
+    };
+    crate::test_utils::ensure_test_db();
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let caps = vec![
+        RUNTIME_FRIENDS_READ_CAPABILITY.clone(),
+        RUNTIME_FRIENDS_CREATE_CAPABILITY.clone(),
+        RUNTIME_FRIENDS_DELETE_CAPABILITY.clone(),
+    ];
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let user_did = format!("did:key:friends-user-{run}");
+    let user = Arc::new(RequestContext::user_for_test(&user_did, caps));
+    let main = Arc::new(RequestContext::operator_for_test());
+    let (users_friend, mains_friend) = (format!("did:key:u-{run}"), format!("did:key:m-{run}"));
+
+    let users = map
+        .dispatch(
+            "runtime.addFriends",
+            json!({ "dids": [users_friend] }),
+            user.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(users, json!([users_friend]));
+    let mains = map
+        .dispatch(
+            "runtime.addFriends",
+            json!({ "dids": [mains_friend] }),
+            main.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(mains.as_array().unwrap().contains(&json!(mains_friend)));
+    assert!(!mains.as_array().unwrap().contains(&json!(users_friend)));
+
+    // Removing the main agent's friend as the user removes nothing of the main agent's.
+    let users = map
+        .dispatch(
+            "runtime.removeFriends",
+            json!({ "dids": [mains_friend] }),
+            user.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(users, json!([users_friend]));
+    let mains = map
+        .dispatch("runtime.friends", json!({}), main)
+        .await
+        .unwrap();
+    assert!(mains.as_array().unwrap().contains(&json!(mains_friend)));
+}
+
 /// `runtime.setLogFilter` turns `ws_rpc=debug` on for its ttl, and `runtime.logFilter`
 /// reports it and when it reverts; after the ttl the startup filter is back by itself. Only
 /// the operator may do either: an app, a user, even with every capability, gets 403.
