@@ -140,6 +140,9 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// Public network descriptor (name, seedHash, service URLs). Absent from older executors.
+    #[serde(default)]
+    pub network: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

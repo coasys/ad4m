@@ -798,6 +798,12 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// The public network this executor runs on, with the URLs in use: `network`, `seedHash`,
+    /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners`. Absent on executors that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub network: Option<serde_json::Value>,
 }
 
 /// Readiness status returned by the `runtimeReadiness` query.

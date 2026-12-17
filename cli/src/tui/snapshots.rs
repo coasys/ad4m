@@ -112,6 +112,7 @@ fn model() -> Model {
         ad4m_executor_commit: Some("eed4dcb98".to_string()),
         is_initialized: true,
         is_unlocked: true,
+        network: None,
     });
     model.latency_ms = Some(4);
     model.perspectives = vec![

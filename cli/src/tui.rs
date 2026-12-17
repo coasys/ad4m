@@ -1471,6 +1471,7 @@ mod tests {
             ad4m_executor_commit: Some("abcdef".to_string()),
             is_initialized: true,
             is_unlocked: false,
+            network: None,
         }
     }
 

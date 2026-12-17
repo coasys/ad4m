@@ -12,6 +12,21 @@ export class RuntimeInfo {
     ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
+    /** Public network in use (name, seed hash, service URLs). Missing on older executors. */
+    network?: NetworkInfo;
+}
+
+export class NetworkInfo {
+    network?: string;
+    seedHash?: string;
+    holochainBootstrap?: string;
+    holochainRelay?: string;
+    hostingIndex?: string;
+    identityStore?: string;
+    linkServer?: string;
+    bootstrapStoreGateway?: string;
+    unytTrustedSigners?: string[];
+    [key: string]: unknown;
 }
 
 export class ExceptionInfo {
