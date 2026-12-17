@@ -2573,10 +2573,18 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 };
                 // A host that kept this person's data serves them again at once and claims no
                 // offer: there is no device to confirm.
-                if matches!(
-                    cloud::status(&cloud.target.rpc, &joined.join_handle).await,
-                    Ok(cloud::JoinState::Active)
-                ) {
+                let Some(state) = status_unless_cancelled(
+                    &cloud.target.rpc,
+                    &joined.join_handle,
+                    vault,
+                    address,
+                    rx,
+                )
+                .await
+                else {
+                    return answer(reply, Err(CustodyError::NoStep));
+                };
+                if matches!(state, Ok(cloud::JoinState::Active)) {
                     return answer(
                         reply,
                         Ok(Screen::CloudAdded {
@@ -2629,26 +2637,70 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 };
                 let note = host_listed_note(&linked.record);
                 retry_quietly(executor, unlocking, did).await;
-                let followed = tokio::select! {
-                    followed = cloud::until_active(
-                        &cloud.target.rpc,
-                        &handle,
-                        JOIN_POLL,
-                        cloud::ACTIVATION_WAIT,
-                    ) => followed,
-                    () = wait_cancel(vault, address, rx) => {
-                        return answer(reply, Err(CustodyError::NoStep));
-                    }
-                };
-                let active = followed.unwrap_or_else(|why| {
-                    log::warn!("custody: the host's join was not followed to its end: {why}");
-                    false
-                });
-                return answer(reply, Ok(Screen::CloudAdded { host, active, note }));
+                return finish_cloud_add(
+                    &cloud.target.rpc,
+                    &handle,
+                    host,
+                    note,
+                    vault,
+                    address,
+                    rx,
+                    reply,
+                )
+                .await;
             }
             _ => answer(reply, Err(CustodyError::WrongInput)),
         }
     }
+}
+
+/// `host.joinStatus` for `handle`, ended early by the window's cancel (`None`; the cancel is
+/// answered): a host that does not answer holds the call until its timeout otherwise.
+async fn status_unless_cancelled<H: ExecutorRpc>(
+    rpc: &H,
+    handle: &str,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+) -> Option<Result<crate::cloud::JoinState, ad4m_identity_client::RpcError>> {
+    tokio::select! {
+        state = crate::cloud::status(rpc, handle) => Some(state),
+        () = wait_cancel(vault, address, rx) => None,
+    }
+}
+
+/// The end of the add, once the holder's confirm published it: follows the host's join until it
+/// serves the person. A cancel during the wait ends on the same `cloud-added` screen, with its
+/// `note`: the add stands, and only whether the host serves yet is left unknown (`active: false`).
+#[allow(clippy::too_many_arguments)]
+async fn finish_cloud_add<H: ExecutorRpc>(
+    rpc: &H,
+    handle: &str,
+    host: String,
+    note: Option<String>,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+) {
+    let followed = tokio::select! {
+        followed = crate::cloud::until_active(
+            rpc,
+            handle,
+            JOIN_POLL,
+            crate::cloud::ACTIVATION_WAIT,
+        ) => Some(followed),
+        () = wait_cancel(vault, address, rx) => None,
+    };
+    let active = match followed {
+        Some(Ok(active)) => active,
+        Some(Err(why)) => {
+            log::warn!("custody: the host's join was not followed to its end: {why}");
+            false
+        }
+        None => false,
+    };
+    answer(reply, Ok(Screen::CloudAdded { host, active, note }));
 }
 
 /// The identity this computer speaks for and this computer's key id in its log, finishing a
@@ -13274,6 +13326,73 @@ mod tests {
         );
         assert_eq!(host.called("host.joinStatus").len(), 1);
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
+    }
+
+    /// A host that took the join and never answers `host.joinStatus`: the window's cancel ends
+    /// the step at once, not after the call's own timeout.
+    #[tokio::test]
+    async fn a_cancel_ends_the_first_status_look_of_a_host_that_does_not_answer() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "active", "reason": null }),
+        );
+        host.delay("host.joinStatus", Duration::from_secs(3600));
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, _reply, window, _first) = opened();
+        let (cancel, cancelled) = oneshot::channel();
+        window.tx.send(Request::Cancel(cancel)).unwrap();
+        let ended =
+            status_unless_cancelled(&SharedHost(host.clone()), "h1", &vault, &address, &mut rx)
+                .await;
+        assert!(ended.is_none());
+        assert_eq!(cancelled.await.unwrap(), None);
+
+        // A host that answers is read as before.
+        host.delay("host.joinStatus", Duration::ZERO);
+        let read =
+            status_unless_cancelled(&SharedHost(host.clone()), "h1", &vault, &address, &mut rx)
+                .await;
+        assert!(
+            matches!(read, Some(Ok(crate::cloud::JoinState::Active))),
+            "{read:?}"
+        );
+    }
+
+    /// The add is published once the holder confirmed: a cancel while the host is still setting up
+    /// ends on `cloud-added` with its note, not on a step that shows nothing.
+    #[tokio::test]
+    async fn a_cancel_while_the_host_sets_up_ends_on_cloud_added_with_its_note() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "pending", "reason": null }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, window, first) = opened();
+        let (cancel, cancelled) = oneshot::channel();
+        window.tx.send(Request::Cancel(cancel)).unwrap();
+        finish_cloud_add(
+            &SharedHost(host.clone()),
+            "h1",
+            "Garden host".into(),
+            Some(HOST_NOT_LISTED.into()),
+            &vault,
+            &address,
+            &mut rx,
+            &mut reply,
+        )
+        .await;
+        let screen = first.await.unwrap().unwrap();
+        assert_eq!(
+            screen,
+            Screen::CloudAdded {
+                host: "Garden host".into(),
+                active: false,
+                note: Some(HOST_NOT_LISTED.into()),
+            }
+        );
+        assert_eq!(cancelled.await.unwrap(), None);
     }
 
     #[test]

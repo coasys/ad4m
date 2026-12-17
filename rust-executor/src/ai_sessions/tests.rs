@@ -1241,3 +1241,102 @@ async fn a_turn_is_cancelled_before_its_sessions_move_to_another_did() {
     assert!(!running_for_test(&session.id));
     hold.store(true, Ordering::SeqCst);
 }
+
+/// Every row of `session_id` as `owner` reads it, whatever its status.
+fn rows_of(owner: &str, session_id: &str) -> Vec<super::types::AiSessionMessage> {
+    ai_session_store()
+        .messages(Some(owner), session_id, 200, None)
+        .unwrap()
+}
+
+/// A turn inside a tool call that never returns, when its agent's sessions move to another DID:
+/// the move waits for the turn's destructors, so the open tool step is `interrupted` under the old
+/// owner and the moved transcript holds no `running` row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_inside_a_tool_call_leaves_no_running_step_when_its_sessions_move() {
+    setup();
+    let (old, new) = ("did:key:alice-a31", "did:key:alice-a31-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let started = send_go(
+        &alice,
+        &session,
+        tooling(
+            Scripted::answering(vec![calls("wait", json!({}))]),
+            Arc::new(Stuck),
+            None,
+        ),
+    )
+    .await;
+    let step = first_step(old, &session.id).await;
+    assert_eq!(step.status, Some(Running));
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(find(&started.reply_id).status, Some(Cancelled));
+    assert_eq!(find(&step.id).status, Some(Interrupted));
+    assert!(!running_for_test(&session.id));
+}
+
+/// A send paused after it created its reply and before its task registered, when its agent's
+/// sessions move: the move waits for the send, ends the turn it started, and refuses new sends
+/// meanwhile. The reply is not left `running` without a task, and the moved session takes
+/// sends again once the move is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_paused_before_it_registers_is_ended_before_the_sessions_move() {
+    setup();
+    let (old, new) = ("did:key:alice-a32", "did:key:alice-a32-new");
+    let alice = Arc::new(user(old, everything()));
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let (reached, open) = service::pause_send_before_registering();
+    let sending = {
+        let (alice, sid, hold) = (alice.clone(), session.id.clone(), hold.clone());
+        tokio::spawn(async move {
+            service::send(&alice, &sid, "go", deps(Scripted::holding(hold))).await
+        })
+    };
+    poll("the send reached its pause", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    poll("the move waited for the send", || {
+        (service::waits_for_send_for_test() > 0).then_some(())
+    })
+    .await;
+    // Another send for the same agent is refused while its sessions move.
+    let other = create(&alice);
+    let refused = service::send(&alice, &other.id, "go", deps(Scripted::answering(vec![]))).await;
+    assert!(matches!(refused, Err(SessionError::Moving)), "{refused:?}");
+
+    open.store(true, Ordering::SeqCst);
+    let started = sending.await.unwrap().expect("the send went through");
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let reply = rows.iter().find(|row| row.id == started.reply_id).unwrap();
+    assert_eq!(reply.status, Some(Cancelled));
+    assert!(!running_for_test(&session.id));
+
+    // The move is over: the new DID sends on the moved session.
+    let newcomer = user(new, everything());
+    let (_, reply) = sent_reply(&newcomer, &session, deps(Scripted::answering(vec![]))).await;
+    assert_eq!(reply.status, Some(Done));
+    hold.store(true, Ordering::SeqCst);
+}
