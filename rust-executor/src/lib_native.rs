@@ -318,6 +318,31 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         return failed_start(e.to_string());
     }
 
+    if let Err(e) =
+        runtime_service::check_environment_for(runtime_service::selected_network(), |key| {
+            std::env::var(key).ok()
+        })
+    {
+        return failed_start(e);
+    }
+
+    // Load the checked seed before prepare resolves transport defaults, so URLs come from
+    // this folder's active seed rather than a second compiled-in default.
+    let seed_path = config
+        .network_bootstrap_seed
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| config.data_folder().join("mainnet_seed.seed"));
+    if seed_path.exists() {
+        let text = std::fs::read_to_string(&seed_path).map_err(|e| e.to_string());
+        match text.and_then(|text| init::check_seed_text(&text).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                RuntimeService::init_global_instance(seed_path.to_string_lossy().into_owned())
+            }
+            Err(e) => return failed_start(e),
+        }
+    }
+
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
     // It is the process's only handler for them: the executor binaries install none of their
     // own (one would replace this one). SIGHUP, a closed terminal, gets the same cleanup, unless
@@ -623,10 +648,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // The seed names the network's identity store, which the identity module reads below.
     info!("Initializing Runtime service...");
     RuntimeService::init_global_instance(
-        std::path::Path::new(&config.app_data_path.clone().unwrap().to_string())
-            .join("mainnet_seed.seed")
-            .to_string_lossy()
-            .into_owned(),
+        config
+            .network_bootstrap_seed
+            .clone()
+            .expect("prepare sets the seed path"),
     );
 
     // Grants are the allowlist of tokens: load them before the identity module starts its

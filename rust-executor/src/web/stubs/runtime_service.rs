@@ -19,6 +19,16 @@ pub fn built_for() -> ad4m_ldk::network::Network {
     ad4m_ldk::network::Network::default()
 }
 
+/// Web builds have no local seed selection; report their existing network default.
+pub fn selected_network() -> ad4m_ldk::network::Network {
+    built_for()
+}
+
+/// Native runtime metadata has no equivalent seed in the web executor yet.
+pub fn network_info() -> serde_json::Value {
+    serde_json::json!({"network": built_for()})
+}
+
 pub struct RuntimeService;
 
 static RUNTIME: RuntimeService = RuntimeService;

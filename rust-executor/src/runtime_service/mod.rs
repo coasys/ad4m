@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 /// A network's bootstrap seed (`mainnet_seed.seed` in the data folder, written by `init`): its
 /// system languages, the agents whose languages it installs, and its identity store.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapSeed {
     #[serde(rename = "trustedAgents")]
     pub trusted_agents: Vec<String>,
@@ -32,20 +32,51 @@ pub struct BootstrapSeed {
         skip_serializing_if = "Option::is_none"
     )]
     pub identity_store: Option<IdentityStoreSeed>,
-    /// The network this seed belongs to. Absent means staging: every seed written before the
-    /// field existed. The committed seed names `development`, a staging release seals it as
-    /// `staging`, and a production release writes `production` (and the production store) into
-    /// the seed it compiles in. The executor refuses any other network's seed, and a production
-    /// build any identity store setting ([`Network`]).
+    /// The network this seed belongs to. Absent means staging for historical seed files.
+    /// A process accepts only its explicitly selected network (or the build default). All
+    /// three embedded seeds are available; production keeps its compiled identity store.
     #[serde(default, skip_serializing_if = "is_staging")]
     pub network: Network,
+    #[serde(
+        rename = "holochainBootstrap",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub holochain_bootstrap: String,
+    #[serde(
+        rename = "holochainRelay",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub holochain_relay: String,
+    #[serde(
+        rename = "hostingIndex",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub hosting_index: String,
+    #[serde(
+        rename = "linkServer",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub link_server: String,
+    #[serde(
+        rename = "bootstrapStoreGateway",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub bootstrap_store_gateway: String,
+    #[serde(
+        rename = "unytTrustedSigners",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unyt_trusted_signers: Vec<String>,
 }
 
-/// The network a build belongs to, fixed when it is built: the `network` of the seed compiled
-/// in. There is no setting that changes it. A development or staging artifact never talks to the
-/// production identity store, and a production artifact never to staging's, because the store
-/// comes from the seed and a production build refuses any other source of one. Each network has
-/// its own default data folder ([`Network::folder_suffix`]).
+/// Shared network names and folder suffixes. The build supplies a default; an explicit
+/// selection changes the process network before any folder or service is opened.
 use ad4m_ldk::network::Network;
 
 fn is_staging(network: &Network) -> bool {
@@ -54,20 +85,223 @@ fn is_staging(network: &Network) -> bool {
 
 /// The network this executor was built for.
 pub fn built_for() -> Network {
+    // Observable reference keeps the default marker through linker garbage collection.
+    std::hint::black_box(crate::globals::DEFAULT_NETWORK_MARKER);
     *BUILT_FOR
+}
+
+/// All network seeds ship in every binary. Only this small marker selects the build default.
+pub fn embedded_seed(network: Network) -> &'static str {
+    match network {
+        Network::Development => include_str!("../../../seeds/development.json"),
+        Network::Staging => include_str!("../../../seeds/staging.json"),
+        Network::Production => include_str!("../../../seeds/production.json"),
+    }
+}
+
+static SELECTED_NETWORK: std::sync::OnceLock<Network> = std::sync::OnceLock::new();
+
+/// The explicitly selected network, otherwise the release's default. Never inferred from a seed.
+pub fn selected_network() -> Network {
+    SELECTED_NETWORK.get().copied().unwrap_or_else(built_for)
+}
+
+/// Explicit opt-in before opening data or starting services. Selection is immutable per process.
+pub fn select_network(network: Network) -> Result<(), String> {
+    if let Some(selected) = SELECTED_NETWORK.get() {
+        if *selected == network {
+            return Ok(());
+        }
+        return Err(format!(
+            "network already selected as {selected}; cannot change to {network}"
+        ));
+    }
+    SELECTED_NETWORK
+        .set(network)
+        .map_err(|_| "network selection raced".to_string())?;
+    if network != built_for() {
+        log::warn!("EXPLICIT NETWORK SELECTION: {}-default build using {}; separate data, custody and payment network apply", built_for(), network);
+    }
+    Ok(())
+}
+
+/// Refuse URL/trust environment overrides before opening network services.
+pub fn check_environment_for(
+    network: Network,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let mut keys = crate::unyt_join::set_env_overrides(&lookup);
+    for key in [
+        "AD4M_HC_BOOTSTRAP_URL",
+        "AD4M_HC_RELAY_URL",
+        "AD4M_HC_PROXY_URL",
+    ] {
+        if lookup(key).is_some_and(|v| !v.trim().is_empty()) {
+            keys.push(key);
+        }
+    }
+    crate::unyt_join::check_env_overrides(network, &keys)
+}
+
+/// Loaded seed, or the selected embedded seed before the runtime is initialized.
+pub fn active_seed() -> BootstrapSeed {
+    RUNTIME_INSTANCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|service| service.seed.clone())
+        .unwrap_or_else(|| {
+            serde_json::from_str(embedded_seed(selected_network())).expect("embedded seed parses")
+        })
+}
+
+/// Canonicalization v1: recursively sort JSON object keys by UTF-8 bytes, preserve array order,
+/// serialize compact JSON with serde_json string escaping and no trailing newline. Numbers are
+/// forbidden: network seeds contain only objects, arrays, strings, booleans and null. This avoids
+/// language-dependent floating point formatting; it is deliberately not general RFC 8785.
+pub fn canonical_seed_json(text: &str) -> Result<String, String> {
+    fn canonical(value: serde_json::Value) -> Result<serde_json::Value, String> {
+        Ok(match value {
+            serde_json::Value::Number(_) => {
+                return Err("network seed canonicalization v1 forbids numbers".into())
+            }
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.into_iter().collect();
+                entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                let mut sorted = serde_json::Map::new();
+                for (key, value) in entries {
+                    sorted.insert(key, canonical(value)?);
+                }
+                serde_json::Value::Object(sorted)
+            }
+            serde_json::Value::Array(values) => serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .map(canonical)
+                    .collect::<Result<_, _>>()?,
+            ),
+            other => other,
+        })
+    }
+    let value = serde_json::from_str(text).map_err(|e| format!("invalid seed JSON: {e}"))?;
+    serde_json::to_string(&canonical(value)?).map_err(|e| e.to_string())
+}
+
+pub fn seed_hash(text: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!(
+        "sha256:{:x}",
+        Sha256::digest(canonical_seed_json(text)?.as_bytes())
+    ))
+}
+
+/// Public network descriptor. URL overrides are reflected by the caller when configured.
+pub fn network_info() -> serde_json::Value {
+    let (seed, hash) = {
+        let lock = RUNTIME_INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        match lock.as_ref() {
+            Some(service) => (service.seed.clone(), service.seed_hash.clone()),
+            None => {
+                let text = embedded_seed(selected_network());
+                (
+                    serde_json::from_str(text).expect("embedded seed parses"),
+                    seed_hash(text).expect("embedded seed canonicalizes"),
+                )
+            }
+        }
+    };
+    let config = crate::config::GLOBAL_AD4M_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let bootstrap = config
+        .as_ref()
+        .and_then(|c| c.hc_bootstrap_url.clone())
+        .unwrap_or_else(|| seed.holochain_bootstrap.clone());
+    let relay = config
+        .as_ref()
+        .and_then(|config| {
+            config.app_data_path.as_ref()?;
+            let local = crate::holochain_service::LocalConductorConfig::from_ad4m_config(
+                config,
+                String::new(),
+            );
+            Some(crate::holochain_service::resolve_relay_url(&local))
+        })
+        .unwrap_or_else(|| seed.holochain_relay.clone());
+    let embedded: BootstrapSeed =
+        serde_json::from_str(embedded_seed(selected_network())).expect("embedded seed parses");
+    let seed_store = store_for(
+        selected_network(),
+        seed.identity_store.as_ref(),
+        embedded.identity_store.as_ref(),
+    );
+    let identity_store = config
+        .as_ref()
+        .map(|config| crate::identity::IdentitySettings::from_config(config, seed_store.as_ref()));
+    let identity_store = identity_store
+        .map(|settings| serde_json::json!({"url": settings.store_url, "keys": settings.store_keys}))
+        .unwrap_or_else(|| serde_json::json!(seed_store));
+    serde_json::json!({
+        "network": seed.network, "seedHash": hash,
+        "holochainBootstrap": bootstrap,
+        "holochainRelay": relay,
+        "hostingIndex": seed.hosting_index,
+        "identityStore": identity_store,
+        "linkServer": seed.link_server,
+        "bootstrapStoreGateway": seed.bootstrap_store_gateway,
+        "unytTrustedSigners": seed.unyt_trusted_signers,
+    })
 }
 
 /// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
 /// folder that another network's build wrote is such a seed.
 pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
-    let built_for = built_for();
+    let built_for = selected_network();
     if seed.network == built_for {
+        if seed.network == Network::Production {
+            let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(Network::Production))
+                .expect("embedded seed parses");
+            // Legacy files may omit the new fields, but cannot redirect a production profile.
+            for (name, loaded, pinned) in [
+                (
+                    "holochainBootstrap",
+                    &seed.holochain_bootstrap,
+                    &embedded.holochain_bootstrap,
+                ),
+                (
+                    "holochainRelay",
+                    &seed.holochain_relay,
+                    &embedded.holochain_relay,
+                ),
+                ("hostingIndex", &seed.hosting_index, &embedded.hosting_index),
+                ("linkServer", &seed.link_server, &embedded.link_server),
+                (
+                    "bootstrapStoreGateway",
+                    &seed.bootstrap_store_gateway,
+                    &embedded.bootstrap_store_gateway,
+                ),
+            ] {
+                if !loaded.is_empty() && loaded != pinned {
+                    return Err(format!(
+                        "{source}: production {name} differs from its compiled seed"
+                    ));
+                }
+            }
+            if !seed.unyt_trusted_signers.is_empty()
+                && seed.unyt_trusted_signers != embedded.unyt_trusted_signers
+            {
+                return Err(format!(
+                    "{source}: production unytTrustedSigners differ from its compiled seed"
+                ));
+            }
+        }
         return Ok(());
     }
     Err(format!(
-        "{source} is a {} network seed, and this executor is a {} build: a build belongs to \
-         one network and cannot run another's. Use the {} build for this data folder, or a \
-         data folder of this network.",
+        "{source} is a {} network seed, but this executor selected {}. Refusing to mix network \
+         data. Explicitly pass --network {} to both init and run, or choose this network's \
+         own data folder.",
         seed.network, built_for, seed.network,
     ))
 }
@@ -106,22 +340,16 @@ use crate::{agent::did, types::SentMessage};
 
 lazy_static! {
     static ref RUNTIME_INSTANCE: Arc<Mutex<Option<RuntimeService>>> = Arc::new(Mutex::new(None));
-    /// The network of the seed compiled in (`mainnet_seed.json`): the network this executor was
-    /// built for. Parsed once; the seed is tested to parse.
+    /// The build default, selected by release sealing. All three seeds remain embedded.
     static ref BUILT_FOR: Network =
-        serde_json::from_str::<BootstrapSeed>(crate::globals::MAINNET_JSON)
-            .expect("the compiled-in mainnet_seed.json parses")
-            .network;
-    /// The identity store of the seed compiled in (`mainnet_seed.json`): the network this
-    /// executor was built for. Parsed once; the seed is tested to parse.
-    static ref EMBEDDED_IDENTITY_STORE: Option<IdentityStoreSeed> =
-        serde_json::from_str::<BootstrapSeed>(crate::globals::MAINNET_JSON)
-            .expect("the compiled-in mainnet_seed.json parses")
-            .identity_store;
+        Network::parse(include_str!("../../../seeds/default-network.txt").trim())
+            .expect("the compiled-in default network is valid");
+
 }
 
 pub struct RuntimeService {
     seed: BootstrapSeed,
+    seed_hash: String,
 }
 
 impl RuntimeService {
@@ -145,10 +373,32 @@ impl RuntimeService {
         let mut contents = String::new();
         file.read_to_string(&mut contents)
             .map_err(|e| deno_core::anyhow::anyhow!("Cannot read seed file: {}", e))?;
-        let seed: BootstrapSeed = serde_json::from_str(&contents)
+        let mut seed: BootstrapSeed = serde_json::from_str(&contents)
             .map_err(|e| deno_core::anyhow::anyhow!("Cannot parse seed file: {}", e))?;
 
-        Ok(RuntimeService { seed })
+        let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(selected_network()))?;
+        // One-release compatibility for older seed files: new fields inherit the selected
+        // network, never another network. The hash still identifies the actual file's JSON.
+        if seed.holochain_bootstrap.is_empty() {
+            seed.holochain_bootstrap = embedded.holochain_bootstrap;
+        }
+        if seed.holochain_relay.is_empty() {
+            seed.holochain_relay = embedded.holochain_relay;
+        }
+        if seed.hosting_index.is_empty() {
+            seed.hosting_index = embedded.hosting_index;
+        }
+        if seed.link_server.is_empty() {
+            seed.link_server = embedded.link_server;
+        }
+        if seed.bootstrap_store_gateway.is_empty() {
+            seed.bootstrap_store_gateway = embedded.bootstrap_store_gateway;
+        }
+        if seed.unyt_trusted_signers.is_empty() {
+            seed.unyt_trusted_signers = embedded.unyt_trusted_signers;
+        }
+        let seed_hash = seed_hash(&contents).map_err(deno_core::anyhow::Error::msg)?;
+        Ok(RuntimeService { seed, seed_hash })
     }
 
     pub fn global_instance() -> Arc<Mutex<Option<RuntimeService>>> {
@@ -168,13 +418,16 @@ impl RuntimeService {
 
     /// The seed's identity store. A seed without `identityStore` (a seed file written before the
     /// field existed, which an upgrade without `init` keeps) means the store of the network this
-    /// executor was built for: the compiled-in seed's. A production build always uses the
+    /// process selected: that network's compiled-in seed. Production always uses its
     /// compiled-in store, whatever the loaded seed names. `None` only when neither names one.
     pub fn identity_store(&self) -> Option<IdentityStoreSeed> {
         store_for(
-            built_for(),
+            selected_network(),
             self.seed.identity_store.as_ref(),
-            EMBEDDED_IDENTITY_STORE.as_ref(),
+            serde_json::from_str::<BootstrapSeed>(embedded_seed(selected_network()))
+                .expect("embedded seed parses")
+                .identity_store
+                .as_ref(),
         )
     }
 
@@ -334,6 +587,102 @@ impl RuntimeService {
 mod tests {
     use super::*;
 
+    #[test]
+    fn production_and_staging_refuse_transport_and_trust_environment() {
+        for key in [
+            "AD4M_HC_BOOTSTRAP_URL",
+            "AD4M_HC_RELAY_URL",
+            "AD4M_HC_PROXY_URL",
+            "AD4M_UNYT_TRUSTED_SIGNERS",
+        ] {
+            for network in [Network::Production, Network::Staging] {
+                let result =
+                    check_environment_for(network, |k| (k == key).then(|| "override".to_string()));
+                assert!(result.unwrap_err().contains(key));
+            }
+            assert!(check_environment_for(Network::Development, |k| (k == key)
+                .then(|| "override".to_string()))
+            .is_ok());
+        }
+        assert!(check_environment_for(Network::Production, |_| None).is_ok());
+    }
+
+    #[test]
+    fn canonical_seed_hash_vectors() {
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../seeds/test-vectors/canonical-v1.json"
+        ))
+        .unwrap();
+        for vector in vectors {
+            let input = vector["input"].as_str().unwrap();
+            assert_eq!(
+                canonical_seed_json(input).unwrap(),
+                vector["canonical"].as_str().unwrap()
+            );
+            assert_eq!(
+                seed_hash(input).unwrap(),
+                vector["sha256"].as_str().unwrap()
+            );
+        }
+        assert_eq!(
+            seed_hash(r#"{ "z": [true, null, "é"], "a": {"b": "x", "a": "y"} }"#).unwrap(),
+            "sha256:09ea54d09353b9dae6684a9bcce791869111333889721bd7544e92d5c429716d"
+        );
+        assert_eq!(
+            canonical_seed_json(r#"{ "z": [true, null, "é"], "a": {"b": "x", "a": "y"} }"#)
+                .unwrap(),
+            r#"{"a":{"a":"y","b":"x"},"z":[true,null,"é"]}"#
+        );
+        assert_eq!(
+            seed_hash("{}").unwrap(),
+            "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+        assert_eq!(
+            seed_hash(r#"{"b":"2","a":"1"}"#).unwrap(),
+            seed_hash(r#"{ "a": "1", "b": "2" }"#).unwrap()
+        );
+        assert_ne!(
+            seed_hash(r#"["a","b"]"#).unwrap(),
+            seed_hash(r#"["b","a"]"#).unwrap()
+        );
+        assert!(seed_hash(r#"{"n":1}"#).is_err());
+    }
+
+    #[test]
+    fn runtime_descriptor_reports_network_hash_and_services() {
+        let info = network_info();
+        assert_eq!(info["network"], selected_network().as_str());
+        assert!(info["seedHash"].as_str().unwrap().starts_with("sha256:"));
+        for field in [
+            "holochainBootstrap",
+            "holochainRelay",
+            "hostingIndex",
+            "linkServer",
+            "bootstrapStoreGateway",
+        ] {
+            assert!(
+                info[field].as_str().is_some_and(|url| !url.is_empty()),
+                "{field}"
+            );
+        }
+        assert!(info["unytTrustedSigners"].is_array());
+    }
+
+    #[test]
+    fn all_three_embedded_seeds_are_complete_and_distinct() {
+        let mut hashes = std::collections::HashSet::new();
+        for network in [Network::Development, Network::Staging, Network::Production] {
+            let text = embedded_seed(network);
+            let seed: BootstrapSeed = serde_json::from_str(text).unwrap();
+            assert_eq!(seed.network, network);
+            assert!(!seed.holochain_bootstrap.is_empty());
+            assert!(!seed.holochain_relay.is_empty());
+            assert!(!seed.hosting_index.is_empty());
+            assert!(!seed.unyt_trusted_signers.is_empty());
+            assert!(hashes.insert(seed_hash(text).unwrap()));
+        }
+    }
+
     /// A seed without `network` is staging's; every network survives a round trip, and the
     /// committed seed is development's.
     #[test]
@@ -425,7 +774,7 @@ mod tests {
         assert_eq!(
             store,
             IdentityStoreSeed {
-                url: "https://store.ad4m.dev".into(),
+                url: "https://store-dev.coasys.app".into(),
                 keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
             }
         );

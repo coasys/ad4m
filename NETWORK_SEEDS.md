@@ -1,0 +1,66 @@
+# Network seeds
+
+Every native executor and CLI contains the development, staging and production seeds in
+`seeds/`. `networks.json` is the public service manifest; regenerate a seed with:
+
+```sh
+node scripts/build-network-seeds.mjs development
+node scripts/build-network-seeds.mjs all --check
+```
+
+This never commits. PR 2 will connect per-network language builds to dev/staging/main merges.
+**For this first change, all three seeds deliberately have the same language hashes and
+language-language bundle.** Link-server and bootstrap-store URLs still hard-coded inside those
+bundles do not switch until those languages are built separately in PR 2. The seed descriptor
+reports the intended per-network values, not proof that these legacy bundles use them.
+
+## Build default and explicit selection
+
+`seeds/default-network.txt` chooses the default, not which seeds are compiled. Release jobs
+continue to use `node scripts/network-seed.cjs staging|production`; the production seal still
+requires `PRODUCTION_IDENTITY_STORE_URL` and `PRODUCTION_IDENTITY_STORE_KEYS`, rejects the
+staging store and its keys, and fills the compiled production seed. The two legacy
+`mainnet_seed.json` files remain available for one release. No CI job auto-commits seeds.
+
+```sh
+ad4m-executor init --network development
+ad4m-executor run --network development
+```
+
+Without `--network`, a production-default build remains production. Explicit selection is
+allowed even on a production-default build, with a warning. A process cannot switch after
+selection. Default data folders are `.ad4m-dev`, `.ad4m-staging` and `.ad4m`; explicit paths
+still cannot reuse another network's initialized data. Keep selection identical for init/run.
+
+Only development accepts Unyt trust and transport environment overrides, with a warning;
+staging and production refuse them. Production identity-store settings remain pinned to the
+compiled production seed. The CLI's default hosting index comes from the selected seed.
+
+## Runtime descriptor and seed hash
+
+`runtime.info` includes a `network` descriptor with the selected network name, `seedHash`,
+Holochain bootstrap and relay URLs, hosting index, identity store, link server, bootstrap-store
+gateway and trusted Unyt signers. Older clients may ignore this additive field. Effective
+Holochain configuration overrides are reflected in the descriptor; the hash identifies the
+seed, not the process configuration.
+
+Canonicalization **v1** hashes UTF-8 compact JSON, with object keys sorted recursively by
+UTF-8 byte order, arrays in their original order, and serde_json string escaping. Booleans and
+null are preserved; numbers are rejected (seeds have no numeric fields). There is no final
+newline. This restricted contract is not general RFC 8785. The result is `sha256:<lowercase
+hex>`. Example: `{}` hashes to
+`sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`.
+Whitespace and object-key order do not affect the hash; array order and exact bundle/string
+contents do. For legacy seeds the raw JSON file is hashed, while newly introduced missing
+fields inherit the explicitly selected network's embedded defaults for one release.
+
+## Deployment limits / open decisions
+
+- Development Unyt signer: `TODO-development-unyt-signer` until Marvin supplies the public
+  key. It is not replaced with the production signer; development joining fails closed.
+- Development identity-store key: today's staging public key pending the dev store's key.
+- Staging deliberately keeps today's live `*.ad4m.dev` services and current worker gateway;
+  the proposed `*-staging.coasys.app` services are not live yet.
+- Production store remains `https://store.coasys.id` as #2206 uses; `.app` versus `.id` is
+  undecided. No production store key is committed; production sealing must supply it.
+- Production `coasys.app` endpoint names are target configuration, not deployment receipts.
