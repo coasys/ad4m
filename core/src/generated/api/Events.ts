@@ -20,6 +20,7 @@ import type { LocalAiProgress } from "./LocalAiProgress";
 import type { ModelStatusEvent } from "./ModelStatusEvent";
 import type { NeighbourhoodSignalFilter } from "./NeighbourhoodSignalFilter";
 import type { NotificationTriggeredEvent } from "./NotificationTriggeredEvent";
+import type { OwnListing } from "./OwnListing";
 import type { PerspectiveEvent } from "./PerspectiveEvent";
 import type { PerspectiveLinkEvent } from "./PerspectiveLinkEvent";
 import type { PerspectiveLinkUpdatedEvent } from "./PerspectiveLinkUpdatedEvent";
@@ -70,6 +71,7 @@ export interface EventMap {
   "config-changed": ConfigChanged;
   "link-ticket": LinkTicketEvent;
   "inbox-message": InboxMessageEvent;
+  "index-listing-changed": OwnListing;
   "tenant-usage-changed": TenantUsageChangedEvent;
   "tenant-joined": TenantJoinedEvent;
   "tenant-left": TenantLeftEvent;

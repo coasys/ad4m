@@ -62,6 +62,8 @@ Backup and restore:
 
 Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled` (the operator, or a grant on the main agent that holds `*`), `hosting.wallet` (refuses user sessions). A user sets its own hot-wallet address with `hosting.setHotWallet` and reads its own hosting info with `hosting.info`.
 
+**The hosting index listing.** An operator can list the host in the hosting index (a directory of hosts, separate from the Unyt joining above). The executor signs in to the index with its main device key and publishes the operator's text, the offered models and the host rates as one listing (`index.configure`, `index.publish`, `index.withdraw`, `index.status`; all operator-only). The index's health check reads `host.info` (open). A background republisher publishes again after the models or rates change and daily, and every change of the listing's state is the `index-listing-changed` event. The session token is kept in memory only.
+
 </details>
 
 <details><summary>Where in the code</summary>
@@ -72,6 +74,7 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 - [rust-executor/src/unyt_join.rs](../../../../rust-executor/src/unyt_join.rs): provision authentication, `network_urls_for_signer`, the one-setting store, `join`.
 - [cli/src/unyt.rs](../../../../cli/src/unyt.rs): `ad4m unyt …`, the hosting-index client.
 - [rust-executor/src/api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): `check_credits`, `reserve_credits`; [rust-executor/src/api/ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs): `ai_prompt` and `ai_embed` call `check_credits` before they run a model.
+- [rust-executor/src/hosting/index_client.rs](../../../../rust-executor/src/hosting/index_client.rs), [rust-executor/src/api/index_ws.rs](../../../../rust-executor/src/api/index_ws.rs): the hosting index client, the `index.*` RPC and the republisher.
 - [rust-executor/src/api/hosting_ws.rs](../../../../rust-executor/src/api/hosting_ws.rs): `hosting.*` RPC.
 - [rust-executor/src/api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): free hosting and host-rate RPC.
 - [rust-executor/src/perspectives/perspective_instance.rs](../../../../rust-executor/src/perspectives/perspective_instance.rs): billing on link writes.
