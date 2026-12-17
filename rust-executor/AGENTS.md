@@ -62,7 +62,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
 | `pubsub.rs` | Global broadcast bus: one channel of typed events (`events.rs`: `Topic`, `Audience`, `Event`) for every event (live query updates too, as `Event::for_connection`); feeds `api/events_ws.rs` | `src/api/AGENTS.md` |
 | `types/` | `core.rs` = domain types (Link, Expression, Perspective…), `domain.rs` = wire/input types; some duplicates, see spec item 5 | — |
-| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt/mHOT currency DNA + payments | — |
+| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt alliance DNA + HoloFuel (HF) payments | — |
 
 ## Cross-cutting facts you need before editing
 
@@ -72,10 +72,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   Do not add new ones; spec item 11 introduces `AppContext`.
 - **Perspective links live in the per-perspective `SparqlStore`** (oxigraph), not SQLite.
   `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
-- **Open files.** Each perspective's RocksDB store holds about 70 descriptors and at most 274
-  (see `perspectives/AGENTS.md`), so a 256 soft `RLIMIT_NOFILE` ran out at about a dozen
-  perspectives ("Too many open files"). The executor raises its soft limit at startup in
-  `fd_limit::raise_fd_limit_at_startup` (#1462); do not add another.
+- **Open files.** Each perspective's RocksDB store holds about 17 fixed descriptors plus one
+  per SST file its table cache keeps open (about 70 SSTs for a typical store). The cap is
+  `table_cache_files`, from 266 to 4106, chosen at open and then cut back by one
+  process-wide pool of extras above 266 (see `perspectives/AGENTS.md`). A 256
+  soft `RLIMIT_NOFILE` ran out at about a dozen perspectives ("Too many open files"). The
+  executor raises its soft limit at startup in `fd_limit::raise_fd_limit_at_startup` (#1462);
+  do not add another.
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
@@ -128,8 +131,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
-  `AgentContext` (`agent/mod.rs`) is `Main` (agent #0, `is_main_agent()`) or `Managed { did }`
-  (`managed_did()`). An email is only the login name of the user account that owns a managed
+  `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
+  `managed(did)` (`managed_did()`). An email is only the login name of the user account that owns a managed
   agent: it resolves to the DID once, where a caller names an address (login, signup, email
   verification, `runtime.computeLog { userEmail }`, the language host's `*ForUser(email)` ops) via
   `AgentService::did_for_email` / `managed_agent_for_email`. Code that needs an address (SMTP,

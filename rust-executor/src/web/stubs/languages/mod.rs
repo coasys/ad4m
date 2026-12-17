@@ -1,7 +1,7 @@
 //! `crate::languages` on wasm32: the languages the page's host serves, through
 //! the host channel (`crate::language_host`).
 //!
-//! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
+//! Real: `capability`, `error`, `literal`, `report` (pure Rust, the native files by path).
 //! Channel-backed: `LanguageController` (a registered language takes calls; an
 //! unregistered one, or no host at all, answers `NotAvailable`/`NotFound` as
 //! native does for a language that is not there), `Language` (the host-reported
@@ -25,6 +25,10 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/mount_types.rs"]
+pub mod mount_types;
+#[path = "../../../languages/report.rs"]
+pub mod report;
 
 /// `crate::languages::language_runtime` on wasm32. No language isolate runs
 /// here: `CallKind` is the scheduling kind of the host channel

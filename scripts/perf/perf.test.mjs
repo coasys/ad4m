@@ -145,14 +145,30 @@ describe("thresholds.json", () => {
     assert.equal(limitsFor({ job: "integration-tests-sfu", metric: "sfu.suite.duration_ms" }, rules).ceiling, 1800000);
   });
 
-  test("an LLM maximum, the slowest single call, needs 3 times its median; the other latencies 1.5 times", () => {
+  test("an LLM maximum needs 3 times its median, a p90 2.5 times, a median 1.5 times", () => {
     const rules = loadThresholds();
     for (const suite of ["rust", "js_model"]) {
       const limits = (stat) => limitsFor({ job: "llm-e2e", metric: `llm.${suite}.latency_ms.${stat}` }, rules);
       assert.deepEqual(limits("max"), { factor: 3, min_delta: 1000 });
       assert.deepEqual(limits("median"), { factor: 1.5, min_delta: 1000 });
-      assert.deepEqual(limits("p90"), { factor: 1.5, min_delta: 1000 });
+      assert.deepEqual(limits("p90"), { factor: 2.5, min_delta: 1000 });
     }
+  });
+
+  test("the 5-call js_integration series needs 3 times its baseline; its calls and failures keep 2", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "llm-e2e", metric: `llm.js_integration.${metric}` }, rules);
+    assert.deepEqual(limits("latency_ms.median"), { factor: 3, min_delta: 1000 });
+    assert.deepEqual(limits("latency_ms.p90"), { factor: 3, min_delta: 1000 });
+    assert.deepEqual(limits("output_tokens_per_s.median"), { factor: 3, min_delta: 2 });
+    assert.equal(limits("calls").factor, 2);
+    assert.equal(limits("failures").factor, 2);
+  });
+
+  test("an llm-e2e test's duration needs 4 times its median and 30 s more", () => {
+    const rules = loadThresholds();
+    const limits = limitsFor({ job: "llm-e2e", metric: "test.rust.some_real_llm_test.duration" }, rules);
+    assert.deepEqual(limits, { factor: 4, min_delta: 30 });
   });
 
   test("the agent-scale rules: later rules win, a growth is a ratio, a leak has a ceiling of 0", () => {
@@ -166,10 +182,26 @@ describe("thresholds.json", () => {
     assert.equal(limits("agent_scale.events.leaked").ceiling, 0);
     assert.equal(limits("agent_scale.rss_peak_mib").factor, 1.3);
     // A growth name also matches the rules of the metric it is the growth of: the last rule wins.
-    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 1.5, min_delta: 1 });
     assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.threads_peak.growth_10_100"), { factor: 1.5, min_delta: 1 });
+    // Idle CPU at 10 agents is under 1 per cent of a core: its growth fails only at 3x.
+    assert.deepEqual(limits("agent_scale.idle.cpu_pct.growth_10_100"), { factor: 3, min_delta: 1 });
+    // The growth of a time divides by a few ms at 10 agents: only a twenty-fold change fails.
+    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 20, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.restart.first_query_ms.median.growth_10_100"), { factor: 20, min_delta: 1 });
+    assert.deepEqual(limits("agent_scale.onboard.concurrent_login_ms.wall.growth_10_100"), { factor: 20, min_delta: 1 });
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
+  });
+
+  test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "integration-tests-sfu", metric }, rules);
+    assert.deepEqual(limits("sfu.s2-sfu.downloadMean"), { factor: 3, min_delta: 500 });
+    assert.deepEqual(limits("sfu.s2-sfu.downloadBytesPerPeer.median"), { factor: 3, min_delta: 500 });
+    assert.deepEqual(limits("sfu.s2-sfu.downloadBytesPerPeer.min"), { factor: 100, min_delta: 500 });
+    // The t6 and t7 scenarios keep the default.
+    assert.deepEqual(limits("sfu.t6.downloadBytesPerPeer.min"), { factor: 1.5, min_delta: 500 });
   });
 
   test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 3 ms more at 8 and 16", () => {

@@ -22,7 +22,7 @@
 #                   call-presence entry alone (which never names the agent)
 #                   produces NO wake; only the transcript does. The waker's SPARQL
 #                   mention query reads + decodes each body via
-#                   ad4m://fn/parse_literal and fires only on a content match.
+#                   ad4m://fn/expression_data and fires only on a content match.
 #   (c) REPLY     — the presence agent's presence_reply_ad4m write-back landed as
 #                   a fresh channel child carrying the reply marker.
 #   plus the call-presence entry is readable back over MCP.
@@ -163,7 +163,7 @@ done
 # control: the mocked call-presence entry alone — which never names the agent —
 # must produce NO wake; only the transcript, whose body names the agent in free
 # speech, wakes the presence agent. The waker's SPARQL mention query reads +
-# decodes each body via ad4m://fn/parse_literal and fires only on a content match,
+# decodes each body via ad4m://fn/expression_data and fires only on a content match,
 # so a wake that appears only after the transcript proves the transcript content
 # drove it.
 echo "[a5sv] seed ONLY the mocked call-presence entry (negative control)"

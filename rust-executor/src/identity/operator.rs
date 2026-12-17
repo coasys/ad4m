@@ -111,6 +111,16 @@ pub enum OperatorInitError {
     Database(String),
 }
 
+/// Whether `did` names a `did:scid:coasys:1` identity. `init --reset` checks it
+/// before the folder is wiped, so an unusable `--operator` never costs the old
+/// state.
+pub fn validate_operator_did(did: &str) -> Result<(), OperatorInitError> {
+    if ad4m_identity_core::scid_of(did).is_none() {
+        return Err(OperatorInitError::NotAnIdentity(did.to_string()));
+    }
+    Ok(())
+}
+
 /// Records `did` as the operator in the executor database at `db_path` while the record is
 /// empty. The same identity again is fine; another one stops with
 /// [`OperatorInitError::Recorded`]'s message.
@@ -119,9 +129,7 @@ pub fn record_operator_at_init(
     did: &str,
     now: u64,
 ) -> Result<OperatorRecordRow, OperatorInitError> {
-    if ad4m_identity_core::scid_of(did).is_none() {
-        return Err(OperatorInitError::NotAnIdentity(did.to_string()));
-    }
+    validate_operator_did(did)?;
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|e| OperatorInitError::Database(e.to_string()))?;
     let record = crate::db::set_operator_record_if_empty_in(&conn, did, now, OperatorSetBy::Cli)

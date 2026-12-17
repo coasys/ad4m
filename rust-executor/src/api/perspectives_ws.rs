@@ -304,7 +304,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
 /// `Guard::Owns` has already checked the caller's capability and access, so this only fetches
 /// it: 404 if it went away since (`null` for a method flagged `.or_null()`).
 pub(crate) async fn guarded_perspective(params: &Value) -> Result<PerspectiveInstance, WsRpcError> {
-    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(&params)?).await
+    get_perspective_or_404(&crate::api::guards::UUID_PARAM.require(params)?).await
 }
 
 async fn get_perspective_handler(
@@ -314,6 +314,36 @@ async fn get_perspective_handler(
     let perspective = guarded_perspective(&params).await?;
     let handle = perspective.persisted.snapshot();
     Ok(serde_json::to_value(handle)?)
+}
+
+/// `perspective.status`: what the executor holds about the perspective. Its store count runs
+/// under the read gate (a slot, the deadline, the cancel). Not a client query: reading it does
+/// not count as activity on the perspective.
+async fn get_status(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
+    let gate = crate::perspectives::sparql_store::read_gate(&ctx).await;
+    let status = perspective
+        .status(&gate.stop())
+        .await
+        .map_err(query_eval_error_ws)?;
+    Ok(serde_json::to_value(status)?)
+}
+
+/// The log of the perspective's link language: the same access as its status.
+async fn get_language_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
+    let params: PerspectiveLanguageLogParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let log = perspective
+        .language_log(params.after, params.min_level)
+        .await
+        .ok_or_else(|| {
+            WsRpcError::bad_request(format!(
+                "Perspective {} is not a neighbourhood: it has no link language",
+                params.uuid
+            ))
+        })?;
+    Ok(serde_json::to_value(log)?)
 }
 
 async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -406,7 +436,7 @@ async fn create_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<V
 
     add_perspective(handle.clone(), None)
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
 
     Ok(serde_json::to_value(handle)?)
 }
@@ -421,7 +451,7 @@ async fn update_perspective_handler(
     let perspective = guarded_perspective(&params).await?;
     let handle = update_perspective_with(&perspective.uuid, |h| h.name = Some(body.name))
         .await
-        .map_err(|e| WsRpcError::internal(e))?;
+        .map_err(WsRpcError::internal)?;
 
     Ok(serde_json::to_value(handle)?)
 }
@@ -2033,6 +2063,18 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .or_null()
         .guard(query());
+    map.method::<PerspectiveUuidParams, crate::perspectives::perspective_instance::PerspectiveStatus>(
+        "perspective.status",
+        get_status,
+    )
+    .read()
+    .guard(query());
+    map.method::<PerspectiveLanguageLogParams, crate::languages::report::LanguageLog>(
+        "perspective.languageLog",
+        get_language_log,
+    )
+    .read()
+    .guard(query());
     // Always answers 501; the result type is the snapshot URL it would return.
     map.method::<PerspectiveUuidParams, String>("perspective.publishSnapshot", publish_snapshot)
         .guard(query());
@@ -2224,6 +2266,21 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 #[ts(export)]
 pub struct PerspectiveUuidParams {
     pub uuid: String,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PerspectiveLanguageLogParams {
+    pub uuid: String,
+    /// The last `seq` the caller has; absent for every line the ring holds.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub after: Option<u64>,
+    /// Only lines at this level or more severe.
+    #[serde(default)]
+    #[ts(optional)]
+    pub min_level: Option<crate::languages::report::LanguageLogLevel>,
 }
 
 #[derive(Deserialize, TS)]

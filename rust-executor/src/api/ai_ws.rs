@@ -747,7 +747,7 @@ pub(crate) async fn feed_utterance(
         )));
     }
 
-    if body.len() % 4 != 0 {
+    if !body.len().is_multiple_of(4) {
         return Err(ApiError::BadRequest(
             "Body length must be a multiple of 4 (Float32 samples)".into(),
         ));

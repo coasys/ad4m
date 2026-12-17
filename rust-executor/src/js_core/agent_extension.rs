@@ -280,8 +280,8 @@ fn agent() -> Result<Agent, AnyhowWrapperError> {
             .clone()
             .ok_or_else(|| AnyhowWrapperError::from(anyhow::anyhow!("Agent not found")))?;
 
-        if agent.perspective.is_some() {
-            agent.perspective.as_mut().unwrap().verify_link_signatures();
+        if let Some(perspective) = agent.perspective.as_mut() {
+            perspective.verify_link_signatures();
         }
 
         Ok(agent)

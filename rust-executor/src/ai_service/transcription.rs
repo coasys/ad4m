@@ -580,10 +580,9 @@ mod tests {
     fn the_speech_gate_takes_speech_and_drops_silence_and_short_clicks() {
         let mut gate = SpeechGate::new();
         if gate.vad.is_none() {
-            assert!(
-                cfg!(target_os = "macos"),
-                "linked in: the model loads at once"
-            );
+            if !cfg!(target_os = "macos") {
+                panic!("linked in: the model loads at once");
+            }
             let store = super::super::local::install::Store::new(
                 super::super::local::store_root(None).unwrap(),
             );
