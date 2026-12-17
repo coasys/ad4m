@@ -25,19 +25,17 @@ pub fn default_index() -> String {
 }
 
 /// The hosting index of the network the connected executor runs on (`runtime.info`'s
-/// `network.hostingIndex`), else [`default_index`] (an older executor reports no network).
+/// `network.hostingIndex`), else [`default_index`] (an executor that will not say).
 pub async fn executor_index(client: &ad4m_client::Ad4mClient) -> String {
     let info = client.runtime.info().await.ok();
-    index_of_network_info(info.as_ref().and_then(|i| i.network.as_ref()))
-        .unwrap_or_else(default_index)
+    index_of_network_info(info.as_ref().map(|i| &i.network)).unwrap_or_else(default_index)
 }
 
 /// `hostingIndex` of a `runtime.info` network descriptor, without a trailing slash.
-fn index_of_network_info(network: Option<&Value>) -> Option<String> {
-    let index = network?
-        .get("hostingIndex")?
-        .as_str()?
-        .trim_end_matches('/');
+fn index_of_network_info(
+    network: Option<&ad4m_client::types::NetworkDescriptor>,
+) -> Option<String> {
+    let index = network?.hosting_index.trim_end_matches('/');
     (!index.is_empty()).then(|| index.to_string())
 }
 
@@ -3040,16 +3038,18 @@ mod tests {
 
     #[test]
     fn a_connected_executor_names_the_index_of_its_network() {
-        let network =
-            json!({"network": "development", "hostingIndex": "https://hosting-dev.coasys.app/"});
+        let mut network = ad4m_client::types::NetworkDescriptor {
+            name: "development".to_string(),
+            seed_hash: "sha256:test".to_string(),
+            hosting_index: "https://hosting-dev.coasys.app/".to_string(),
+            ..Default::default()
+        };
         assert_eq!(
             index_of_network_info(Some(&network)).as_deref(),
             Some("https://hosting-dev.coasys.app")
         );
         assert_eq!(index_of_network_info(None), None);
-        assert_eq!(
-            index_of_network_info(Some(&json!({"hostingIndex": ""}))),
-            None
-        );
+        network.hosting_index.clear();
+        assert_eq!(index_of_network_info(Some(&network)), None);
     }
 }

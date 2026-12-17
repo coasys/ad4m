@@ -335,6 +335,8 @@ mod client_transport_tests {
     use tokio::io::AsyncReadExt;
 
     const SECRET: &str = "admin-secret-should-not-travel";
+    /// The seed hash the fixtures' token keys are written under.
+    const SEED: &str = "sha256:test-seed";
 
     struct TokenDirGuard {
         previous: Option<std::ffi::OsString>,
@@ -422,7 +424,7 @@ mod client_transport_tests {
         let (_lock, dir, _guard) = hold_token_dir().await;
         let url = "http://203.0.113.55:9";
         ad4m_client::connect::TokenStore::new(dir.path())
-            .set_token(url, crate::login::APP_NAME, SECRET)
+            .set_token(url, SEED, crate::login::APP_NAME, SECRET)
             .unwrap();
         let app = runtime_app(url, None, false);
         let msg = connect_error(&app).await;

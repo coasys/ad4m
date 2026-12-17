@@ -228,7 +228,7 @@ export class ApiClient {
     readonly mirror = new Mirror(() => {
         // The path is part of the executor's address, as in the socket URL: two executors on one host differ by it.
         try { const url = new URL(this.baseUrl); return url.origin + url.pathname.replace(/\/+$/, '') } catch { return this.baseUrl.replace(/\/+$/, '') }
-    }, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
+    }, () => this._seedHash, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
 
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }
@@ -304,6 +304,10 @@ export class ApiClient {
     private _superseded = new Set<WebSocket>()
     /** The socket that opened and has not been lost since: the one that keeps the mirror fresh. */
     private _liveWs: WebSocket | null = null
+    /** The seed hash of the network the executor reports (`runtime.info.network.seedHash`),
+     *  `null` until a live socket's read answered: the persistent tier keys on it and is
+     *  unused while it is unknown. */
+    private _seedHash: string | null = null
     /** `on()` handlers by event type; a type with none has no entry. */
     private _handlers = new Map<string, Set<Registration>>()
     private _reconnectCallbacks = new Set<() => void>()
@@ -472,6 +476,14 @@ export class ApiClient {
         this._watching = '{}'
         this._watchRetries = 0
         this._flushWatch()
+        // The persistent tier keys on the network the executor runs on: read its seed hash
+        // now, behind the watch. An executor that cannot say (a fresh one answers
+        // runtime.info with an error) leaves it null, and the tier then keeps nothing.
+        this.call('runtime.info', {}).then(info => {
+            if (this._liveWs === ws) {
+                this._seedHash = info.network.seedHash
+            }
+        }).catch(() => {})
         this._flushCalls(ws)
         this._armPendingProbe()
         // Whatever went stale without a socket (a loss, a refusal, a close) loads now, once.

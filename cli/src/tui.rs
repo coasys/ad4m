@@ -1471,7 +1471,11 @@ mod tests {
             ad4m_executor_commit: Some("abcdef".to_string()),
             is_initialized: true,
             is_unlocked: false,
-            network: None,
+            network: ad4m_client::types::NetworkDescriptor {
+                name: "development".to_string(),
+                seed_hash: "sha256:test".to_string(),
+                ..Default::default()
+            },
         }
     }
 

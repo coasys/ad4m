@@ -1,6 +1,6 @@
 import { PerspectiveExpression } from "../perspectives/Perspective";
 import { ExceptionType } from "../Exception";
-import type { JsonValue } from "../generated/api/serde_json/JsonValue";
+import type { NetworkDescriptor } from "../generated/api/NetworkDescriptor";
 
 export class SentMessage {
     recipient: string;
@@ -13,9 +13,9 @@ export class RuntimeInfo {
     ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
-    /** Public network descriptor, using the executor's generated JSON wire contract.
-     * Missing on older executors. Narrow JSON fields before consuming them. */
-    network?: JsonValue;
+    /** The network this executor runs on: its name, the hash of the bootstrap seed it
+     * uses, and the service URLs in use. */
+    network: NetworkDescriptor;
 }
 
 export class ExceptionInfo {

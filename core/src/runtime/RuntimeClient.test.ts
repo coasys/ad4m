@@ -4,24 +4,24 @@ import { RuntimeClient } from "./RuntimeClient"
 import type { RuntimeInfo } from "./RuntimeTypes"
 
 describe("RuntimeClient.info network wire contract", () => {
-    const base = {
-        ad4mExecutorVersion: "test",
-        ad4mExecutorCommit: null,
-        isInitialized: false,
-        isUnlocked: false,
-    }
-
-    it.each([
-        { ...base },
-        { ...base, network: null },
-        { ...base, network: {
-            network: "development",
-            seedHash: "sha256:test",
-            hostingIndex: "https://hosting-dev.coasys.app",
-            identityStore: { url: "https://store-dev.coasys.app", keys: ["public-key"] },
-            unytTrustedSigners: ["test-signer"],
-        } },
-    ])("preserves generated runtime metadata without inventing a narrower contract", async (wire: WireRuntimeInfo) => {
+    it("preserves generated runtime metadata without inventing a narrower contract", async () => {
+        const wire: WireRuntimeInfo = {
+            ad4mExecutorVersion: "test",
+            ad4mExecutorCommit: null,
+            isInitialized: false,
+            isUnlocked: false,
+            network: {
+                name: "development",
+                seedHash: "sha256:test",
+                holochainBootstrap: "https://bootstrap.test",
+                holochainRelay: "https://relay.test",
+                hostingIndex: "https://hosting-dev.coasys.app",
+                identityStore: { url: "https://store-dev.coasys.app", keys: ["public-key"] },
+                linkServer: "https://links.test",
+                bootstrapStoreGateway: "https://gateway.test",
+                unytTrustedSigners: ["test-signer"],
+            },
+        }
         // Compile-time regression: generated RPC results must remain assignable to the public SDK.
         const publicInfo: RuntimeInfo = wire
         const call = jest.fn().mockResolvedValue(wire)

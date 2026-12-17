@@ -208,6 +208,10 @@ pub fn local_executor_url() -> Result<String> {
 mod tests {
     use super::*;
 
+    /// The seed hash the fixtures' token keys are written under; the store
+    /// keys on it and a test that does not name it must still pass.
+    const SEED: &str = "sha256:test-seed";
+
     #[test]
     fn default_url_resolution_remembers_login_and_explicit_wins() {
         let dir = tempfile::tempdir().unwrap();
@@ -218,7 +222,7 @@ mod tests {
             ("http://127.0.0.1:12000".into(), false)
         );
         store
-            .set_last_url(CLI_APP_NAME, "wss://STAGING.example:443/", true)
+            .set_last_url(CLI_APP_NAME, "wss://STAGING.example:443/", true, None)
             .unwrap();
         assert_eq!(
             resolve_executor_url(None, &store, || panic!("must not read local port")).unwrap(),
@@ -239,27 +243,32 @@ mod tests {
         let store = TokenStore::with_version(&dir, "0.13.1");
         let newer = TokenStore::with_version(&dir, "0.13.2");
         let url = "http://127.0.0.1:12345";
-        older.set_token(url, CLI_APP_NAME, "old").unwrap();
-        store.set_token(url, CLI_APP_NAME, "current").unwrap();
+        older.set_token(url, SEED, CLI_APP_NAME, "old").unwrap();
+        store.set_token(url, SEED, CLI_APP_NAME, "current").unwrap();
         store
-            .set_token("ws://localhost:12345", CLI_APP_NAME, "localhost")
+            .set_token("ws://localhost:12345", SEED, CLI_APP_NAME, "localhost")
             .unwrap();
         store
-            .set_token("http://[::1]:12345", CLI_APP_NAME, "ipv6")
+            .set_token("http://[::1]:12345", SEED, CLI_APP_NAME, "ipv6")
             .unwrap();
         store
-            .set_token("http://127.0.0.2:12345", CLI_APP_NAME, "other-loopback")
+            .set_token(
+                "http://127.0.0.2:12345",
+                SEED,
+                CLI_APP_NAME,
+                "other-loopback",
+            )
             .unwrap();
         store
-            .set_token(url, "other app", "other-app-token")
+            .set_token(url, SEED, "other app", "other-app-token")
             .unwrap();
         store
-            .set_token("https://remote.example", CLI_APP_NAME, "remote")
+            .set_token("https://remote.example", SEED, CLI_APP_NAME, "remote")
             .unwrap();
         store
-            .set_token("http://127.0.0.1:12346", CLI_APP_NAME, "other-port")
+            .set_token("http://127.0.0.1:12346", SEED, CLI_APP_NAME, "other-port")
             .unwrap();
-        newer.set_token(url, CLI_APP_NAME, "newer").unwrap();
+        newer.set_token(url, SEED, CLI_APP_NAME, "newer").unwrap();
 
         clear_stored_login_under(&store, 12345, &held).unwrap();
         for local in [
@@ -268,29 +277,29 @@ mod tests {
             "http://[::1]:12345",
             "http://127.0.0.2:12345",
         ] {
-            assert_eq!(store.token(local, CLI_APP_NAME).unwrap(), None);
-            assert_eq!(older.token(local, CLI_APP_NAME).unwrap(), None);
+            assert_eq!(store.token(local, SEED, CLI_APP_NAME).unwrap(), None);
+            assert_eq!(older.token(local, SEED, CLI_APP_NAME).unwrap(), None);
         }
         assert_eq!(
-            store.token(url, "other app").unwrap().as_deref(),
+            store.token(url, SEED, "other app").unwrap().as_deref(),
             Some("other-app-token")
         );
         assert_eq!(
             store
-                .token("https://remote.example", CLI_APP_NAME)
+                .token("https://remote.example", SEED, CLI_APP_NAME)
                 .unwrap()
                 .as_deref(),
             Some("remote")
         );
         assert_eq!(
             store
-                .token("http://127.0.0.1:12346", CLI_APP_NAME)
+                .token("http://127.0.0.1:12346", SEED, CLI_APP_NAME)
                 .unwrap()
                 .as_deref(),
             Some("other-port")
         );
         assert_eq!(
-            newer.token(url, CLI_APP_NAME).unwrap().as_deref(),
+            newer.token(url, SEED, CLI_APP_NAME).unwrap().as_deref(),
             Some("newer")
         );
     }
@@ -307,7 +316,7 @@ mod tests {
         assert!(held.holds_file(store.path()));
         std::fs::remove_file(store.path()).unwrap();
         store
-            .set_token("http://127.0.0.1:12000", CLI_APP_NAME, "keep")
+            .set_token("http://127.0.0.1:12000", SEED, CLI_APP_NAME, "keep")
             .unwrap();
         let lock = store.path().with_extension("json.lock");
         std::fs::remove_file(&lock).unwrap();
@@ -315,7 +324,7 @@ mod tests {
         clear_stored_login_under(&store, 12000, &held).unwrap();
         assert_eq!(
             store
-                .token("http://127.0.0.1:12000", CLI_APP_NAME)
+                .token("http://127.0.0.1:12000", SEED, CLI_APP_NAME)
                 .unwrap()
                 .as_deref(),
             Some("keep")
@@ -349,19 +358,21 @@ mod tests {
         let dir = root.path().join("tokens");
         let store = TokenStore::with_version(&dir, "0.13.1");
         store
-            .set_token("http://127.0.0.1:12000", CLI_APP_NAME, "default-port")
+            .set_token("http://127.0.0.1:12000", SEED, CLI_APP_NAME, "default-port")
             .unwrap();
         clear_stored_port(&store, port, &held).unwrap();
         assert_eq!(
             store
-                .token("http://127.0.0.1:12000", CLI_APP_NAME)
+                .token("http://127.0.0.1:12000", SEED, CLI_APP_NAME)
                 .unwrap()
                 .as_deref(),
             Some("default-port")
         );
         clear_stored_port(&store, Some(12000), &held).unwrap();
         assert_eq!(
-            store.token("http://127.0.0.1:12000", CLI_APP_NAME).unwrap(),
+            store
+                .token("http://127.0.0.1:12000", SEED, CLI_APP_NAME)
+                .unwrap(),
             None
         );
     }
@@ -389,12 +400,14 @@ mod tests {
         assert!(!sessions.contains("old-local"), "{sessions}");
         assert!(sessions.contains("remote"), "{sessions}");
         assert_eq!(
-            store.token("http://127.0.0.1:12345", CLI_APP_NAME).unwrap(),
+            store
+                .token("http://127.0.0.1:12345", SEED, CLI_APP_NAME)
+                .unwrap(),
             None
         );
         assert_eq!(
             store
-                .token("https://remote.example", CLI_APP_NAME)
+                .token("https://remote.example", SEED, CLI_APP_NAME)
                 .unwrap()
                 .as_deref(),
             Some("remote")

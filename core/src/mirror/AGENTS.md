@@ -133,11 +133,16 @@ Each of these values has this one getter.
   never kept), `maxAgeMs`, the memory limits and the persistent tier. The limits never
   evict a key a view is subscribed to (its view would go blank): while views hold them,
   watched keys may take a cache past its limits.
-  `mirror.persistent(db, store)` is the IndexedDB tier, keyed `origin|acting DID|key`, where the
-  origin includes the executor's path (two executors on one host share nothing); the DID
-  is the one the client already knows (the status entry, never a request), so a cold read
-  waits on nothing, and while it is unknown nothing is stored or read (Node has none).
-  `clear()` removes only the `origin|DID|` prefix of this client. A profile loaded from the
+  `mirror.persistent(db, store)` is the IndexedDB tier, keyed `origin|seed hash|acting DID|key`,
+  where the origin includes the executor's path (two executors on one host share nothing) and
+  the seed hash is the one `runtime.info.network.seedHash` reported when the socket opened
+  (`ApiClient._onOpen`): an executor that switched networks reads nothing the other network
+  left. The DID is the one the client already knows (the status entry, never a request), so
+  a cold read waits on nothing, and while the DID or the seed hash is unknown nothing is
+  stored or read (Node has none). The seed last persisted under is kept at `origin|meta`:
+  a first access that finds a different seed there drops every value under the origin —
+  entries keyed by the older `origin|DID|` form included — before it runs.
+  `clear()` removes only the `origin|seed|DID|` prefix of this client. A profile loaded from the
   tier is shown `stale` and read again once per session (`persistentStale`); an expression
   is used as fresh while younger than `persistentMaxAgeMs`. `markAllStale()` skips caches
   with `staleOnReconnect: false`.

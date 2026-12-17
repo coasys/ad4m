@@ -37,24 +37,29 @@ export class Mirror {
     /** Per perspective, how many writes of this client have settled (see {@link wrote}). */
     #writes = new Map<string, number>()
     #origin: () => string
+    #seedHash: () => string | null
     #listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown
     #actingDid: () => string | null
     /** Every event handler an entry or cache registered, to register again after {@link reset}. */
     #registrations: [EventName, (event: any) => void][] = []
 
     /**
-     * `origin` names the executor: persisted values are keyed by it, the acting DID and the key.
-     * `listen` registers an executor event handler (`ApiClient.on`), for the `on` of an entry
-     * or cache spec. `actingDid` is the DID this client acts as, as far as the client already
-     * knows it (it never sends a request for it): `null` while unknown, and then nothing is
-     * read from or written to the persistent tier.
+     * `origin` names the executor: persisted values are keyed by it, the network's seed hash,
+     * the acting DID and the key. `seedHash` is the hash of the seed the executor runs on
+     * (`runtime.info.network.seedHash`), `null` while the client has not learnt it. `listen`
+     * registers an executor event handler (`ApiClient.on`), for the `on` of an entry or cache
+     * spec. `actingDid` is the DID this client acts as, as far as the client already knows it
+     * (it never sends a request for it): `null` while unknown. While the seed hash or the DID
+     * is unknown, nothing is read from or written to the persistent tier.
      */
     constructor(
         origin: () => string,
+        seedHash: () => string | null,
         listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown,
         actingDid: () => string | null,
     ) {
         this.#origin = origin
+        this.#seedHash = seedHash
         this.#listen = listen
         this.#actingDid = actingDid
     }
@@ -89,23 +94,47 @@ export class Mirror {
 
     /**
      * A persistent store (IndexedDB in browsers) whose keys are the executor's origin, the
-     * acting DID and the key: a second user of one browser profile reads none of the first's
-     * values, and `clear()` removes only this client's own. Without an IndexedDB, or while
-     * the DID is unknown, it keeps nothing and reads nothing.
+     * network's seed hash, the acting DID and the key (`origin|seed|DID|key`): a second user
+     * of one browser profile reads none of the first's values, an executor that switched
+     * networks serves none of the other network's, and `clear()` removes only this client's
+     * own. Without an IndexedDB, or while the seed hash or the DID is unknown, it keeps
+     * nothing and reads nothing.
+     *
+     * The seed this client last persisted under is kept at `{origin}|meta`. A first access
+     * that finds a different seed there — the origin now serves another network — drops every
+     * value persisted under the origin, entries keyed by the older `origin|DID|key` form
+     * included, before the access runs.
      */
     persistent<T>(dbName: string, storeName: string): PersistentCache<T> {
         const inner = createPersistentCache<T>(dbName, storeName)
         if (inner instanceof NullCache) return inner
-        const prefix = () => {
-            const did = this.#actingDid()
-            return did ? `${this.#origin()}|${did}|` : null
+        const raw = inner as PersistentCache<unknown>
+        /** The seed the meta record was last reconciled with. */
+        let ensured: string | null = null
+        /** One reconciliation at a time: concurrent first accesses share it. */
+        let reconciling: Promise<string | null> | null = null
+        const scope = async (): Promise<string | null> => {
+            const seed = this.#seedHash(), did = this.#actingDid()
+            if (!seed || !did) return null
+            if (ensured !== seed) {
+                ensured = await (reconciling ??= (async () => {
+                    const now = this.#seedHash()
+                    if (now && await raw.get(`${this.#origin()}|meta`) !== now) {
+                        await raw.clear(`${this.#origin()}|`)
+                        await raw.put(`${this.#origin()}|meta`, now)
+                    }
+                    return now
+                })().finally(() => { reconciling = null }))
+                // The seed may have moved on while the reconciliation ran.
+                return scope()
+            }
+            return `${this.#origin()}|${seed}|${did}|`
         }
-        const scoped = (key: string) => { const p = prefix(); return p && p + key }
         return {
-            get: async (key) => { const k = scoped(key); return k ? inner.get(k) : undefined },
-            put: async (key, value) => { const k = scoped(key); if (k) await inner.put(k, value) },
-            delete: async (key) => { const k = scoped(key); if (k) await inner.delete(k) },
-            clear: async () => { const p = prefix(); if (p) await inner.clear(p) },
+            get: async (key) => { const p = await scope(); return p ? inner.get(p + key) : undefined },
+            put: async (key, value) => { const p = await scope(); if (p) await inner.put(p + key, value) },
+            delete: async (key) => { const p = await scope(); if (p) await inner.delete(p + key) },
+            clear: async () => { const p = await scope(); if (p) await inner.clear(p) },
         }
     }
 

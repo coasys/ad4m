@@ -180,9 +180,13 @@ async fn single_user_handshake_token_reuse_and_reauth() {
 
     // Revoking the grant closes the session socket with 1008: the session
     // flips to Unauthenticated and drops the stored token, and a fresh
-    // connect re-runs the handshake.
+    // connect re-runs the handshake. The store keys on the network's seed.
+    let seed = admin.runtime.info().await.unwrap().network.seed_hash;
     let mut watcher = session.watch_state();
-    let stored = session.store().token(&executor.url, "a5-it").unwrap();
+    let stored = session
+        .store()
+        .token(&executor.url, &seed, "a5-it")
+        .unwrap();
     assert!(
         stored.is_some(),
         "the token must still be stored right before the revocation"
@@ -198,7 +202,10 @@ async fn single_user_handshake_token_reuse_and_reauth() {
         .unwrap();
     assert_eq!(session.state(), AuthState::Unauthenticated);
     assert_eq!(
-        session.store().token(&executor.url, "a5-it").unwrap(),
+        session
+            .store()
+            .token(&executor.url, &seed, "a5-it")
+            .unwrap(),
         None,
         "the refused token must be dropped"
     );

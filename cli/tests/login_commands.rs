@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const CLI: &str = env!("CARGO_BIN_EXE_ad4m");
 const APP_NAME: &str = "AD4M cli";
+/// The seed hash the fixtures' token keys are written under.
+const SEED: &str = "sha256:test-seed";
 const APP_DESC: &str = "Command line administration tool for AD4M";
 /// How long an executor may take to answer `/health`.
 const READY: Duration = Duration::from_secs(120);
@@ -373,16 +375,23 @@ fn token_for(token_dir: &Path, url: &str) -> String {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let store: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse tokens: {e}\n{text}"));
-    let key = format!("{url}|{APP_NAME}");
     let versions = store["versions"]
         .as_object()
         .unwrap_or_else(|| panic!("no versions in {text}"));
     for session in versions.values() {
-        if let Some(token) = session["tokens"].get(&key).and_then(Value::as_str) {
-            return token.to_string();
+        let Some(tokens) = session["tokens"].as_object() else {
+            continue;
+        };
+        for (key, token) in tokens {
+            if key.starts_with(&format!("{url}|"))
+                && key.ends_with(&format!("|{APP_NAME}"))
+                && token.is_string()
+            {
+                return token.as_str().unwrap().to_string();
+            }
         }
     }
-    panic!("no token for {key} in {text}");
+    panic!("no token for {url}|{APP_NAME} in {text}");
 }
 
 /// `runtime.info` answers 404 until an agent exists. This is executor setup.
@@ -547,7 +556,7 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     assert_ok(&login, "login before reset");
     let store = ad4m_client::connect::TokenStore::new(token_dir.path());
     store
-        .set_token("https://remote.example", APP_NAME, "remote-session")
+        .set_token("https://remote.example", SEED, APP_NAME, "remote-session")
         .unwrap();
     let data = executor._root.path().join("data");
     let recorded = std::fs::read_to_string(data.join("executor-port")).unwrap_or_else(|e| {
@@ -586,10 +595,10 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
         "reset failed: {}",
         String::from_utf8_lossy(&reset.stderr)
     );
-    assert_eq!(store.token(&executor.url, APP_NAME).unwrap(), None);
+    assert_eq!(store.token(&executor.url, SEED, APP_NAME).unwrap(), None);
     assert_eq!(
         store
-            .token("https://remote.example", APP_NAME)
+            .token("https://remote.example", SEED, APP_NAME)
             .unwrap()
             .as_deref(),
         Some("remote-session")
@@ -701,10 +710,10 @@ fn login_target_environment_override_and_logout_work_offline() {
     let dir = tempfile::tempdir().unwrap();
     let store = TokenStore::new(dir.path());
     store
-        .set_token("wss://STAGING.example:443/", APP_NAME, "jwt")
+        .set_token("wss://STAGING.example:443/", SEED, APP_NAME, "jwt")
         .unwrap();
     store
-        .set_last_url(APP_NAME, "https://staging.example", true)
+        .set_last_url(APP_NAME, "https://staging.example", true, None)
         .unwrap();
     let run = |args: &[&str], env: Option<&str>| {
         let mut cmd = Command::new(CLI);
@@ -730,7 +739,7 @@ fn login_target_environment_override_and_logout_work_offline() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Logged out of https://other.example"));
     assert!(store
-        .token("https://staging.example", APP_NAME)
+        .token("https://staging.example", SEED, APP_NAME)
         .unwrap()
         .is_some());
     let out = run(
@@ -740,7 +749,9 @@ fn login_target_environment_override_and_logout_work_offline() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Logged out of https://staging.example"));
     assert_eq!(
-        store.token("https://staging.example", APP_NAME).unwrap(),
+        store
+            .token("https://staging.example", SEED, APP_NAME)
+            .unwrap(),
         None
     );
     assert_eq!(store.last_url(APP_NAME).unwrap(), None);

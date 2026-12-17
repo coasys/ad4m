@@ -28,9 +28,27 @@ pub fn token_dir() -> PathBuf {
 /// The token stored for `executor_url`, after the version rule runs.
 /// `None` when this version has none and no older version of the same minor
 /// line stored one for this executor.
+///
+/// The token store keys on the network's seed hash, and no socket has opened
+/// yet when this runs: the hash is the one the remembered URL recorded, or —
+/// for another spelling of the same executor — the only seed the URL is
+/// stored under. Zero or several seeds name no token: a guess would present
+/// another network's.
 pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
     let url = normalize_base_url(executor_url);
-    TokenStore::new(token_dir()).token(&url, APP_NAME)
+    let store = TokenStore::new(token_dir());
+    let remembered = store
+        .last_url(APP_NAME)?
+        .filter(|r| normalize_base_url(&r.url) == url)
+        .and_then(|r| r.seed_hash);
+    let seed = match remembered {
+        Some(seed) => seed,
+        None => match store.stored_seeds(&url, APP_NAME)?.as_slice() {
+            [seed] => seed.clone(),
+            _ => return Ok(None),
+        },
+    };
+    store.token(&url, &seed, APP_NAME)
 }
 
 /// Refuse a plaintext executor that is not on loopback, unless
@@ -137,9 +155,19 @@ async fn login_with_admin(url: &str, credential: &str) -> Result<()> {
         .status()
         .await
         .with_context(|| format!("the admin credential was refused by {url}"))?;
+    // The token store keys on the seed hash of the network the executor runs
+    // on; a fresh executor that cannot report it yet stores nothing.
+    let seed = client
+        .runtime
+        .info()
+        .await
+        .ok()
+        .map(|info| info.network.seed_hash);
     let store = TokenStore::new(token_dir());
-    store.set_token(url, APP_NAME, credential)?;
-    store.set_last_url(APP_NAME, url, true)?;
+    if let Some(seed) = &seed {
+        store.set_token(url, seed, APP_NAME, credential)?;
+    }
+    store.set_last_url(APP_NAME, url, true, seed.as_deref())?;
     println!("Logged in to {url}");
     println!(
         "Token file: {}",
