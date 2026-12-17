@@ -349,7 +349,16 @@ hosting-and-HoloFuel path on a private network, with no model and no GPU: a
 the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
 a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
 `runtime.unytCommit` on the payer, the host's settlement within its 30 s poll, one credit
-only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and starts
+only. Then it stops executors on a payment: the host killed (SIGKILL) with the proposal open
+while the payer commits, the host stopped and started again, the payer stopped and started
+between proposal and commitment (`resumeExecutor` starts one on its data); each credits once,
+one settlement row. Last, the payer's wrong commits: a second commit to the same proposal, one
+to an accepted proposal, one to a transaction that is no proposal (all refused by the zome, as
+a 500 with its text, no second credit), and a payer that never commits (the open proposal is
+credited nothing, then once when the payer commits late). The proposal has no expiry of its
+own: only the lane definition expires, and `initialize_network` sets it 30 days out, so no
+test can expire a proposal. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH`
+overrides) and starts
 `ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. The executor logs are in
 `tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
 `mental-models/agents/executor/services/billing-and-hosting.md`.

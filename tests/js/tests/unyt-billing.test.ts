@@ -8,7 +8,7 @@ import { fileURLToPath } from "url";
 import { Ad4mClient, RpcError } from "@coasys/ad4m";
 import * as chai from "chai";
 import chaiAsPromised from "chai-as-promised";
-import { baseUrl, gracefulShutdown, pollUntil, runHcLocalServices, startExecutor } from "../utils/utils";
+import { baseUrl, gracefulShutdown, pollUntil, resumeExecutor, runHcLocalServices, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 
 const expect = chai.expect;
@@ -65,6 +65,11 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
     let services: { process: ChildProcess; proxyUrl: string | null; bootstrapUrl: string | null; relayUrl: string | null };
     let ports: number[] = [];
     let hostApiPort: number;
+    /** Admin credential, API, Holochain admin and app ports of each executor, to start it again. */
+    const nodes = {} as Record<"host" | "payer", { credential: string; api: number; admin: number; app: number }>;
+    let executorEnv: Record<string, string>;
+    let userToken: string;
+    let restarts = 0;
     let hostProcess: ChildProcess;
     let payerProcess: ChildProcess;
     let host: Ad4mClient;
@@ -94,6 +99,111 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         }, { timeoutMs: 180_000, intervalMs: 500, label: "alliance DNA installed" });
     }
 
+    /** Every log the host executor wrote, from its first start and after each restart. */
+    function executorLogs(name: "host" | "payer"): string {
+        return fs.readdirSync(dir)
+            .filter((file) => file.startsWith(`${name}`) && file.endsWith(".log"))
+            .map((file) => fs.readFileSync(path.join(dir, file), "utf8"))
+            .join("\n");
+    }
+
+    /** Stops `name`'s executor: SIGKILL is a crash, SIGTERM an orderly stop. */
+    async function stopExecutor(name: "host" | "payer", signal: "SIGKILL" | "SIGTERM"): Promise<void> {
+        const proc = name === "host" ? hostProcess : payerProcess;
+        if (signal === "SIGTERM") {
+            await gracefulShutdown(proc, `${name} executor`);
+        } else {
+            const closed = new Promise<void>((resolve) => proc.once("close", () => resolve()));
+            proc.kill("SIGKILL");
+            await closed;
+        }
+    }
+
+    /**
+     * Starts the stopped executor on its own data, unlocks its agent and waits until its Unyt
+     * cell runs and sees a peer. `host` and `payer` (and `user` for the host) are new clients.
+     */
+    async function startAgain(name: "host" | "payer"): Promise<void> {
+        const node = nodes[name];
+        const proc = await resumeExecutor(
+            path.join(dir, name), node.api, node.admin, node.app, node.credential,
+            services.proxyUrl!, services.bootstrapUrl!, services.relayUrl ?? undefined, executorEnv,
+            path.join(dir, `${name}-restart-${++restarts}.log`),
+        );
+        const client = new Ad4mClient(baseUrl(node.api), node.credential);
+        if (name === "host") {
+            hostProcess = proc;
+            host = client;
+            user = new Ad4mClient(baseUrl(node.api), userToken);
+        } else {
+            payerProcess = proc;
+            payer = client;
+        }
+        await client.agent.unlock("passphrase");
+        await joined(client);
+        await pollUntil(async () => ((await client.runtime.unytStatus()).peers ?? 0) >= 1, {
+            timeoutMs: 180_000, intervalMs: 500, label: `${name} has a peer after its restart`,
+        });
+    }
+
+    /** The host's stored credits of the hosted user, a number whether hosting is free or not. */
+    async function hostCredits(): Promise<number> {
+        return Number((await host.runtime.listUsers()).find((account) => account.email === email)!.remainingCredits);
+    }
+
+    /**
+     * The user's payment request of `amount`. Just after an executor start the conductor can still
+     * lack its relay URL, which fails the proposal's DHT read; the executor refuses such a request
+     * before it writes anything, so it is repeated until the network answers.
+     */
+    async function requestPaymentWhenReachable(amount: string) {
+        let result: Awaited<ReturnType<typeof user.agent.requestPayment>> | undefined;
+        await pollUntil(async () => {
+            try {
+                result = await user.agent.requestPayment(amount);
+                return true;
+            } catch (e: any) {
+                if (String(e?.message ?? e).includes("home relay URL is known")) return false;
+                throw e;
+            }
+        }, { timeoutMs: 180_000, intervalMs: 1000, label: `the host proposes ${amount} HF` });
+        return result!;
+    }
+
+    /** The payer's incoming proposal of `amount` HF, once it is listed. */
+    async function proposalOf(amount: string): Promise<string> {
+        let found: any;
+        await pollUntil(async () => {
+            const proposals = (await payer.runtime.unytIncomingProposals()) as any[];
+            found = proposals.find((p) => p.amount && Number(Object.values(p.amount)[0]) === Number(amount));
+            return !!found;
+        }, { timeoutMs: 180_000, intervalMs: 1000, label: `the payer sees the host's proposal of ${amount}` });
+        return found.id;
+    }
+
+    /** Commits the payer to `proposal`; its cell may not have fetched the global definition yet. */
+    async function commitWhenReady(proposal: string): Promise<string> {
+        let commitment = "";
+        await pollUntil(async () => {
+            try {
+                commitment = await payer.runtime.unytCommit(proposal);
+                return true;
+            } catch (e: any) {
+                if (String(e?.message ?? e).includes("No Global Definition found")) return false;
+                throw e;
+            }
+        }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer's cell sees the global definition" });
+        return commitment;
+    }
+
+    /** The host's settlement rows of `proposal`: the durable exactly-once guard, read from an export. */
+    async function settlementRows(proposal: string): Promise<any[]> {
+        const ledgerFile = path.join(dir, "settlement-ledger.json");
+        expect(await host.runtime.exportDb(ledgerFile)).to.equal(true);
+        const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+        return ledger.unyt_settlements.filter((row: any) => row.id === `${row.network_id}:${proposal}`);
+    }
+
     before(async () => {
         const [hostApi, hostAdmin, hostApp, payerApi, payerAdmin, payerApp, authPort] = await getFreePorts(7);
         hostApiPort = hostApi;
@@ -107,7 +217,9 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         const signer = execFileSync(adBinary(), ["unyt", "testnet-signer", "--key-file", signerKeyFile], { encoding: "utf8" }).trim();
         expect(signer).to.match(/^uhCAk/);
 
-        const env = {
+        nodes.host = { credential: HOST_ADMIN, api: hostApi, admin: hostAdmin, app: hostApp };
+        nodes.payer = { credential: PAYER_ADMIN, api: payerApi, admin: payerAdmin, app: payerApp };
+        const env = executorEnv = {
             AD4M_UNYT_TRUSTED_SIGNERS: signer,
             AD4M_UNYT_BOOTSTRAP_URL: services.bootstrapUrl!,
             AD4M_UNYT_RELAY_URL: services.relayUrl ?? services.bootstrapUrl!,
@@ -183,6 +295,7 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             const created = await host.agent.createUser(email, "password123");
             expect(created.success, created.error).to.equal(true);
             const token = await host.agent.loginUser(email, "password123");
+            userToken = token;
             user = new Ad4mClient(baseUrl(hostApiPort), token);
         });
 
@@ -248,26 +361,9 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
         });
 
         it("is listed by the payer and committed to", async () => {
-            let found: any;
-            await pollUntil(async () => {
-                const proposals = (await payer.runtime.unytIncomingProposals()) as any[];
-                found = proposals.find((p) => p.amount && Number(Object.values(p.amount)[0]) === Number(PAYMENT));
-                return !!found;
-            }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer sees the host's proposal" });
-            proposal = found.id;
+            proposal = await proposalOf(PAYMENT);
             expect(proposal).to.match(/^uhCkk/);
-            // The payer's cell may not have fetched the global definition yet: commit until it has.
-            let commitment = "";
-            await pollUntil(async () => {
-                try {
-                    commitment = await payer.runtime.unytCommit(proposal);
-                    return true;
-                } catch (e: any) {
-                    if (String(e?.message ?? e).includes("No Global Definition found")) return false;
-                    throw e;
-                }
-            }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer's cell sees the global definition" });
-            expect(commitment).to.match(/^uhCkk/);
+            expect(await commitWhenReady(proposal)).to.match(/^uhCkk/);
         });
 
         it("is accepted and settled by the host, which credits the user once", async () => {
@@ -295,9 +391,7 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
             expect(await host.runtime.setFreeHostingEnabled(true)).to.equal(true);
             // The user's public view reports "unlimited" while hosting is free.
             // Operator statistics retain the actual numeric stored balance.
-            const unchargedCredits = async () => Number(
-                (await host.runtime.listUsers()).find((account) => account.email === email)!.remainingCredits,
-            );
+            const unchargedCredits = hostCredits;
             const before = await unchargedCredits();
             try {
                 let second: any;
@@ -305,33 +399,149 @@ describe("AD4M hosting billed in HoloFuel on a private Unyt network", function (
                     second = ((await payer.runtime.unytIncomingProposals()) as any[]).find((p) => p.id !== proposal);
                     return !!second;
                 }, { timeoutMs: 180_000, intervalMs: 1000, label: "the payer sees the second proposal" });
-                await pollUntil(async () => {
-                    try {
-                        await payer.runtime.unytCommit(second.id);
-                        return true;
-                    } catch (e: any) {
-                        if (String(e?.message ?? e).includes("No Global Definition found")) return false;
-                        throw e;
-                    }
-                }, { timeoutMs: 180_000, intervalMs: 1000, label: "the second commit goes through" });
+                await commitWhenReady(second.id);
                 await pollUntil(async () => (await unchargedCredits()) > before, {
                     timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the second payment credits",
                 });
                 expect(await unchargedCredits()).to.equal(before + 1);
                 // Inspect the durable exactly-once guard after settlement has signalled
                 // completion through the balance; do not infer a second poll from a sleep.
-                const ledgerFile = path.join(dir, "settlement-ledger.json");
-                expect(await host.runtime.exportDb(ledgerFile)).to.equal(true);
-                const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
                 for (const hash of [proposal, second.id]) {
-                    const rows = ledger.unyt_settlements.filter((row: any) =>
-                        row.id === `${row.network_id}:${hash}`);
+                    const rows = await settlementRows(hash);
                     expect(rows, `one settlement row for ${hash}`).to.have.length(1);
                     expect(rows[0].status).to.equal("settled");
                 }
             } finally {
                 expect(await host.runtime.setFreeHostingEnabled(false)).to.equal(false);
             }
+        });
+    });
+
+    describe("a payment across an executor restart", () => {
+        let crashed: string;
+
+        /** The settlement is done once its row is `settled`, and the row is the only one. */
+        async function expectSettledOnce(proposal: string) {
+            const rows = await settlementRows(proposal);
+            expect(rows, `one settlement row for ${proposal}`).to.have.length(1);
+            expect(rows[0].status).to.equal("settled");
+        }
+
+        it("is credited once by a host that crashed with the payment open and restarted", async () => {
+            const before = await hostCredits();
+            expect((await user.agent.requestPayment("2")).success).to.equal(true);
+            const proposal = await proposalOf("2");
+            // The host dies with the proposal tracked and unanswered; the payer commits while it
+            // is down, so the host's commitment signal is lost and only its restart can settle.
+            await stopExecutor("host", "SIGKILL");
+            expect(await commitWhenReady(proposal)).to.match(/^uhCkk/);
+            await startAgain("host");
+            expect(await hostCredits(), "the restart alone credits nothing").to.equal(before);
+
+            await pollUntil(async () => (await hostCredits()) > before, {
+                timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the restarted host credits the payment",
+            });
+            expect(await hostCredits()).to.equal(before + 2);
+            await expectSettledOnce(proposal);
+            crashed = proposal;
+            expect(((await payer.runtime.unytIncomingProposals()) as any[]).map((p) => p.id)).to.not.include(proposal);
+        });
+
+        it("is credited once when the host restarts again after the settlement", async () => {
+            const before = await hostCredits();
+            await stopExecutor("host", "SIGTERM");
+            await startAgain("host");
+            // The first poll after the start settles what is due again; the rows are the
+            // exactly-once guard, and a new request after the restart still works end to end.
+            expect(await hostCredits()).to.equal(before);
+            expect((await requestPaymentWhenReachable("3")).success).to.equal(true);
+            const proposal = await proposalOf("3");
+            await commitWhenReady(proposal);
+            await pollUntil(async () => (await hostCredits()) > before, {
+                timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the payment after the restart credits",
+            });
+            expect(await hostCredits()).to.equal(before + 3);
+            await expectSettledOnce(proposal);
+            // The payment settled before the restart was not settled again.
+            await expectSettledOnce(crashed);
+        });
+
+        it("is credited once when the payer restarts between the proposal and its commitment", async () => {
+            const before = await hostCredits();
+            expect((await requestPaymentWhenReachable("4")).success).to.equal(true);
+            const proposal = await proposalOf("4");
+            await stopExecutor("payer", "SIGTERM");
+            await startAgain("payer");
+            // The proposal is on the DHT: the restarted payer lists it and commits to it.
+            expect(await proposalOf("4")).to.equal(proposal);
+            expect(await commitWhenReady(proposal)).to.match(/^uhCkk/);
+            await pollUntil(async () => (await hostCredits()) > before, {
+                timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the payment credits after the payer's restart",
+            });
+            expect(await hostCredits()).to.equal(before + 4);
+            await expectSettledOnce(proposal);
+        });
+    });
+
+    describe("commitments the payer makes twice, to the wrong transaction, late or never", () => {
+        let proposal: string;
+        let commitment: string;
+        let before: number;
+
+        it("refuses a second commitment to the same proposal and credits the payment once", async () => {
+            before = await hostCredits();
+            expect((await requestPaymentWhenReachable("6")).success).to.equal(true);
+            proposal = await proposalOf("6");
+            commitment = await commitWhenReady(proposal);
+            expect(commitment).to.match(/^uhCkk/);
+            // The zome spends the proposal's link with the first commitment; the second finds
+            // none. The executor answers it as an error of the call, not as a second commitment.
+            await expect(payer.runtime.unytCommit(proposal)).to.be.rejectedWith(RpcError, /Link does not exist/);
+            await pollUntil(async () => (await hostCredits()) > before, {
+                timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the payment credits",
+            });
+            expect(await hostCredits()).to.equal(before + 6);
+            const rows = await settlementRows(proposal);
+            expect(rows, "one settlement row").to.have.length(1);
+            expect(rows[0].status).to.equal("settled");
+        });
+
+        it("refuses a commitment to a proposal that is already accepted", async () => {
+            await expect(payer.runtime.unytCommit(proposal)).to.be.rejectedWith(RpcError, /Link does not exist/);
+            expect(((await payer.runtime.unytIncomingProposals()) as any[]).map((p) => p.id)).to.not.include(proposal);
+            expect(await hostCredits(), "the refused commit moved nothing").to.equal(before + 6);
+            expect(await settlementRows(proposal)).to.have.length(1);
+        });
+
+        it("refuses a commitment to a transaction that is not a proposal", async () => {
+            await expect(payer.runtime.unytCommit(commitment)).to.be.rejectedWith(RpcError, /lives at entry def index/);
+            expect(await hostCredits()).to.equal(before + 6);
+        });
+
+        it("keeps the proposal of a payer that never commits open, credits nothing and credits the late commit once", async () => {
+            const credits = await hostCredits();
+            const first = await requestPaymentWhenReachable("7");
+            const open = await proposalOf("7");
+            // The host's poll has looked at the proposal and found it unanswered.
+            const checked = new RegExp(`Payment request ${open} status:`);
+            await pollUntil(() => checked.test(executorLogs("host")), {
+                timeoutMs: 120_000, intervalMs: 500, label: "the host's poll checks the open proposal",
+            });
+            expect(await hostCredits()).to.equal(credits);
+            // The same request is the same open proposal, not a second one.
+            expect(await requestPaymentWhenReachable("7")).to.deep.equal(first);
+            const sevens = ((await payer.runtime.unytIncomingProposals()) as any[])
+                .filter((p) => p.amount && Number(Object.values(p.amount)[0]) === 7);
+            expect(sevens.map((p) => p.id)).to.deep.equal([open]);
+            // The payer commits late: the same proposal settles, once.
+            await commitWhenReady(open);
+            await pollUntil(async () => (await hostCredits()) > credits, {
+                timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: 500, label: "the late commitment credits",
+            });
+            expect(await hostCredits()).to.equal(credits + 7);
+            const rows = await settlementRows(open);
+            expect(rows).to.have.length(1);
+            expect(rows[0].status).to.equal("settled");
         });
     });
 });
