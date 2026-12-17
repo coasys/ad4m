@@ -602,7 +602,11 @@ The master key stays on the person's own devices: the host gets a device key onl
 `host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
 carries its own proof (`src/cloud.rs`). The service reads an invite from a link or from its code
 alone, words every refusal of `host.join` for the person, and follows the join until the host serves
-them (`ACTIVATION_WAIT`). **The host's sign-up policy alone decides who joins**: the service asks for
+them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connection has its own,
+`CONNECT_WAIT`, and a cancel ends either wait). A host that kept the person's data serves them as
+`host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
+the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
+the confirm's record write fails, `cloud-added` carries a `note`; the add stands. **The host's sign-up policy alone decides who joins**: the service asks for
 an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed, full
 or not a host is refused before the person unlocks anything.
 

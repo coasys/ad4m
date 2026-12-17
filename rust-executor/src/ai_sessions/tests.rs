@@ -1215,3 +1215,29 @@ fn a_late_failure_does_not_overwrite_an_interruption_or_warn_again() {
         warns_for(&session.id)
     );
 }
+
+/// A turn that runs while its agent's sessions move to another DID (a re-key, a tenant's
+/// rejoin) ends `cancelled` before the move: after it the old owner's scope no longer finds the
+/// row, so the turn could never settle it, and it would stay `running`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_is_cancelled_before_its_sessions_move_to_another_did() {
+    setup();
+    let (old, new) = ("did:key:alice-a30", "did:key:alice-a30-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let started = send_held(&alice, &session, &hold).await;
+    assert!(running_for_test(&session.id));
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let store = ai_session_store();
+    let row = store
+        .message(Some(new), &started.reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, Some(Cancelled));
+    assert!(!running_for_test(&session.id));
+    hold.store(true, Ordering::SeqCst);
+}

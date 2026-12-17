@@ -574,6 +574,43 @@ pub fn cancel(ctx: &RequestContext, session_id: &str) -> Result<bool, SessionErr
     }
 }
 
+/// Ends every turn running for the managed agent `did`: each is aborted and its row settled
+/// `cancelled` while the sessions are still `did`'s, as `finish_message` settles only a row
+/// whose session the settling agent owns. For the move of `did`'s sessions to another DID
+/// (a re-key, a tenant's rejoin), after which no turn of `did` could settle. Answers how many
+/// turns it ended; one whose task has not registered yet settles itself when it finds its slot
+/// gone.
+pub fn cancel_turns_of(did: &str) -> usize {
+    let taken: Vec<(String, RunningTurn)> = {
+        let mut running = RUNNING.lock().unwrap();
+        let ids: Vec<String> = running
+            .iter()
+            .filter(|(_, turn)| turn.agent.managed_did() == Some(did))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| running.remove(&id).map(|turn| (id, turn)))
+            .collect()
+    };
+    let store = ai_session_store();
+    let mut ended = 0;
+    for (_, turn) in taken {
+        if let Some(abort) = turn.abort {
+            abort.abort();
+            settle(
+                &store,
+                &turn.agent,
+                &turn.reply,
+                AiTurnStatus::Cancelled,
+                Some("the agent's key changed while the turn ran"),
+                None,
+            );
+            ended += 1;
+        }
+    }
+    ended
+}
+
 /// The startup sweep: every turn a previous run of this executor left `running` was cut
 /// off with the process — mark them so a client never waits on a dead row, and log one
 /// warn per assistant turn. Called once from `run()` after the database opens. The count

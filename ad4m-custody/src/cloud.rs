@@ -29,6 +29,9 @@ pub fn coasys_url() -> Result<String, String> {
 /// key log every 5 seconds, and a pending join lasts 10 minutes at most (AR-05 4.4).
 pub const ACTIVATION_WAIT: Duration = Duration::from_secs(120);
 
+/// How long the host may take to finish the WebSocket handshake.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
+
 /// Which host the person adds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -40,8 +43,8 @@ pub enum CloudHost {
 }
 
 impl CloudHost {
-    /// The host's address, as `https://name[:port]` or `http://…` for a host the person typed with
-    /// that scheme. `cloud_url` is what `WE_COASYS_CLOUD_URL` holds, when it is set.
+    /// The host's address, as `https://name[:port]`, or `http://…` for a host on this computer.
+    /// `cloud_url` is what `WE_COASYS_CLOUD_URL` holds, when it is set.
     pub fn url(&self, cloud_url: Option<&str>) -> Result<String, String> {
         match self {
             CloudHost::Coasys => host_url(cloud_url.unwrap_or(DEFAULT_CLOUD_URL)),
@@ -51,7 +54,8 @@ impl CloudHost {
 }
 
 /// The origin of the address a person typed: `cloud.example.org` is `https://cloud.example.org`.
-/// A path, query or fragment is dropped, because the host's RPC is at the origin.
+/// A path, query or fragment is dropped, because the host's RPC is at the origin. A plain `http`
+/// or `ws` address is refused unless it is this computer's own.
 pub fn host_url(typed: &str) -> Result<String, String> {
     const NOT_AN_ADDRESS: &str = "That is not a host address. Check it and try again.";
     let typed = typed.trim();
@@ -71,10 +75,24 @@ pub fn host_url(typed: &str) -> Result<String, String> {
         _ => return Err(NOT_AN_ADDRESS.into()),
     };
     let host = url.host_str().ok_or_else(|| NOT_AN_ADDRESS.to_string())?;
+    // The join carries the invite's secret: only this computer's own address may go without TLS.
+    if scheme == "http" && !is_loopback(&url) {
+        return Err("That host needs a secure address (https). Check it and try again.".into());
+    }
     Ok(match url.port() {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
     })
+}
+
+/// Whether `url` names this computer (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// Who may join a host (`SignupPolicy`).
@@ -237,29 +255,30 @@ pub async fn status<H: ExecutorRpc>(rpc: &H, handle: &str) -> Result<JoinState, 
 }
 
 /// Asks `host.joinStatus` every `every` until the host serves the person, ends the join, or `wait`
-/// is over. `Ok(true)`: active. `Ok(false)`: still pending after `wait`.
+/// is over. `wait` is one deadline for the calls and the pauses between them. `Ok(true)`: active.
+/// `Ok(false)`: still pending when `wait` ended.
 pub async fn until_active<H: ExecutorRpc>(
     rpc: &H,
     handle: &str,
     every: Duration,
     wait: Duration,
 ) -> Result<bool, String> {
-    let mut waited = Duration::ZERO;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
-        match status(rpc, handle).await {
-            Ok(JoinState::Active) => return Ok(true),
-            Ok(JoinState::Ended(why)) => {
+        match tokio::time::timeout_at(deadline, status(rpc, handle)).await {
+            Err(_) => return Ok(false),
+            Ok(Ok(JoinState::Active)) => return Ok(true),
+            Ok(Ok(JoinState::Ended(why))) => {
                 log::warn!("custody: the host ended the join: {why}");
                 return Err("The host ended the join before it finished. Try again.".into());
             }
-            Ok(JoinState::Pending) => {}
-            Err(e) => return Err(unreachable_host(&e)),
+            Ok(Ok(JoinState::Pending)) => {}
+            Ok(Err(e)) => return Err(unreachable_host(&e)),
         }
-        if waited >= wait {
+        if tokio::time::Instant::now() + every >= deadline {
             return Ok(false);
         }
         tokio::time::sleep(every).await;
-        waited += every;
     }
 }
 
@@ -337,6 +356,58 @@ mod tests {
         for typed in ["", "   ", "ftp://example.org", "https://", "not a host"] {
             assert!(host_url(typed).is_err(), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_plain_address_is_refused_unless_it_is_this_computer() {
+        for typed in [
+            "http://cloud.example.org",
+            "ws://cloud.example.org:12000",
+            "http://192.168.1.5:12000",
+            "http://localhost.example.org",
+        ] {
+            let why = host_url(typed).unwrap_err();
+            assert!(why.contains("https"), "{typed}: {why}");
+        }
+        for (typed, url) in [
+            ("http://127.0.0.1:12000", "http://127.0.0.1:12000"),
+            ("ws://[::1]:12000", "http://[::1]:12000"),
+            ("http://LOCALHOST", "http://localhost"),
+        ] {
+            assert_eq!(host_url(typed).as_deref(), Ok(url), "{typed}");
+        }
+    }
+
+    /// A host whose every answer takes `answer_in`.
+    struct SlowHost {
+        answer_in: Duration,
+    }
+
+    impl ad4m_identity_client::KeyCalls for SlowHost {}
+
+    #[async_trait::async_trait(?Send)]
+    impl ExecutorRpc for SlowHost {
+        fn keys(&self) -> &dyn ad4m_identity_client::KeyCalls {
+            self
+        }
+
+        async fn call(&self, _method: &str, _params: Value) -> Result<Value, RpcError> {
+            tokio::time::sleep(self.answer_in).await;
+            Ok(json!({ "state": "pending", "reason": null }))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_activation_counts_the_calls_too() {
+        let host = SlowHost {
+            answer_in: Duration::from_secs(5),
+        };
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            until_active(&host, "h", Duration::from_secs(2), ACTIVATION_WAIT).await,
+            Ok(false)
+        );
+        assert!(start.elapsed() <= ACTIVATION_WAIT, "{:?}", start.elapsed());
     }
 
     #[test]
