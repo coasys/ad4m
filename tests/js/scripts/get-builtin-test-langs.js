@@ -37,6 +37,10 @@ const hcLanguages = {
   // The agent language on the identity store; the identity suite seeds it (identity.test.ts).
   "centralized-agent-language": {
     bundle: "../../bootstrap-languages/centralized-agent-language/build/bundle.js"
+  },
+  // The direct-message template (`directMessageLanguage` in the test seed).
+  "direct-message-language": {
+    bundle: "../../bootstrap-languages/direct-message-language/build/bundle.js"
   }
 };
 

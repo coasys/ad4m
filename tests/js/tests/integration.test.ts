@@ -22,6 +22,7 @@ import flowReplicaJoinTests from "./flow/flow-replica-join";
 import runtimeTests from "./runtime";
 import flatLanguageTests from "./flat-language.test";
 import agentLanguageTests from "./agent-language";
+import directMessageTests from "./direct-messages";
 import languageTests from "./language";
 import shaclRpcTests from "./shacl-rpc";
 
@@ -143,6 +144,7 @@ describe("Integration tests", function () {
 
         describe('Agent Language', agentLanguageTests(testContext))
         describe('Language', languageTests(testContext))
+        describe('Direct Messages', directMessageTests(testContext))
         // The [server-link] leg of this suite runs in integration-local.test.ts:
         // the server-link-language syncs over HTTP/WS and needs no Holochain.
         describe('Neighbourhood [holochain]', neighbourhoodTests(testContext, () => holochainConfig))
