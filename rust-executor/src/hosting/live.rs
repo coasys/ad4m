@@ -137,7 +137,8 @@ impl HostEnv for LiveEnv {
                 .map_err(db_error)?;
         } else {
             // A rejoin: the kept data is owned by the key the tenant had. The new key takes
-            // its perspectives, notifications and flow bookkeeping over, as a re-key does.
+            // its perspectives, notifications, flow bookkeeping, tasks, AI sessions and billing
+            // rows over, as a re-key does.
             let previous = db
                 .get_user(tenant_id)
                 .map(|user| user.did)
@@ -370,6 +371,44 @@ mod tests {
         assert!(crate::db_backend::db_backend()
             .get_user("leave-keep")
             .is_ok());
+    }
+
+    /// A rejoin after `leave(keep_data)` gives the tenant a new device DID; the kept task and
+    /// AI session answer to it, so listings and the ownership guards still find them.
+    #[tokio::test]
+    async fn a_rejoin_after_keep_data_moves_the_tasks_and_ai_sessions_to_the_new_did() {
+        let (old, new) = ("did:key:rejoin-old", "did:key:rejoin-new");
+        tenant_with_data("rejoin-keep", old, "did:key:rejoin-other");
+        let db = crate::db_backend::db_backend();
+        let task = db
+            .add_task("t".into(), "m".into(), "p".into(), vec![], None, Some(old))
+            .unwrap();
+        db.create_ai_session(&crate::ai_sessions::types::AiSession {
+            id: "rejoin-session".into(),
+            owner_did: Some(old.into()),
+            title: "kept".into(),
+            model: None,
+            default_perspective: None,
+            library_perspective: None,
+            capabilities: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        LiveEnv.leave_person("rejoin-keep", true).await.unwrap();
+
+        let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+        assert!(failed.is_empty(), "{failed:?}");
+
+        assert_eq!(db.get_task_owner(&task).unwrap(), Some(Some(new.into())));
+        assert!(db
+            .get_ai_session(Some(new), "rejoin-session")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_ai_session(Some(old), "rejoin-session")
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
