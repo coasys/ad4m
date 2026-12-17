@@ -183,7 +183,7 @@ SELECT (<ad4m://fn/strip_html>(?body) AS ?plain) WHERE { <msg://1> <chat://body>
 
 ## Prolog
 
-`perspective.infer(query)` runs a one-shot Prolog query against the same links (`triple(S, P, O)`, `link(S, P, O, Timestamp, Author)`, and the predicates Social DNA registers). It is kept for existing Social DNA rules; there are no live Prolog queries. New code should use SPARQL or model queries.
+`perspective.infer(query)` is the old Prolog entry point. Prolog is disabled in the executor (`PROLOG_MODE = Disabled`), so `infer` returns no matches. Use SPARQL or model queries.
 
 ## When to write SPARQL at all
 

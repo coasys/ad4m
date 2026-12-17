@@ -103,7 +103,7 @@ Three query surfaces read the same links:
 
 - **Model queries** (`Ad4mModel.findAll`, `perspective.modelQuery`): instances of a class, with recognition, verified-link filtering, relations and pagination done on the executor. The default for application code. [Models and identity](./models-and-identity.mdx), [Queries and live results](./queries.mdx).
 - **SPARQL** (`perspective.querySparql`): the store is an Oxigraph graph; direct triples plus `rdf:reifies` metadata. For aggregates, traversals and link metadata. [Query with SPARQL](../how-to/sparql.mdx).
-- **Prolog** (`perspective.infer`): one-shot, kept for existing Social DNA rules.
+- **Prolog** (`perspective.infer`): disabled. The executor builds with Prolog off (`PROLOG_MODE = Disabled`), so every Prolog query returns no matches. Use SPARQL or model queries.
 
 ## How it is built
 
