@@ -23,65 +23,30 @@ pub struct BootstrapSeed {
     #[serde(rename = "languageLanguageBundle")]
     pub language_language_bundle: String,
     /// The network's identity store (`did:scid:coasys:1` key logs), used when the config names
-    /// none (`identity::IdentitySettings::from_config`). Absent: the store of the network this
-    /// executor was built for, the compiled-in seed's (`RuntimeService::identity_store`), so a
-    /// seed file written before the field existed keeps its store on upgrade without `init`.
-    #[serde(
-        rename = "identityStore",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub identity_store: Option<IdentityStoreSeed>,
-    /// The network this seed belongs to. Absent means staging for historical seed files.
-    /// A process accepts only its explicitly selected network (or the build default). All
-    /// three embedded seeds are available; production keeps its compiled identity store.
-    #[serde(default, skip_serializing_if = "is_staging")]
+    /// none (`identity::IdentitySettings::from_config`). Required in every seed.
+    #[serde(rename = "identityStore")]
+    pub identity_store: IdentityStoreSeed,
+    /// The network this seed belongs to. Required: a process accepts only its explicitly
+    /// selected network (or the build default), so an unnamed seed is refused. All three
+    /// embedded seeds are available; production keeps its compiled identity store.
     pub network: Network,
-    #[serde(
-        rename = "holochainBootstrap",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "holochainBootstrap")]
     pub holochain_bootstrap: String,
-    #[serde(
-        rename = "holochainRelay",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "holochainRelay")]
     pub holochain_relay: String,
-    #[serde(
-        rename = "hostingIndex",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "hostingIndex")]
     pub hosting_index: String,
-    #[serde(
-        rename = "linkServer",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "linkServer")]
     pub link_server: String,
-    #[serde(
-        rename = "bootstrapStoreGateway",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "bootstrapStoreGateway")]
     pub bootstrap_store_gateway: String,
-    #[serde(
-        rename = "unytTrustedSigners",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "unytTrustedSigners")]
     pub unyt_trusted_signers: Vec<String>,
 }
 
 /// Shared network names and folder suffixes. The build supplies a default; an explicit
 /// selection changes the process network before any folder or service is opened.
 use ad4m_ldk::network::Network;
-
-fn is_staging(network: &Network) -> bool {
-    *network == Network::Staging
-}
 
 /// The network this executor was built for.
 pub fn built_for() -> Network {
@@ -203,7 +168,7 @@ pub fn seed_hash(text: &str) -> Result<String, String> {
 }
 
 /// Public network descriptor. URL overrides are reflected by the caller when configured.
-pub fn network_info() -> serde_json::Value {
+pub fn network_info() -> crate::types::NetworkDescriptor {
     let (seed, hash) = {
         let lock = RUNTIME_INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
         match lock.as_ref() {
@@ -240,25 +205,31 @@ pub fn network_info() -> serde_json::Value {
         serde_json::from_str(embedded_seed(selected_network())).expect("embedded seed parses");
     let seed_store = store_for(
         selected_network(),
-        seed.identity_store.as_ref(),
-        embedded.identity_store.as_ref(),
+        &seed.identity_store,
+        &embedded.identity_store,
     );
     let identity_store = config
         .as_ref()
-        .map(|config| crate::identity::IdentitySettings::from_config(config, seed_store.as_ref()));
-    let identity_store = identity_store
-        .map(|settings| serde_json::json!({"url": settings.store_url, "keys": settings.store_keys}))
-        .unwrap_or_else(|| serde_json::json!(seed_store));
-    serde_json::json!({
-        "network": seed.network, "seedHash": hash,
-        "holochainBootstrap": bootstrap,
-        "holochainRelay": relay,
-        "hostingIndex": seed.hosting_index,
-        "identityStore": identity_store,
-        "linkServer": seed.link_server,
-        "bootstrapStoreGateway": seed.bootstrap_store_gateway,
-        "unytTrustedSigners": seed.unyt_trusted_signers,
-    })
+        .map(|config| crate::identity::IdentitySettings::from_config(config, Some(seed_store)))
+        .map(|settings| crate::types::NetworkIdentityStore {
+            url: settings.store_url,
+            keys: settings.store_keys,
+        })
+        .unwrap_or_else(|| crate::types::NetworkIdentityStore {
+            url: Some(seed_store.url.clone()),
+            keys: seed_store.keys.clone(),
+        });
+    crate::types::NetworkDescriptor {
+        name: seed.network.to_string(),
+        seed_hash: hash,
+        holochain_bootstrap: bootstrap,
+        holochain_relay: relay,
+        hosting_index: seed.hosting_index,
+        identity_store: Some(identity_store),
+        link_server: seed.link_server,
+        bootstrap_store_gateway: seed.bootstrap_store_gateway,
+        unyt_trusted_signers: seed.unyt_trusted_signers,
+    }
 }
 
 /// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
@@ -269,7 +240,8 @@ pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
         if seed.network == Network::Production {
             let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(Network::Production))
                 .expect("embedded seed parses");
-            // Legacy files may omit the new fields, but cannot redirect a production profile.
+            // A seed labelled production cannot redirect the production profile: its service
+            // URLs and Unyt signers are the compiled-in production seed's, exactly.
             for (name, loaded, pinned) in [
                 (
                     "holochainBootstrap",
@@ -289,15 +261,13 @@ pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
                     &embedded.bootstrap_store_gateway,
                 ),
             ] {
-                if !loaded.is_empty() && loaded != pinned {
+                if loaded != pinned {
                     return Err(format!(
                         "{source}: production {name} differs from its compiled seed"
                     ));
                 }
             }
-            if !seed.unyt_trusted_signers.is_empty()
-                && seed.unyt_trusted_signers != embedded.unyt_trusted_signers
-            {
+            if seed.unyt_trusted_signers != embedded.unyt_trusted_signers {
                 return Err(format!(
                     "{source}: production unytTrustedSigners differ from its compiled seed"
                 ));
@@ -317,7 +287,7 @@ pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
 /// its signed heads must carry. A list, so the store's key can rotate. Both are required; a
 /// field this build does not know (one a newer seed adds) is ignored, so a newer seed stays
 /// readable to an older executor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityStoreSeed {
     pub url: String,
@@ -327,14 +297,14 @@ pub struct IdentityStoreSeed {
 /// The store a build of `network` uses: production's is the compiled-in one, never the loaded
 /// seed's (a seed labelled production may still name another store); development and staging
 /// builds take the loaded seed's, so a test seed can name a test store.
-fn store_for(
+fn store_for<'a>(
     network: Network,
-    seed: Option<&IdentityStoreSeed>,
-    embedded: Option<&IdentityStoreSeed>,
-) -> Option<IdentityStoreSeed> {
+    seed: &'a IdentityStoreSeed,
+    embedded: &'a IdentityStoreSeed,
+) -> &'a IdentityStoreSeed {
     match network {
-        Network::Production => embedded.cloned(),
-        Network::Staging | Network::Development => seed.or(embedded).cloned(),
+        Network::Production => embedded,
+        Network::Staging | Network::Development => seed,
     }
 }
 
@@ -380,30 +350,8 @@ impl RuntimeService {
         let mut contents = String::new();
         file.read_to_string(&mut contents)
             .map_err(|e| deno_core::anyhow::anyhow!("Cannot read seed file: {}", e))?;
-        let mut seed: BootstrapSeed = serde_json::from_str(&contents)
+        let seed: BootstrapSeed = serde_json::from_str(&contents)
             .map_err(|e| deno_core::anyhow::anyhow!("Cannot parse seed file: {}", e))?;
-
-        let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(selected_network()))?;
-        // One-release compatibility for older seed files: new fields inherit the selected
-        // network, never another network. The hash still identifies the actual file's JSON.
-        if seed.holochain_bootstrap.is_empty() {
-            seed.holochain_bootstrap = embedded.holochain_bootstrap;
-        }
-        if seed.holochain_relay.is_empty() {
-            seed.holochain_relay = embedded.holochain_relay;
-        }
-        if seed.hosting_index.is_empty() {
-            seed.hosting_index = embedded.hosting_index;
-        }
-        if seed.link_server.is_empty() {
-            seed.link_server = embedded.link_server;
-        }
-        if seed.bootstrap_store_gateway.is_empty() {
-            seed.bootstrap_store_gateway = embedded.bootstrap_store_gateway;
-        }
-        if seed.unyt_trusted_signers.is_empty() {
-            seed.unyt_trusted_signers = embedded.unyt_trusted_signers;
-        }
         let seed_hash = seed_hash(&contents).map_err(deno_core::anyhow::Error::msg)?;
         Ok(RuntimeService { seed, seed_hash })
     }
@@ -423,29 +371,28 @@ impl RuntimeService {
         func(runtime_ref)
     }
 
-    /// The seed's identity store. A seed without `identityStore` (a seed file written before the
-    /// field existed, which an upgrade without `init` keeps) means the store of the network this
-    /// process selected: that network's compiled-in seed. Production always uses its
-    /// compiled-in store, whatever the loaded seed names. `None` only when neither names one.
-    pub fn identity_store(&self) -> Option<IdentityStoreSeed> {
+    /// The seed's identity store: the loaded seed's for development and staging, the
+    /// compiled-in production seed's for production (a seed labelled production may still
+    /// name another store).
+    pub fn identity_store(&self) -> IdentityStoreSeed {
         store_for(
             selected_network(),
-            self.seed.identity_store.as_ref(),
-            serde_json::from_str::<BootstrapSeed>(embedded_seed(selected_network()))
+            &self.seed.identity_store,
+            &serde_json::from_str::<BootstrapSeed>(embedded_seed(selected_network()))
                 .expect("embedded seed parses")
-                .identity_store
-                .as_ref(),
+                .identity_store,
         )
+        .clone()
     }
 
-    /// The loaded seed's identity store ([`RuntimeService::identity_store`]); `None` when no
-    /// seed names one or no seed is loaded (the service did not start).
+    /// The loaded seed's identity store ([`RuntimeService::identity_store`]); `None` only when
+    /// no seed is loaded (the service did not start).
     pub fn seed_identity_store() -> Option<IdentityStoreSeed> {
         RUNTIME_INSTANCE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|service| service.identity_store())
+            .map(|service| service.identity_store())
     }
 
     pub fn get_language_language_bundle(&self) -> String {
@@ -658,21 +605,19 @@ mod tests {
     #[test]
     fn runtime_descriptor_reports_network_hash_and_services() {
         let info = network_info();
-        assert_eq!(info["network"], selected_network().as_str());
-        assert!(info["seedHash"].as_str().unwrap().starts_with("sha256:"));
-        for field in [
-            "holochainBootstrap",
-            "holochainRelay",
-            "hostingIndex",
-            "linkServer",
-            "bootstrapStoreGateway",
+        assert_eq!(info.name, selected_network().as_str());
+        assert!(info.seed_hash.starts_with("sha256:"));
+        for url in [
+            info.holochain_bootstrap,
+            info.holochain_relay,
+            info.hosting_index,
+            info.link_server,
+            info.bootstrap_store_gateway,
         ] {
-            assert!(
-                info[field].as_str().is_some_and(|url| !url.is_empty()),
-                "{field}"
-            );
+            assert!(!url.is_empty());
         }
-        assert!(info["unytTrustedSigners"].is_array());
+        assert!(info.identity_store.is_some());
+        assert!(!info.unyt_trusted_signers.is_empty());
     }
 
     #[test]
@@ -690,10 +635,10 @@ mod tests {
         }
     }
 
-    /// A seed without `network` is staging's; every network survives a round trip, and the
+    /// A seed without `network` does not parse; every network survives a round trip, and the
     /// committed seed is development's.
     #[test]
-    fn the_network_of_a_seed_defaults_to_staging_and_round_trips() {
+    fn the_network_of_a_seed_is_required_and_round_trips() {
         let committed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
         assert_eq!(committed.network, Network::Development);
         let mut value: serde_json::Value = serde_json::to_value(&committed).unwrap();
@@ -708,12 +653,7 @@ mod tests {
             );
         }
         value.as_object_mut().unwrap().remove("network");
-        let old: BootstrapSeed = serde_json::from_value(value).unwrap();
-        assert_eq!(old.network, Network::Staging);
-        assert!(
-            serde_json::to_value(&old).unwrap().get("network").is_none(),
-            "staging is the absent field"
-        );
+        assert!(serde_json::from_value::<BootstrapSeed>(value).is_err());
     }
 
     #[test]
@@ -745,29 +685,14 @@ mod tests {
         let embedded = store("https://store.coasys.id");
         let other = store("https://elsewhere.example");
         assert_eq!(
-            store_for(Network::Production, Some(&other), Some(&embedded)),
-            Some(embedded.clone())
+            *store_for(Network::Production, &other, &embedded),
+            embedded.clone()
         );
         assert_eq!(
-            store_for(Network::Production, None, Some(&embedded)),
-            Some(embedded.clone())
+            *store_for(Network::Staging, &other, &embedded),
+            other.clone()
         );
-        assert_eq!(
-            store_for(Network::Staging, Some(&other), Some(&embedded)),
-            Some(other.clone())
-        );
-        assert_eq!(
-            store_for(Network::Staging, None, Some(&embedded)),
-            Some(embedded.clone())
-        );
-        assert_eq!(
-            store_for(Network::Development, Some(&other), Some(&embedded)),
-            Some(other)
-        );
-        assert_eq!(
-            store_for(Network::Development, None, Some(&embedded)),
-            Some(embedded)
-        );
+        assert_eq!(*store_for(Network::Development, &other, &embedded), other);
     }
 
     /// The seed this build writes at `init` names its network's identity store
@@ -775,11 +700,9 @@ mod tests {
     #[test]
     fn the_embedded_seed_names_the_networks_identity_store() {
         let seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
-        let store = seed
-            .identity_store
-            .expect("the seed names an identity store");
+        let store = &seed.identity_store;
         assert_eq!(
-            store,
+            *store,
             IdentityStoreSeed {
                 url: "https://store-dev.coasys.app".into(),
                 keys: vec!["z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166".into()],
@@ -796,18 +719,15 @@ mod tests {
         );
     }
 
-    /// A seed without `identityStore` (every seed written before the field) parses, names no
-    /// store itself, and writes no `identityStore` back.
+    /// A seed without `identityStore` does not parse: every seed names its store.
     #[test]
-    fn a_seed_without_an_identity_store_parses_and_round_trips() {
+    fn a_seed_without_an_identity_store_does_not_parse() {
         let json = serde_json::json!({
             "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
             "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-            "languageLanguageBundle": "",
+            "languageLanguageBundle": "", "network": "development",
         });
-        let parsed: BootstrapSeed = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(parsed.identity_store, None);
-        assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
+        assert!(serde_json::from_value::<BootstrapSeed>(json).is_err());
     }
 
     /// An `identityStore` without its URL or its keys is refused: a seed must name the keys of
@@ -818,7 +738,11 @@ mod tests {
             serde_json::from_value::<BootstrapSeed>(serde_json::json!({
                 "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
                 "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-                "languageLanguageBundle": "", "identityStore": store,
+                "languageLanguageBundle": "", "network": "development",
+                "holochainBootstrap": "https://b", "holochainRelay": "https://r",
+                "hostingIndex": "https://i", "linkServer": "https://l",
+                "bootstrapStoreGateway": "https://g", "unytTrustedSigners": ["s"],
+                "identityStore": store,
             }))
         };
         assert!(seed(serde_json::json!({ "url": "https://s" })).is_err());
@@ -827,54 +751,50 @@ mod tests {
             seed(serde_json::json!({ "url": "https://s", "keys": ["z6MkA"], "since": 3 }))
                 .expect("a newer seed's identityStore parses")
                 .identity_store,
-            Some(IdentityStoreSeed {
+            IdentityStoreSeed {
                 url: "https://s".into(),
                 keys: vec!["z6MkA".into()],
-            })
+            }
         );
         assert_eq!(
             seed(serde_json::json!({ "url": "https://s", "keys": ["z6MkA"] }))
                 .unwrap()
                 .identity_store,
-            Some(IdentityStoreSeed {
+            IdentityStoreSeed {
                 url: "https://s".into(),
                 keys: vec!["z6MkA".into()],
-            })
+            }
         );
     }
 
-    /// A seed file without `identityStore` (written by an `init` before the field existed and
-    /// kept on upgrade) gets the store of the network this executor was built for, the
-    /// compiled-in seed's; a seed that names its own store keeps it.
+    /// A seed file without `identityStore` is refused; a seed that names its own store keeps
+    /// it (development and staging take the loaded seed's store, for test stores).
     #[test]
-    fn a_seed_file_without_an_identity_store_gets_the_compiled_in_seeds() {
-        let embedded: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
-        let embedded = embedded
-            .identity_store
-            .expect("the compiled-in seed names a store");
+    fn a_seed_file_keeps_its_own_store_and_refuses_to_lack_one() {
         let dir = tempfile::tempdir().unwrap();
         let load = |name: &str, seed: serde_json::Value| {
             let path = dir.path().join(name);
             std::fs::write(&path, seed.to_string()).unwrap();
-            RuntimeService::new(path.to_str().unwrap()).unwrap()
+            RuntimeService::new(path.to_str().unwrap())
         };
-        let mut seed = serde_json::json!({
-            "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-            "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-            "languageLanguageBundle": "",
-        });
-        assert_eq!(
-            load("old.seed", seed.clone()).identity_store(),
-            Some(embedded)
-        );
-
-        seed["identityStore"] = serde_json::json!({ "url": "https://other", "keys": ["z6MkO"] });
-        assert_eq!(
-            load("other.seed", seed).identity_store(),
-            Some(IdentityStoreSeed {
+        let mut seed = serde_json::to_value(BootstrapSeed {
+            network: Network::Development,
+            identity_store: IdentityStoreSeed {
                 url: "https://other".into(),
                 keys: vec!["z6MkO".into()],
-            })
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            load("other.seed", seed.clone()).unwrap().identity_store(),
+            IdentityStoreSeed {
+                url: "https://other".into(),
+                keys: vec!["z6MkO".into()],
+            }
         );
+
+        seed.as_object_mut().unwrap().remove("identityStore");
+        assert!(load("old.seed", seed).is_err());
     }
 }

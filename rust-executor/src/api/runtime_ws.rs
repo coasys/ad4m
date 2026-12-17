@@ -41,7 +41,7 @@ async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
             is_unlocked: agent_service.is_unlocked(),
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
-            network: Some(crate::runtime_service::network_info()),
+            network: crate::runtime_service::network_info(),
         })
     })?;
     Ok(serde_json::to_value(info)?)

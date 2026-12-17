@@ -24,9 +24,12 @@ pub fn selected_network() -> ad4m_ldk::network::Network {
     built_for()
 }
 
-/// Native runtime metadata has no equivalent seed in the web executor yet.
-pub fn network_info() -> serde_json::Value {
-    serde_json::json!({"network": built_for()})
+/// The web executor has no seed and no service URLs to report: only its network default.
+pub fn network_info() -> crate::types::NetworkDescriptor {
+    crate::types::NetworkDescriptor {
+        name: built_for().to_string(),
+        ..Default::default()
+    }
 }
 
 pub struct RuntimeService;

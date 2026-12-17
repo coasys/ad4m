@@ -124,11 +124,11 @@ impl RuntimeServiceGuard {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed.json");
-        let empty = json!({
-            "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-            "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-            "languageLanguageBundle": "",
-        });
+        let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+            network: crate::runtime_service::selected_network(),
+            ..Default::default()
+        })
+        .unwrap();
         std::fs::write(&seed, empty.to_string()).unwrap();
         RuntimeService::init_global_instance(seed.to_string_lossy().into_owned());
         assert!(RuntimeService::global_instance().lock().unwrap().is_some());

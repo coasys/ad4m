@@ -164,17 +164,19 @@ pub async fn run(command: DevFunctions) -> Result<()> {
 
             green_ln!("Creating temporary bootstrap seed for publishing purposes...\n");
             let lang_lang_source = fs::read_to_string(&seed_proto.language_language_ref)?;
+            let network = rust_executor::runtime_service::selected_network();
+            let base: BootstrapSeed =
+                serde_json::from_str(rust_executor::runtime_service::embedded_seed(network))?;
             let temp_bootstrap_seed = BootstrapSeed {
                 trusted_agents: vec![],
                 known_link_languages: vec![],
                 language_language_bundle: lang_lang_source.clone(),
-                identity_store: None,
-                network: rust_executor::runtime_service::selected_network(),
+                network,
                 direct_message_language: String::from(""),
                 agent_language: String::from(""),
                 perspective_language: String::from(""),
                 neighbourhood_language: String::from(""),
-                ..Default::default()
+                ..base
             };
             let temp_publish_bootstrap_path = data_path.join("publishing_bootstrap.json");
             green_ln!(

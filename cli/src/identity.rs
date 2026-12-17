@@ -874,20 +874,12 @@ mod tests {
         );
     }
 
-    /// A seed file of the network named `network`.
+    /// A seed file of the network named `network`: the embedded development seed's fields
+    /// with another `network` stamped on.
     fn seed_of(network: &str) -> String {
-        let mut seed = serde_json::to_value(rust_executor::runtime_service::BootstrapSeed {
-            trusted_agents: vec![],
-            known_link_languages: vec![],
-            direct_message_language: String::new(),
-            agent_language: String::new(),
-            perspective_language: String::new(),
-            neighbourhood_language: String::new(),
-            language_language_bundle: String::new(),
-            identity_store: None,
-            network: Default::default(),
-            ..Default::default()
-        })
+        let mut seed: serde_json::Value = serde_json::from_str(
+            rust_executor::runtime_service::embedded_seed(ad4m_ldk::network::Network::Development),
+        )
         .unwrap();
         seed["network"] = network.into();
         seed.to_string()
