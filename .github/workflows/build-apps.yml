@@ -53,8 +53,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Test executor download contract
-        run: python3 scripts/fetch-ci-executor.test.py
+      - name: Test executor download and persistent runner contracts
+        run: |
+          python3 scripts/fetch-ci-executor.test.py
+          bash scripts/setup-we-runner.test.sh
+          node --test scripts/we-runner-routing.test.cjs
       - id: executor
         uses: ./.github/actions/fetch-ci-executor
         with:
@@ -67,16 +70,21 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # In a reusable workflow github.event is the caller's event. Exact repository equality
+  # rejects fork PRs (and missing head metadata); non-PR pushes/dispatches are eligible.
+  # Releases ignore the opt-in variable and remain GitHub-hosted.
   executor-linux:
     needs: fetch-executor-linux
     if: ${{ always() && !cancelled() && (inputs.publish || needs.fetch-executor-linux.result != 'success' || needs.fetch-executor-linux.outputs.reused != 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
     container:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: true
+          persist-credentials: ${{ runner.environment != 'self-hosted' }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
@@ -86,6 +94,8 @@ jobs:
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
       - uses: pnpm/action-setup@v4
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm
 
       # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
       - name: Verify Rust toolchain
@@ -135,6 +145,18 @@ jobs:
             target/release/ad4m-custody
           if-no-files-found: error
           retention-days: 1
+
+      - name: Clean persistent container checkout and restore ownership
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          git clean -ffdx
+          owner=$(stat -c '%u:%g' "$(dirname "$GITHUB_WORKSPACE")")
+          if [ "$(id -u)" = 0 ]; then
+            chown -R "$owner" "$GITHUB_WORKSPACE"
+          else
+            sudo -n chown -R "$owner" "$GITHUB_WORKSPACE"
+          fi
 
   executor-macos:
     if: ${{ inputs.publish || inputs.macos }}
@@ -257,11 +279,29 @@ jobs:
   electron-linux:
     needs: [fetch-executor-linux, executor-linux]
     if: ${{ always() && !cancelled() && (needs.executor-linux.result == 'success' || (needs.fetch-executor-linux.result == 'success' && needs.fetch-executor-linux.outputs.reused == 'true')) }}
-    runs-on: ${{ inputs.publish && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: true
+          persist-credentials: ${{ runner.environment != 'self-hosted' }}
+
+      - uses: ./.github/actions/setup-we-runner
+        if: runner.environment == 'self-hosted'
+
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 24
+
+      - name: Install slot-local Rust toolchain
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
@@ -272,8 +312,20 @@ jobs:
       - uses: ./.github/actions/setup-build-we
 
       # electron-builder's AppImage tooling runs from an AppImage itself.
-      - name: Install libfuse2
+      - name: Install libfuse2 (hosted runner)
+        if: runner.environment != 'self-hosted'
         run: sudo apt-get update && sudo apt-get install -y libfuse2
+
+      - name: Check preinstalled libfuse2 (persistent runner)
+        if: runner.environment == 'self-hosted'
+        run: |
+          if ! ldconfig -p | grep 'libfuse.so.2'; then
+            echo '::error::Runner operator must provision libfuse2; jobs never apt-install into the shared host.'
+            exit 1
+          fi
+
+      - name: Clear artifact staging directory
+        run: rm -rf "$RUNNER_TEMP/executor"
 
       - uses: actions/download-artifact@v4
         with:
@@ -298,6 +350,11 @@ jobs:
           name: Coasys-${{ env.VERSION }}-linux-x64.AppImage
           upload_url: ${{ inputs.upload_url }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean persistent checkout
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: git clean -ffdx
 
   electron-mac:
     if: ${{ inputs.publish || inputs.macos }}
@@ -370,11 +427,29 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   android:
-    runs-on: ubuntu-latest
+    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: true
+          persist-credentials: ${{ runner.environment != 'self-hosted' }}
+
+      - uses: ./.github/actions/setup-we-runner
+        if: runner.environment == 'self-hosted'
+
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 24
+
+      - name: Install slot-local Rust toolchain
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
@@ -405,8 +480,24 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - uses: android-actions/setup-android@v3
+        if: runner.environment == 'self-hosted'
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018'
+          log-accepted-android-sdk-licenses: false
+
+      - name: Select slot-local Android NDK
+        if: runner.environment == 'self-hosted'
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk without global mutations
+        shell: bash
+        run: |
+          tools="${WE_RUNNER_CACHE:-$RUNNER_TEMP}/cargo-tools"
+          if [ ! -x "$tools/bin/cargo-ndk" ] || [ "$("$tools/bin/cargo-ndk" --version)" != 'cargo-ndk 4.1.2' ]; then
+            cargo install cargo-ndk --version 4.1.2 --locked --root "$tools"
+          fi
+          echo "$tools/bin" >> "$GITHUB_PATH"
 
       - name: Decode the upload keystore
         if: inputs.publish
@@ -432,12 +523,27 @@ jobs:
           upload_url: ${{ inputs.upload_url }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Clean persistent checkout
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: git clean -ffdx
+
   web:
-    runs-on: ubuntu-latest
+    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: true
+          persist-credentials: ${{ runner.environment != 'self-hosted' }}
+
+      - uses: ./.github/actions/setup-we-runner
+        if: runner.environment == 'self-hosted'
+
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 24
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
       - uses: ./.github/actions/seal-network
@@ -481,3 +587,8 @@ jobs:
           cp -R we/apps/we-web/dist "$deploy/dist"
           cd "$deploy"
           npx --yes netlify-cli@27.25.0 deploy --dir=dist --no-build "$where"
+
+      - name: Clean persistent checkout
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: git clean -ffdx

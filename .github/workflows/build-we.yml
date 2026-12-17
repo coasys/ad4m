@@ -12,6 +12,9 @@ on:
     paths:
       - we.ref
       - scripts/fetch-ci-executor*
+      - scripts/setup-we-runner*
+      - scripts/we-runner-routing.test.cjs
+      - .github/actions/setup-we-runner/**
       - .github/actions/fetch-ci-executor/**
       - .github/actions/seal-network/**
       - scripts/build-we.sh
