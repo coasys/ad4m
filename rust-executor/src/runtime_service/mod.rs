@@ -140,6 +140,13 @@ pub fn check_environment_for(
             keys.push(key);
         }
     }
+    if network == Network::Development && !keys.is_empty() {
+        // Startup calls this before the logger is installed. Never print override values.
+        eprintln!(
+            "WARNING: development network environment overrides: {}",
+            keys.join(", ")
+        );
+    }
     crate::unyt_join::check_env_overrides(network, &keys)
 }
 

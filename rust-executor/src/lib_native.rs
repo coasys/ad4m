@@ -323,6 +323,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             std::env::var(key).ok()
         })
     {
+        // This precedes logger initialization; stderr makes a CLI refusal actionable too.
+        eprintln!("Network configuration refused: {e}");
         return failed_start(e);
     }
 
