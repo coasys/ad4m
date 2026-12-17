@@ -74,6 +74,11 @@ fn telepresence_signal_received(
     #[string] recipient_did: Option<String>,
 ) -> Result<(), AnyhowWrapperError> {
     let own = own_language(&language_address)?;
+    // A direct-message inbox belongs to no perspective: its signals are messages to its
+    // recipient.
+    if crate::direct_messages::received(&signal, &own, recipient_did.as_deref()) {
+        return Ok(());
+    }
     crate::perspectives::handle_telepresence_signal_from_link_language(signal, own, recipient_did);
     Ok(())
 }

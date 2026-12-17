@@ -49,11 +49,12 @@ pub enum Topic {
     ConfigChanged,
     LinkTicket,
     InboxMessage,
+    DirectMessage,
 }
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 32] = [
+    pub const ALL: [Topic; 33] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -86,6 +87,7 @@ impl Topic {
         Topic::ConfigChanged,
         Topic::LinkTicket,
         Topic::InboxMessage,
+        Topic::DirectMessage,
     ];
 
     /// The event type on the wire: the `type` field of the socket message and the key
@@ -124,6 +126,7 @@ impl Topic {
             Topic::ConfigChanged => "config-changed",
             Topic::LinkTicket => "link-ticket",
             Topic::InboxMessage => "inbox-message",
+            Topic::DirectMessage => "direct-message",
         }
     }
 
@@ -153,6 +156,8 @@ impl Topic {
             | Topic::InboxMessage => caps::AGENT_READ_CAPABILITY.clone(),
             // An app approval: the sessions that approve apps for the agent (`agent.permitCapability`).
             Topic::AppsChanged => caps::AGENT_PERMIT_CAPABILITY.clone(),
+            // `runtime.inbox`.
+            Topic::DirectMessage => caps::RUNTIME_MESSAGES_READ_CAPABILITY.clone(),
             // `hosting.info`; the main agent's copy needs RUNTIME_USER_MANAGEMENT_READ instead
             // (`Event::hosting_user_info`).
             Topic::HostingUserInfoChanged => caps::RUNTIME_HOSTING_READ_CAPABILITY.clone(),

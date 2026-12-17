@@ -99,11 +99,17 @@ async fn log_tail(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsR
     Ok(serde_json::to_value(LogTail { lines })?)
 }
 
-async fn set_status(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let _ = params;
-    Err(WsRpcError::internal(
-        "Runtime status update not implemented",
-    ))
+/// Sets the caller's status in its own inbox, where its friends read it with
+/// `runtime.friendStatus`.
+async fn set_status(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: SetStatusRequest = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let status: crate::types::PerspectiveInput = serde_json::from_value(body.status)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid status perspective: {}", e)))?;
+    crate::direct_messages::set_status(&ctx.acts_as(), status)
+        .await
+        .map_err(direct_message_error)?;
+    Ok(Value::Bool(true))
 }
 
 async fn open_link(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -297,9 +303,14 @@ async fn list_friends(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
     Ok(serde_json::to_value(friends)?)
 }
 
-async fn get_friend_status(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let _ = params.require_str("did")?;
-    Err(WsRpcError::not_implemented("Friend status not implemented"))
+/// The status `did` set in its inbox, as the caller reads it; `null` when `did` is offline or
+/// set none.
+async fn get_friend_status(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let did = params.require_str("did")?;
+    let status = crate::direct_messages::friend_status(&ctx.acts_as(), &did)
+        .await
+        .map_err(direct_message_error)?;
+    Ok(serde_json::to_value(status)?)
 }
 
 async fn add_friends(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -324,22 +335,42 @@ async fn remove_friends(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(friends)?)
 }
 
-/// Not implemented: nothing delivers an outbox message, and the outbox has no owner, so every
-/// user could read every other user's messages through `runtime.outbox`. The params are still
-/// checked against the contract.
-async fn send_friend_message(
-    params: Value,
-    _ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let _: RuntimeSendFriendMessageParams = serde_json::from_value(params)
+/// Sends a message, signed as the caller, to `did`'s inbox (`direct_messages::send`). The
+/// outbox has no owner, so only the main agent's messages are kept there.
+async fn send_friend_message(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: RuntimeSendFriendMessageParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    Err(WsRpcError::not_implemented(
-        "Direct messages are not implemented: there is no delivery and no per-user outbox",
-    ))
+    let agent = ctx.acts_as();
+    let message = crate::direct_messages::send(&agent, &body.did, body.message)
+        .await
+        .map_err(direct_message_error)?;
+    if agent.is_main_agent() {
+        RuntimeService::with_global_instance(|runtime| {
+            runtime.add_message_to_outbox(SentMessage {
+                recipient: body.did,
+                message,
+            })
+        });
+    }
+    Ok(Value::Bool(true))
 }
 
-async fn get_inbox(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    Ok(serde_json::json!([]))
+/// The messages in the caller's own inbox.
+async fn get_inbox(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let messages = crate::direct_messages::inbox(&ctx.acts_as())
+        .await
+        .map_err(direct_message_error)?;
+    Ok(serde_json::to_value(messages)?)
+}
+
+/// A direct-message failure: 409 when the seed names no direct-message language, else 500.
+fn direct_message_error(e: deno_core::error::AnyError) -> WsRpcError {
+    let message = e.to_string();
+    if message.contains("names no direct-message language") {
+        WsRpcError::conflict(message)
+    } else {
+        WsRpcError::internal(format!("Direct message failed: {message}"))
+    }
 }
 
 async fn get_outbox(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -1028,9 +1059,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, LogFilter>("runtime.logFilter", log_filter)
         .read()
         .guard(Guard::Operator);
-    // Always errors: status updates have no implementation yet. The contract
-    // is the SDK's call.
+    // The caller's own status, in its own inbox.
     map.method::<SetStatusRequest, bool>("runtime.setStatus", set_status)
+        .long()
         .guard(Guard::Cap(RUNTIME_MY_STATUS_UPDATE_CAPABILITY.clone()));
     // Opens a browser on the executor's host.
     map.method::<OpenLinkRequest, bool>("runtime.openLink", open_link)
@@ -1075,21 +1106,24 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Executor(RUNTIME_FRIENDS_CREATE_CAPABILITY.clone()));
     map.method::<FriendsListRequest, Vec<String>>("runtime.removeFriends", remove_friends)
         .guard(Guard::Executor(RUNTIME_FRIENDS_DELETE_CAPABILITY.clone()));
-    // Always errors: friend status has no implementation yet. Users get the 501 too.
+    // Read as the caller; the status is the one its author signed.
     map.method::<RuntimeFriendStatusParams, Option<PerspectiveExpression>>(
         "runtime.friendStatus",
         get_friend_status,
     )
     .read()
+    .long()
     .guard(Guard::Cap(RUNTIME_FRIEND_STATUS_READ_CAPABILITY.clone()));
     map.method::<RuntimeSendFriendMessageParams, bool>(
         "runtime.sendFriendMessage",
         send_friend_message,
     )
-    .guard(Guard::Executor(RUNTIME_MESSAGES_CREATE_CAPABILITY.clone()));
-    // Always empty: the inbox has no implementation yet. Users get the empty list too.
+    .long()
+    .guard(Guard::Cap(RUNTIME_MESSAGES_CREATE_CAPABILITY.clone()));
+    // The caller's own inbox: a user reads its own, never the main agent's.
     map.method::<NoParams, Vec<PerspectiveExpression>>("runtime.inbox", get_inbox)
         .read()
+        .long()
         .guard(Guard::Cap(RUNTIME_MESSAGES_READ_CAPABILITY.clone()));
     map.method::<NoParams, Vec<SentMessage>>("runtime.outbox", get_outbox)
         .read()

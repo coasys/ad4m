@@ -866,6 +866,16 @@ pub struct SentMessage {
     pub recipient: String,
 }
 
+/// `direct-message`: a message reached `recipient`'s inbox while the recipient was online. Only
+/// a message whose signature holds is announced.
+#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DirectMessageEvent {
+    pub recipient: String,
+    pub message: PerspectiveExpression,
+}
+
 // Public UserInfo struct for REST API - only contains non-sensitive fields
 // Note: last_seen uses f64 for JSON compatibility
 // f64 can safely represent integer timestamps up to 2^53 without precision loss
