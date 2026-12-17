@@ -1690,12 +1690,20 @@ async fn perspective_get_answers_null_and_query_links_404_for_another_users_pers
     let map = build_handler_map();
     assert_eq!(
         map.or_null_methods(),
-        vec!["perspective.get", "perspective.linkCount", "perspective.snapshot"]
+        vec![
+            "perspective.get",
+            "perspective.linkCount",
+            "perspective.snapshot"
+        ]
     );
     let query = perspective_query_capability(vec!["*".into()]);
     let other = Arc::new(context(Caller::OtherUser, Some(query)));
     let theirs = world.users_own.clone();
-    for method in ["perspective.get", "perspective.linkCount", "perspective.snapshot"] {
+    for method in [
+        "perspective.get",
+        "perspective.linkCount",
+        "perspective.snapshot",
+    ] {
         assert_eq!(
             map.dispatch(method, json!({ "uuid": theirs }), other.clone())
                 .await
