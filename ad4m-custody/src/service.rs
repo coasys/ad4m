@@ -2670,8 +2670,9 @@ async fn status_unless_cancelled<H: ExecutorRpc>(
 }
 
 /// The end of the add, once the holder's confirm published it: follows the host's join until it
-/// serves the person. A cancel during the wait ends on the same `cloud-added` screen, with its
-/// `note`: the add stands, and only whether the host serves yet is left unknown (`active: false`).
+/// serves the person. A cancel during the wait is answered with the same `cloud-added` screen as the
+/// pending step, with its `note`: the add stands, only whether the host serves yet is left unknown
+/// (`active: false`), and a host that closes the window on the cancel's reply must not lose the note.
 #[allow(clippy::too_many_arguments)]
 async fn finish_cloud_add<H: ExecutorRpc>(
     rpc: &H,
@@ -2683,14 +2684,14 @@ async fn finish_cloud_add<H: ExecutorRpc>(
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    let followed = tokio::select! {
+    let (followed, cancel) = tokio::select! {
         followed = crate::cloud::until_active(
             rpc,
             handle,
             JOIN_POLL,
             crate::cloud::ACTIVATION_WAIT,
-        ) => Some(followed),
-        () = wait_cancel(vault, address, rx) => None,
+        ) => (Some(followed), None),
+        cancel = next_cancel(vault, address, rx) => (None, cancel),
     };
     let active = match followed {
         Some(Ok(active)) => active,
@@ -2700,7 +2701,11 @@ async fn finish_cloud_add<H: ExecutorRpc>(
         }
         None => false,
     };
-    answer(reply, Ok(Screen::CloudAdded { host, active, note }));
+    let screen = Screen::CloudAdded { host, active, note };
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(Some(screen.clone()));
+    }
+    answer(reply, Ok(screen));
 }
 
 /// The identity this computer speaks for and this computer's key id in its log, finishing a
@@ -13383,16 +13388,14 @@ mod tests {
             &mut reply,
         )
         .await;
-        let screen = first.await.unwrap().unwrap();
-        assert_eq!(
-            screen,
-            Screen::CloudAdded {
-                host: "Garden host".into(),
-                active: false,
-                note: Some(HOST_NOT_LISTED.into()),
-            }
-        );
-        assert_eq!(cancelled.await.unwrap(), None);
+        let added = Screen::CloudAdded {
+            host: "Garden host".into(),
+            active: false,
+            note: Some(HOST_NOT_LISTED.into()),
+        };
+        assert_eq!(first.await.unwrap().unwrap(), added);
+        // The cancel gets the screen too: a host may close the window on its reply.
+        assert_eq!(cancelled.await.unwrap(), Some(added));
     }
 
     #[test]

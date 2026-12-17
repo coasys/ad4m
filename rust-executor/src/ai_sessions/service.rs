@@ -200,6 +200,34 @@ fn retire_lifecycle_lock(owner: Option<&str>, session_id: &str, lock: &Arc<Mutex
     }
 }
 
+/// The aborted tasks of managed agents that may still be running their destructors: `cancel`
+/// and `delete` abort without waiting, so the move of a DID's sessions ([`cancel_turns_of`])
+/// takes the DID's entries and awaits them before it sweeps the rows. Entries are added under
+/// the [`RUNNING`] lock that removed the turn, so the move cannot scan the registry between the
+/// two; finished ones are pruned on each add.
+static ENDING: Lazy<Mutex<Vec<EndingTask>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+struct EndingTask {
+    did: String,
+    task: JoinHandle<()>,
+}
+
+/// Aborts `task` and keeps it where the move of the agent's sessions finds it. The caller
+/// holds the [`RUNNING`] lock it took the turn out of.
+fn abort_and_keep(agent: &AgentContext, task: JoinHandle<()>) {
+    task.abort();
+    // Only a managed agent's sessions ever move.
+    let Some(did) = agent.managed_did() else {
+        return;
+    };
+    let mut ending = ENDING.lock().unwrap();
+    ending.retain(|t| !t.task.is_finished());
+    ending.push(EndingTask {
+        did: did.to_string(),
+        task,
+    });
+}
+
 /// The row's new state published to its owner, so a watching client draws each message,
 /// status change and step as it lands.
 fn publish(agent: &AgentContext, changed: AiSessionChanged) {
@@ -350,10 +378,12 @@ pub fn delete(ctx: &RequestContext, id: &str) -> Result<bool, SessionError> {
         return Err(SessionError::NotFound(id.to_string()));
     };
     // A running turn writes on rows the delete is about to take: end it first.
-    let taken = RUNNING.lock().unwrap().remove(id);
-    if let Some(turn) = taken {
-        if let Some(task) = turn.task {
-            task.abort();
+    {
+        let mut running = RUNNING.lock().unwrap();
+        if let Some(turn) = running.remove(id) {
+            if let Some(task) = turn.task {
+                abort_and_keep(&turn.agent, task);
+            }
         }
     }
     // A test parks the delete here to run a send inside the gap above.
@@ -560,25 +590,37 @@ pub fn cancel(ctx: &RequestContext, session_id: &str) -> Result<bool, SessionErr
     {
         return Err(SessionError::NotFound(session_id.to_string()));
     }
-    let taken = RUNNING.lock().unwrap().remove(session_id);
-    match taken {
-        Some(turn) => match turn.task {
-            Some(task) => {
-                task.abort();
-                settle(
-                    &store,
-                    &turn.agent,
-                    &turn.reply,
-                    AiTurnStatus::Cancelled,
-                    Some("the caller cancelled the turn"),
-                    None,
-                );
-                Ok(true)
+    // The abort and the hand-over to `ENDING` happen under the registry lock that removed the
+    // turn: the move of the agent's sessions awaits the task before it changes the owner.
+    let (turn, registered) = {
+        let mut running = RUNNING.lock().unwrap();
+        match running.remove(session_id) {
+            Some(mut turn) => {
+                let task = turn.task.take();
+                let registered = task.is_some();
+                if let Some(task) = task {
+                    abort_and_keep(&turn.agent, task);
+                }
+                (Some(turn), registered)
             }
-            // The task was spawned but never registered: it waits on `until` and its
-            // start will settle the row when it finds the slot gone.
-            None => Ok(true),
-        },
+            None => (None, false),
+        }
+    };
+    match turn {
+        Some(turn) if registered => {
+            settle(
+                &store,
+                &turn.agent,
+                &turn.reply,
+                AiTurnStatus::Cancelled,
+                Some("the caller cancelled the turn"),
+                None,
+            );
+            Ok(true)
+        }
+        // The task was spawned but never registered: it waits on `until` and its
+        // start will settle the row when it finds the slot gone.
+        Some(_) => Ok(true),
         None => Ok(cut_off_running(Some(session_id)).map_err(SessionError::Failed)? > 0),
     }
 }
@@ -606,11 +648,13 @@ impl Drop for SessionsMoving {
 /// and no send is admitted until the returned guard drops:
 /// - Sends are refused first, atomically with reading the registry, so a send either holds its
 ///   slot already or is refused.
-/// - A send that holds its slot but has not registered its task is inside its lifecycle lock:
-///   waiting for that lock lets it finish, and its task is then ended like the others.
-/// - Each task is aborted and awaited, so the turn's destructors ran (the observer marks its open
-///   tool steps `interrupted`) while the session is still `did`'s; the reply is settled `cancelled`,
-///   and a last sweep ends any row of the session still `running`. After the move the old owner
+/// - A send that holds its slot but has not registered its task is inside its lifecycle lock, and
+///   so is one whose slot a cancel took: waiting for every lifecycle lock of `did` lets each finish
+///   (its task is then ended like the others, or its reply settled `cancelled` by the send).
+/// - Each task is aborted and awaited, and so is each task a `cancel` or `delete` aborted without
+///   waiting ([`ENDING`]), so the turn's destructors ran (the observer marks its open tool steps
+///   `interrupted`) while the session is still `did`'s; the reply is settled `cancelled`, and a
+///   last sweep ends any row of any session of `did` still `running`. After the move the old owner
 ///   could write none of this.
 pub async fn cancel_turns_of(did: &str) -> SessionsMoving {
     let moving = SessionsMoving {
@@ -621,59 +665,88 @@ pub async fn cancel_turns_of(did: &str) -> SessionsMoving {
         MOVING.lock().unwrap().insert(did.to_string());
     }
     let store = ai_session_store();
-    loop {
-        let mut ended: Vec<(String, RunningTurn, JoinHandle<()>)> = Vec::new();
-        let mut unregistered: Vec<String> = Vec::new();
-        {
-            let mut running = RUNNING.lock().unwrap();
-            let ids: Vec<String> = running
-                .iter()
-                .filter(|(_, turn)| turn.agent.managed_did() == Some(did))
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                if running.get(&id).is_some_and(|turn| turn.task.is_some()) {
-                    if let Some(mut turn) = running.remove(&id) {
-                        if let Some(task) = turn.task.take() {
-                            ended.push((id, turn, task));
-                        }
-                    }
-                } else {
-                    unregistered.push(id);
+    // Every session lock of `did`, not only those of slots in the registry: a cancel may have
+    // removed an unregistered slot, and its send still holds the lock until it has settled the
+    // reply. A send that locks after this scan is refused by `MOVING`.
+    let locks: Vec<Arc<Mutex<()>>> = LIFECYCLE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|((owner, _), _)| owner.as_deref() == Some(did))
+        .map(|(_, lock)| lock.clone())
+        .collect();
+    for lifecycle in locks {
+        let held = matches!(
+            lifecycle.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        if !held {
+            continue;
+        }
+        #[cfg(test)]
+        WAITS_FOR_SEND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Wait it out off the async worker.
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(lifecycle.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+        .await;
+    }
+    // Every slot of `did` is registered now (or gone): no send holds a lock, none is admitted.
+    let ended: Vec<(RunningTurn, JoinHandle<()>)> = {
+        let mut running = RUNNING.lock().unwrap();
+        let ids: Vec<String> = running
+            .iter()
+            .filter(|(_, turn)| turn.agent.managed_did() == Some(did))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let mut turn = running.remove(&id)?;
+                let task = turn.task.take()?;
+                Some((turn, task))
+            })
+            .collect()
+    };
+    for (turn, task) in ended {
+        task.abort();
+        // The turn's future is dropped by now, observer and all; a panic is no concern here.
+        let _ = task.await;
+        settle(
+            &store,
+            &turn.agent,
+            &turn.reply,
+            AiTurnStatus::Cancelled,
+            Some("the agent's key changed while the turn ran"),
+            None,
+        );
+    }
+    // The tasks a cancel or a delete aborted without waiting.
+    let aborted: Vec<EndingTask> = {
+        let mut ending = ENDING.lock().unwrap();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *ending)
+            .into_iter()
+            .partition(|t| t.did == did);
+        *ending = others;
+        mine
+    };
+    for ending in aborted {
+        let _ = ending.task.await;
+    }
+    // The last sweep over every session of `did`, after every destructor ran.
+    match store.sessions(Some(did)) {
+        Ok(sessions) => {
+            for session in sessions {
+                if let Err(e) = cut_off_running(Some(&session.id)) {
+                    log::error!(
+                        "ai sessions: could not end the rows of session {}: {e}",
+                        session.id
+                    );
                 }
             }
         }
-        for (session_id, turn, task) in ended {
-            task.abort();
-            // The turn's future is dropped by now, observer and all; a panic is no concern here.
-            let _ = task.await;
-            settle(
-                &store,
-                &turn.agent,
-                &turn.reply,
-                AiTurnStatus::Cancelled,
-                Some("the agent's key changed while the turn ran"),
-                None,
-            );
-            if let Err(e) = cut_off_running(Some(&session_id)) {
-                log::error!("ai sessions: could not end the rows of session {session_id}: {e}");
-            }
-        }
-        if unregistered.is_empty() {
-            return moving;
-        }
-        for session_id in unregistered {
-            #[cfg(test)]
-            WAITS_FOR_SEND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let lifecycle = lifecycle_lock(Some(did), &session_id);
-            // The send holds the lock until its task is registered (or it failed): wait it out
-            // off the async worker.
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(lifecycle.lock().unwrap_or_else(|e| e.into_inner()))
-            })
-            .await;
-        }
+        Err(e) => log::error!("ai sessions: could not list the sessions of {did}: {e}"),
     }
+    moving
 }
 
 /// The startup sweep: every turn a previous run of this executor left `running` was cut
@@ -917,7 +990,7 @@ fn wait_at_send_pause() {
     }
 }
 
-/// How many times [`cancel_turns_of`] has waited for a send that had not registered its task.
+/// How many times [`cancel_turns_of`] has waited for a session lock a send or delete held.
 #[cfg(test)]
 static WAITS_FOR_SEND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -947,6 +1020,7 @@ pub(crate) fn clear_running_for_test() {
     RUNNING.lock().unwrap().clear();
     LIFECYCLE.lock().unwrap().clear();
     MOVING.lock().unwrap().clear();
+    ENDING.lock().unwrap().clear();
     WAITS_FOR_SEND.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
