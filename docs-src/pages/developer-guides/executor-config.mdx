@@ -262,6 +262,14 @@ networks do not share a default data folder, so one computer can keep all three:
 | staging | `~/.ad4m-staging` |
 | development | `~/.ad4m-dev` |
 
+**Upgrade from an earlier build.** Earlier builds of every network used `~/.ad4m`. A staging
+executor now starts in an empty `~/.ad4m-staging`, and a production executor refuses an existing
+`~/.ad4m` whose seed has no `network` (that reads as staging) and exits naming the network. Nothing
+is deleted. To keep a staging identity, stop the executor and move its folder:
+`mv ~/.ad4m ~/.ad4m-staging`, or start it with `--app-data-path ~/.ad4m` (`init --data-path`).
+The CLI's login tokens move the same way (`ad4m-connect-staging`, `ad4m-connect-dev`, or the
+folder in `AD4M_TOKEN_DIR`), so a staging CLI asks for its logins again.
+
 A seed without `identityStore`, such as one an older `init` wrote, uses the
 store of the seed this build carries, so an upgraded executor keeps its store
 without re-running `init`. With no store at all, `did:scid` identities are
