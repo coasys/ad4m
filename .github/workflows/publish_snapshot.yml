@@ -66,6 +66,18 @@ jobs:
       - name: Build modules
         run: pnpm run build-npm-packages
 
+      # `@coasys/browser-custody`: the crate for wasm32 (rust-toolchain.toml brings the target), then
+      # wasm-bindgen at the version Cargo.lock pins (the build script checks it).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: browser-custody
+      - name: Install wasm-bindgen
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      - name: Build the browser custody package
+        run: node ad4m-browser-custody/scripts/build.mjs
+
       # Both packages in one call, so the PR comment lists them together. Connect's snapshot matches
       # core's because connect's build bundles core from this checkout; core is only a
       # devDependency of connect, which an app installing connect does not get. An app installs

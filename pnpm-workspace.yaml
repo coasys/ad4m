@@ -6,6 +6,7 @@ packages:
   - 'connect'
   - 'bootstrap-languages/*'
   - 'ad4m-ldk/js'
+  - 'ad4m-browser-custody'
   - 'link-server'
   - 'tests/js'
   - 'rust-executor'
