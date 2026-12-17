@@ -595,5 +595,10 @@ async fn a_publish_waits_until_the_old_index_has_withdrawn_the_listing() {
     .await
     .unwrap_err();
     assert!(!err.message.contains(a.url()), "{}", err.message);
+    // The record names the new index before the publish is sent: had the new index taken the
+    // publish and its answer been lost, index.withdraw and index.status would reach it.
+    let local = load_local().unwrap().unwrap();
+    assert_eq!(local.index_url, b.url());
+    assert_eq!(local.state, "withdrawn");
     configure("", false).await;
 }

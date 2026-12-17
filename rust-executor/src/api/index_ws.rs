@@ -417,6 +417,15 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
             old.index_url
         )));
     }
+    // Withdrawn at the old index: the record moves to this one before the publish is sent, so a
+    // publish this index takes but whose answer is lost is still withdrawn here and read by
+    // `index.status` here. `withdrawn` is not renewed until the index says otherwise.
+    if let Some(old) = load_local()?.filter(|k| k.index_url != client.url()) {
+        store_local(&LocalListing {
+            index_url: client.url().to_string(),
+            ..old
+        })?;
+    }
     let (ai_models, rates) = models_and_rates()?;
     let sent_hash = rates_hash(&ai_models, &rates);
     let draft = ListingDraft {
