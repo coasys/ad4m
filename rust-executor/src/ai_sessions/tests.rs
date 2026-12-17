@@ -1340,3 +1340,88 @@ async fn a_send_paused_before_it_registers_is_ended_before_the_sessions_move() {
     assert_eq!(reply.status, Some(Done));
     hold.store(true, Ordering::SeqCst);
 }
+
+/// A turn inside a tool call that a `cancel` aborts, when its agent's sessions move right after:
+/// `cancel` does not wait for the aborted task, so the move waits for it — the observer marks the
+/// open tool step `interrupted` under the old owner, and the moved transcript holds no `running`
+/// row. One thread runs the test and the task: the aborted task is dropped only when the test
+/// yields, so a move that does not wait for it changes the owner first.
+#[tokio::test]
+async fn a_cancelled_turn_leaves_no_running_step_when_its_sessions_move_at_once() {
+    setup();
+    let (old, new) = ("did:key:alice-a33", "did:key:alice-a33-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let started = send_go(
+        &alice,
+        &session,
+        tooling(
+            Scripted::answering(vec![calls("wait", json!({}))]),
+            Arc::new(Stuck),
+            None,
+        ),
+    )
+    .await;
+    let step = first_step(old, &session.id).await;
+    assert_eq!(step.status, Some(Running));
+
+    assert!(service::cancel(&alice, &session.id).unwrap());
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(find(&started.reply_id).status, Some(Cancelled));
+    assert_eq!(find(&step.id).status, Some(Interrupted));
+}
+
+/// A send paused before its task registers, cancelled, and then its agent's sessions move: the
+/// cancel took the unregistered slot out of the registry, but the send still holds its session's
+/// lock to settle the reply under the old owner — the move waits for it, and the moved transcript
+/// holds no `running` reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_cancelled_send_that_has_not_registered() {
+    setup();
+    let (old, new) = ("did:key:alice-a34", "did:key:alice-a34-new");
+    let alice = Arc::new(user(old, everything()));
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let (reached, open) = service::pause_send_before_registering();
+    let sending = {
+        let (alice, sid, hold) = (alice.clone(), session.id.clone(), hold.clone());
+        tokio::spawn(async move {
+            service::send(&alice, &sid, "go", deps(Scripted::holding(hold))).await
+        })
+    };
+    poll("the send reached its pause", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+    assert!(service::cancel(&alice, &session.id).unwrap());
+    assert!(!running_for_test(&session.id), "the cancel took the slot");
+
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    poll("the move waited for the send", || {
+        (service::waits_for_send_for_test() > 0).then_some(())
+    })
+    .await;
+    open.store(true, Ordering::SeqCst);
+    let started = sending.await.unwrap().expect("the send went through");
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let reply = rows.iter().find(|row| row.id == started.reply_id).unwrap();
+    assert_eq!(reply.status, Some(Cancelled));
+    hold.store(true, Ordering::SeqCst);
+}

@@ -125,7 +125,8 @@ Cancelling a shown code ends it on the executor (`identity.endPrepared`): its ti
 and every claim of it is cancelled, including one whose event has not reached custody yet. A cancel
 that cannot finish answers `{screen, outcome}` instead, and the host shows that screen and keeps the
 window open. That happens when the executor did not answer in 10 seconds, when it refused the call
-or gave an unknown answer before custody saw a claim, or when this computer had already joined.
+or gave an unknown answer before custody saw a claim, when this computer had already joined, or
+when the add of a host was already published (`cloud-added`, with its `note`).
 When the executor refuses or gives an unknown answer after custody saw a claim, custody cancels that
 claim with `identity.cancelJoin`: the executor stops reading the code after its first claim, so a confirmed
 cancel answers `null`, and an unconfirmed one answers the screen.
@@ -606,7 +607,7 @@ them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connecti
 `CONNECT_WAIT`, and a cancel ends either wait, as it ends the first `host.joinStatus` look). A host that kept the person's data serves them as
 `host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
 the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
-the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`. **The host's sign-up policy alone decides who joins**: the service asks for
+the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
 an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed, full
 or not a host is refused before the person unlocks anything.
 
