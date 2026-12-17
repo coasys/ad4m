@@ -87,8 +87,7 @@ impl PerspectiveInstance {
             }
         };
         if let Err(e) = update_perspective_with(&self.uuid, |h| {
-            h.neighbourhood = Some(neighbourhood);
-            h.state = crate::types::PerspectiveState::NeighbourhoodJoinInitiated;
+            fill_recovered_neighbourhood(h, neighbourhood);
         })
         .await
         {
@@ -100,5 +99,63 @@ impl PerspectiveInstance {
             return false;
         }
         true
+    }
+}
+
+/// Writes a recovered neighbourhood into the stored handle, inside the serialized mutation.
+/// Fills only a missing neighbourhood: one that arrived by another path (a publish) wins.
+/// Keeps `NeighbourhoodCreationInitiated`: a restored creator still has to queue its unsent
+/// Shared links on attach (`attach_link_language` checks that state), so recovery must not
+/// turn it into a join. Any other state becomes `NeighbourhoodJoinInitiated`.
+fn fill_recovered_neighbourhood(
+    h: &mut crate::types::PerspectiveHandle,
+    neighbourhood: crate::types::DecoratedNeighbourhoodExpression,
+) {
+    if h.neighbourhood.is_some() {
+        return;
+    }
+    h.neighbourhood = Some(neighbourhood);
+    if h.state != crate::types::PerspectiveState::NeighbourhoodCreationInitiated {
+        h.state = crate::types::PerspectiveState::NeighbourhoodJoinInitiated;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fill_recovered_neighbourhood;
+    use crate::types::{
+        DecoratedNeighbourhoodExpression as Neighbourhood, PerspectiveHandle, PerspectiveState,
+    };
+
+    fn handle(state: PerspectiveState) -> PerspectiveHandle {
+        PerspectiveHandle {
+            state,
+            shared_url: Some("neighbourhood://x".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_recovered_creator_keeps_creation_initiated() {
+        let mut h = handle(PerspectiveState::NeighbourhoodCreationInitiated);
+        fill_recovered_neighbourhood(&mut h, Neighbourhood::default());
+        assert!(h.neighbourhood.is_some());
+        assert_eq!(h.state, PerspectiveState::NeighbourhoodCreationInitiated);
+    }
+
+    #[test]
+    fn a_recovered_joiner_becomes_join_initiated() {
+        let mut h = handle(PerspectiveState::Synced);
+        fill_recovered_neighbourhood(&mut h, Neighbourhood::default());
+        assert!(h.neighbourhood.is_some());
+        assert_eq!(h.state, PerspectiveState::NeighbourhoodJoinInitiated);
+    }
+
+    #[test]
+    fn a_neighbourhood_already_present_is_left_alone() {
+        let mut h = handle(PerspectiveState::Synced);
+        h.neighbourhood = Some(Neighbourhood::default());
+        fill_recovered_neighbourhood(&mut h, Neighbourhood::default());
+        assert_eq!(h.state, PerspectiveState::Synced);
     }
 }
