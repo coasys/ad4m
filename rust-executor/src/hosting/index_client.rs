@@ -172,9 +172,16 @@ pub struct IndexSession {
     /// The operator identity the index signed in.
     pub scid: String,
     pub run_by_coasys: bool,
+    /// The index that opened it: its token is sent to that index only.
+    index_url: String,
 }
 
 impl IndexSession {
+    /// Whether `client` talks to the index that opened this session.
+    pub fn is_for(&self, client: &IndexClient) -> bool {
+        self.index_url == client.base
+    }
+
     /// Whether the session still has [`SESSION_MARGIN_S`] left at `now`.
     pub fn is_live(&self, now: u64) -> bool {
         self.expires_at > now + SESSION_MARGIN_S
@@ -373,6 +380,7 @@ impl IndexClient {
             expires_at: opened.expires_at,
             scid: opened.scid,
             run_by_coasys: opened.run_by_coasys,
+            index_url: self.base.clone(),
         })
     }
 

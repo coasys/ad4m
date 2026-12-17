@@ -295,6 +295,15 @@ async fn an_ended_session_is_reported_as_unauthorized() {
 }
 
 #[tokio::test]
+async fn a_session_belongs_to_the_index_that_opened_it() {
+    let (client, _fake) = start().await;
+    let (other, _other_fake) = start().await;
+    let session = client.sign_in(&signer(), SCID, 1).await.unwrap();
+    assert!(session.is_for(&client));
+    assert!(!session.is_for(&other));
+}
+
+#[tokio::test]
 async fn an_unreachable_index_is_a_transport_error() {
     let client = IndexClient::new("http://127.0.0.1:1/v1/index").unwrap();
     let err = client.info().await.unwrap_err();

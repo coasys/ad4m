@@ -329,7 +329,9 @@ pub struct ExecutorConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_defaults: Option<AiDefaultsSetting>,
     /// The hosting index this executor lists itself in (`url`, `enabled`; AR-07 4.13). Written
-    /// to the executor's settings at each start; off when unset, until `index.configure`.
+    /// to the executor's settings at each start; off when unset, until `index.configure`. Unset
+    /// leaves the stored setting as it is (it does not turn the index off): to disable it
+    /// through the file, set `enabled: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hosting_index: Option<crate::hosting::index_client::IndexConfig>,
     /// The per-user store of local AI runtimes and models (`ai.localInstall`).

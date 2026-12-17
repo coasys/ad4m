@@ -160,33 +160,27 @@ async fn the_index_answering_a_new_state_updates_the_record_once() {
 #[tokio::test]
 async fn status_answers_from_the_record_while_the_index_cannot_be_asked() {
     init_db();
-    let backend = crate::db_backend::db_backend();
-    backend
-        .set_setting(
-            LISTING_KEY,
-            &serde_json::to_string(&LocalListing {
-                listing_id: "l1".into(),
-                draft: ListingText {
-                    name: "Host".into(),
-                    description: String::new(),
-                    location: "AU".into(),
-                    url: "https://h.example".into(),
-                },
-                state: "listed".into(),
-                reason: None,
-                published_at: 1,
-                rates_hash: "h".into(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    // An index nothing listens on.
+    // An index nothing listens on, with the record of an earlier publish to it.
     call(
         "index.configure",
         json!({ "url": "http://127.0.0.1:1/v1/index", "enabled": true }),
         RequestContext::operator_for_test(),
     )
     .await
+    .unwrap();
+    store_local(&LocalListing {
+        listing_id: "l1".into(),
+        draft: ListingText {
+            name: "Host".into(),
+            description: String::new(),
+            location: "AU".into(),
+            url: "https://h.example".into(),
+        },
+        state: "listed".into(),
+        reason: None,
+        published_at: 1,
+        rates_hash: "h".into(),
+    })
     .unwrap();
     let status = call(
         "index.status",
@@ -257,4 +251,74 @@ fn the_config_files_index_is_the_runtime_config_at_start() {
     assert!(err.contains("https"), "{err}");
     seed_config(&IndexConfig::default()).unwrap();
     assert!(!load_config().unwrap().enabled);
+}
+
+fn stored_listing(state: &str) -> LocalListing {
+    LocalListing {
+        listing_id: "l1".into(),
+        draft: ListingText {
+            name: "Host".into(),
+            description: "d".into(),
+            location: "AU".into(),
+            url: "https://h.example".into(),
+        },
+        state: state.into(),
+        reason: None,
+        published_at: 5,
+        rates_hash: "sent".into(),
+    }
+}
+
+async fn configure(url: &str, enabled: bool) {
+    call(
+        "index.configure",
+        json!({ "url": url, "enabled": enabled }),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+}
+
+#[test]
+fn a_hosting_index_value_the_next_start_would_refuse_is_refused_now() {
+    check_config_value(json!({ "url": "https://api.example.org/v1/index", "enabled": true }))
+        .unwrap();
+    check_config_value(json!({ "url": "", "enabled": false })).unwrap();
+    let err =
+        check_config_value(json!({ "url": "http://index.example.org/v1/index", "enabled": true }))
+            .unwrap_err();
+    assert!(err.contains("https"), "{err}");
+    assert!(check_config_value(json!({ "enabled": "yes" })).is_err());
+}
+
+#[tokio::test]
+async fn another_index_does_not_inherit_the_listing_record() {
+    init_db();
+    configure("http://127.0.0.1:1/v1/index", true).await;
+    store_local(&stored_listing("listed")).unwrap();
+    // The same index again: the record stays.
+    configure("http://127.0.0.1:1/v1/index", false).await;
+    assert!(load_local().unwrap().is_some());
+    // Another index: the old index's text and listing id are not its own.
+    configure("http://127.0.0.1:2/v1/index", true).await;
+    assert!(load_local().unwrap().is_none());
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_completes_during_a_republish_is_not_undone() {
+    init_db();
+    configure("http://127.0.0.1:1/v1/index", true).await;
+    store_local(&stored_listing("listed")).unwrap();
+    // A withdrawal is in flight: it holds the lock; the republisher has already looked at the
+    // `listed` record and waits for it.
+    let withdrawing = LISTING_LOCK.lock().await;
+    let republish = tokio::spawn(async { republish_listing().await });
+    store_local(&stored_listing("withdrawn")).unwrap();
+    drop(withdrawing);
+    // Nothing is sent: a send would fail here (no index listens, no operator), and the record
+    // would not stay withdrawn.
+    republish.await.unwrap().unwrap();
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
+    configure("", false).await;
 }

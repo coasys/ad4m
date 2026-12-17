@@ -43,6 +43,10 @@ const RETRY_HOLD_S: u64 = 10 * 60;
 /// The open index session. In memory only (AR-07 4.3.3): a restart signs in again.
 static SESSION: Mutex<Option<IndexSession>> = Mutex::const_new(None);
 
+/// Held while a call changes the listing at the index and the stored record with it (a
+/// publish, a republish, a withdraw), so the two cannot be reordered against each other.
+static LISTING_LOCK: Mutex<()> = Mutex::const_new(());
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -69,9 +73,8 @@ pub fn seed_config(config: &IndexConfig) -> Result<(), String> {
         .map_err(|e| e.message)
 }
 
-/// Validates and stores the index config: a URL the client would not use is refused here, not
-/// at the first publish; the URL is trimmed. Returns what was stored.
-fn store_config(config: IndexConfig) -> Result<IndexConfig, WsRpcError> {
+/// The config with its URL trimmed; a URL the client would not use is refused.
+fn checked_config(config: IndexConfig) -> Result<IndexConfig, WsRpcError> {
     let config = IndexConfig {
         url: config.url.trim().to_string(),
         enabled: config.enabled,
@@ -79,6 +82,20 @@ fn store_config(config: IndexConfig) -> Result<IndexConfig, WsRpcError> {
     if config.enabled || !config.url.is_empty() {
         IndexClient::new(&config.url).map_err(index_failure)?;
     }
+    Ok(config)
+}
+
+/// The check `runtime.setConfig` runs on a `hosting_index` value before it writes the file, so
+/// a value the next start would refuse is refused now.
+pub fn check_config_value(value: Value) -> Result<(), String> {
+    let config: IndexConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    checked_config(config).map(|_| ()).map_err(|e| e.message)
+}
+
+/// Validates and stores the index config: a URL the client would not use is refused here, not
+/// at the first publish; the URL is trimmed. Returns what was stored.
+fn store_config(config: IndexConfig) -> Result<IndexConfig, WsRpcError> {
+    let config = checked_config(config)?;
     crate::db_backend::db_backend()
         .set_setting(
             CONFIG_KEY,
@@ -211,7 +228,10 @@ fn index_failure(e: IndexError) -> WsRpcError {
 async fn session(client: &IndexClient, fresh: bool) -> Result<IndexSession, WsRpcError> {
     let mut slot = SESSION.lock().await;
     if !fresh {
-        if let Some(open) = slot.as_ref().filter(|s| s.is_live(now())) {
+        if let Some(open) = slot
+            .as_ref()
+            .filter(|s| s.is_for(client) && s.is_live(now()))
+        {
             return Ok(open.clone());
         }
     }
@@ -302,8 +322,16 @@ pub struct IndexStatus {
 async fn index_configure(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let config: IndexConfig = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {e}")))?;
+    let _held = LISTING_LOCK.lock().await;
+    let previous = load_config()?;
     let config = store_config(config)?;
-    // Another index is another audience: the session is not carried over.
+    // Another index is another audience: neither the session nor the record of the listing
+    // there is carried over (the republisher would send the old index's text to the new one).
+    if previous.url != config.url {
+        crate::db_backend::db_backend()
+            .delete_setting(LISTING_KEY)
+            .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    }
     *SESSION.lock().await = None;
     Ok(serde_json::to_value(config)?)
 }
@@ -358,6 +386,12 @@ async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
 /// Publishes (or updates) the listing with `text` and this executor's models and rates, and
 /// keeps what the index answered.
 async fn publish_listing(text: ListingText) -> Result<OwnListing, WsRpcError> {
+    let _held = LISTING_LOCK.lock().await;
+    publish_locked(text).await
+}
+
+/// [`publish_listing`] for a caller that holds [`LISTING_LOCK`].
+async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     let client = configured_client()?;
     let (ai_models, rates) = models_and_rates()?;
     let sent_hash = rates_hash(&ai_models, &rates);
@@ -383,6 +417,18 @@ async fn publish_listing(text: ListingText) -> Result<OwnListing, WsRpcError> {
     Ok(listing)
 }
 
+/// The automatic publish: sends the stored text again, unless a withdrawal (or anything else
+/// that took the listing off) completed since the republisher looked.
+async fn republish_listing() -> Result<(), WsRpcError> {
+    let _held = LISTING_LOCK.lock().await;
+    match load_local()? {
+        Some(local) if matches!(local.state.as_str(), "listed" | "unreachable") => {
+            publish_locked(local.draft).await.map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn index_publish(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let text: ListingText = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {e}")))?;
@@ -402,6 +448,7 @@ async fn refresh_listing(
 }
 
 async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let _held = LISTING_LOCK.lock().await;
     let client = configured_client()?;
     with_session(&client, |s| {
         let client = &client;
@@ -455,7 +502,7 @@ async fn republish_tick(state: &mut RepublishState, now: u64) {
     };
     let current = rates_hash(&models, &rates);
     let outcome = if republish_due(&local, &current, &mut state.pending, now) {
-        let published = publish_listing(local.draft.clone()).await.map(|_| ());
+        let published = republish_listing().await;
         if published.is_ok() {
             state.pending = None;
             state.refreshed_at = now;

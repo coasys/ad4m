@@ -713,6 +713,13 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         ai_service::endpoints::config::apply(ai_settings, |var| std::env::var(var).ok());
     }
 
+    config_rpc::register_config_key(config_rpc::ConfigKeySpec {
+        key: "hosting_index",
+        class: config_rpc::KeyClass::Restart,
+        validator: Some(std::sync::Arc::new(|value| {
+            Box::pin(async move { api::index_ws::check_config_value(value) })
+        })),
+    });
     if let Some(hosting_index) = &config.hosting_index {
         if let Err(e) = api::index_ws::seed_config(hosting_index) {
             return refused_start(
