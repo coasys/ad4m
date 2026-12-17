@@ -134,6 +134,16 @@ export class PerspectiveClient {
     }
 
     /**
+     * How many links a snapshot of `uuid` would list — the same count as
+     * `snapshotByUUID(uuid).links.length`, but counted in the executor's
+     * index: no link is materialised or sent. `null` when the perspective
+     * does not exist (or is not reachable by this caller).
+     */
+    async linkCountByUUID(uuid: string): Promise<number|null> {
+        return this.#apiClient.call('perspective.linkCount', { uuid })
+    }
+
+    /**
      * The state of the perspective and what its neighbourhood costs: sync, outbound queue,
      * the last inbound diff, the store (its links, and the links added and removed since the
      * executor started), link language. For the perspective's owners and the operator;

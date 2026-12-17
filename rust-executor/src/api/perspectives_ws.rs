@@ -349,6 +349,7 @@ async fn get_language_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Va
 async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective(&params).await?;
     let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    let started = crate::rt::time::Instant::now();
     let links = perspective
         .get_links_shown_stopped(
             &gate.stop(),
@@ -364,9 +365,27 @@ async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
         )
         .await
         .map_err(query_eval_error_ws)?;
+    log::info!(
+        "perspective.snapshot [{}]: {} link(s) materialised in {} ms",
+        perspective.uuid,
+        links.len(),
+        started.elapsed().as_millis()
+    );
     Ok(serde_json::to_value(crate::types::domain::Perspective {
         links,
     })?)
+}
+
+/// `perspective.snapshot`'s `links.length` without the links — for status
+/// displays like Connect's "ADAM status" panel, which used to take the whole
+/// serialised snapshot per perspective per refresh.
+async fn get_link_count(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective = guarded_perspective(&params).await?;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    let count = perspective
+        .count_shown_links(&gate.stop())
+        .map_err(query_eval_error_ws)?;
+    Ok(serde_json::to_value(count)?)
 }
 
 async fn publish_snapshot(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -2040,6 +2059,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     .read()
     .or_null()
     .guard(query());
+    map.method::<PerspectiveUuidParams, Option<u32>>("perspective.linkCount", get_link_count)
+        .read()
+        .or_null()
+        .guard(query());
     map.method::<PerspectiveUuidParams, crate::perspectives::perspective_instance::PerspectiveStatus>(
         "perspective.status",
         get_status,

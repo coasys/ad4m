@@ -199,8 +199,8 @@ export interface BrowserPerspectiveStatus {
   /** Its neighbourhood's shared URL; null for a private perspective. */
   sharedUrl: string | null;
   /**
-   * Always null for now: the panel no longer reads a full `perspective.snapshot` to count links
-   * (216 MB per refresh on a large neighbourhood). Kept for a later cheap count API.
+   * Links in it now, from the cheap `perspective.linkCount` RPC (never a full snapshot).
+   * null when that call failed or the executor does not serve it.
    */
   linkCount: number | null;
 }

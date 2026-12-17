@@ -65,6 +65,20 @@ struct Fired {
 pub struct Sleep {
     deadline: TimerInstant,
     timer: Option<(u64, Arc<Fired>)>,
+    /// Set by `yield_now`: ready only once the host timer has fired, even when the
+    /// deadline already passed, so the task really leaves the event loop for a turn.
+    host_turn: bool,
+}
+
+/// Gives the JS host's event loop one turn: always arms a `setTimeout(0)` and is
+/// ready only after it fired, so queued messages and other tasks run first. A plain
+/// `sleep(Duration::ZERO)` is ready at once (its deadline has passed) and yields nothing.
+pub fn yield_now() -> Sleep {
+    Sleep {
+        deadline: TimerInstant::now(),
+        timer: None,
+        host_turn: true,
+    }
 }
 
 /// Waits until `duration` has passed.
@@ -77,6 +91,7 @@ pub fn sleep_until(deadline: TimerInstant) -> Sleep {
     Sleep {
         deadline,
         timer: None,
+        host_turn: false,
     }
 }
 
@@ -133,6 +148,22 @@ impl Future for Sleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
+        if this.host_turn {
+            return match &this.timer {
+                Some((_, fired)) if fired.fired.load(Ordering::Acquire) => {
+                    this.disarm();
+                    Poll::Ready(())
+                }
+                Some((_, fired)) => {
+                    fired.waker.register(cx.waker());
+                    Poll::Pending
+                }
+                None => {
+                    this.arm(cx.waker());
+                    Poll::Pending
+                }
+            };
+        }
         if this.is_elapsed() {
             this.disarm();
             return Poll::Ready(());

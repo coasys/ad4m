@@ -424,6 +424,7 @@ export interface RpcMethods {
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
   "perspective.languageLog": { params: PerspectiveLanguageLogParams; result: LanguageLog };
+  "perspective.linkCount": { params: PerspectiveUuidParams; result: number | null };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
@@ -601,6 +602,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.languageLog",
+  "perspective.linkCount",
   "perspective.modelQuery",
   "perspective.queryLinks",
   "perspective.queryProlog",

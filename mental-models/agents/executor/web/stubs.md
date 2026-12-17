@@ -15,7 +15,7 @@ A stub is the wasm32 stand-in for a module the [web executor](README.md) does no
 | `prolog_service` | `PrologService` has the native signatures. `PROLOG_MODE` is `Disabled`. Every query on the service returns the error `Prolog is not available in the web executor`. `ensure_perspective_pool` and `update_perspective_links` return the same error. `mark_dirty` does nothing. `has_perspective_pool` returns false. `_remove_perspective_pool` returns `Ok`. |
 | `ai_service` | The native module, not a stub: the `ai.*` handlers run, and the providers reach their model servers with `fetch` from the Worker — the tab still runs no model itself. Its `local` (child-process model servers) and `harness` (tool-calling loop) submodules are the stubs (`web/stubs/ai_local.rs`, `web/stubs/ai_harness.rs`), so `ai.local*` stays unavailable and no interpretation or agent session runs. |
 | `ai_sessions` | `types` is the native file. `session_any` reads the database. No `ai.session*` method is registered. |
-| `interpretation`, `agent_session` | Declared from `perspectives/mod.rs` by path. A run returns an error. |
+| `interpretation`, `agent_session` | Declared from `perspectives/mod.rs` by path. A run returns an error. A perspective that declares auto-processors logs that once per boot, and its auto-processor tick stays idle. |
 | `holochain_service` | `load_core_languages` returns `LanguageError::RuntimeError`. The message is the text of `NotAvailable("Holochain")`. |
 | `email_service` | Returns `not_available("email")`. |
 | `runtime_service` | `notification_access` is the native file. There is no bootstrap seed. `get_direct_message_language` is empty. `get_trusted_agents` is the database list plus this agent's DID. |

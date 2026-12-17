@@ -132,6 +132,15 @@ thread_local! {
     /// m". Installs the plan does not name (a join's link language, a
     /// `language.get`) carry no index.
     static BOOT_PLAN: RefCell<HashMap<String, (u32, u32)>> = RefCell::new(HashMap::new());
+
+    /// Addresses whose verified bundle proved it needs a Holochain conductor,
+    /// which the web executor does not run ([`load_bundle`]). Once marked, an
+    /// address's `Failed` record is never re-run ([`ensure_install`]): every
+    /// caller gets the recorded error instead of another fetch that ends the
+    /// same way, and `ensure_link_language` stops on it rather than retrying
+    /// an install that cannot ever succeed here.
+    static UNINSTALLABLE: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 // ── Boot progress ──
@@ -147,6 +156,14 @@ pub fn register_progress_sink(call: js_sys::Function) -> Result<(), String> {
         *slot.borrow_mut() = Some(call);
         Ok(())
     })
+}
+
+/// Whether `address`'s fetched bundle proved it needs a Holochain conductor
+/// (marked in [`load_bundle`]): the address cannot ever load here, so its
+/// `Failed` record answers callers directly and `ensure_link_language` stops
+/// retrying it.
+pub fn uninstallable(address: &str) -> bool {
+    UNINSTALLABLE.with(|set| set.borrow().contains(address))
 }
 
 /// The addresses whose install records are `Running` right now.
@@ -302,10 +319,17 @@ fn ensure_install(address: &str, pipeline: Pipeline) -> Arc<InstallRecord> {
             let mut state = record.state.lock().unwrap();
             match &*state {
                 InstallState::Failed(_) => {
-                    *state = InstallState::Running {
-                        done: Arc::new(Notify::new()),
-                    };
-                    (record.clone(), true)
+                    if uninstallable(address) {
+                        // The bundle proved it needs a conductor: a re-run
+                        // fails the same way, so the record stays `Failed`
+                        // and the caller gets its error at once.
+                        (record.clone(), false)
+                    } else {
+                        *state = InstallState::Running {
+                            done: Arc::new(Notify::new()),
+                        };
+                        (record.clone(), true)
+                    }
                 }
                 InstallState::Running { .. } | InstallState::Loaded => (record.clone(), false),
             }
@@ -664,7 +688,7 @@ async fn run_system_load_inner() -> Result<(), String> {
     // One loop step between kicking and waiting: queued worker messages
     // (the first RPC frames of the page) run before the installs' awaits
     // pile onto the event loop.
-    crate::rt::time::sleep(Duration::ZERO).await;
+    crate::rt::time::yield_now().await;
     for (address, record) in records {
         if let Err(error) = wait_ready(&record).await {
             log::error!("system language {address} failed to install: {error}");
@@ -739,9 +763,12 @@ async fn run_pipeline(address: &str, pipeline: Pipeline) -> Result<Option<Langua
 
     // Everything below the language language is fetched through it.
     let first = ensure_install(&language_language, Pipeline::HashOnly);
-    wait_ready(&first)
-        .await
-        .map_err(|error| format!("the language language is not available: {error}"))?;
+    {
+        let _wait = crate::logging::span(format!("language.waitLL [{address}]"));
+        wait_ready(&first)
+            .await
+            .map_err(|error| format!("the language language is not available: {error}"))?;
+    }
 
     match pipeline {
         Pipeline::HashOnly => run_hash_only(address, &language_language)
@@ -808,7 +835,10 @@ async fn verified_source(address: &str, language_language: &str) -> Result<Strin
         log::warn!("the cached bundle for {address} did not verify; fetching it again");
     }
     yield_now().await;
-    let source = fetch_source(language_language, address).await?;
+    let source = {
+        let _fetch = crate::logging::span(format!("language.fetchSource [{address}]"));
+        fetch_source(language_language, address).await?
+    };
     yield_now().await;
     require_requested_hash(address, &source)?;
     if let Err(error) = crate::web::fs::write(bundle_path(address), &source) {
@@ -823,7 +853,7 @@ async fn verified_source(address: &str, language_language: &str) -> Result<Strin
 /// the RPC of the page and the other installs get their frame between
 /// steps.
 async fn yield_now() {
-    crate::rt::time::sleep(Duration::ZERO).await;
+    crate::rt::time::yield_now().await;
 }
 
 /// `language_by_ref` (languages/mod.rs): proof, then author (or a trusted
@@ -938,6 +968,7 @@ async fn fetch_meta_expression(
     language_language: &str,
     address: &str,
 ) -> Result<Expression<JsonValue>, String> {
+    let _meta = crate::logging::span(format!("language.fetchMeta [{address}]"));
     let value = language::expression_get(language_language, address)
         .await
         .map_err(|e| e.to_string())?
@@ -1012,11 +1043,32 @@ fn trusted_agents(seed: &BootSeed) -> Vec<String> {
 /// registers the module's exports under `address` and runs `init`. The
 /// settings are the seed's `languageSettings[address]` as `languageSettings()`
 /// answers them.
+///
+/// An address latches uninstallable only when the load really reached a host
+/// capability the web executor lacks: `init` rejected with the `ad4m:host`
+/// shim's structured error (`code: "AD4M_HOST_UNSUPPORTED"`,
+/// `capability: "holochain"`, read by field in `unsupported_capability`).
+/// The bundle's text is not inspected: a comment or string that mentions
+/// Holochain, or an optional code path `init` never runs, loads normally.
 async fn load_bundle(address: &str, source: &str) -> Result<(), String> {
     let settings = boot::language_settings(address)
         .map(|settings| settings.to_string())
         .unwrap_or_else(|| "null".to_string());
-    call_language_loader(address, source, &settings).await
+    let _load = crate::logging::span(format!("language.load [{address}]"));
+    match call_language_loader(address, source, &settings).await {
+        Ok(()) => Ok(()),
+        Err(failure) if failure.unsupported.as_deref() == Some("holochain") => {
+            UNINSTALLABLE.with(|set| {
+                set.borrow_mut().insert(address.to_string());
+            });
+            Err(format!(
+                "language {address} needs Holochain, which the web executor does not run \
+                 (its init called a Holochain host function: {})",
+                failure.message
+            ))
+        }
+        Err(failure) => Err(failure.message),
+    }
 }
 
 // ── Templated languages ──

@@ -81,7 +81,10 @@ JS calls and sends the core's `log` records to the console.
   record is `Running` waits it out: the loader registers a bundle before `init` runs
   (init-time emits must route), so `is_registered` is not "loaded". Every attempt imports
   under its own `data:` specifier, so a retry after a failed init gets a fresh module —
-  the failed one sits in the ESM cache for good.
+  the failed one sits in the ESM cache for good. The exception is a verified bundle that
+  needs a Holochain conductor (`var happ = ` or `holochainRegisterDnas`): the loader
+  refuses it before evaluation and the address latches uninstallable, so its `Failed`
+  record is never re-run and `ensure_link_language` stops retrying it.
 - Storage file IO (`readStorageFile`/`writeStorageFile` in `local-language.ts`): scoped
   to the language's own directory — the `storagePath` the seed's `languageSettings`
   names (the operator's grant, never the bundle's words). A path that resolves outside

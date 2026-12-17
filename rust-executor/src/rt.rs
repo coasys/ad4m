@@ -31,11 +31,17 @@ pub mod time {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    /// One turn of the scheduler (native) or the JS host's event loop (wasm32,
+    /// a real `setTimeout(0)`); `sleep(Duration::ZERO)` does not yield on wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use tokio::task::yield_now;
     #[cfg(not(target_arch = "wasm32"))]
     pub use tokio::time::{
         error::Elapsed, interval, sleep, sleep_until, timeout, timeout_at, Instant as TimerInstant,
     };
 
+    #[cfg(target_arch = "wasm32")]
+    pub use crate::web::time::yield_now;
     #[cfg(target_arch = "wasm32")]
     pub use crate::web::time::{
         error::Elapsed, interval, sleep, sleep_until, timeout, timeout_at, Instant, SystemTime,

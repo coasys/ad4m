@@ -34,8 +34,17 @@ const host = () => {
     return found
 }
 
-const notAvailable = (what) => () => {
-    throw new Error(`[ad4m:host] ${what} is not available in the web executor`)
+// The thrown error is classified by fields, not by its text: `code` is
+// `AD4M_HOST_UNSUPPORTED` and `capability` names what is missing. The core
+// (`rust_executor::web::languages::unsupported_capability`) reads these when
+// a language's `init` rejects: a load that really reached Holochain latches
+// its address uninstallable; a bundle that only mentions Holochain does not.
+export const HOST_UNSUPPORTED = 'AD4M_HOST_UNSUPPORTED'
+const notAvailable = (what, capability = what) => () => {
+    const error = new Error(`[ad4m:host] ${what} is not available in the web executor`)
+    error.code = HOST_UNSUPPORTED
+    error.capability = capability
+    throw error
 }
 
 // Agent (spec 7.1)
@@ -50,9 +59,9 @@ export const agentCreateSignedExpressionForUser = notAvailable('agentCreateSigne
 export const agentDidForUser = notAvailable('agentDidForUser (managed agents)')
 
 // Holochain (spec 7.2): the web executor runs no conductor.
-export const holochainRegisterDnas = notAvailable('Holochain')
-export const holochainCall = notAvailable('Holochain')
-export const holochainCallAsync = notAvailable('Holochain')
+export const holochainRegisterDnas = notAvailable('Holochain', 'holochain')
+export const holochainCall = notAvailable('Holochain', 'holochain')
+export const holochainCallAsync = notAvailable('Holochain', 'holochain')
 
 // HTTP fetch (spec 7.2b)
 export const httpFetch = (url, method, headers, body, maxBytes) =>
@@ -73,7 +82,7 @@ export const emitPerspectiveDiff = (diff) => host().emitPerspectiveDiff(diff)
 export const emitSyncStateChange = (state) => host().emitSyncStateChange(state)
 export const emitTelepresenceSignal = (payload, recipientDid) =>
     host().emitTelepresenceSignal(payload, recipientDid)
-export const emitSignal = notAvailable('emitSignal (holochain signal)')
+export const emitSignal = notAvailable('emitSignal (holochain signal)', 'holochain')
 
 // Storage KV (spec 7.4): in memory, per language.
 export const storageGet = (key) => host().storageGet(key)

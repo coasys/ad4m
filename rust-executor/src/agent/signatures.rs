@@ -93,19 +93,46 @@ pub(crate) mod verify_meter {
         static GOAL: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
     }
 
-    /// The number of checks the current thread's span will run — a restore's
-    /// rows to rejudge — and the boot progress phase it reports under. With a
-    /// goal set, `add` posts "rechecking signatures (n of m)"; a check the
-    /// span did not cause (a concurrent language's meta proof) clamps at it.
+    /// One span's tally: the checks it counted and the goal its `add`s report
+    /// against. The web boot opens every stored perspective on the Worker's one
+    /// thread, so restores interleave at every `await` between slices: each
+    /// restore owns a `Meter` locally and [`Meter::swap`]s it into the thread's
+    /// slot only for a synchronous slice — it is never the thread's across an
+    /// `await`, so a restore's plan, counts or goal can never reset or replace
+    /// another's.
     #[cfg(target_arch = "wasm32")]
-    pub fn goal(count: u64, phase: &str) {
-        GOAL.with(|g| g.replace((count, phase.to_string())));
+    #[derive(Default)]
+    pub struct Meter {
+        total: (u64, u64),
+        goal: (u64, String),
     }
 
-    /// Ends the reporting [`goal`] set; the span's own `take` still counts.
     #[cfg(target_arch = "wasm32")]
-    pub fn clear_goal() {
-        GOAL.with(|g| g.replace((0, String::new())));
+    impl Meter {
+        /// The number of checks the span will run — a restore's rows to
+        /// rejudge — and the boot progress phase it reports under. With a goal
+        /// set, `add` posts "rechecking signatures (n of m)"; a check the span
+        /// did not cause (a concurrent language's meta proof) clamps at it.
+        pub fn goal(&mut self, count: u64, phase: &str) {
+            self.goal = (count, phase.to_string());
+        }
+
+        /// Trades this tally with the thread's live one. A restore calls it
+        /// before each synchronous slice (installing its own) and again after
+        /// the slice, before the `await` (taking its own back and restoring
+        /// the thread's); checks that ran while it was live are its caller's.
+        pub fn swap(&mut self) {
+            TOTAL.with(|t| {
+                let live = t.replace(self.total);
+                self.total = live;
+            });
+            GOAL.with(|g| std::mem::swap(&mut *g.borrow_mut(), &mut self.goal));
+        }
+
+        /// The checks this meter counted, `(count, nanos)`.
+        pub fn counts(&self) -> (u64, u64) {
+            self.total
+        }
     }
 
     /// One signature check of `nanos`.
@@ -130,12 +157,6 @@ pub(crate) mod verify_meter {
                 );
             }
         }
-    }
-
-    /// The checks since the last `take`, `(count, nanos)`, reset to none.
-    #[cfg(target_arch = "wasm32")]
-    pub fn take() -> (u64, u64) {
-        TOTAL.with(|t| t.replace((0, 0)))
     }
 }
 
