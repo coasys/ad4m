@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::capabilities::AGENT_UPDATE_CAPABILITY;
 use crate::db::Ad4mDb;
+use crate::hosting::index_client::tests::{signer, start, SCID};
 use serde_json::json;
 
 fn init_db() {
@@ -126,6 +127,7 @@ async fn the_index_answering_a_new_state_updates_the_record_once() {
     init_db();
     // A record from an earlier publish, in another state than the index now answers.
     store_local(&LocalListing {
+        index_url: "https://h.example/v1/index".into(),
         listing_id: "l1".into(),
         draft: ListingText {
             name: "Host".into(),
@@ -139,14 +141,29 @@ async fn the_index_answering_a_new_state_updates_the_record_once() {
         rates_hash: "sent".into(),
     })
     .unwrap();
-    assert!(observe(&own_listing("listed", None), false).unwrap());
+    assert!(observe(
+        &own_listing("listed", None),
+        false,
+        "https://h.example/v1/index"
+    )
+    .unwrap());
     let first = load_local().unwrap().unwrap();
     assert_eq!((first.state.as_str(), first.published_at), ("listed", 5));
     assert_eq!(first.draft.name, "Host");
     // The same answer again: nothing changed, nothing sent.
-    assert!(!observe(&own_listing("listed", None), false).unwrap());
+    assert!(!observe(
+        &own_listing("listed", None),
+        false,
+        "https://h.example/v1/index"
+    )
+    .unwrap());
     // The index delisted it: the record follows, and keeps the text and the last send.
-    assert!(observe(&own_listing("delisted", Some("charging")), false).unwrap());
+    assert!(observe(
+        &own_listing("delisted", Some("charging")),
+        false,
+        "https://h.example/v1/index"
+    )
+    .unwrap());
     let after = load_local().unwrap().unwrap();
     assert_eq!(after.state, "delisted");
     assert_eq!(after.reason.as_deref(), Some("charging"));
@@ -154,7 +171,12 @@ async fn the_index_answering_a_new_state_updates_the_record_once() {
     assert_eq!(after.rates_hash, first.rates_hash);
     assert_eq!(after.published_at, first.published_at);
     // A publish or a withdraw is a change whatever the record says.
-    assert!(observe(&own_listing("delisted", Some("charging")), true).unwrap());
+    assert!(observe(
+        &own_listing("delisted", Some("charging")),
+        true,
+        "https://h.example/v1/index"
+    )
+    .unwrap());
 }
 
 #[tokio::test]
@@ -169,6 +191,7 @@ async fn status_answers_from_the_record_while_the_index_cannot_be_asked() {
     .await
     .unwrap();
     store_local(&LocalListing {
+        index_url: "http://127.0.0.1:1/v1/index".into(),
         listing_id: "l1".into(),
         draft: ListingText {
             name: "Host".into(),
@@ -255,6 +278,7 @@ fn the_config_files_index_is_the_runtime_config_at_start() {
 
 fn stored_listing(state: &str) -> LocalListing {
     LocalListing {
+        index_url: "http://127.0.0.1:1/v1/index".into(),
         listing_id: "l1".into(),
         draft: ListingText {
             name: "Host".into(),
@@ -294,14 +318,26 @@ fn a_hosting_index_value_the_next_start_would_refuse_is_refused_now() {
 #[tokio::test]
 async fn another_index_does_not_inherit_the_listing_record() {
     init_db();
-    configure("http://127.0.0.1:1/v1/index", true).await;
-    store_local(&stored_listing("listed")).unwrap();
-    // The same index again: the record stays.
-    configure("http://127.0.0.1:1/v1/index", false).await;
-    assert!(load_local().unwrap().is_some());
-    // Another index: the old index's text and listing id are not its own.
-    configure("http://127.0.0.1:2/v1/index", true).await;
-    assert!(load_local().unwrap().is_none());
+    let (a, _fa) = start().await;
+    let (b, _fb) = start().await;
+    configure(a.url(), true).await;
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        ..stored_listing("listed")
+    })
+    .unwrap();
+    // Another index: the record stays, bound to the index it was published to, and nothing
+    // renews it there: the republisher makes no call (a send would fail here and set a hold).
+    configure(b.url(), true).await;
+    let kept = load_local().unwrap().unwrap();
+    assert_eq!(
+        (kept.index_url.as_str(), kept.state.as_str()),
+        (a.url(), "listed")
+    );
+    let mut state = RepublishState::default();
+    republish_tick(&mut state, 10_000_000).await;
+    assert_eq!(state.hold_until, 0);
+    assert_eq!(load_local().unwrap().unwrap(), kept);
     configure("", false).await;
 }
 
@@ -320,5 +356,123 @@ async fn a_withdrawal_that_completes_during_a_republish_is_not_undone() {
     // would not stay withdrawn.
     republish.await.unwrap().unwrap();
     assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
+    configure("", false).await;
+}
+
+async fn session_at(client: &IndexClient) -> IndexSession {
+    client.sign_in(&signer(), SCID, now()).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_session_of_one_index_is_never_used_at_another() {
+    init_db();
+    let (a, _fa) = start().await;
+    let (b, fb) = start().await;
+    // An operation against A finished storing its session after the config moved to B.
+    *SESSION.lock().await = Some(session_at(&a).await);
+    // B gets its own sign-in (which fails here: no operator), never A's token.
+    if let Ok(s) = session(&b, false).await {
+        assert!(s.is_for(&b));
+    }
+    assert_eq!(*fb.sessions_opened.lock().unwrap(), 0);
+    *SESSION.lock().await = None;
+}
+
+#[tokio::test]
+async fn a_withdrawal_goes_to_the_index_the_listing_was_published_to() {
+    init_db();
+    let (a, fa) = start().await;
+    let (b, fb) = start().await;
+    let listed = serde_json::to_value(own_listing("listed", None)).unwrap();
+    *fa.listing.lock().unwrap() = Some(listed);
+    configure(a.url(), true).await;
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        ..stored_listing("listed")
+    })
+    .unwrap();
+    // The operator moves to B, then withdraws the listing that still stands on A.
+    configure(b.url(), true).await;
+    *SESSION.lock().await = Some(session_at(&a).await);
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fa.listing.lock().unwrap().as_ref().unwrap()["state"],
+        "withdrawn"
+    );
+    assert!(fb.listing.lock().unwrap().is_none());
+    let kept = load_local().unwrap().unwrap();
+    assert_eq!(
+        (kept.index_url.as_str(), kept.state.as_str()),
+        (a.url(), "withdrawn")
+    );
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+/// A listed record, an index that answers `delisted`, and a session for it.
+async fn delisting_index() -> IndexClient {
+    init_db();
+    let (a, fa) = start().await;
+    *fa.listing.lock().unwrap() =
+        Some(serde_json::to_value(own_listing("delisted", Some("charging"))).unwrap());
+    configure(a.url(), true).await;
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        ..stored_listing("listed")
+    })
+    .unwrap();
+    *SESSION.lock().await = Some(session_at(&a).await);
+    a
+}
+
+const HELD: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[tokio::test]
+async fn a_status_read_waits_for_a_withdrawal_in_flight() {
+    let _a = delisting_index().await;
+    let withdrawing = LISTING_LOCK.lock().await;
+    let mut status = tokio::spawn(call(
+        "index.status",
+        json!({}),
+        RequestContext::operator_for_test(),
+    ));
+    // Its observation cannot land while the withdrawal holds the listing.
+    assert!(tokio::time::timeout(HELD, &mut status).await.is_err());
+    assert_eq!(load_local().unwrap().unwrap().state, "listed");
+    drop(withdrawing);
+    status.await.unwrap().unwrap();
+    assert_eq!(load_local().unwrap().unwrap().state, "delisted");
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn the_hourly_read_waits_for_a_withdrawal_in_flight() {
+    let _a = delisting_index().await;
+    let withdrawing = LISTING_LOCK.lock().await;
+    let mut tick = tokio::spawn(async {
+        let mut state = RepublishState::default();
+        // Not due for a publish (sent a moment ago, same rates): only the hourly read is.
+        let mut local = load_local().unwrap().unwrap();
+        local.published_at = 9_999_999;
+        local.rates_hash = {
+            let (m, r) = models_and_rates().unwrap();
+            rates_hash(&m, &r)
+        };
+        store_local(&local).unwrap();
+        republish_tick(&mut state, 10_000_000).await;
+    });
+    assert!(tokio::time::timeout(HELD, &mut tick).await.is_err());
+    assert_eq!(load_local().unwrap().unwrap().state, "listed");
+    drop(withdrawing);
+    tick.await.unwrap();
+    assert_eq!(load_local().unwrap().unwrap().state, "delisted");
+    *SESSION.lock().await = None;
     configure("", false).await;
 }

@@ -6,11 +6,11 @@ use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use std::sync::{Arc, Mutex};
 
-const SCID: &str = "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+pub(crate) const SCID: &str = "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const INDEX_DID: &str = "did:key:z6MkindexindexindexindexindexindexindexindexXX";
 const CHALLENGE: &str = "Zm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9vYmE";
 
-fn signer() -> SigningKey {
+pub(crate) fn signer() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
 }
 
@@ -55,18 +55,18 @@ fn the_statement_encodes_as_the_platforms_signin_does() {
 // ── a local index ──────────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     /// The audience `/challenge` names (`/info` always names `INDEX_DID`).
     challenge_audience: Mutex<Option<String>>,
-    sessions_opened: Mutex<u32>,
-    listing: Mutex<Option<Value>>,
+    pub(crate) sessions_opened: Mutex<u32>,
+    pub(crate) listing: Mutex<Option<Value>>,
     /// Answer 401 `unauthorized` to the next authenticated call.
     expire_next: Mutex<bool>,
     /// Refuse sign-in as `not-allowed`.
     refuse_sign_in: Mutex<bool>,
 }
 
-type Shared = Arc<Fake>;
+pub(crate) type Shared = Arc<Fake>;
 
 fn error(status: u16, code: &str) -> (StatusCode, Json<Value>) {
     (
@@ -187,7 +187,7 @@ async fn delete_listing(
     Ok(Json(json!({ "state": "withdrawn" })))
 }
 
-async fn start() -> (IndexClient, Shared) {
+pub(crate) async fn start() -> (IndexClient, Shared) {
     let fake: Shared = Arc::default();
     let app = Router::new()
         .route("/v1/index/info", get(info))
@@ -322,6 +322,7 @@ fn only_https_or_loopback_http_urls_are_accepted() {
 
 fn local(state: &str, published_at: u64, hash: &str) -> LocalListing {
     LocalListing {
+        index_url: "https://index.example/v1/index".into(),
         listing_id: "l".into(),
         draft: ListingText {
             name: "n".into(),

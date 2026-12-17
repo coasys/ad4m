@@ -138,8 +138,12 @@ fn emit_listing(listing: &OwnListing) {
 /// Keeps the listing the index answered: the stored record follows its state and reason, and
 /// the operator hears of a change (`force`: whatever the stored record says, as after a
 /// publish or a withdraw). Returns whether the listing changed.
-fn observe(listing: &OwnListing, force: bool) -> Result<bool, WsRpcError> {
+fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, WsRpcError> {
     let known = load_local()?;
+    // The record belongs to the index it was published to: another index's answer is not its.
+    if known.as_ref().is_some_and(|k| k.index_url != index_url) {
+        return Ok(false);
+    }
     let changed = force
         || known
             .as_ref()
@@ -156,6 +160,7 @@ fn observe(listing: &OwnListing, force: bool) -> Result<bool, WsRpcError> {
         // A listing the index has and this executor has no record of (the settings were lost):
         // what the index shows is what was last sent.
         None => LocalListing {
+            index_url: index_url.to_string(),
             listing_id: listing.listing_id.clone(),
             draft: ListingText {
                 name: listing.name.clone(),
@@ -323,15 +328,10 @@ async fn index_configure(params: Value, _ctx: Arc<RequestContext>) -> Result<Val
     let config: IndexConfig = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {e}")))?;
     let _held = LISTING_LOCK.lock().await;
-    let previous = load_config()?;
     let config = store_config(config)?;
-    // Another index is another audience: neither the session nor the record of the listing
-    // there is carried over (the republisher would send the old index's text to the new one).
-    if previous.url != config.url {
-        crate::db_backend::db_backend()
-            .delete_setting(LISTING_KEY)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    }
+    // The session of another index is not carried over. The record of the listing stays bound to
+    // the index it was published to: nothing renews it at the new one (the republisher compares
+    // the two), and `index.withdraw` still reaches the old one.
     *SESSION.lock().await = None;
     Ok(serde_json::to_value(config)?)
 }
@@ -354,18 +354,20 @@ async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
     };
     if config.enabled {
         let client = configured_client()?;
-        match with_session(&client, |s| {
+        // The read and its observation are one step against a publish or a withdraw.
+        let held = LISTING_LOCK.lock().await;
+        let asked = with_session(&client, |s| {
             let client = &client;
             async move { client.me(&s).await }
         })
-        .await
-        {
+        .await;
+        match asked {
             Ok(me) => {
                 status.allowed = Some(me.allowed);
                 if let Some(listing) = &me.listing {
-                    observe(listing, false)?;
-                    status.local = load_local()?;
+                    observe(listing, false, client.url())?;
                 }
+                status.local = load_local()?;
                 status.listing = me.listing;
             }
             // The operator's identity is not on the allow list: a state, not a failure.
@@ -379,6 +381,7 @@ async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
             // The index cannot be asked: the status still shows what is known.
             Err(e) => status.index_error = Some(e.message),
         }
+        drop(held);
     }
     Ok(serde_json::to_value(status)?)
 }
@@ -406,6 +409,7 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     })
     .await?;
     store_local(&LocalListing {
+        index_url: client.url().to_string(),
         listing_id: listing.listing_id.clone(),
         draft: draft.text,
         state: listing.state.clone(),
@@ -422,7 +426,11 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
 async fn republish_listing() -> Result<(), WsRpcError> {
     let _held = LISTING_LOCK.lock().await;
     match load_local()? {
-        Some(local) if matches!(local.state.as_str(), "listed" | "unreachable") => {
+        // Only the index the listing was published to is renewed.
+        Some(local)
+            if matches!(local.state.as_str(), "listed" | "unreachable")
+                && local.index_url == configured_client()?.url() =>
+        {
             publish_locked(local.draft).await.map(|_| ())
         }
         _ => Ok(()),
@@ -442,14 +450,23 @@ async fn refresh_listing(
 ) -> Result<Option<OwnListing>, WsRpcError> {
     let me = with_session(client, |s| async move { client.me(&s).await }).await?;
     if let Some(listing) = &me.listing {
-        observe(listing, force)?;
+        observe(listing, force, client.url())?;
     }
     Ok(me.listing)
 }
 
 async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let _held = LISTING_LOCK.lock().await;
-    let client = configured_client()?;
+    // An index that is off is not called, whichever listing it holds. The listing stands at the
+    // index it was published to, which may no longer be the configured one: the withdrawal
+    // goes there.
+    let configured = configured_client()?;
+    let client = match load_local()? {
+        Some(known) if known.index_url != configured.url() => {
+            IndexClient::new(&known.index_url).map_err(index_failure)?
+        }
+        _ => configured,
+    };
     with_session(&client, |s| {
         let client = &client;
         async move { client.withdraw(&s).await }
@@ -494,6 +511,11 @@ async fn republish_tick(state: &mut RepublishState, now: u64) {
     let Ok(Some(local)) = load_local() else {
         return;
     };
+    // A listing published to another index is not renewed here, nor read from here.
+    if IndexClient::new(&config.url).map_or(true, |c| c.url() != local.index_url) {
+        state.pending = None;
+        return;
+    }
     if now < state.hold_until {
         return;
     }
@@ -510,6 +532,8 @@ async fn republish_tick(state: &mut RepublishState, now: u64) {
         published
     } else if local.state != "withdrawn" && now.saturating_sub(state.refreshed_at) >= REFRESH_S {
         state.refreshed_at = now;
+        // The read and its observation are one step against a publish or a withdraw.
+        let _held = LISTING_LOCK.lock().await;
         match configured_client() {
             Ok(client) => refresh_listing(&client, false).await.map(|_| ()),
             Err(e) => Err(e),

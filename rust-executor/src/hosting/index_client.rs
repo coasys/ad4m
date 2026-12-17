@@ -69,6 +69,9 @@ pub struct ListingDraft {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LocalListing {
+    /// The index this listing was published to (its normalized base URL). The record is the
+    /// intent to keep that index's listing renewed: it is never sent to another index.
+    pub index_url: String,
     pub listing_id: String,
     pub draft: ListingText,
     /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered.
@@ -296,6 +299,11 @@ impl IndexClient {
         Ok(IndexClient { http, base })
     }
 
+    /// The normalized base URL of the index this client talks to.
+    pub fn url(&self) -> &str {
+        &self.base
+    }
+
     async fn send<T: serde::de::DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
@@ -451,4 +459,4 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
