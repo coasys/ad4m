@@ -25,6 +25,10 @@
 //! cancelled claim is refused `cancelled`, the offer named for another identity
 //! `offer-conflict`), and `identity.publish` of the holder's add binds the main agent only as
 //! `join_status` would (`IdentityService::bind_agent_if_listed`).
+//!
+//! `claim_for_tenant` is the claim of a hosted tenant's device key (`crate::hosting`): the same,
+//! for the tenant's managed agent, and the host checks the stored offer's kind and expiry in
+//! the answer.
 
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::did_of;
@@ -228,6 +232,19 @@ impl ClaimService<'_> {
             expires: receipt.expires,
             needs_accept,
         })
+    }
+
+    /// Claims `offer` with the device key of the hosted tenant `device_did` (`host.join`, AR-05
+    /// 4.5.3): [`ClaimService::claim`] for the tenant's managed agent, which needs no accept. The
+    /// tenant's activation is the host's own poll of the key log. The answer carries the stored
+    /// offer's `kind` and `expires`, which the host checks.
+    pub async fn claim_for_tenant(
+        &self,
+        device_did: &str,
+        offer: &OfferString,
+    ) -> Result<ClaimOfferResult, WsRpcError> {
+        let agent = AgentContext::managed(device_did.to_string());
+        self.claim(&agent, offer, None, None).await
     }
 
     /// `identity.joinStatus`: the state of a claim of `agent`; on `spent`, takes the log and

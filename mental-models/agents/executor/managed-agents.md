@@ -14,6 +14,7 @@ A **managed agent** is an agent that the executor hosts for a **user account** i
 4. Each connection with that token opens a `Session` with `Principal::Agent(Managed { did })`, while the grant holds and the wallet holds the DID's key ([Sessions](../access/sessions.md)).
 5. Handlers act as `ctx.acts_as()`. Perspectives that the user creates get `owner = DID`, and the guards of the `perspective.*` methods let a user reach only perspectives it owns (`Owns { Perspective }`, [Access checks](../access/checks.md)). Each language has one runtime per executor, shared by every agent. Expression writes and interactions pass `ctx` with the language call, and the language code signs as that agent. A Holochain call in a language that is not a system language goes to a user cell of that agent. A system language stays on the main agent's app ([Holochain service](services/holochain.md)). Link-language calls (commit, sync, render, signals) run as the main agent ([Identity](../identity/README.md)).
 6. Calls on the executor itself refuse user sessions (`Guard::Executor`, `Guard::Operator`).
+7. A person who joins with a `did:scid` identity gets a managed agent too, as a [tenant](tenants.md).
 
 </details>
 

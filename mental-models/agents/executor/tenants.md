@@ -1,0 +1,32 @@
+# Tenants
+
+A **tenant** is a person whose identity a multi-user executor (a **host**) serves. The host gives the tenant a [managed agent](managed-agents.md) whose key is a device of the person's identity (`did:scid`). The sign-up policy of the host alone decides who may join: `no_one` (the default), `by_invite` or `anyone`. The host asks for no email.
+
+**Why:** A person who runs no executor can use a friend's host with the identity they already have, and take their data away again. The host holds a device key and no more; the person's key log stays with the person.
+
+**Parent:** [Executor](README.md)
+
+<details><summary>How it works</summary>
+
+1. `host.join { didScid, offer, inviteSecret }` runs the gate in this order: multi-user mode, rate limit per network address, a key log for the identity at the identity store, a live record of the identity, the sign-up policy (an invite is looked up by its hash), the tenant cap, then the offer link. The first refusal answers, with its code (`not-a-host`, `rate-limited`, `unknown-identity`, `already-a-tenant`, `signups-closed`, `invite-invalid`, `host-full`, `offer-invalid`, `store-unreachable`).
+2. The tenant record starts `Pending`. The host creates the managed agent's wallet key and claims the person's link offer with it (`claim_for_tenant`). The person's holder then signs the key-log event that lists the key. A poll settles pending joins: the record turns `Active` when the log lists the key, and is abandoned when it expires.
+3. An `Active` tenant has sessions on its managed agent. A tenant that is `Held` (a guest who kept their work and was not admitted) has reads, exports, usage and leave only. Every call of a tenant's session passes `admit_call`.
+4. `host.leave { keepData }` ends the tenant's other calls, then detaches the record. With `keepData` the data stays and the tenant is `Detached`, open to a rejoin onto the same data. Without it the perspectives the tenant owns alone are removed, the tenant leaves the owners of shared ones, and the record is `Deleted`: a tombstone with no identity, key or route. The device key and its sessions end last, so `host.leave` still answers.
+5. A key log that no longer lists a tenant's device key (or lists it as a bot key) makes the revocation sweep detach the tenant.
+6. `host.usage` reports a tenant's spaces, private perspectives, storage, AI runs per day and free-access spend. The operator manages the policy, invites and tenants with `host.policy`, `host.setPolicy`, `host.createInvite`, `host.listInvites`, `host.revokeInvite`, `host.tenants` and `host.removeTenant`. `data.export*` and `data.import*` move a person's data in chunks between executors.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [rust-executor/src/hosting/tenants.rs](../../../rust-executor/src/hosting/tenants.rs): `TenantState`, the gate, `join`, `leave`, `remove_tenant`, `admit_call`, `admit_claimed_guest`.
+- [rust-executor/src/hosting/policy.rs](../../../rust-executor/src/hosting/policy.rs): `HostPolicy` and `seed_from_config`.
+- [rust-executor/src/hosting/live.rs](../../../rust-executor/src/hosting/live.rs): `LiveEnv`, the side effects on the wallet, the `users` table and the identity service.
+- [rust-executor/src/hosting/meter.rs](../../../rust-executor/src/hosting/meter.rs): `host.usage`, `count_ai_run`.
+- [rust-executor/src/hosting/export.rs](../../../rust-executor/src/hosting/export.rs), [rust-executor/src/hosting/transfer.rs](../../../rust-executor/src/hosting/transfer.rs): the export file and its chunked carriage.
+- [rust-executor/src/api/host_ws.rs](../../../rust-executor/src/api/host_ws.rs), [rust-executor/src/api/data_ws.rs](../../../rust-executor/src/api/data_ws.rs): the `host.*` and `data.*` methods.
+- [rust-executor/src/db/hosting.rs](../../../rust-executor/src/db/hosting.rs): the tenant, invite and AI-run tables.
+- [rust-executor/src/identity/claim.rs](../../../rust-executor/src/identity/claim.rs): `claim_for_tenant`.
+- [deploy/coasys-cloud/README.md](../../../deploy/coasys-cloud/README.md): the deploy of Coasys cloud.
+
+</details>
