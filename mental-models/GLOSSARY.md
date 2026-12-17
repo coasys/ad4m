@@ -208,7 +208,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Network**: What one language defines: the DHT, link server or store that the language's copies sync over. A network is not a deployment; for that, see Universe. Example: "p-diff-sync gives each neighbourhood its own network." [Link languages](languages/link-languages/README.md)
 
-**Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
+**Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. Once its owner approves it, the executor sends each new match to the owner's events, and the notification's and perspective's ids to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 
 **Operator** (`Principal::Operator`): The administrator role of the executor, which the caller who presents the admin credential holds, and so does a key login of the operator record's identity. On an executor with no admin credential, a caller with no token on a loopback listener holds it. The operator is not an agent and acts as the main agent. Example: "Only the operator can start multi-user mode." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
