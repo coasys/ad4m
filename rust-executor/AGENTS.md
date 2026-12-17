@@ -72,10 +72,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   Do not add new ones; spec item 11 introduces `AppContext`.
 - **Perspective links live in the per-perspective `SparqlStore`** (oxigraph), not SQLite.
   `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
-- **Open files.** Each perspective's RocksDB store holds about 70 descriptors and at most 274
-  (see `perspectives/AGENTS.md`), so a 256 soft `RLIMIT_NOFILE` ran out at about a dozen
-  perspectives ("Too many open files"). The executor raises its soft limit at startup in
-  `fd_limit::raise_fd_limit_at_startup` (#1462); do not add another.
+- **Open files.** Each perspective's RocksDB store holds about 17 fixed descriptors plus one
+  per SST file its table cache keeps open (about 70 SSTs for a typical store). The cap is
+  `table_cache_files`, from 266 to 4106, chosen at open and then cut back by one
+  process-wide pool of extras above 266 (see `perspectives/AGENTS.md`). A 256
+  soft `RLIMIT_NOFILE` ran out at about a dozen perspectives ("Too many open files"). The
+  executor raises its soft limit at startup in `fd_limit::raise_fd_limit_at_startup` (#1462);
+  do not add another.
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
@@ -250,7 +253,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `identity.storeUrl` and `identity.storeKeys` become the agent language's `storeUrl` and
   `storeKeys` settings at every start (unset removes them; with neither set, the store and
   keys are the network seed's `identityStore` (the compiled-in `mainnet_seed.json` names
-  `https://store.ad4m.dev`, today's staging network; a seed file without one, as an older
+  `https://store.ad4m.dev` and no `network`, which is staging; a production release seals it
+  with `scripts/network-seed.cjs production` to `store.coasys.id` and `"network": "production"`,
+  and that executor refuses a store from config and a seed of the other network
+  (`ad4m_ldk::network::Network`, checked by `runtime_service::check_seed`); a seed file without one, as an older
   `init` wrote, gets the compiled-in seed's), and without one there is no store; a
   `storeUrl` without `storeKeys` has no key; without a key the executor warns at start: no
   `did:scid` record verifies). A different event at a held seq that holds on the prefix

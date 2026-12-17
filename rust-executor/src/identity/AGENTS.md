@@ -155,8 +155,11 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `--network-bootstrap-seed`); the seed's optional `identityStore` (`{ url, keys }`,
   `runtime_service::IdentityStoreSeed`, carried from `cli/seed_proto.json` by
   `dev generate-bootstrap`) names its store. The compiled-in seed names
-  `https://store.ad4m.dev`, the store of today's (staging) network; another network is
-  another seed. A seed with no `identityStore` means the store of the network this executor
+  `https://store.ad4m.dev` and is staging's (no `network` field); a production release seals
+  it to `https://store.coasys.id` and `"network": "production"` before the build
+  (`scripts/network-seed.cjs`). A build belongs to that one network:
+  `IdentitySettings::check_for(Network)` refuses `identity.storeUrl`/`storeKeys` in a
+  production build, and `runtime_service::check_seed` refuses a seed of the other network. A seed with no `identityStore` means the store of the network this executor
   was built for, the compiled-in seed's (`RuntimeService::identity_store`, parsed once): a
   seed file written before the field existed keeps working on upgrade without re-running
   `init` (which can wipe agent keys); a seed for another network names its own store. The

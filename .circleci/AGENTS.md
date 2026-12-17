@@ -158,8 +158,13 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
   `@we/agent-tools`) stay in coasys/we and are not built here.
 
 The APK is built with the identity store (`identityStore`: URL and keys) of
-`rust-executor/src/mainnet_seed.json`, the seed the executor of both channels compiles in.
-`build-we.sh` fails on an empty store, and when the built app does not hold it.
+`rust-executor/src/mainnet_seed.json`, the seed the executor compiles in. Each job belongs to one
+network: the committed seed is staging's, and a production release (`publish.yml`) first runs
+`.github/actions/seal-network`, which writes the production store and `"network": "production"`
+into the seed from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
+`PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
+executor jobs run `scripts/network-seed.cjs check` on the built binary. `build-we.sh` fails on an
+empty store, and when the built app does not hold it.
 
 The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same two
 workflows with `.github/actions/build-docs` and attached to the release as
@@ -186,8 +191,13 @@ keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools th
 compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
 downloads it). `publish-images.yml` tests and pushes the `identity-store`
 and `link-server` images on their own tags, and writes the digest into the tag's release
-(`.github/actions/record-image-release`). The `deploy-scripts` job runs
-`scripts/release-checksum.test.sh`.
+(`.github/actions/record-image-release`). `deploy-services.yml` deploys those digests to staging and,
+after approval, production, over SSH with a per-environment deploy key (`deploy/services/README.md`).
+The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
+`deploy/services/test/http-ok.test.sh`,
+and shellchecks `deploy/services/`; it does not run
+`deploy/services/test/deploy.test.sh`, which builds both images and needs Docker (run it by hand
+when `deploy/services/` changes).
 
 ## Nightly (`nightly-llm-e2e` workflow)
 
