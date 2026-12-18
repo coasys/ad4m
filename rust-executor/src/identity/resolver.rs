@@ -1107,8 +1107,11 @@ impl Resolver {
                 map.note_pending(key);
                 return KeyLookup::Unknown;
             }
-            // A log that does not read (a broken event, a fork): judged on what the cache
-            // holds, as before; waiting would not change it.
+            // A log that does not read (a broken event, a fork, a page that does not parse):
+            // judged on what the cache holds, as before. This is final even where waiting could
+            // change it: a store that serves a bad page for a short time, or a later format
+            // that breaks the members frozen across formats (spec section 5, "Later formats"),
+            // which this build cannot name.
             Err(e) => log::info!("identity: refresh of {} failed ({e})", did_of(&scid)),
         }
         if let found @ KeyLookup::Listed { .. } = self.trusted_listing(&scid, key).await {
