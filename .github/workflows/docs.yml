@@ -1,0 +1,57 @@
+# Builds the docs site on a pull request that changes it or what it is generated from, and uploads
+# nothing. The release workflows deploy it: publish.yml to docs.ad4m.dev, publish_staging.yml to
+# docs-staging.ad4m.dev. A manual run deploys to GitHub Pages too (see `deploy`).
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - 'docs-src/**'
+      - 'rust-executor/src/mcp/docs/**'
+      - 'core/src/**'
+      - 'pnpm-lock.yaml'
+      - '.github/actions/build-docs/**'
+      - '.github/workflows/docs.yml'
+  # Run by hand, once, after the repository's Pages source is switched to "GitHub Actions": the
+  # site then has no deploy until the next release. It deploys the branch the run is started on.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, portability and link check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-docs
+
+  # Only on a manual run (see `workflow_dispatch` above): the same build and deploy as the `docs`
+  # and `docs-deploy` jobs of publish.yml, without a release.
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-docs
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs-src/out
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

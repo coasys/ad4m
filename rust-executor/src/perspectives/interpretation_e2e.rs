@@ -34,6 +34,14 @@ use super::model_query::types::ModelShape;
 use super::perspective_instance::PerspectiveInstance;
 use crate::types::Link;
 
+/// The last retry attempt's (perspective, shapes, (label, links) groups), kept
+/// for the failure-path assertion after the retry loop.
+type LastAttempt = Option<(
+    PerspectiveInstance,
+    Vec<ModelShape>,
+    Vec<(String, Vec<Link>)>,
+)>;
+
 // ---- create_subject write path (no LLM call — runs without the server) ------
 
 /// The interpretation write path goes through `create_subject`. This proves the
@@ -48,7 +56,7 @@ async fn create_subject_roundtrips_soa_instance() {
         setup_interpretation_e2e(&[("Intention", INTENTION_SDNA)]).await;
     let base = "soa://ext/intention/rt-test";
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Intention".into()),
                 query: None,
@@ -325,11 +333,7 @@ async fn e2e_selector_over_prepopulated_graph() {
     // message. Bumped from 3→5: on a bad night, 3 samples is not enough head-
     // room for a small-model flake to clear.
     const MAX_ATTEMPTS: usize = 5;
-    let mut last: Option<(
-        PerspectiveInstance,
-        Vec<ModelShape>,
-        Vec<(String, Vec<Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) =
             setup_interpretation_e2e(&[("Task", TASK_SDNA), ("Belief", BELIEF_SDNA)]).await;
@@ -467,11 +471,7 @@ async fn e2e_does_not_recreate_existing_task() {
         ),
     ];
 
-    let mut last: Option<(
-        PerspectiveInstance,
-        Vec<ModelShape>,
-        Vec<(String, Vec<Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) = setup_interpretation_e2e(&[("Task", TASK_SDNA)]).await;
         seed_instance(
@@ -575,11 +575,7 @@ async fn e2e_updates_existing_instance_via_id() {
         ),
     ];
 
-    let mut last: Option<(
-        PerspectiveInstance,
-        Vec<ModelShape>,
-        Vec<(String, Vec<Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) = setup_interpretation_e2e(&[("Task", TASK_SDNA)]).await;
         seed_instance(
@@ -2283,16 +2279,18 @@ async fn auto_processor_election_only_online_participants_process() {
 
     // Make the perspective a shared neighbourhood owned by all four, so
     // `online_agents()` reports co-located presence instead of erroring.
-    {
-        let mut h = perspective.persisted.lock().await;
-        h.shared_url = Some("test://neighbourhood".into());
-        h.owners = Some(vec![
-            did_carol.clone(),
-            did_bob.clone(),
-            did_alice.clone(),
-            did_dave.clone(),
-        ]);
-    }
+    perspective
+        .persisted
+        .update(|h| {
+            h.shared_url = Some("test://neighbourhood".into());
+            h.owners = Some(vec![
+                did_carol.clone(),
+                did_bob.clone(),
+                did_alice.clone(),
+                did_dave.clone(),
+            ]);
+        })
+        .await;
     // "Log in" bob, alice, dave (recent last_seen ⇒ online). carol stays offline.
     for email in ["bob@e2e", "alice@e2e", "dave@e2e"] {
         Ad4mDb::with_global_instance(|db| db.update_user_last_seen(email)).expect("last_seen");

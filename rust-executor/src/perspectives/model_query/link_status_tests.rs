@@ -122,7 +122,7 @@ pub(super) fn ls_seed(store: &SparqlStore) -> TestSigner {
 
 /// `true` when `key` did not hydrate: absent or null.
 pub(super) fn unset(instance: &Value, key: &str) -> bool {
-    instance.get(key).map_or(true, Value::is_null)
+    instance.get(key).is_none_or(Value::is_null)
 }
 
 /// #1116's "done when": an instance with one Local and one Shared property
@@ -389,13 +389,14 @@ async fn link_status_shared_does_not_select_on_a_local_value() {
         "Card",
         &ModelQueryInput {
             limit: Some(0),
+            count: Some(true),
             ..by_local_note()
         },
         LS_SHAPE_JSON,
     )
     .await
     .unwrap();
-    assert_eq!(count.total_count, 0, "counted by a Local value");
+    assert_eq!(count.total_count.unwrap(), 0, "counted by a Local value");
 }
 
 /// Merge guard for #1123 (the default invalid-proof filter), which adds its own

@@ -1,6 +1,5 @@
 //! `ToolProvider` — the shared seam between MCP and the interpretation-pass
-//! LLM harness. Design: [[planning/llm-harness-design-2026-08-21-v3.md]] §6
-//! + v2 §Q4.
+//! LLM harness.
 //!
 //! Both the `rmcp` transport and the harness loop consume the same tool
 //! metadata + dispatch through this trait. No duplication: if Josh adds a
@@ -42,22 +41,17 @@ use std::sync::Arc;
 /// name has an explicit entry, so a new `#[tool]` method added without a
 /// matching table row fails the test — the default never masks silent
 /// drift on the write side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SideEffect {
     /// Read-only tool — safe for a class-scoped interpretation pass to
     /// call at will. `query_*`, `get_*`, `list_*`, `find_*`, `search_*`,
     /// class introspection, model reads.
+    #[default]
     Read,
     /// Write / mutation / side-effect creator. Blocked from the harness
     /// read-only cut; only the propose-* wrappers can enqueue mutations,
     /// which then drain through `apply_with_overlay`.
     Write,
-}
-
-impl Default for SideEffect {
-    fn default() -> Self {
-        Self::Read
-    }
 }
 
 /// LLM-facing description of one tool. The three schema fields map 1-to-1
@@ -137,7 +131,7 @@ impl ToolSchema {
 /// Dynamic per-class tools (generated from currently-registered SHACL
 /// classes) are recomputed on each `tools()` call by design — that keeps the
 /// tool surface in sync with the perspective's current shape without any
-/// invalidation bookkeeping (design v2 §3: "not doing tool caching").
+/// invalidation bookkeeping (no tool caching).
 ///
 /// `call()` returns a plain `String` result. The harness slots it in as the
 /// content of the next `role: "tool"` message; the MCP transport wraps it
@@ -157,8 +151,8 @@ pub trait ToolProvider: Send + Sync {
 }
 
 /// Filter that narrows one provider's surface to a caller-defined subset.
-/// Enables the per-flow-step allowlist (v3 §1) + the interpretation-pass
-/// read-only cut (v2 §Q5) without touching the underlying provider.
+/// Enables the per-flow-step allowlist and the interpretation-pass
+/// read-only cut without touching the underlying provider.
 ///
 /// Kept generic (predicate on `&ToolSchema`) rather than a hard-coded
 /// allowlist so callers can filter by name prefix, by description content,
@@ -297,7 +291,7 @@ fn merge_bound_into_args(args: &mut Value, bindings: &std::collections::BTreeMap
     }
 }
 
-/// The interpretation-pass read-only cut (v2 §Q5) — the harness wraps
+/// The interpretation-pass read-only cut — the harness wraps
 /// `Ad4mToolProvider` in `FilteredProvider::new(_, is_read_only)` before
 /// handing it to a pass.
 ///
@@ -384,6 +378,10 @@ impl<T> HintBuffer<T> {
     /// The first `f` answer over the items, oldest first.
     pub fn find_map<R>(&self, f: impl FnMut(&T) -> Option<R>) -> Option<R> {
         self.lock().iter().find_map(f)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
     }
 }
 

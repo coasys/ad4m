@@ -19,7 +19,7 @@
 //! ([`apply_where_filter_to_relation`]) can further narrow down relation
 //! results based on target instance properties.
 
-use deno_core::anyhow::Error;
+use anyhow::Error;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -247,6 +247,15 @@ fn own_triple_end(getter: &str, predicate: &str) -> Option<usize> {
     .expect("escaped predicate")
     .find(getter)
     .map(|m| m.end())
+}
+
+/// Whether `getter` is the conformance getter the SDK generates for a typed
+/// relation over `predicate`: the relation's own triple, then only the target
+/// class's conformance triples. Such a getter lists exactly the relation's
+/// links whose targets conform, which is also what a query of the target class
+/// scoped by those links returns.
+pub(super) fn is_generated_relation_getter(getter: &str, predicate: &str) -> bool {
+    own_triple_end(getter, predicate).is_some_and(|end| is_generated_conformance(&getter[end..]))
 }
 
 /// Whether `rest`, a getter after its own triple, is only conformance
@@ -739,7 +748,10 @@ mod decode_getter_target_tests {
         // Percent-encoded because `parse_literal_value` decodes the URL
         // encoding baked into `Literal::from_string(...).to_url()`.
         assert_eq!(
-            decode_getter_target("literal:string:hello%20world", Some("xsd://string")),
+            decode_getter_target(
+                "literal:string:hello%20world",
+                Some("http://www.w3.org/2001/XMLSchema#string")
+            ),
             Value::String("hello world".into())
         );
     }
@@ -748,7 +760,10 @@ mod decode_getter_target_tests {
     fn literal_number_wire_form_decodes_to_typed_json_when_datatype_declared() {
         // `parse_literal_value` promotes numeric wire form to a JSON
         // number, not a string.
-        let v = decode_getter_target("literal:number:42", Some("xsd://integer"));
+        let v = decode_getter_target(
+            "literal:number:42",
+            Some("http://www.w3.org/2001/XMLSchema#integer"),
+        );
         assert!(v.is_number(), "expected typed JSON number, got {v:?}");
         assert_eq!(v.as_i64(), Some(42));
     }
@@ -759,7 +774,10 @@ mod decode_getter_target_tests {
         // any target that does not carry the `literal:` prefix is a
         // URI and passes through unchanged.
         assert_eq!(
-            decode_getter_target("ad4m://Foo/instance/1", Some("xsd://string")),
+            decode_getter_target(
+                "ad4m://Foo/instance/1",
+                Some("http://www.w3.org/2001/XMLSchema#string")
+            ),
             Value::String("ad4m://Foo/instance/1".into())
         );
     }
@@ -810,7 +828,7 @@ mod verify_relation_getter_tests {
             Some(&LinkStatus::Shared),
             Some(true),
         );
-        assert!(shared.contains("<ad4m://ontology/status> \"Shared\""));
+        assert!(shared.contains("<ad4m://ontology/status> ") && shared.contains("= \"Shared\")"));
         assert_eq!(
             verify_relation_getter(
                 SDK_GETTER,

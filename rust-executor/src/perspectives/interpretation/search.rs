@@ -268,8 +268,7 @@ pub async fn search_instances(
         }
         None => {
             let mut names = perspective
-                .get_subject_classes_from_shacl()
-                .await
+                .class_names()
                 .map_err(|e| SearchError::Read(anyhow::anyhow!("{e:#}")))?;
             names.sort();
             names
