@@ -28,6 +28,7 @@ pub mod secret;
 pub mod sfu;
 pub mod unyt_join;
 pub mod unyt_service;
+pub mod unyt_testnet;
 pub mod user_management;
 pub mod utils;
 pub mod wallet;
@@ -674,12 +675,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     if let Err(reason) =
         crate::config::refuse_multi_user_from_db(&config.admin_credential, multi_user_on)
             .and_then(|()| {
-                crate::config::refuse_custody_channel_with_multi_user(
-                    config.custody_channel == Some(true),
-                    multi_user_on,
-                )
-            })
-            .and_then(|()| {
                 crate::config::refuse_custody_channel_without_its_credential(
                     config.custody_channel == Some(true),
                     &config.custody_credential,
@@ -907,7 +902,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
             // Drain dirty users
-            let dirty_emails: Vec<String> = {
+            let dirty_dids: Vec<String> = {
                 let mut set = match DIRTY_CREDIT_USERS.lock() {
                     Ok(set) => set,
                     Err(e) => {
@@ -918,7 +913,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 set.drain().collect()
             };
 
-            if dirty_emails.is_empty() {
+            if dirty_dids.is_empty() {
                 continue;
             }
 
@@ -930,16 +925,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     true // default to free on transient errors to avoid wrongly blocking users
                 }
             };
-            for email in &dirty_emails {
+            for did in &dirty_dids {
                 let free_access = if global_free {
                     true
                 } else {
-                    match crate::db_backend::db_backend().get_user_free_access(email) {
+                    match crate::db_backend::db_backend().get_agent_free_access(did) {
                         Ok(v) => v,
                         Err(e) => {
                             error!(
-                                "Credit flush: get_user_free_access failed for {}: {}",
-                                email, e
+                                "Credit flush: get_agent_free_access failed for {}: {}",
+                                did, e
                             );
                             continue;
                         }
@@ -948,28 +943,32 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 let remaining_credits = if free_access {
                     "unlimited".to_string()
                 } else {
-                    match crate::db_backend::db_backend().get_user_credits(email) {
+                    match crate::db_backend::db_backend().get_agent_credits(did) {
                         Ok(credits) => format!("{}", credits),
                         Err(e) => {
-                            error!("Credit flush: get_user_credits failed for {}: {}", email, e);
+                            error!("Credit flush: get_agent_credits failed for {}: {}", did, e);
                             continue;
                         }
                     }
                 };
                 let hot_wallet_address =
-                    match crate::db_backend::db_backend().get_user_hot_wallet(email) {
+                    match crate::db_backend::db_backend().get_agent_hot_wallet(did) {
                         Ok(v) => v,
                         Err(e) => {
                             error!(
-                                "Credit flush: get_user_hot_wallet failed for {}: {}",
-                                email, e
+                                "Credit flush: get_agent_hot_wallet failed for {}: {}",
+                                did, e
                             );
                             continue;
                         }
                     };
 
                 let info = crate::types::HostingUserInfo {
-                    email: email.clone(),
+                    did: did.clone(),
+                    email: crate::db_backend::db_backend()
+                        .get_email_by_did(did)
+                        .ok()
+                        .flatten(),
                     remaining_credits,
                     hot_wallet_address,
                     free_access,

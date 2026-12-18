@@ -114,6 +114,8 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
             "runtime.unytSendHot",
             json!({ "recipient": "r", "amount": "1" }),
         ),
+        ("runtime.unytIncomingProposals", json!({})),
+        ("runtime.unytCommit", json!({ "proposal": "p" })),
     ] {
         for ctx in [&app, &user] {
             let err = map
@@ -140,6 +142,7 @@ async fn unyt_wallet_methods_answer_409_without_a_conductor() {
         ("runtime.unytWalletBalance", json!({})),
         ("runtime.unytWalletHistory", json!({})),
         ("runtime.unytHotAgentPubkey", json!({})),
+        ("runtime.unytIncomingProposals", json!({})),
     ] {
         assert_eq!(error_code(method, params, true).await, 409, "{method}");
     }
@@ -216,7 +219,12 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
             ),
             ("runtime.unytReset", json!({})),
             ("runtime.unytReinstallDna", json!({})),
+            ("runtime.unytInitializeNetwork", json!({})),
             ("runtime.unytJoin", json!({ "provision": {} })),
+            (
+                "runtime.unytCommit",
+                json!({ "proposal": "uhCkkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+            ),
             // A second install path: same guard as the join (review P2-5).
             (
                 "runtime.setUnytMembraneProof",
@@ -233,6 +241,23 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
                 .unwrap_err();
             assert_eq!(err.code, 403, "{who}: {method}: {}", err.message);
         }
+    }
+}
+
+// A proposal that is no action hash is refused before any zome call; so is an empty one or
+// a body without one.
+#[tokio::test]
+async fn unyt_commit_refuses_a_proposal_that_is_no_action_hash() {
+    for params in [
+        json!({}),
+        json!({ "proposal": "" }),
+        json!({ "proposal": "not-a-hash" }),
+    ] {
+        assert_eq!(
+            error_code("runtime.unytCommit", params.clone(), true).await,
+            400,
+            "{params}"
+        );
     }
 }
 
