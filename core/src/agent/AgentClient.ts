@@ -473,10 +473,11 @@ export class AgentClient {
       method: 'hosting.info',
       load: async () => {
         const info = (await this.#apiClient.call('hosting.info', {})).userInfo ?? {
-          email: '', credits: null, hotWalletAddress: null, freeAccess: false,
+          did: '', email: null, credits: null, hotWalletAddress: null, freeAccess: false,
         };
         return new HostingUserInfo(
-          info.email,
+          info.did,
+          info.email ?? undefined,
           info.freeAccess ? 'unlimited' : String(info.credits ?? 0),
           info.hotWalletAddress || undefined,
           !!info.freeAccess,
@@ -486,8 +487,8 @@ export class AgentClient {
       // this entry holds replaces it; any other event says the entry may be old.
       on: {
         'hosting-user-info-changed': (event: HostingUserInfoData, entry) => {
-          if (entry.getSnapshot().value?.email === event.email) {
-            entry.push(new HostingUserInfo(event.email, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
+          if (entry.getSnapshot().value?.did === event.did) {
+            entry.push(new HostingUserInfo(event.did, event.email ?? undefined, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
           } else {
             entry.invalidate();
           }
@@ -497,8 +498,8 @@ export class AgentClient {
     return this.#hosting;
   }
 
-  async computeLog(since?: string, limit?: number, userEmail?: string): Promise<ComputeLogEntry[]> {
-    return this.#apiClient.call('runtime.computeLog', { since, limit, userEmail });
+  async computeLog(since?: string, limit?: number, userDid?: string): Promise<ComputeLogEntry[]> {
+    return this.#apiClient.call('runtime.computeLog', { since, limit, userDid });
   }
 
   async setHotWalletAddress(address: string): Promise<boolean> {

@@ -15,6 +15,10 @@
 #                           /dev/kfd and /dev/dri passed in. Without them the runtimes do not
 #                           become ready.
 #   RUN_HOLOCHAIN=true    — include Holochain conductor (false = standalone mode)
+#
+# The image is built from the checkout's seed, so it belongs to the network that seed names:
+# `development` unless `node scripts/network-seed.cjs staging` ran in the checkout first. A
+# /data volume from an image of another network is refused; use a new volume.
 # =============================================================================
 
 ARG RUST_VERSION=1.92

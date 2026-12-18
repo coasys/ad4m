@@ -136,11 +136,11 @@ mod tests {
         let attaching = instance.clone();
         let language = Language::new(address.clone());
         let attach =
-            tokio::spawn(async move { attaching.attach_link_language(&nh, language, false).await });
+            tokio::spawn(async move { attaching.attach_link_language(&nh, language).await });
 
         let mut local = Vec::new();
         let first = SetLocal::of(requests.recv().await.unwrap());
-        assert_eq!(first.agents, [a.clone()]);
+        assert_eq!(first.agents, std::slice::from_ref(&a));
         // B joins now: no link language is exposed for its join to tell.
         update_perspective_with(&instance.uuid, |h| h.add_owner(&b))
             .await
@@ -241,10 +241,10 @@ mod tests {
         let attaching = instance.clone();
         let language = Language::new(address.clone());
         let attach =
-            tokio::spawn(async move { attaching.attach_link_language(&nh, language, false).await });
+            tokio::spawn(async move { attaching.attach_link_language(&nh, language).await });
 
         let first = SetLocal::of(requests.recv().await.unwrap());
-        assert_eq!(first.agents, [a.clone()]);
+        assert_eq!(first.agents, std::slice::from_ref(&a));
         first
             .reply
             .send(Err("peersSetLocal failed".to_string()))
@@ -256,7 +256,7 @@ mod tests {
             .expect("attach did not register the owners again")
             .unwrap();
         let retry = SetLocal::of(retry);
-        assert_eq!(retry.agents, [a.clone()]);
+        assert_eq!(retry.agents, std::slice::from_ref(&a));
         retry.apply(&mut local);
         attach.await.unwrap();
         assert!(requests.try_recv().is_err());

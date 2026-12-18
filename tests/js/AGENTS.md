@@ -12,7 +12,7 @@ The integration tests are in `tests/js`. Four suites, one CI job each:
 |---|---|---|
 | `pnpm run test-main` (= `test-main-local`) | `integration-tests-js` (required check) | single-executor suites + Alice/Bob on `bootstrap-languages/local/*`, `--run-holochain false` |
 | `pnpm run test-model`, then `pnpm run test-flow` | `integration-tests-model` | the `Ad4mModel` and flow suites. Not part of `test-main`, so a CI run does not run them twice. |
-| `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`) |
+| `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`); then `perspective.status` and `perspective.languageLog` with two managed agents on one multi-user executor and a third on a second executor (`tests/js/tests/perspective-status.test.ts`, `pnpm run test-perspective-status`) |
 | `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
 
 Where a two-executor test belongs: if it only needs one executor to see
@@ -122,7 +122,9 @@ the largest Bob holds whole within the deadline (`max_received_diff_links`). Wit
 `LINK_SCALE_LARGE` set (the nightly job sets 100000), a large room over loopback with a third
 executor: Bob and Carol join together, Bob restarts and catches up an N/10 diff, and each
 member's peak memory (VmHWM) and language directory size are recorded. The case fails when an
-executor exits or a language directory reaches 1 MB: the language keeps a cursor, not links.
+executor exits or a language directory reaches 1 MB: the language keeps a cursor, not links. The
+size leaves out SQLite's `-wal` and `-shm` files of the language's store, which SQLite bounds at
+its checkpoint.
 
 - The ramp expects the executor to commit a large diff in batches (coasys/ad4m#2043). Without
   that, a diff past the server's 10 MiB body limit can fail the job.

@@ -24,7 +24,8 @@
 //! revoked (with no `since` at or before `time`) or its master rotated.
 
 use ad4m_identity_core::record::{
-    check_sealed, envelope_hash, recovery_of, RecordReceipt, SealedRecord, Writer,
+    check_sealed, envelope_hash, recovery_of, verify_receipt, RecordError, RecordReceipt,
+    SealedRecord, Writer,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -116,23 +117,25 @@ impl Store {
             ));
         }
         // A device writer copies the recovery key the stored record holds with the current
-        // master's attestation, attestation and all, or none when it holds none (or one a
-        // rotation made stale); only a master-signed write installs, replaces or drops it. So a
-        // device cannot put back a recovery key the master replaced, even with the old
-        // attestation.
+        // master's attestation, attestation and all, or none when the stored record names none;
+        // only a master-signed write installs, replaces or drops it. So a device cannot put
+        // back a recovery key the master replaced, even with the old attestation, nor drop one
+        // that waits for a new master's attestation after a rotation: until then no device
+        // write passes.
         if let Writer::Device(_) = writer {
-            let kept = match stored {
-                Some((_, text, _)) => {
-                    let before: SealedRecord = serde_json::from_str(&text)
-                        .map_err(|e| ApiError::internal(format!("stored record: {e}")))?;
-                    recovery_of(&before, chain)
-                }
+            let before = match stored {
+                Some((_, text, _)) => Some(
+                    serde_json::from_str::<SealedRecord>(&text)
+                        .map_err(|e| ApiError::internal(format!("stored record: {e}")))?,
+                ),
                 None => None,
             };
             let carried = (&record.recovery_key, &record.recovery_attestation);
-            let same = match &kept {
-                Some(k) => carried == (&Some(k.key.clone()), &Some(k.attestation.clone())),
-                None => record.recovery_key.is_none(),
+            let same = match before.as_ref().and_then(|b| recovery_of(b, chain)) {
+                Some(k) => carried == (&Some(k.key), &Some(k.attestation)),
+                None => {
+                    before.is_none_or(|b| b.recovery_key.is_none()) && record.recovery_key.is_none()
+                }
             };
             if !same {
                 return Err(ApiError::invalid(
@@ -150,21 +153,76 @@ impl Store {
         let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
         let receipt_text =
             serde_json::to_string(&receipt).map_err(|e| ApiError::internal(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO records (scid, sealed, version, receipt, stored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scid) DO UPDATE SET sealed = excluded.sealed, version = excluded.version,
-                                             receipt = excluded.receipt,
-                                             stored_at = excluded.stored_at",
-            params![
-                scid,
-                text,
-                to_sql(record.version)?,
-                receipt_text,
-                to_sql(now)?
-            ],
-        )?;
+        write_record(&tx, scid, record, &text, &receipt_text, now)?;
         tx.commit()?;
         Ok(json!({ "version": record.version, "receipt": receipt }))
     }
+
+    /// Writes `record` with its `receipt` as the replay of an export (`transfer.rs`): both are
+    /// taken as the old store held them, at the record's own version, and the store signs no new
+    /// receipt. What decides whether the record is genuine runs as readers run it
+    /// (`record::verify_receipt`): the receipt names this identity, version and envelope, carries
+    /// this store's signature (the head key must be the old store's), and names a seq and event
+    /// hash of the log; the envelope's signer was a writer valid at that seq and signed it.
+    /// The checks of a new write are skipped: the signed request (nobody sends one, the operator
+    /// does), the version being the stored one plus one, the token of the identity's write
+    /// bucket, and the check that the envelope is wrapped to exactly the readers of the log at
+    /// its head (`record::check_sealed`) with the recovery key's attestation by the current
+    /// master. The old store checked those against the head of its write; the log may have moved
+    /// on since, and a record that was valid then is still the record the identity holds. A record
+    /// whose writer the log distrusts now (`RecordError::Distrusted`: revoked with a `since` at or
+    /// before the receipt) is kept as it is: the old store held it, and the client reads its
+    /// version to replace it. Any other failure of the receipt or the writer's signature refuses.
+    pub(crate) fn import_record(
+        &self,
+        scid: &str,
+        record: &SealedRecord,
+        receipt: &RecordReceipt,
+    ) -> Result<(), ApiError> {
+        let now = self.now();
+        let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
+        let receipt_text =
+            serde_json::to_string(receipt).map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut conn = self.db.lock()?;
+        let tx = SignedTx::begin(&mut conn)?;
+        let chain = self
+            .held_chain(&tx, scid)?
+            .ok_or_else(|| ApiError::not_found(format!("no log {scid}")))?;
+        // A writer revoked since, with a `since` that covers the receipt's time, is
+        // `Distrusted`: the receipt and the writer's signature verified, and the store keeps
+        // such a record for the client to replace (a write checks the same way).
+        match verify_receipt(record, receipt, &chain, &[self.key.multikey()]) {
+            Ok(_) | Err(RecordError::Distrusted(_)) => {}
+            Err(e) => return Err(ApiError::invalid(e.name(), e.to_string())),
+        }
+        write_record(&tx, scid, record, &text, &receipt_text, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Stores `record` and its `receipt` (their JSON texts) as the record of `scid`.
+fn write_record(
+    tx: &rusqlite::Connection,
+    scid: &str,
+    record: &SealedRecord,
+    text: &str,
+    receipt_text: &str,
+    now: u64,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "INSERT INTO records (scid, sealed, version, receipt, stored_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(scid) DO UPDATE SET sealed = excluded.sealed, version = excluded.version,
+                                         receipt = excluded.receipt,
+                                         stored_at = excluded.stored_at",
+        params![
+            scid,
+            text,
+            to_sql(record.version)?,
+            receipt_text,
+            to_sql(now)?
+        ],
+    )?;
+    Ok(())
 }

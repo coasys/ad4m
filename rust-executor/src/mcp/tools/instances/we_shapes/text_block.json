@@ -8,7 +8,7 @@
     {
       "path": "we://flag",
       "name": "flag",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "min_count": 1,
       "max_count": 1,
       "has_value": "we://text_block",
@@ -17,7 +17,7 @@
     {
       "path": "we://style",
       "name": "style",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -32,7 +32,7 @@
     {
       "path": "we://list_item",
       "name": "listItem",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -47,7 +47,7 @@
     {
       "path": "we://level",
       "name": "level",
-      "datatype": "xsd://decimal",
+      "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -62,7 +62,7 @@
     {
       "path": "we://checked",
       "name": "checked",
-      "datatype": "xsd://boolean",
+      "datatype": "http://www.w3.org/2001/XMLSchema#boolean",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -77,7 +77,7 @@
     {
       "path": "we://align",
       "name": "align",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -92,7 +92,7 @@
     {
       "path": "we://direction",
       "name": "direction",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -107,7 +107,7 @@
     {
       "path": "we://text",
       "name": "text",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -122,7 +122,7 @@
     {
       "path": "we://marks",
       "name": "marks",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -137,7 +137,7 @@
     {
       "path": "we://text_source",
       "name": "source",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -152,7 +152,7 @@
     {
       "path": "we://version",
       "name": "version",
-      "datatype": "xsd://decimal",
+      "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
       "max_count": 1,
       "writable": true,
       "setter": [

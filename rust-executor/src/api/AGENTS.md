@@ -55,10 +55,10 @@ re-derive it from the token: a token that stops decoding must not turn into the 
 
 **An agent is its DID.** A user session is known by its managed agent's DID
 (`ctx.user_did()`); there is no `ctx.user_email()`. Bill, own, filter and log by that DID. A
-parameter that names a user by email (`runtime.computeLog { userEmail }`, the operator's
-`user.*` calls) resolves to the DID at the handler with `AgentService::did_for_email`; a reply
-field that shows an address (`hosting.info`'s `email`, the compute log's `userEmail`) reads it
-back with `AgentService::email_for_did` or a join on `users.did`.
+parameter that names a user (`runtime.computeLog { userDid }`, the operator's `user.wallet`,
+`user.credits` and `user.freeAccess`) carries the DID, so an account with no email is
+reachable; a reply field that shows an address (`hosting.info`'s `email`, the compute log's
+`email`) is optional and reads from the `users` row.
 
 `RequestContext` (`types/domain.rs`) is the caller for one request: `session: Arc<Session>`
 and the per-request `cancel_token`. It carries no token: a handler acts as the session. The RPC socket opens one per connection (`RequestContext::open`); REST and the
@@ -140,7 +140,7 @@ move the whole data folder. `agent.import` is not local only either — but it i
 implemented: its handler answers "Agent import not yet implemented". The guard table marks
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
-joined inbox still sealed to the custody service's key), the custody key in
+joined inbox still sealed to the custody service's key), `identity.signHolderFact`, the custody key in
 `identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-249 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 14.
+259 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -285,13 +285,13 @@ the guard checked:
 | `expression.interact` | `Cap(expression:UPDATE)` |
 | `expression.interactions` | `Cap(expression:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
-| `hosting.requestPayment` | `Cap(agent:UPDATE)` |
+| `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
 | `identity.cancelJoin` | `Operator`, local only |
-| `identity.claimOffer` | `Operator` |
+| `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
 | `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |
@@ -302,6 +302,7 @@ the guard checked:
 | `identity.inboxPut` | `Cap(agent:UPDATE)` |
 | `identity.inboxSealed` | `Operator`, local only |
 | `identity.joinStatus` | `Cap(agent:READ)` |
+| `identity.keyOwner` | `Cap(agent:READ)` |
 | `identity.log` | `Cap(agent:READ)` |
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
@@ -314,6 +315,7 @@ the guard checked:
 | `identity.requests` | `UserOrOperator(agent:READ)` |
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
+| `identity.signHolderFact` | `Operator`, local only |
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |
@@ -354,6 +356,7 @@ the guard checked:
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
@@ -376,6 +379,7 @@ the guard checked:
 | `perspective.runInterpretationWithHarness` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -416,12 +420,18 @@ the guard checked:
 | `runtime.setHostRates` | `Operator` |
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
-| `runtime.setUnytMembraneProof` | `Operator` |
+| `runtime.setUnytMembraneProof` | `Operator`, local only |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
+| `runtime.unytCommit` | `Operator`, local only |
 | `runtime.unytHotAgentPubkey` | `Operator` |
-| `runtime.unytReinstallDna` | `Operator` |
-| `runtime.unytSendHot` | `Operator` |
+| `runtime.unytIncomingProposals` | `Operator` |
+| `runtime.unytInitializeNetwork` | `Operator`, local only |
+| `runtime.unytJoin` | `Operator`, local only |
+| `runtime.unytReinstallDna` | `Operator`, local only |
+| `runtime.unytReset` | `Operator`, local only |
+| `runtime.unytSendHot` | `Operator`, local only |
+| `runtime.unytStatus` | `Operator` |
 | `runtime.unytVersionInfo` | `Cap(runtime.hosting:READ)` |
 | `runtime.unytWalletBalance` | `Operator` |
 | `runtime.unytWalletHistory` | `Operator` |
@@ -557,8 +567,7 @@ them against those two guards.
   voted there) to `Operator` only, as `perspective.flowStates` lets only the operator read it;
   any other agent's to nobody (`replica_state::state_changed_audience`). `auto_processor::events::emit` reads the handle when it publishes, so no emitter
   may hold the perspective's handle lock while it emits. `hosting-user-info-changed` goes out twice
-  (`Event::hosting_user_info`): to the user's DID (looked up by email in the local users table
-  at publish, never imported) with RUNTIME_HOSTING_READ, and to the main agent's with
+  (`Event::hosting_user_info`): to the user's DID (`HostingUserInfo.did`; its `email` is optional) with RUNTIME_HOSTING_READ, and to the main agent's with
   RUNTIME_USER_MANAGEMENT_READ (the operator and apps that may list users see every user's). `model-status` goes to everyone; `ai-endpoint-status` to the main agent's DID; `transcription-text` to the stream
   owner's DID. `agent-status-changed` and `agent-updated` go to the DID the payload names
   (`Audience::agent`; a status without a DID, before `agent.generate()`, to everyone).
@@ -581,7 +590,8 @@ them against those two guards.
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
   `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
-  the calls still running are cancelled (401). A socket whose token opens no session is closed
+  calls still running are cancelled (401), except mutations that already attempted a language
+  interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client
   sends until the client's close, for up to `REPLY_GRACE`: a client writes as soon as the socket
   opens, and a connection dropped under those writes makes the client abort (1006) without

@@ -45,9 +45,12 @@ impl Ad4mDb {
     }
 
     /// Forgets every claim this executor made for its main agent: the old key made them, and
-    /// an app that confirms one now would add a key this executor no longer uses.
+    /// an app that confirms one now would add a key this executor no longer uses. A managed
+    /// agent's claims stay: a rekey does not touch its key.
     pub fn clear_joins(&self) -> Ad4mDbResult<usize> {
-        Ok(self.conn.execute("DELETE FROM identity_joins", [])?)
+        Ok(self
+            .conn
+            .execute("DELETE FROM identity_joins WHERE agent_did IS NULL", [])?)
     }
 }
 
@@ -72,13 +75,15 @@ mod tests {
         };
         db.add_notification(input(), "did:key:old", true).unwrap();
         db.add_notification(input(), "did:key:user", true).unwrap();
-        db.add_join(&JoinRow {
-            offer_id: "offer".into(),
+        let join = |offer: &str, agent: Option<&str>| JoinRow {
+            offer_id: offer.into(),
             scid: "scid".into(),
             claimed_at: 1,
             accept: crate::db::JoinAccept::NotNeeded,
-        })
-        .unwrap();
+            agent: agent.map(String::from),
+        };
+        db.add_join(&join("offer", None)).unwrap();
+        db.add_join(&join("users", Some("did:key:user"))).unwrap();
 
         assert_eq!(
             db.move_notification_owner("did:key:old", "did:key:new")
@@ -97,6 +102,10 @@ mod tests {
 
         assert_eq!(db.clear_joins().unwrap(), 1);
         assert_eq!(db.join("offer").unwrap(), None);
+        assert_eq!(
+            db.join("users").unwrap(),
+            Some(join("users", Some("did:key:user")))
+        );
     }
 
     /// An update that read the notification before a re-key does not write the retired owner

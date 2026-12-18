@@ -54,18 +54,14 @@ pub enum Op {
     /// One active device, node or bot key signs nothing new from this seq on. Signed by the
     /// master key or by the key itself.
     Unlink { unlink: KeyId },
-    /// `revoke` is left out of the JSON when empty; an explicit `"revoke": []` is refused.
+    /// `unlink` lists device keys the rotation drops: each is unlinked at this seq, as by an
+    /// `unlink` event (never revoked: links it made earlier stay valid). Left out of the JSON
+    /// when empty; an explicit `"unlink": []` is refused.
     Rotate {
         master: Multikey,
         salt: String,
         next: Option<Hash>,
-        revoke: Vec<KeyId>,
-    },
-    /// A bot key only.
-    Scope {
-        key: KeyId,
-        can: Vec<String>,
-        expires: u64,
+        unlink: Vec<KeyId>,
     },
 }
 
@@ -78,13 +74,12 @@ impl Op {
             Op::Revoke { .. } => "revoke",
             Op::Unlink { .. } => "unlink",
             Op::Rotate { .. } => "rotate",
-            Op::Scope { .. } => "scope",
         }
     }
 }
 
 /// A device key as the log lists it. Serialises flat:
-/// `{id, sign, enc}` · `{id, sign, enc, kind: "bot", can, expires}`.
+/// `{id, sign, enc}` · `{id, sign, enc, kind: "bot"}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceKey {
     pub id: KeyId,
@@ -93,25 +88,14 @@ pub struct DeviceKey {
     pub life: KeyLife,
 }
 
-/// How long a device key lives.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether a device key carries the bot flag. Either kind is valid until revoked or unlinked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyLife {
-    /// No `kind`, `can` or `expires`: valid until revoked.
+    /// No `kind`.
     Standing,
-    /// `kind: "bot"` with `can` and `expires`.
-    Bot(BotScope),
+    /// `kind: "bot"`.
+    Bot,
 }
-
-/// A bot key's actions and expiry. `expires` is unix seconds; `can` holds `"read"`,
-/// `"write"`, `"join"` (spec rule K15).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BotScope {
-    pub can: Vec<String>,
-    pub expires: u64,
-}
-
-/// The actions a bot scope may name.
-pub const BOT_ACTIONS: &[&str] = &["read", "write", "join"];
 
 /// The kind of identity. `"group"` is reserved: format 1 refuses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,13 +122,8 @@ impl Serialize for DeviceKey {
         map.serialize_entry("id", &self.id)?;
         map.serialize_entry("sign", &self.sign)?;
         map.serialize_entry("enc", &self.enc)?;
-        match &self.life {
-            KeyLife::Standing => {}
-            KeyLife::Bot(scope) => {
-                map.serialize_entry("kind", "bot")?;
-                map.serialize_entry("can", &scope.can)?;
-                map.serialize_entry("expires", &scope.expires)?;
-            }
+        if self.life == KeyLife::Bot {
+            map.serialize_entry("kind", "bot")?;
         }
         map.end()
     }
@@ -194,19 +173,14 @@ impl Serialize for Event {
                 master,
                 salt,
                 next,
-                revoke,
+                unlink,
             } => {
                 map.serialize_entry("master", master)?;
                 map.serialize_entry("salt", salt)?;
                 map.serialize_entry("next", next)?;
-                if !revoke.is_empty() {
-                    map.serialize_entry("revoke", revoke)?;
+                if !unlink.is_empty() {
+                    map.serialize_entry("unlink", unlink)?;
                 }
-            }
-            Op::Scope { key, can, expires } => {
-                map.serialize_entry("key", key)?;
-                map.serialize_entry("can", can)?;
-                map.serialize_entry("expires", expires)?;
             }
         }
         if !self.proof.is_empty() {
@@ -328,7 +302,7 @@ impl<'de> Visitor<'de> for MembersVisitor {
 /// The members every event carries, whatever its op.
 const COMMON_FIELDS: &[&str] = &["format", "scid", "seq", "prev", "op", "proof"];
 /// The members of a device key.
-const DEVICE_KEY_FIELDS: &[&str] = &["id", "sign", "enc", "kind", "can", "expires"];
+const DEVICE_KEY_FIELDS: &[&str] = &["id", "sign", "enc", "kind"];
 
 impl Event {
     /// Parses one event from its JSON text: [`Event::from_json`], after refusing text that is
@@ -367,8 +341,7 @@ impl Event {
             "add" => &["add", "offer", "coSig"],
             "revoke" => &["revoke", "since"],
             "unlink" => &["unlink"],
-            "rotate" => &["master", "salt", "next", "revoke"],
-            "scope" => &["key", "can", "expires"],
+            "rotate" => &["master", "salt", "next", "unlink"],
             _ => return Err(format_err(FormatError::UnknownOp(op_name))),
         };
         for key in map.keys() {
@@ -398,27 +371,22 @@ impl Event {
             "unlink" => Op::Unlink {
                 unlink: string(map, "unlink")?,
             },
-            "rotate" => Op::Rotate {
+            _ => Op::Rotate {
                 master: string(map, "master")?,
                 salt: string(map, "salt")?,
                 next: optional_string(map, "next")?,
-                revoke: match map.get("revoke") {
+                unlink: match map.get("unlink") {
                     None => Vec::new(),
                     Some(_) => {
-                        let list = strings(map, "revoke")?;
+                        let list = strings(map, "unlink")?;
                         if list.is_empty() {
                             return Err(format_err(FormatError::NotCanonical(
-                                "an empty `revoke` on rotate must be left out".into(),
+                                "an empty `unlink` on rotate must be left out".into(),
                             )));
                         }
                         list
                     }
                 },
-            },
-            _ => Op::Scope {
-                key: string(map, "key")?,
-                can: strings(map, "can")?,
-                expires: integer(map, "expires")?,
             },
         };
         let proof = match map.get("proof") {
@@ -555,13 +523,8 @@ fn parse_device_key(value: &Value) -> Result<DeviceKey, FoldError> {
         }
     }
     let life = match map.get("kind") {
-        None if map.contains_key("can") => return Err(FoldError::CanWithoutBotMark),
-        None if map.contains_key("expires") => return Err(FoldError::ExpiresWithoutBotMark),
         None => KeyLife::Standing,
-        Some(Value::String(kind)) if kind == "bot" => KeyLife::Bot(BotScope {
-            can: strings(map, "can")?,
-            expires: integer(map, "expires")?,
-        }),
+        Some(Value::String(kind)) if kind == "bot" => KeyLife::Bot,
         Some(Value::String(kind)) => {
             return Err(format_err(FormatError::UnsupportedKind(kind.clone())))
         }

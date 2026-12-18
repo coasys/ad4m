@@ -62,7 +62,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
 | `pubsub.rs` | Global broadcast bus: one channel of typed events (`events.rs`: `Topic`, `Audience`, `Event`) for every event (live query updates too, as `Event::for_connection`); feeds `api/events_ws.rs` | `src/api/AGENTS.md` |
 | `types/` | `core.rs` = domain types (Link, Expression, Perspective…), `domain.rs` = wire/input types; some duplicates, see spec item 5 | — |
-| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt/mHOT currency DNA + payments | — |
+| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt alliance DNA + HoloFuel (HF) payments | — |
 
 ## Cross-cutting facts you need before editing
 
@@ -72,14 +72,17 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   Do not add new ones; spec item 11 introduces `AppContext`.
 - **Perspective links live in the per-perspective `SparqlStore`** (oxigraph), not SQLite.
   `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
-- **Open files.** Each perspective's RocksDB store holds about 70 descriptors and at most 274
-  (see `perspectives/AGENTS.md`), so a 256 soft `RLIMIT_NOFILE` ran out at about a dozen
-  perspectives ("Too many open files"). The executor raises its soft limit at startup in
-  `fd_limit::raise_fd_limit_at_startup` (#1462); do not add another.
+- **Open files.** Each perspective's RocksDB store holds about 17 fixed descriptors plus one
+  per SST file its table cache keeps open (about 70 SSTs for a typical store). The cap is
+  `table_cache_files`, from 266 to 4106, chosen at open and then cut back by one
+  process-wide pool of extras above 266 (see `perspectives/AGENTS.md`). A 256
+  soft `RLIMIT_NOFILE` ran out at about a dozen perspectives ("Too many open files"). The
+  executor raises its soft limit at startup in `fd_limit::raise_fd_limit_at_startup` (#1462);
+  do not add another.
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
-  `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
+  `--custody-channel` without a custody credential of at least 32 bytes
   on stdin's first line,
   or with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set), 79 another
   executor holds
@@ -97,7 +100,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   network listener gets 403 `local-only`. It is on `agent.unlock`,
   `agent.signSessionStatement`, `identity.rekey`, `identity.custodyStatus`,
   `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`,
-  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.acceptJoin`, `identity.cancelJoin`,
+  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.signHolderFact`,
+  `identity.acceptJoin`, `identity.cancelJoin`,
   `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
   An operator from a key login is never on this machine, so these refuse it too; it calls
@@ -127,13 +131,12 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
-  `AgentContext` (`agent/mod.rs`) is `Main` (agent #0, `is_main_agent()`) or `Managed { did }`
-  (`managed_did()`). An email is only the login name of the user account that owns a managed
-  agent: it resolves to the DID once, where a caller names an address (login, signup, email
-  verification, `runtime.computeLog { userEmail }`, the language host's `*ForUser(email)` ops) via
-  `AgentService::did_for_email` / `managed_agent_for_email`. Code that needs an address (SMTP,
-  hosting info, the profile directory) looks it up with `AgentService::email_for_did`; nothing
-  else carries an email. `users.did` is unique (partial index, empty DIDs excluded).
+  `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
+  `managed(did)` (`managed_did()`). An email is only the optional login name of the user account that owns a managed
+  agent (`users.did` is the primary key, `users.email` is nullable and unique): it resolves to the DID once, where a caller names an address (login, signup, email
+  verification, the language host's `*ForUser(email)` ops) via
+  `AgentService::did_for_email` / `managed_agent_for_email`. The operator's `user.*` calls and `runtime.computeLog { userDid }` name the user by DID, so an account with no email is reachable. Code that needs an address (SMTP,
+  hosting info) looks it up with `AgentService::email_for_did` and handles `None`; the profile directory is named by the email, else by the DID with `:` as `_` (`profile_dir_name`). A wallet that cannot rename keys (a shared wallet) names a managed key by email, so it refuses an account with none.
   `agent/session.rs` opens one `Session` per connection: `Principal::Operator` (the admin
   credential: the executor's administrator role, not an agent), `Principal::Agent(AgentContext)`
   (a grant on the main agent or on a managed agent, by DID), or `Principal::Anonymous`.
@@ -250,23 +253,30 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `identity.storeUrl` and `identity.storeKeys` become the agent language's `storeUrl` and
   `storeKeys` settings at every start (unset removes them; with neither set, the store and
   keys are the network seed's `identityStore` (the compiled-in `mainnet_seed.json` names
-  `https://store.ad4m.dev`, today's staging network; a seed file without one, as an older
+  `https://store.ad4m.dev` and `"network": "development"`; a staging release seals it
+  with `scripts/network-seed.cjs staging` (`"network": "staging"`, same store), a production release
+  with `scripts/network-seed.cjs production` to `store.coasys.id` and `"network": "production"`,
+  and a production executor refuses a store from config, and every executor a seed of another
+  network; a seed with no `network` is staging's. Each network has its own default data folder
+  (`~/.ad4m` production, `~/.ad4m-staging`, `~/.ad4m-dev`: `utils::ad4m_data_directory`, from
+  `Network::folder_suffix`), so a hand-built executor never touches the installed apps'
+  (`ad4m_ldk::network::Network`, checked by `runtime_service::check_seed`); a seed file without one, as an older
   `init` wrote, gets the compiled-in seed's), and without one there is no store; a
   `storeUrl` without `storeKeys` has no key; without a key the executor warns at start: no
   `did:scid` record verifies). A different event at a held seq that holds on the prefix
   records a fork, keeps the history and fires `identity-fork`; a store answering a shorter log
   is behind (or an unverified conflict), records nothing, and the cache answers.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
-  replaced by `init`); `identity.claimOffer` (operator only) claims with the main wallet key and
-  refuses `already-linked` / `no-operator` / `first-link` inside
-  `ClaimService::claim_for_main`. `agent.status` and `agent.get` gain `identity`; `did` stays the
+  replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
+  (the operator for the main agent, or a managed user) and refuses `already-linked` there, and
+  `no-operator` / `first-link` for the main agent, inside `ClaimService::claim`. `agent.status` and `agent.get` gain `identity`; `did` stays the
   device `did:key`. `identity.resolve` (`identity/resolver.rs`) answers a DID Core resolution
   result for a `did:scid:coasys:1` DID URL or a device `did:key`; a URL's `src` must name a
   public HTTPS host unless `identity.allowPrivateSrc` is set. `identity.rekey` (local only, or
   `ad4m-executor rekey`) gives the main agent a new wallet key and moves the places that hold
   its DID (`identity/rekey.rs`); tokens signed with the old key stop working. A perspective
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
-  `identity.custodyStatus` and `identity.inboxSealed` are the custody channel
+  `identity.custodyStatus`, `identity.inboxSealed` and `identity.signHolderFact` are the custody channel
   (`identity/custody.rs`): only the custody credential (a session with
   `Principal::Custody`) on a loopback listener opens it, never the admin credential,
   which an app's window may hold. The custody credential is no operator: off a loopback

@@ -6,7 +6,7 @@
 use ad4m_hash_chain::{decode_hash, verify_proof, ChainId, ChainPolicy, Hash, Multikey, Proof};
 use std::collections::BTreeMap;
 
-use crate::event::{DeviceKey, Event, KeyLife, Op, BOT_ACTIONS};
+use crate::event::{DeviceKey, Event, KeyLife, Op};
 use crate::keys::{is_ed25519_multikey, is_usable_x25519_multikey, is_x25519_multikey};
 use crate::state::{KeyRecord, KeyState};
 use crate::{commitment, derive_scid, KeyId, DID_PREFIX, FORMAT, KEL_DOMAIN, PROOF_PURPOSE};
@@ -30,8 +30,6 @@ pub enum FormatError {
     BigInteger(String),
     #[error("kind {0:?} is not supported by format 1")]
     UnsupportedKind(String),
-    #[error("bot action {0:?} is not one of read, write, join")]
-    UnknownAction(String),
     #[error("not canonical: {0}")]
     NotCanonical(String),
     #[error("the text is not JSON: {0}")]
@@ -81,12 +79,8 @@ pub enum FoldError {
     DuplicateKey(Multikey),
     #[error("KeyIdOrder: key id {got}, expected {want}")]
     KeyIdOrder { want: KeyId, got: KeyId },
-    #[error("NotABot: {0} carries no bot mark")]
-    NotABot(KeyId),
     #[error("BotInIncept: an incept lists no bot key")]
     BotInIncept,
-    #[error("EmptyScope: a bot scope names at least one action")]
-    EmptyScope,
     #[error("AddNotOne: an add lists exactly one key")]
     AddNotOne,
     #[error("NextMismatch: master and salt do not hash to the committed next key")]
@@ -95,10 +89,6 @@ pub enum FoldError {
     Ended,
     #[error("UnsupportedKeyType: format 1 takes Ed25519 signing and X25519 encryption keys")]
     UnsupportedKeyType,
-    #[error("CanWithoutBotMark: `can` on a key without `kind: \"bot\"`")]
-    CanWithoutBotMark,
-    #[error("ExpiresWithoutBotMark: `expires` on a key without `kind: \"bot\"`")]
-    ExpiresWithoutBotMark,
 }
 
 impl FormatError {
@@ -113,7 +103,6 @@ impl FormatError {
             FormatError::Float(_) => "Float",
             FormatError::BigInteger(_) => "BigInteger",
             FormatError::UnsupportedKind(_) => "UnsupportedKind",
-            FormatError::UnknownAction(_) => "UnknownAction",
             FormatError::NotCanonical(_) => "NotCanonical",
             FormatError::NotJson(_) => "NotJson",
             FormatError::DuplicateMember(_) => "DuplicateMember",
@@ -142,15 +131,11 @@ impl FoldError {
             FoldError::UnlinkedKey(_) => "UnlinkedKey",
             FoldError::DuplicateKey(_) => "DuplicateKey",
             FoldError::KeyIdOrder { .. } => "KeyIdOrder",
-            FoldError::NotABot(_) => "NotABot",
             FoldError::BotInIncept => "BotInIncept",
-            FoldError::EmptyScope => "EmptyScope",
             FoldError::AddNotOne => "AddNotOne",
             FoldError::NextMismatch => "NextMismatch",
             FoldError::Ended => "Ended",
             FoldError::UnsupportedKeyType => "UnsupportedKeyType",
-            FoldError::CanWithoutBotMark => "CanWithoutBotMark",
-            FoldError::ExpiresWithoutBotMark => "ExpiresWithoutBotMark",
         }
     }
 }
@@ -250,7 +235,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
             revoked: None,
             unlinked: None,
             revoked_since: None,
-            scopes: Vec::new(),
+            bot: false,
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
@@ -258,7 +243,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         ended: false,
     };
     for key in add {
-        if matches!(key.life, KeyLife::Bot(_)) {
+        if key.life == KeyLife::Bot {
             return Err(FoldError::BotInIncept);
         }
         insert_key(&mut state, key, 0, replay)?;
@@ -318,7 +303,7 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             master,
             salt,
             next,
-            revoke,
+            unlink,
         } => {
             if !is_ed25519_multikey(master) {
                 return Err(FoldError::UnsupportedKeyType);
@@ -335,7 +320,20 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             }
             let id = state.next_master_id();
             check_signers(&state.did, event, &[(id.clone(), master.clone())], replay)?;
-            revoke_keys(state, revoke, seq, None)?;
+            // the rotation drops these keys as an `unlink` would: never revoked
+            for id in unlink {
+                let record = state
+                    .keys
+                    .get_mut(id)
+                    .ok_or_else(|| FoldError::UnknownKey(id.clone()))?;
+                if record.revoked.is_some() {
+                    return Err(FoldError::RevokedKey(id.clone()));
+                }
+                if record.unlinked.is_some() {
+                    return Err(FoldError::UnlinkedKey(id.clone()));
+                }
+                record.unlinked = Some(seq);
+            }
             if let Some(old) = state.masters.last_mut() {
                 old.revoked = Some(seq);
             }
@@ -347,7 +345,7 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 revoked: None,
                 unlinked: None,
                 revoked_since: None,
-                scopes: Vec::new(),
+                bot: false,
             });
             state.next = next.clone();
             if next.is_none() {
@@ -357,30 +355,6 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                     record.revoked.get_or_insert(seq);
                 }
             }
-        }
-        Op::Scope { key, can, expires } => {
-            check_actions(can)?;
-            require_master(state, event, replay)?;
-            let record = state
-                .keys
-                .get_mut(key)
-                .ok_or_else(|| FoldError::UnknownKey(key.clone()))?;
-            if record.revoked.is_some() {
-                return Err(FoldError::RevokedKey(key.clone()));
-            }
-            if record.unlinked.is_some() {
-                return Err(FoldError::UnlinkedKey(key.clone()));
-            }
-            if record.scopes.is_empty() {
-                return Err(FoldError::NotABot(key.clone()));
-            }
-            record.scopes.push((
-                seq,
-                crate::event::BotScope {
-                    can: can.clone(),
-                    expires: *expires,
-                },
-            ));
         }
     }
     Ok(())
@@ -410,16 +384,6 @@ fn check_salt(salt: &str) -> Result<(), FoldError> {
         Ok(())
     } else {
         Err(FormatError::BadSalt(salt.to_string()).into())
-    }
-}
-
-fn check_actions(can: &[String]) -> Result<(), FoldError> {
-    if can.is_empty() {
-        return Err(FoldError::EmptyScope);
-    }
-    match can.iter().find(|a| !BOT_ACTIONS.contains(&a.as_str())) {
-        Some(action) => Err(FormatError::UnknownAction(action.clone()).into()),
-        None => Ok(()),
     }
 }
 
@@ -454,13 +418,6 @@ fn insert_key(
     if replay == Replay::Full && state.encs.contains(&key.enc) {
         return Err(FoldError::DuplicateKey(key.enc.clone()));
     }
-    let scopes = match &key.life {
-        KeyLife::Standing => Vec::new(),
-        KeyLife::Bot(scope) => {
-            check_actions(&scope.can)?;
-            vec![(seq, scope.clone())]
-        }
-    };
     state.encs.insert(key.enc.clone());
     state.keys.insert(
         key.id.clone(),
@@ -472,7 +429,7 @@ fn insert_key(
             revoked: None,
             unlinked: None,
             revoked_since: None,
-            scopes,
+            bot: key.life == KeyLife::Bot,
         },
     );
     Ok(())
@@ -498,7 +455,7 @@ fn revoke_keys(
     Ok(())
 }
 
-/// `add`, `revoke`, `scope`: the current master key signs, and no other key.
+/// `add`, `revoke`: the current master key signs, and no other key.
 fn require_master(state: &KeyState, event: &Event, replay: Replay) -> Result<(), FoldError> {
     let master = state.current_master().ok_or(FoldError::Ended)?;
     check_signers(
