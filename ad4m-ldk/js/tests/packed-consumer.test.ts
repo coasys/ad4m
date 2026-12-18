@@ -24,9 +24,15 @@ console.log(missing.functionName);
 function packedConsumer(source: string): string {
     const dir = mkdtempSync(join(tmpdir(), "ad4m-ldk-consumer-"));
     execFileSync(process.execPath, [TSC, "-p", PKG_DIR], { stdio: "pipe" });
-    execFileSync("npm", ["pack", "--silent", "--pack-destination", dir], { cwd: PKG_DIR, stdio: "pipe" });
+    const packArgs = ["pack", "--pack-destination", dir];
+    if (process.platform === "win32") {
+        // pnpm is a .cmd shim on Windows; Node runs it only through a shell, which does not quote arguments.
+        execFileSync(`pnpm ${packArgs.map((arg) => `"${arg}"`).join(" ")}`, { cwd: PKG_DIR, stdio: "pipe", shell: true });
+    } else {
+        execFileSync("pnpm", packArgs, { cwd: PKG_DIR, stdio: "pipe" });
+    }
     const tarball = readdirSync(dir).find((f) => f.endsWith(".tgz"));
-    assert.ok(tarball, "npm pack wrote no tarball");
+    assert.ok(tarball, "pnpm pack wrote no tarball");
     const installed = join(dir, "node_modules", "@coasys", "ad4m-ldk");
     mkdirSync(installed, { recursive: true });
     execFileSync("tar", ["-xzf", join(dir, tarball), "-C", installed, "--strip-components=1"]);

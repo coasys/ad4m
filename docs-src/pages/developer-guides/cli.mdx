@@ -290,8 +290,9 @@ ad4m expression get-raw <url>
 For development and testing:
 
 ```bash
-# Generate bootstrap seed
-ad4m-executor dev generate-bootstrap <agent-path> <passphrase> <seed-proto>
+# Generate bootstrap seed; "-" reads the passphrase from the first line of stdin,
+# so it stays out of shell history and the process list
+ad4m-executor dev generate-bootstrap <agent-path> - <seed-proto> < passphrase-file
 
 # Test expression language
 ad4m-executor dev publish-and-test-expression-language <language-path> <data>

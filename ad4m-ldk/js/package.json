@@ -1,6 +1,6 @@
 {
   "name": "@coasys/ad4m-ldk",
-  "version": "0.13.1-staging.4",
+  "version": "0.13.1-staging.15",
   "description": "AD4M Language Development Kit (JS) — typed wrappers around the runtime imports and a defineLanguage() helper for authoring flat-export Languages.",
   "type": "module",
   "main": "lib/index.js",
