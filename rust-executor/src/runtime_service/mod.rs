@@ -276,24 +276,7 @@ pub fn public_url(url: &str) -> String {
     }
 }
 
-/// Refuses a service URL that carries credentials (user name, password, query, fragment):
-/// `runtime.info` publishes it to every caller. `name` is the setting, for the message.
-pub fn refuse_credential_url(name: &str, url: &str) -> Result<(), String> {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return Ok(()); // Not ours to judge here; the service that uses it reports a bad URL.
-    };
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(format!(
-            "{name} must not carry credentials: runtime.info publishes it to every caller. \
-             Remove the user name, password, query and fragment from the URL"
-        ));
-    }
-    Ok(())
-}
+pub use crate::config::refuse_credential_url;
 
 /// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
 /// folder that another network's build wrote is such a seed.

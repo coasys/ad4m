@@ -475,7 +475,7 @@ impl Ad4mConfig {
             ("identity.storeUrl", &self.identity_store_url),
         ] {
             if let Some(url) = url {
-                crate::runtime_service::refuse_credential_url(name, url)?;
+                refuse_credential_url(name, url)?;
             }
         }
         Ok(())
@@ -1345,4 +1345,23 @@ mod tests {
         assert!(validate_shared_backend_url("HTTP://LOCALHOST:8787/path", "TEST").is_ok());
         assert!(validate_shared_backend_url("HTTPS://API.COASYS.ORG/path", "TEST").is_ok());
     }
+}
+
+/// Refuses a service URL that carries credentials (user name, password, query, fragment):
+/// `runtime.info` publishes it to every caller. `name` is the setting, for the message.
+pub fn refuse_credential_url(name: &str, url: &str) -> Result<(), String> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(()); // Not ours to judge here; the service that uses it reports a bad URL.
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "{name} must not carry credentials: runtime.info publishes it to every caller. \
+             Remove the user name, password, query and fragment from the URL"
+        ));
+    }
+    Ok(())
 }
