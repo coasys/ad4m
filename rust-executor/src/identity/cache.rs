@@ -539,6 +539,17 @@ pub enum CacheError {
     Storage(String),
 }
 
+impl CacheError {
+    /// `Some((seq, format))` when the store's events name a later format of this identity's log
+    /// ([`FormatError::later_format`]): this build cannot read the log past `seq`.
+    pub fn later_format(&self) -> Option<(u64, String)> {
+        match self {
+            CacheError::Fold(ChainError::Policy(FoldError::Format(f))) => f.later_format(),
+            _ => None,
+        }
+    }
+}
+
 impl From<IdentityError> for CacheError {
     fn from(e: IdentityError) -> Self {
         match e {
@@ -2193,6 +2204,9 @@ pub(crate) mod tests {
         /// How many times a page serves each of its events (1: once), as a store that pads its
         /// answers with copies.
         pub repeat: AtomicUsize,
+        /// A raw event a page ends with when it reaches its seq: one the format-1 reader cannot
+        /// fold (a later format), under the head of the events before it.
+        pub raw_tail: StdMutex<Option<serde_json::Value>>,
     }
 
     impl FakeStore {
@@ -2225,6 +2239,7 @@ pub(crate) mod tests {
                 requests: StdMutex::new(vec![]),
                 page_limit: StdMutex::new(None),
                 repeat: AtomicUsize::new(1),
+                raw_tail: StdMutex::new(None),
             }
         }
 
@@ -2278,7 +2293,7 @@ pub(crate) mod tests {
             }
             let chain = ad4m_identity_core::fold(&events).unwrap();
             let head = chain.head();
-            let page: Vec<serde_json::Value> = events
+            let mut page: Vec<serde_json::Value> = events
                 .iter()
                 .filter(|e| e.seq >= from)
                 .take(self.page_limit.lock().unwrap().unwrap_or(usize::MAX))
@@ -2289,6 +2304,11 @@ pub(crate) mod tests {
                     )
                 })
                 .collect();
+            if let Some(tail) = self.raw_tail.lock().unwrap().clone() {
+                if tail["seq"].as_u64().is_some_and(|s| s >= from) {
+                    page.push(tail);
+                }
+            }
             Some(LogPage {
                 appended_at: vec![0; page.len()],
                 events: page,
@@ -3291,6 +3311,30 @@ pub(crate) mod tests {
             }) | Err(CacheError::Fold(_))
         ));
         assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_later_format_event_appends_nothing_and_names_the_format() {
+        let log = TestLog::new(1);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        // The store now serves event 1 in a format this build does not read.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert_eq!(err.later_format(), Some((1, "coasys/2".to_string())));
+        // The log it holds is unchanged and still readable.
+        assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            0
+        );
+        // A broken event of format 1 is no later format.
+        *store.raw_tail.lock().unwrap() = Some(serde_json::json!({"format": "coasys/1", "seq": 1}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::Fold(_)));
+        assert_eq!(err.later_format(), None);
     }
 
     #[tokio::test]

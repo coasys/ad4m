@@ -7,6 +7,11 @@
 
 use ad4m_identity_client::RpcError;
 
+/// What a screen says for `ClientError::NewerFormat`: the identity's log holds an event this
+/// build cannot read, so nothing was signed after the read that found it.
+pub const NEWER_FORMAT: &str = "This identity uses a newer version of Coasys. Install the latest \
+     Coasys on this device to use it.";
+
 /// The sentence a screen shows for `e`; the raw code and message go to the log.
 pub fn rpc_sentence(e: &RpcError) -> String {
     log::warn!("custody: the identity service answered {e}");

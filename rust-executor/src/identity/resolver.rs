@@ -1093,13 +1093,17 @@ impl Resolver {
             .await
         {
             Ok(_) => {}
-            Err(CacheError::Unavailable(e)) => {
+            Err(CacheError::NotFound) => {}
+            // A refresh that failed says nothing of whether the log lists the key (a later
+            // format, a store behind, a bad event): the link is judged again when it reads.
+            Err(e) => {
                 log::info!("identity: refresh of {} failed ({e})", did_of(&scid));
-                self.index_failed();
+                if matches!(e, CacheError::Unavailable(_)) {
+                    self.index_failed();
+                }
                 map.note_pending(key);
                 return KeyLookup::Unknown;
             }
-            Err(e) => log::info!("identity: refresh of {} failed ({e})", did_of(&scid)),
         }
         if let found @ KeyLookup::Listed { .. } = self.trusted_listing(&scid, key).await {
             return found;
@@ -4437,6 +4441,63 @@ mod link_check_tests {
             check_signed_with(&fresh, resolver.cache.key_map(), Some(false), after),
             valid_for(Some(did_of(&log.scid())))
         );
+    }
+
+    /// The key index lists a signer, but the read of its log fails (a later format, a bad
+    /// event, an outage): no verdict is stored, whether the link is anchored or not. Only an
+    /// outage opens the key-index breaker. Once the log reads, the links are `Valid`.
+    #[tokio::test]
+    async fn a_failed_log_read_leaves_the_signers_links_pending_never_not_listed() {
+        for (tail, outage) in [
+            (
+                Some(serde_json::json!({"format": "coasys/2", "seq": 1})),
+                false,
+            ),
+            (
+                Some(serde_json::json!({"format": "coasys/1", "seq": 1})),
+                false,
+            ),
+            (None, true),
+        ] {
+            let log = TestLog::new(76);
+            let store = Arc::new(FakeStore::new(log.events.clone()));
+            *store.raw_tail.lock().unwrap() = tail;
+            store.store_down.store(outage, Ordering::SeqCst);
+            let resolver = resolver_on(store.clone());
+            let now = super::super::service::now();
+            let links = [
+                signed_with(&log.device, Some(0)),
+                signed_with(&log.device, None),
+            ];
+            let signers: Vec<(String, Option<u64>)> = links
+                .iter()
+                .map(|l| (l.author.clone(), l.proof.anchor))
+                .collect();
+            let _hold = resolver.prepare_at(&signers, now).await;
+            for link in &links {
+                assert_eq!(
+                    check_signed_with(link, resolver.cache.key_map(), None, now).verdict,
+                    LinkVerdict::CantCheck,
+                    "outage: {outage}"
+                );
+            }
+            assert_eq!(
+                resolver.index_down_until.lock().unwrap().is_some(),
+                outage,
+                "only an outage opens the breaker"
+            );
+
+            // The log reads again: both links hold.
+            *store.raw_tail.lock().unwrap() = None;
+            store.store_down.store(false, Ordering::SeqCst);
+            *resolver.index_down_until.lock().unwrap() = None;
+            let _hold = resolver.prepare_at(&signers, now).await;
+            assert_eq!(
+                check_signed_with(&links[0], resolver.cache.key_map(), None, now),
+                valid_for(Some(did_of(&log.scid()))),
+                "outage: {outage}"
+            );
+        }
     }
 
     /// Whoever holds a revoked device key (a thief, say) signs a link today, after the

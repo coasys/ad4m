@@ -128,7 +128,12 @@ pub enum ClientError {
     #[error("vault: {0}")]
     Vault(#[from] VaultError),
     #[error("executor: {0}")]
-    Rpc(#[from] RpcError),
+    Rpc(RpcError),
+    /// The identity's log holds an event of a later format than this build reads (the
+    /// executor's `newer-format:` refusal, or the same core error on the direct store path).
+    /// Nothing was signed after the read that found it; `detail` says which event.
+    #[error("this identity uses a newer version of Coasys; install the latest Coasys on this device ({detail})")]
+    NewerFormat { detail: String },
     #[error("words: {0}")]
     Words(#[from] ad4m_identity_core::words::WordsError),
     #[error("building the event: {0}")]
@@ -172,7 +177,7 @@ pub enum ClientError {
     )]
     RotatedNotRevoked {
         pending: flows::revoke::PendingRevoke,
-        cause: String,
+        cause: Box<ClientError>,
     },
     /// A request asks for a rotation, which needs the 12 words.
     #[error("the request asks for a rotation, which needs the 12 words")]
@@ -271,10 +276,52 @@ pub enum ClientError {
     Protocol(String),
 }
 
+/// Every executor refusal becomes a `ClientError` here: `newer-format:` is one named error, the
+/// rest stay `Rpc`.
+impl From<RpcError> for ClientError {
+    fn from(e: RpcError) -> Self {
+        match e.message.strip_prefix("newer-format:") {
+            Some(detail) if e.code == 409 => ClientError::NewerFormat {
+                detail: detail.trim().to_string(),
+            },
+            _ => ClientError::Rpc(e),
+        }
+    }
+}
+
 /// `fold` of `events`, as the client checks every log it reads.
 pub(crate) fn fold(
     events: &[ad4m_identity_core::Event],
 ) -> Result<ad4m_identity_core::KelChain, ClientError> {
     ad4m_identity_core::fold(events)
         .map_err(|e| ClientError::Fold(ad4m_identity_core::error_code(&e).to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(code: u16, message: &str) -> RpcError {
+        RpcError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn only_a_409_newer_format_is_the_named_error() {
+        assert!(matches!(
+            ClientError::from(rpc(409, "newer-format: event 1 uses coasys/2")),
+            ClientError::NewerFormat { detail } if detail == "event 1 uses coasys/2"
+        ));
+        // Another 409, and the text under another code, stay what the executor said.
+        assert!(matches!(
+            ClientError::from(rpc(409, "stale: another device changed it")),
+            ClientError::Rpc(e) if e.code == 409
+        ));
+        assert!(matches!(
+            ClientError::from(rpc(503, "newer-format: x")),
+            ClientError::Rpc(_)
+        ));
+    }
 }

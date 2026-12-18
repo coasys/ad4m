@@ -87,6 +87,9 @@ pub struct IdentityStatus {
     /// Set while the executor's configured store answers the log behind its cache.
     #[serde(default)]
     pub store_behind: Option<StoreBehind>,
+    /// Set while the store's log holds an event of a later format than this build reads.
+    #[serde(default)]
+    pub newer_format: Option<NewerFormat>,
     /// The identity store the executor uses (its config's, else its network seed's) and whether
     /// it trusts a key for it; `None` without a store.
     pub store: Option<StoreInfo>,
@@ -116,6 +119,13 @@ pub struct StoreInfo {
 pub struct StoreBehind {
     pub since: u64,
     pub seq: Option<u64>,
+}
+
+/// The first event of a format this build cannot read (`identity.status.newerFormat`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewerFormat {
+    pub seq: u64,
+    pub format: String,
 }
 
 /// A fork the executor's cache recorded.
@@ -565,6 +575,20 @@ mod ws {
             let e = rpc_error("RPC error 403: first-link: no".into());
             assert_eq!((e.code, e.message.as_str()), (403, "first-link: no"));
             assert_eq!(rpc_error("closed".into()).code, 503);
+        }
+
+        #[test]
+        fn the_ws_clients_newer_format_refusal_is_the_one_named_client_error() {
+            let e = rpc_error(
+                "RPC error 409: newer-format: event 3 of this identity uses coasys/2; install the latest Coasys on this device"
+                    .into(),
+            );
+            match crate::ClientError::from(e) {
+                crate::ClientError::NewerFormat { detail } => {
+                    assert!(detail.starts_with("event 3 of this identity uses coasys/2"));
+                }
+                other => panic!("expected NewerFormat, got {other:?}"),
+            }
         }
     }
 }

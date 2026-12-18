@@ -14,8 +14,8 @@ use crate::{commitment, derive_scid, KeyId, DID_PREFIX, FORMAT, KEL_DOMAIN, PROO
 /// Why an event does not have the format-1 shape. Reaches callers as `FoldError::Format`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
-    #[error("format {0:?}, expected \"coasys/1\"")]
-    Version(String),
+    #[error("format {format:?}, expected \"coasys/1\"")]
+    Version { format: String, seq: Option<u64> },
     #[error("unknown op {0:?}")]
     UnknownOp(String),
     #[error("unknown field {0:?}")]
@@ -59,6 +59,15 @@ pub enum FormatError {
     TooLarge(usize),
 }
 
+/// The refusal's text for a log with a later-format event at `seq` ([`FormatError::later_format`]):
+/// the executor answers it as `409`, the direct store path as the same error. Starts with the
+/// code `newer-format:`, which a client reads back as one named error.
+pub fn newer_format_message(seq: u64, format: &str) -> String {
+    format!(
+        "newer-format: event {seq} of this identity uses {format}; install the latest Coasys on this device"
+    )
+}
+
 /// The KEL's own refusals. They reach callers as `ChainError::Policy(FoldError)`.
 /// Wrong seq, wrong prev and a different scid are `ChainError::Seq`, `Prev` and `WrongChain`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -92,10 +101,27 @@ pub enum FoldError {
 }
 
 impl FormatError {
+    /// `Some((seq, format))` when this is a later format of this identity: `coasys/<n>` with
+    /// n > 1 at seq > 0. A different format at seq 0, or a malformed format string, is a
+    /// plain invalid event.
+    pub fn later_format(&self) -> Option<(u64, String)> {
+        let FormatError::Version {
+            format,
+            seq: Some(seq),
+        } = self
+        else {
+            return None;
+        };
+        let n = format.strip_prefix("coasys/")?;
+        let canonical =
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0');
+        (canonical && n != "1" && *seq > 0).then(|| (*seq, format.clone()))
+    }
+
     /// The variant name (`"UnknownField"`, …).
     pub fn name(&self) -> &'static str {
         match self {
-            FormatError::Version(_) => "Version",
+            FormatError::Version { .. } => "Version",
             FormatError::UnknownOp(_) => "UnknownOp",
             FormatError::UnknownField(_) => "UnknownField",
             FormatError::Missing(_) => "Missing",
@@ -362,7 +388,11 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
 
 fn check_format(event: &Event) -> Result<(), FoldError> {
     if event.format != FORMAT {
-        return Err(FormatError::Version(event.format.clone()).into());
+        return Err(FormatError::Version {
+            format: event.format.clone(),
+            seq: Some(event.seq),
+        }
+        .into());
     }
     Ok(())
 }

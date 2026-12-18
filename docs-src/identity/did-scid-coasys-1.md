@@ -38,7 +38,9 @@ KERI's rules in did:webvh's encoding, with no witnesses, no consensus and no ser
 
 A DID names no host, and a log is valid wherever it is read. So a host can move, change its
 storage or change its policy, and every identity stays the same. A change to any of these
-needs a new format version, which gives every person a new DID:
+needs a new format version. A later format continues the same log, so a person keeps the same
+DID: the `1` in `did:scid:coasys:1:<scid>` is the format of event #0, not of the whole log
+(section 5, "Later formats"):
 
 - the events, the hashes, the SCID, the proofs, the replay rules and the key encodings
   (sections 2–7);
@@ -135,7 +137,9 @@ rule. Each rule names the error that the reference implementation returns
 
 - **P1** No floating-point number (`Format(Float)`) and no integer at or above 2^53
   (`Format(BigInteger)`) anywhere in the event.
-- **P2** `format` is `"coasys/1"` (`Format(Version)`).
+- **P2** `format` is `"coasys/1"` (`Format(Version)`). A format-1 verifier reads `format`
+  first, before the other rules, so a later format is named with its `seq` whatever else the
+  event holds (later formats, below).
 - **P3** `op` is one of the five (`Format(UnknownOp)`); the event holds only the members of section 3
   for its op (`Format(UnknownField)`); each member has its type (`Format(Missing)`,
   `Format(Type)`).
@@ -173,7 +177,7 @@ rule. Each rule names the error that the reference implementation returns
 
 - **K5** Nothing follows a `rotate` with `next: null` (`Ended`).
 - **K6** `format` is `coasys/1` (`Format(Version)`); an `incept` appears only at #0
-  (`Format(InceptAfterGenesis)`).
+  (`Format(InceptAfterGenesis)`). Event #0 is always `coasys/1`.
 - **K7** Key ids: device keys take `d1`, `d2`, … in order of addition across the whole log
   (`KeyIdOrder`); masters take `m0`, `m1`, … in order of rotation. No id returns.
 - **K8** One key, one place: a signing multikey appears at most once in a log, as a master or a
@@ -224,6 +228,15 @@ rule. Each rule names the error that the reference implementation returns
 - `rotate`: master *n* stops and master *n*+1 starts at its seq; the keys it unlinks stop as for
   an `unlink` (never revoked: links anchored before it stay valid); `next` is
   replaced. With `next: null` the log ends: every key stops at that seq.
+
+### Later formats
+
+Each event names its own format, `"format": "coasys/<n>"`. A later format `coasys/<n>` (n > 1) may
+follow `coasys/1` events in the same log and never precedes one; along a log the number never
+goes down. One hash chain, one seq space, one DID. Each event's hash is defined by its own
+format, and the next event's `prev` is the hash of the event before it under that definition.
+Nothing else is frozen across formats. The rules of format 1 (P1–P7, K1–K15) apply to the
+events of format 1; a later format defines its own for its events.
 
 ## 6. Key validity
 
@@ -458,6 +471,13 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
 - Forks (two valid events at one seq) are detected, never resolved, by the hash-chain module;
   a shorter peer log never truncates a held one, and is no fork unless it holds a valid
   different event at a seq both hold.
+- A format-1 verifier that meets the first later-format event of a log refuses it (a
+  `Format(Version)` that names the event's `seq`, as `later_format` does for `coasys/<n>`, n > 1,
+  at a seq above 0) and keeps the log before it. It signs no key-log event on that identity:
+  an event signed against the earlier prefix would rival the later-format event at the same
+  seq. A signature by a key that only the later events list is "can't check" (the key is not
+  found), never "not listed", and is judged again once the log reads. Another format at seq 0, or a
+  `format` that is not `coasys/<n>`, is a plain invalid event.
 - Only the words make master *n*+1, so whoever holds master *n* cannot rotate alone.
 - `fold` refuses unknown fields so that no personal data enters a log by accident. `offer` and
   `coSig` are opaque to `fold`.
