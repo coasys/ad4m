@@ -235,6 +235,17 @@ Each event names its own format, `"format": "coasys/<n>"`. A later format `coasy
 follow `coasys/1` events in the same log and never precedes one; along a log the number never
 goes down. One hash chain, one seq space, one DID. Each event's hash is defined by its own
 format, and the next event's `prev` is the hash of the event before it under that definition.
+Frozen for every later format, because a format-1 build reads only these members to name it
+(and otherwise sees a broken log and gives final verdicts):
+
+- each event is a JSON object, one per entry of the store's page;
+- it has a top-level string member `format` with the value `coasys/<n>`, n from 2 to 9999 in
+  decimal without a leading zero;
+- it has a top-level integer member `seq`, above 0.
+
+Example: `{"format":"coasys/2","seq":5,...}` names format 2 at seq 5; `{"format":"coasys/2","seq":"5"}`,
+`{"format":"coasys/02","seq":5}` and `{"format":"coasys/2","body":{"seq":5}}` do not.
+
 Nothing else is frozen across formats. The rules of format 1 (P1–P7, K1–K15) apply to the
 events of format 1; a later format defines its own for its events.
 
@@ -476,7 +487,14 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   at a seq above 0) and keeps the log before it. It signs no key-log event on that identity:
   an event signed against the earlier prefix would rival the later-format event at the same
   seq. A signature by a key that only the later events list is "can't check" (the key is not
-  found), never "not listed", and is judged again once the log reads. Another format at seq 0, or a
+  found), never "not listed", and is judged again once the log reads. The effect is wider than
+  those keys: no refresh of that log succeeds on a format-1 build, so the store never confirms
+  the head again, and every new link of every key of that identity (also keys the format-1
+  events list) is "can't check" on that build; links it counted before stay valid. Format-1
+  events on the same page as the first later-format event are not appended (a page is read as a
+  whole), so a format-1 `revoke` on that page does not reach the old build; its links are "can't
+  check" anyway. Rollout rule: a person's log gets a later-format event only once the builds in
+  the network read that format. Another format at seq 0, or a
   `format` that is not `coasys/<n>`, is a plain invalid event.
 - That refusal trusts bytes a format-1 verifier cannot check: it cannot verify a later-format
   event, so it reads the `format` and `seq` before any signature. So whoever serves the log
