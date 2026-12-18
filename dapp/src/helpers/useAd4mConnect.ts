@@ -7,7 +7,11 @@ import { useState } from "react";
 // reloading the page asks the person to approve again.
 function executorUrl(): string {
   const port = new URLSearchParams(window.location.search).get("port");
-  const valid = port !== null && /^\d{1,5}$/.test(port) && Number(port) > 0 && Number(port) < 65536;
+  const valid =
+    port !== null &&
+    /^\d{1,5}$/.test(port) &&
+    Number(port) > 0 &&
+    Number(port) < 65536;
   return `http://${window.location.hostname}:${valid ? port : "12000"}`;
 }
 const EXECUTOR_URL = executorUrl();

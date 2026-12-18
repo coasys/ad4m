@@ -126,11 +126,14 @@ async fn create_user(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     // A new person on a host comes in by the host's sign-up setting; the operator adds
     // accounts as before.
     if !ctx.is_operator() {
-        crate::hosting::policy::email_signup()?;
+        crate::hosting::tenants::admit_email_signup()?;
     }
 
     let did =
         um::create_user(&email, &body.password).map_err(|e| WsRpcError::internal(e.to_string()))?;
+    // A tenant record as `host.join` makes one: it counts against the cap, and `admit_call`
+    // and the leave paths see the person as every other tenant.
+    crate::hosting::tenants::record_email_tenant(&crate::hosting::live::LiveEnv, &did)?;
 
     // Detached: the reply does not wait for the agent-language publish (see
     // `init_user_profile`).

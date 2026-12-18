@@ -79,7 +79,9 @@ pub struct LocalListing {
     pub listing_id: String,
     pub draft: ListingText,
     /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
-    /// `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
+    /// `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed); or
+    /// `publishing`: a first publish or a relist was sent and the index has not answered (never
+    /// renewed; the next renewal tick reads the index and adopts or drops it).
     pub state: String,
     pub reason: Option<String>,
     /// Unix seconds of the last publish.
@@ -186,8 +188,12 @@ pub struct IndexInfo {
     pub closed_beta_free: bool,
 }
 
-/// An open index session. In memory only: a restart signs in again.
-#[derive(Clone, Debug)]
+/// The largest index answer read (1 MiB).
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// An open index session. In memory only: a restart signs in again. Its `Debug` leaves the
+/// bearer token out.
+#[derive(Clone)]
 pub struct IndexSession {
     token: String,
     /// Unix seconds, by the index's clock.
@@ -197,6 +203,18 @@ pub struct IndexSession {
     pub run_by_coasys: bool,
     /// The index that opened it: its token is sent to that index only.
     index_url: String,
+}
+
+impl std::fmt::Debug for IndexSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexSession")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("scid", &self.scid)
+            .field("run_by_coasys", &self.run_by_coasys)
+            .field("index_url", &self.index_url)
+            .finish()
+    }
 }
 
 impl IndexSession {
@@ -340,10 +358,21 @@ impl IndexClient {
             .await
             .map_err(|e| IndexError::Transport(e.to_string()))?;
         let status = response.status();
-        let body = response
-            .bytes()
+        // A listing answer is a few KiB: a broken or hostile index does not fill memory.
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| IndexError::Transport(e.to_string()))?;
+            .map_err(|e| IndexError::Transport(e.to_string()))?
+        {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(IndexError::Transport(format!(
+                    "the index answered more than {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             return Err(IndexError::Refused {

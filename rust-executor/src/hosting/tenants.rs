@@ -100,6 +100,9 @@ pub enum JoinRoute {
     Rejoin { previous_device_did: String },
     /// A guest's "Keep this" on this host.
     GuestClaim,
+    /// An email and password sign-up (`user.create`): an agent of this host with no key log,
+    /// so the sweep never asks the store about it.
+    Email,
 }
 
 impl JoinRoute {
@@ -119,6 +122,7 @@ impl JoinRoute {
             JoinRoute::Invite { .. } => "invite",
             JoinRoute::Rejoin { .. } => "rejoin",
             JoinRoute::GuestClaim => "guest-claim",
+            JoinRoute::Email => "email",
         }
     }
 }
@@ -133,6 +137,12 @@ pub struct JoinRequest {
     pub offer: String,
     /// Base64url, from the invite link's fragment.
     pub invite_secret: Option<String>,
+    /// The handle of this person's own pending join, when this request retries it. Only the
+    /// attempt that got the handle may replace a pending record before it expires, so an
+    /// offer replayed by someone else cannot cancel a join in progress.
+    #[serde(default)]
+    #[ts(optional)]
+    pub join_handle: Option<String>,
 }
 
 /// `host.join`'s answer.
@@ -561,6 +571,7 @@ pub async fn join(
     limiter: &RateLimiter,
     peer: &str,
     request: JoinRequest,
+    caller_device: Option<&str>,
 ) -> Result<JoinResult, HostRefusal> {
     // 1 multi-user mode, 2 rate limit, 3 a key log at the store.
     if !env.multi_user() {
@@ -574,6 +585,16 @@ pub async fn join(
     let existing = live_tenant_of(&request.did_scid)?;
     if let Some(t) = &existing {
         if t.state == TenantState::Active {
+            return Err(HostRefusal::AlreadyATenant);
+        }
+        // `host.join` is open and the DID is public: a held record changes only on a call
+        // of its own device, which is a session of this host already.
+        if t.state == TenantState::Held && !caller_is_device(caller_device, &t.row) {
+            return Err(HostRefusal::AlreadyATenant);
+        }
+        // A pending record is replaced only by the attempt that holds its handle, or once it
+        // expired: an offer is no proof (it can be replayed), the handle is.
+        if t.state == TenantState::Pending && !may_replace_pending(&t.row, &request, now) {
             return Err(HostRefusal::AlreadyATenant);
         }
     }
@@ -593,6 +614,12 @@ pub async fn join(
     )?;
     let freed = u32::from(state == Some(TenantState::Pending));
     capacity_gate(policy.max_tenants, freed)?;
+
+    // 8 the offer link, and that it names this identity: checked before any record changes,
+    // the held branch's included.
+    let offer = crate::identity::service::parse_offer(&request.offer)
+        .map_err(|_| HostRefusal::OfferInvalid)?;
+    check_offer_names(&offer, &request.did_scid)?;
 
     let route = match &invite {
         Some(invite) => JoinRoute::Invite {
@@ -639,11 +666,6 @@ pub async fn join(
             }
         }
     }
-
-    // 8 the offer link.
-    let offer = crate::identity::service::parse_offer(&request.offer)
-        .map_err(|_| HostRefusal::OfferInvalid)?;
-    check_offer_names(&offer, &request.did_scid)?;
 
     // A pending record is replaced: its key, person and invite go first.
     if let Some(pending) = existing
@@ -752,6 +774,27 @@ pub async fn join(
     })
 }
 
+/// Whether the caller's session is the device of the held record `row`.
+fn caller_is_device(caller_device: Option<&str>, row: &TenantRow) -> bool {
+    matches!((caller_device, row.device_did.as_deref()), (Some(c), Some(d)) if c == d)
+}
+
+/// Whether `request` may replace the pending record `row`: it carries the record's join
+/// handle, or the record is past its time.
+fn may_replace_pending(row: &TenantRow, request: &JoinRequest, now: u64) -> bool {
+    if row.pending_expires_at.is_some_and(|at| at <= now) {
+        return true;
+    }
+    let Some(handle) = request.join_handle.as_deref() else {
+        return false;
+    };
+    handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(handle)
+        .is_some_and(|id| id == &row.id)
+}
+
 fn check_offer_names(offer: &OfferString, did_scid: &str) -> Result<(), HostRefusal> {
     if did_of(&offer.scid) == did_scid {
         Ok(())
@@ -822,7 +865,9 @@ async fn sweep_row(
                 report.expired.push(t.row.id.clone());
             }
         }
-        TenantState::Active | TenantState::Held if check_active => {
+        TenantState::Active | TenantState::Held
+            if check_active && JoinRoute::of(&t.row)? != JoinRoute::Email =>
+        {
             if let Some(device) = t.row.device_did.clone() {
                 if env.key_standing(&t.row.did_scid, &device).await == KeyStanding::Gone {
                     detach(env, &t.row, "revoked").await?;
@@ -1021,6 +1066,43 @@ pub async fn remove_tenant(env: &dyn HostEnv, tenant_id: &str) -> Result<bool, H
 /// `Anyone` admits: a claim carries no invite) and 7. Called by the guest claim inside the
 /// executor, not an RPC method. The record keeps the guest's `users` account and wallet key;
 /// the guest's DID is its id.
+/// The admission of a person who signs up by email and password (`user.create`): the
+/// setting and the cap `host.join` checks, so both entrances admit the same people. An
+/// executor whose operator chose no policy is no host yet and keeps its sign-up open, as
+/// multi-user mode always had it.
+pub fn admit_email_signup() -> Result<(), HostRefusal> {
+    let Some(policy) = policy::chosen()? else {
+        return Ok(());
+    };
+    if policy.signup != SignupPolicy::Anyone {
+        // A sign-up carries no invite.
+        return Err(HostRefusal::SignupsClosed);
+    }
+    capacity_gate(policy.max_tenants, 0)
+}
+
+/// The `Active` record of the email sign-up `agent_did`, so it counts against the cap and
+/// `admit_call` sees it as every other tenant. Its identity is the agent's own DID.
+pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<(), HostRefusal> {
+    let now = env.now();
+    let row = TenantRow {
+        id: format!("t-{}", uuid::Uuid::new_v4()),
+        did_scid: agent_did.to_string(),
+        device_key_name: None,
+        device_did: Some(agent_did.to_string()),
+        state: TenantState::Active.as_str().into(),
+        joined_via: JoinRoute::Email.json(),
+        created_at: now,
+        activated_at: Some(now),
+        detached_at: None,
+        pending_expires_at: None,
+    };
+    match db_backend().insert_tenant(&row).map_err(db_err)? {
+        TenantInsert::LiveExists => Err(HostRefusal::AlreadyATenant),
+        _ => Ok(()),
+    }
+}
+
 pub async fn admit_claimed_guest(
     env: &dyn HostEnv,
     guest_did: &str,
