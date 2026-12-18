@@ -2331,7 +2331,7 @@ mod token_expiry_tests {
 
 #[cfg(test)]
 mod event_spec_tests {
-    use super::event_specs;
+    use super::{event_specs, BootProgressEvent};
     use crate::events::{Audience, Event, Topic};
     use crate::types::*;
     use std::collections::BTreeSet;
@@ -2360,6 +2360,19 @@ mod event_spec_tests {
     #[test]
     fn unscoped_payloads_name_no_perspective() {
         let payloads = [
+            (
+                Topic::BootProgress,
+                serde_json::to_value(BootProgressEvent {
+                    phase: "languages".into(),
+                    language: Some("Qm".into()),
+                    status: Some("installing".into()),
+                    index: Some(1),
+                    total: Some(2),
+                    pending: Some(vec!["Qm".into()]),
+                    error: None,
+                    detail: None,
+                }),
+            ),
             (
                 Topic::AiSessionChanged,
                 serde_json::to_value(crate::ai_sessions::types::AiSessionChanged {

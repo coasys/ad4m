@@ -13,6 +13,7 @@
 //! client reaches only its own executor and is always served there.
 
 pub mod cascade;
+mod config_policy;
 pub mod config_store;
 pub mod gossip;
 pub mod hosts;

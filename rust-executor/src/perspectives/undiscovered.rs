@@ -1,4 +1,4 @@
-//! Signers a re-check could not discover yet (#2133, Lal round 3).
+//! Signers a re-check could not discover yet.
 //!
 //! A re-check judges a page of up to `RECHECK_BATCH` links, but the resolver asks the key
 //! index about at most [`crate::identity::resolver::DISCOVERY_PER_BATCH`] unknown signers per
@@ -10,7 +10,9 @@
 //! The re-check records each such signer here; every `cantCheck` tick takes up to
 //! [`TAKE_PER_TICK`] signers that are due and re-checks their links, which asks the index
 //! about them again. A signer still not discovered goes back with a longer wait
-//! ([`backoff`]). A definitive answer (listed, or no log) is not "undiscovered" and never
+//! ([`backoff`]). So does every selected signer a tick did not settle or defer (its scan
+//! failed, or found only links it cannot judge): a batch that keeps failing goes to the back
+//! and does not hold later signers out. A definitive answer (listed, or no log) is not "undiscovered" and never
 //! enters the set.
 //!
 //! The set lives in memory and is bounded ([`BOUND`]). It is durable in the sense that
@@ -105,6 +107,34 @@ impl Undiscovered {
         self.due_at(Instant::now())
     }
 
+    /// Each of `signers` still in the set, with its attempts so far: what
+    /// [`Self::reschedule_untouched`] compares against after a tick.
+    pub(crate) fn attempts_of(&self, signers: &[String]) -> Vec<(String, u32)> {
+        signers
+            .iter()
+            .filter_map(|s| self.signers.get(s).map(|e| (s.clone(), e.attempts)))
+            .collect()
+    }
+
+    /// Defers (one more attempt, the usual backoff) each signer of `before` that is still in
+    /// the set with the attempts it had then: the tick neither settled nor deferred it. A
+    /// signer the tick settled is gone and stays gone; one it deferred is not deferred twice.
+    pub(crate) fn reschedule_untouched_at(&mut self, before: &[(String, u32)], now: Instant) {
+        for (signer, attempts) in before {
+            if self
+                .signers
+                .get(signer)
+                .is_some_and(|e| e.attempts == *attempts)
+            {
+                self.defer_at(signer, now);
+            }
+        }
+    }
+
+    pub(crate) fn reschedule_untouched(&mut self, before: &[(String, u32)]) {
+        self.reschedule_untouched_at(before, Instant::now());
+    }
+
     /// Whether a signer did not fit since the last call (and clears the mark).
     pub(crate) fn take_overflow(&mut self) -> bool {
         std::mem::take(&mut self.overflowed)
@@ -155,5 +185,40 @@ mod tests {
         }
         assert!(set.take_overflow());
         assert!(!set.take_overflow());
+    }
+
+    /// Turns red on: a tick leaving its untouched signers at their old deadlines, deferring a
+    /// deferred signer twice, or putting back one it settled.
+    #[test]
+    fn an_untouched_signer_goes_to_the_back_and_a_settled_one_stays_gone() {
+        let start = Instant::now();
+        let mut set = Undiscovered::default();
+        for s in ["did:key:za", "did:key:zb", "did:key:zc"] {
+            set.defer_at(s, start);
+        }
+        let later = start + Duration::from_secs(1);
+        set.defer_at("did:key:zlater", later);
+        let before = set.attempts_of(&[
+            "did:key:za".into(),
+            "did:key:zb".into(),
+            "did:key:zc".into(),
+        ]);
+        set.settle("did:key:za");
+        set.defer_at("did:key:zb", later);
+        let tick = start + Duration::from_secs(2);
+        set.reschedule_untouched_at(&before, tick);
+        assert_eq!(set.len(), 3, "a settled signer came back");
+        assert_eq!(
+            set.attempts_of(&["did:key:zb".into()]),
+            vec![("did:key:zb".to_string(), 2)]
+        );
+        assert_eq!(
+            set.attempts_of(&["did:key:zc".into()]),
+            vec![("did:key:zc".to_string(), 2)]
+        );
+        assert_eq!(
+            set.due_at(tick),
+            vec!["did:key:zb", "did:key:zlater", "did:key:zc"]
+        );
     }
 }

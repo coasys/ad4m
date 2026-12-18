@@ -222,7 +222,7 @@ export class AiSection extends LitElement {
       (e) => e.baseUrl.replace(/\/+$/, "") === normalized && e.kind === kind,
     );
     if (existing) {
-      if (apiKey && !existing.hasApiKey) {
+      if (apiKey) {
         return await this.client!.ai.updateEndpoint(existing.id, {
           name: existing.name,
           kind: existing.kind,
@@ -264,6 +264,14 @@ export class AiSection extends LitElement {
         });
     if (!this._defaults.has(modelType)) {
       await this.client!.ai.setDefaultModel(modelType, id);
+      // Remember it: the next model of this type in the same operation must not replace it.
+      this._defaults.set(modelType, {
+        id,
+        name: remoteModel,
+        modelType,
+        endpointId: endpoint.id,
+        remoteModel,
+      } as AIModel);
     }
     return !duplicate;
   }
@@ -283,10 +291,13 @@ export class AiSection extends LitElement {
       });
       let added = 0;
       for (const model of discovered) {
-        const modelType = model.capabilities
-          .map((capability) => MODEL_TYPE[capability])
-          .find(Boolean);
-        if (modelType && (await this._registerModel(endpoint, modelType, model.id))) added++;
+        // Every type the model supports (chat and embeddings for one Ollama model).
+        const types = new Set(
+          model.capabilities.map((capability) => MODEL_TYPE[capability]).filter(Boolean),
+        );
+        for (const modelType of types) {
+          if (await this._registerModel(endpoint, modelType, model.id)) added++;
+        }
       }
       this._notice = added
         ? `Registered ${added} model(s) from ${endpoint.baseUrl}.`
@@ -311,7 +322,7 @@ export class AiSection extends LitElement {
         form.apiKey || undefined,
       );
       await this._registerModel(endpoint, modelType, form.model);
-      this._notice = `${form.model} is the ${modelType === "LLM" ? "LLM" : "transcription"} model now.`;
+      this._notice = `Registered ${form.model} as a ${modelType === "LLM" ? "LLM" : "transcription"} model.`;
       await this._load();
     } catch (error) {
       this._error = errorText(error);

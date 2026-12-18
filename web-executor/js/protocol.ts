@@ -32,9 +32,8 @@
  * 'synced' when it lands.
  *
  * `index`/`total` carry a step's count ("n of m"): a language's place in the seed's
- * plan, the perspective's place in the boot's (`status` unset), and, while one
- * perspective's links restore, the rows written (`status` 'restoring') and the proofs
- * the rebuild verified (`status` 'verifying'). `pending` lists the addresses still
+ * plan, the perspective's place in the boot's (`status` unset). Nothing counts rows or
+ * proofs inside one perspective's restore; its split is the `detail` line. `pending` lists the addresses still
  * installing; `error` carries a failed step's reason; `detail` a free-form line the
  * worker logs (`[ad4m boot] …`) — the split a restore measured. The same payload is the
  * `boot-progress` RPC event (core's generated `BootProgressEvent`).
@@ -51,7 +50,7 @@ export interface BootProgress {
     | `perspective ${string}`
     | `sync ${string}`
   language?: string
-  status?: 'installing' | 'loaded' | 'failed' | 'restoring' | 'verifying' | 'synced'
+  status?: 'installing' | 'loaded' | 'failed' | 'synced'
   index?: number
   total?: number
   pending?: string[]

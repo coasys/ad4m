@@ -302,7 +302,7 @@ pub(super) fn ollama_root(base_url: &Url) -> String {
 /// Which models are pulled — `GET {base}/api/tags` — and what each does, from
 /// `POST /api/show`. No auth: Ollama runs without credentials.
 pub struct OllamaDiscover {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
     timeout: std::time::Duration,
     root: String,
@@ -311,9 +311,7 @@ pub struct OllamaDiscover {
 impl OllamaDiscover {
     pub fn new(base_url: Url, timeout: Duration) -> Self {
         Self {
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: super::http::credentialed_client(timeout),
             timeout,
             root: ollama_root(&base_url),
         }
@@ -323,13 +321,15 @@ impl OllamaDiscover {
     /// describe gets the guess from its name.
     async fn describe(&self, name: String) -> DiscoveredModel {
         let url = format!("{}/api/show", self.root);
-        let request = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "model": name }));
-        let show = super::http::fetch_json(request, &url, "", self.timeout)
-            .await
-            .ok();
+        let show = match super::http::usable(&self.http) {
+            Ok(http) => {
+                let request = http.post(&url).json(&serde_json::json!({ "model": name }));
+                super::http::fetch_json(request, &url, "", self.timeout)
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
         let mut capabilities: Vec<AiCapability> = show
             .as_ref()
             .and_then(|show| show.get("capabilities")?.as_array().cloned())
@@ -366,7 +366,13 @@ impl OllamaDiscover {
 impl Discover for OllamaDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let url = format!("{}/api/tags", self.root);
-        let json = super::http::fetch_json(self.http.get(&url), &url, "", self.timeout).await?;
+        let json = super::http::fetch_json(
+            super::http::usable(&self.http)?.get(&url),
+            &url,
+            "",
+            self.timeout,
+        )
+        .await?;
         // A 200 without the list is no listing: the endpoint would count as reachable.
         if !json.get("models").is_some_and(|models| models.is_array()) {
             return Err(anyhow!("{url} answered without a model list"));
@@ -489,21 +495,37 @@ pub async fn pull_model(
 
 /// Delete `model` from the Ollama at `base_url` (`DELETE /api/delete`).
 pub async fn delete_model(base_url: &Url, model: &str) -> Result<()> {
+    delete_model_within(base_url, model, Duration::from_secs(30)).await
+}
+
+/// [`delete_model`] with an explicit `deadline`. One deadline covers the send and the
+/// error-body read: on wasm, fetch resolves the send at the headers, so a server that
+/// answers an error status and stalls its body would otherwise hold the read for ever.
+pub async fn delete_model_within(base_url: &Url, model: &str, deadline: Duration) -> Result<()> {
     let url = format!("{}/api/delete", ollama_root(base_url));
-    let request = super::http::credentialed_http(Duration::from_secs(30))
-        .build()
-        .expect("the HTTP client builds")
+    let request = super::http::usable(&super::http::credentialed_client(deadline))?
         .delete(&url)
         .json(&serde_json::json!({ "model": model }));
-    let response = super::http::send_within(request, &url, "", Duration::from_secs(30))
-        .await
-        .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(super::http::UpstreamStatus::read(response, &url, "")
+    let attempt = async {
+        let response = super::http::send_within(request, &url, "", deadline)
             .await
-            .into());
+            .map_err(|e| anyhow!("Could not reach {url}: {e}"))?;
+        if !response.status().is_success() {
+            return Err(super::http::UpstreamStatus::read(response, &url, "")
+                .await
+                .into());
+        }
+        Ok(())
+    };
+    match crate::rt::time::timeout(deadline, attempt).await {
+        Ok(answer) => answer,
+        Err(_) => Err(super::http::UpstreamUnreachable {
+            url: url.clone(),
+            timed_out: true,
+            detail: format!("no complete answer in {deadline:?}"),
+        }
+        .into()),
     }
-    Ok(())
 }
 
 /// Extract model names from Ollama's `/api/tags` response.

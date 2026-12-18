@@ -428,34 +428,51 @@ describe("mesh path", () => {
                 .mockRejectedValueOnce(new Error("has no link language installed"))
                 .mockResolvedValue(true)
             const ownOnlineStatus = jest.fn().mockResolvedValue({ data: { links: [] } })
+            // The poll reads the roster right after the retry's announce returns, so a
+            // roster read made after `release()` proves the held continuation has finished.
+            let released = false
+            let signalAfterRelease: () => void = () => {}
+            const afterRelease = new Promise<void>((resolve) => { signalAfterRelease = resolve })
+            const release = () => { released = true }
+            const onlineAgents = jest.fn().mockImplementation(async () => {
+                if (released) signalAfterRelease()
+                return []
+            })
             const session = createSession(baseConfig({
                 topology: "mesh",
                 channel: fakeChannel(),
                 setOnlineStatus,
                 ownOnlineStatus,
-                onlineAgents: jest.fn().mockResolvedValue([]),
+                onlineAgents,
                 roomId: "retry-room",
                 agentDid: "did:me",
             }))
-            return { session, setOnlineStatus, ownOnlineStatus }
+            return { session, setOnlineStatus, ownOnlineStatus, afterRelease, release }
         }
 
         it("never announces after leave when the retry's read was pending", async () => {
             const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
-            const { session, setOnlineStatus, ownOnlineStatus } = retrySession()
+            const { session, setOnlineStatus, ownOnlineStatus, afterRelease, release } = retrySession()
             let finishRead: (v: unknown) => void = () => {}
+            let readHeld: () => void = () => {}
+            const readEntered = new Promise<void>((resolve) => { readHeld = resolve })
             // join's announce read, then the poll retry's read is held open.
             ownOnlineStatus
                 .mockResolvedValueOnce({ data: { links: [] } })
-                .mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve }))
+                .mockImplementationOnce(() => new Promise((resolve) => {
+                    finishRead = resolve
+                    readHeld()
+                }))
             await session.join(fakeMediaStream())
-            await new Promise((r) => setTimeout(r, 0))
+            await readEntered
             expect(setOnlineStatus).toHaveBeenCalledTimes(1)
 
             const left = session.leave()
+            release()
             finishRead({ data: { links: [] } })
             await left
-            await new Promise((r) => setTimeout(r, 20))
+            // The held announce has returned once the poll goes on to read the roster.
+            await afterRelease
 
             // Only the failed join announce: no announce (and nothing to withdraw) after leave.
             expect(setOnlineStatus).toHaveBeenCalledTimes(1)
@@ -465,13 +482,18 @@ describe("mesh path", () => {
 
         it("closes the mesh before a stalled retry read resolves, and never writes after", async () => {
             const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
-            const { session, setOnlineStatus, ownOnlineStatus } = retrySession()
+            const { session, setOnlineStatus, ownOnlineStatus, afterRelease, release } = retrySession()
             let finishRead: (v: unknown) => void = () => {}
+            let readHeld: () => void = () => {}
+            const readEntered = new Promise<void>((resolve) => { readHeld = resolve })
             ownOnlineStatus
                 .mockResolvedValueOnce({ data: { links: [] } })
-                .mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve }))
+                .mockImplementationOnce(() => new Promise((resolve) => {
+                    finishRead = resolve
+                    readHeld()
+                }))
             await session.join(fakeMediaStream())
-            await new Promise((r) => setTimeout(r, 0))
+            await readEntered
             expect(setOnlineStatus).toHaveBeenCalledTimes(1)
             mockMeshManagerInstance.leave.mockClear()
 
@@ -480,8 +502,9 @@ describe("mesh path", () => {
             expect(mockMeshManagerInstance.leave).toHaveBeenCalledTimes(1)
             expect(session.getState()).toBe("idle")
 
+            release()
             finishRead({ data: { links: [] } })
-            await new Promise((r) => setTimeout(r, 20))
+            await afterRelease
             expect(setOnlineStatus).toHaveBeenCalledTimes(1)
             consoleWarn.mockRestore()
         })
@@ -490,19 +513,27 @@ describe("mesh path", () => {
             const consoleWarn = jest.spyOn(console, "warn").mockImplementation()
             const { session, setOnlineStatus } = retrySession()
             let finishWrite: (v: boolean) => void = () => {}
+            let writeHeld: () => void = () => {}
+            const writeEntered = new Promise<void>((resolve) => { writeHeld = resolve })
+            let withdrawn: () => void = () => {}
+            const withdrew = new Promise<void>((resolve) => { withdrawn = resolve })
             setOnlineStatus.mockReset()
             setOnlineStatus
                 .mockRejectedValueOnce(new Error("has no link language installed"))
-                .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishWrite = resolve }))
-                .mockResolvedValue(true)
+                .mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+                    finishWrite = resolve
+                    writeHeld()
+                }))
+                .mockImplementation(async () => { withdrawn(); return true })
             await session.join(fakeMediaStream())
-            await new Promise((r) => setTimeout(r, 0))
+            await writeEntered
             expect(setOnlineStatus).toHaveBeenCalledTimes(2)
 
             const left = session.leave()
             finishWrite(true)
             await left
-            await new Promise((r) => setTimeout(r, 20))
+            // The withdraw is the write that follows the held one; wait for it, not a delay.
+            await withdrew
 
             // The withdraw ran after the in-flight write landed, and it is the last write.
             expect(setOnlineStatus).toHaveBeenCalledTimes(3)

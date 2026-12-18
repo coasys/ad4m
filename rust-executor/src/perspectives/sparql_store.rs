@@ -1764,6 +1764,10 @@ pub struct SparqlStore {
     /// go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: a batch of authors whose [`SparqlStore::links_by_authors`] scan fails when
+    /// it names all of them, shared across clones, so a test can make one re-check batch fail.
+    #[cfg(test)]
+    failing_authors: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// The SELECT behind [`SparqlStore::get_all_links`] and other link reads that
@@ -2628,6 +2632,8 @@ impl SparqlStore {
             query_rows: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            failing_authors: Default::default(),
         })
     }
 
@@ -3047,6 +3053,13 @@ impl SparqlStore {
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         if authors.is_empty() {
             return Ok(vec![]);
+        }
+        #[cfg(test)]
+        {
+            let failing = self.failing_authors.lock().unwrap();
+            if !failing.is_empty() && failing.iter().all(|f| authors.contains(f)) {
+                return Err(anyhow::anyhow!("test: scan of a failing author"));
+            }
         }
         let values = authors
             .iter()
@@ -4073,6 +4086,29 @@ impl SparqlStore {
         self.reload_rows_progress(links, None::<fn(usize)>)
     }
 
+    /// Puts back the receipts removed links kept (`(proof key, signature, received_at)`),
+    /// each set once: a later write of the same proof keeps its first receipt time.
+    pub fn restore_receipts(&self, receipts: &[(String, String, u64)]) -> Result<(), Error> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        for (key, signature, at) in receipts {
+            let proof = ExpressionProof {
+                key: key.clone(),
+                signature: signature.clone(),
+                anchor: None,
+            };
+            restore_receipt(&mut tx, &proof, RowReceipt::At(*at))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// [`Self::reload_rows`] that reports the rows it wrote: `progress` gets
     /// the count done on the first, every 64th and the last link — the boot
     /// bar's "restoring <space> — n of m rows" (wasm32 callers pass it).
@@ -4439,6 +4475,15 @@ impl SparqlStore {
             .lock()
             .map(|log| log.clone())
             .unwrap_or_default()
+    }
+
+    /// Test-only: makes every [`Self::links_by_authors`] scan that names all of `authors` fail.
+    #[cfg(test)]
+    pub(crate) fn fail_scans_of(&self, authors: &[String]) {
+        self.failing_authors
+            .lock()
+            .unwrap()
+            .extend(authors.iter().cloned());
     }
 
     /// Test-only: how many link index scans this store (and its clones) ran so far.
@@ -5542,6 +5587,21 @@ mod tests {
         svc.reload(vec![]).unwrap();
 
         assert_eq!(svc.received_at(&link).unwrap(), Some(first));
+    }
+
+    /// A fresh store (a restart) given a removed link's kept receipt stamps that time, not
+    /// its own clock, when the same proof arrives again.
+    ///
+    /// Turns red on: `restore_receipts` not writing the receipt, or a later write replacing it.
+    #[test]
+    fn a_restored_receipt_of_a_removed_link_holds_when_the_proof_arrives_again() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
+        svc.restore_receipts(&[(link.proof.key.clone(), link.proof.signature.clone(), 1_234)])
+            .unwrap();
+        svc.add_link(&link).unwrap();
+        assert_eq!(svc.received_at(&link).unwrap(), Some(1_234));
     }
 
     #[test]

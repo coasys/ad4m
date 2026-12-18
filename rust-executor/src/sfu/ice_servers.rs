@@ -57,9 +57,24 @@ pub struct IceServerSetting {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "write_secret"
+        serialize_with = "write_secret",
+        deserialize_with = "read_secret"
     )]
     pub secret: Option<Secret>,
+}
+
+/// Reads the secret, refusing an empty one. An empty `secret` would be `Some` here while
+/// the page-side probe treats it as absent, so both sides reject it. `null` is no secret.
+fn read_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Secret>, D::Error> {
+    let secret = Option::<Secret>::deserialize(deserializer)?;
+    match secret {
+        Some(secret) if secret.expose().is_empty() => {
+            Err(serde::de::Error::custom("`secret` must not be empty"))
+        }
+        other => Ok(other),
+    }
 }
 
 /// Serialises the secret's value: a setting is serialised to lay a flag or a
@@ -172,6 +187,26 @@ mod tests {
         assert_eq!(handed.urls, fixed.urls);
         assert_eq!(handed.username, fixed.username);
         assert_eq!(handed.credential, fixed.credential);
+    }
+
+    #[test]
+    fn an_empty_secret_is_refused_and_null_is_no_secret() {
+        let empty = serde_json::json!({"urls": ["turn:r.example:3478"], "secret": ""});
+        assert!(serde_json::from_value::<IceServerSetting>(empty).is_err());
+        let null = serde_json::json!({"urls": ["turn:r.example:3478"], "secret": null});
+        assert!(serde_json::from_value::<IceServerSetting>(null)
+            .unwrap()
+            .secret
+            .is_none());
+        let some = serde_json::json!({"urls": ["turn:r.example:3478"], "secret": "s"});
+        assert!(serde_json::from_value::<IceServerSetting>(some)
+            .unwrap()
+            .secret
+            .is_some());
+        assert!(crate::config_file::parse_ice_servers(
+            r#"[{"urls":["turn:r.example:3478"],"secret":""}]"#
+        )
+        .is_err());
     }
 
     #[test]
