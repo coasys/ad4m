@@ -169,6 +169,9 @@ COPY --chown=builder:builder ad4m-ldk/ ./ad4m-ldk/
 COPY --chown=builder:builder ad4m-hooks/ ./ad4m-hooks/
 COPY --chown=builder:builder link-server/ ./link-server/
 COPY --chown=builder:builder tests/ ./tests/
+# The three network seeds the executor embeds (include_str!) and
+# docker/generate-seed.mjs reads trustedAgents from.
+COPY --chown=builder:builder seeds/ ./seeds/
 COPY --chown=builder:builder patches/ ./patches/
 COPY --chown=builder:builder hooks/ ./hooks/
 COPY --chown=builder:builder docs-src/ ./docs-src/

@@ -321,7 +321,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          files=(seeds/development.json seeds/staging.json seeds/production.json)
+          files=(development.json staging.json production.json)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           message="chore(seed): pin the bootstrap languages of ${GITHUB_SHA::9}
@@ -329,10 +329,11 @@ jobs:
           Published and written by ad4m-executor dev generate-bootstrap in
           $RUN_URL"
           # Puts the run's seed on HEAD. Fails when HEAD already has it.
+          # The artifact holds the files at its root; the repo keeps them in seeds/.
           commit_seed() {
-            for f in "${files[@]}"; do cp "$SEED/$f" "$f"; done
-            if git diff --quiet -- "${files[@]}"; then return 1; fi
-            git commit -q -m "$message" -- "${files[@]}"
+            for f in "${files[@]}"; do cp "$SEED/$f" "seeds/$f"; done
+            if git diff --quiet -- "${files[@]/#/seeds/}"; then return 1; fi
+            git commit -q -m "$message" -- "${files[@]/#/seeds/}"
           }
 
           if [ "$APP" = true ]; then
@@ -367,7 +368,7 @@ jobs:
             git checkout -q -B "$branch" origin/dev
           fi
           commit_seed || true
-          if git diff --quiet origin/dev HEAD -- "${files[@]}"; then
+          if git diff --quiet origin/dev HEAD -- "${files[@]/#/seeds/}"; then
             echo "dev already has this seed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
