@@ -305,7 +305,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
 
     // ── Hosting ──
     'hosting.info': {
-        userInfo: { email: 'test@test.com', credits: 5, hotWalletAddress: null, freeAccess: false },
+        userInfo: { did: 'did:test:user', email: 'test@test.com', credits: 5, hotWalletAddress: null, freeAccess: false },
         rates: null,
         version: { dnaHash: null, buildVersion: 'test' },
     },
@@ -319,6 +319,9 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.unytHotAgentPubkey': 'unyt-hot-pubkey-456',
     'runtime.unytWalletBalance': { balance: '1000.50' },
     'runtime.unytWalletHistory': [],
+    'runtime.unytIncomingProposals': [{ id: 'uhCkkproposal', tx_type: 'Proposal' }],
+    'runtime.unytCommit': 'uhCkkcommitment',
+    'runtime.unytInitializeNetwork': { globalDefinition: 'uhCkkdefinition', units: [] },
     'runtime.unytVersionInfo': { installed: null, bundled: '0.61.0', installError: 'install failed' },
     'runtime.setUnytMembraneProof': true,
     'runtime.unytReinstallDna': true,
@@ -1643,22 +1646,23 @@ describe('Multi-user and Hosting', () => {
     });
 
     test('setUserCredits() sets credits for a user', async () => {
-        const result = await ad4m.runtime.setUserCredits('user@test.com', 500);
+        const result = await ad4m.runtime.setUserCredits('did:test:user', 500);
         expect(result).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('user@test.com');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
         expect(lastRpcCall!.params.amount).toBe(500);
     });
 
     test('setUserFreeAccess() toggles free access', async () => {
-        const result = await ad4m.runtime.setUserFreeAccess('user@test.com', true);
+        const result = await ad4m.runtime.setUserFreeAccess('did:test:user', true);
         expect(result).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('user@test.com');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
         expect(lastRpcCall!.params.enabled).toBe(true);
     });
 
     test('userWalletAddress() returns wallet address', async () => {
-        const addr = await ad4m.runtime.userWalletAddress('user@test.com');
+        const addr = await ad4m.runtime.userWalletAddress('did:test:user');
         expect(addr).toBe('0x1234567890abcdef');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
     });
 
     test('emailTestModeEnable() enables email test mode', async () => {
@@ -1711,6 +1715,18 @@ describe('Unyt Integration', () => {
     test('unytWalletBalance() returns balance', async () => {
         const balance = await ad4m.runtime.unytWalletBalance();
         expect(balance).toEqual({ balance: '1000.50' });
+    });
+
+    test('unytIncomingProposals() lists the proposals', async () => {
+        expect(await ad4m.runtime.unytIncomingProposals()).toEqual([{ id: 'uhCkkproposal', tx_type: 'Proposal' }]);
+    });
+
+    test('unytInitializeNetwork() returns the definition and the units', async () => {
+        expect(await ad4m.runtime.unytInitializeNetwork()).toEqual({ globalDefinition: 'uhCkkdefinition', units: [] });
+    });
+
+    test('unytCommit() returns the commitment hash', async () => {
+        expect(await ad4m.runtime.unytCommit('uhCkkproposal')).toBe('uhCkkcommitment');
     });
 
     test('unytWalletHistory() returns history', async () => {
@@ -1810,7 +1826,7 @@ describe('Ad4mClient', () => {
             requestId: 'app1', token: 'tok', revoked: null,
             auth: { appName: 'a', appDesc: 'd', appDomain: null, appUrl: null, appIconPath: null, capabilities: null, userEmail: null },
         }));
-        ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
+        ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(perspectiveAdded('uuid-a'));
         ws.emit(event('perspective-updated', { perspectiveUuid: 'uuid-a', perspective: wireHandle('uuid-a') }));
         ws.emit(event('perspective-removed', { perspectiveUuid: 'uuid-a', uuid: 'uuid-a' }));
@@ -1842,7 +1858,7 @@ describe('Ad4mClient', () => {
         await freshClient.agent.me();
 
         const ws = lastOf(MockWebSocket.instances);
-        ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
+        ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(event('exception-occurred', { exception: { addon: null, title: 't', message: 'm', type: 'CAPABILITY_REQUESTED' } }));
 
         expect(hosting).not.toHaveBeenCalled();

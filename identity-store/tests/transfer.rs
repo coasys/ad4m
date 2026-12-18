@@ -404,6 +404,34 @@ async fn export_of_a_missing_database_fails_and_creates_nothing() {
     assert!(!path.exists());
 }
 
+#[tokio::test]
+async fn a_database_from_before_the_records_table_exports_with_no_private_records() {
+    let b = build().await;
+    // The schema before the private record: no `records`, `inbox`, `requests` or `buckets`.
+    let db = rusqlite::Connection::open(b.t.dir.path().join("store.sqlite")).unwrap();
+    db.execute_batch(
+        "DROP TABLE records; DROP TABLE inbox; DROP TABLE requests; DROP TABLE buckets;",
+    )
+    .unwrap();
+    let ndjson = exported(&b.t);
+    let lines: Vec<Value> = String::from_utf8(ndjson.clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert!(lines
+        .iter()
+        .all(|l| l.get("privateRecord").is_none_or(Value::is_null)));
+    let fresh = TestStore::new();
+    let (summary, errors) = imported(&fresh, &ndjson);
+    assert_eq!(
+        (summary.identities, summary.key_agents, summary.failed),
+        (4, 1, 0),
+        "{errors}"
+    );
+}
+
 /// The file the test store holds, exported and imported into a fresh store with `settings`.
 fn moved(t: &TestStore, settings: Settings) -> (TestStore, ImportSummary, String) {
     let fresh = TestStore::with_settings(settings);

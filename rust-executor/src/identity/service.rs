@@ -461,6 +461,9 @@ impl IdentityService {
         event: &Value,
         custody: bool,
     ) -> Result<Value, WsRpcError> {
+        if custody {
+            super::custody::require_main_agent(agent)?;
+        }
         let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         if let Some(held) = db(|db| db.agent_identity(&agent_did))? {
             return Err(error(
@@ -951,6 +954,35 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             calls
         );
+    }
+
+    #[tokio::test]
+    async fn custody_services_refuse_managed_agents_before_touching_their_keys() {
+        let log = TestLog::new(4);
+        let service = service_on(Arc::new(RecordingStore::new(log.events.clone(), false)));
+        let tenant = AgentContext::managed("did:key:tenant".to_string());
+        let incept = service
+            .cosign_incept(&tenant, &serde_json::json!({}), true)
+            .await
+            .unwrap_err();
+        let offer = OfferString {
+            store: "https://store.example".into(),
+            scid: log.scid(),
+            offer_id: bs58::encode([1u8; 16]).into_string(),
+            s: bs58::encode([2u8; 32]).into_string(),
+        };
+        let claim = service
+            .claims()
+            .claim(&tenant, &offer, Some(CUSTODY_ENC), None)
+            .await
+            .unwrap_err();
+        for refused in [incept, claim] {
+            assert_eq!(refused.code, 403);
+            assert_eq!(
+                refused.message,
+                super::super::custody::MANAGED_USER_CUSTODY_ERROR
+            );
+        }
     }
 
     #[test]

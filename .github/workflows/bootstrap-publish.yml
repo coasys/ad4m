@@ -234,10 +234,10 @@ jobs:
             exit 1
           fi
           # Every file written from here on, the agent copy in
-          # ~/.ad4m-publish included, is readable by this user only.
+          # ~/.ad4m-publish (with the network's suffix) included, is readable by this user only.
           umask 077
           agent="$RUNNER_TEMP/agent.json"
-          trap 'rm -f "$agent"; rm -rf "$HOME/.ad4m-publish"' EXIT
+          trap 'rm -f "$agent"; rm -rf "$HOME"/.ad4m-publish "$HOME"/.ad4m-publish-*' EXIT
           printf '%s' "$AD4M_BOOTSTRAP_AGENT_JSON" > "$agent"
           # Neither secret is left in the environment the executor inherits.
           passphrase="$AD4M_BOOTSTRAP_PASSPHRASE"

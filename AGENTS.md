@@ -89,6 +89,10 @@ There is no `executor/` package any more: ignore references to it in older docs.
     Index): change it there, and on any other page write at most one clause with
     a link. A fact the PR adds goes on that owner page; the parent's Parts entry
     may summarise a new component in one line with a link.
+  - A new or renamed command, RPC or option: search `mental-models/` for the
+    name of a sibling (another subcommand of the same command, another method of
+    the same RPC group) and update every page that lists them, not only the
+    owner page.
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
