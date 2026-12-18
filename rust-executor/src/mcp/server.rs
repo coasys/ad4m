@@ -257,6 +257,21 @@ fn resolve_plain_host(
     }
 }
 
+/// The MCP address that follows the RPC listener's `localhost` (on by default): without TLS,
+/// `localhost` on keeps MCP on loopback whatever the credential, as it keeps the RPC listener.
+/// `None` leaves the choice to [`resolve_host`]: `localhost` off, TLS configured (wide TLS,
+/// local plain, [`resolve_plain_host`]), or an `MCP_HOST` the operator set.
+pub fn host_following_localhost(
+    localhost: bool,
+    tls_configured: bool,
+    mcp_host: Option<&str>,
+) -> Option<String> {
+    match mcp_host {
+        None if localhost && !tls_configured => Some("127.0.0.1".to_string()),
+        _ => None,
+    }
+}
+
 /// Whether this address reaches only the executor's own machine.
 ///
 /// Unparseable reads as *not* loopback: the warning is the fail-safe
@@ -530,6 +545,18 @@ pub(crate) mod tests {
         assert!(!is_loopback("localhost"));
     }
 
+    /// With `localhost` on and no TLS, MCP binds loopback even with a credential (which alone
+    /// widens it to `0.0.0.0`); `localhost` off, TLS or `MCP_HOST` leave the old rules.
+    #[test]
+    fn the_mcp_listener_follows_localhost() {
+        let host = host_following_localhost(true, false, None);
+        assert_eq!(host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(resolve_host(host.as_deref(), true), "127.0.0.1");
+        assert_eq!(host_following_localhost(false, false, None), None);
+        assert_eq!(host_following_localhost(true, true, None), None);
+        assert_eq!(host_following_localhost(true, false, Some("0.0.0.0")), None);
+    }
+
     #[test]
     fn https_listening_narrows_the_cleartext_port_to_loopback() {
         // The case the pairing exists for: a credentialed executor with TLS up.
@@ -583,9 +610,8 @@ pub(crate) mod tests {
         };
 
         let result = start_tls_listener(&Some("cred".into()), false, plain_port, tls).await;
-        assert_eq!(
-            result.unwrap(),
-            false,
+        assert!(
+            !result.unwrap(),
             "a held port must degrade to Ok(false); Ok(true) means the bind \
              is still inside the spawned task (pre-fix), Err means cert I/O \
              happened before the bind (wrong ordering)"
@@ -831,6 +857,8 @@ pub(crate) mod tests {
 
     /// A plain MCP server on 127.0.0.1 and an initialized MCP session on it.
     pub(crate) async fn local_server_session(admin_credential: Option<Secret>) -> (String, String) {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let (port, _) = free_adjacent_ports();
         let config = McpServerConfig {

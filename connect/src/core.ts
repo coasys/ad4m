@@ -1,11 +1,11 @@
-import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHttpBase } from './utils';
+import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHttpBase, adoptStoredSession } from './utils';
 import { PostMessageWebSocket } from './PostMessageWebSocket';
 import { makePostMessageFetch } from './PostMessageFetch';
 import { Ad4mClient, VerificationRequestResult } from "@coasys/ad4m";
 import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
-import { fetchUserInfo, requestPayment } from './services/hostIndex';
+import { toUserInfo, requestPayment } from './services/hostIndex';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -40,8 +40,9 @@ type AuthReading = { state: 'authenticated' | 'locked' | 'unauthenticated'; erro
 type ClientOptions = ConstructorParameters<typeof Ad4mClient>[2];
 
 const DEFAULT_INDEX_URL = "https://hosting.ad4m.dev";
-const CREDIT_POLL_INTERVAL_MS = 60000;
 const DEFAULT_LOW_CREDIT_THRESHOLD = 10;
+/** How long after a failed `hosting.info` read the credit subscription reads again. */
+const CREDIT_RETRY_MS = 30_000;
 
 /**
  * Check whether `origin` is permitted by an entry in `allowedOrigins`.
@@ -83,11 +84,16 @@ export default class Ad4mConnect extends EventTarget {
 
   // Hosting state
   connectedHost: RemoteHost | null = null;
-  userInfo: UserInfo | null = null;
+  /** The executor's account for this user, read from the client's mirror; null before it is first read. */
+  get userInfo(): UserInfo | null {
+    const info = this.ad4mClient?.agent.hostingUserInfo().getSnapshot().value;
+    return info ? toUserInfo(info) : null;
+  }
   hostIndexUrl: string;
   lowCreditThreshold: number;
-  private creditPollInterval: ReturnType<typeof setInterval> | null = null;
   private releaseCreditListener?: () => void;
+  /** Reads `hosting.info` again after a failed read; cleared with the listener. */
+  private creditRetry?: ReturnType<typeof setTimeout>;
   /** How \`buildClient\` reaches the executor in embedded proxy mode; unset for a direct connection. */
   private proxy?: { baseUrl: string; options: ClientOptions };
 
@@ -99,6 +105,10 @@ export default class Ad4mConnect extends EventTarget {
     autoBind(this);
   
     this.options = options;
+    // A session an earlier version of this package stored is still the user's: read it, rather
+    // than asking them to log in again because the app was redeployed with a newer version.
+    // Not when the app names another executor than the session's: the token is not for it.
+    adoptStoredSession(options.url || undefined);
     this.port = options.port || parseInt(getLocal("ad4m-port")) || DEFAULT_PORT
     this.url = options.url || getLocal("ad4m-url") || `http://localhost:${this.port}`;
     this.token = getLocal("ad4m-token") || '';
@@ -184,6 +194,18 @@ export default class Ad4mConnect extends EventTarget {
       });
     }
 
+    // Resolves a client: not a background try, so it never gives up.
+    return this.connectStandalone() as Promise<Ad4mClient>;
+  }
+
+  /**
+   * Connect directly to `this.url`. For a background try (`retry`), `retry.wanted` is asked after
+   * each wait (the health check, the auth read): once it answers false the attempt gives up without
+   * touching the connection, closes the client it opened and resolves `undefined`. A stale retry
+   * must not replace the client, or apply the auth, of a connection the user started meanwhile.
+   */
+  private async connectStandalone(retry?: { wanted: () => boolean }): Promise<Ad4mClient | undefined> {
+    const wanted = () => retry?.wanted() ?? true;
     // Standalone mode - connect directly.
     //
     // The health check and the first authenticated call run together. The health check exists to
@@ -204,16 +226,74 @@ export default class Ad4mConnect extends EventTarget {
       await checkConnection(this.baseUrl);
     } catch (error) {
       session?.client.close();
+      if (!wanted()) return undefined;
       console.error('[Ad4m Connect] Connection failed:', error);
       this.notifyConnectionChange("error");
       throw error;
     }
+    if (!wanted()) {
+      session?.client.close();
+      return undefined;
+    }
     if (!session) session = open();
     const auth = await session.auth;
+    if (!wanted()) {
+      session.client.close();
+      return undefined;
+    }
+    // A background try has nothing to report until the executor answers about the token: a
+    // reading without a refusal (not ready yet: a timeout, or a 5xx such as "conductor not ready")
+    // is tried again, rather than leaving the user on the connection screen with a token that
+    // still works. A refusal (4xx: a dead token, or one that lacks the capabilities) is an answer,
+    // and retrying won't change it. 408 is the client's own RPC timeout, not a refusal.
+    const status = auth.error?.name === 'RpcError' ? auth.error.status : undefined;
+    const refused = status >= 400 && status < 500 && status !== 408;
+    if (retry && auth.state === 'unauthenticated' && !refused) {
+      session.client.close();
+      throw auth.error ?? new Error('the executor has not answered about the session yet');
+    }
     setLocal("ad4m-url", this.url);
     this.adoptClient(session.client);
     this.applyAuth(auth);
     return this.ad4mClient;
+  }
+
+  /**
+   * `connect()` again until the node answers, for a stored session whose node was unreachable
+   * when the app loaded: restarting, or redeploying. Without it the first failure left the user
+   * on the connection screen, looking logged out, until they reloaded the page. Waits
+   * `initialDelayMs` before the first try, doubling up to `maxDelayMs`. Resolves with the client
+   * once connected, or `undefined` when `signal` aborts, the token is gone or changed (a new login:
+   * the old token's refusal must not discard the new one), or `url` changed: the user picked
+   * another node, and the stored token is not for it. A try already under way when
+   * that happens gives up too, before it touches the connection. Embedded mode resolves
+   * `undefined` at once: its `connect` waits for the parent's postMessage, so a retry adds only
+   * ack timeouts.
+   */
+  async connectWhenReachable(
+    { signal, initialDelayMs = 2_000, maxDelayMs = 30_000 }: { signal?: AbortSignal; initialDelayMs?: number; maxDelayMs?: number } = {},
+  ): Promise<Ad4mClient | undefined> {
+    if (this.embedded) return undefined;
+    const url = this.url;
+    const token = this.token;
+    const wanted = () => !signal?.aborted && !!token && this.token === token && this.url === url;
+    for (let delay = initialDelayMs; ; delay = Math.min(delay * 2, maxDelayMs)) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        signal?.addEventListener('abort', done, { once: true });
+      });
+      if (!wanted()) return undefined;
+      try {
+        return await this.connectStandalone({ wanted });
+      } catch {
+        // Still unreachable, or not yet able to say whether the token is good: try again.
+      }
+    }
   }
 
   /** Make this client the connection, closing the one it replaces. */
@@ -224,6 +304,7 @@ export default class Ad4mConnect extends EventTarget {
       this.ad4mClient.close();
     }
     this.ad4mClient = client;
+    this.followCredits();
     this.watchAuth(client);
     this.notifyConnectionChange("connected");
   }
@@ -239,6 +320,7 @@ export default class Ad4mConnect extends EventTarget {
     this.ad4mClient = this.proxy
       ? new Ad4mClient(this.proxy.baseUrl, this.token, this.proxy.options)
       : new Ad4mClient(this.baseUrl, this.token);
+    this.followCredits();
     this.watchAuth(this.ad4mClient);
     this.notifyConnectionChange("connected");
 
@@ -350,9 +432,7 @@ export default class Ad4mConnect extends EventTarget {
     
     // Clear hosting state
     this.connectedHost = null;
-    this.userInfo = null;
-    this.stopCreditPolling();
-    this.releaseCreditListener?.();
+    this.stopCreditSubscription();
     removeLocal('ad4m-last-host');
 
     // Update connection state
@@ -361,24 +441,32 @@ export default class Ad4mConnect extends EventTarget {
     console.log('[Ad4m Connect] Disconnected successfully');
   }
 
-  // Hosting — credit subscription & polling fallback
+  // Hosting: credits
 
   /**
-   * Subscribe to real-time credit updates.
-   * Polling runs beside it as a safety net.
+   * Follow the user's credits. The client's mirror keeps them (`agent.hostingUserInfo()`):
+   * one `hosting.info` read, then the executor's `hosting-user-info-changed` events, and a read
+   * again after a reconnect. Each value that arrives dispatches `userinfochange`, and
+   * `creditdepleted` or `creditlow` when it is at or under the limit. Runs once however often it is called.
    */
   startCreditSubscription(): void {
     if (!this.ad4mClient) return;
 
-    this.releaseCreditListener?.();
-    this.releaseCreditListener = this.ad4mClient.on('hosting-user-info-changed', (info) => {
-      const userInfo: UserInfo = {
-        email: info.email,
-        remainingCredits: info.remainingCredits === 'unlimited' ? Infinity : (parseFloat(info.remainingCredits) || 0),
-        hotWalletAddress: info.hotWalletAddress || null,
-        freeAccess: info.freeAccess,
-      };
-      this.userInfo = userInfo;
+    this.stopCreditSubscription();
+    const live = this.ad4mClient.agent.hostingUserInfo();
+    const announce = (snapshot: ReturnType<typeof live.getSnapshot>) => {
+      if (snapshot.state === 'error') {
+        // The entry keeps no failure for a later read, so nothing else would ask again until a reconnect.
+        if (!this.creditRetry) {
+          this.creditRetry = setTimeout(() => {
+            this.creditRetry = undefined;
+            live.then(undefined, () => {});
+          }, CREDIT_RETRY_MS);
+        }
+        return;
+      }
+      if (snapshot.state !== 'fresh' || !snapshot.value) return;
+      const userInfo = toUserInfo(snapshot.value);
       this.dispatchEvent(new CustomEvent('userinfochange', { detail: userInfo }));
 
       if (!userInfo.freeAccess && userInfo.remainingCredits <= 0) {
@@ -387,43 +475,22 @@ export default class Ad4mConnect extends EventTarget {
       if (!userInfo.freeAccess && userInfo.remainingCredits <= this.lowCreditThreshold) {
         this.dispatchEvent(new CustomEvent('creditlow'));
       }
-    });
-
-    // Always start polling as a safety-net (at a longer 60s interval)
-    this.startCreditPolling();
-  }
-
-  startCreditPolling(): void {
-    this.stopCreditPolling();
-
-    const poll = async () => {
-      try {
-        if (!this.ad4mClient) return;
-        const info = await fetchUserInfo(this.ad4mClient);
-        this.userInfo = info;
-        this.dispatchEvent(new CustomEvent('userinfochange', { detail: info }));
-
-        if (!info.freeAccess && info.remainingCredits <= this.lowCreditThreshold) {
-          this.dispatchEvent(new CustomEvent('creditlow'));
-        }
-        if (!info.freeAccess && info.remainingCredits <= 0) {
-          this.dispatchEvent(new CustomEvent('creditdepleted'));
-        }
-      } catch (error) {
-        console.error('[Ad4m Connect] Credit polling error:', error);
-      }
     };
-
-    // Immediate first poll, then every 30s
-    poll();
-    this.creditPollInterval = setInterval(poll, CREDIT_POLL_INTERVAL_MS);
+    // Subscribing makes the entry load when it is not fresh; a fresh one is announced now.
+    this.releaseCreditListener = live.subscribe(announce);
+    announce(live.getSnapshot());
   }
 
-  stopCreditPolling(): void {
-    if (this.creditPollInterval) {
-      clearInterval(this.creditPollInterval);
-      this.creditPollInterval = null;
-    }
+  private stopCreditSubscription(): void {
+    this.releaseCreditListener?.();
+    this.releaseCreditListener = undefined;
+    clearTimeout(this.creditRetry);
+    this.creditRetry = undefined;
+  }
+
+  /** A replaced client has its own entry: the credit listener moves to the new one. */
+  private followCredits(): void {
+    if (this.releaseCreditListener) this.startCreditSubscription();
   }
 
   async requestTopUp(amountHOT: number): Promise<{ success: boolean; amountHOT: string }> {

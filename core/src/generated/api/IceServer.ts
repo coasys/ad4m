@@ -14,6 +14,8 @@ urls: Array<string>,
  */
 username?: string, 
 /**
- * TURN long-term credential, when applicable.
+ * TURN credential, when applicable: a relay's fixed password, or one the
+ * executor minted for this caller that expires at the time `username`
+ * starts with.
  */
 credential?: string, };

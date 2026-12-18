@@ -2,9 +2,9 @@
 
 export type RuntimeComputeLogParams = { 
 /**
- * Defaults to the caller's own email.
+ * Defaults to the caller's own DID.
  */
-userEmail?: string, 
+userDid?: string, 
 /**
  * ISO 8601; only entries after this timestamp.
  */

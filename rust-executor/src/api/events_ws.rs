@@ -46,6 +46,9 @@
 //! | `sfu-room-roster`             | (inline)      | listed DIDs and the departed DID | Who is in a call room now         |
 //! | `flow-state-changed`          | (inline)      | `agentDid` if it reads the perspective; else the main agent's to `Operator` | A flow instance's state moved on that agent's replica (#1424) |
 //! | `identity-fork`               | (inline)      | the local agents that speak for the identity | The key-log cache found two logs (a different valid event at a held seq) and kept its own (a store answering a shorter log raises none) |
+//! | `config-changed`              | (inline)      | the operator           | `runtime.setConfig` wrote keys to the config file; they take effect at the next start |
+//! | `link-ticket`                 | (inline)      | the operator on this machine | The executor claimed the offer a holder sent to an open `identity.prepareDevice`: the identity, the match code, and `needsAccept` (a first-run claim binds only after `identity.acceptJoin`) |
+//! | `inbox-message`               | (inline)      | the operator on this machine | A message waits in this executor's inbox (`{id}`, never a body); the custody service reads it sealed with `identity.inboxSealed` |
 //!
 //! Every session also needs the event's capability (`Event::capability`).
 
@@ -142,6 +145,9 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::sfu::SfuSessionReplaced>(SfuSessionReplaced, false),
         EventSpec::of::<FlowStateChangedEvent>(FlowStateChanged, true),
         EventSpec::of::<crate::identity::types::IdentityForkEvent>(IdentityFork, false),
+        EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
+        EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
+        EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
     ]
 }
 
@@ -275,7 +281,10 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::SfuRoomRoster
         | Topic::SfuSessionReplaced
         | Topic::FlowStateChanged
-        | Topic::IdentityFork => None,
+        | Topic::IdentityFork
+        | Topic::ConfigChanged
+        | Topic::LinkTicket
+        | Topic::InboxMessage => None,
     }
 }
 
@@ -737,6 +746,62 @@ mod audience_matrix_tests {
         tags
     }
 
+    /// `link-ticket` and `inbox-message` reach the operator on this machine and the custody
+    /// service, and neither an operator over the network nor an app. Its own sessions and
+    /// fences: the custody service gets no event for [`Audience::Everyone`].
+    #[tokio::test]
+    async fn local_operator_events_reach_the_operator_here_and_the_custody_service() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let operator = || Session::for_test(Principal::Operator);
+        let sessions: Vec<(&'static str, Arc<Session>)> = [
+            ("local operator", operator()),
+            ("custody", operator().as_custody()),
+            ("network operator", operator().on_network()),
+            ("app", app("local-app", vec![ALL_CAPABILITY.clone()])),
+        ]
+        .into_iter()
+        .map(|(name, session)| (name, Arc::new(session)))
+        .collect();
+        let streams = open_all(&sessions).await;
+        assert_eq!(streams.len(), sessions.len(), "every session has a stream");
+
+        let run = uuid::Uuid::new_v4().to_string();
+        let fence = format!("{run}:fence");
+        let topics = [
+            ("link-ticket", Topic::LinkTicket),
+            ("inbox-message", Topic::InboxMessage),
+        ];
+        let pubsub = get_global_pubsub().await;
+        for (name, topic) in topics {
+            let tag = serde_json::json!(format!("{run}:{name}"));
+            pubsub.publish_event(Event::new(topic, Audience::LocalOperator, &tag));
+        }
+        // The fence of the two that get the events under test, then the others'.
+        pubsub.publish_event(Event::new(
+            Topic::LinkTicket,
+            Audience::LocalOperator,
+            &fence,
+        ));
+        publish_fence(serde_json::json!(fence)).await;
+
+        for (name, mut stream) in streams {
+            let expected: BTreeSet<String> = if ["local operator", "custody"].contains(&name) {
+                topics
+                    .iter()
+                    .map(|(tag, _)| format!("{run}:{tag}"))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(
+                delivered(&mut stream, &run, &fence).await,
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn each_audience_reaches_exactly_its_sessions() {
         crate::test_utils::setup_wallet();
@@ -747,7 +812,11 @@ mod audience_matrix_tests {
             .acts_as_did()
             .expect("the main agent has a DID");
         let main = main.to_string();
-        assert_eq!(sessions[1].1.acts_as_did(), Some(main.as_str()), "app");
+        assert_eq!(
+            sessions[1].1.acts_as_did().as_deref(),
+            Some(main.as_str()),
+            "app"
+        );
 
         // The sessions that hold a user token's capabilities, or every capability.
         let readers = ["operator", "app", "permit app", "user A", "user B"];
@@ -803,10 +872,51 @@ mod audience_matrix_tests {
                 ),
                 main_agent.to_vec(),
             ),
+            // The list topics of a user's perspective reach its owner and the operator, whom
+            // `perspective.all` lists every perspective to; not user B, not an app that acts as
+            // the main agent. The perspective's link events stay with its owner.
+            (
+                "list-added-of-a".into(),
+                event(
+                    Topic::PerspectiveAdded,
+                    Audience::DidsAndOperator(vec![A.into()]),
+                ),
+                vec!["operator", "user A"],
+            ),
+            (
+                "list-removed-of-a".into(),
+                event(
+                    Topic::PerspectiveRemoved,
+                    Audience::DidsAndOperator(vec![A.into()]),
+                ),
+                vec!["operator", "user A"],
+            ),
+            (
+                "list-updated-of-a-and-b".into(),
+                event(
+                    Topic::PerspectiveUpdated,
+                    Audience::DidsAndOperator(vec![A.into(), B.into()]),
+                ),
+                vec!["operator", "user A", "user B"],
+            ),
+            (
+                "list-added-of-main".into(),
+                event(
+                    Topic::PerspectiveAdded,
+                    Audience::DidsAndOperator(vec![main.clone()]),
+                ),
+                main_agent.to_vec(),
+            ),
             (
                 "no-did".into(),
                 event(Topic::AgentUpdated, Audience::Dids(vec![])),
                 vec![],
+            ),
+            // `runtime.setConfig` wrote the config file: the operator only.
+            (
+                "config-changed".into(),
+                event(Topic::ConfigChanged, Audience::Operator),
+                vec!["operator"],
             ),
         ];
         // Agent topics go to the agent the payload names (`matches_agent_did` before), or to
@@ -1153,7 +1263,7 @@ mod audience_matrix_tests {
     }
 
     // The real publishers: creating, renaming, syncing and removing a user's perspective
-    // reaches that user's stream only. An unowned perspective's events, its removal too,
+    // reaches that user's stream, and its list events (not its sync state) the operator's. An unowned perspective's events, its removal too,
     // reach the operator and the apps that may query it (its removal used to reach nobody).
     #[tokio::test]
     async fn perspective_lifecycle_events_reach_exactly_the_owners_streams() {
@@ -1208,7 +1318,24 @@ mod audience_matrix_tests {
             let got = perspective_events(stream, &run, &fence).await;
             let expected = match *name {
                 "user A" => lifecycle(&owned.uuid),
-                "operator" | "app" | "permit app" => lifecycle(&unowned.uuid),
+                // `perspective.all` lists every perspective to the operator, so it hears A's
+                // list events (added, updated twice, removed), but not A's sync state.
+                "operator" => {
+                    use Topic::*;
+                    let mut list = lifecycle(&unowned.uuid);
+                    list.extend(expect(
+                        &[
+                            PerspectiveAdded,
+                            PerspectiveUpdated,
+                            PerspectiveUpdated,
+                            PerspectiveRemoved,
+                        ],
+                        &owned.uuid,
+                    ));
+                    list.sort();
+                    list
+                }
+                "app" | "permit app" => lifecycle(&unowned.uuid),
                 _ => vec![],
             };
             assert_eq!(got, expected, "{name}");
@@ -1448,8 +1575,9 @@ mod audience_matrix_tests {
     // `send_signal` and `send_broadcast` deliver to this executor's own agents in a
     // neighbourhood through `event_recipients`: a signal to an owner is published here (once,
     // naming it), a signal to anyone else goes to the link language; a broadcast reaches every
-    // owner but the main agent when the main agent sent it. Without a link language the
-    // remote part fails after the local delivery.
+    // owner, its sender too, without loopback: the main agent like any managed agent, so two
+    // clients of one agent hear each other. Without a link language the remote part fails
+    // after the local delivery.
     #[tokio::test]
     async fn signals_to_this_executors_agents_are_delivered_here() {
         use crate::perspectives::perspective_instance::PerspectiveInstance;
@@ -1508,16 +1636,24 @@ mod audience_matrix_tests {
             author: main.clone(),
             ..Default::default()
         };
+        let mut expected = vec![to(A), to(&main)];
+        expected.sort_by(|x, y| x.1.cmp(&y.1));
         let _ = with_main.send_broadcast(from_main, false).await;
-        assert_eq!(signals(), vec![to(A)], "the main agent sent it");
+        assert_eq!(
+            signals(),
+            expected,
+            "the main agent gets the broadcast it sent, as any owner does"
+        );
         let from_a = PerspectiveExpression {
             author: A.into(),
             ..Default::default()
         };
         let _ = with_main.send_broadcast(from_a, false).await;
-        let mut expected = vec![to(A), to(&main)];
-        expected.sort_by(|x, y| x.1.cmp(&y.1));
-        assert_eq!(signals(), expected);
+        assert_eq!(
+            signals(),
+            expected,
+            "a managed agent gets its own broadcast"
+        );
     }
 
     // A triggered notification carries `triggerMatch`, query results from its perspective. It
@@ -1592,7 +1728,8 @@ mod audience_matrix_tests {
         sessions.push(("user manager", Arc::new(app("users", vec![users.clone()]))));
 
         let info = crate::types::HostingUserInfo {
-            email: email.clone(),
+            did: did.clone(),
+            email: Some(email.clone()),
             remaining_credits: "7".into(),
             hot_wallet_address: None,
             free_access: false,
@@ -1628,7 +1765,7 @@ mod audience_matrix_tests {
         crate::test_utils::setup_agent();
         database();
         let real = format!("hosting-real-{}@example.org", uuid::Uuid::new_v4());
-        crate::test_utils::create_test_user(&real);
+        let real_did = crate::test_utils::create_test_user(&real);
         let ghost_did = "did:key:ghost";
         assert!(crate::agent::AgentService::email_for_did(ghost_did).is_err());
 
@@ -1639,7 +1776,8 @@ mod audience_matrix_tests {
         let mut operator_stream = open(Arc::new(Session::for_test(Principal::Operator))).await;
 
         let info = crate::types::HostingUserInfo {
-            email: real.clone(),
+            did: real_did,
+            email: Some(real.clone()),
             remaining_credits: "5".into(),
             hot_wallet_address: None,
             free_access: false,
@@ -1879,7 +2017,7 @@ mod audience_matrix_tests {
                 )
                 .await;
             // A write holds the handle from here until every stream has its updates.
-            writes.push(instance.persisted.lock().await);
+            writes.push(instance.persisted.hold_writer().await);
         }
         // The updates go out from a task; the fence goes after them.
         let mut updates = 0;
@@ -2256,6 +2394,7 @@ mod event_spec_tests {
                 serde_json::to_value(crate::sfu::SfuCallRenegotiationOffer {
                     target_did: "did:a".into(),
                     participant_id: "P1".into(),
+                    offer_id: "o1".into(),
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
                     sdp_offer: "{}".into(),
@@ -2288,6 +2427,7 @@ mod event_spec_tests {
                 serde_json::to_value(crate::sfu::SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    revision: 1,
                     participants: vec![crate::sfu::SfuRosterParticipant {
                         agent_did: "did:a".into(),
                         participant_id: "P1".into(),
@@ -2312,6 +2452,27 @@ mod event_spec_tests {
                     theirs: "QmB".into(),
                 }),
             ),
+            (
+                Topic::ConfigChanged,
+                serde_json::to_value(crate::config_rpc::ConfigChanged {
+                    keys: vec!["mcp_port".into()],
+                    restart_pending: true,
+                }),
+            ),
+            (
+                Topic::LinkTicket,
+                serde_json::to_value(crate::identity::types::LinkTicketEvent {
+                    device: "coasys:device:1:abc".into(),
+                    did: "did:scid:coasys:1:Qm".into(),
+                    offer_id: "o".into(),
+                    match_code: "ABC DEF".into(),
+                    needs_accept: true,
+                }),
+            ),
+            (
+                Topic::InboxMessage,
+                serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
+            ),
         ];
         let unscoped: BTreeSet<&str> = event_specs()
             .iter()
@@ -2324,7 +2485,14 @@ mod event_spec_tests {
             "every unscoped topic has a payload here"
         );
         for (topic, payload) in payloads {
-            let event = Event::new(topic, Audience::Everyone, payload.unwrap());
+            let payload = payload.unwrap();
+            // A payload's fields sit beside the message's `type`, the event's name: a field
+            // of that name would be overwritten on the wire.
+            assert!(
+                super::payload_key(topic).is_some() || payload.get("type").is_none(),
+                "{topic} carries a `type` field"
+            );
+            let event = Event::new(topic, Audience::Everyone, payload);
             assert_eq!(event.perspective, None, "{topic}");
         }
     }

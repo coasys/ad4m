@@ -790,6 +790,89 @@ mod tests {
         assert!(ini.ends_with("ngl = 999\nembeddings = true\n"), "{ini}");
     }
 
+    /// A reasoning-budget message with spaces is one flag value. Joining the flags and
+    /// splitting on spaces would hand llama-server several arguments and a truncated
+    /// message. The preset file keeps the rest of the line as the value; llama.cpp's
+    /// `to_args` then pushes that value as one argv element.
+    #[test]
+    fn a_spaced_reasoning_budget_message_stays_one_value_and_one_argv_element() {
+        let message = "Thinking budget reached. Now give the final answer.";
+        let flags = [
+            "-c",
+            "65536",
+            "-np",
+            "1",
+            "-ngl",
+            "999",
+            "--jinja",
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft-n-max",
+            "4",
+            "--reasoning-budget",
+            "2048",
+            "--reasoning-budget-message",
+            message,
+        ]
+        .map(String::from)
+        .to_vec();
+        let keys = preset_keys(&flags);
+        assert_eq!(
+            keys.iter()
+                .find(|(k, _)| k == "reasoning-budget-message")
+                .map(|(_, v)| v.as_str()),
+            Some(message)
+        );
+        assert_eq!(
+            keys.iter()
+                .filter(|(_, v)| v.split_whitespace().count() > 1)
+                .count(),
+            1,
+            "the message must not be split into words: {keys:?}"
+        );
+        let mut chat = selected(Service::Llm, "qwen3.8-27b-ud-q4_k_m", Provider::LlamaServer);
+        chat.server_flags = flags;
+        let ini = llama_presets(&[&chat]);
+        let line = format!("reasoning-budget-message = {message}\n");
+        assert!(
+            ini.contains(&line),
+            "the message must be one preset value, not quoted into the text and not split: {ini}"
+        );
+        assert_eq!(ini.matches(message).count(), 1, "{ini}");
+        // llama.cpp's preset `to_args` pushes each value as one argv element. Reconstruct
+        // that argv from the keys we write: a join-and-split would make this fail.
+        let argv: Vec<String> = preset_keys(&chat.server_flags)
+            .into_iter()
+            .flat_map(|(key, value)| {
+                let flag = if key.len() == 1 {
+                    format!("-{key}")
+                } else {
+                    format!("--{key}")
+                };
+                if value == "true" {
+                    vec![flag]
+                } else {
+                    vec![flag, value]
+                }
+            })
+            .collect();
+        let at = argv
+            .iter()
+            .position(|a| a == "--reasoning-budget-message")
+            .unwrap();
+        assert_eq!(argv[at + 1], message);
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.contains("Thinking budget"))
+                .count(),
+            1
+        );
+        assert!(
+            !argv[at + 1].contains('"'),
+            "quotes are shell syntax, not part of the value"
+        );
+    }
+
     #[test]
     fn llama_server_and_nemo_speech_listen_on_loopback_with_their_keys_out_of_the_arguments() {
         let dir = tempfile::tempdir().unwrap();
@@ -915,9 +998,10 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
-        // Ignores SIGTERM, as a runtime stuck in a model load may.
+        // Ignores SIGTERM, as a runtime stuck in a model load may. `exec` keeps it one
+        // process: a forked grandchild would outlive the SIGKILL holding the test's stdout.
         let mut stubborn = std::process::Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; while true; do sleep 0.1; done"])
+            .args(["-c", "trap '' TERM; exec sleep 60"])
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
@@ -1022,7 +1106,7 @@ mod tests {
         }
 
         let started = Instant::now();
-        crate::clean_up_before_exit().await;
+        crate::clean_up_before_exit(None).await;
         let took = started.elapsed();
 
         let alive = |pid: u32| {
@@ -1227,6 +1311,7 @@ mod tests {
         let _serial = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let (paths, spawned) = never_ready_llama(dir.path());
+        let (_held, held_port) = supervisor::silent_port();
         let failed = Supervised::start(
             ChildSpec {
                 name: "fake".into(),
@@ -1234,7 +1319,7 @@ mod tests {
                 args: vec!["-c".into(), "exit 3".into()],
                 env: vec![],
                 cwd: dir.path().to_path_buf(),
-                port: supervisor::choose_port(None, &[]).unwrap(),
+                port: held_port,
                 readiness: Readiness::Tcp,
                 log_file: dir.path().join("failed.log"),
             },
@@ -1344,7 +1429,7 @@ mod tests {
     async fn the_exit_stop_also_stops_a_runtime_that_is_starting() {
         let _serial = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let port = supervisor::choose_port(None, &[]).unwrap();
+        let (_held, port) = supervisor::silent_port();
         let supervised = Supervised::start(
             ChildSpec {
                 name: "fake".into(),

@@ -17,11 +17,14 @@ use crate::types::RequestContext;
 // ── Error type ──────────────────────────────────────────────────────────────
 
 /// Error returned by WS RPC handlers.
-/// Maps directly to the `{ "error": { "code": N, "message": "..." } }` wire format.
+/// Maps directly to the `{ "error": { "code": N, "message": "...", "data"?: ... } }` wire format.
 #[derive(Debug)]
 pub struct WsRpcError {
     pub code: u16,
     pub message: String,
+    /// Structured detail a client can read (`error.data` on the wire), e.g. the validation
+    /// errors of a refused instance write. Absent from the reply when `None`.
+    pub data: Option<Value>,
 }
 
 impl WsRpcError {
@@ -29,49 +32,76 @@ impl WsRpcError {
         Self {
             code: 400,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self {
             code: 401,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self {
             code: 403,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self {
             code: 404,
             message: msg.into(),
+            data: None,
         }
     }
+    /// 409: the call does not fit the executor's state (`no-config-file`, `no-log-file`, an
+    /// `agent.generate` on an agent that is already initialised).
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self {
             code: 409,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self {
             code: 429,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             code: 500,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn not_implemented(msg: impl Into<String>) -> Self {
         Self {
             code: 501,
             message: msg.into(),
+            data: None,
         }
+    }
+}
+
+impl WsRpcError {
+    /// The same error, carrying `data` for the client.
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// The reply's `error` member: `{ code, message }`, plus `data` when there is some.
+    pub fn to_wire(&self) -> Value {
+        let mut wire = serde_json::json!({ "code": self.code, "message": self.message });
+        if let Some(data) = &self.data {
+            wire["data"] = data.clone();
+        }
+        wire
     }
 }
 
@@ -269,6 +299,8 @@ struct Entry {
     guard: Option<Guard>,
     /// [`MethodFlags::or_null`]: answer `null` where the method would answer 404.
     or_null: bool,
+    /// [`MethodFlags::local_only`]: only the operator on this machine may call it.
+    local_only: bool,
     /// [`MethodFlags::opens`].
     opens: bool,
 }
@@ -318,6 +350,29 @@ impl MethodFlags<'_> {
             entry: Some(entry),
         }
     }
+
+    /// Only the operator on this machine may call the method: the admin credential, or no token
+    /// on an executor without one, on a loopback listener
+    /// ([`Session::is_operator_on_this_machine`]). The dispatcher checks it after the guard;
+    /// every other caller, a grant with every capability and the admin credential on a
+    /// network listener included, gets 403 [`super::guards::LOCAL_ONLY`]. For calls that
+    /// replace, open or use the executor's own keys, files or process. The custody service,
+    /// on a loopback listener by construction, reaches such a method only when it is one of
+    /// `identity::custody::CUSTODY_METHODS`.
+    ///
+    /// [`Session::is_operator_on_this_machine`]: crate::agent::session::Session::is_operator_on_this_machine
+    pub fn local_only(self) -> Self {
+        let name = &self.spec.name;
+        let entry = self
+            .entry
+            .unwrap_or_else(|| panic!("'{name}' is not dispatched through the map: no local_only"));
+        entry.local_only = true;
+        MethodFlags {
+            spec: self.spec,
+            entry: Some(entry),
+        }
+    }
+
     /// Who may call the method. The dispatcher runs the guard after the params deserialize
     /// and before the handler.
     pub fn guard(self, guard: Guard) -> Self {
@@ -363,6 +418,12 @@ pub struct HandlerMap {
     specs: Vec<MethodSpec>,
 }
 
+impl Default for HandlerMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandlerMap {
     pub fn new() -> Self {
         Self {
@@ -389,6 +450,7 @@ impl HandlerMap {
             result: check::<R>,
             guard: None,
             or_null: false,
+            local_only: false,
             opens: false,
         });
         MethodFlags {
@@ -435,6 +497,18 @@ impl HandlerMap {
         names
     }
 
+    /// The methods flagged [`MethodFlags::local_only`], sorted by name.
+    pub fn local_only_methods(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .handlers
+            .iter()
+            .filter(|(_, entry)| entry.local_only)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Whether `name` is a dispatched method flagged [`MethodFlags::opens`].
     pub fn opens(&self, name: &str) -> bool {
         self.handlers.get(name).is_some_and(|entry| entry.opens)
@@ -458,7 +532,14 @@ impl HandlerMap {
     ) -> Result<Value, WsRpcError> {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
-            Ok(()) => (entry.handler)(params, ctx).await,
+            // The link writes the handler makes count for the caller's agent (`GET /metrics`).
+            // An interaction command in it runs a language interaction, so a handler that
+            // can run one (`perspective.mutate`) requires `expression:update` of the session
+            // itself before writing, as `expression.interact` does.
+            Ok(()) => {
+                let did = ctx.session.acts_as_did();
+                crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await
+            }
             Err(e) => Err(e),
         };
         let result = match answer {
@@ -500,7 +581,20 @@ impl HandlerMap {
             WsRpcError::bad_request(format!("Invalid params for {}: {}", msg_type, e))
         })?;
         match &entry.guard {
-            Some(guard) => guard.admit(msg_type, params, ctx).await,
+            // The custody service is no operator and holds no capability: its allowlist stands
+            // in for the guard, and it is on this machine by construction (`Session::open`
+            // refuses the custody credential off loopback). The handlers of the channel's own
+            // calls check `identity::custody::admit` as well.
+            Some(_) if ctx.session.principal == crate::agent::session::Principal::Custody => {
+                crate::identity::custody::admit_call(msg_type, &ctx.session)
+            }
+            Some(guard) => {
+                guard.admit(msg_type, params, ctx).await?;
+                if entry.local_only && !ctx.session.is_operator_on_this_machine() {
+                    return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
+                }
+                Ok(())
+            }
             // `require_guards` stops a map with such a method at start-up; a map built
             // without it still refuses the call.
             None => Err(WsRpcError::internal(format!(
@@ -512,6 +606,11 @@ impl HandlerMap {
     /// Number of registered handlers (useful for logging at startup).
     pub fn len(&self) -> usize {
         self.handlers.len()
+    }
+
+    /// Whether no handler is registered.
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
     }
 
     /// Panics, naming them, if any dispatched method has no guard. The API thread builds the
@@ -543,9 +642,11 @@ pub fn build_handler_map() -> HandlerMap {
     let mut map = HandlerMap::new();
     super::agent_ws::register_ws_handlers(&mut map);
     super::perspectives_ws::register_ws_handlers(&mut map);
+    super::perspective_instances_ws::register_ws_handlers(&mut map);
     super::agent_session_ws::register_ws_handlers(&mut map);
     super::ai_sessions_ws::register_ws_handlers(&mut map);
     super::runtime_ws::register_ws_handlers(&mut map);
+    super::config_ws::register_ws_handlers(&mut map);
     super::languages_ws::register_ws_handlers(&mut map);
     super::expressions_ws::register_ws_handlers(&mut map);
     super::ai_ws::register_ws_handlers(&mut map);
@@ -554,6 +655,7 @@ pub fn build_handler_map() -> HandlerMap {
     super::hosting_ws::register_ws_handlers(&mut map);
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
+    super::key_login_ws::register_ws_handlers(&mut map);
     // Event type → the perspectives wanted (`null`: all); replaces the socket's interest.
     map.inline::<super::event_interest::WatchParams, bool>(super::event_interest::WATCH);
     map.inline::<NoParams, bool>(super::event_interest::UNWATCH);

@@ -174,7 +174,7 @@ fn perspective(owners: Option<Vec<String>>) -> String {
 /// What the parameters of a call refer to.
 struct Fixture {
     main_did: String,
-    user_email: String,
+    user_did: String,
     perspective: String,
     model_id: String,
     ai_session: String,
@@ -185,13 +185,13 @@ fn params(method: &str, fx: &Fixture) -> Value {
     let uuid = fx.perspective.as_str();
     match method {
         "agent.byDid" | "runtime.friendStatus" => json!({ "did": fx.main_did }),
-        "ai.session" => json!({ "id": fx.ai_session }),
         "ai.sessionMessages" => json!({ "sessionId": fx.ai_session }),
         "agent.byDIDs" => json!({ "dids": [fx.main_did] }),
         "agent.entanglementProofPreflight" => {
             json!({ "deviceKey": "leak-test-device", "deviceKeyType": "ethereum" })
         }
         "ai.getDefaultModel" => json!({ "modelType": "LLM" }),
+        "runtime.logTail" => json!({ "lines": 10 }),
         "ai.modelStatus" => json!({ "id": fx.model_id }),
         "expression.get" | "expression.getRaw" | "expression.interactions" => {
             json!({ "url": "literal://string:leak" })
@@ -205,17 +205,15 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "neighbourhood.onlineAgents"
         | "neighbourhood.otherAgents"
         | "perspective.get"
-        | "perspective.getAllShacl"
-        | "perspective.getShaclNames"
+        | "perspective.shapes"
         | "perspective.interpretationOverlays"
+        | "perspective.languageLog"
         | "perspective.queryLinks"
         | "perspective.snapshot"
         | "perspective.flowStates"
+        | "perspective.status"
         | "perspective.subjectClassesOf" => json!({ "uuid": uuid }),
-        "perspective.flowFired" => json!({ "uuid": uuid, "instance": "test://leak" }),
-        "perspective.getShacl" | "perspective.getShaclTargetClass" => {
-            json!({ "uuid": uuid, "name": "Leak" })
-        }
+        "perspective.flowFired" => json!({ "uuid": uuid, "instances": ["test://leak"] }),
         "perspective.getSubjectData" => {
             json!({ "uuid": uuid, "subjectClass": "Leak", "expressionAddress": "test://leak" })
         }
@@ -231,7 +229,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "runtime.verifySignature" => {
             json!({ "did": fx.main_did, "data": "leak", "signedData": "00" })
         }
-        "user.wallet" => json!({ "email": fx.user_email }),
+        "user.wallet" => json!({ "did": fx.user_did }),
         "sfu.getConfig" | "sfu.sfuPeerForNeighbourhood" | "sfu.sfuPeersForNeighbourhood" => {
             json!({ "neighbourhoodUrl": "neighbourhood://leak" })
         }
@@ -243,6 +241,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
+        "identity.keyOwner" => json!({ "key": "z6MkLeak" }),
         "identity.offers" => json!({ "request": {
             "req": {
                 "did": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
@@ -374,7 +373,7 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
 
     let main_perspective = perspective(None);
     let user_perspective = perspective(Some(vec![user_did.clone()]));
-    // An AI session of the main agent: the `ai.session`/`ai.sessionMessages` reads name it.
+    // An AI session of the main agent: the `ai.sessionMessages` read names it.
     let ai_session = id();
     Ad4mDb::with_global_instance(|db| {
         db.create_ai_session(&crate::ai_sessions::types::AiSession {
@@ -497,7 +496,7 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
 
     let fixture = Fixture {
         main_did,
-        user_email: user_email.clone(),
+        user_did: user_did.clone(),
         perspective: main_perspective.clone(),
         model_id: model_id.clone(),
         ai_session,

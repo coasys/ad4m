@@ -16,6 +16,8 @@ export interface JoinArgs {
   neighbourhoodUrl: string;
   room: string;
   name: string;
+  /** The fake camera's size; 320x240 when not given. */
+  video?: { width: number; height: number };
 }
 
 /** What a page received from one remote participant. */
@@ -53,12 +55,17 @@ export interface PageReport {
   topology: string | null;
   /** The remote participants' DIDs, as the session lists them. */
   participants: string[];
+  /** By agent DID. An agent listed twice (two sessions) shows the session listed last. */
   inbound: Record<string, Inbound>;
   /** The payload types this page sends on, from its `outbound-rtp` stats. */
   outbound: { audioPt: number | null; videoPt: number | null };
   sdp: SdpPayloadTypes[];
   /** Each live connection's states and candidates, for a failure's message. */
-  connections: { connection: string; ice: string; signaling: string; local: string[]; remote: string[]; pair: string | null }[];
+  connections: {
+    connection: string; ice: string; signaling: string; local: string[]; remote: string[]; pair: string | null;
+    /** This connection's video sender, to tell a sender that stopped from a path that dropped it. */
+    sendVideo: { direction: string | null; currentDirection: string | null; track: string | null; packetsSent: number; framesEncoded: number; limit: string | null } | null;
+  }[];
   joinError: string | null;
   sessionErrors: string[];
 }
@@ -103,19 +110,28 @@ export function installCallHarness(): void {
     }
   }, 50);
 
-  /** Put each participant's stream on a muted video element, as an app's tile does. */
+  /**
+   * One muted video element per session, as an app renders one tile per
+   * participant, and gone when its session is. Not one per agent: an agent
+   * listed twice (two devices, or a lost tab beside its successor) would
+   * have its two streams swapped on one element at every render, and
+   * headless WebKit's web process hangs or crashes on that churn.
+   */
+  const tiles = new Map<string, HTMLVideoElement>();
   const render = () => {
+    const listed = new Set<string>();
     for (const participant of session?.participants ?? []) {
-      let video = document.getElementById(participant.agentDid) as HTMLVideoElement | null;
+      listed.add(participant.participantId);
+      let video = tiles.get(participant.participantId);
       if (!video) {
         video = document.createElement("video");
-        video.id = participant.agentDid;
         video.muted = true;
         video.autoplay = true;
         video.playsInline = true;
         video.width = 160;
         video.height = 120;
         document.body.append(video);
+        tiles.set(participant.participantId, video);
       }
       if (video.srcObject !== participant.stream) {
         video.srcObject = participant.stream;
@@ -124,13 +140,19 @@ export function installCallHarness(): void {
       }
       for (const track of participant.stream.getAudioTracks()) meter(track);
     }
+    for (const [participantId, video] of tiles) {
+      if (listed.has(participantId)) continue;
+      video.srcObject = null;
+      video.remove();
+      tiles.delete(participantId);
+    }
   };
 
   const canvas = document.createElement("canvas");
   canvas.width = 32;
   canvas.height = 24;
-  const luma = (did: string): number | null => {
-    const video = document.getElementById(did) as HTMLVideoElement | null;
+  const luma = (participantId: string): number | null => {
+    const video = tiles.get(participantId);
     if (!video || video.videoWidth === 0) return null;
     const context = canvas.getContext("2d", { willReadFrequently: true })!;
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -167,7 +189,7 @@ export function installCallHarness(): void {
       session.on("error", (error: any) => { sessionErrors.push(String(error?.message ?? error)); });
       for (const event of ["participant-joined", "stream-added", "participant-updated"]) session.on(event, render);
       setInterval(render, 500);
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 320, height: 240 } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: args.video ?? { width: 320, height: 240 } });
       // Not awaited: a join that never completes shows in the reports, within the test's bound.
       session.join(stream).catch((error: any) => { joinError = String(error?.message ?? error); });
     } catch (error: any) {
@@ -183,7 +205,7 @@ export function installCallHarness(): void {
       const tracks = new Set(participant.stream.getTracks().map((t: MediaStreamTrack) => t.id));
       const counts: Inbound = {
         audioPackets: 0, videoPackets: 0, framesDecoded: 0, frameWidth: 0,
-        audioPt: null, videoPt: null, audioPeak: 0, audioMeter: "web-audio", luma: luma(participant.agentDid),
+        audioPt: null, videoPt: null, audioPeak: 0, audioMeter: "web-audio", luma: luma(participant.participantId),
       };
       let decodedLevel = 0;
       for (const pc of live) {
@@ -245,7 +267,27 @@ export function installCallHarness(): void {
           pair = `${describe(stats.get(s.localCandidateId))} -> ${describe(stats.get(s.remoteCandidateId))}`;
         }
       });
-      connectionReports.push({ connection: pc.connectionState, ice: pc.iceConnectionState, signaling: pc.signalingState, local, remote, pair });
+      // The video transceiver this connection sends on: its direction, its track, and what it encoded and sent.
+      let sendVideo: PageReport["connections"][number]["sendVideo"] = null;
+      const videoTransceiver = pc.getTransceivers().find((t) => t.sender.track?.kind === "video");
+      if (videoTransceiver) {
+        const sender = videoTransceiver.sender;
+        sendVideo = {
+          direction: videoTransceiver.direction,
+          currentDirection: videoTransceiver.currentDirection,
+          track: sender.track ? `${sender.track.readyState}${sender.track.muted ? " muted" : ""}${sender.track.enabled ? "" : " disabled"}` : null,
+          packetsSent: 0,
+          framesEncoded: 0,
+          limit: null,
+        };
+        (await sender.getStats()).forEach((s: any) => {
+          if (s.type !== "outbound-rtp" || s.kind !== "video") return;
+          sendVideo!.packetsSent += s.packetsSent ?? 0;
+          sendVideo!.framesEncoded += s.framesEncoded ?? 0;
+          sendVideo!.limit ??= s.qualityLimitationReason ?? null;
+        });
+      }
+      connectionReports.push({ connection: pc.connectionState, ice: pc.iceConnectionState, signaling: pc.signalingState, local, remote, pair, sendVideo });
     }
     return {
       state: session?.getState() ?? "none",

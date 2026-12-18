@@ -53,6 +53,36 @@ pub enum Principal {
     Agent(AgentContext),
     /// No token: may request a capability, and sign up or log in when multi-user mode is on.
     Anonymous,
+    /// The custody credential on a loopback listener of an executor started with
+    /// `--custody-channel`: the custody service beside it. Not the operator: it holds no
+    /// capability, reaches only the custody calls (`identity::custody::CUSTODY_METHODS`) and
+    /// the events for the operator on this machine, and acts as the main agent there.
+    Custody,
+}
+
+/// How the operator proved it is the operator: where an operator session's role comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorSource {
+    /// It presented the admin credential.
+    Credential,
+    /// It presented no token on a loopback listener of an executor without an admin
+    /// credential (#1059).
+    Loopback,
+    /// It holds a grant with the operator role, from a login with a device key of the
+    /// operator record's identity. Never the operator on this machine, whatever listener it
+    /// arrived on: local-only methods refuse it.
+    Key,
+}
+
+impl OperatorSource {
+    /// The wire name (`user.currentSession`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OperatorSource::Credential => "credential",
+            OperatorSource::Loopback => "loopback",
+            OperatorSource::Key => "key",
+        }
+    }
 }
 
 /// Why a token opens no session.
@@ -113,9 +143,19 @@ pub struct Session {
     caps: Vec<Capability>,
     /// The grant the token acts within. `None` for the operator and anonymous callers.
     grant: Option<Arc<LiveGrant>>,
-    /// The DID of the agent the session acts as. A grant's is set at open; the main agent's
-    /// is read once it exists for the operator (a socket can open before `agent.generate()`).
+    /// The DID of the managed agent the session acts as, set at open (or by
+    /// [`Session::with_did`]). Unset for the main agent: its DID changes at a re-key, so
+    /// [`Session::acts_as_did`] reads it through `main_did`.
     did: OnceLock<String>,
+    /// The main agent's DID as this session last read it, with the main key's generation
+    /// then (`agent::rekey::main_key_generation`). A socket can open before
+    /// `agent.generate()`, and the DID changes at `identity.rekey`.
+    main_did: Arc<std::sync::RwLock<Option<(u64, String)>>>,
+    /// Who can connect to the listener the session arrived on. An in-process session has no
+    /// listener and reads as `Network`, so it is never the operator on this machine.
+    reach: ListenerReach,
+    /// How the operator proved it is the operator; `None` for every other caller.
+    operator_source: Option<OperatorSource>,
 }
 
 impl Session {
@@ -125,17 +165,33 @@ impl Session {
         admin_credential: &Option<Secret>,
         reach: ListenerReach,
     ) -> Result<Session, AuthError> {
+        // The custody credential first: it differs from the admin credential (`run` refuses
+        // the two equal), and only an executor serving the custody channel has one. It is for
+        // the custody service on this machine: on a listener the network reaches it is not
+        // compared at all, so there it gets the answer of any wrong token and a caller cannot
+        // test a guess.
+        if reach == ListenerReach::Loopback && crate::config::is_custody_credential(token) {
+            return Ok(Session {
+                reach,
+                ..Session::without_token(Principal::Custody, vec![])
+            });
+        }
         if is_admin_credential_token_on(token, admin_credential, reach) {
-            return Ok(Session::without_token(
-                Principal::Operator,
-                vec![ALL_CAPABILITY.clone()],
-            ));
+            let source = match admin_credential {
+                Some(_) => OperatorSource::Credential,
+                None => OperatorSource::Loopback,
+            };
+            return Ok(Session {
+                reach,
+                operator_source: Some(source),
+                ..Session::without_token(Principal::Operator, vec![ALL_CAPABILITY.clone()])
+            });
         }
         if token.is_empty() {
-            return Ok(Session::without_token(
-                Principal::Anonymous,
-                anonymous_capabilities(),
-            ));
+            return Ok(Session {
+                reach,
+                ..Session::without_token(Principal::Anonymous, anonymous_capabilities())
+            });
         }
 
         // Checking a token needs the wallet's signing key. A locked wallet says nothing about
@@ -154,31 +210,45 @@ impl Session {
         })?;
 
         let grant = grant_for(&claims)?;
+        if grant.is_operator() {
+            // The operator role a key login carries: the operator, within the grant, so it
+            // ends when the grant does.
+            return Ok(Session {
+                principal: Principal::Operator,
+                caps: vec![ALL_CAPABILITY.clone()],
+                grant: Some(grant),
+                did: OnceLock::new(),
+                main_did: Default::default(),
+                reach,
+                operator_source: Some(OperatorSource::Key),
+            });
+        }
         let did = OnceLock::new();
-        match grant.agent.managed_did() {
-            Some(agent_did) => {
-                let _ = did.set(agent_did.to_string());
-            }
-            None if !grant.did.is_empty() => {
-                let _ = did.set(grant.did.clone());
-            }
-            None => {}
+        if let Some(agent_did) = grant.agent.managed_did() {
+            let _ = did.set(agent_did.to_string());
         }
         Ok(Session {
             principal: Principal::Agent(grant.agent.clone()),
             caps: grant.caps.clone(),
             grant: Some(grant),
             did,
+            main_did: Default::default(),
+            reach,
+            operator_source: None,
         })
     }
 
     /// A session without a token: the operator, an anonymous caller, or an in-process agent.
+    /// It reads as arriving on a network listener until the caller sets its reach.
     fn without_token(principal: Principal, caps: Vec<Capability>) -> Session {
         Session {
             principal,
             caps,
             grant: None,
             did: OnceLock::new(),
+            main_did: Default::default(),
+            reach: ListenerReach::Network,
+            operator_source: None,
         }
     }
 
@@ -195,6 +265,8 @@ impl Session {
 
     /// This session with `did` as the DID of the agent it acts as: for an in-process session
     /// whose caller knows the DID already (a perspective's owner list names it).
+    // Only the native event stream reaches for a session's DID like this.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn with_did(self, did: &str) -> Session {
         Session {
             did: OnceLock::from(did.to_string()),
@@ -222,22 +294,31 @@ impl Session {
         }
     }
 
-    /// Completes when the session stops holding: its grant ends or its token expires, so an
-    /// idle socket closes at expiry as it does at a revocation. Never for the operator and
-    /// anonymous callers.
+    /// Completes when the session stops holding: its grant ends or expires, so an idle socket
+    /// closes at expiry as it does at a revocation. It watches the grant's expiry, not the
+    /// token's: a renewal moves the expiry, and the socket stays open. Never for the admin
+    /// credential, the loopback operator and anonymous callers.
     pub fn over(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let grant = self.grant.clone();
         async move {
             let Some(grant) = grant else {
                 return std::future::pending().await;
             };
-            let expired = grant
-                .expires_at
-                .saturating_add(TOKEN_EXPIRY_LEEWAY_SECONDS + 1);
-            let wait = std::time::Duration::from_secs(expired.saturating_sub(super::grants::now()));
-            tokio::select! {
-                _ = grant.ended.cancelled() => {}
-                _ = tokio::time::sleep(wait) => {}
+            loop {
+                // The clock first: a renewal that commits after it moves the expiry the next
+                // line reads, so the clock never passes an expiry the grant no longer has.
+                let now = super::grants::now();
+                let expired = grant
+                    .expires_at()
+                    .saturating_add(TOKEN_EXPIRY_LEEWAY_SECONDS + 1);
+                if now >= expired {
+                    return;
+                }
+                let wait = std::time::Duration::from_secs(expired - now);
+                tokio::select! {
+                    _ = grant.ended.cancelled() => return,
+                    _ = crate::rt::time::sleep(wait) => {}
+                }
             }
         }
     }
@@ -263,7 +344,27 @@ impl Session {
         self.principal == Principal::Operator
     }
 
-    /// Whether the caller presented a credential: the operator or a grant on an agent.
+    /// Whether the caller is the operator on this machine: the operator on a loopback
+    /// listener, by the admin credential or by no token there. The one test of a method
+    /// registered `.local_only()`. A grant is never on this machine in this sense, whatever
+    /// its capabilities, and neither is the admin credential on a listener that the network
+    /// reaches. An operator from a key login is not either, even on a loopback listener: a
+    /// forwarded port makes a remote device key look local.
+    pub fn is_operator_on_this_machine(&self) -> bool {
+        self.is_operator()
+            && self.reach == ListenerReach::Loopback
+            && self.operator_source != Some(OperatorSource::Key)
+    }
+
+    /// Whether the caller is the custody service: the custody credential, on a loopback
+    /// listener (`Session::open` refuses it on any other). The one test of the custody channel
+    /// (`identity::custody::admit`) and of dispatch's custody allowlist.
+    pub fn is_custody(&self) -> bool {
+        self.principal == Principal::Custody && self.reach == ListenerReach::Loopback
+    }
+
+    /// Whether the caller presented a credential: the operator, the custody service or a
+    /// grant on an agent.
     pub fn is_authenticated(&self) -> bool {
         self.principal != Principal::Anonymous
     }
@@ -273,15 +374,37 @@ impl Session {
         self.caps.clone()
     }
 
-    /// The grant the session acts within. `None` for the operator and anonymous callers.
+    /// The grant the session acts within. `None` for the admin credential, the loopback
+    /// operator and anonymous callers; an operator from a key login has its grant.
     pub fn grant(&self) -> Option<&Arc<LiveGrant>> {
         self.grant.as_ref()
     }
 
-    /// A user session's grant: what `user.logout` revokes.
+    /// Where the operator role comes from; `None` unless [`Session::is_operator`].
+    pub fn operator_source(&self) -> Option<OperatorSource> {
+        self.operator_source
+    }
+
+    /// The device key behind the session's grant, when a key login made it: not a binding
+    /// the grant inherited from the session that approved it (`KeyBinding::delegated` —
+    /// such a grant is no key session; `revoke_key` and `revoke_identity` still reach it
+    /// through `grant().key`).
+    pub fn key_binding(&self) -> Option<&super::grants::KeyBinding> {
+        self.grant
+            .as_ref()
+            .and_then(|g| g.key.as_ref())
+            .filter(|k| !k.delegated())
+    }
+
+    /// The id of the session's grant.
+    pub fn grant_id(&self) -> Option<&TokenId> {
+        self.grant.as_ref().map(|g| &g.id)
+    }
+
+    /// A user session's grant: what `user.revokeAllSessions` reads.
     pub fn user_grant(&self) -> Option<&Arc<LiveGrant>> {
         match &self.principal {
-            Principal::Agent(AgentContext::Managed { .. }) => self.grant.as_ref(),
+            Principal::Agent(agent) if agent.managed_did().is_some() => self.grant.as_ref(),
             _ => None,
         }
     }
@@ -300,23 +423,40 @@ impl Session {
     pub fn acts_as(&self) -> AgentContext {
         match &self.principal {
             Principal::Agent(agent) => agent.clone(),
-            Principal::Operator | Principal::Anonymous => AgentContext::main_agent(),
+            Principal::Operator | Principal::Custody | Principal::Anonymous => {
+                AgentContext::main_agent()
+            }
         }
     }
 
     /// The DID of the agent the session acts as: a managed agent's own DID, the main
     /// agent's for the operator and for grants on the main agent. `None` for an anonymous
-    /// caller, and for the main agent until it has a DID.
-    pub fn acts_as_did(&self) -> Option<&str> {
+    /// caller, and for the main agent until it has a DID. The main agent's DID is read again
+    /// after a re-key.
+    pub fn acts_as_did(&self) -> Option<String> {
         if self.principal == Principal::Anonymous {
             return None;
         }
-        if self.did.get().is_none() {
-            if let Ok(did) = did_for_context(&self.acts_as()) {
-                let _ = self.did.set(did);
+        if let Some(did) = self.did.get() {
+            return Some(did.clone());
+        }
+        let context = self.acts_as();
+        if !context.is_main_agent() {
+            return did_for_context(&context).ok();
+        }
+        let generation = super::rekey::main_key_generation();
+        if let Ok(cached) = self.main_did.read() {
+            if let Some((seen, did)) = cached.as_ref() {
+                if *seen == generation {
+                    return Some(did.clone());
+                }
             }
         }
-        self.did.get().map(String::as_str)
+        let did = did_for_context(&context).ok()?;
+        if let Ok(mut cached) = self.main_did.write() {
+            *cached = Some((generation, did.clone()));
+        }
+        Some(did)
     }
 
     /// Whether this session's event stream delivers `event`: the session is in the event's
@@ -326,13 +466,23 @@ impl Session {
     /// every perspective the main agent owns. The operator acts as the main agent too: it gets
     /// the main agent's events, not every agent's. The stream itself ends once
     /// [`Session::check`] fails.
+    // Only the native event stream asks this; under wasm32 `events_ws` names it
+    // but the socket that drives the stream is absent.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn may_receive(&self, event: &Event) -> bool {
+        // The custody service holds no capability: it gets the events for the operator on
+        // this machine (`link-ticket`, `inbox-message`), which its calls follow, and no other.
+        if self.principal == Principal::Custody {
+            return self.is_custody() && event.audience == Audience::LocalOperator;
+        }
         let in_audience = match &event.audience {
             Audience::Everyone => true,
             Audience::Operator => self.is_operator(),
-            Audience::Dids(dids) => self
-                .acts_as_did()
-                .is_some_and(|did| dids.iter().any(|d| d == did)),
+            Audience::LocalOperator => self.is_operator_on_this_machine(),
+            Audience::Dids(dids) => self.acts_as_did().is_some_and(|did| dids.contains(&did)),
+            Audience::DidsAndOperator(dids) => {
+                self.is_operator() || self.acts_as_did().is_some_and(|did| dids.contains(&did))
+            }
         };
         in_audience && self.may(&event.capability)
     }
@@ -380,8 +530,16 @@ impl Session {
             ))),
             _ => None,
         };
+        // The operator holds the admin credential and calls on a loopback listener, as the
+        // desktop shell and `ad4m-executor` subcommands do.
+        let (reach, operator_source) = match principal {
+            Principal::Operator => (ListenerReach::Loopback, Some(OperatorSource::Credential)),
+            _ => (ListenerReach::Network, None),
+        };
         Session {
             grant,
+            reach,
+            operator_source,
             ..Session::without_token(principal, caps)
         }
     }
@@ -389,6 +547,46 @@ impl Session {
     /// This session with `caps` as its capabilities.
     pub(crate) fn with_caps(self, caps: Vec<Capability>) -> Session {
         Session { caps, ..self }
+    }
+
+    /// This session, arriving on a listener that the network reaches.
+    pub(crate) fn on_network(self) -> Session {
+        Session {
+            reach: ListenerReach::Network,
+            ..self
+        }
+    }
+
+    /// This operator session, proved by no token on a loopback listener of an executor
+    /// without an admin credential.
+    pub(crate) fn without_credential(self) -> Session {
+        Session {
+            operator_source: Some(OperatorSource::Loopback),
+            ..self
+        }
+    }
+
+    /// This session as the custody service's, as `Session::open` gives the custody credential
+    /// on this session's listener: no capability, no operator source.
+    pub(crate) fn as_custody(&self) -> Session {
+        Session {
+            principal: Principal::Custody,
+            caps: vec![],
+            grant: None,
+            operator_source: None,
+            ..self.clone()
+        }
+    }
+
+    /// This operator session, from a key login: the operator role within a grant with that
+    /// role, as `Session::open` gives a device key of the operator record's identity.
+    pub(crate) fn with_key_login(self) -> Session {
+        let grant =
+            LiveGrant::for_test("key-login", AgentContext::main_agent(), u64::MAX).operator_role();
+        Session {
+            operator_source: Some(OperatorSource::Key),
+            ..self.with_grant(Arc::new(grant))
+        }
     }
 
     /// This session within `grant`.
@@ -476,6 +674,171 @@ mod resolution_tests {
         assert!(
             !remote.may(&ALL_CAPABILITY),
             "#1059: no operator over the network"
+        );
+    }
+
+    /// `.local_only()` admits the operator on a loopback listener only: the admin credential
+    /// on a network listener is the operator, but not on this machine.
+    #[test]
+    fn only_the_operator_on_a_loopback_listener_is_on_this_machine() {
+        let local = Session::open(ADMIN, &admin(), ListenerReach::Loopback).unwrap();
+        assert!(local.is_operator_on_this_machine());
+        assert_eq!(local.operator_source(), Some(OperatorSource::Credential));
+
+        let remote = Session::open(ADMIN, &admin(), ListenerReach::Network).unwrap();
+        assert!(remote.is_operator());
+        assert!(!remote.is_operator_on_this_machine());
+
+        let tokenless = Session::open("", &None, ListenerReach::Loopback).unwrap();
+        assert!(tokenless.is_operator_on_this_machine());
+        assert_eq!(tokenless.operator_source(), Some(OperatorSource::Loopback));
+
+        let anonymous = Session::open("", &admin(), ListenerReach::Loopback).unwrap();
+        assert!(!anonymous.is_operator_on_this_machine());
+        assert_eq!(anonymous.operator_source(), None);
+    }
+
+    /// An operator from a key login is never on this machine, even on a loopback listener (a
+    /// forwarded port makes a remote device key look local): `.local_only()` refuses it.
+    #[test]
+    fn an_operator_from_a_key_login_is_not_on_this_machine_on_a_loopback_listener() {
+        let key = Session::for_test(Principal::Operator).with_key_login();
+        assert_eq!(key.reach, ListenerReach::Loopback);
+        assert!(key.is_operator());
+        assert_eq!(key.operator_source(), Some(OperatorSource::Key));
+        assert!(!key.is_operator_on_this_machine());
+        assert!(!key.on_network().is_operator_on_this_machine());
+    }
+
+    /// The custody credential opens a custody session on a loopback listener, only on an
+    /// executor started with `--custody-channel`: not the operator, with no capability. The
+    /// admin credential stays a credential session there.
+    #[test]
+    fn the_custody_credential_opens_a_custody_session_only_with_the_channel() {
+        ensure_db();
+        // Without the channel the credential is read as a token, which needs the wallet.
+        setup_wallet();
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let with = |channel: Option<bool>| {
+            crate::config::set_global_config(crate::Ad4mConfig {
+                custody_channel: channel,
+                admin_credential: admin(),
+                custody_credential: Some("custody-secret".into()),
+                ..Default::default()
+            })
+        };
+
+        with(Some(true));
+        let custody = Session::open("custody-secret", &admin(), ListenerReach::Loopback).unwrap();
+        let admin_local = Session::open(ADMIN, &admin(), ListenerReach::Loopback).unwrap();
+        with(None);
+        let no_channel = Session::open("custody-secret", &admin(), ListenerReach::Loopback);
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+
+        assert_eq!(custody.principal, Principal::Custody);
+        assert!(custody.is_custody());
+        assert!(
+            !custody.is_operator(),
+            "the custody service is not the operator"
+        );
+        assert!(!custody.is_operator_on_this_machine());
+        assert_eq!(custody.operator_source(), None);
+        assert!(custody.capabilities().is_empty(), "it holds no capability");
+        assert_eq!(custody.acts_as(), AgentContext::main_agent());
+        assert_eq!(
+            admin_local.operator_source(),
+            Some(OperatorSource::Credential)
+        );
+        // Without the channel the custody credential is no credential: the token does not
+        // decode as a grant.
+        assert!(!no_channel.is_ok_and(|s| s.is_operator() || s.is_custody()));
+    }
+
+    /// A listener the network reaches answers the custody credential exactly as a wrong token
+    /// of the same shape, so a remote caller learns nothing about a guess.
+    #[test]
+    fn the_custody_credential_on_a_network_listener_reads_as_any_wrong_token() {
+        ensure_db();
+        setup_wallet();
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let custody = uuid::Uuid::new_v4().to_string();
+        crate::config::set_global_config(crate::Ad4mConfig {
+            custody_channel: Some(true),
+            admin_credential: admin(),
+            custody_credential: Some(custody.as_str().into()),
+            ..Default::default()
+        });
+        let remote =
+            |token: &str| Session::open(token, &admin(), ListenerReach::Network).unwrap_err();
+        let right = remote(&custody);
+        let wrong = remote(&uuid::Uuid::new_v4().to_string());
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+
+        // Equal errors: the same close code and the same text.
+        assert_eq!(right, wrong);
+    }
+
+    /// The custody service gets the events for the operator on this machine (`link-ticket`,
+    /// `inbox-message`, which its calls follow), though it holds no capability, and no other.
+    #[test]
+    fn a_custody_session_receives_only_the_events_for_the_operator_on_this_machine() {
+        use crate::events::Topic;
+        let custody = Session::for_test(Principal::Operator).as_custody();
+        let event = |audience| Event::new(Topic::LinkTicket, audience, serde_json::Value::Null);
+        assert!(custody.may_receive(&event(Audience::LocalOperator)));
+        assert!(custody.may_receive(&Event::new(
+            Topic::InboxMessage,
+            Audience::LocalOperator,
+            serde_json::Value::Null
+        )));
+        assert!(!custody.may_receive(&event(Audience::Operator)));
+        assert!(!custody.may_receive(&event(Audience::Everyone)));
+        assert!(!custody
+            .clone()
+            .on_network()
+            .may_receive(&event(Audience::LocalOperator)));
+    }
+
+    /// The custody credential exists for the custody calls on this machine: it is refused off
+    /// loopback and holds no capability, so it is never a second administrator.
+    #[test]
+    fn the_custody_credential_is_no_operator_off_loopback_or_outside_the_custody_calls() {
+        ensure_db();
+        // A network listener reads the credential as a token, which needs the wallet.
+        setup_wallet();
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::config::set_global_config(crate::Ad4mConfig {
+            custody_channel: Some(true),
+            admin_credential: admin(),
+            custody_credential: Some("custody-secret".into()),
+            ..Default::default()
+        });
+        let remote = Session::open("custody-secret", &admin(), ListenerReach::Network);
+        let local = Session::open("custody-secret", &admin(), ListenerReach::Loopback).unwrap();
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+
+        assert!(
+            !remote.is_ok_and(|s| s.is_operator()),
+            "the custody credential is an operator on a network listener"
+        );
+        assert!(
+            !local.may(&crate::agent::capabilities::AGENT_UPDATE_CAPABILITY),
+            "the custody session may update the agent (it holds every capability)"
         );
     }
 
@@ -595,8 +958,10 @@ mod resolution_tests {
         let mut sessions = open();
         let multi_user = MultiUserMode::on();
         // Multi-user mode starts on a fresh database: the user signs up there too.
-        crate::db::Ad4mDb::with_global_instance(|db| db.add_user(email, &expected_did, "pw"))
-            .unwrap();
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.add_user(&expected_did, Some(email), Some("pw"))
+        })
+        .unwrap();
         sessions.extend(open());
         drop(multi_user);
 
@@ -606,7 +971,10 @@ mod resolution_tests {
                 Principal::Agent(AgentContext::managed(expected_did.clone()))
             );
             assert_eq!(session.managed_did(), Some(expected_did.as_str()));
-            assert_eq!(session.acts_as_did(), Some(expected_did.as_str()));
+            assert_eq!(
+                session.acts_as_did().as_deref(),
+                Some(expected_did.as_str())
+            );
             assert_eq!(caps(&session), caps_of(get_user_default_capabilities()));
             assert!(!session.is_operator());
             assert!(
@@ -614,7 +982,7 @@ mod resolution_tests {
                 "a user never holds every capability"
             );
             assert!(
-                session.grant().is_some_and(|g| g.expires_at > 0),
+                session.grant().is_some_and(|g| g.expires_at() > 0),
                 "a user token expires"
             );
             assert!(session.check().is_ok());
@@ -718,7 +1086,7 @@ mod resolution_tests {
             session.principal,
             Principal::Agent(AgentContext::managed(did.clone()))
         );
-        assert_eq!(session.acts_as_did(), Some(did.as_str()));
+        assert_eq!(session.acts_as_did().as_deref(), Some(did.as_str()));
         let signed = crate::agent::create_signed_expression(
             serde_json::json!({ "x": 1 }),
             &session.acts_as(),
@@ -951,7 +1319,7 @@ mod resolution_tests {
         let main = Session::open(&main_token, &admin(), ListenerReach::Network).unwrap();
         assert!(matches!(&main.principal, Principal::Agent(agent) if agent.is_main_agent()));
         assert!(main.acts_as().is_main_agent());
-        assert_eq!(main.acts_as_did(), Some(main_did.as_str()));
+        assert_eq!(main.acts_as_did().as_deref(), Some(main_did.as_str()));
         assert_eq!(main.managed_did(), None, "the main agent has no user");
         assert_eq!(
             caps(&main),
@@ -962,7 +1330,7 @@ mod resolution_tests {
         let user = Session::open(&user_token, &admin(), ListenerReach::Network).unwrap();
         assert!(matches!(&user.principal, Principal::Agent(agent) if !agent.is_main_agent()));
         assert_eq!(user.acts_as(), AgentContext::managed(user_did.clone()));
-        assert_eq!(user.acts_as_did(), Some(user_did.as_str()));
+        assert_eq!(user.acts_as_did().as_deref(), Some(user_did.as_str()));
         assert_eq!(caps(&user), caps_of(get_user_default_capabilities()));
 
         for grant in [&main, &user] {
@@ -974,7 +1342,7 @@ mod resolution_tests {
         let operator = Session::open(ADMIN, &admin(), ListenerReach::Network).unwrap();
         assert!(operator.is_authenticated());
         assert_eq!(operator.acts_as(), AgentContext::main_agent());
-        assert_eq!(operator.acts_as_did(), Some(main_did.as_str()));
+        assert_eq!(operator.acts_as_did().as_deref(), Some(main_did.as_str()));
         assert_eq!(operator.managed_did(), None);
         assert!(operator.grant().is_none());
     }

@@ -8,10 +8,13 @@ import type { AiEndpointStatusEvent } from "./AiEndpointStatusEvent";
 import type { Apps } from "./Apps";
 import type { AutoProcessorEvent } from "./AutoProcessorEvent";
 import type { AutoProcessorNeighbourhoodState } from "./AutoProcessorNeighbourhoodState";
+import type { ConfigChanged } from "./ConfigChanged";
 import type { ExceptionOccurredEvent } from "./ExceptionOccurredEvent";
 import type { FlowStateChangedEvent } from "./FlowStateChangedEvent";
 import type { HostingUserInfo } from "./HostingUserInfo";
 import type { IdentityForkEvent } from "./IdentityForkEvent";
+import type { InboxMessageEvent } from "./InboxMessageEvent";
+import type { LinkTicketEvent } from "./LinkTicketEvent";
 import type { LocalAiProgress } from "./LocalAiProgress";
 import type { ModelStatusEvent } from "./ModelStatusEvent";
 import type { NeighbourhoodSignalFilter } from "./NeighbourhoodSignalFilter";
@@ -60,6 +63,9 @@ export interface EventMap {
   "sfu-session-replaced": SfuSessionReplaced;
   "flow-state-changed": FlowStateChangedEvent;
   "identity-fork": IdentityForkEvent;
+  "config-changed": ConfigChanged;
+  "link-ticket": LinkTicketEvent;
+  "inbox-message": InboxMessageEvent;
 }
 
 export type EventName = keyof EventMap;
