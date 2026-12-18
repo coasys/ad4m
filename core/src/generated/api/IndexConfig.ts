@@ -11,6 +11,8 @@ export type IndexConfig = {
  */
 url: string, 
 /**
- * `false`: no call leaves for the index.
+ * `false`: no call leaves for the index, a withdrawal included. To take a listing down,
+ * call `index.withdraw` first, then turn the index off: a listing left standing stays until
+ * the index's health check stops matching `host.info`.
  */
 enabled: boolean, };

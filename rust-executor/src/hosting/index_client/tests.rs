@@ -63,7 +63,9 @@ pub(crate) struct Fake {
     /// Answer 401 `unauthorized` to the next authenticated call.
     expire_next: Mutex<bool>,
     /// Refuse sign-in as `not-allowed`.
-    refuse_sign_in: Mutex<bool>,
+    pub(crate) refuse_sign_in: Mutex<bool>,
+    /// Refuse the next `PUT /listing` as 422 `invalid`, taking nothing.
+    pub(crate) reject_publish: Mutex<bool>,
     /// Keep the next published listing, then answer 500: the index took it, the answer is lost.
     pub(crate) lose_publish_answer: Mutex<bool>,
     /// Answer 500 to `GET /me`.
@@ -177,6 +179,9 @@ async fn put_listing(
     Json(draft): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorise(&f, &h)?;
+    if std::mem::take(&mut *f.reject_publish.lock().unwrap()) {
+        return Err(error(422, "invalid"));
+    }
     let view = own(&draft);
     *f.listing.lock().unwrap() = Some(view.clone());
     if std::mem::take(&mut *f.lose_publish_answer.lock().unwrap()) {
@@ -499,4 +504,18 @@ fn a_url_with_a_query_or_a_fragment_is_refused() {
         let err = IndexClient::new(url).err().unwrap();
         assert!(matches!(err, IndexError::Malformed(_)), "{url}: {err}");
     }
+}
+
+#[test]
+fn a_session_debug_leaves_the_token_out() {
+    let s = IndexSession {
+        token: "secret-token".into(),
+        expires_at: 1,
+        scid: SCID.into(),
+        run_by_coasys: false,
+        index_url: "http://i.example/v1/index".into(),
+    };
+    let shown = format!("{s:?}");
+    assert!(!shown.contains("secret-token"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
 }
