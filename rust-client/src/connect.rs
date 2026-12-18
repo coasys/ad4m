@@ -459,8 +459,8 @@ fn read_executor_ports(files: &[PathBuf]) -> Vec<u16> {
 /// (`runtime.info.network.seedHash`) is part of the key: one URL that answers
 /// for two networks — one folder seen by two networks — keeps two tokens, and
 /// a token minted on one is never presented to the other. A key written before
-/// the seed joined (`url|app`) still reads, and is moved to its seeded spelling
-/// by the first lookup.
+/// the seed joined (`url|app`) belongs to no network: it is ignored, never
+/// read and never moved.
 ///
 /// A pre-version client shares the directory and writes [`LEGACY_STORE_FILE`].
 /// That file is imported into [`SESSIONS_FILE`] and left in place, so a later
@@ -497,8 +497,10 @@ struct StoreFile {
     /// Sessions keyed by the package version that wrote them.
     #[serde(default)]
     versions: BTreeMap<String, VersionSession>,
-    /// A file from before the version rule. Folded into the current version
-    /// when `versions` is empty. Not written back.
+    /// A file from before the version rule. `urls` is folded into the
+    /// current version when `versions` is empty; `tokens` is dropped — its
+    /// `url|app` keys predate the seed and belong to no network. Neither is
+    /// written back.
     #[serde(default, skip_serializing)]
     urls: BTreeMap<String, RememberedUrl>,
     #[serde(default, skip_serializing)]
@@ -600,22 +602,24 @@ impl TokenStore {
         Ok(StoreFile::default())
     }
 
-    /// Move a pre-version `{tokens, urls}` file into this version when no
-    /// versioned session is stored yet. A file that already has `versions`
-    /// drops the legacy maps in memory so a later write does not keep them.
+    /// Move a pre-version `urls` map into this version when no versioned
+    /// session is stored yet. The legacy `tokens` map is dropped, not folded:
+    /// every key in it predates the seed — `url|app`, or a field with a raw
+    /// `|` posing as `url|seed|app` — and no network may claim one. A file
+    /// that already has `versions` drops the legacy maps in memory so a later
+    /// write does not keep them.
     fn fold_legacy(&self, store: &mut StoreFile) {
-        if store.tokens.is_empty() && store.urls.is_empty() {
-            return;
-        }
-        if !store.versions.is_empty() {
-            store.tokens.clear();
+        store.tokens.clear();
+        if store.versions.is_empty() {
+            if store.urls.is_empty() {
+                return;
+            }
+            let session = store.versions.entry(self.version.clone()).or_default();
+            session.urls.append(&mut store.urls);
+            store.legacy_folded = true;
+        } else {
             store.urls.clear();
-            return;
         }
-        let session = store.versions.entry(self.version.clone()).or_default();
-        session.tokens.append(&mut store.tokens);
-        session.urls.append(&mut store.urls);
-        store.legacy_folded = true;
     }
 
     /// Create the directory if needed and force it private (0700 on Unix).
@@ -689,9 +693,10 @@ impl TokenStore {
     /// When this version has none, the newest older version of the same minor
     /// line that stored one for this executor and seed is copied here and
     /// removed from those older versions (`#1610`). `ws://` and `http://` name
-    /// one executor; a seed-less `url|app` key an older client wrote counts as
-    /// this seed's and is moved to its seeded spelling. An empty token does
-    /// not count. A read that finds nothing does not create the store.
+    /// one executor; a seed-less `url|app` key an older client wrote belongs
+    /// to no network and is ignored — never read and never moved. An empty
+    /// token does not count. A read that finds nothing does not create the
+    /// store.
     pub fn token(&self, url: &str, seed: &str, app: &str) -> Result<Option<String>> {
         let loaded = self.load()?;
         let canonical_key = session_key(url, seed, app);
@@ -728,7 +733,7 @@ impl TokenStore {
 
     /// The seed hashes a token is stored under for this executor + app: the
     /// networks this executor URL has logged in as. A seed-less `url|app` key
-    /// names none — it is adopted under the first seed that reads it.
+    /// names none.
     pub fn stored_seeds(&self, url: &str, app: &str) -> Result<Vec<String>> {
         let store = self.load()?;
         let Some(session) = store.versions.get(&self.version) else {
@@ -757,10 +762,10 @@ impl TokenStore {
         let key = Self::key(&canonical, &seed, &app);
         self.transact(move |store| {
             let session = store.versions.entry(version).or_default();
-            // Drop any other spelling of this executor + seed, including a
-            // seed-less `url|app` an older client wrote (claimed as this
-            // seed's) and one that still carries a password or a query.
-            // Another network's key for the same executor stays.
+            // Drop any other spelling of this executor + seed — one that
+            // still carries a password or a query. Another network's key for
+            // the same executor stays, and a seed-less `url|app` an older
+            // client wrote is no network's: it is left alone, unread.
             let extras = session
                 .tokens
                 .keys()
@@ -1177,27 +1182,16 @@ fn host_is_loopback(parsed: &reqwest::Url) -> bool {
 }
 
 /// `key` is a spelling of this executor + network + app: the seeded
-/// `url|seed|app` (any escaping), or the seed-less `url|app` an older client
-/// wrote — the first seed that reads it claims it.
+/// `url|seed|app` (any escaping). A seed-less `url|app` an older client wrote
+/// is no network's and never matches.
 fn key_matches(key: &str, url: &str, seed: &str, app: &str) -> bool {
     if key == session_key(url, seed, app) {
         return true;
     }
     let (stored_url, stored_seed, stored_app) = key_parts(key);
-    if stored_seed.is_some_and(|s| unescape(s) == seed)
+    stored_seed.is_some_and(|s| unescape(s) == seed)
         && unescape(stored_app) == app
         && stored_url_is(stored_url, url)
-    {
-        return true;
-    }
-    // The seed-less `url|app`: any seed may adopt it.
-    if stored_seed.is_none() && unescape(stored_app) == app && stored_url_is(stored_url, url) {
-        return true;
-    }
-    // A field may still carry a raw `|` from before escaping; the app is the
-    // suffix then (a 3-field key for another seed fails this on the url).
-    key.strip_suffix(&format!("|{app}"))
-        .is_some_and(|stripped| normalize_base_url(stripped) == normalize_base_url(url))
 }
 
 /// `key` belongs to this executor + app under any seed (`url|seed|app` and
@@ -1212,7 +1206,7 @@ fn key_matches_executor(key: &str, url: &str, app: &str) -> bool {
 }
 
 /// If `version`'s session holds (url, seed, app) under a non-canonical
-/// spelling — a seed-less `url|app`, or one with unescaped `|` — move it to
+/// spelling — one with unescaped `|` or a `ws://` URL — move it to
 /// `url|seed|app`.
 fn migrate_key(store: &mut StoreFile, version: &str, url: &str, seed: &str, app: &str) -> bool {
     let canonical = session_key(url, seed, app);
@@ -2922,31 +2916,32 @@ mod tests {
         );
     }
 
-    /// A `url|app` key a pre-seed client wrote is claimed by the first seed
-    /// that reads it: moved to that seed's spelling, so another seed finds
-    /// nothing.
+    /// A `url|app` key a pre-seed client wrote belongs to no network: no seed
+    /// reads it, `stored_seeds` names none, and the key is never moved to a
+    /// seeded spelling.
     #[test]
-    fn a_seed_less_token_is_claimed_by_the_first_seed_that_reads_it() {
+    fn a_seed_less_token_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        write_store(
-            dir.path(),
-            r#"{ "versions": { "0.13.1": { "tokens": { "http://node:1|cli": "tok-legacy" } } } }"#,
-        );
+        let body =
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://node:1|cli": "tok-legacy" } } } }"#;
+        write_store(dir.path(), body);
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store
-                .token("http://node:1", "sha256:a", "cli")
-                .unwrap()
-                .as_deref(),
-            Some("tok-legacy")
-        );
-        assert_eq!(
-            store.stored_seeds("http://node:1", "cli").unwrap(),
-            vec!["sha256:a".to_string()]
+            store.token("http://node:1", "sha256:a", "cli").unwrap(),
+            None
         );
         assert_eq!(
             store.token("http://node:1", "sha256:b", "cli").unwrap(),
             None
+        );
+        assert!(store
+            .stored_seeds("http://node:1", "cli")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap(),
+            body,
+            "the seed-less key was moved"
         );
     }
 
@@ -3838,11 +3833,11 @@ mod tests {
             r#"{
                 "versions": {
                     "0.13.0": {
-                        "tokens": { "http://node:1|cli": "same-executor" },
+                        "tokens": { "http://node:1|sha256:test-seed|cli": "same-executor" },
                         "urls": { "cli": { "url": "http://node:1", "pinned": true } }
                     },
                     "0.13.1-staging.5": {
-                        "tokens": { "http://other:1|cli": "other-executor" },
+                        "tokens": { "http://other:1|sha256:test-seed|cli": "other-executor" },
                         "urls": { "cli": { "url": "http://other:1", "pinned": false } }
                     }
                 }
@@ -3886,7 +3881,7 @@ mod tests {
             r#"{
                 "versions": {
                     "0.13.1-staging.4": {
-                        "tokens": { "ws://node:1|cli": "from-ws" }
+                        "tokens": { "ws://node:1|sha256:test-seed|cli": "from-ws" }
                     }
                 }
             }"#,
@@ -3910,8 +3905,8 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.13.1-staging.10": { "tokens": { "http://node:1|cli": "prerelease" } },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "release" } }
+                    "0.13.1-staging.10": { "tokens": { "http://node:1|sha256:test-seed|cli": "prerelease" } },
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "release" } }
                 }
             }"#,
         );
@@ -3939,12 +3934,12 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.12.9": { "tokens": { "http://node:1|cli": "older-minor" } },
-                    "0.13.0": { "tokens": { "http://node:1|cli": "same-line" } },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "current" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "newer" } },
-                    "1.13.0": { "tokens": { "http://node:1|cli": "other-major" } },
-                    "some-app": { "tokens": { "http://node:1|cli": "not-a-version" } }
+                    "0.12.9": { "tokens": { "http://node:1|sha256:test-seed|cli": "older-minor" } },
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "same-line" } },
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "current" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer" } },
+                    "1.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "other-major" } },
+                    "some-app": { "tokens": { "http://node:1|sha256:test-seed|cli": "not-a-version" } }
                 }
             }"#,
         );
@@ -3993,9 +3988,9 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.12.9": { "tokens": { "http://node:1|cli": "older-minor" } },
-                    "0.13.0": { "tokens": { "http://node:1|cli": "same-line" } },
-                    "0.13.3": { "tokens": { "http://node:1|cli": "newer" } }
+                    "0.12.9": { "tokens": { "http://node:1|sha256:test-seed|cli": "older-minor" } },
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "same-line" } },
+                    "0.13.3": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer" } }
                 }
             }"#,
         );
@@ -4034,14 +4029,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_store(
             dir.path(),
-            r#"{ "versions": { "0.13.0": { "tokens": { "http://node:1|cli": "" } } } }"#,
+            r#"{ "versions": { "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "" } } } }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(store.token("http://node:1", SEED, "cli").unwrap(), None);
     }
 
+    /// A pre-version `tokens.json` is imported once: its remembered URLs fold
+    /// into this version, its `url|app` tokens belong to no network and are
+    /// ignored — none is folded, claimed or read — and the file itself is
+    /// never rewritten.
     #[test]
-    fn a_pre_version_file_is_read_as_this_version() {
+    fn a_pre_version_file_folds_its_urls_and_ignores_its_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = r#"{
             "tokens": { "http://a:1|app": "tok-a", "http://b:2|app": "tok-b" },
@@ -4050,14 +4049,8 @@ mod tests {
         let legacy_path = dir.path().join(LEGACY_STORE_FILE);
         std::fs::write(&legacy_path, legacy).unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
-        assert_eq!(
-            store.token("http://a:1", SEED, "app").unwrap().as_deref(),
-            Some("tok-a")
-        );
-        assert_eq!(
-            store.token("http://b:2", SEED, "app").unwrap().as_deref(),
-            Some("tok-b")
-        );
+        assert_eq!(store.token("http://a:1", SEED, "app").unwrap(), None);
+        assert_eq!(store.token("http://b:2", SEED, "app").unwrap(), None);
         assert_eq!(
             std::fs::read_to_string(&legacy_path).unwrap(),
             legacy,
@@ -4070,9 +4063,11 @@ mod tests {
             raw.get("tokens").is_none(),
             "legacy tokens were written into sessions.json: {raw}"
         );
-        assert_eq!(
-            raw["versions"]["0.13.1"]["tokens"][format!("http://b:2|{SEED}|app")],
-            "tok-b"
+        assert!(
+            raw["versions"]["0.13.1"]["tokens"]
+                .as_object()
+                .map_or(true, |tokens| tokens.is_empty()),
+            "a seed-less token was folded into this version: {raw}"
         );
         assert_eq!(
             store.last_url("app").unwrap(),
@@ -4082,15 +4077,21 @@ mod tests {
                 seed_hash: None,
             })
         );
-        // An old client that rewrites tokens.json must not drop the imported session.
+        // An old client that rewrites tokens.json cannot resurrect a session:
+        // the imported file — and any later one — is never read for tokens.
         std::fs::write(
             &legacy_path,
             r#"{ "tokens": { "http://b:2|app": "clobbered" } }"#,
         )
         .unwrap();
+        assert_eq!(store.token("http://b:2", SEED, "app").unwrap(), None);
         assert_eq!(
-            store.token("http://b:2", SEED, "app").unwrap().as_deref(),
-            Some("tok-b")
+            store.last_url("app").unwrap(),
+            Some(RememberedUrl {
+                url: "http://b:2".to_string(),
+                pinned: true,
+                seed_hash: None,
+            })
         );
     }
 
@@ -4099,7 +4100,7 @@ mod tests {
     #[test]
     fn a_versioned_legacy_file_is_imported_once() {
         let dir = tempfile::tempdir().unwrap();
-        let body = r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "kept" } } } }"#;
+        let body = r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|sha256:test-seed|app": "kept" } } } }"#;
         let legacy_path = dir.path().join(LEGACY_STORE_FILE);
         std::fs::write(&legacy_path, body).unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
@@ -4113,7 +4114,7 @@ mod tests {
             .contains("kept"));
         std::fs::write(
             &legacy_path,
-            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "gone" } } } }"#,
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|sha256:test-seed|app": "gone" } } } }"#,
         )
         .unwrap();
         assert_eq!(
@@ -4128,7 +4129,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_store(
             dir.path(),
-            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "current" } } } }"#,
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|sha256:test-seed|app": "current" } } } }"#,
         );
         std::fs::write(
             dir.path().join(LEGACY_STORE_FILE),
@@ -4466,8 +4467,8 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.13.0.1": { "tokens": { "http://node:1|cli": "malformed" } },
-                    "0.13.0": { "tokens": { "http://node:1|cli": "real-older" } }
+                    "0.13.0.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "malformed" } },
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "real-older" } }
                 }
             }"#,
         );
@@ -4501,8 +4502,8 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.13.0": { "tokens": { "http://node:1|cli": "old-session" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "newer-session" } }
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "old-session" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer-session" } }
                 }
             }"#,
         );
@@ -4529,7 +4530,7 @@ mod tests {
             kept.path(),
             r#"{
                 "versions": {
-                    "0.13.0": { "tokens": { "http://node:1|cli": "old-session" } }
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "old-session" } }
                 }
             }"#,
         );
@@ -4555,12 +4556,12 @@ mod tests {
                 "versions": {
                     "0.13.0": {
                         "tokens": {
-                            "http://node:1|cli": "old-refused",
-                            "http://other:1|cli": "other"
+                            "http://node:1|sha256:test-seed|cli": "old-refused",
+                            "http://other:1|sha256:test-seed|cli": "other"
                         }
                     },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "fresh" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "newer" } }
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "fresh" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer" } }
                 }
             }"#,
         );
@@ -4586,9 +4587,9 @@ mod tests {
             adopted.path(),
             r#"{
                 "versions": {
-                    "0.13.0": { "tokens": { "http://node:1|cli": "same" } },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "same" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "same" } }
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "same" } },
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "same" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "same" } }
                 }
             }"#,
         );
@@ -4776,13 +4777,12 @@ mod tests {
             }"#,
         );
         let legacy_store = TokenStore::with_version(legacy.path(), "0.13.1");
-        assert_eq!(
-            legacy_store.token(url, SEED, "cli").unwrap().as_deref(),
-            Some("legacy-pipe"),
-            "a key written before escaping must still be found"
-        );
-        legacy_store.remove_token(url, None, "cli").unwrap();
+        // A key written before escaping is seed-less: no network reads it,
+        // but a removal that drops every seed still drops it.
         assert_eq!(legacy_store.token(url, SEED, "cli").unwrap(), None);
+        legacy_store.remove_token(url, None, "cli").unwrap();
+        let raw = std::fs::read_to_string(legacy.path().join(SESSIONS_FILE)).unwrap();
+        assert!(!raw.contains("legacy-pipe"), "{raw}");
     }
 
     /// `--email` selects that account. A stored token for someone else is kept

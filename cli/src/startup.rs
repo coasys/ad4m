@@ -90,9 +90,11 @@ fn clear_login_state_under(
 
 /// Drop only this local executor's CLI tokens (including older same-minor
 /// copies), not remote sessions or other apps. A `tokens.json` with no
-/// `sessions.json` is imported by the removal and left as it was. Keep files
-/// that name the held reset lock; in particular never acquire that same lock
-/// via the store's lock file. Nothing on disk yet: do not create the directory.
+/// `sessions.json` is imported by the removal and left as it was; its
+/// seed-less `url|app` tokens are no network's and are never carried over.
+/// Keep files that name the held reset lock; in particular never acquire that
+/// same lock via the store's lock file. Nothing on disk yet: do not create the
+/// directory.
 fn clear_stored_login_under(
     store: &TokenStore,
     port: u16,
@@ -377,8 +379,9 @@ mod tests {
         );
     }
 
-    /// A login that still lives only in `tokens.json` is the store until the
-    /// next read copies it. Reset has to drop the local one before that copy.
+    /// A login that still lives only in `tokens.json` is seed-less `url|app`:
+    /// no network may claim it, so the reset imports the file — which it
+    /// never rewrites — and none of it is read back.
     #[test]
     fn reset_clears_a_legacy_store_when_sessions_json_is_absent() {
         let root = tempfile::tempdir().unwrap();
@@ -398,7 +401,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&legacy).unwrap(), body);
         let sessions = std::fs::read_to_string(store.path()).unwrap();
         assert!(!sessions.contains("old-local"), "{sessions}");
-        assert!(sessions.contains("remote"), "{sessions}");
+        assert!(!sessions.contains("remote"), "{sessions}");
         assert_eq!(
             store
                 .token("http://127.0.0.1:12345", SEED, CLI_APP_NAME)
@@ -408,9 +411,8 @@ mod tests {
         assert_eq!(
             store
                 .token("https://remote.example", SEED, CLI_APP_NAME)
-                .unwrap()
-                .as_deref(),
-            Some("remote")
+                .unwrap(),
+            None
         );
     }
 

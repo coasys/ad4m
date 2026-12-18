@@ -173,8 +173,8 @@ async fn single_user_handshake_token_reuse_and_reauth() {
         prompts2.requests.is_empty(),
         "a stored token must not ask again"
     );
-    // Close session2's socket only: `disconnect` would delete the shared
-    // url|app token and pre-satisfy the deletion check below (F7).
+    // Close session2's socket only: `disconnect` would delete the stored
+    // token and pre-satisfy the deletion check below (F7).
     session2.rpc().unwrap().close().await;
     drop(session2);
 
