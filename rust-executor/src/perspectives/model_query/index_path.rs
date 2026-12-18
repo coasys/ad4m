@@ -204,6 +204,10 @@ pub(super) fn index_page(
     Ok(Some(IndexPage { ids, total }))
 }
 
+/// A one-shot test hook run against the store inside [`index_page`].
+#[cfg(test)]
+pub(super) type StoreHook = Box<dyn FnOnce(&SparqlStore)>;
+
 #[cfg(test)]
 thread_local! {
     /// Pages [`index_page`] gave on this thread, so a test can tell which
@@ -211,12 +215,12 @@ thread_local! {
     pub(super) static PAGES_SERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Fires in [`index_page`] after its reads and before the guards re-check
     /// them, so a test can commit what a concurrent write would.
-    pub(super) static AFTER_READS: std::cell::RefCell<Option<Box<dyn FnOnce(&SparqlStore)>>> =
+    pub(super) static AFTER_READS: std::cell::RefCell<Option<StoreHook>> =
         std::cell::RefCell::new(None);
     /// Fires in [`index_page`] after the rule check and before its reads, so
     /// a test can start what a concurrent write would.
     pub(super) static CANCEL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static BEFORE_READS: std::cell::RefCell<Option<Box<dyn FnOnce(&SparqlStore)>>> =
+    pub(super) static BEFORE_READS: std::cell::RefCell<Option<StoreHook>> =
         std::cell::RefCell::new(None);
 }
 
