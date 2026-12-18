@@ -1767,9 +1767,27 @@ impl KelCache {
                     _ => Err(CacheError::NotFound),
                 };
             };
-            let reached = match self
-                .accept(scid, &page.head, &Self::page_events(&page)?)
-                .await
+            // The page's head signature is checked before its events are read, so a later
+            // format is named only from a page a store key signed.
+            if !verify_head(&page.head, &self.store_keys) {
+                return Err(CacheError::BadHeadSignature);
+            }
+            let events = match Self::page_events(&page) {
+                // A later format at a seq the cached log already holds as a valid event
+                // contradicts that log: no later format, a broken page.
+                Err(e)
+                    if e.later_format().is_some_and(|(seq, _)| {
+                        cached.as_ref().is_some_and(|c| seq <= c.head().seq)
+                    }) =>
+                {
+                    let (seq, format) = e.later_format().unwrap_or_default();
+                    return Err(CacheError::Fold(ChainError::Malformed(format!(
+                        "the store's page names {format} at seq {seq}, which the cached log holds as coasys/1"
+                    ))));
+                }
+                other => other?,
+            };
+            let reached = match self.accept(scid, &page.head, &events).await
             {
                 // The head disagrees with the cached log below this page: read the store's log
                 // from seq 0 up to the head's seq once, so a rival event of its that holds is
@@ -3337,6 +3355,35 @@ pub(crate) mod tests {
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
         assert!(matches!(err, CacheError::Fold(_)));
         assert_eq!(err.later_format(), None);
+    }
+
+    /// A later format is named only from a signed page, and only above the cached head.
+    #[tokio::test]
+    async fn a_later_format_needs_a_signed_head_and_a_seq_above_the_cached_head() {
+        let mut log = TestLog::new(1);
+        let chain = log.chain();
+        let event = add_device_from(&chain, &log.master, [9u8; 32]);
+        log.events.push(event);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        assert_eq!(cache.chain(&log.scid()).await.unwrap().unwrap().head().seq, 1);
+        // Seq 1 is held as a valid coasys/1 event: no later format there.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
+        assert_eq!(err.later_format(), None);
+        // A page whose head no store key signed names nothing.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 2, "kind": "unknown"}));
+        let other = in_memory(vec![TestStoreKey::new(3).multikey()]);
+        let err = other.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
+        // Signed and above the head: the later format is named.
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert_eq!(err.later_format(), Some((2, "coasys/2".to_string())));
+        assert_eq!(cache.chain(&log.scid()).await.unwrap().unwrap().head().seq, 1);
     }
 
     /// The pages before the one that holds a later-format event were accepted already; that
