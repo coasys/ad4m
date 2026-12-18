@@ -283,6 +283,21 @@ serve_models() {
     export COASYS_SPACES_LLM_BASE_URL
 }
 
+# WE can drop @coasys/ad4m-connect from we-web (coasys/we#750): the install check then has nothing to
+# check for connect, and still needs @coasys/ad4m.
+test_check_override_connect_may_be_absent() {
+    local body out
+    body="$(sed -n '/^check_override() {/,/^}/p' "$SOURCE")"
+    [ -n "$body" ] || { fail "check_override not found in the script"; return; }
+    mkdir -p "$TMP/we/apps/we-web/node_modules/@coasys"
+    run_check() {
+        WE_DIR="$TMP/we" WORK="$TMP/work" bash -c 'log() { echo "coasys-spaces: $*"; }; die() { echo "coasys-spaces: ERROR: $*" >&2; exit 1; }; '"$body"'; check_override "$1" /nonexistent.tgz' _ "$1" 2>&1
+    }
+    out="$(run_check ad4m-connect)" || fail "a we-web without connect failed the check: $out"
+    grep -qF "nothing to check" <<<"$out" || fail "an absent connect is not reported as skipped: $out"
+    out="$(run_check ad4m)" && fail "a we-web without @coasys/ad4m passed the check"
+    grep -qF "we-web has no @coasys/ad4m" <<<"$out" || fail "a missing ad4m is not reported: $out"
+}
 test_llm_check() {
     serve_models "llama3:8b" "gemma3:12b"
     COASYS_SPACES_LLM_MODEL=gemma3:12b bash "$SCRIPT" llm-check >/dev/null 2>&1 || fail "llm-check failed with the model served"
@@ -339,7 +354,7 @@ for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_executor_checksum_mismatch test_executor_other_commit test_executor_size_mismatch \
     test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_we_ref_must_be_a_name \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \
-    test_test_needs_the_suite test_llm_check \
+    test_test_needs_the_suite test_check_override_connect_may_be_absent test_llm_check \
     test_llm_context_window; do
     echo "$t"
     setup

@@ -311,6 +311,13 @@ chromium_package() {
 # Fails unless we-web resolves @coasys/<name> to the packed tarball.
 check_override() {
     local resolved
+    # WE can drop a package. realpath succeeds on a path whose last part is missing, so test the
+    # path first. Only connect may be missing: WE moved to its own connect flow (coasys/we#750).
+    if [ ! -e "$WE_DIR/apps/we-web/node_modules/@coasys/$1" ]; then
+        [ "$1" = ad4m-connect ] || die "we-web has no @coasys/$1"
+        log "we-web does not use @coasys/$1: nothing to check"
+        return 0
+    fi
     # Not require.resolve: connect's exports do not list ./package.json.
     resolved="$(realpath "$WE_DIR/apps/we-web/node_modules/@coasys/$1")" ||
         die "we-web has no @coasys/$1"
