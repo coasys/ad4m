@@ -230,7 +230,7 @@ pub(super) async fn attach_links(
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(
-            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?rowStatus WHERE {{
+            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot ?rowStatus WHERE {{
     {source_constraint}
 {predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -241,7 +241,9 @@ pub(super) async fn attach_links(
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/byBot> ?byBot . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/status> ?rowStatus . }}
 {local_status}}}"#
         );
@@ -291,8 +293,9 @@ pub(super) async fn attach_links(
 }
 
 /// One `__links` row from a result row binding `source`, `predicate`,
-/// `target`, `wireTarget`, `author`, `timestamp`, `proofKey`, `proofSig`,
-/// `proofAnchor` and `proofValid`, shaped as a `DecoratedLinkExpression`.
+/// `target`, `wireTarget`, `author`, `timestamp`, `wireTimestamp`, `proofKey`,
+/// `proofSig`, `proofAnchor`, `proofValid`, `person` and `byBot`, shaped as a
+/// `DecoratedLinkExpression`.
 pub(super) fn decorated_link(row: &Value) -> Value {
     let s = |var: &str| row[var].as_str().unwrap_or("").to_string();
     // Same decoding as `sparql_store::decode_proof_valid`: only a
@@ -303,7 +306,11 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     let valid = s("proofValid") == "true";
     let mut row = json!({
         "author": s("author"),
-        "timestamp": s("timestamp"),
+        // The signed text of the time when the store keeps it apart from its own.
+        "timestamp": match s("wireTimestamp") {
+            w if w.is_empty() => s("timestamp"),
+            w => w,
+        },
         "data": {
             "source": s("source"),
             "predicate": s("predicate"),
@@ -324,15 +331,19 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     // The anchor is part of the signed bytes when present (`ExpressionProof::anchor`): a row
     // read here and signed again, or forwarded, verifies only with it. Absent when the proof
     // has none, as the typed expression serialises it.
-    if let Some(anchor) = s("proofAnchor").parse::<u64>().ok() {
+    if let Ok(anchor) = s("proofAnchor").parse::<u64>() {
         row["proof"]["anchor"] = json!(anchor);
     }
-    // The person the store derived for the signing device key, on a valid row only (as
-    // `perspective.get` returns it): a flow reader counts a device-signed vote or proposer
-    // link that names the person by it.
+    // The person the store derived for the signing key and the bot mark, as
+    // `perspective.get` returns them (`sparql_store::decode_proof`): the person on a valid
+    // row only, the bot mark only beside it. A flow reader counts a device-signed vote or
+    // proposer link that names the person by it, and never a bot's (`flow_person`).
     let person = s("person");
     if valid && !person.is_empty() {
         row["person"] = json!(person);
+        if s("byBot") == "true" {
+            row["byBot"] = json!(true);
+        }
     }
     row
 }
@@ -698,7 +709,7 @@ mod tests {
             .collect();
         for (status, include_unverified) in [(None, None), (Some(LinkStatus::Shared), Some(true))] {
             let mut instances = vec![json!({ "id": "we://s7" })];
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             attach_links(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 &store,

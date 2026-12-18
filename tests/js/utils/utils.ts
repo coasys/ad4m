@@ -1,11 +1,12 @@
 import { ChildProcess, exec, ExecException, execSync, spawn } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "path";
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
 import { configureSharedStores } from './sharedStores';
+import { attachExecutorLogFd, openExecutorLog } from '../helpers/sfu/executor-log';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -271,6 +272,11 @@ export async function startExecutor(dataPath: string,
     env: Record<string, string> = {},
     // Added to `ad4m-executor init`, e.g. `--operator <did:scid>`.
     initArgs: string[] = [],
+    // The first line of the executor's stdin: the custody credential of `--custody-channel`.
+    stdinFirstLine?: string,
+    // Stdout and stderr from the first byte. T21 points this at a file in the
+    // scenario run directory, which is the only path the nightly job copies.
+    logPath?: string,
 ): Promise<ChildProcess> {
     if (runHolochain && (!proxyUrl || !bootstrapUrl)) {
         const services = await ensureSharedLocalServices();
@@ -349,7 +355,7 @@ export async function startExecutor(dataPath: string,
     if (adminCredential) { args.push('--admin-credential', adminCredential); }
     else { args.push('--insecure-no-admin-credential'); }
 
-    return spawnExecutor(args, apiPort, { enableMcp, env });
+    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath });
 }
 
 /** The `ad4m-executor` binary the suites run: `EXECUTOR_PATH` if set (as in
@@ -372,21 +378,45 @@ export async function spawnExecutor(
         env?: Record<string, string>;
         /** Receives every chunk of stdout and stderr from the start. */
         onOutput?: (text: string) => void;
+        /**
+         * Written to the executor's stdin as its first line, then stdin is closed: the custody
+         * credential of `--custody-channel`, which the executor reads only from there (never
+         * from its environment or command line, which other processes can read).
+         */
+        stdinFirstLine?: string;
+        /** Stdout and stderr, from the first byte. */
+        logPath?: string;
     } = {},
 ): Promise<ChildProcess> {
-    const { enableMcp = false, env = {}, onOutput } = opts;
-    const executorProcess = spawn(executorBinary(), args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        // AD4M_EXIT_WITH_PARENT: the executor ends with this process, however it ends. A
-        // SIGKILLed or cancelled job, or mocha --exit past a test that never stopped its
-        // executor, otherwise leaves it running on the runner. An executor too old to know the
-        // variable ignores it.
-        env: { ...process.env, AD4M_EXIT_WITH_PARENT: 'true', ...env },
-    });
+    const { enableMcp = false, env = {}, onOutput, stdinFirstLine, logPath } = opts;
+    // Open before spawn. mkdir or open throwing must not leave an executor
+    // running: the caller has not recorded this child, and the readiness
+    // handlers below are not installed yet.
+    const logFd = logPath === undefined ? undefined : openExecutorLog(logPath);
+    let executorProcess: ChildProcess;
+    try {
+        executorProcess = spawn(executorBinary(), args, {
+            stdio: [stdinFirstLine === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+            // AD4M_EXIT_WITH_PARENT: the executor ends with this process, however it ends. A
+            // SIGKILLed or cancelled job, or mocha --exit past a test that never stopped its
+            // executor, otherwise leaves it running on the runner. An executor too old to know the
+            // variable ignores it.
+            env: { ...process.env, AD4M_EXIT_WITH_PARENT: 'true', ...env },
+        });
+    } catch (err) {
+        if (logFd !== undefined) {
+            try { closeSync(logFd); } catch { /* already closed */ }
+        }
+        throw err;
+    }
+    if (stdinFirstLine !== undefined) {
+        executorProcess.stdin!.end(`${stdinFirstLine}\n`);
+    }
     // Decode as a stream, so a multibyte character split across two chunks
     // survives in the startup-failure tail. Every data handler below gets strings.
     executorProcess.stdout!.setEncoding('utf8');
     executorProcess.stderr!.setEncoding('utf8');
+    if (logFd !== undefined) attachExecutorLogFd(executorProcess, logFd);
     // The last output lines, for the error when the executor never gets ready.
     const recentOutput: string[] = [];
     const recordOutput = (data: any) => {

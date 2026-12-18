@@ -18,7 +18,7 @@ use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::{parse_flow_to_links, SHACLFlow};
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{DecoratedLinkExpression, Link};
-use ad4m_client::literal::Literal;
+use ad4m_literal::Literal;
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

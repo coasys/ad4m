@@ -7,7 +7,7 @@ use crate::perspectives::shacl_parser::{ConsensusRule, ConsensusRuleSlot, SHACLF
 pub enum ResolvedRule {
     /// Apply this rule. Either one the author wrote, or — when no scope
     /// wrote one — the `{ n: 1 }` default.
-    Rule(ConsensusRule),
+    Rule(Box<ConsensusRule>),
     /// The governing scope wrote a `consensusRule` that did not parse. The
     /// transition is refused: no number of votes admits the edge, and no
     /// voter is eligible for it.
@@ -62,12 +62,12 @@ pub fn rule_for(flow: &SHACLFlow, to_state: &str) -> ResolvedRule {
     };
 
     match governing {
-        ConsensusRuleSlot::Rule(rule) => ResolvedRule::Rule(rule.clone()),
+        ConsensusRuleSlot::Rule(rule) => ResolvedRule::Rule(Box::new(rule.clone())),
         ConsensusRuleSlot::Malformed => ResolvedRule::Refused,
-        ConsensusRuleSlot::Absent => ResolvedRule::Rule(ConsensusRule {
+        ConsensusRuleSlot::Absent => ResolvedRule::Rule(Box::new(ConsensusRule {
             n: 1,
             from_role: None,
-        }),
+        })),
     }
 }
 

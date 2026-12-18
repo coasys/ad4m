@@ -19,12 +19,12 @@
 
 use super::monotonic::RetractionEffects;
 use super::perspective_instance::{touches_shape, PerspectiveInstance};
-use super::sparql_store::is_link_metadata;
 #[cfg(doc)]
 use super::sparql_store::SparqlStore;
+use super::sparql_store::{is_link_metadata, RemoteWrite};
 use crate::identity::verdict::LinkVerdict;
 use crate::types::{LinkExpression, PerspectiveDiff};
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 use std::sync::PoisonError;
 
 /// Test-only: perspectives (by uuid) whose next remote-diff writes fail as a
@@ -69,7 +69,8 @@ pub(crate) fn retain_ingestible(additions: &mut Vec<LinkExpression>) {
 impl PerspectiveInstance {
     /// Write a link language's diff, removals first like
     /// [`Self::persist_link_diff`] and under the same `persist_lock`,
-    /// skipping every link this store holds as `Local` (#1146). Returns what
+    /// skipping every link this store holds as `Local` (#1146), and counts the
+    /// links it added and removed (`metrics::record_link_writes`). Returns what
     /// was applied, and what the diff's `ad4m://retracted` tombstones did
     /// (`monotonic::RetractionEffects`): the links they end are removed, and
     /// additions they cover are not written. A write that fails, or a stored
@@ -86,11 +87,11 @@ impl PerspectiveInstance {
         let effects = self.retraction_effects(&diff.additions)?;
         // A link in the store's own metadata vocabulary is never stored
         // (`refuse_link_metadata`): skipped here as policy, like a `Local`
-        // link (`Ok(false)`) or one a tombstone covers. Anything else that
-        // fails is the store failing, and goes back to the link language,
-        // so it does not move its revision past a diff that was not stored
-        // (p-diff-sync `confirm_revision`) and the diff comes again. A
-        // replay is idempotent: reifier ids are deterministic.
+        // link or one a tombstone covers. Anything else that fails is the
+        // store failing, and goes back to the link language, so it does not
+        // move its revision past a diff that was not stored (p-diff-sync
+        // `confirm_revision`) and the diff comes again. A replay is
+        // idempotent: reifier ids are deterministic.
         let storable = |kind: &str, link: &LinkExpression| {
             let refused = is_link_metadata(link.data.predicate.as_deref().unwrap_or(""));
             if refused {
@@ -103,32 +104,43 @@ impl PerspectiveInstance {
             }
             !refused
         };
+        // Only a write that changed the links held counts: the room sends an
+        // agent's own commit back, and that write changes nothing.
+        let changed = std::cell::Cell::new(0);
+        let applied = |write: RemoteWrite| {
+            changed.set(changed.get() + usize::from(write == RemoteWrite::Changed));
+            write != RemoteWrite::Local
+        };
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
-        for retracted in &effects.retracted {
-            self.remote_write(|| {
+        let mut retracted = 0;
+        for link in &effects.retracted {
+            retracted += usize::from(self.remote_write(|| {
                 self.sparql_store
-                    .remove_link(&LinkExpression::from(retracted.clone()))
-                    .map(|_| true)
-            })?;
+                    .remove_link(&LinkExpression::from(link.clone()))
+            })?);
         }
         let mut removals = Vec::new();
         for link in diff.removals {
             if storable("removal", &link)
-                && self.remote_write(|| self.sparql_store.remove_remote_link(&link))?
+                && applied(self.remote_write(|| self.sparql_store.remove_remote_link(&link))?)
             {
                 removals.push(link);
             }
         }
+        let removed = changed.replace(0);
         let mut additions = Vec::new();
         for link in diff.additions {
             if !effects.covers(&link)
                 && storable("addition", &link)
-                && self.remote_write(|| self.sparql_store.add_remote_link(&link))?
+                && applied(self.remote_write(|| self.sparql_store.add_remote_link(&link))?)
             {
                 additions.push(link);
             }
         }
+        // Synced links count like a local write, for no caller: the
+        // perspective's added/removed counters, no user's.
+        crate::metrics::record_link_writes(&self.metrics, changed.get(), removed + retracted);
         let applied = PerspectiveDiff {
             additions,
             removals,
@@ -150,12 +162,67 @@ impl PerspectiveInstance {
         Ok((applied, effects))
     }
 
-    fn remote_write(
-        &self,
-        write: impl FnOnce() -> Result<bool, AnyError>,
-    ) -> Result<bool, AnyError> {
+    fn remote_write<T>(&self, write: impl FnOnce() -> Result<T, AnyError>) -> Result<T, AnyError> {
         #[cfg(test)]
         induced_store_failure(&self.uuid)?;
         write()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+    use crate::types::{Link, LinkExpression, PerspectiveDiff};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The store write of a synced diff (`persist_remote_diff`) runs on the blocking pool, not
+    /// on a runtime worker: while it waits for `persist_lock`, the runtime's one worker still
+    /// runs another task. A write on the worker would hold it, and the probe would never run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_store_write_of_a_synced_diff_holds_no_runtime_worker() {
+        let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+        let link: LinkExpression = TestSigner::generate()
+            .sign(Link {
+                source: "worker://s".into(),
+                predicate: Some("worker://p".into()),
+                target: "worker://t".into(),
+            })
+            .into();
+        let (at_write, write_is_next) = mpsc::channel();
+        *perspective.ingest_gap_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = at_write.send(());
+        }));
+
+        let persisting = perspective.persist_lock.lock().unwrap();
+        let ingest = tokio::spawn({
+            let perspective = perspective.clone();
+            async move {
+                perspective
+                    .diff_from_link_language(PerspectiveDiff::from_additions(vec![link]))
+                    .await
+            }
+        });
+        write_is_next
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the ingest reaches its store write");
+        let (ran, probe_ran) = mpsc::channel();
+        tokio::spawn(async move {
+            let _ = ran.send(());
+        });
+        let probe = probe_ran.recv_timeout(Duration::from_secs(10));
+        drop(persisting);
+        probe.expect("a task runs while the store write waits for its lock");
+        ingest.await.unwrap().unwrap();
+        assert_eq!(
+            perspective
+                .sparql_store
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .len(),
+            1,
+            "the write applies once the lock is free"
+        );
     }
 }

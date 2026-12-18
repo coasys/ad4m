@@ -77,6 +77,7 @@ Every page follows this template. What is visible must fit on one screen.
 - No analogies, no metaphors. Name the real components, types and flows.
 - Never repeat a parent's explanation. Link to it.
 - One owner page per concept. Other pages that mention it keep one line and a link to the owner.
+- A rule, number or step list appears on its owner page only. A page that depends on it names it in one clause and links; it does not restate the condition, the value or the steps.
 - Prefer a link over a paragraph. A page invites the reader to click, not to read everything.
 - Never state what you have not checked in the code. If the docs and the code disagree, the code wins, and the page states only what the code does.
 - No people's names, no private notes, no local paths, no secrets.

@@ -81,8 +81,8 @@ causes no side effect.
   another perspective, the operator's list, functional round trips). A new tool goes into
   its `tools()` list or its `NOT_WRAPPED` list; `every_tool_is_classified` fails otherwise.
 - The `instance_*` write tools (`_create`, `_update`, `_remove`, `_add_to_collection`,
-  `_remove_from_collection`) call the same functions that `perspective.mutate` runs
-  (`perspectives/instances/`), not the method: they keep their own text, worded from
+  `_remove_from_collection`) call single-op adapters through the same `mutate` core
+  (`perspectives/instances/single.rs`), not the RPC method: they keep their own text, worded from
   the shared typed results and errors, and their own guard (below, the same rule as the
   methods'), so the MCP matrix lists them with the perspective tools.
 - Tools with no RPC method keep their own logic: `describe_perspective`, `execute_commands`
@@ -127,8 +127,8 @@ is a second, raw-link parser slated for deletion.
 ## Rules
 
 - A tool that does the job of an RPC method calls it (`call`), never the code behind
-  it. The one exception is the five `instance_*` write tools: they call the functions in
-  `perspectives/instances/` that `perspective.mutate` runs, under the same
+  it. The one exception is the five `instance_*` write tools: they call single-op adapters through
+  `perspectives/instances/` mutate, under the same
   guard (above). The other tools call `PerspectiveInstance` directly; keep their semantics
   aligned with the WS handlers (same capability, same `Session::acts_as`).
 - Permission denial on a perspective is 404 from the guard (D6), never 403: don't leak

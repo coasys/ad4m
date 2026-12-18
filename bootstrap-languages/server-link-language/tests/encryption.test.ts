@@ -188,8 +188,8 @@ describe("encryption: sealBatch / openBatch", () => {
         assert.deepEqual(Object.keys(sealed).sort(), ["added", "batch", "removed"]);
         assert.deepEqual(Object.keys(sealed.batch).sort(), ["ciphertext", "key_version", "nonce"]);
         assert.equal(sealed.batch.key_version, 2);
-        assert.deepEqual(sealed.added, added.map(wireLinkHash));
-        assert.deepEqual(sealed.removed, removed.map(wireLinkHash));
+        assert.deepEqual(sealed.added, await Promise.all(added.map(wireLinkHash)));
+        assert.deepEqual(sealed.removed, await Promise.all(removed.map(wireLinkHash)));
         assert.deepEqual(await openBatch(sealed.batch, new Map([[2, key]])), { additions: added, removals: removed });
     });
 

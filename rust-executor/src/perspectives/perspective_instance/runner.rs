@@ -13,13 +13,15 @@
 //! takes it, one running ends with its stop. A read made inside a run goes
 //! through [`InRun`], never back through the runner.
 
-use super::subscriptions::{blocking_check, RECHECK_SLOTS};
+#[cfg(not(target_arch = "wasm32"))]
+use super::subscriptions::blocking_check;
+use super::subscriptions::RECHECK_SLOTS;
 use super::PerspectiveInstance;
 use crate::perspectives::flow_evaluator::RequiresQueryable;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::sparql_store::{query_deadline, EvalGate, EvalStop};
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
 use std::collections::HashMap;
@@ -144,7 +146,7 @@ impl PerspectiveInstance {
         state.next_id += 1;
         let id = state.next_id;
         let cancel = CancellationToken::new();
-        let task = tokio::spawn({
+        let task = crate::rt::spawn({
             let perspective = self.clone();
             let classes = classes.clone();
             let query_json = query_json.to_string();
@@ -220,10 +222,20 @@ impl PerspectiveInstance {
                 .map(Arc::<str>::from)
                 .map_err(|e| Arc::<str>::from(e.to_string()))
         };
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(blocking_check(runtime, permit, run.boxed()))
-            .await
-            .unwrap_or_else(|e| Err(format!("model query run failed: {e}").into()))
+        // Native runs the query on the blocking pool (one re-check slot). wasm32 has
+        // no pool and no runtime handle, so the run stays on this task, still holding
+        // the slot until it ends.
+        #[cfg(not(target_arch = "wasm32"))]
+        let joined = {
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(blocking_check(runtime, permit, run.boxed())).await
+        };
+        #[cfg(target_arch = "wasm32")]
+        let joined = {
+            let _permit = permit;
+            Ok::<_, crate::rt::JoinError>(run.await)
+        };
+        joined.unwrap_or_else(|e| Err(format!("model query run failed: {e}").into()))
     }
 }
 
@@ -266,7 +278,7 @@ pub(super) async fn stopped(stop: &EvalStop) -> AnyError {
         if let Some(err) = stop.stopped_err("query") {
             return err;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        crate::rt::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -282,7 +294,7 @@ mod tests {
     const TODO_SDNA: &str = r#"{
       "target_class": "test://Todo",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
       ],
       "properties": [
         {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -310,7 +322,11 @@ mod tests {
 
     fn write_todo(p: &PerspectiveInstance, n: usize) {
         for link in [
-            signed(&format!("test://t{n}"), "rdf://type", "test://Todo"),
+            signed(
+                &format!("test://t{n}"),
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "test://Todo",
+            ),
             signed(
                 &format!("test://t{n}"),
                 "test://title",
@@ -464,7 +480,10 @@ mod tests {
 
     fn write_ranked(p: &PerspectiveInstance, n: usize, title: &str, rank: &str) {
         for (predicate, target) in [
-            ("rdf://type", "test://Todo".to_string()),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "test://Todo".to_string(),
+            ),
             ("test://title", format!("literal://string:{title}")),
             ("test://rank", format!("literal://string:{rank}")),
         ] {
@@ -583,13 +602,17 @@ mod tests {
     #[tokio::test]
     async fn a_peer_diff_advances_the_write_generation() {
         let p = perspective().await;
-        let link = signed("test://peer", "rdf://type", "test://Todo");
+        let link = signed(
+            "test://peer",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        );
         let present = |p: &PerspectiveInstance| {
             p.sparql_store
                 .get_link(
                     &EvalStop::none(),
                     "test://peer",
-                    Some("rdf://type"),
+                    Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
                     "test://Todo",
                     &link.author,
                     &link.timestamp,

@@ -20,8 +20,8 @@
 //! `updatedAt` pages by the same key as the pushed `updatedAt` order: the
 //! instance's first link timestamp.
 
+use anyhow::{anyhow, Error};
 use base64::Engine;
-use deno_core::anyhow::{anyhow, Error};
 use serde::{Deserialize, Serialize};
 
 use super::sparql_builder::{level_limits, per_anchor_limit};
@@ -292,10 +292,7 @@ mod pipeline_tests {
         store
     }
 
-    async fn run(
-        store: &SparqlStore,
-        query: Value,
-    ) -> Result<ModelQueryResult, deno_core::anyhow::Error> {
+    async fn run(store: &SparqlStore, query: Value) -> Result<ModelQueryResult, anyhow::Error> {
         let (resolver, shape) = StaticShapeResolver::from_json("Todo", SHAPE_JSON).unwrap();
         let shape: ModelShape = (*shape).clone();
         let mut input: ModelQueryInput = serde_json::from_value(query).unwrap();

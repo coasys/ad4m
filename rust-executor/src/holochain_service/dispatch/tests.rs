@@ -15,7 +15,7 @@
 //! 5. `Shutdown` is answered only after every in-flight request has finished
 //!    (`shutdown_drains_in_flight_calls`);
 //! 6. a keystore request is answered while every zome call permit is held and another call
-//!    is queued for one (`sign_is_not_blocked_by_a_full_zome_call_pool`);
+//!    is queued for one (`sign_with_key_is_not_blocked_by_a_full_zome_call_pool`);
 //! 7. the `call_zome_function` op's deadline is the instant the op gives up: it starts only
 //!    once the conductor is up (`op_deadline_starts_after_the_conductor_is_up`) and it
 //!    reaches the loop (`op_passes_its_deadline_to_the_loop`).
@@ -111,9 +111,11 @@ impl RequestDispatch for MockDispatch {
                     "mock install: no AppInfo to return"
                 ))));
             }
-            HolochainServiceRequest::Sign(data, response) => {
-                self.record(format!("sign:{data}"));
-                let _ = response.send(HolochainServiceResponse::Sign(Ok(Signature([0; 64]))));
+            HolochainServiceRequest::SignWithKey(_key, data, response) => {
+                self.record(format!("sign:{}", String::from_utf8_lossy(&data)));
+                let _ = response.send(HolochainServiceResponse::SignWithKey(Ok(Signature(
+                    [0; 64],
+                ))));
             }
             HolochainServiceRequest::GetAppInfo(app_id, response) => {
                 self.record(format!("get_app_info:{app_id}"));
@@ -309,17 +311,22 @@ async fn fast_call_is_not_blocked_by_slow_call() {
 }
 
 /// A keystore request must not wait for a zome call permit, nor behind zome calls queued
-/// for one: with every permit held and another call queued, `Sign` is still answered at once.
+/// for one: with every permit held and another call queued, `SignWithKey` is still answered
+/// at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sign_is_not_blocked_by_a_full_zome_call_pool() {
+async fn sign_with_key_is_not_blocked_by_a_full_zome_call_pool() {
     let h = Harness::start();
     let busy = fill_permits(&h, 500).await;
     let queued = enqueue(h.zome_call("queued", 0, None)).await;
 
-    let signature = tokio::time::timeout(Duration::from_millis(250), h.iface.sign("hi".into()))
-        .await
-        .expect("Sign must be answered while every permit is held")
-        .unwrap();
+    let signature = tokio::time::timeout(
+        Duration::from_millis(250),
+        h.iface
+            .sign_with_key(AgentPubKey::from_raw_32(vec![0; 32]), b"hi".to_vec()),
+    )
+    .await
+    .expect("SignWithKey must be answered while every permit is held")
+    .unwrap();
     assert_eq!(signature, Signature([0; 64]));
 
     // The verdict: "sign" ran before any busy call finished and before "queued" started.

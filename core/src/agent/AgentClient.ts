@@ -214,12 +214,14 @@ export class AgentClient {
   }
 
   /**
-   * Keeps the agent an own profile write returned: its profile entry and the own entry, unless
-   * an event or an invalidation changed the own entry since the write went out (`since` is its
-   * version then): what came is newer than the reply, which the executor may have computed earlier.
+   * Keeps the agent an own profile write returned: its profile entry and the own entry. When an
+   * event or an invalidation changed the own entry since the write went out (`since` is its
+   * version then), nothing orders the two: the event may be newer than the reply, or a late one
+   * of an earlier write. The own entry is then invalidated, so the next read asks the executor.
    */
   #cacheAgent(agent: Agent | null, since: number): void {
-    if (!agent?.did || this.#meEntry().version !== since) return;
+    if (!agent?.did) return;
+    if (this.#meEntry().version !== since) return this.#meEntry().invalidate();
     this.#agents().set(agent.did, agent);
     pushAgent(this.#meEntry(), agent);
   }
@@ -471,10 +473,11 @@ export class AgentClient {
       method: 'hosting.info',
       load: async () => {
         const info = (await this.#apiClient.call('hosting.info', {})).userInfo ?? {
-          email: '', credits: null, hotWalletAddress: null, freeAccess: false,
+          did: '', email: null, credits: null, hotWalletAddress: null, freeAccess: false,
         };
         return new HostingUserInfo(
-          info.email,
+          info.did,
+          info.email ?? undefined,
           info.freeAccess ? 'unlimited' : String(info.credits ?? 0),
           info.hotWalletAddress || undefined,
           !!info.freeAccess,
@@ -484,8 +487,8 @@ export class AgentClient {
       // this entry holds replaces it; any other event says the entry may be old.
       on: {
         'hosting-user-info-changed': (event: HostingUserInfoData, entry) => {
-          if (entry.getSnapshot().value?.email === event.email) {
-            entry.push(new HostingUserInfo(event.email, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
+          if (entry.getSnapshot().value?.did === event.did) {
+            entry.push(new HostingUserInfo(event.did, event.email ?? undefined, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
           } else {
             entry.invalidate();
           }
@@ -495,8 +498,8 @@ export class AgentClient {
     return this.#hosting;
   }
 
-  async computeLog(since?: string, limit?: number, userEmail?: string): Promise<ComputeLogEntry[]> {
-    return this.#apiClient.call('runtime.computeLog', { since, limit, userEmail });
+  async computeLog(since?: string, limit?: number, userDid?: string): Promise<ComputeLogEntry[]> {
+    return this.#apiClient.call('runtime.computeLog', { since, limit, userDid });
   }
 
   async setHotWalletAddress(address: string): Promise<boolean> {

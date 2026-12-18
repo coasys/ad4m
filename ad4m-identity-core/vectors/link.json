@@ -28,11 +28,7 @@
   "botAddClaimed": {
     "add": [
       {
-        "can": [
-          "read"
-        ],
         "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
-        "expires": 1800000000,
         "id": "d2",
         "kind": "bot",
         "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
@@ -48,7 +44,7 @@
         "cryptosuite": "eddsa-jcs-2022",
         "domain": "coasys:kel",
         "proofPurpose": "assertionMethod",
-        "proofValue": "z3L1AuRbjGmgu67LbvgtLJYu6CE1LbSQCKfydajUy8Ji4vdqX2TQLu2thTGEM2rvpMyxVB5NSCKGj1rHxSunwWs7W",
+        "proofValue": "z5eB1cM6krEajxzCcp8rjGazXG96xTXDPAW2S7rzNc8Ftwvc5XdDu3JzF8m9uKnXsLYviR18qQDYoMXbe3rMESrp8",
         "type": "DataIntegrityProof",
         "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
       }
@@ -63,19 +59,13 @@
       "keyId": "m0"
     },
     "offer": {
-      "bot": {
-        "can": [
-          "read"
-        ],
-        "expires": 1800000000
-      },
       "commit": "QmYaNuQLt6Cd2vRiVBqKn3YC9Q9fTuAtRLukhk6GpM4G3p",
       "expires": 1700000300,
       "kind": "bot",
       "offerId": "TpTwGZwLZ3MB973zpcsj5V",
       "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
     },
-    "sig": "z5zeS6vJ9tCJVR4FLfioSbhUHi4ZFkYRzCRqm87hs7KN2MwSauRc3pv6VZeSeppDJVDdJEXXRzWVV9Gwg375CFXXi"
+    "sig": "z4nySoiL3Tte1LxBSTJ2rU3EvVkm8bAfAwadh2oy8J7gty2aYJZgdsZFiBWzj7KyM5q8JDeXiUZxWBNJiHTVxztsu"
   },
   "claim": {
     "canKeepMaster": true,
@@ -154,6 +144,14 @@
     "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
     "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
     "offerId": "TpTwGZwLZ3MB973zpcsj5V",
+    "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
+  },
+  "matchDeviceString": {
+    "code": "B3V GLG",
+    "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "offerId": "TpTwGZwLZ3MB973zpcsj5V",
+    "r": "HEtkUQvb8LqPRpB1jE32Zs",
     "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
   },
   "now": 1700000000,
