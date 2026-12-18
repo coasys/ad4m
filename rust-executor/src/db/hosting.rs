@@ -505,13 +505,27 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(db.delete_agent_rows("did:key:gone").unwrap(), 4);
-        let count = |table: &str| -> i64 {
-            db.conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        let ids = |table: &str| -> Vec<String> {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("SELECT id FROM {table} ORDER BY id"))
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
                 .unwrap()
+                .map(Result::unwrap)
+                .collect()
         };
-        for table in ["ai_sessions", "ai_messages", "tasks", "notifications"] {
-            assert_eq!(count(table), 1, "{table}: only the other agent's row stays");
+        for (table, kept) in [
+            ("ai_sessions", "s-b"),
+            ("ai_messages", "m-b"),
+            ("tasks", "k-b"),
+            ("notifications", "n-b"),
+        ] {
+            assert_eq!(
+                ids(table),
+                vec![kept],
+                "{table}: only the other agent's row stays"
+            );
         }
     }
 
