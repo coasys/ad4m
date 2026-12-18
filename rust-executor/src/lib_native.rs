@@ -670,14 +670,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 .expect("Failed to enable multi-user mode");
         }
     }
-    // The config file's `host` section becomes the stored host policy (AR-05 4.3).
-    if let Some(section) = &config.host {
-        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
-            return failed_start(format!(
-                "Could not apply the config file's host section: {e}"
-            ));
-        }
-    }
     // `check_admin_credential` refused `--enable-multi-user` without a credential; the mode
     // may also be on in the database, from `user.setMultiUserEnabled` on an earlier run.
     let multi_user_on = crate::user_management::is_multi_user_enabled();
@@ -701,6 +693,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         return refused_start(
             exit::StartRefused::new(exit::ExitReason::ConfigRefused, reason).into(),
         );
+    }
+
+    // The config file's `host` section becomes the stored host policy (AR-05 4.3). After the
+    // checks above, so a refused start leaves the stored policy as it was.
+    if let Some(section) = &config.host {
+        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
+            return failed_start(format!(
+                "Could not apply the config file's host section: {e}"
+            ));
+        }
     }
 
     // Before the AI service loads, so the models the config file names start with it.

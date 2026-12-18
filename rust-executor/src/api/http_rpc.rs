@@ -77,6 +77,7 @@ pub async fn http_rpc(
     Extension(handler_map): Extension<Arc<HandlerMap>>,
     reach: ListenerReach,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: axum::http::HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
@@ -121,10 +122,11 @@ pub async fn http_rpc(
             )));
         }
     }
-    let ctx = Arc::new(RequestContext::anonymous(
-        reach,
-        connect_info.map(|info| info.0 .0.ip()),
-    ));
+    let peer = connect_info.map(|info| info.0 .0);
+    let mut ctx = RequestContext::anonymous(reach, peer.map(|p| p.ip()));
+    // `host.join` budgets by the client behind a trusted proxy, as on the socket.
+    ctx.client_ip = peer.map(|p| super::ws_rpc::resolved_client_ip(p, &headers));
+    let ctx = Arc::new(ctx);
     match handler_map.dispatch(method, params, ctx).await {
         Ok(result) => Json(json!({ "result": result })).into_response(),
         Err(e) => failure(&e),

@@ -34,7 +34,7 @@ fn account_did(tenant_id: &str) -> Result<Option<String>, String> {
         .filter(|did| !did.is_empty()))
 }
 
-/// Deletes the data of the tenant whose account is `did`: every perspective it solely owns
+/// Deletes the perspectives of the tenant whose account is `did`: every perspective it solely owns
 /// (files and store rows, as `perspectives::remove_perspective` does), and its name out of the
 /// owners of every perspective it shares. The caller has ended the tenant's sessions first, so
 /// no write of the tenant runs meanwhile.
@@ -267,9 +267,14 @@ impl HostEnv for LiveEnv {
         let did = account_did(tenant_id)?;
         let left = delete_tenant_data(did.as_deref()).await?;
         if let Some(did) = did {
-            crate::db_backend::db_backend()
-                .delete_user(&did)
-                .map_err(db_error)?;
+            // The account's AI turns end and settle first, and no send is admitted until its
+            // rows are gone: a turn could not write its rows once they are deleted.
+            let _no_new_turns = crate::ai_sessions::service::cancel_turns_of(&did)
+                .await
+                .map_err(|e| format!("the AI turns of the tenant did not end: {e:#}"))?;
+            let db = crate::db_backend::db_backend();
+            db.delete_agent_rows(&did).map_err(db_error)?;
+            db.delete_user(&did).map_err(db_error)?;
         }
         Ok(left)
     }
@@ -340,7 +345,36 @@ mod tests {
             "did:key:leave-delete",
             "did:key:leave-delete-other",
         );
+        let (did, other) = ("did:key:leave-delete", "did:key:leave-delete-other");
+        let db = crate::db_backend::db_backend();
+        for owner in [did, other] {
+            db.add_task(
+                "t".into(),
+                "m".into(),
+                "p".into(),
+                vec![],
+                None,
+                Some(owner),
+            )
+            .unwrap();
+            db.create_ai_session(&crate::ai_sessions::types::AiSession {
+                id: format!("session-of-{owner}"),
+                owner_did: Some(owner.into()),
+                title: "t".into(),
+                model: None,
+                default_perspective: None,
+                library_perspective: None,
+                capabilities: vec![],
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        }
         let left = LiveEnv.leave_person("leave-delete", false).await.unwrap();
+        assert!(db.get_tasks_owned_by(Some(did)).unwrap().is_empty());
+        assert!(db.list_ai_sessions(Some(did)).unwrap().is_empty());
+        assert_eq!(db.get_tasks_owned_by(Some(other)).unwrap().len(), 1);
+        assert_eq!(db.list_ai_sessions(Some(other)).unwrap().len(), 1);
         assert_eq!(
             left,
             LeaveResult {

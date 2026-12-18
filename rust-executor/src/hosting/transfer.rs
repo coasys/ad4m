@@ -24,6 +24,9 @@ pub const CHUNK_BYTES: usize = 1 << 20;
 pub const EXPIRY_SECS: u64 = 15 * 60;
 /// The largest import file (AR-06 4.10.2: 1 GiB, a provisional figure). No per-tenant limit.
 pub const MAX_IMPORT_BYTES: u64 = 1 << 30;
+/// The most import bytes the host holds open at once, all people together (the declared sizes
+/// count: a chunk buffer grows toward its declared size).
+pub const MAX_HOST_IMPORT_BYTES: u64 = 4 * MAX_IMPORT_BYTES;
 /// Exports one person may prepare per hour.
 pub const EXPORTS_PER_HOUR: usize = 4;
 const HOUR_SECS: u64 = 3600;
@@ -52,7 +55,10 @@ impl std::fmt::Display for TransferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TransferError::NotFound => write!(f, "not-found: no such export or import"),
-            TransferError::Busy => write!(f, "busy: an export or import is open already"),
+            TransferError::Busy => write!(
+                f,
+                "busy: an export or import is open already, or the host holds its limit of imports"
+            ),
             TransferError::RateLimited { retry_after_secs } => {
                 write!(f, "rate-limited: retry in {retry_after_secs} s")
             }
@@ -206,6 +212,10 @@ impl Transfers {
         }
         self.purge(now);
         if self.imports.values().any(|i| i.person == person) {
+            return Err(TransferError::Busy);
+        }
+        let open: u64 = self.imports.values().map(|i| i.size).sum();
+        if open.saturating_add(size) > MAX_HOST_IMPORT_BYTES {
             return Err(TransferError::Busy);
         }
         let import_id = new_id();

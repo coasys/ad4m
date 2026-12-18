@@ -137,3 +137,57 @@ async fn every_method_that_is_not_open_is_refused() {
     }
     assert!(open > 0 && refused > open);
 }
+
+/// `host.join` from `client` through a reverse proxy on this machine.
+async fn join_behind_the_proxy(app: &axum::Router, client: &str) -> Value {
+    let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/rpc")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", client)
+                .extension(axum::extract::ConnectInfo(peer))
+                .body(Body::from(
+                    json!({ "method": "host.join", "params": { "didScid": "did:scid:x", "offer": "o", "inviteSecret": null } })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+// Behind the shipped reverse proxy every request comes from loopback; the join budget must
+// count each forwarded client, not the proxy.
+#[tokio::test]
+async fn host_join_over_http_budgets_by_the_client_behind_the_proxy() {
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    // `router()` opens the database: the setting goes in after it.
+    let app = router().await;
+    crate::db_backend::db_backend()
+        .set_multi_user_enabled(true)
+        .unwrap();
+    let n = uuid::Uuid::new_v4().as_bytes()[..2].to_vec();
+    let (a, b) = (
+        format!("10.{}.{}.1", n[0], n[1]),
+        format!("10.{}.{}.2", n[0], n[1]),
+    );
+    let rate_limited = |body: &Value| body.to_string().contains("rate-limited");
+    for _ in 0..crate::hosting::tenants::JOINS_PER_HOUR {
+        let body = join_behind_the_proxy(&app, &a).await;
+        assert!(!rate_limited(&body), "{body}");
+    }
+    let body = join_behind_the_proxy(&app, &a).await;
+    assert!(rate_limited(&body), "{body}");
+    let body = join_behind_the_proxy(&app, &b).await;
+    assert!(
+        !rate_limited(&body),
+        "another client has its own budget: {body}"
+    );
+}

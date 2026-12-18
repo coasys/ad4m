@@ -131,10 +131,10 @@ impl HostInfo {
     }
 }
 
-/// `host.info` of the host behind `rpc`.
-pub async fn info<H: ExecutorRpc>(rpc: &H) -> Result<HostInfo, String> {
+/// `host.info` of the host behind `rpc`, asked as the person `did_scid`.
+pub async fn info<H: ExecutorRpc>(rpc: &H, did_scid: &str) -> Result<HostInfo, String> {
     let answer = rpc
-        .call("host.info", json!({}))
+        .call("host.info", json!({ "didScid": did_scid }))
         .await
         .map_err(|e| unreachable_host(&e))?;
     serde_json::from_value(answer).map_err(|e| {
@@ -495,16 +495,24 @@ mod tests {
         let read = info_of(&host).await;
         assert_eq!(read.signup, Signup::ByInvite);
         assert!(read.run_by_coasys);
+        assert_eq!(
+            host.asked.borrow()[0],
+            ("host.info".to_string(), json!({ "didScid": "did:scid:x" })),
+            "the host is asked as the person, so their pending join is not counted against the cap"
+        );
     }
 
     async fn info_of(host: &FakeHost) -> HostInfo {
-        info(host).await.unwrap()
+        info(host, "did:scid:x").await.unwrap()
     }
 
     #[tokio::test]
     async fn an_answer_that_is_not_host_info_is_not_a_host() {
         let host = FakeHost::new(vec![("host.info", Ok(json!({ "hello": 1 })))]);
-        assert!(info(&host).await.unwrap_err().contains("not a host"));
+        assert!(info(&host, "did:scid:x")
+            .await
+            .unwrap_err()
+            .contains("not a host"));
         let down = FakeHost::new(vec![(
             "host.info",
             Err(RpcError {
@@ -512,7 +520,10 @@ mod tests {
                 message: "down".into(),
             }),
         )]);
-        assert!(info(&down).await.unwrap_err().contains("Can't reach"));
+        assert!(info(&down, "did:scid:x")
+            .await
+            .unwrap_err()
+            .contains("Can't reach"));
     }
 
     #[test]

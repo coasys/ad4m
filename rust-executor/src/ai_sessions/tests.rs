@@ -1425,3 +1425,193 @@ async fn a_move_waits_for_a_cancelled_send_that_has_not_registered() {
     assert_eq!(reply.status, Some(Cancelled));
     hold.store(true, Ordering::SeqCst);
 }
+
+/// A `cancel` that has taken the turn and not yet written `cancelled`, when its agent's sessions
+/// move: the move sees the turn until the write is done, so the final sweep cannot mark the
+/// reply `interrupted` first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_the_cancel_to_write_its_status() {
+    setup();
+    let (old, new) = ("did:key:alice-a35", "did:key:alice-a35-new");
+    let alice = Arc::new(user(old, everything()));
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let started = send_held(&alice, &session, &hold).await;
+    let (reached, open) = service::pause_settle(Cancelled);
+    let cancelling = {
+        let (alice, sid) = (alice.clone(), session.id.clone());
+        tokio::task::spawn_blocking(move || service::cancel(&alice, &sid))
+    };
+    poll("the cancel reached its write", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+    assert!(
+        service::a_move_would_wait_for_test(&session.id),
+        "the move must see the turn until its reply is settled"
+    );
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    open.store(true, Ordering::SeqCst);
+    assert!(cancelling.await.unwrap().unwrap());
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let row = ai_session_store()
+        .message(Some(new), &started.reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, Some(Cancelled), "{row:?}");
+    hold.store(true, Ordering::SeqCst);
+}
+
+/// A turn that has its text and not yet written it, when its agent's sessions move: the move
+/// sees the turn until the write is done, so the reply ends `done` with its text, not
+/// `interrupted`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_finished_turn_to_save_its_reply() {
+    setup();
+    let (old, new) = ("did:key:alice-a36", "did:key:alice-a36-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let (reached, open) = service::pause_settle(Done);
+    let started = send_go(&alice, &session, deps(Scripted::answering(vec![]))).await;
+    poll("the turn reached its write", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+    assert!(
+        service::a_move_would_wait_for_test(&session.id),
+        "the move must see the turn until its reply is settled"
+    );
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    open.store(true, Ordering::SeqCst);
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let row = ai_session_store()
+        .message(Some(new), &started.reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, Some(Done), "{row:?}");
+}
+
+/// A store whose last sweep fails.
+struct SweepFails;
+
+impl super::store::AiSessionStore for SweepFails {
+    fn create_session(
+        &self,
+        s: &super::types::AiSession,
+    ) -> Result<(), deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.create_session(s)
+    }
+    fn session(
+        &self,
+        o: Option<&str>,
+        id: &str,
+    ) -> Result<Option<super::types::AiSession>, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.session(o, id)
+    }
+    fn session_any(
+        &self,
+        id: &str,
+    ) -> Result<Option<super::types::AiSession>, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.session_any(id)
+    }
+    fn sessions(
+        &self,
+        o: Option<&str>,
+    ) -> Result<Vec<super::types::AiSession>, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.sessions(o)
+    }
+    fn update_session(
+        &self,
+        o: Option<&str>,
+        id: &str,
+        u: &super::types::AiSessionUpdate,
+    ) -> Result<bool, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.update_session(o, id, u)
+    }
+    fn delete_session(
+        &self,
+        o: Option<&str>,
+        id: &str,
+    ) -> Result<bool, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.delete_session(o, id)
+    }
+    fn append_message(
+        &self,
+        o: Option<&str>,
+        id: &str,
+        sid: &str,
+        role: AiSessionMessageRole,
+        content: &serde_json::Value,
+        status: Option<super::types::AiTurnStatus>,
+    ) -> Result<Option<super::types::AiSessionMessage>, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.append_message(o, id, sid, role, content, status)
+    }
+    fn message(
+        &self,
+        o: Option<&str>,
+        id: &str,
+    ) -> Result<Option<super::types::AiSessionMessage>, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.message(o, id)
+    }
+    fn finish_message(
+        &self,
+        o: Option<&str>,
+        id: &str,
+        status: super::types::AiTurnStatus,
+        error: Option<&str>,
+        patch: Option<&serde_json::Value>,
+    ) -> Result<bool, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.finish_message(o, id, status, error, patch)
+    }
+    fn messages(
+        &self,
+        o: Option<&str>,
+        sid: &str,
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<super::types::AiSessionMessage>, deno_core::error::AnyError> {
+        super::store::DbAiSessionStore.messages(o, sid, limit, before)
+    }
+    fn interrupt_running(
+        &self,
+        _session_id: Option<&str>,
+    ) -> Result<(u64, Vec<super::types::AiSessionMessage>), deno_core::error::AnyError> {
+        Err(anyhow::anyhow!("the store is busy"))
+    }
+}
+
+/// A final sweep that fails stops the move of that agent's rows: the sessions stay with the
+/// old owner and the move reports it, so a retry runs it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_final_sweep_leaves_the_sessions_with_their_owner() {
+    use super::store::AiSessionStore;
+    setup();
+    let (old, new) = ("did:key:alice-a37", "did:key:alice-a37-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    super::store::set_ai_session_store(Some(Arc::new(SweepFails)));
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(
+        failed.iter().any(|f| f.contains("the store is busy")),
+        "{failed:?}"
+    );
+    let store = super::store::DbAiSessionStore;
+    assert!(store.session(Some(old), &session.id).unwrap().is_some());
+    assert!(store.session(Some(new), &session.id).unwrap().is_none());
+    // The refusal of sends ended with the failed move.
+    assert!(service::MOVING.lock().unwrap().is_empty());
+
+    super::store::set_ai_session_store(Some(Arc::new(super::store::DbAiSessionStore)));
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(store.session(Some(new), &session.id).unwrap().is_some());
+}

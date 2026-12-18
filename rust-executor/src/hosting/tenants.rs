@@ -403,9 +403,15 @@ async fn identity_gate(env: &dyn HostEnv, did_scid: &str) -> Result<(), HostRefu
     env.log_known(did_scid).await
 }
 
-/// Whether the host takes no more tenants (`HostInfo.full`).
-pub fn is_full() -> Result<bool, HostRefusal> {
-    Ok(capacity_gate(policy::current()?.max_tenants, 0).is_err())
+/// Whether the host takes no more tenants (`HostInfo.full`). A person with a pending join
+/// (`did_scid`) is counted as `host.join` counts them: that join is theirs to retry, so the
+/// host is not full for them.
+pub fn is_full(did_scid: Option<&str>) -> Result<bool, HostRefusal> {
+    let pending = match did_scid {
+        Some(did) => live_tenant_of(did)?.is_some_and(|t| t.state == TenantState::Pending),
+        None => false,
+    };
+    Ok(capacity_gate(policy::current()?.max_tenants, u32::from(pending)).is_err())
 }
 
 // ---- Join -------------------------------------------------------------------------------
@@ -417,12 +423,14 @@ fn handles() -> &'static Mutex<HashMap<String, String>> {
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A handle for the join attempt that now holds `tenant_id`. A rejoin or a reactivation
+/// reuses the tenant id, so the handles of earlier attempts expire here: they answer `expired`,
+/// never the new attempt's state.
 fn new_handle(tenant_id: &str) -> String {
     let handle = hex::encode(rand::random::<[u8; 32]>());
-    handles()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle.clone(), tenant_id.to_string());
+    let mut handles = handles().lock().unwrap_or_else(|e| e.into_inner());
+    handles.retain(|_, id| id != tenant_id);
+    handles.insert(handle.clone(), tenant_id.to_string());
     handle
 }
 
@@ -595,28 +603,41 @@ pub async fn join(
 
     // A held record turns active with its key; no offer is claimed.
     if let Some(held) = existing.as_ref().filter(|t| t.state == TenantState::Held) {
-        if let Some(invite) = &invite {
-            if !db_backend()
-                .spend_invite(&invite.id, &held.row.id, now)
-                .map_err(db_err)?
-            {
-                return Err(HostRefusal::InviteInvalid);
+        // The held device key must still be valid in the person's log, before the invite is
+        // spent or the row changes: a key revoked meanwhile detaches the record, and the join
+        // goes on as a rejoin with a new key.
+        let standing = match &held.row.device_did {
+            Some(device) => env.key_standing(&request.did_scid, device).await,
+            None => KeyStanding::Gone,
+        };
+        match standing {
+            KeyStanding::Unknown => return Err(HostRefusal::StoreUnreachable),
+            KeyStanding::Gone => detach(env, &held.row, "revoked").await?,
+            KeyStanding::Valid => {
+                if let Some(invite) = &invite {
+                    if !db_backend()
+                        .spend_invite(&invite.id, &held.row.id, now)
+                        .map_err(db_err)?
+                    {
+                        return Err(HostRefusal::InviteInvalid);
+                    }
+                }
+                if !activate_row(env, &held.row, &["held"])? {
+                    return Err(HostRefusal::AlreadyATenant);
+                }
+                let device_did = held.row.device_did.clone().unwrap_or_default();
+                let active = tenant(&held.row.id)?
+                    .map(|t| t.row)
+                    .unwrap_or_else(|| held.row.clone());
+                bind_and_announce(env, &active, &route)?;
+                return Ok(JoinResult {
+                    join_handle: new_handle(&held.row.id),
+                    tenant_id: held.row.id.clone(),
+                    device_did,
+                    rejoin: false,
+                });
             }
         }
-        if !activate_row(env, &held.row, &["held"])? {
-            return Err(HostRefusal::AlreadyATenant);
-        }
-        let device_did = held.row.device_did.clone().unwrap_or_default();
-        let active = tenant(&held.row.id)?
-            .map(|t| t.row)
-            .unwrap_or_else(|| held.row.clone());
-        bind_and_announce(env, &active, &route)?;
-        return Ok(JoinResult {
-            join_handle: new_handle(&held.row.id),
-            tenant_id: held.row.id.clone(),
-            device_did,
-            rejoin: false,
-        });
     }
 
     // 8 the offer link.
@@ -698,9 +719,19 @@ pub async fn join(
         device_did: Some(key.1.clone()),
         ..row.clone()
     };
-    if let Err(e) = db_backend().transition_tenant(&row.id, &["pending"], &keyed) {
-        abandon(env, &keyed).await?;
-        return Err(db_err(e));
+    match db_backend().transition_tenant(&row.id, &["pending"], &keyed) {
+        Ok(true) => {}
+        Ok(false) => {
+            // The record changed under this attempt (expired, removed): the key is the only
+            // thing this attempt made that is still its own, and no offer is claimed.
+            env.end_device(&key.1, &key.0)
+                .map_err(HostRefusal::internal)?;
+            return Err(HostRefusal::AlreadyATenant);
+        }
+        Err(e) => {
+            abandon(env, &keyed).await?;
+            return Err(db_err(e));
+        }
     }
     let claimed = match env.claim(&key.1, &request.offer).await {
         Ok(claimed) => claimed,
@@ -759,50 +790,55 @@ async fn sweep_with(env: &dyn HostEnv, check_active: bool) -> Result<SweepReport
     let mut report = SweepReport::default();
     let now = env.now();
     for t in live_tenants()? {
-        match t.state {
-            TenantState::Pending => {
-                let standing = match &t.row.device_did {
-                    Some(device) => env.key_standing(&t.row.did_scid, device).await,
-                    None => KeyStanding::Unknown,
-                };
-                if standing == KeyStanding::Valid {
-                    if activate_row(env, &t.row, &["pending"])? {
-                        let route = JoinRoute::of(&t.row)?;
-                        bind_and_announce(env, &t.row, &route)?;
-                        report.activated.push(t.row.id.clone());
-                    }
-                } else if t.row.pending_expires_at.is_some_and(|at| at <= now) {
-                    abandon(env, &t.row).await?;
-                    report.expired.push(t.row.id.clone());
+        // A row whose step fails stays as it is for the next pass; the other rows go on.
+        if let Err(e) = sweep_row(env, &t, now, check_active, &mut report).await {
+            log::warn!("The sweep of tenant {} did not finish: {e:?}", t.row.id);
+        }
+    }
+    Ok(report)
+}
+
+async fn sweep_row(
+    env: &dyn HostEnv,
+    t: &Tenant,
+    now: u64,
+    check_active: bool,
+    report: &mut SweepReport,
+) -> Result<(), HostRefusal> {
+    match t.state {
+        TenantState::Pending => {
+            let standing = match &t.row.device_did {
+                Some(device) => env.key_standing(&t.row.did_scid, device).await,
+                None => KeyStanding::Unknown,
+            };
+            if standing == KeyStanding::Valid {
+                if activate_row(env, &t.row, &["pending"])? {
+                    let route = JoinRoute::of(&t.row)?;
+                    bind_and_announce(env, &t.row, &route)?;
+                    report.activated.push(t.row.id.clone());
                 }
+            } else if t.row.pending_expires_at.is_some_and(|at| at <= now) {
+                abandon(env, &t.row).await?;
+                report.expired.push(t.row.id.clone());
             }
-            TenantState::Active | TenantState::Held if check_active => {
-                let Some(device) = t.row.device_did.clone() else {
-                    continue;
-                };
+        }
+        TenantState::Active | TenantState::Held if check_active => {
+            if let Some(device) = t.row.device_did.clone() {
                 if env.key_standing(&t.row.did_scid, &device).await == KeyStanding::Gone {
                     detach(env, &t.row, "revoked").await?;
                     report.detached.push(t.row.id.clone());
                 }
             }
-            TenantState::LeavingKeep | TenantState::LeavingDelete => {
-                if let Some(_running) = begin_leaving(&t.row.id) {
-                    match complete_leave(env, &t.row, t.state == TenantState::LeavingKeep).await {
-                        Ok(_) => report.left.push(t.row.id.clone()),
-                        // The record stays a leave for the next pass; the other rows go on.
-                        Err(e) => {
-                            log::warn!("The leave of tenant {} did not finish: {e:?}", t.row.id)
-                        }
-                    }
-                }
-            }
-            TenantState::Active
-            | TenantState::Held
-            | TenantState::Detached
-            | TenantState::Deleted => {}
         }
+        TenantState::LeavingKeep | TenantState::LeavingDelete => {
+            if let Some(_running) = begin_leaving(&t.row.id) {
+                complete_leave(env, &t.row, t.state == TenantState::LeavingKeep).await?;
+                report.left.push(t.row.id.clone());
+            }
+        }
+        TenantState::Active | TenantState::Held | TenantState::Detached | TenantState::Deleted => {}
     }
-    Ok(report)
+    Ok(())
 }
 
 /// The tenant's device key is gone: end its sessions and key, keep its data, `Detached`.
