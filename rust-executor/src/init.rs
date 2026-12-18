@@ -1188,6 +1188,8 @@ mod tests {
     use std::path::PathBuf;
 
     /// A bootstrap seed whose `languageLanguageBundle` is `bundle`.
+    /// `network` is this build's: an omitted field deserializes as staging,
+    /// which `init` refuses on a development or production build.
     fn write_seed(dir: &Path, bundle: &str) -> PathBuf {
         let path = dir.join("seed.json");
         let seed = serde_json::json!({
@@ -1198,6 +1200,7 @@ mod tests {
             "perspectiveLanguage": "",
             "neighbourhoodLanguage": "",
             "languageLanguageBundle": bundle,
+            "network": built_for().as_str(),
         });
         fs::write(&path, seed.to_string()).unwrap();
         path
