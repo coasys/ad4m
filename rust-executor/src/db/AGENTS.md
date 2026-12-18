@@ -31,7 +31,12 @@ never `Ad4mDb` directly: `Ad4mDb::with_global_instance` is `#[cfg(test)]`.
   from that line.
 - `SharedDb` (shared mode) runs every domain method on the executor's own SQLite database.
   Only the key-value methods (`get`, `list`, `upsert`, `delete`) reach the platform Worker:
-  the users and perspective metadata that executors share, under `shared:platform`.
+  the users and perspective metadata that executors share, under `shared:platform`. A shared
+  user is the record `users/<did>` plus the index `user_emails/<email>` -> `{did}` (an account
+  with no email has no index entry).
+- `users` is keyed by `did`; `email` and `password_hash` are nullable. A table keyed by the old
+  `username` is rebuilt at open (`rebuild_users_keyed_by_did`): the username becomes the email,
+  a row with no DID is dropped.
 - A check that must hold under the same lock as a write (a flag read, then a write) is one
   trait method, which runs both in one `on_ad4m_db` call: see
   `record_flow_replica_pass_unless_torn_down`. Two trait calls take the lock twice.

@@ -22,6 +22,8 @@ use crate::holochain_service::interface::{
 };
 use crate::pubsub::mark_credits_dirty;
 
+pub(crate) mod payment_requests;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -168,16 +170,6 @@ pub struct ProposalInput {
     pub lane_definitions: Vec<serde_json::Value>,
 }
 
-/// Input for `create_commitment` zome call.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct CommitmentInput {
-    pub counterparty: String,
-    pub amount: BTreeMap<String, String>,
-    pub note: Option<String>,
-    #[serde(default)]
-    pub lane_definitions: Vec<serde_json::Value>,
-}
-
 /// Input for `create_accept` zome call.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AcceptInput {
@@ -247,9 +239,9 @@ async fn install_with_retries(installed: &mut bool) -> Result<(), AnyError> {
     let mut last_err = None;
     for attempt in 1..=5 {
         // A conductor that stopped since the last attempt will not come back for a retry.
-        if !maybe_get_holochain_service()
+        if maybe_get_holochain_service()
             .await
-            .is_some_and(|service| !service.is_stopped())
+            .is_none_or(|service| service.is_stopped())
         {
             return Err(HolochainNotRunning.into());
         }
@@ -573,22 +565,7 @@ async fn reinstall_inner() -> Result<(), AnyError> {
 
     // Uninstall existing
     info!("Uninstalling old Unyt alliance DNA...");
-    if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
-        // Installing over a surviving app id would re-enable the old cell, not the new DNA.
-        match hc.get_app_info(UNYT_APP_ID.to_string()).await {
-            Ok(None) => warn!("Failed to uninstall old Unyt DNA (not installed): {}", e),
-            Ok(Some(_)) => {
-                return Err(anyhow!(
-                    "could not remove the old Unyt app; it is still installed, replacement stopped: {e}"
-                ))
-            }
-            Err(info) => {
-                return Err(anyhow!(
-                    "could not remove the old Unyt app ({e}) nor confirm it is gone ({info}); replacement stopped"
-                ))
-            }
-        }
-    }
+    remove_alliance_app(&hc).await?;
 
     // Reset install flag
     *installed = false;
@@ -679,6 +656,79 @@ pub async fn get_or_create_agent_key() -> Result<String, AnyError> {
     .await
 }
 
+/// Only Unyt settings are reset; the AD4M identity, operator and application DB rows stay.
+const RESET_SETTINGS: &[&str] = &[
+    crate::unyt_join::PROVISION_SETTING,
+    "unyt_membrane_proof",
+    AUTH_MATERIAL_KEY,
+    AUTH_APPLIED_KEY,
+    "unyt_dna_hash",
+    "unyt_dna_version",
+];
+
+/// Delete the Unyt settings and store the new agent key as one write, so a failure
+/// after `remove_app` cannot leave half-cleared state.
+fn reset_settings_with(
+    replace: impl FnOnce(&[&str], &[(&str, &str)]) -> Result<(), AnyError>,
+    key: &str,
+) -> Result<(), AnyError> {
+    replace(RESET_SETTINGS, &[("unyt_agent_key", key)])
+}
+
+/// Remove the alliance app, refusing when it survives: installing or resetting over
+/// a surviving app id would keep the old cell next to the new state.
+async fn remove_alliance_app(hc: &HolochainServiceInterface) -> Result<(), AnyError> {
+    if hc.get_app_info(UNYT_APP_ID.to_string()).await?.is_none() {
+        return Ok(());
+    }
+    if let Err(e) = hc.remove_app(UNYT_APP_ID.to_string()).await {
+        match hc.get_app_info(UNYT_APP_ID.to_string()).await {
+            Ok(None) => warn!("Failed to uninstall the Unyt app (already gone): {e}"),
+            Ok(Some(_)) => {
+                return Err(anyhow!(
+                    "could not remove the old Unyt app; it is still installed, replacement stopped: {e}"
+                ))
+            }
+            Err(info) => {
+                return Err(anyhow!(
+                    "could not remove the old Unyt app ({e}) nor confirm it is gone ({info}); replacement stopped"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove only the alliance app before renewing its independent lair signing key.
+/// Hold the same join/install/key locks as normal installation. Without a saved proof,
+/// startup cannot reinstall the old wallet or backfill its old key over the new key.
+/// The service owns the operation so disconnecting the CLI cannot interrupt it.
+pub async fn reset() -> Result<String, AnyError> {
+    reset_with(|remove, write| crate::db_backend::db_backend().replace_settings(remove, write))
+        .await
+}
+
+/// The body of [`reset`] with the settings write injected (tests).
+async fn reset_with(
+    write_settings: impl FnOnce(&[&str], &[(&str, &str)]) -> Result<(), AnyError> + Send + 'static,
+) -> Result<String, AnyError> {
+    service_owned(async {
+        let _join = crate::unyt_join::JOIN_LOCK.lock().await;
+        let mut installed = INSTALL_ONCE.lock().await;
+        let _key = AGENT_KEY_INIT_LOCK.lock().await;
+        let hc = running_holochain_service().await?;
+        // Generate first: a lair failure must not destroy the wallet.
+        let key = hc.new_sign_keypair_random().await?.to_string();
+        remove_alliance_app(&hc).await?;
+        *installed = false;
+        *ALLIANCE_DNA_HASH.write().await = None;
+        reset_settings_with(write_settings, &key)?;
+        clear_install_error();
+        Ok(key)
+    })
+    .await
+}
+
 lazy_static! {
     /// Serializes read-or-create-and-persist of the Unyt agent key: concurrent first
     /// `runtime.unytAgentKey` calls would otherwise each generate a key, and the last
@@ -718,6 +768,54 @@ mod agent_key_init_tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn reset_changes_only_unyt_settings_and_renews_its_key() {
+        use std::collections::HashMap;
+        let keep = [
+            "agent",
+            "operator",
+            "perspectives",
+            "database",
+            "host_rates",
+        ];
+        let settings = StdMutex::new(HashMap::<String, String>::new());
+        for name in keep
+            .into_iter()
+            .chain(RESET_SETTINGS.iter().copied())
+            .chain(["unyt_agent_key"])
+        {
+            settings.lock().unwrap().insert(name.into(), "old".into());
+        }
+        reset_settings_with(
+            |remove, write| {
+                let mut settings = settings.lock().unwrap();
+                for name in remove {
+                    settings.remove(*name);
+                }
+                for (name, value) in write {
+                    settings.insert((*name).into(), (*value).into());
+                }
+                Ok(())
+            },
+            "fresh independent lair key",
+        )
+        .unwrap();
+        let settings = settings.lock().unwrap();
+        for name in keep {
+            assert_eq!(settings[name], "old");
+        }
+        for name in RESET_SETTINGS {
+            assert!(!settings.contains_key(*name), "{name} must be deleted");
+        }
+        assert_eq!(settings["unyt_agent_key"], "fresh independent lair key");
+        // Reset removes the wallet immediately: the next join is a fresh install,
+        // including a provision for the SAME DNA (no --replace needed).
+        assert_eq!(
+            crate::unyt_join::plan_install(false, None, "same-dna", false).unwrap(),
+            crate::unyt_join::InstallPlan::Install
+        );
+    }
 
     /// Lal P2 (#2075): N concurrent first calls on a fresh store return one key, and
     /// exactly one key is generated and persisted.
@@ -884,8 +982,11 @@ roles:
 /// path captures it from the installed cell ([`capture_dna_hash`]), so a joining config
 /// stored for the NEXT install (a provision without its reinstall yet) never moves it.
 /// `None` while no cell is installed or its hash was never captured.
+#[cfg(test)]
 fn installed_network_dna_hash() -> Option<String> {
-    non_empty_setting("unyt_dna_hash")
+    crate::db_backend::db_backend()
+        .get_setting("unyt_dna_hash")
+        .unwrap_or(None)
 }
 
 /// The DNA hash of the alliance cell the conductor runs now, read from the conductor
@@ -1006,6 +1107,19 @@ pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
     Ok(auth_material)
 }
 
+/// Only the origin of `url` (scheme, host, port), for error messages and logs: an
+/// auth-server URL may carry secrets in its user info, path, query or fragment, and an
+/// error that names it ends up in the log.
+pub(crate) fn url_origin(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => match parsed.origin() {
+            origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+            url::Origin::Opaque(_) => format!("<{} URL>", parsed.scheme()),
+        },
+        Err(_) => "<unparseable URL>".to_string(),
+    }
+}
+
 /// Create fresh auth material by calling the hc-auth `/now` endpoint, signing
 /// the challenge, and packing everything into base64-encoded JSON.
 async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError> {
@@ -1034,10 +1148,18 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
         .get(&now_url)
         .send()
         .await
-        .map_err(|e| deno_core::anyhow::anyhow!("Failed to GET {}: {}", now_url, e))?
+        .map_err(|e| {
+            deno_core::anyhow::anyhow!(
+                "Failed to GET {}/now: {}",
+                url_origin(&now_url),
+                e.without_url()
+            )
+        })?
         .text()
         .await
-        .map_err(|e| deno_core::anyhow::anyhow!("Failed to read /now response: {}", e))?;
+        .map_err(|e| {
+            deno_core::anyhow::anyhow!("Failed to read /now response: {}", e.without_url())
+        })?;
 
     let payload_b64url = payload_b64url.trim().to_string();
     info!("Got hc-auth /now challenge: {}", payload_b64url);
@@ -1081,14 +1203,6 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
 /// One value: "<binding>\n<material>".
 const AUTH_MATERIAL_KEY: &str = "unyt_auth_bound";
 
-/// A settings value, with an empty string read as absent (there is no delete).
-fn non_empty_setting(key: &str) -> Option<String> {
-    crate::db_backend::db_backend()
-        .get_setting(key)
-        .unwrap_or(None)
-        .filter(|v| !v.is_empty())
-}
-
 /// What a piece of auth material was made for: the space (DNA hash) and the hc-auth
 /// server that issued the challenge.
 fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
@@ -1103,7 +1217,10 @@ pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
 
 pub fn bound_auth_material_for(dna_hash: &str, auth_server_url: &str) -> Option<String> {
     let expected = auth_binding(dna_hash, auth_server_url);
-    let stored = non_empty_setting(AUTH_MATERIAL_KEY)?;
+    let stored = crate::db_backend::db_backend()
+        .get_setting(AUTH_MATERIAL_KEY)
+        .ok()
+        .flatten()?;
     let (binding, material) = stored.split_once('\n')?;
     (binding == expected && !material.is_empty()).then(|| material.to_string())
 }
@@ -1164,7 +1281,7 @@ fn store_bound_auth_material(
 /// Drops the stored auth material, so the next setup asks the current auth server.
 fn forget_bootstrap_auth() {
     for key in [AUTH_MATERIAL_KEY, AUTH_APPLIED_KEY] {
-        if let Err(e) = crate::db_backend::db_backend().set_setting(key, "") {
+        if let Err(e) = crate::db_backend::db_backend().delete_setting(key) {
             warn!("Failed to clear {}: {}", key, e);
         }
     }
@@ -1256,7 +1373,12 @@ async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) -> Result
         }
     };
     let applied = applied_auth_binding(&dna_hash, &config, &material);
-    if non_empty_setting(AUTH_APPLIED_KEY).as_deref() == Some(applied.as_str()) {
+    if crate::db_backend::db_backend()
+        .get_setting(AUTH_APPLIED_KEY)
+        .unwrap_or(None)
+        .as_deref()
+        == Some(applied.as_str())
+    {
         return Ok(());
     }
     // A saved credential alone does not mean the running conductor loaded it.
@@ -1350,7 +1472,10 @@ async fn running_holochain_service() -> Result<HolochainServiceInterface, AnyErr
 /// locked, conductor down or shut down): it fails at once with [`HolochainNotRunning`]. It
 /// waits only for a conductor start in progress (`holochain_service_once_started`). Only
 /// the background install at start-up waits for the conductor without a limit.
-async fn call_zome(fn_name: &str, payload: Option<ExternIO>) -> Result<JsonValue, AnyError> {
+pub(crate) async fn call_zome(
+    fn_name: &str,
+    payload: Option<ExternIO>,
+) -> Result<JsonValue, AnyError> {
     call_zome_on(fn_name, payload, true).await
 }
 
@@ -1376,6 +1501,16 @@ async fn call_zome_on_cell(
     serialized: bool,
     expected_cell: Option<holochain::prelude::CellId>,
 ) -> Result<JsonValue, AnyError> {
+    call_zome_on_cell_checked(fn_name, payload, serialized, expected_cell, None).await
+}
+
+async fn call_zome_on_cell_checked(
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    serialized: bool,
+    expected_cell: Option<holochain::prelude::CellId>,
+    pending_proposal: Option<&str>,
+) -> Result<JsonValue, AnyError> {
     // Before the install lock: an install in progress must not hold up a call that
     // can already see the conductor is gone.
     running_holochain_service().await?;
@@ -1383,7 +1518,8 @@ async fn call_zome_on_cell(
     let hc = running_holochain_service().await?;
 
     let response = if serialized {
-        call_alliance_zome_bound(&hc, fn_name, payload, expected_cell).await?
+        call_alliance_zome_bound_checked(&hc, fn_name, payload, expected_cell, pending_proposal)
+            .await?
     } else {
         hc.call_zome_function_bound(
             UNYT_APP_ID.to_string(),
@@ -1441,13 +1577,29 @@ async fn call_alliance_zome(
     call_alliance_zome_bound(hc, fn_name, payload, None).await
 }
 
+#[cfg(test)]
 async fn call_alliance_zome_bound(
     hc: &HolochainServiceInterface,
     fn_name: &str,
     payload: Option<ExternIO>,
     expected_cell: Option<holochain::prelude::CellId>,
 ) -> Result<ZomeCallResponse, AnyError> {
+    call_alliance_zome_bound_checked(hc, fn_name, payload, expected_cell, None).await
+}
+
+async fn call_alliance_zome_bound_checked(
+    hc: &HolochainServiceInterface,
+    fn_name: &str,
+    payload: Option<ExternIO>,
+    expected_cell: Option<holochain::prelude::CellId>,
+    pending_proposal: Option<&str>,
+) -> Result<ZomeCallResponse, AnyError> {
     let _one_at_a_time = ALLIANCE_CALL_LOCK.lock().await;
+    // Revalidate after installation and the source-chain queue, immediately before
+    // dispatch. A restore while either await was blocked must not spend a stale row.
+    if pending_proposal.is_some_and(|proposal| !proposal_still_pending(proposal)) {
+        return Err(anyhow!("Proposal is no longer tracked as pending"));
+    }
     hc.call_zome_function_bound(
         UNYT_APP_ID.to_string(),
         UNYT_CELL_NAME.to_string(),
@@ -1460,7 +1612,9 @@ async fn call_alliance_zome_bound(
     .await
 }
 
-fn encode_payload<T: Serialize + std::fmt::Debug>(val: &T) -> Result<ExternIO, AnyError> {
+pub(crate) fn encode_payload<T: Serialize + std::fmt::Debug>(
+    val: &T,
+) -> Result<ExternIO, AnyError> {
     ExternIO::encode(val).map_err(|e| deno_core::anyhow::anyhow!("Failed to encode payload: {}", e))
 }
 
@@ -1469,7 +1623,7 @@ fn encode_payload<T: Serialize + std::fmt::Debug>(val: &T) -> Result<ExternIO, A
 // ---------------------------------------------------------------------------
 
 /// Convert a `{"__binary": [byte, ...]}` JSON value to a base64 HoloHash string (e.g. "uhCAk...").
-fn binary_json_to_holohash(val: &JsonValue) -> Option<String> {
+pub(crate) fn binary_json_to_holohash(val: &JsonValue) -> Option<String> {
     let bytes = val
         .as_object()
         .and_then(|obj| obj.get("__binary"))
@@ -1578,49 +1732,81 @@ async fn resolve_hf_unit_index_for(dna_hash: &str) -> Result<String, AnyError> {
     Ok(index)
 }
 
-/// Create a payment proposal targeting a user's HoloFuel agent key.
-/// Returns the proposal action hash.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ProposalNotDispatched(#[source] AnyError);
+
+/// Create a payment proposal targeting a user's HoloFuel agent key, on `cell` and no other.
+/// The caller chose `cell` (for a payment request, the cell its intent is bound to); a live
+/// cell that is no longer `cell` refuses the call before any zome call, with the HF unit
+/// resolved for `cell`'s DNA. Returns the proposal action hash.
 pub async fn create_proposal(
+    cell: holochain::prelude::CellId,
     amount_hot: &str,
     counterparty_agent_key: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
-    let mut amount = BTreeMap::new();
-    // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
-    ensure_installed().await?;
-    let cell = live_alliance_cell().await?;
-    amount.insert(
-        resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?,
-        amount_hot.to_string(),
-    );
+    let payload = async {
+        let mut amount = BTreeMap::new();
+        // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
+        ensure_installed().await?;
+        ensure_proposal_cell(&cell, &live_alliance_cell().await?)?;
+        amount.insert(
+            resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await?,
+            amount_hot.to_string(),
+        );
 
-    let input = ProposalInput {
-        counterparty: counterparty_agent_key.to_string(),
-        amount,
-        note: note.map(|n| n.to_string()),
-        lane_definitions: vec![],
-    };
+        let input = ProposalInput {
+            counterparty: counterparty_agent_key.to_string(),
+            amount,
+            note: note.map(|n| n.to_string()),
+            lane_definitions: vec![],
+        };
 
-    let result = call_zome_on_cell(
-        "create_proposal",
-        Some(encode_payload(&input)?),
-        true,
-        Some(cell),
-    )
-    .await?;
+        encode_payload(&input)
+    }
+    .await
+    .map_err(|error| AnyError::new(ProposalNotDispatched(error)))?;
+
+    // The conductor compares the cell once more when it dispatches, closing the gap between
+    // the check above and the call.
+    let result = call_zome_on_cell("create_proposal", Some(payload), true, Some(cell)).await?;
     log::trace!("🐝 create_proposal raw result: {:?}", result);
 
-    // ActionHashB64 comes back as a string like "uhCkk..."
-    match &result {
-        JsonValue::String(hash) => Ok(hash.clone()),
-        // If it comes as binary, convert to HoloHash string
-        other => {
-            if let Some(hash_str) = binary_json_to_holohash(other) {
-                Ok(hash_str)
-            } else {
-                Ok(serde_json::to_string(other)?)
-            }
-        }
+    created_action_hash(result, "create_proposal")
+}
+
+/// A proposal is created on the cell it was prepared for. A live cell that differs (another
+/// DNA, or the same DNA under another agent key) refuses before dispatch: the proposal would
+/// land on a chain the caller's durable record does not name. The refusal is definite.
+pub(crate) fn ensure_proposal_cell(
+    expected: &holochain::prelude::CellId,
+    live: &holochain::prelude::CellId,
+) -> Result<(), AnyError> {
+    if expected != live {
+        return Err(AnyError::new(ProposalNotDispatched(anyhow!(
+            "the alliance cell {} was replaced by {} before dispatch; no proposal was created",
+            payment_requests::cell_identity_of(expected),
+            payment_requests::cell_identity_of(live)
+        ))));
+    }
+    Ok(())
+}
+
+/// What a failed `create_proposal` means for the paying user. A host that never joined
+/// the network and one still syncing it are the two states the caller can act on; the
+/// rest is logged for the operator and answered in plain words.
+pub fn proposal_error_message(e: &AnyError) -> String {
+    let error = e.to_string();
+    if error.contains("membrane proof") || error.contains("not installed") {
+        "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.".to_string()
+    } else if error.contains("No Global Definition found") {
+        "The host is still syncing the Unyt currency network. Please try again in a few minutes."
+            .to_string()
+    } else {
+        error!("Failed to create HoloFuel payment proposal: {error}");
+        "The host could not create the payment request. Try again later, or ask the host operator."
+            .to_string()
     }
 }
 
@@ -1652,31 +1838,93 @@ pub async fn get_all_notification_links() -> Result<JsonValue, AnyError> {
     call_zome("get_all_notification_links", None).await
 }
 
-/// Get actionable transactions from notification links.
-pub async fn get_actionable_transactions(links: JsonValue) -> Result<JsonValue, AnyError> {
-    call_zome("get_actionable_transactions", Some(encode_payload(&links)?)).await
+/// The transactions that wait for this cell's answer, as `{proposal_actionable,
+/// commitment_actionable, accept_actionable, reject_actionable}`. The zome takes
+/// `ZomeFnInput<Vec<Link>>`: with no links it reads this agent's notification links itself.
+pub async fn get_actionable_transactions(links: Vec<JsonValue>) -> Result<JsonValue, AnyError> {
+    call_zome(
+        "get_actionable_transactions",
+        Some(encode_payload(&serde_json::json!({ "input": links }))?),
+    )
+    .await
+}
+
+/// The proposals of an actionable-transactions answer (`proposal_actionable`): the offers
+/// other agents made to this cell that wait for its commitment.
+pub fn proposals_in(actionable: &JsonValue) -> Vec<JsonValue> {
+    actionable
+        .get("proposal_actionable")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tx| tx.get("tx_type").and_then(JsonValue::as_str) == Some("Proposal"))
+        .cloned()
+        .collect()
+}
+
+/// The proposals other agents made to this executor's Unyt cell that wait for its commitment.
+pub async fn incoming_proposals() -> Result<Vec<JsonValue>, AnyError> {
+    let actionable = get_actionable_transactions(vec![]).await?;
+    Ok(proposals_in(&actionable))
+}
+
+/// Commit to the proposal `proposal_hash` (`create_commit_to_proposal`): the zome takes the
+/// proposer and the amounts from the proposal. Returns the commitment's action hash.
+pub async fn create_commit_to_proposal(
+    proposal_hash: &str,
+    note: &str,
+) -> Result<String, AnyError> {
+    let input = serde_json::json!({ "proposal": proposal_hash, "note": note });
+    let result = call_zome("create_commit_to_proposal", Some(encode_payload(&input)?)).await?;
+    log::trace!("create_commit_to_proposal raw result: {:?}", result);
+    created_action_hash(result, "create_commit_to_proposal")
+}
+
+/// Commit to the incoming proposal with action hash `proposal_hash`, as the payer. The zome
+/// refuses a proposal that does not wait for this cell.
+pub async fn commit_to_proposal(proposal_hash: &str) -> Result<String, AnyError> {
+    create_commit_to_proposal(proposal_hash, "Committed").await
+}
+
+pub use crate::billing::amount::is_positive_decimal_amount;
+pub(crate) use crate::billing::amount::{normalize_payment_amount, MAX_AMOUNT_DECIMALS};
+
+/// The action hash returned by a creating zome call, in either wire representation.
+pub(crate) fn created_action_hash(result: JsonValue, operation: &str) -> Result<String, AnyError> {
+    match result {
+        JsonValue::String(hash) => Ok(hash),
+        other => {
+            binary_json_to_holohash(&other).ok_or_else(|| anyhow!("{operation} answered no hash"))
+        }
+    }
+}
+
+/// Only confirmed pre-dispatch/guest refusals release an intent immediately. Unknown
+/// transport, timeout and decoding failures can follow a committed source-chain write.
+pub(crate) fn proposal_definitely_rejected(error: &AnyError) -> bool {
+    if error.is::<HolochainNotRunning>() || error.is::<ProposalNotDispatched>() {
+        return true;
+    }
+    let message = error.to_string();
+    [
+        "Error calling zome function:",
+        "Conductor API error: CellError(WorkflowError(RibosomeError(",
+        "Conductor API error: CellError(WorkflowError(SourceChainError(InvalidCommit(",
+        "App not installed with id:",
+        "Cell not installed with name:",
+        "No cells for cell name:",
+        "Cell is not provisioned or cloned",
+        "Unauthorized zome call:",
+        "Authentication failed for zome call:",
+        "Unyt cell changed before dispatch;",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
 }
 
 /// Send HoloFuel (HF) to an external address (host withdrawal).
 /// Creates a proposal with negative amount (offer to send) to the recipient.
 /// The recipient's AD4M will auto-commit, then we auto-accept.
-/// A positive plain decimal: digits, optionally one `.` and more digits, not zero. No sign,
-/// exponent, spaces or separators. At most 40 characters.
-pub fn is_positive_decimal_amount(amount: &str) -> bool {
-    if amount.is_empty() || amount.len() > 40 {
-        return false;
-    }
-    let (int, frac) = match amount.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (amount, None),
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(int) || frac.is_some_and(|f| !digits(f)) {
-        return false;
-    }
-    amount.bytes().any(|b| (b'1'..=b'9').contains(&b))
-}
-
 pub async fn send_hot(
     recipient_agent_key: &str,
     amount_hot: &str,
@@ -1703,7 +1951,9 @@ async fn send_hot_inner(
 ) -> Result<String, AnyError> {
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
-    let proposal_hash = create_proposal(&neg_amount, recipient_agent_key, note).await?;
+    ensure_installed().await?;
+    let cell = live_alliance_cell().await?;
+    let proposal_hash = create_proposal(cell, &neg_amount, recipient_agent_key, note).await?;
 
     // Track in DB so the poller can auto-accept when commitment arrives
     crate::db_backend::db_backend()
@@ -1723,12 +1973,27 @@ pub async fn accept_commitment(
     commitment_hash_b64: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
+    accept_commitment_checked(commitment_hash_b64, note, None).await
+}
+
+async fn accept_commitment_checked(
+    commitment_hash_b64: &str,
+    note: Option<&str>,
+    pending_proposal: Option<&str>,
+) -> Result<String, AnyError> {
     let input = AcceptInput {
         commitment: commitment_hash_b64.to_string(),
         note: note.map(|n| n.to_string()),
     };
 
-    let result = call_zome("create_accept", Some(encode_payload(&input)?)).await?;
+    let result = call_zome_on_cell_checked(
+        "create_accept",
+        Some(encode_payload(&input)?),
+        true,
+        None,
+        pending_proposal,
+    )
+    .await?;
     log::trace!("🐝 create_accept raw result: {:?}", result);
 
     match &result {
@@ -1741,6 +2006,84 @@ pub async fn accept_commitment(
             }
         }
     }
+}
+
+/// Whether `proposal_hash` is a proposal this executor still waits on: a payment request or
+/// a pending send with status `pending`. Completed, rejected or deleted rows (a billing
+/// restore can replace the tables) are not eligible for an auto-accept. A lookup error
+/// counts as not pending: the accept is skipped, never sent on stale data.
+fn proposal_still_pending(proposal_hash: &str) -> bool {
+    let db = crate::db_backend::db_backend();
+    if matches!(
+        db.get_payment_request_by_hash(proposal_hash),
+        Ok(Some(ref r)) if r.status == "pending"
+    ) {
+        return true;
+    }
+    // `get_pending_send_by_hash` returns rows of any status; the pending list filters.
+    matches!(
+        db.get_pending_sends(),
+        Ok(ref sends) if sends.iter().any(|(_, _, hash)| hash == proposal_hash)
+    )
+}
+
+#[cfg(test)]
+type PreAcceptHook = Box<dyn Fn() + Send + Sync>;
+
+/// Test seam: runs after the first tracking read and before the re-check that gates the
+/// accept dispatch, so a test can restore billing data at exactly that point.
+#[cfg(test)]
+static PRE_ACCEPT_HOOK: std::sync::Mutex<Option<PreAcceptHook>> = std::sync::Mutex::new(None);
+
+/// Auto-accept a commitment on one of our proposals (Commitment signal). Tracking is read
+/// twice: once on arrival, and again right before `accept` is dispatched, after the last
+/// await point of this function. A billing restore that removed, completed or rejected the
+/// tracked proposal in between makes the second read fail and no accept is sent.
+/// Returns whether `accept` was called.
+async fn auto_accept_commitment<F, Fut>(
+    commitment_hash: &str,
+    related_proposal: Option<&str>,
+    accept: F,
+) -> bool
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, AnyError>>,
+{
+    let Some(proposal) = related_proposal.filter(|p| proposal_still_pending(p)) else {
+        info!(
+            "Unyt signal: ignoring commitment {} on an untracked or settled proposal, not auto-accepting",
+            commitment_hash
+        );
+        return false;
+    };
+    // Yield once so work queued meanwhile (a restore) runs before the re-check.
+    tokio::task::yield_now().await;
+    #[cfg(test)]
+    if let Some(hook) = PRE_ACCEPT_HOOK.lock().unwrap().as_ref() {
+        hook();
+    }
+    if !proposal_still_pending(proposal) {
+        info!(
+            "Unyt signal: proposal {} stopped being pending before commitment {} was accepted, skipping",
+            proposal, commitment_hash
+        );
+        return false;
+    }
+    info!(
+        "Unyt signal: incoming commitment {}, auto-accepting...",
+        commitment_hash
+    );
+    match accept(commitment_hash.to_string()).await {
+        Ok(accept_hash) => info!(
+            "Auto-accepted commitment {} -> {}",
+            commitment_hash, accept_hash
+        ),
+        Err(e) => warn!(
+            "Failed to auto-accept commitment {}: {}",
+            commitment_hash, e
+        ),
+    }
+    true
 }
 
 /// Helper: credit user and mark payment request as completed. The credit goes through the
@@ -1766,19 +2109,17 @@ fn credit_and_complete(request: &crate::db::PaymentRequest, status: &JsonValue, 
         error!("Failed to record Unyt settlement {}: {}", id, e);
         return;
     }
-    // The payer is resolved by DID inside the settle transaction, never by a username
-    // looked up before it: an import in between cannot redirect the credit.
-    match crate::db_backend::db_backend().settle_incoming_payment_for_did(
+    match crate::db_backend::db_backend().settle_incoming_payment(
         &id,
         &request.agent_did,
         amount,
         Some(action_hash),
     ) {
-        Ok(Some(email)) => {
-            mark_credits_dirty(&email);
-            info!("Credited user {} with {} HF", email, amount);
+        Ok(true) => {
+            mark_credits_dirty(&request.agent_did);
+            info!("Credited agent {} with {} HF", request.agent_did, amount);
         }
-        Ok(None) => info!("Unyt settlement {} was settled already", id),
+        Ok(false) => info!("Unyt settlement {} was settled already", id),
         Err(e) => error!(
             "Failed to settle the payment of {} HF to agent {}: {}",
             amount, request.agent_did, e
@@ -1848,40 +2189,15 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
                 "Unyt signal: incoming proposal {}, auto-committing...",
                 proposal_hash
             );
-            // Build commitment input from the proposal
-            let counterparty = tx
-                .get("counterparty")
-                .and_then(|c| c.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str());
-            let amount_obj = tx.get("amount").and_then(|a| a.as_object());
-
-            if let (Some(cp), Some(amt)) = (counterparty, amount_obj) {
-                let mut amount = BTreeMap::new();
-                for (k, v) in amt {
-                    if let Some(val) = v.as_str() {
-                        amount.insert(k.clone(), val.to_string());
-                    }
+            match create_commit_to_proposal(proposal_hash, "Auto-committed").await {
+                Ok(commitment) => {
+                    info!(
+                        "Auto-committed to proposal {}: {}",
+                        proposal_hash, commitment
+                    )
                 }
-                let input = CommitmentInput {
-                    counterparty: cp.to_string(),
-                    amount,
-                    note: Some("Auto-committed".to_string()),
-                    lane_definitions: vec![],
-                };
-                match encode_payload(&input) {
-                    Ok(payload) => match call_zome("create_commitment", Some(payload)).await {
-                        Ok(result) => {
-                            info!("Auto-committed to proposal {}: {:?}", proposal_hash, result)
-                        }
-                        Err(e) => {
-                            warn!("Failed to auto-commit to proposal {}: {}", proposal_hash, e)
-                        }
-                    },
-                    Err(e) => warn!(
-                        "Failed to encode commitment payload for proposal {}: {}",
-                        proposal_hash, e
-                    ),
+                Err(e) => {
+                    warn!("Failed to auto-commit to proposal {}: {}", proposal_hash, e)
                 }
             }
         }
@@ -1896,36 +2212,10 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
                 .get("proposal")
                 .and_then(|v| v.as_str())
                 .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()));
-            let is_tracked = related_proposal.map_or(false, |hash| {
-                matches!(
-                    crate::db_backend::db_backend().get_pending_send_by_hash(hash),
-                    Ok(Some(_))
-                ) || matches!(
-                    crate::db_backend::db_backend().get_payment_request_by_hash(hash),
-                    Ok(Some(_))
-                )
-            });
-            if !is_tracked {
-                info!(
-                    "Unyt signal: ignoring untracked commitment {}, not auto-accepting",
-                    commitment_hash
-                );
-                return;
-            }
-            info!(
-                "Unyt signal: incoming commitment {}, auto-accepting...",
-                commitment_hash
-            );
-            match accept_commitment(commitment_hash, None).await {
-                Ok(accept_hash) => info!(
-                    "Auto-accepted commitment {} -> {}",
-                    commitment_hash, accept_hash
-                ),
-                Err(e) => warn!(
-                    "Failed to auto-accept commitment {}: {}",
-                    commitment_hash, e
-                ),
-            }
+            auto_accept_commitment(commitment_hash, related_proposal, |c| async move {
+                accept_commitment_checked(&c, None, related_proposal).await
+            })
+            .await;
         }
         return;
     }
@@ -1937,7 +2227,7 @@ pub async fn handle_signal(source_dna_hash: &str, payload_json: &JsonValue) {
             .get("proposal")
             .and_then(|v| v.as_str())
             .or_else(|| tx.get("related_proposal").and_then(|v| v.as_str()))
-            .or_else(|| tx_id.as_deref());
+            .or(tx_id.as_deref());
         if let Some(hash) = related_hash {
             info!(
                 "Unyt signal: transaction {} rejected/declined, cleaning up",
@@ -2166,7 +2456,8 @@ fn incoming_proposal_hash(tx: &JsonValue) -> Option<&str> {
 /// Credit an Accept/Receipt transaction and mark its settlement settled. Only the amount
 /// under the network's HF unit index counts; no other unit and no positional fallback is
 /// accepted. `settlement_id` is the payment's durable dedup key: the credit, the settled
-/// mark and a tracked request's completion land in one database transaction.
+/// mark and a tracked request's completion land in one database transaction. The payer is
+/// the agent whose hot wallet is the counterparty, addressed by DID.
 async fn process_incoming_payment(
     tx: &JsonValue,
     settlement_id: &str,
@@ -2229,8 +2520,8 @@ async fn process_incoming_payment(
     };
 
     // Look up user by their HoloFuel wallet address (= agent pubkey).
-    let (email, agent_did) =
-        match crate::db_backend::db_backend().get_user_by_hot_wallet_address(counterparty) {
+    let agent_did =
+        match crate::db_backend::db_backend().get_agent_by_hot_wallet_address(counterparty) {
             Ok(Some(user)) => user,
             Ok(None) => {
                 info!(
@@ -2274,19 +2565,22 @@ async fn process_incoming_payment(
 
     // Settle in one database transaction: the credit, the settlement's settled mark and
     // the tracked request's completion land together, so no restart or redelivery can pay
-    // this twice. A settlement settled already adds no credit.
-    let request_hash = tracked_request.and_then(|req| req.proposal_action_hash);
+    // this twice. A settlement settled already adds no credit. The payer is the DID found by
+    // its wallet address; a tracked request's payer was checked to be the same DID above.
+    let request_hash = tracked_request
+        .as_ref()
+        .and_then(|req| req.proposal_action_hash.as_deref());
     match crate::db_backend::db_backend().settle_incoming_payment(
         settlement_id,
-        &email,
+        &agent_did,
         amount_f64,
-        request_hash.as_deref(),
+        request_hash,
     ) {
         Ok(true) => {
-            mark_credits_dirty(&email);
+            mark_credits_dirty(&agent_did);
             info!(
-                "Credited user {} with {} HF from a HoloFuel payment",
-                email, amount_f64
+                "Credited agent {} with {} HF from a HoloFuel payment",
+                agent_did, amount_f64
             );
             IncomingPaymentOutcome::Completed
         }
@@ -2296,8 +2590,8 @@ async fn process_incoming_payment(
         }
         Err(e) => {
             error!(
-                "Failed to settle the payment of {} HF to user {}: {}",
-                amount_f64, email, e
+                "Failed to settle the payment of {} HF to agent {}: {}",
+                amount_f64, agent_did, e
             );
             IncomingPaymentOutcome::Retry
         }
@@ -2427,6 +2721,7 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
     record_unrecorded_settlements();
     let retries = retry_due_settlements().await;
 
+    payment_requests::reconcile_intents().await;
     let pending = match crate::db_backend::db_backend().get_pending_payment_requests() {
         Ok(requests) => requests,
         Err(e) => {
@@ -2441,6 +2736,9 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
 
     for request in pending {
         if let Some(ref action_hash) = request.proposal_action_hash {
+            if payment_requests::is_intent(action_hash) {
+                continue;
+            }
             // The status is the answer of the cell running now; it settles under that
             // cell's network only if no replacement happened around the call.
             let generation = replacement_generation();
@@ -2500,7 +2798,9 @@ pub async fn check_pending_payments() -> Vec<tokio::task::JoinHandle<()>> {
                             "Payment request {}: found commitment {}, auto-accepting...",
                             action_hash, commitment_hash
                         );
-                        match accept_commitment(&commitment_hash, None).await {
+                        match accept_commitment_checked(&commitment_hash, None, Some(action_hash))
+                            .await
+                        {
                             Ok(accept_hash) => {
                                 info!(
                                     "Auto-accepted commitment {} -> accept hash: {}",
@@ -2604,7 +2904,9 @@ pub async fn check_pending_sends() {
                         "Outgoing send {}: found commitment {}, auto-accepting...",
                         proposal_hash, commitment_hash
                     );
-                    match accept_commitment(&commitment_hash, None).await {
+                    match accept_commitment_checked(&commitment_hash, None, Some(&proposal_hash))
+                        .await
+                    {
                         Ok(accept_hash) => {
                             info!(
                                 "Auto-accepted commitment {} -> {}",
@@ -2797,7 +3099,98 @@ mod tests {
     }
 
     use super::*;
+
+    // An auth-server URL may carry secrets anywhere but in its origin: none may reach an
+    // error message (and so the log).
+    #[test]
+    fn url_origin_keeps_only_scheme_host_and_port() {
+        let secret =
+            "https://user:pw-SECRET@auth.example:8443/p-SECRET/now?token=q-SECRET#f-SECRET";
+        let shown = url_origin(secret);
+        assert_eq!(shown, "https://auth.example:8443");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert_eq!(
+            url_origin("https://auth.example/now"),
+            "https://auth.example"
+        );
+        assert_eq!(url_origin("not a url ?token=SECRET"), "<unparseable URL>");
+    }
+
+    /// The `/now` request error names the auth server by origin only: no user info, path,
+    /// query or fragment from the configured URL.
+    #[tokio::test]
+    async fn auth_request_error_contains_no_url_secrets() {
+        // Port 9 on loopback: nothing listens, the request fails fast.
+        let url = "http://user:pw-SECRET@127.0.0.1:9/p-SECRET?token=q-SECRET#f-SECRET";
+        let client = reqwest::Client::new();
+        let now_url = format!("{}/now", url.trim_end_matches('/'));
+        let e = client.get(&now_url).send().await.unwrap_err();
+        let err = format!(
+            "Failed to GET {}/now: {}",
+            url_origin(&now_url),
+            e.without_url()
+        );
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(err.contains("http://127.0.0.1:9"), "{err}");
+    }
+
+    /// `runtime.unytCommit` must answer `HolochainNotRunning` at once with no conductor,
+    /// even while an install holds the install lock.
+    #[tokio::test]
+    async fn commit_without_conductor_does_not_wait_for_a_held_install_lock() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let running = crate::holochain_service::interface::take_holochain_service().await;
+        let result = {
+            let _held = INSTALL_ONCE.lock().await;
+            tokio::time::timeout(Duration::from_secs(2), commit_to_proposal("uhCkkproposal")).await
+        };
+        if let Some(service) = running {
+            crate::holochain_service::interface::set_holochain_service(service).await;
+        }
+        let err = result
+            .expect("commit_to_proposal must not wait for the install lock")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Holochain is not running"),
+            "{err}"
+        );
+    }
     use crate::db::Ad4mDb;
+
+    /// The answer of `get_actionable_transactions` the executor reads, with the proposal of a
+    /// signal as the live alliance cell shows it.
+    fn actionable_with(proposals: JsonValue, accepts: JsonValue) -> JsonValue {
+        serde_json::json!({
+            "proposal_actionable": proposals,
+            "commitment_actionable": [],
+            "accept_actionable": accepts,
+            "reject_actionable": [],
+        })
+    }
+
+    #[test]
+    fn proposals_in_lists_the_proposals_waiting_for_a_commitment_only() {
+        let proposal = serde_json::json!({
+            "id": "uhCkkbIh5", "tx_type": "Proposal", "amount": {"0": "5"},
+            "counterparty": ["uhCAkpayer"], "creator": "uhCAkhost",
+        });
+        let accept = serde_json::json!({"id": "uhCkkacc", "tx_type": "Accept"});
+        let found = proposals_in(&actionable_with(
+            serde_json::json!([proposal.clone()]),
+            serde_json::json!([accept]),
+        ));
+        assert_eq!(found, vec![proposal]);
+        assert!(proposals_in(&actionable_with(
+            serde_json::json!([]),
+            serde_json::json!([])
+        ))
+        .is_empty());
+        // Not an actionable answer at all: nothing is invented.
+        assert!(proposals_in(&serde_json::json!([])).is_empty());
+        assert!(proposals_in(&JsonValue::Null).is_empty());
+    }
     use crate::holochain_service::interface::{
         Envelope, HolochainServiceRequest, HolochainServiceResponse,
     };
@@ -2831,7 +3224,11 @@ mod tests {
                     .set_setting("unyt_dna_hash", h)
                     .unwrap();
             }
-            non_empty_setting("unyt_dna_hash").ok_or_else(|| anyhow!("no installed cell"))
+            crate::db_backend::db_backend()
+                .get_setting("unyt_dna_hash")
+                .ok()
+                .flatten()
+                .ok_or_else(|| anyhow!("no installed cell"))
         }
         async fn restart_conductor(&self) -> Result<(), AnyError> {
             *self.restarts.lock().unwrap() += 1;
@@ -2848,7 +3245,7 @@ mod tests {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
         let db = crate::db_backend::db_backend();
-        db.set_setting(crate::unyt_join::PROVISION_SETTING, "")
+        db.delete_setting(crate::unyt_join::PROVISION_SETTING)
             .unwrap();
         forget_bootstrap_auth();
     }
@@ -2938,7 +3335,7 @@ mod tests {
         auth_test_db();
         forget_bootstrap_auth();
         crate::db_backend::db_backend()
-            .set_setting("unyt_dna_hash", "")
+            .delete_setting("unyt_dna_hash")
             .unwrap();
         let fake = FakeAuth {
             captured_hash: Some("uhC0kFRESH".into()),
@@ -3009,7 +3406,12 @@ mod tests {
             .to_string()
             .contains("restart refused"));
         assert!(bound_auth_material("actual-B").is_some());
-        assert!(non_empty_setting(AUTH_APPLIED_KEY).is_none());
+        assert_eq!(
+            crate::db_backend::db_backend()
+                .get_setting(AUTH_APPLIED_KEY)
+                .unwrap(),
+            None
+        );
         fake.restart_fails
             .store(false, std::sync::atomic::Ordering::SeqCst);
         setup_bootstrap_auth_with(&fake).await.unwrap();
@@ -3343,19 +3745,19 @@ mod tests {
         );
     }
 
-    /// A user with a hot wallet, as a payment's counterparty names it: its email, DID and
-    /// wallet address.
-    fn unyt_user(tag: &str) -> (String, String, String) {
-        let email = format!("unyt-{tag}@example.org");
+    /// An account without an email and with a hot wallet, as a payment's counterparty names
+    /// it: its DID and wallet address. Every credit, wallet and payment of it is addressed by
+    /// the DID.
+    fn unyt_user(tag: &str) -> (String, String) {
         let did = format!("did:key:unyt-{tag}");
         let wallet = format!("uhCAkUnytWallet{tag}");
         crate::db_backend::db_backend()
-            .add_user_prehashed(&email, &did, "test-hash")
+            .add_user_prehashed(&did, None, None)
             .unwrap();
         crate::db_backend::db_backend()
-            .set_user_hot_wallet(&email, &wallet)
+            .set_agent_hot_wallet(&did, &wallet)
             .unwrap();
-        (email, did, wallet)
+        (did, wallet)
     }
 
     /// The DNA hash of the installed alliance cell: the network this fixture's
@@ -3424,6 +3826,188 @@ mod tests {
         (receiver, running, was_installed)
     }
 
+    #[tokio::test]
+    async fn reset_removes_only_the_wallet_and_keeps_ad4m_state() {
+        use holochain::conductor::api::AppInfo;
+        use holochain::prelude::{AgentPubKey, AppManifest, AppManifestV0Builder, AppStatus};
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        // Missing wallet, installed wallet, key-generation failure, removal failure.
+        for scenario in 0..4 {
+            let db = crate::db_backend::db_backend();
+            for name in RESET_SETTINGS.iter().copied().chain(["unyt_agent_key"]) {
+                db.set_setting(name, "old").unwrap();
+            }
+            for name in ["agent", "operator", "perspectives", "host_rates"] {
+                db.set_setting(name, "kept").unwrap();
+            }
+            let routed_before = ALLIANCE_DNA_HASH.write().await.replace("old-wallet".into());
+            let (mut receiver, running, was_installed) = install_mock_conductor().await;
+            let new_key = AgentPubKey::from_raw_32(vec![42; 32]);
+            let expected_key = new_key.to_string();
+            let actor = tokio::spawn(async move {
+                let mut removed = Vec::new();
+                while let Some(envelope) = receiver.recv().await {
+                    match envelope.request {
+                        HolochainServiceRequest::NewSignKeypair(response) => {
+                            let result = if scenario == 2 {
+                                Err(anyhow!("lair unavailable"))
+                            } else {
+                                Ok(new_key.clone())
+                            };
+                            let _ = response.send(HolochainServiceResponse::NewSignKeypair(result));
+                        }
+                        HolochainServiceRequest::GetAppInfo(app_id, response) => {
+                            assert_eq!(app_id, UNYT_APP_ID);
+                            let info = (scenario != 0).then(|| AppInfo {
+                                installed_app_id: app_id.clone(),
+                                cell_info: Default::default(),
+                                status: AppStatus::Enabled,
+                                agent_pub_key: AgentPubKey::from_raw_32(vec![1; 32]),
+                                manifest: AppManifest::V0(
+                                    AppManifestV0Builder::default()
+                                        .name(app_id)
+                                        .description(None)
+                                        .roles(vec![])
+                                        .build()
+                                        .unwrap(),
+                                ),
+                                installed_at: holochain_timestamp::Timestamp::ZERO,
+                            });
+                            let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(info)));
+                        }
+                        HolochainServiceRequest::RemoveApp(app_id, response) => {
+                            removed.push(app_id);
+                            let result = if scenario == 3 {
+                                Err(anyhow!("uninstall failed"))
+                            } else {
+                                Ok(())
+                            };
+                            let _ = response.send(HolochainServiceResponse::RemoveApp(result));
+                        }
+                        request => panic!("unexpected reset request {}", request.name()),
+                    }
+                }
+                removed
+            });
+            let result = reset().await;
+            let still_installed = *INSTALL_ONCE.lock().await;
+            let routed_after = ALLIANCE_DNA_HASH.read().await.clone();
+            *ALLIANCE_DNA_HASH.write().await = routed_before;
+            restore_conductor(running, was_installed).await;
+            let removed = actor.await.unwrap();
+            assert_eq!(
+                removed,
+                if scenario == 1 || scenario == 3 {
+                    vec![UNYT_APP_ID]
+                } else {
+                    vec![]
+                }
+            );
+            for name in ["agent", "operator", "perspectives", "host_rates"] {
+                assert_eq!(db.get_setting(name).unwrap().as_deref(), Some("kept"));
+            }
+            if scenario >= 2 {
+                assert!(result.is_err());
+                assert!(still_installed);
+                assert_eq!(
+                    db.get_setting("unyt_agent_key").unwrap().as_deref(),
+                    Some("old")
+                );
+                assert_eq!(get_membrane_proof().as_deref(), Some("old"));
+            } else {
+                assert_eq!(result.unwrap(), expected_key);
+                assert!(!still_installed);
+                assert_eq!(routed_after, None);
+                assert_eq!(get_membrane_proof(), None);
+                assert_eq!(crate::unyt_join::stored_provision(), None);
+                assert_eq!(version_info().0, None);
+                assert_eq!(
+                    db.get_setting("unyt_agent_key").unwrap().as_deref(),
+                    Some(expected_key.as_str())
+                );
+                for name in RESET_SETTINGS {
+                    assert_eq!(db.get_setting(name).unwrap(), None, "{name} deleted");
+                }
+            }
+        }
+    }
+
+    /// The wallet app is gone, then the settings write fails: the reset reports the
+    /// failure and the old settings stand, so a retry sees the pre-reset state.
+    #[tokio::test]
+    async fn a_settings_write_failure_after_app_removal_keeps_the_old_settings() {
+        use holochain::conductor::api::AppInfo;
+        use holochain::prelude::{AgentPubKey, AppManifest, AppManifestV0Builder, AppStatus};
+
+        let _restore_db = DbRestore(Ad4mDb::global_instance().lock().unwrap().take());
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let db = crate::db_backend::db_backend();
+        for name in RESET_SETTINGS.iter().copied().chain(["unyt_agent_key"]) {
+            db.set_setting(name, "old").unwrap();
+        }
+        let routed_before = ALLIANCE_DNA_HASH.write().await.replace("old-wallet".into());
+        let (mut receiver, running, was_installed) = install_mock_conductor().await;
+        let actor = tokio::spawn(async move {
+            let mut removed = false;
+            while let Some(envelope) = receiver.recv().await {
+                match envelope.request {
+                    HolochainServiceRequest::NewSignKeypair(response) => {
+                        let _ = response.send(HolochainServiceResponse::NewSignKeypair(Ok(
+                            AgentPubKey::from_raw_32(vec![42; 32]),
+                        )));
+                    }
+                    HolochainServiceRequest::GetAppInfo(app_id, response) => {
+                        let info = AppInfo {
+                            installed_app_id: app_id.clone(),
+                            cell_info: Default::default(),
+                            status: AppStatus::Enabled,
+                            agent_pub_key: AgentPubKey::from_raw_32(vec![1; 32]),
+                            manifest: AppManifest::V0(
+                                AppManifestV0Builder::default()
+                                    .name(app_id)
+                                    .description(None)
+                                    .roles(vec![])
+                                    .build()
+                                    .unwrap(),
+                            ),
+                            installed_at: holochain_timestamp::Timestamp::ZERO,
+                        };
+                        let _ = response.send(HolochainServiceResponse::GetAppInfo(Ok(Some(info))));
+                    }
+                    HolochainServiceRequest::RemoveApp(_, response) => {
+                        removed = true;
+                        let _ = response.send(HolochainServiceResponse::RemoveApp(Ok(())));
+                    }
+                    request => panic!("unexpected reset request {}", request.name()),
+                }
+            }
+            removed
+        });
+        let result = reset_with(|_, _| Err(anyhow!("db locked"))).await;
+        let still_installed = *INSTALL_ONCE.lock().await;
+        let routed_after = ALLIANCE_DNA_HASH.read().await.clone();
+        *ALLIANCE_DNA_HASH.write().await = routed_before;
+        restore_conductor(running, was_installed).await;
+        assert!(
+            actor.await.unwrap(),
+            "the wallet app was removed before the write failed"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("db locked"), "{error}");
+        assert!(!still_installed);
+        assert_eq!(routed_after, None);
+        // The generated key never reached the store; every Unyt setting is untouched.
+        for name in RESET_SETTINGS.iter().copied().chain(["unyt_agent_key"]) {
+            assert_eq!(
+                db.get_setting(name).unwrap().as_deref(),
+                Some("old"),
+                "{name} unchanged"
+            );
+        }
+    }
+
     /// Puts the real conductor back after a mock-conductor test.
     async fn restore_conductor(running: Option<HolochainServiceInterface>, was_installed: bool) {
         let _ = crate::holochain_service::interface::take_holochain_service().await;
@@ -3445,17 +4029,14 @@ mod tests {
         reached.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    /// Polls the user's credits at 100 ms until they reach `expected`.
-    async fn wait_for_credits(email: &str, expected: f64) {
-        wait_until(
-            &format!("the credits of {email} to reach {expected}"),
-            || {
-                crate::db_backend::db_backend()
-                    .get_user_credits(email)
-                    .map(|credits| credits == expected)
-                    .unwrap_or(false)
-            },
-        )
+    /// Polls the agent's credits at 100 ms until they reach `expected`.
+    async fn wait_for_credits(did: &str, expected: f64) {
+        wait_until(&format!("the credits of {did} to reach {expected}"), || {
+            crate::db_backend::db_backend()
+                .get_agent_credits(did)
+                .map(|credits| credits == expected)
+                .unwrap_or(false)
+        })
         .await;
     }
 
@@ -3472,7 +4053,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytRetry{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -3518,7 +4099,7 @@ mod tests {
 
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         let credits_after_failure = crate::db_backend::db_backend()
-            .get_user_credits(&email)
+            .get_agent_credits(&did)
             .unwrap();
         let pending = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
@@ -3529,7 +4110,7 @@ mod tests {
         // No tracked payment request exists, so this poll can only succeed by retrying
         // the settlement recorded by handle_signal.
         poll_and_await_retries().await;
-        wait_for_credits(&email, 12.5).await;
+        wait_for_credits(&did, 12.5).await;
         let settled = crate::db_backend::db_backend()
             .get_unyt_settlement(&id)
             .unwrap()
@@ -3539,7 +4120,7 @@ mod tests {
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
-            .get_user_credits(&email)
+            .get_agent_credits(&did)
             .unwrap();
 
         restore_conductor(running, was_installed).await;
@@ -3568,7 +4149,7 @@ mod tests {
         Ad4mDb::init_global_instance(db_path.to_str().unwrap()).unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytRestart{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -3613,7 +4194,7 @@ mod tests {
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0
         );
@@ -3630,14 +4211,14 @@ mod tests {
             "pending"
         );
         poll_and_await_retries().await;
-        wait_for_credits(&email, 7.25).await;
+        wait_for_credits(&did, 7.25).await;
 
         // Redelivery after another restart finds the settled row and pays nothing.
         Ad4mDb::init_global_instance(db_path.to_str().unwrap()).unwrap();
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         poll_and_await_retries().await;
         let credits_after_duplicate = crate::db_backend::db_backend()
-            .get_user_credits(&email)
+            .get_agent_credits(&did)
             .unwrap();
 
         restore_conductor(running, was_installed).await;
@@ -3663,7 +4244,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network_a = set_installed_network(&format!("uhC0kUnytNetworkA{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -3709,7 +4290,7 @@ mod tests {
         handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0
         );
@@ -3731,7 +4312,7 @@ mod tests {
         assert_eq!(row.attempts, 0, "a foreign network does not even try");
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0,
             "no credit under the other network's unit index"
@@ -3740,7 +4321,7 @@ mod tests {
         // Back on its own network, the same pending settlement settles correctly.
         set_installed_network(&network_a);
         poll_and_await_retries().await;
-        wait_for_credits(&email, 12.5).await;
+        wait_for_credits(&did, 12.5).await;
 
         restore_conductor(running, was_installed).await;
         let lookup_calls = *lookup_calls.lock().unwrap();
@@ -3763,7 +4344,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytStall{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -3844,7 +4425,7 @@ mod tests {
         .await;
 
         release_tx.send(()).unwrap();
-        wait_for_credits(&email, 12.0).await;
+        wait_for_credits(&did, 12.0).await;
 
         restore_conductor(running, was_installed).await;
         for (id, which) in [(id_a, "A"), (id_b, "B")] {
@@ -3878,7 +4459,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let seed = set_installed_network(&format!("uhC0kUnytRestore{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -3944,7 +4525,7 @@ mod tests {
         // another path, its settlement row still pending.
         Ad4mDb::with_global_instance(|db| {
             db.complete_payment_request(request_hash).unwrap();
-            db.set_user_credits(&email, 3.25).unwrap();
+            db.set_agent_credits(&did, 3.25).unwrap();
         });
 
         // The retry reads that state and stalls in the conductor.
@@ -3958,7 +4539,7 @@ mod tests {
         Ad4mDb::with_global_instance(|db| db.import_from_json(snapshot, None).unwrap());
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             0.0
         );
@@ -3970,7 +4551,7 @@ mod tests {
         // Settled only together with its credit.
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             3.25,
             "the restored pending row is never closed without its credit"
@@ -3992,7 +4573,7 @@ mod tests {
         }
         let db = crate::db_backend::db_backend();
         assert_eq!(
-            db.get_user_credits(&email).unwrap(),
+            db.get_agent_credits(&did).unwrap(),
             3.25,
             "credited exactly once"
         );
@@ -4025,7 +4606,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let seed = set_installed_network(&format!("uhC0kUnytPriority{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4111,7 +4692,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .status;
-        let credits_while_stalled = db.get_user_credits(&email).unwrap();
+        let credits_while_stalled = db.get_agent_credits(&did).unwrap();
         let lookup_still_stalled = *arrivals.lock().unwrap() == 1;
 
         release_tx.send(()).unwrap();
@@ -4119,7 +4700,7 @@ mod tests {
             retry.await.unwrap();
         }
         let settled = db.get_unyt_settlement(&id).unwrap().unwrap().status;
-        let credits_after_release = db.get_user_credits(&email).unwrap();
+        let credits_after_release = db.get_agent_credits(&did).unwrap();
 
         restore_conductor(running, was_installed).await;
 
@@ -4144,7 +4725,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let network = set_installed_network(&format!("uhC0kUnytBacklog{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
 
@@ -4211,7 +4792,7 @@ mod tests {
         );
         assert_eq!(
             crate::db_backend::db_backend()
-                .get_user_credits(&email)
+                .get_agent_credits(&did)
                 .unwrap(),
             3.25
         );
@@ -4289,7 +4870,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let old_cell = set_old_installed_network(&format!("uhC0kOldDna{tag}"));
         let db = crate::db_backend::db_backend();
         db.set_setting(&hf_unit_index_key(&old_cell), "2").unwrap();
@@ -4304,7 +4885,7 @@ mod tests {
         poll_and_await_retries().await;
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4335,7 +4916,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let old_cell_id = CellId::new(
             DnaHash::from_raw_32(uuid::Uuid::new_v4().as_bytes().repeat(2)),
             AgentPubKey::from_raw_32(vec![0xAB; 32]),
@@ -4408,7 +4989,7 @@ mod tests {
         poll_and_await_retries().await;
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         *ALLIANCE_DNA_HASH.write().await = routed_before;
         restore_conductor(running, was_installed).await;
 
@@ -4443,7 +5024,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let old_cell = set_installed_network(&format!("uhC0kOldCell{tag}"));
         let new_cell = format!("uhC0kNewCell{tag}");
         let db = crate::db_backend::db_backend();
@@ -4464,7 +5045,7 @@ mod tests {
         let id = old_id.clone();
         process_settlement(&id, &from_old, SettlementDriver::PollRetry).await;
         let old_row = db.get_unyt_settlement(&old_id).unwrap().unwrap();
-        let credits_while_b_runs = db.get_user_credits(&email).unwrap();
+        let credits_while_b_runs = db.get_agent_credits(&did).unwrap();
 
         let from_new = json!({ "id": format!("new-tx-{tag}"), "proposal": format!("new-{tag}"),
             "tx_type": "Accept", "amount": { "0": "999", "2": "1.5" }, "counterparty": [wallet] });
@@ -4473,7 +5054,7 @@ mod tests {
             .get_unyt_settlement(&namespaced_settlement_id(&new_cell, &format!("new-{tag}")))
             .unwrap()
             .unwrap();
-        let credits_after_new = db.get_user_credits(&email).unwrap();
+        let credits_after_new = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4509,7 +5090,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kAbaA{tag}"));
         let cell_b = format!("uhC0kAbaB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -4545,7 +5126,7 @@ mod tests {
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4567,14 +5148,13 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kSwErA{tag}"));
         let cell_b = format!("uhC0kSwErB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
         let live = LiveCell::set(&cell_a);
 
         // B's units: HF is index 9. The swap A→B→A happens while the call is in flight.
-        let b_units = json!([{ "index": 9, "unit_symbol": "HF" }]);
         let swapped_to = cell_b.clone();
         let back_to = cell_a.clone();
         tokio::spawn(async move {
@@ -4603,7 +5183,7 @@ mod tests {
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4626,7 +5206,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kBndA{tag}"));
         let cell_b = format!("uhC0kBndB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -4664,7 +5244,7 @@ mod tests {
         process_settlement(&id, &tx, SettlementDriver::PollRetry).await;
         let row = db.get_unyt_settlement(&id).unwrap().unwrap();
         let cached = db.get_setting(&hf_unit_index_key(&cell_a)).unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4686,7 +5266,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, did, _wallet) = unyt_user(&tag);
+        let (did, _wallet) = unyt_user(&tag);
         let cell_a = set_installed_network(&format!("uhC0kAbaStA{tag}"));
         let cell_b = format!("uhC0kAbaStB{tag}");
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
@@ -4718,7 +5298,7 @@ mod tests {
         });
         poll_and_await_retries().await;
         let pending = db.get_pending_payment_requests().unwrap();
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4743,7 +5323,7 @@ mod tests {
         );
         Ad4mDb::init_global_instance(":memory:").unwrap();
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let source = format!("uhC0kSource{tag}");
         let other = set_installed_network(&format!("uhC0kOther{tag}"));
         let db = crate::db_backend::db_backend();
@@ -4760,7 +5340,7 @@ mod tests {
         handle_signal(&source, &tx).await;
         poll_and_await_retries().await;
         let waiting = db.get_unyt_settlement(&id).unwrap().unwrap();
-        let credits_waiting = db.get_user_credits(&email).unwrap();
+        let credits_waiting = db.get_agent_credits(&did).unwrap();
         drop(live);
 
         // A join back to the source cell makes it current and running again: the poll
@@ -4772,7 +5352,7 @@ mod tests {
             db.get_unyt_settlement(&id).unwrap().unwrap().status == "settled"
         })
         .await;
-        let credits = db.get_user_credits(&email).unwrap();
+        let credits = db.get_agent_credits(&did).unwrap();
         drop(live);
         restore_conductor(running, was_installed).await;
 
@@ -4823,7 +5403,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         // MainNet positive control: no provision stored, the gate is MainNet.
         let network = set_old_installed_network(MAINNET_DNA_HASH);
         let db = crate::db_backend::db_backend();
@@ -4849,13 +5429,13 @@ mod tests {
         for n in 1..2000 {
             let id = namespaced_settlement_id(&network, &format!("bulk-{n}-{tag}"));
             assert!(db.record_unyt_settlement(&id, &network, "{}").unwrap());
-            assert!(db.settle_incoming_payment(&id, &email, 1.0, None).unwrap());
+            assert!(db.settle_incoming_payment(&id, &did, 1.0, None).unwrap());
         }
-        let before = db.get_user_credits(&email).unwrap();
+        let before = db.get_agent_credits(&did).unwrap();
 
         handle_signal(&installed_network_dna_hash().unwrap(), &first).await;
         poll_and_await_retries().await;
-        let after = db.get_user_credits(&email).unwrap();
+        let after = db.get_agent_credits(&did).unwrap();
         let first_status = db.get_unyt_settlement(&first_id).unwrap().unwrap().status;
         let claims = SETTLEMENT_CLAIMS.lock().unwrap().len();
         restore_conductor(running, was_installed).await;
@@ -4882,7 +5462,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let installed = set_installed_network(&format!("uhC0kUnytInstalled{tag}"));
         // The DNA hash the next install would have: another network entirely.
         let next = format!("uhC0kUnytNext{tag}");
@@ -4949,13 +5529,13 @@ mod tests {
             .unwrap()
             .expect("the signal row exists");
         let gated_pending = db.get_unyt_settlement(&pending_id).unwrap().unwrap();
-        let gated_credits = db.get_user_credits(&email).unwrap();
+        let gated_credits = db.get_agent_credits(&did).unwrap();
 
         // The intended current cell is the installed one again (the join is reverted to
         // it): the poll credits both rows under the installed network's HF index.
         set_installed_network(&installed);
         poll_and_await_retries().await;
-        wait_for_credits(&email, 8.0).await;
+        wait_for_credits(&did, 8.0).await;
         let pending_status = db.get_unyt_settlement(&pending_id).unwrap().unwrap().status;
         let signal_status = db
             .get_unyt_settlement(&namespaced_settlement_id(
@@ -4988,7 +5568,7 @@ mod tests {
             pending_status, "settled",
             "the poll retries the installed network's row"
         );
-        assert_eq!(db.get_user_credits(&email).unwrap(), 8.0);
+        assert_eq!(db.get_agent_credits(&did).unwrap(), 8.0);
         assert_eq!(*calls.lock().unwrap(), 0);
     }
 
@@ -5007,7 +5587,7 @@ mod tests {
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let (email, _did, wallet) = unyt_user(&tag);
+        let (did, wallet) = unyt_user(&tag);
         let installed = set_installed_network(&format!("uhC0kUnytFirstWrite{tag}"));
         let (mut receiver, running, was_installed) = install_mock_conductor().await;
         let units = json!([
@@ -5051,7 +5631,7 @@ mod tests {
         handle_signal(&installed, &transaction).await;
         // A redelivery while writes still fail is kept once, not twice.
         handle_signal(&installed, &transaction).await;
-        let credits_after_failure = db.get_user_credits(&email).unwrap();
+        let credits_after_failure = db.get_agent_credits(&did).unwrap();
         let row_after_failure = db.get_unyt_settlement(&id).unwrap();
         let buffered = UNRECORDED_SETTLEMENTS
             .lock()
@@ -5068,13 +5648,13 @@ mod tests {
         });
         poll_and_await_retries().await;
         let row = db.get_unyt_settlement(&id).unwrap().expect("recorded");
-        let credits_after_poll = db.get_user_credits(&email).unwrap();
+        let credits_after_poll = db.get_agent_credits(&did).unwrap();
         let still_buffered = UNRECORDED_SETTLEMENTS.lock().unwrap().ids.contains(&id);
 
         // A redelivery and another poll add nothing.
         handle_signal(&installed, &transaction).await;
         poll_and_await_retries().await;
-        let credits_after_duplicate = db.get_user_credits(&email).unwrap();
+        let credits_after_duplicate = db.get_agent_credits(&did).unwrap();
 
         restore_conductor(running, was_installed).await;
 
@@ -5089,5 +5669,238 @@ mod tests {
         assert_eq!(credits_after_poll, 4.5);
         assert!(!still_buffered, "a recorded signal leaves the buffer");
         assert_eq!(credits_after_duplicate, 4.5, "no second credit");
+    }
+
+    #[test]
+    fn proposal_failure_classification_keeps_ambiguous_dispatches_recoverable() {
+        assert!(proposal_definitely_rejected(&AnyError::new(
+            ProposalNotDispatched(anyhow!("arbitrary preparation failure"))
+        )));
+        assert!(proposal_definitely_rejected(&anyhow!(HolochainNotRunning)));
+        assert!(proposal_definitely_rejected(&anyhow!(
+            "Error calling zome function: Guest(validation refused)"
+        )));
+        assert!(proposal_definitely_rejected(&anyhow!("Conductor API error: CellError(WorkflowError(RibosomeError(WasmError(Guest(validation refused))))")));
+        assert!(proposal_definitely_rejected(&anyhow!(
+            "Unauthorized zome call: create_proposal"
+        )));
+        for message in [
+            "Timeout error; Call Zome Function",
+            "channel closed",
+            "Failed to decode zome response",
+            "unclassified conductor failure",
+        ] {
+            assert!(
+                !proposal_definitely_rejected(&anyhow!(message)),
+                "{message}"
+            );
+        }
+        for (input, expected) in [
+            ("005.000", "5"),
+            ("0.5000", "0.5"),
+            ("000.000001", "0.000001"),
+        ] {
+            assert_eq!(normalize_payment_amount(input).as_deref(), Some(expected));
+        }
+        assert!(created_action_hash(serde_json::json!(7), "create_proposal").is_err());
+    }
+
+    /// The amount a payment or a send accepts is a positive plain decimal with at most
+    /// [`MAX_AMOUNT_DECIMALS`] decimal places: an `f64` parse would take an exponent the
+    /// zome does not ("1e3"), and precision past the bound settles nothing.
+    #[test]
+    fn a_positive_decimal_amount_is_digits_one_dot_and_bounded_precision() {
+        for amount in [
+            "1",
+            "12.5",
+            "0.5",
+            "0.000001",
+            "1000000000000000000000000000000.5",
+        ] {
+            assert!(is_positive_decimal_amount(amount), "{amount}");
+        }
+        for amount in [
+            "",
+            "oops",
+            "0",
+            "0.0",
+            "-1",
+            "+1",
+            "NaN",
+            "inf",
+            "1e3",
+            "1e999",
+            "1.",
+            ".5",
+            "1.2.3",
+            "1,5",
+            " 1",
+            "1 ",
+            "0.1234567",
+            "0.0000001",
+            "0.123456789",
+        ] {
+            assert!(!is_positive_decimal_amount(amount), "{amount}");
+        }
+    }
+
+    /// `hosting.requestPayment` answers with the message a payer can act on: a host that
+    /// never joined, one still syncing, or the raw failure.
+    #[test]
+    fn a_proposal_failure_maps_to_the_message_the_payer_sees() {
+        for error in ["no membrane proof stored", "app unyt is not installed"] {
+            assert_eq!(
+                proposal_error_message(&deno_core::anyhow::anyhow!(error)),
+                "This host has not joined the Unyt network. Ask the host operator to configure HoloFuel payments.",
+                "{error}"
+            );
+        }
+        assert_eq!(
+            proposal_error_message(&deno_core::anyhow::anyhow!(
+                "No Global Definition found"
+            )),
+            "The host is still syncing the Unyt currency network. Please try again in a few minutes."
+        );
+        assert_eq!(
+            proposal_error_message(&deno_core::anyhow::anyhow!("zome timed out")),
+            "The host could not create the payment request. Try again later, or ask the host operator."
+        );
+        assert!(!proposal_error_message(&deno_core::anyhow::anyhow!(
+            "Conductor API error: CellError(WorkflowError(RibosomeError))"
+        ))
+        .contains("Conductor API error"));
+    }
+
+    /// Serialises the tests that install `PRE_ACCEPT_HOOK`.
+    static ACCEPT_HOOK_TESTS: Mutex<()> = Mutex::const_new(());
+
+    fn accept_test_db() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+    }
+
+    fn with_db<T>(f: impl FnOnce(&Ad4mDb) -> T) -> T {
+        let instance = Ad4mDb::global_instance();
+        let guard = instance.lock().unwrap();
+        f(guard.as_ref().unwrap())
+    }
+
+    /// Runs `auto_accept_commitment` with `restore` installed as the pre-dispatch hook and
+    /// returns whether the accept was dispatched.
+    async fn accept_with_hook(proposal: &str, restore: impl Fn() + Send + Sync + 'static) -> bool {
+        *PRE_ACCEPT_HOOK.lock().unwrap() = Some(Box::new(restore));
+        let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dispatched.clone();
+        let called = auto_accept_commitment("uhCkkcommitment", Some(proposal), |_| async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("uhCkkaccept".to_string())
+        })
+        .await;
+        *PRE_ACCEPT_HOOK.lock().unwrap() = None;
+        assert_eq!(called, dispatched.load(std::sync::atomic::Ordering::SeqCst));
+        called
+    }
+
+    /// A billing restore that runs after the Commitment signal read the tracked request,
+    /// and before the accept goes out, deletes the request: no accept is dispatched.
+    #[tokio::test]
+    async fn restore_after_tracking_read_blocks_the_auto_accept() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let proposal = "uhCkkproposal-restore-race";
+        with_db(|db| db.create_payment_request("did:key:zPayer", "5", proposal)).unwrap();
+        assert!(proposal_still_pending(proposal));
+        // Preserve the shared database's users: billing-only snapshots may not
+        // remove users created by earlier tests in this serial suite.
+        let mut snapshot = with_db(|db| db.export_all_to_json()).unwrap();
+        snapshot["payment_requests"] = json!([]);
+        snapshot["unyt_settlements"] = json!([]);
+        let dispatched = accept_with_hook(proposal, move || {
+            with_db(|db| db.import_from_json(snapshot.clone(), None)).expect("billing restore");
+        })
+        .await;
+        assert!(with_db(|db| db.get_payment_request_by_hash(proposal))
+            .unwrap()
+            .is_none());
+        assert!(
+            !dispatched,
+            "accept dispatched for a proposal the restore removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_while_accept_waits_on_the_source_chain_prevents_conductor_dispatch() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let proposal = "queued-accept-restore";
+        with_db(|db| db.create_payment_request("did:key:queued-payer", "9", proposal)).unwrap();
+        let mut snapshot = with_db(|db| db.export_all_to_json()).unwrap();
+        snapshot["payment_requests"] = json!([]);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Envelope>();
+        let (_signals, signal_rx) = mpsc::unbounded_channel();
+        let hc = HolochainServiceInterface {
+            sender,
+            stream_receiver: Arc::new(Mutex::new(signal_rx)),
+        };
+        let gate = ALLIANCE_CALL_LOCK.lock().await;
+        let accept =
+            call_alliance_zome_bound_checked(&hc, "create_accept", None, None, Some(proposal));
+        tokio::pin!(accept);
+        assert!(futures::poll!(&mut accept).is_pending());
+        with_db(|db| db.import_from_json(snapshot, None)).unwrap();
+        drop(gate);
+        let err = accept.await.unwrap_err();
+        assert!(err.to_string().contains("no longer tracked"));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Control: with no restore in between, a pending request is accepted.
+    #[tokio::test]
+    async fn pending_request_is_auto_accepted() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let proposal = "uhCkkproposal-still-pending";
+        with_db(|db| db.create_payment_request("did:key:zPayer", "5", proposal)).unwrap();
+        assert!(accept_with_hook(proposal, || {}).await);
+        let send = "uhCkkproposal-send-pending";
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", send)).unwrap();
+        assert!(accept_with_hook(send, || {}).await);
+    }
+
+    /// Completed and rejected rows are tracked but not eligible, before or at dispatch.
+    #[tokio::test]
+    async fn settled_proposals_are_not_auto_accepted() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        accept_test_db();
+        let rejected = "uhCkkproposal-rejected";
+        let completed_send = "uhCkkproposal-send-completed";
+        let rejected_send = "uhCkkproposal-send-rejected";
+        with_db(|db| {
+            db.create_payment_request("did:key:zPayer", "5", rejected)
+                .unwrap();
+            db.reject_payment_request(rejected).unwrap();
+            db.create_pending_send("uhCAkrecipient", "1", completed_send)
+                .unwrap();
+            db.complete_pending_send(completed_send).unwrap();
+            db.create_pending_send("uhCAkrecipient", "1", rejected_send)
+                .unwrap();
+            db.reject_pending_send(rejected_send).unwrap();
+        });
+        for hash in [rejected, completed_send, rejected_send, "uhCkkuntracked"] {
+            assert!(!accept_with_hook(hash, || {}).await, "{hash}");
+        }
+        assert!(!auto_accept_commitment("uhCkkc", None, |_| async { Ok(String::new()) }).await);
+        // Rejected between the read and the dispatch.
+        let late = "uhCkkproposal-rejected-late";
+        with_db(|db| db.create_pending_send("uhCAkrecipient", "1", late)).unwrap();
+        let dispatched = accept_with_hook(late, move || {
+            with_db(|db| db.reject_pending_send(late)).unwrap();
+        })
+        .await;
+        assert!(!dispatched);
     }
 }

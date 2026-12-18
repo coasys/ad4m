@@ -10,7 +10,7 @@ This page describes the foundations. Other features, such as apps that act throu
 
 **Key log.** The key log is an append-only list of signed events. It says which keys speak for the person. Its first event fixes the identifier, so the DID never changes. Any executor can check every event.
 
-**Master key and the 12 words.** The master key signs the changes to the key log. The 12 words derive each master key in turn, so the person can replace a master key and keep the identity. The master key rests only in a vault on the devices the person chooses.
+**Master key and the 12 words.** The master key signs the changes to the key log. The 12 words derive each master key in turn, so the person can rotate a master key and keep the identity. The master key rests only in a vault on the devices the person chooses.
 
 **Device keys.** Each device or executor has its own key. The master key adds it to the log. A device key speaks for the person until the log ends it. It can sign one change to the log: ending itself.
 

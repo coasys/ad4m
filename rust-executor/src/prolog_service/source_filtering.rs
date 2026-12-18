@@ -272,7 +272,7 @@ pub fn filter_facts_parallel_regex(all_facts: Vec<String>, regex: &regex::Regex)
             {
                 let mut counter = debug_counter.lock().unwrap();
                 *counter += chunk.len();
-                if *counter % 5000 == 0 {
+                if (*counter).is_multiple_of(5000) {
                     let kept = kept_count.load(Ordering::Relaxed);
                     let dropped = dropped_count.load(Ordering::Relaxed);
                     log::debug!(
@@ -393,7 +393,7 @@ pub fn filter_facts_parallel_chunked_regex(
             {
                 let mut counter = debug_counter.lock().unwrap();
                 *counter += chunk.len();
-                if *counter % 5000 == 0 {
+                if (*counter).is_multiple_of(5000) {
                     let kept = kept_count.load(Ordering::Relaxed);
                     let dropped = dropped_count.load(Ordering::Relaxed);
                     log::debug!("🔍 FILTERING (memory-efficient parallel chunked): Processed {} facts so far ({} kept, {} dropped)", 

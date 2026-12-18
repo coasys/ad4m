@@ -14,7 +14,7 @@
 //! - a bot key carries `coasys:bot: true` and is listed only in `capabilityInvocation`,
 //!   so a generic verifier never takes a bot's signature as the person's;
 //! - master keys are absent: they control the log, not the subject's statements;
-//! - a revoked, replaced or ended key is absent from the seq that ended it;
+//! - a revoked, rotated-out or ended key is absent from the seq that ended it;
 //! - `controller` is the DID itself.
 
 use serde::ser::SerializeMap;

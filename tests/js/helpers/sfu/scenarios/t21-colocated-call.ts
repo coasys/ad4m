@@ -232,7 +232,7 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
       const email = `t21-${name}@example.com`;
       const created = await node.admin.agent.createUser(email, "password");
       if (!created.success) throw new Error(`T21: creating ${name} failed: ${created.error}`);
-      await node.admin.runtime.setUserFreeAccess(email, true);
+      await node.admin.runtime.setUserFreeAccess(created.did, true);
       const token = await node.admin.agent.loginUser(email, "password");
       const client = new Ad4mClient(baseUrl(node.port), token);
       const did = (await client.agent.status()).did!;

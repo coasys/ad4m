@@ -52,6 +52,7 @@ pub mod ordering;
 pub mod perspective_instance;
 #[cfg(test)]
 mod read_back_round_trip_tests;
+pub mod scope_index;
 pub mod sdna;
 pub mod shacl_parser;
 pub mod sparql_store;
@@ -252,6 +253,10 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
             // v3/v4 sweeps. If real pre-typed-literal stores ever need upgrading,
             // reintroduce a migration keyed on SHACL property shapes, never a
             // blanket rewrite.
+
+            // Type rules are in memory only. Reinstall them after the startup
+            // sweep and migrations so the index reflects the surviving links.
+            p.refresh_type_index();
 
             // Atomically check-and-insert to prevent race condition
             // (In case multiple initializations were spawned before any completed)

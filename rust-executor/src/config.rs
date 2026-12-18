@@ -80,10 +80,10 @@ pub fn get_global_config() -> Ad4mConfig {
 /// Set the global SMTP config (called during server initialization)
 pub fn set_smtp_config(config: Option<SmtpConfig>) -> Result<(), AnyError> {
     let mut smtp_config = SMTP_CONFIG.lock().map_err(|e| {
-        AnyError::from(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("Failed to acquire SMTP config mutex lock: {}", e),
-        ))
+        AnyError::from(std::io::Error::other(format!(
+            "Failed to acquire SMTP config mutex lock: {}",
+            e
+        )))
     })?;
     *smtp_config = config;
     Ok(())
@@ -171,8 +171,8 @@ pub struct Ad4mConfig {
     /// This executor serves the custody channel: the desktop app's custody service, which keeps
     /// the master key, reads the main agent's device keys from it and reads the sealed messages
     /// of the main agent's joined inbox, which the executor keeps for it and never opens (a
-    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). Never together
-    /// with multi-user mode ([`refuse_custody_channel_with_multi_user`]), never without a custody
+    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). It runs with
+    /// multi-user mode too: it serves only the owner's main agent, never a tenant. Never without a custody
     /// credential ([`refuse_custody_channel_without_its_credential`]).
     pub custody_channel: Option<bool>,
     /// The custody channel's own credential: the first line of stdin at start
@@ -564,20 +564,6 @@ pub fn refuse_multi_user_from_db(
     Ok(())
 }
 
-/// The custody channel and multi-user mode never run together: the channel hands a master key
-/// to the process that started the executor, and on a multi-user executor that is a host, not
-/// the person whose key it is. The one place of this rule: the CLI (exit 78), `run` (with the mode
-/// read from the database) and `user.setMultiUserEnabled` all call it.
-pub fn refuse_custody_channel_with_multi_user(
-    custody_channel: bool,
-    multi_user_on: bool,
-) -> Result<(), String> {
-    if custody_channel && multi_user_on {
-        return Err(CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR.to_string());
-    }
-    Ok(())
-}
-
 /// The custody channel opens only with its own credential, and that credential is not the
 /// admin credential: whoever holds the admin credential (an app's window among them) must not
 /// take a master key. It has at least [`CUSTODY_CREDENTIAL_MIN_BYTES`] bytes, so it is not
@@ -715,12 +701,6 @@ pub fn is_custody_credential(token: &str) -> bool {
         .is_some_and(|custody| !custody.is_empty() && custody.expose_for_compare(token))
 }
 
-/// Why an executor refuses the custody channel with multi-user mode.
-pub const CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR: &str =
-    "Refusing the custody channel with multi-user mode: the channel gives a master key to the \
-     process that started the executor, which on a multi-user executor is not the key's owner. \
-     Start without --custody-channel, or turn multi-user mode off.";
-
 /// Why `run` refused to start; names both ways out.
 pub const NO_ADMIN_CREDENTIAL_ERROR: &str =
     "Refusing to start: no admin credential is set, and without one every caller \
@@ -763,8 +743,7 @@ pub fn validate_shared_backend_url(url: &str, label: &str) -> Result<(), String>
     }
 
     // HTTP only allowed for local/Docker addresses
-    if lower.starts_with("http://") {
-        let host_part = &lower["http://".len()..];
+    if let Some(host_part) = lower.strip_prefix("http://") {
         // Strip path, query, fragment to get host:port
         let host_and_port = host_part.split('/').next().unwrap_or(host_part);
         // IPv6 addresses use [addr]:port — extract the bracketed address intact
@@ -934,6 +913,18 @@ mod tests {
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
     }
 
+    /// The start checks the network of `data_folder()` before `prepare()` runs: with no
+    /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
+    /// one folder and the executor open another.
+    #[test]
+    fn the_data_folder_checked_before_prepare_is_the_one_prepare_picks() {
+        let mut config = Ad4mConfig::unprepared();
+        assert!(config.app_data_path.is_none());
+        let checked = config.data_folder();
+        config.prepare();
+        assert_eq!(PathBuf::from(config.app_data_path.unwrap()), checked);
+    }
+
     /// `prepare()` turns an empty credential into `None`, so every reader after
     /// it (capabilities, the MCP bind host and auth) sees the same "no
     /// credential" that `check_admin_credential` refused or let through.
@@ -1003,18 +994,6 @@ mod tests {
         };
         assert!(single_user.check_admin_credential().is_ok());
         assert!(MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR.contains("--admin-credential"));
-    }
-
-    /// The custody channel refuses multi-user mode, whichever came first; each alone passes.
-    #[test]
-    fn the_custody_channel_refuses_multi_user_mode() {
-        assert_eq!(
-            refuse_custody_channel_with_multi_user(true, true).unwrap_err(),
-            CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
-        assert!(refuse_custody_channel_with_multi_user(true, false).is_ok());
-        assert!(refuse_custody_channel_with_multi_user(false, true).is_ok());
-        assert!(refuse_custody_channel_with_multi_user(false, false).is_ok());
     }
 
     /// A custody credential of the shape the desktop app makes (a UUID).
@@ -1098,16 +1077,14 @@ mod tests {
             b"\xff\xfe\n",
         ] {
             let error = read_custody_credential(&mut std::io::Cursor::new(refused), &admin)
-                .err()
-                .expect("refused");
+                .expect_err("refused");
             assert_eq!(
                 error, CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR,
                 "{refused:?}"
             );
         }
         let error = read_custody_credential(&mut std::io::Cursor::new(b"admin\n"), &admin)
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert_eq!(error, CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR);
         assert!(!error.contains("admin\n"));
     }
@@ -1121,7 +1098,7 @@ mod tests {
             read_custody_credential(&mut std::io::Cursor::new(format!("{value}\n")), &None)
         };
         for short in ["x", &"x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES - 1)] {
-            let error = read(short).err().expect("refused");
+            let error = read(short).expect_err("refused");
             assert_eq!(error, CUSTODY_CREDENTIAL_TOO_SHORT_ERROR, "{short}");
             assert_eq!(
                 refuse_custody_channel_without_its_credential(true, &Some(short.into()), &None)

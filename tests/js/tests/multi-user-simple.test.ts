@@ -58,7 +58,7 @@ describe("Multi-User Simple integration tests", () => {
     // Helper: create a test user and grant free_access so billing doesn't block tests
     async function createTestUser(email: string, password: string) {
         const result = await adminAd4mClient!.agent.createUser(email, password);
-        await adminAd4mClient!.runtime.setUserFreeAccess(email, true);
+        await adminAd4mClient!.runtime.setUserFreeAccess(result.did, true);
         return result;
     }
 
@@ -2075,16 +2075,16 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("\n=== Creating users on Node 2 ===");
             // Create and login 2 users on node 2
-            await node2AdminClient.agent.createUser("node2user1@example.com", "password3");
-            await node2AdminClient.runtime.setUserFreeAccess("node2user1@example.com", true);
+            const node2User1Created = await node2AdminClient.agent.createUser("node2user1@example.com", "password3");
+            await node2AdminClient.runtime.setUserFreeAccess(node2User1Created.did, true);
             const node2User1Token = await node2AdminClient.agent.loginUser("node2user1@example.com", "password3");
             node2User1Client = new Ad4mClient(baseUrl(node2GqlPort), node2User1Token);
             const node2User1Agent = await node2User1Client.agent.me();
             node2User1Did = node2User1Agent.did;
             console.log("Node 2 User 1 DID:", node2User1Did);
 
-            await node2AdminClient.agent.createUser("node2user2@example.com", "password4");
-            await node2AdminClient.runtime.setUserFreeAccess("node2user2@example.com", true);
+            const node2User2Created = await node2AdminClient.agent.createUser("node2user2@example.com", "password4");
+            await node2AdminClient.runtime.setUserFreeAccess(node2User2Created.did, true);
             const node2User2Token = await node2AdminClient.agent.loginUser("node2user2@example.com", "password4");
             node2User2Client = new Ad4mClient(baseUrl(node2GqlPort), node2User2Token);
             const node2User2Agent = await node2User2Client.agent.me();

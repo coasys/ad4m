@@ -263,7 +263,7 @@ pub struct RunArgs {
     /// custody service's own key (it opens them itself; the executor never holds a master key).
     /// The service presents a custody credential of its own, which the executor reads from the
     /// first line of stdin at start, on a loopback listener; the admin credential does not open
-    /// the channel. Refused together with multi-user mode, without the credential, and with
+    /// the channel. Managed-user custody is refused. Refused without the credential and with
     /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,
@@ -411,7 +411,7 @@ pub struct RunArgs {
     pub sfu_service_listen: Option<String>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
     /// Default: the store the network's seed names (`identityStore` in the seed `init`
-    /// wrote; this build's seed names `https://store.ad4m.dev`); without one, no store.
+    /// wrote); without one, no store. Refused by a production build, which uses its seed's.
     #[arg(
         long,
         env = "AD4M_IDENTITY_STORE_URL",
@@ -671,11 +671,6 @@ impl RunArgs {
         // The custody credential is not resolved here: `run` reads it from stdin
         // (`read_custody_credential`), and `ExecutorSecrets::from_env` refused it in the
         // environment.
-        rust_executor::config::refuse_custody_channel_with_multi_user(
-            config.custody_channel == Some(true),
-            config.enable_multi_user == Some(true),
-        )
-        .map_err(anyhow::Error::msg)?;
         config.insecure_no_admin_credential = Some(self.insecure_no_admin_credential);
         config.sfu_local_did = self.sfu_local_did;
         config.sfu_max_participants_per_node = self.sfu_max_participants_per_node;
@@ -825,30 +820,21 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The custody channel never runs with multi-user mode: `run` refuses the pair, from flags
-    /// or from the config file.
+    /// The custody channel runs with multi-user mode (it serves the owner's main agent only),
+    /// from flags or from the config file.
     #[test]
-    fn the_custody_channel_with_multi_user_mode_is_refused() {
+    fn the_custody_channel_with_multi_user_mode_resolves() {
         let _env = lock_env();
         let flags = resolve(
             &["--custody-channel", "--enable-multi-user", "true"],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")],
         )
-        .err()
-        .expect("refused");
-        assert_eq!(
-            flags.to_string(),
-            rust_executor::config::CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
+        .expect("resolves");
+        assert_eq!(flags.config.custody_channel, Some(true));
         let dir = scratch_dir("custody-multi-user");
         let config = write_config(&dir, r#"{"multi_user_config": {"enabled": true}}"#);
         assert!(resolve(
             &["--config", &config, "--custody-channel"],
-            &[("AD4M_ADMIN_CREDENTIAL", "secret")]
-        )
-        .is_err());
-        assert!(resolve(
-            &["--config", &config],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")]
         )
         .is_ok());

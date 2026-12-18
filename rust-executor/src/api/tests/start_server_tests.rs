@@ -38,8 +38,10 @@ async fn a_bad_tls_certificate_leaves_the_cleartext_api_serving() {
     // Distinct, or the cleartext listener would answer on `tls_port` and
     // fail the "HTTPS listener did not start" assertion below.
     let (port, tls_port) = two_free_ports();
+    let data = tempfile::tempdir().unwrap();
     let config = Ad4mConfig {
         port: Some(port),
+        app_data_path: Some(data.path().to_str().unwrap().to_string()),
         tls: Some(TlsConfig {
             cert_file_path: "/nonexistent/ad4m-test-cert.pem".to_string(),
             key_file_path: "/nonexistent/ad4m-test-key.pem".to_string(),
@@ -80,6 +82,10 @@ async fn a_bad_tls_certificate_leaves_the_cleartext_api_serving() {
         health.starts_with("HTTP/1.1 200") && health.contains(r#""status":"ok""#),
         "unexpected /health response: {health}"
     );
+    assert_eq!(
+        std::fs::read_to_string(data.path().join("executor-port")).unwrap(),
+        port.to_string()
+    );
     // The HTTPS listener did not start.
     assert!(TcpStream::connect(("127.0.0.1", tls_port)).await.is_err());
 
@@ -114,8 +120,10 @@ async fn a_good_tls_certificate_serves_the_api_over_https() {
     std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
     let (port, tls_port) = two_free_ports();
+    let data = tempfile::tempdir().unwrap();
     let server = tokio::spawn(start_server(Ad4mConfig {
         port: Some(port),
+        app_data_path: Some(data.path().to_str().unwrap().to_string()),
         tls: Some(TlsConfig {
             cert_file_path: cert_path.to_string_lossy().into_owned(),
             key_file_path: key_path.to_string_lossy().into_owned(),
@@ -147,6 +155,10 @@ async fn a_good_tls_certificate_serves_the_api_over_https() {
         .await
         .unwrap();
     assert!(health.contains(r#""status":"ok""#), "{health}");
+    assert_eq!(
+        std::fs::read_to_string(data.path().join("executor-port")).unwrap(),
+        port.to_string()
+    );
 
     server.abort();
 }
@@ -156,8 +168,10 @@ async fn a_good_tls_certificate_serves_the_api_over_https() {
 #[tokio::test]
 async fn a_taken_port_ends_the_server_with_exit_code_80() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let data = tempfile::tempdir().unwrap();
     let config = Ad4mConfig {
         port: Some(taken.local_addr().unwrap().port()),
+        app_data_path: Some(data.path().to_str().unwrap().to_string()),
         ..Default::default()
     };
     let error = tokio::time::timeout(Duration::from_secs(10), start_server(config))
@@ -165,6 +179,67 @@ async fn a_taken_port_ends_the_server_with_exit_code_80() {
         .expect("start_server returns at once")
         .expect_err("the port is taken");
     assert_eq!(crate::exit::exit_code_of(&error), 80, "{error:?}");
+    assert!(
+        !data.path().join("executor-port").exists(),
+        "a failed bind recorded a port"
+    );
+}
+
+/// Configured port 0 is an ephemeral bind. The file holds the port that was
+/// bound, and `/health` answers there.
+#[tokio::test]
+async fn the_bound_port_is_recorded_when_the_configured_port_is_zero() {
+    let data = tempfile::tempdir().unwrap();
+    let server = tokio::spawn(start_server(Ad4mConfig {
+        port: Some(0),
+        app_data_path: Some(data.path().to_str().unwrap().to_string()),
+        ..Ad4mConfig::unprepared()
+    }));
+    let path = data.path().join("executor-port");
+    let started = std::time::Instant::now();
+    let recorded = loop {
+        if server.is_finished() {
+            break None;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(port) = text.trim().parse::<u16>() {
+                if port != 0 {
+                    break Some(port);
+                }
+            }
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            panic!("executor-port was not written");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let Some(recorded) = recorded else {
+        panic!("start_server returned: {:?}", server.await.unwrap());
+    };
+    let health = get_health(recorded)
+        .await
+        .expect("no /health on the recorded port");
+    assert!(
+        health.starts_with("HTTP/1.1 200") && health.contains(r#""status":"ok""#),
+        "{health}"
+    );
+    server.abort();
+}
+
+/// A data directory that cannot be written fails the start. The API does not
+/// stay up with no record of the port it bound.
+#[tokio::test]
+async fn a_missing_data_directory_fails_before_the_api_serves() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("no-such-dir");
+    let error = start_server(Ad4mConfig {
+        port: Some(0),
+        app_data_path: Some(missing.to_str().unwrap().to_string()),
+        ..Ad4mConfig::unprepared()
+    })
+    .await
+    .expect_err("served without a data directory");
+    assert!(error.to_string().contains("cannot record"), "{error}");
 }
 
 /// A connection the API accepts has `TCP_NODELAY` set (`send_at_once` says why).

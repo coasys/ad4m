@@ -635,7 +635,12 @@ impl SfuService {
             // event loop so its tick can drive the str0m state machine
             // forward (ICE, SDP, media).
             for peer in new_pipe_peers {
-                if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
+                if let Err(e) = self
+                    .server
+                    .command_tx
+                    .send(SfuCommand::AddPeer(Box::new(peer)))
+                    .await
+                {
                     warn!("SFU cascade: failed to enqueue pipe peer: {}", e);
                 }
             }
@@ -934,7 +939,12 @@ impl SfuService {
     /// then send the offer to `remote_did`. Both dial paths (an Announce
     /// and [`Self::dial_known_nodes`]) go through here.
     async fn dial_pipe(&self, remote_did: String, peer: SfuPeer, offer: CascadeSignal) {
-        if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
+        if let Err(e) = self
+            .server
+            .command_tx
+            .send(SfuCommand::AddPeer(Box::new(peer)))
+            .await
+        {
             warn!("SFU cascade: failed to enqueue pipe peer: {}", e);
             return;
         }
@@ -1528,7 +1538,12 @@ impl SfuService {
                 false,
             );
             peer.room_instance = Some(instance.clone());
-            if let Err(e) = self.server.command_tx.send(SfuCommand::AddPeer(peer)).await {
+            if let Err(e) = self
+                .server
+                .command_tx
+                .send(SfuCommand::AddPeer(Box::new(peer)))
+                .await
+            {
                 // AddPeer failed — roll back the participant, and the room
                 // only if this join created it and it is empty again. A room
                 // `start_room` opened stays.
@@ -3028,7 +3043,7 @@ mod tests {
                 .call_answer_server_offer(url, "r", did, pid, "o1", "{}")
                 .await;
             if pid == "P0" || pid.is_empty() {
-                let refused = answered.expect(&format!("{did} {pid}"));
+                let refused = answered.unwrap_or_else(|_| panic!("{did} {pid}"));
                 assert!(!refused.accepted, "{did} {pid}");
                 assert_eq!(
                     refused.reason,

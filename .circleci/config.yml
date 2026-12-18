@@ -1386,6 +1386,33 @@ jobs:
           command: cd ./tests/js && pnpm run test-perf-unit
       - fail_fast
 
+  # WE's live tests (`pnpm verify:ad4m`) from the WE commit of we.ref, with this commit's SDK and the
+  # executor `build` made. Not a required check: the suite lists cases AD4M is known to fail.
+  we-live:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - fix_workdir
+      - checkout
+      - heavy_gate
+      - setup_env
+      - restore_binaries
+      - run:
+          # The workdir persists across jobs: a we/ left by an earlier run may be at another
+          # commit. scripts/build-we.sh clones the commit of we.ref into the empty folder.
+          name: Clear the WE checkout
+          command: rm -rf we
+      - run:
+          name: WE live tests
+          command: scripts/build-we.sh verify
+          no_output_timeout: 20m
+      - run:
+          # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
+          name: Remove the WE checkout
+          command: rm -rf we
+          when: always
+      - fail_fast
+
   # The regular JS integration suite: local bootstrap languages only, no
   # Holochain conductor. Two-executor suites share languages, neighbourhoods
   # and agent profiles through the shared stores (tests/js/utils/sharedStores.ts).
@@ -1593,7 +1620,8 @@ jobs:
       - fail_fast
 
   # Identity end to end: a real identity-store and three executors (create, link,
-  # first-link refusal, revoke, a store restored behind the cache, cache after restart).
+  # first-link refusal, revoke, a store restored behind the cache, cache after restart), then
+  # the custody service's live tests against the same binaries.
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:
     machine: true
@@ -1612,6 +1640,15 @@ jobs:
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
             cd ./tests/js && pnpm run test-main-identity 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          # The custody service end to end (ad4m-custody/tests/live.rs) against the same
+          # identity-store and executor binaries this job restored.
+          name: Run custody live tests (identity-store, two executors, the custody service)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-custody-live 2>&1 | tee "$TEST_ARTIFACTS/custody-live.log"
           no_output_timeout: 30m
       - run:
           name: Collect logs on failure
@@ -2251,6 +2288,37 @@ jobs:
           path: test-artifacts
           destination: agent-scale-logs
 
+  # Hosting billed in HoloFuel on a private Unyt network (tests/js/tests/unyt-billing.test.ts): a
+  # host and a payer executor, a kitsune2 bootstrap server, a stub of the joining service's
+  # `/now` and a signer of our own, the bundled alliance DNA. The progenitor sets the network up
+  # (global definition, HF unit), a hosted user is refused with no credits, the host proposes a
+  # payment, the payer commits, the host settles and credits once. No model and no GPU; a real
+  # DHT on loopback. Nightly only, in `nightly-llm-e2e`, in a serial group of its own. It builds
+  # its own binaries: that pipeline has no `build` job.
+  unyt-billing:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          build_binaries: true
+      - run:
+          name: Run the Unyt billing end-to-end test
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-unyt-billing 2>&1 | tee "$TEST_ARTIFACTS/unyt-billing.log"
+          no_output_timeout: 30m
+      - run:
+          name: Collect the executor logs
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            cp tests/js/tst-tmp/unyt-billing/*.log "$TEST_ARTIFACTS/" 2>/dev/null || true
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: unyt-billing-logs
+
   # How the server link language and the link server hold up as a room grows
   # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
   # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
@@ -2338,8 +2406,9 @@ jobs:
       - fail_fast
 
   deploy-scripts:
-    # Checks the shell scripts in deploy/staging on every pipeline (about
-    # 20 s, no build needed), in two steps:
+    # Checks the shell scripts in deploy/staging and deploy/services (for the latter,
+    # shellcheck and the forced-command test; its Docker test builds both service images) and the
+    # release's checksum script on every pipeline (about 20 s, no build needed), in these steps:
     #
     # 1. shellcheck, a static linter for shell scripts. It parses the script
     #    without running it and reports the classic shell bugs: unquoted
@@ -2369,6 +2438,9 @@ jobs:
     #    and a bug there is what turns a failed deploy into a node that stays
     #    down. The stubs make the whole run take seconds and touch nothing
     #    outside a temp dir.
+    #
+    # 3. scripts/release-checksum.test.sh checks the SHA-256 line that the
+    #    release workflows publish beside each executor binary.
     machine: true
     resource_class: coasys/marvin-light
     steps:
@@ -2384,7 +2456,11 @@ jobs:
             echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  $dir/shellcheck.tar.xz" | sha256sum -c -
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
-            "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh
+            "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
+              deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
+              deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
+              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
+              scripts/find-packaged-executor.sh scripts/find-packaged-executor.test.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
             rm -rf "$dir"
@@ -2392,6 +2468,27 @@ jobs:
           name: update.sh test
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
+      - run:
+          # The deploy key's forced command allows only deploy, rollback and status. No Docker.
+          name: ssh-command.sh test
+          command: deploy/services/test/ssh-command.test.sh
+      - run:
+          name: http-ok.sh test
+          command: deploy/services/test/http-ok.test.sh
+      - run:
+          # The `.sha256` line the release workflows publish beside each executor binary
+          # checks a download with `sha256sum -c` and refuses an altered one. No network.
+          name: release-checksum.sh test
+          command: bash scripts/release-checksum.test.sh
+      - run:
+          # What scripts/build-we.sh runs to point WE at this checkout's packages, to number a
+          # phone build and to give it its identity store. Node only, no network.
+          name: build-we.sh helper tests
+          command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
+      - run:
+          # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
+          name: find-packaged-executor.sh test
+          command: bash scripts/find-packaged-executor.test.sh
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register
@@ -2424,6 +2521,9 @@ workflows:
           requires:
             - build
       - integration-tests-js:
+          requires:
+            - build
+      - we-live:
           requires:
             - build
       # On a PR unless every changed file is on its skip list (the job's path gate).
@@ -2463,9 +2563,9 @@ workflows:
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
   # a model. llm-e2e's embeddings stay on Ollama (:11434).
-  # feed-scale, agent-scale, link-scale and the timing tests need no model.
+  # feed-scale, agent-scale, link-scale, unyt-billing and the timing tests need no model.
   # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces,
-  # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
+  # feed-scale, agent-scale, link-scale, unyt-billing and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
   # Each job has its own serial group, so a second trigger waits instead of
@@ -2493,6 +2593,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
       - link-scale:
           serial-group: << pipeline.project.slug >>/nightly-link-scale
+      - unyt-billing:
+          serial-group: << pipeline.project.slug >>/nightly-unyt-billing
       # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
       # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
       - rust-tests-timing:

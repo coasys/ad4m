@@ -600,7 +600,7 @@ mod tests {
     const TODO_SDNA: &str = r#"{
       "target_class": "test://Todo",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
       ],
       "properties": [
         {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -663,7 +663,13 @@ mod tests {
         assert_eq!(initial["instances"], json!([]));
         assert!(initial.get("totalCount").is_none(), "{initial}");
 
-        add(&mut p, "test://t1", "rdf://type", "test://Todo").await;
+        add(
+            &mut p,
+            "test://t1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        )
+        .await;
         add(&mut p, "test://t1", "test://title", "literal://string:one").await;
         let updates = updates_after_check(&p, &id).await;
         assert_eq!(updates.len(), 1, "{updates:?}");
@@ -681,7 +687,13 @@ mod tests {
         // Nothing changed: no update, revision stays.
         assert!(updates_after_check(&p, &id).await.is_empty());
 
-        add(&mut p, "test://t2", "rdf://type", "test://Todo").await;
+        add(
+            &mut p,
+            "test://t2",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        )
+        .await;
         add(&mut p, "test://t2", "test://title", "literal://string:two").await;
         let u = &updates_after_check(&p, &id).await[0];
         assert_eq!(u["revision"], json!(2));

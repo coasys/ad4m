@@ -28,7 +28,7 @@
 //! not open (K17): nothing in it is used, and the write goes over it with a record that lists
 //! only the writing device ([`record::write`]).
 //!
-//! "Also replace my master key" ([`revoke_and_rotate`]): a `rotate` replaces the master key
+//! "Also rotate my master key" ([`revoke_and_rotate`]): a `rotate` rotates the master key
 //! first (it needs the 12 words), unlinking the keys to revoke that are still valid (so the log
 //! shows them ended at the rotation) and never sending the new master to them; then the `revoke` of those keys follows, signed by the new master, with the
 //! person's `since`. Rotating first is what lets it recover a frozen identity: after a rival
@@ -91,12 +91,12 @@ pub async fn revoke<R: ExecutorRpc>(
 }
 
 /// Revokes the device keys `key_ids` of `did`, after rotating to master *n*+1 from the 12
-/// `words` ("Also replace my master key"). The `rotate` ([`super::rotate::rotate`]) comes first
+/// `words` ("Also rotate my master key"). The `rotate` ([`super::rotate::rotate`]) comes first
 /// and unlinks the keys to revoke that are still valid at the head (those already unlinked
 /// ended earlier); it never sends the new master to them; then the `revoke`
 /// of those keys follows as its own event, signed by master *n*+1 (the words derive it, so no
-/// vault unlock is needed), with the person's `since` (as [`revoke`]). Every call rotates: a
-/// master replaced by an earlier call is not a reason to keep the current one, since a device
+/// vault unlock is needed), with the person's `since` (as [`revoke`]). Every call rotates: an
+/// earlier call's rotation is not a reason to keep the current master, since a device
 /// that was sent it may be the one to revoke.
 ///
 /// Refused before anything is published when `key_ids` is empty or names no key of the log,
@@ -105,7 +105,7 @@ pub async fn revoke<R: ExecutorRpc>(
 /// revoked is not revoked again; with none left it is only the rotation.
 ///
 /// The rotation is public once published. A failure of the revoke after it is
-/// [`ClientError::RotatedNotRevoked`]: the master key is replaced and the devices are not
+/// [`ClientError::RotatedNotRevoked`]: the master key is rotated and the devices are not
 /// yet revoked (they are unlinked by the rotation, so no longer valid for new links). It carries the [`PendingRevoke`] for [`finish_revoke`], which publishes only
 /// the revoke (with a `since` the caller may correct); calling this again would rotate again.
 /// The returned `head` is the revoke's and `record` the write after it, which drops the
