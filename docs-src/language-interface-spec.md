@@ -190,7 +190,7 @@ independently exported. A Language exports whichever subset it supports:
 |---|---|---|
 | `perspective-commit` | Write diffs into the shared state | `perspectiveCommit(diff)` |
 | `perspective-query` | Answer reads without requiring a full local replica | `perspectiveQueryRun(request)`, `perspectiveQuerySupportedKinds()` |
-| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()`; optional `perspectiveSyncMissing(links)` |
+| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()`; optional `perspectiveSyncMissing(links)`, `perspectiveSyncStatus()` |
 
 And one peer-fabric interface the first and third usually pair with:
 
@@ -284,6 +284,7 @@ queries are first-class; Prolog is supported for back-compat.
 | `perspectiveSyncRender()` | — | `Promise<Perspective>` |
 | `perspectiveSyncCurrentRevision()` | — | `Promise<string \| null>` |
 | `perspectiveSyncMissing(links)` (optional) | `LinkExpression[]` | `Promise<LinkExpression[] \| null>` |
+| `perspectiveSyncStatus()` (optional) | — | `Promise<Record<string, string \| number \| boolean> \| null>` |
 
 `perspectiveSyncMissing` returns the links of `links` the shared state
 lacks, or null when the Language cannot say yet. The runtime's fallback
@@ -291,11 +292,25 @@ sync asks it in batches of 500 links instead of comparing with
 `perspectiveSyncRender()`, and uses `render()` only for a Language
 without it.
 
+`perspectiveSyncStatus` returns the Language's own sync figures as
+named values (for example a cursor, the remote head, a last pull time),
+or null. The runtime adds them as `language.report` to
+`perspective.status`, and waits at most 1 s for them, so the Language
+answers from memory and its storage, without the network. A report
+holds at most 16 KB of JSON, 64 values, and 1,024 bytes in each name
+and each string value; the runtime leaves out a report past a limit, or
+one that is not a flat object of strings, numbers and booleans. In
+`defineLanguage`, it is `sync.status()`.
+
 The runtime calls `perspectiveSyncSync` on a timer; the Language
 fetches new diffs from its underlying transport (Holochain or
 otherwise), returns the most recent one, and **also** calls
 `emitPerspectiveDiff(diff)` for every diff it observes asynchronously
-(e.g., from `handleHolochainSignal`).
+(e.g., from `handleHolochainSignal`). A `perspectiveSyncSync` that
+cannot reach the shared state rejects: the runtime records the error
+as `sync.lastError` in `perspective.status`, marks the perspective
+not synced, and calls it again later, at a doubled interval. A
+resolved call counts as a good sync.
 
 Note the absence of `commit` here — writing is `perspective-commit`'s
 job. A full-sync Language exports both.
@@ -377,7 +392,7 @@ through to `perspective-commit`, and the sender's executor / friend relay
 > once the social-layer conventions (`ad4m-social-conventions.md`) are
 > implemented and deployed.
 
-See `docs/ad4m-social-conventions.md` for the full pattern: the
+See `docs-src/ad4m-social-conventions.md` for the full pattern: the
 well-known `ad4m://inbox` predicate for inbox discovery via the
 agent's public perspective, the `ad4m://friend-of` predicate for
 friends-as-a-perspective, and the friend-relay approach for offline
@@ -499,7 +514,7 @@ Rules for an implementation:
   for that log, and reads at most 64 pages and two pages' worth of bytes. With neither
   `identity.storeUrl` nor `identity.storeKeys` set, the executor fills in the store and keys
   of its network's bootstrap seed (`identityStore`; the seed the executor ships names
-  `https://store.ad4m.dev`), and without one no `storeUrl` (the language has no default
+  `https://store.coasys.id` in a production build, `https://store.ad4m.dev` in every other), and without one no `storeUrl` (the language has no default
   store); a configured `storeUrl` without `storeKeys` gets no key. A signed head
   carries no freshness (an older one verifies as well), so it proves the store held at least
   that log, never that the log ends there.

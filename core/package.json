@@ -58,7 +58,8 @@
   "dependencies": {
     "@holochain/client": "0.16.0",
     "base64-js": "*",
-    "pako": "^2.1.0"
+    "pako": "^2.1.0",
+    "tslib": "^2.8.1"
   },
   "devDependencies": {
     "@rollup/plugin-commonjs": "^20.0.0",
@@ -87,5 +88,5 @@
       "pako": "2.1.0"
     }
   },
-  "version": "0.13.1-staging.26"
+  "version": "0.13.1-staging.30"
 }

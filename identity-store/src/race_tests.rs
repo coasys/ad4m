@@ -150,7 +150,7 @@ fn no_rotate_commits_between_a_pre_join_writes_check_and_its_write() {
     let (_dir, store, other, mut alice) = published();
     let scid = alice.scid();
     let phone = Device::new("alice phone");
-    let (offer, _) = alice.offer(OfferKind::Device, Some(phone.sign_key()), None, NOW + 300);
+    let (offer, _) = alice.offer(OfferKind::Device, Some(phone.sign_key()), NOW + 300);
     assert!(store.open_offer(&scid, &offer).is_ok());
     let address = phone.pre_address();
     let path = format!("/v1/inbox/pre/{address}");
@@ -202,7 +202,7 @@ fn no_revoke_commits_between_a_request_posts_check_and_its_write() {
 fn no_rotate_commits_between_an_offer_cancels_check_and_its_write() {
     let (_dir, store, other, mut alice) = published();
     let scid = alice.scid();
-    let (offer, _) = alice.offer(OfferKind::Device, None, None, NOW + 300);
+    let (offer, _) = alice.offer(OfferKind::Device, None, NOW + 300);
     assert!(store.open_offer(&scid, &offer).is_ok());
     let path = format!("/v1/offers/{scid}/{}", offer.offer.offer_id);
     let header = alice.master_request("DELETE", &path, b"", NOW + 60);

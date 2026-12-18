@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // Tests also compile files outside core (../ad4m-ldk/tests) where tslib
+    // is not resolvable; inline helpers there. The build keeps importHelpers.
+    "importHelpers": false
+  }
+}

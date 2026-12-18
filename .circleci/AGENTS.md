@@ -22,7 +22,7 @@ Other branches report nothing (`.circleci/scripts/dev-red.sh`).
 The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
 read and write on coasys/ad4m), not a context: a job that names a context does
 not start on a fork PR. Without it the step prints the issue text and passes.
-The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+The CI step "Test paths-changed.sh, dev-red.sh and fail-fast.sh" runs the three scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
@@ -66,7 +66,8 @@ The rest of `coasys/marvin-host` needs this machine. `integration-tests-agent-ha
 - The PR pipeline has no serial groups, so two pipelines can run the same job on one host
   at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
   nightly jobs have serial groups for this reason.
-- `integration-tests-agent-harness` needs Docker. A resource class does not provide it:
+- `integration-tests-agent-harness` needs Docker. No workflow runs it now, because no
+  runner host has Docker; to run it again, put it back in `nightly-llm-e2e`. A resource class does not provide Docker:
   the `coasys/marvin-host` runners that take the job must have Docker Engine, and each
   runner user must reach the daemon without `sudo` (the `docker` group; restart the
   runner service after the change, so the agent gets the group). The job's first step,
@@ -74,6 +75,23 @@ The rest of `coasys/marvin-host` needs this machine. `integration-tests-agent-ha
 
 ## PR pipeline (`build-and-test`)
 
+- A new push to a branch cancels the branch's older pipelines: the CircleCI project
+  setting "Auto-cancel redundant workflows" is on. It does not apply to dev, the
+  default branch, so every dev commit runs to the end.
+- Fail fast on a PR branch: every job of `build-and-test` ends with the `fail_fast`
+  command, an `on_fail` step. When the job fails, it cancels the other queued and
+  running jobs of its workflow (`.circleci/scripts/fail-fast.sh`); jobs that wait on a
+  cancelled job never start. The failed job is not cancelled, so its check stays
+  "failed" and names the cause; the others show "canceled". A job that already has a
+  failed step (from the v1.1 job API) is not cancelled either, so two jobs that fail
+  at the same moment both keep their "failed" check. Nor is a job whose steps cannot
+  be read (an HTTP error, bad JSON, no steps): it may have failed. dev, staging, main, tags
+  and the nightly run every job to its end (dev red issues, publishes, nightly
+  numbers). The token is the project environment variable `CIRCLECI_API_TOKEN` (a
+  CircleCI API token that can cancel jobs in the project), not a context, for the
+  same reason as `DEV_RED_GITHUB_TOKEN`. Without it the step cancels nothing and
+  passes. A new job of `build-and-test` ends with `fail_fast` too: an `on_fail`
+  step sees only the steps before it.
 - "Build bootstrap languages" fails after 15 min without output. A normal run takes
   about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
   shared `~/.cargo` package-cache lock.
@@ -116,6 +134,10 @@ The rest of `coasys/marvin-host` needs this machine. `integration-tests-agent-ha
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
+- `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
+  checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
+  `we.ref` (cloned by the script); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
+  is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
@@ -141,6 +163,64 @@ The rest of `coasys/marvin-host` needs this machine. `integration-tests-agent-ha
     `pr` set of a scenario on neither list.
   - To move a test, add it to its list; to bring one back, remove it.
 
+### Release artefacts
+
+CircleCI does not build them; GitHub workflows do. `publish.yml` (push to `main`, a draft
+release) and `publish_staging.yml` (push to `staging`, a published prerelease) call
+`.github/workflows/build-apps.yml`, which builds:
+
+- the headless executor and the CLI client for Linux x86_64 and macOS arm64, each started
+  with `--version`;
+- the Coasys app: the WE commit that `we.ref` pins, built with WE's Coasys seed
+  (`seeds/coasys.seed.json`) against that same ad4m commit (`scripts/build-we.sh`; WE's own
+  ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, and
+  the Coasys web app's deploy to Netlify (`--prod` for `main`, the `staging` alias for
+  `staging`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
+  `@we/agent-tools`) stay in coasys/we and are not built here.
+
+The APK is built with the identity store (`identityStore`: URL and keys) of
+`rust-executor/src/mainnet_seed.json`, the seed the executor compiles in. Each job belongs to one
+network: the committed seed is development's (a build nobody sealed), a staging release
+(`publish_staging.yml`) first runs `.github/actions/seal-network`, which writes `"network": "staging"`
+into it, and a production release (`publish.yml`) the production store and `"network": "production"`
+from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
+`PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
+executor jobs run `scripts/network-seed.cjs check` on the built binary. `build-we.sh` fails on an
+empty store, and when the built app does not hold it.
+
+The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same two
+workflows with `.github/actions/build-docs` and attached to the release as
+`ad4m-docs-<version>.tar.gz`. `publish.yml` deploys it to GitHub Pages (docs.ad4m.dev);
+`publish_staging.yml` deploys it with the Netlify CLI to docs-staging.ad4m.dev. `docs.yml`
+builds it on a PR that touches it, and uploads nothing; a manual run of `docs.yml` deploys it
+to GitHub Pages without a release. A repository admin sets up once:
+
+- the Pages source "GitHub Actions" (Settings, Pages), with the `github-pages` environment
+  allowing `main` and the branch that runs `docs.yml` by hand. With the source on a branch
+  folder, the deploy fails and the site has no `docs/` to serve. Until the next push to `main`
+  deploys, run `docs.yml` by hand once after the switch;
+- the Coasys app's Netlify site (the one coasys.app is served from, not WE's `coasys-we`), its
+  id as the secret `NETLIFY_SITE_ID`, which `build-apps.yml` deploys the Coasys web app to, with
+  `NETLIFY_AUTH_TOKEN`;
+- a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
+  (`NETLIFY_AUTH_TOKEN` is the one the Coasys web app uses), the custom domain docs-staging.ad4m.dev on
+  that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.
+
+Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
+signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-we.yml` runs the same builds
+unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built. `bump-we.yml`
+keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor
+compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
+downloads it). `services.yml` runs on a push to `staging` or `main`: it tests and pushes the `identity-store`
+and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
+deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
+`deploy/services/README.md`). A pull request runs the tests and image builds only.
+The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
+`deploy/services/test/http-ok.test.sh`,
+and shellchecks `deploy/services/`; it does not run
+`deploy/services/test/deploy.test.sh`, which builds both images and needs Docker (run it by hand
+when `deploy/services/` changes).
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow. Which class each job uses is under Resource classes.
@@ -156,9 +236,10 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
-`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
+`coasys-spaces`, `feed-scale`, `agent-scale`
 (see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
-wind tunnel" there; it builds its own binaries), and the two timing jobs
+wind tunnel" there; it builds its own binaries), `unyt-billing` (see "Unyt billing
+end to end" below), and the two timing jobs
 (see "PR pipeline" above): `rust-tests-timing` and
 `integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
 Both build their own binaries. A red run of either opens or comments the GitHub issue
@@ -276,7 +357,23 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all nine nightly jobs.
+This runs all the nightly jobs.
+
+### Unyt billing end to end
+
+`unyt-billing` (`tests/js/tests/unyt-billing.test.ts`, `pnpm run test-unyt-billing`) runs the
+hosting-and-HoloFuel path on a private network, with no model and no GPU: a
+`kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
+`ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
+(`ad4m unyt testnet-provision` signs each provision). The host is the progenitor:
+`runtime.unytInitializeNetwork` writes the global definition and the HF unit. It then checks
+the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
+a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
+`runtime.unytCommit` on the payer, the host's settlement within its 30 s poll, one credit
+only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and starts
+`ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. The executor logs are in
+`tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
+`mental-models/agents/executor/services/billing-and-hosting.md`.
 
 ### Nightly suites before a merge
 
@@ -295,7 +392,8 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 | Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | at the top level: `bash scripts/feed-scale.sh all` |
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
 | The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
-| MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` | the job's commands (needs Docker) |
+| MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` (in no workflow now) | the job's commands (needs Docker) |
+| Hosting and Unyt billing: `rust-executor/src/{unyt_service,unyt_join,unyt_testnet}.rs`, the Unyt methods of `rust-executor/src/api/runtime_ws.rs`, `rust-executor/src/api/hosting_ws.rs`, `check_credits` in `api/perspectives_ws.rs`, `tests/js/tests/unyt-billing.test.ts` | `unyt-billing` | in `tests/js`: `pnpm run test-unyt-billing` (needs `kitsune2-bootstrap-srv`; to test another build, set both `AD4M_PATH` to its `ad4m` binary and `EXECUTOR_PATH` to its `ad4m-executor` binary) |
 | A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
 
 Two cases the table does not catch by path:
@@ -321,8 +419,9 @@ Before you blame the disk, check these in order:
 1. The runner units. A paused unit looks like a hang.
 2. Unclaimed tasks per resource class:
    `runner.circleci.com/api/v3/runner/tasks?resource-class=...`.
-3. Superseded or duplicate workflows. Cancel them. Each push, including a temp
-   gate branch, starts a full pipeline, and CircleCI has no per-PR priority.
+3. Duplicate workflows. Cancel them. A new push cancels a branch's older
+   pipelines, but not on dev, and each branch, including a temp gate branch,
+   starts a full pipeline. CircleCI has no per-PR priority.
 
 ## Self-hosted runner failure signatures
 

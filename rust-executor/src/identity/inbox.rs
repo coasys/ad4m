@@ -24,7 +24,7 @@
 //! - **`identity.prepareDevice`** makes the main key's device string with a fresh `r` and
 //!   reads the pre-join inbox `Pre(a)` until the string expires (one at a time; a new one
 //!   ends the last). A ticket opens only with the string's `r`, which the device never sends
-//!   to the store. `ClaimService::claim_for_main_with_r` claims a valid offer ticket (the
+//!   to the store. `ClaimService::claim_with_r` claims a valid offer ticket (the
 //!   first-link rule); its match code covers `r`. A claim that needs no accept ends the read;
 //!   a first-run claim held for `identity.acceptJoin` does not, so a later ticket (the
 //!   person's own, behind one from whoever else saw the QR code) is claimed and announced too,
@@ -784,7 +784,13 @@ impl IdentityService {
         }
         let claimed = self
             .claims()
-            .claim_for_main_with_r(&offer, custody_enc, None, Some(&read.r))
+            .claim_with_r(
+                &AgentContext::main_agent(),
+                &offer,
+                custody_enc,
+                None,
+                Some(&read.r),
+            )
             .await;
         offer.s.zeroize();
         let taken = match claimed {
@@ -1451,7 +1457,6 @@ mod tests {
             commit: offer_commit(&s),
             expires: now() + 200,
             device_key: Some(device.sign.clone()),
-            bot: None,
         };
         let signed_offer = sign_offer(offer, by_master(log), &log.master).unwrap();
         let ticket = InboxBody::OfferTicket(Box::new(OfferTicket {
@@ -2291,6 +2296,7 @@ mod tests {
             db.add_join(&JoinRow {
                 offer_id: sibling.clone(),
                 scid: "QmOther".into(),
+                agent: None,
                 claimed_at: now(),
                 accept: JoinAccept::Awaiting,
             })

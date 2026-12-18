@@ -1,8 +1,8 @@
 //! What a held fold costs in memory (`src/held.rs`, `HELD_LOG_BYTES`): the live heap of a folded
 //! log (`KelChain`, what the store holds), measured with a counting allocator, against the
-//! estimate `held_bytes_of` the bound counts. The logs: many scopes, many rotations, and the two
-//! single events that cost the most (an incept listing many keys, a scope naming an action many
-//! times). `identity-store/AGENTS.md` states the numbers; run with `--nocapture` to see them.
+//! estimate `held_bytes_of` the bound counts. The logs: many rotations, and the single event
+//! that costs the most (an incept listing many keys). `identity-store/AGENTS.md` states the
+//! numbers; run with `--nocapture` to see them.
 //!
 //! One test in this binary: the allocator counts every thread.
 
@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use ad4m_hash_chain::{encode_ed25519_multikey, encode_proof_value, sha256};
 use ad4m_identity_core::build::{self, Signer};
 use ad4m_identity_core::{
-    commitment, encode_x25519_multikey, event_hash, fold, BotScope, DeviceKey, Event, KeyLife, Op,
-    BOT_ACTIONS,
+    commitment, encode_x25519_multikey, event_hash, fold, DeviceKey, Event, KeyLife, Op,
 };
 use ed25519_dalek::SigningKey;
 use identity_store::held::held_bytes_of;
@@ -57,8 +56,8 @@ fn salt(n: usize) -> String {
     bs58::encode(&sha256(format!("salt {n}").as_bytes())[..16]).into_string()
 }
 
-/// Event #0 (master m0, one standing device key d1) and the `add` of a bot key d2 with a scope
-/// of every action (an incept lists no bot key).
+/// Event #0 (master m0, one standing device key d1) and the `add` of a bot key d2 (an incept
+/// lists no bot key).
 fn incept() -> Vec<Event> {
     let device = key("device");
     let standing = DeviceKey {
@@ -76,10 +75,7 @@ fn incept() -> Vec<Event> {
             id: "d2".into(),
             sign: multikey(&bot),
             enc: enc_of(&bot),
-            life: KeyLife::Bot(BotScope {
-                can: BOT_ACTIONS.iter().map(|a| a.to_string()).collect(),
-                expires: 2_000_000_000,
-            }),
+            life: KeyLife::Bot,
         }],
         offer: bs58::encode([1u8; 16]).into_string(),
         co_sig: encode_proof_value(&Signer::sign(&bot, b"claim")),
@@ -105,22 +101,6 @@ fn next_event(prev: &Event, op: Op, key_id: &str, signer: &dyn Signer) -> Event 
     };
     build::cosign(&mut event, key_id, signer).unwrap();
     event
-}
-
-/// #0, the bot's `add` and `n` scope events re-scoping the bot d2, each naming every action.
-fn scope_log(n: usize) -> Vec<Event> {
-    let master = key("master 0");
-    let mut events = incept();
-    for i in 0..n {
-        let op = Op::Scope {
-            key: "d2".into(),
-            can: BOT_ACTIONS.iter().map(|a| a.to_string()).collect(),
-            expires: 2_000_000_000 + i as u64,
-        };
-        let event = next_event(events.last().unwrap(), op, "m0", &master);
-        events.push(event);
-    }
-    events
 }
 
 /// #0, the bot's `add` and `n` rotations, each onto the committed next master.
@@ -175,28 +155,12 @@ fn wide_incept(n: usize) -> Vec<Event> {
     vec![first]
 }
 
-/// #0, the bot's `add` and one `scope` naming one action `n` times.
-fn long_scope(n: usize) -> Vec<Event> {
-    let mut events = incept();
-    let op = Op::Scope {
-        key: "d2".into(),
-        can: vec![BOT_ACTIONS[0].to_string(); n],
-        expires: 2_000_000_000,
-    };
-    let event = next_event(events.last().unwrap(), op, "m0", &key("master 0"));
-    events.push(event);
-    events
-}
-
 #[test]
 fn the_held_size_estimate_covers_the_heap_a_fold_takes() {
     let logs = [
-        ("1 024 scopes", scope_log(1024)),
-        ("4 096 scopes", scope_log(4096)),
         ("1 024 rotations", rotation_log(1024)),
         ("4 096 rotations", rotation_log(4096)),
         ("an incept of 150 keys", wide_incept(150)),
-        ("a scope naming an action 2 000 times", long_scope(2000)),
     ];
     for (name, events) in &logs {
         let (heap, estimate) = measure(events);

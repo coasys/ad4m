@@ -583,6 +583,7 @@ impl TryFrom<LinkExpressionInput> for DecoratedLinkExpression {
             status: input.status,
             verdict: None,
             person: None,
+            by_bot: None,
         })
     }
 }
@@ -828,7 +829,7 @@ pub struct SentMessage {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInfo {
-    pub username: String,
+    pub email: Option<String>,
     pub did: String,
     pub last_seen: Option<f64>,
 }
@@ -836,8 +837,8 @@ pub struct UserInfo {
 impl From<crate::types::User> for UserInfo {
     fn from(user: crate::types::User) -> Self {
         UserInfo {
-            username: user.username,
             did: user.did,
+            email: user.email,
             last_seen: user.last_seen.map(|ts| ts as f64),
         }
     }
@@ -846,8 +847,8 @@ impl From<crate::types::User> for UserInfo {
 impl From<crate::types::UserInfo> for UserInfo {
     fn from(user: crate::types::UserInfo) -> Self {
         UserInfo {
-            username: user.username,
             did: user.did,
+            email: user.email,
             last_seen: user.last_seen.map(|ts| ts as f64),
         }
     }
@@ -864,7 +865,8 @@ pub struct UserCreationResult {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct UserStatistics {
-    pub email: String,
+    /// `None` for an account that has no email.
+    pub email: Option<String>,
     pub did: String,
     pub last_seen: Option<DateTime>,
     pub perspective_count: i32,
@@ -885,7 +887,10 @@ pub struct VerificationRequestResult {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HostingUserInfo {
-    pub email: String,
+    /// The managed agent that owns the account: the account's key.
+    pub did: String,
+    /// `None` for an account that has no email.
+    pub email: Option<String>,
     pub remaining_credits: String,
     pub hot_wallet_address: Option<String>,
     pub free_access: bool,
@@ -902,7 +907,10 @@ pub struct PaymentRequestResult {
 #[serde(rename_all = "camelCase")]
 pub struct ComputeLogEntry {
     pub id: i32,
-    pub user_email: String,
+    /// The agent the entry bills: the DID of a managed agent.
+    pub agent_did: String,
+    /// The email of the account that owns the agent, when it has one.
+    pub email: Option<String>,
     pub timestamp: String,
     pub operation: String,
     pub summary: Option<String>,
@@ -1182,7 +1190,7 @@ pub struct QuerySubscription {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(untagged)]
 pub enum QuerySubscriptionUpdateEvent {
-    Update(QuerySubscriptionUpdate),
+    Update(Box<QuerySubscriptionUpdate>),
     Lagged(QueryUpdatesLagged),
 }
 

@@ -436,7 +436,7 @@ describe('a socket loss and a closeAll', () => {
 })
 
 describe('a getter gives an awaitable Live', () => {
-    const hosting = { email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false }
+    const hosting = { did: 'did:test:me', email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false }
     /** Each getter, what its request answers, and what makes the executor's value change afterwards. */
     const getters: {
         name: string
@@ -474,7 +474,7 @@ describe('a getter gives an awaitable Live', () => {
             name: 'agent.hostingUserInfo()', method: 'hosting.info',
             get: (c) => c.agent.hostingUserInfo(), read: (v) => v.remainingCredits,
             answer: () => ({ userInfo: hosting }),
-            change: async () => { lastSock().reply({ type: 'hosting-user-info-changed', email: hosting.email, remainingCredits: '3', hotWalletAddress: null, freeAccess: false }) },
+            change: async () => { lastSock().reply({ type: 'hosting-user-info-changed', did: hosting.did, email: hosting.email, remainingCredits: '3', hotWalletAddress: null, freeAccess: false }) },
             before: '5', after: '3', requestsAfter: 1,
         },
         {

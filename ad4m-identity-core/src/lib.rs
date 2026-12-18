@@ -44,7 +44,7 @@ pub use domain::{
     signing_bytes, verify_signed, DomainError, HeadStatement, AGENT_RECORD_DOMAIN, HEAD_DOMAIN,
     LINK_DOMAIN, REQUEST_DOMAIN, SESSION_DOMAIN,
 };
-pub use event::{BotScope, DeviceKey, Event, KeyLife, Kind, Op, BOT_ACTIONS};
+pub use event::{DeviceKey, Event, KeyLife, Kind, Op};
 pub use keys::{
     decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_usable_x25519_multikey,
     is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
@@ -63,7 +63,7 @@ pub const KEL_DOMAIN: &str = "coasys:kel";
 /// The `proofPurpose` of every log proof.
 pub const PROOF_PURPOSE: &str = "assertionMethod";
 /// The largest event, in bytes of its canonical JSON text with its proofs (spec rule P7).
-/// `offer`, `coSig` and a bot scope's `can` have no length of their own (a `rotate`'s `salt` is
+/// `offer` and `coSig` have no length of their own (a `rotate`'s `salt` is
 /// exactly 16 bytes of base58btc, rule K13), so this bounds what one signed event can make every
 /// verifier and host parse and store.
 pub const EVENT_MAX_BYTES: usize = 64 * 1024;

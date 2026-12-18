@@ -184,7 +184,6 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             commit: link::offer_commit(secret.expose()),
             expires: now + link::OFFER_TTL_S,
             device_key: device_key.map(str::to_string),
-            bot: None,
         };
         let signer = unlocked.signer(clock.now())?;
         let by = master_at_head(&chain, signer)?;
@@ -526,6 +525,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             key_id: key_id.clone(),
             entry: DeviceEntry {
                 holds_master: HoldsMaster::No,
+                vault: None,
                 ..device
             },
         }];

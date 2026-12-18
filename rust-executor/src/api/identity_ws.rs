@@ -85,7 +85,11 @@ pub(crate) fn duplicate_member_refusal(method: &str, frame: &str) -> Option<WsRp
 }
 
 async fn status(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    answer(crate::identity::service()?.status(&ctx.acts_as()).await?)
+    answer(
+        crate::identity::service()?
+            .status_with_store_protocol(&ctx.acts_as())
+            .await?,
+    )
 }
 
 async fn log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -193,7 +197,7 @@ async fn claim_offer(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     answer(
         crate::identity::service()?
             .claims()
-            .claim_for_main(&offer, p.enc.as_deref(), p.hint)
+            .claim(&ctx.acts_as(), &offer, p.enc.as_deref(), p.hint)
             .await?,
     )
 }
@@ -317,9 +321,10 @@ async fn record_put(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     )
 }
 
-/// `identity.unwrapRecordKey`: the main agent's record key of one version, for the app on this
-/// machine that opens the record (the desktop's custody service).
-async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// `identity.unwrapRecordKey`: the main agent's wallet-encrypted record key of one version,
+/// for a local operator or the desktop custody service when the wallet owns the entry.
+async fn unwrap_record_key(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    crate::identity::custody::require_main_agent(&ctx.acts_as())?;
     let p: UnwrapRecordKeyParams = parse(params)?;
     answer(
         crate::identity::service()?
@@ -422,11 +427,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<OffersParams, Vec<OfferListing>>("identity.offers", offers)
         .read()
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    // Claims for the main agent with its wallet key: the operator only. The first-link rule
-    // runs inside `claim_for_main`, so it never depends on this guard.
+    // Claims with the acting agent's wallet key: for the main agent the operator only, a user
+    // for their own agent. The first-link rule runs inside `claim`, so it never depends on
+    // this guard.
     map.method::<ClaimOfferParams, ClaimOfferResult>("identity.claimOffer", claim_offer)
-        .guard(Guard::Operator);
-    // A write, though it answers a state: on `spent` it binds the main agent to the identity
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // A write, though it answers a state: on `spent` it binds the claiming agent to the identity
     // and may record the operator, so a client does not replay it as a read.
     map.method::<JoinStatusParams, JoinStatus>("identity.joinStatus", join_status)
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
@@ -585,7 +591,8 @@ mod tests {
     /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
     /// every call on the private record and the request box the agent capabilities, and for the
     /// main agent the operator (unlinking, a user's login or the operator, no app); other
-    /// writes the agent update capability; a claim for the main agent, a log reset, a rekey and
+    /// writes the agent update capability; a claim the agent capability, for the main agent the
+    /// operator; a log reset, a rekey and
     /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
     fn every_identity_call_has_its_guard() {
@@ -596,7 +603,10 @@ mod tests {
         let expected = [
             ("identity.acceptJoin", format!("{:?}", Guard::Operator)),
             ("identity.cancelJoin", format!("{:?}", Guard::Operator)),
-            ("identity.claimOffer", format!("{:?}", Guard::Operator)),
+            (
+                "identity.claimOffer",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.cosignIncept",
                 format!("{:?}", Guard::UserOrOperator(AGENT_SIGN_CAPABILITY.clone())),
@@ -760,7 +770,7 @@ mod tests {
         };
         let key_login = || {
             Arc::new(RequestContext::for_session(
-                Session::for_test(Principal::Operator).from_key_login(),
+                Session::for_test(Principal::Operator).with_key_login(),
             ))
         };
         for (method, params) in [
@@ -886,7 +896,7 @@ mod tests {
             ..Default::default()
         });
         for session in [
-            Session::for_test(Principal::Operator).from_key_login(),
+            Session::for_test(Principal::Operator).with_key_login(),
             Session::for_test(Principal::Operator).on_network(),
             Session::for_test(Principal::Operator).without_credential(),
             Session::for_test(Principal::Operator),
@@ -932,7 +942,7 @@ mod tests {
         let call = |ctx: RequestContext| {
             map.dispatch(
                 "identity.signHolderFact",
-                serde_json::json!({ "masterIndex": 0, "n": 1 }),
+                serde_json::json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
                 Arc::new(ctx),
             )
         };
@@ -1163,6 +1173,7 @@ mod tests {
         register_ws_handlers(&mut map);
         crate::config::set_global_config(crate::Ad4mConfig {
             custody_channel: Some(true),
+            enable_multi_user: Some(true),
             ..Default::default()
         });
         let answer = map
@@ -1184,6 +1195,39 @@ mod tests {
         assert_eq!(
             keys.enc,
             crate::identity::device::enc_key_of(&signing).unwrap()
+        );
+    }
+
+    /// Tenants may link a device but cannot ask this host to keep a master key, even
+    /// when its owner's desktop custody channel is open alongside hosting.
+    #[tokio::test]
+    async fn a_managed_users_claim_never_enters_host_custody() {
+        use crate::agent::session::{Principal, Session};
+        let saved = crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap().clone();
+        crate::config::set_global_config(crate::Ad4mConfig {
+            custody_channel: Some(true),
+            enable_multi_user: Some(true),
+            ..Default::default()
+        });
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let session = Session::for_test(Principal::Agent(AgentContext::managed(
+            "did:key:tenant".to_string(),
+        )))
+        .with_caps(vec![crate::agent::capabilities::ALL_CAPABILITY.clone()]);
+        let refused = map
+            .dispatch(
+                "identity.claimOffer",
+                serde_json::json!({"offer": "invalid", "canKeepMaster": true, "enc": CUSTODY_ENC}),
+                Arc::new(RequestContext::for_session(session)),
+            )
+            .await
+            .unwrap_err();
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = saved;
+        assert_eq!(refused.code, 403);
+        assert_eq!(
+            refused.message,
+            crate::identity::custody::MANAGED_USER_CUSTODY_ERROR
         );
     }
 
