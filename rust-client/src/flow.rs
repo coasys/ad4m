@@ -316,7 +316,11 @@ impl ShaclFlow {
             format!("literal:string:{}", urlencoding::encode(&v.to_string()))
         };
 
-        push(&flow_uri, "rdf://type", "ad4m://Flow".to_string());
+        push(
+            &flow_uri,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow".to_string(),
+        );
         push(&flow_uri, "ad4m://flowName", lit(&self.name)?);
         if let Some(h) = self
             .interpretation_hint
@@ -356,7 +360,11 @@ impl ShaclFlow {
         for state in &self.states {
             let state_uri = self.state_uri(&state.name);
             push(&flow_uri, "ad4m://hasState", state_uri.clone());
-            push(&state_uri, "rdf://type", "ad4m://FlowState".to_string());
+            push(
+                &state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState".to_string(),
+            );
             push(&state_uri, "ad4m://stateName", lit(&state.name)?);
             push(
                 &state_uri,
@@ -397,7 +405,7 @@ impl ShaclFlow {
             push(&flow_uri, "ad4m://hasTransition", transition_uri.clone());
             push(
                 &transition_uri,
-                "rdf://type",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 "ad4m://FlowTransition".to_string(),
             );
             push(
@@ -459,7 +467,7 @@ fn js_number_string(v: f64) -> String {
 /// definition does not own (a receipt index, for one), so replacing a
 /// definition removes only these from it.
 const FLOW_LEVEL_PREDICATES: &[&str] = &[
-    "rdf://type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "ad4m://flowName",
     "ad4m://interpretationHint",
     "ad4m://inputTypes",
@@ -476,7 +484,7 @@ const FLOW_LEVEL_PREDICATES: &[&str] = &[
 /// plus the retired `ad4m://stateCheck`, so a re-add still clears it from
 /// an older definition.
 const STATE_AND_TRANSITION_PREDICATES: &[&str] = &[
-    "rdf://type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "ad4m://stateName",
     "ad4m://stateValue",
     "ad4m://interpretationHint",
@@ -490,17 +498,19 @@ const STATE_AND_TRANSITION_PREDICATES: &[&str] = &[
     "ad4m://transitionActions",
 ];
 
-/// The `rdf://type` targets [`ShaclFlow::to_links`] writes. Other types on
+/// The `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` targets [`ShaclFlow::to_links`] writes. Other types on
 /// the same URIs belong to the application.
 const DEFINITION_TYPES: &[&str] = &["ad4m://Flow", "ad4m://FlowState", "ad4m://FlowTransition"];
 
 /// Whether a stored link is part of a flow definition: its predicate is
-/// one of `predicates` and, for `rdf://type`, its target is a definition
+/// one of `predicates` and, for `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, its target is a definition
 /// type — so a re-add never removes an application's own classification
-/// (`rdf://type app://Auditable`) of the flow, a state or a transition.
+/// (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type app://Auditable`) of the flow, a state or a transition.
 fn is_definition_link(link: &LinkExpression, predicates: &[&str]) -> bool {
     match link.data.predicate.as_deref() {
-        Some("rdf://type") => DEFINITION_TYPES.contains(&link.data.target.as_str()),
+        Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            DEFINITION_TYPES.contains(&link.data.target.as_str())
+        }
         Some(p) => predicates.contains(&p),
         None => false,
     }
@@ -940,6 +950,12 @@ impl FlowApi {
     /// `perspective.proposeFlowTransition` — propose (or co-sign an
     /// equivalent open proposal of) an edge out of the instance's derived
     /// state.
+    ///
+    /// The executor refuses a move it forbids with code 409. The call then
+    /// fails with an [`RpcCallError`](crate::ws_rpc::RpcCallError) whose `data`
+    /// has a `kind` (`not-reachable`, `guard-unmet`, `contested`, ...) and the
+    /// facts behind it. Read it with `err.downcast_ref::<RpcCallError>()`. A
+    /// failure that is no refusal has code 500 and no `data`.
     pub async fn propose_flow_transition(
         &self,
         instance_uri: &str,
@@ -962,7 +978,8 @@ impl FlowApi {
     }
 
     /// `perspective.acceptFlowProposal` — count this agent's DID toward a
-    /// proposal's quorum; fires the transition at it.
+    /// proposal's quorum; fires the transition at it. A refusal fails like
+    /// [`propose_flow_transition`](Self::propose_flow_transition).
     pub async fn accept_flow_proposal(&self, proposal_uri: &str) -> Result<Vec<FlowFireOutcome>> {
         self.ws
             .call(
@@ -973,7 +990,8 @@ impl FlowApi {
     }
 
     /// `perspective.rejectFlowProposal` — withdraw this agent's links from a
-    /// proposal; resolves to how many were retracted.
+    /// proposal; resolves to how many were retracted. A refusal fails like
+    /// [`propose_flow_transition`](Self::propose_flow_transition).
     pub async fn reject_flow_proposal(&self, proposal_uri: &str) -> Result<u64> {
         let result: Value = self
             .ws
@@ -1112,21 +1130,18 @@ impl FlowInstance {
         let mut props = Map::new();
         props.insert("flowUri".into(), Value::from(flow.flow_uri()));
         props.insert("subject".into(), Value::from(subject));
-        let created = model
+        let id = model
             .create(props, crate::model::CreateOptions::default())
             .await?;
         // The hydrated record: the create reply carries the URI; fetch the
         // instance for its synthesized fields (`createdAt`).
-        let record = model
-            .get(&created.base_uri, None)
-            .await?
-            .unwrap_or_else(|| {
-                json!({
-                    "id": created.base_uri,
-                    "flowUri": flow.flow_uri(),
-                    "subject": subject,
-                })
-            });
+        let record = model.get(&id, None).await?.unwrap_or_else(|| {
+            json!({
+                "id": id,
+                "flowUri": flow.flow_uri(),
+                "subject": subject,
+            })
+        });
         Ok(Self {
             api: api.clone(),
             state_name: Some(flow.states[0].name.clone()),
@@ -1531,10 +1546,18 @@ mod tests {
         let mut store = LinkStore::default();
         store.seed("ad4m://self", "ad4m://has_flow", &name_lit);
         store.seed(&name_lit, "ad4m://flow_uri", "old://FFlow");
-        store.seed("old://FFlow", "rdf://type", "ad4m://Flow");
+        store.seed(
+            "old://FFlow",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        );
         store.seed(&name_lit, "ad4m://sdna", "literal:string:");
         store.seed("new://FFlow", "ad4m://hasState", "new://F.S1");
-        store.seed("new://F.S1", "rdf://type", "ad4m://FlowState");
+        store.seed(
+            "new://F.S1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://FlowState",
+        );
         store.seed("new://F.S1", "ad4m://stateName", &enc_str("S1"));
         store.seed("new://F.S1", "ad4m://stateValue", "literal:number:1");
         store.seed("new://F.S1", "ad4m://consensusRule", &enc_str("{\"n\":2}"));
@@ -1622,7 +1645,7 @@ mod tests {
         )));
         assert!(triples.contains(&(
             "old://FFlow".into(),
-            "rdf://type".into(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
             "ad4m://Flow".into()
         )));
         // Non-definition links on the same URIs stay.
@@ -1706,7 +1729,7 @@ mod tests {
         assert_eq!(round(&api, &server, &mut store, &flow).await, 0);
     }
 
-    /// Re-adding a flow keeps the application's own `rdf://type` links on
+    /// Re-adding a flow keeps the application's own `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` links on
     /// the flow and state URIs: only the definition types are the
     /// definition's to replace, so an unchanged re-add writes nothing.
     #[tokio::test]
@@ -1751,8 +1774,16 @@ mod tests {
         }
 
         assert_eq!(add(&api, &server, &mut store, &flow).await, 1);
-        store.seed(&flow.flow_uri(), "rdf://type", "app://Auditable");
-        store.seed(&flow.state_uri("S1"), "rdf://type", "app://Milestone");
+        store.seed(
+            &flow.flow_uri(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Auditable",
+        );
+        store.seed(
+            &flow.state_uri("S1"),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Milestone",
+        );
         assert_eq!(
             add(&api, &server, &mut store, &flow).await,
             0,
@@ -1761,12 +1792,12 @@ mod tests {
         let triples = store.triples();
         assert!(triples.contains(&(
             "new://FFlow".into(),
-            "rdf://type".into(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
             "app://Auditable".into()
         )));
         assert!(triples.contains(&(
             "new://F.S1".into(),
-            "rdf://type".into(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
             "app://Milestone".into()
         )));
     }

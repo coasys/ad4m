@@ -219,21 +219,21 @@ Here's how a Todo class maps to SHACL:
     # SHACL shapes are stored as links in the perspective:
 
     # The class index: the class IRI is a subject class and has a shape
-    (todo://Todo) --rdf://type--> (ad4m://SubjectClass)
+    (todo://Todo) --rdf:type--> (ad4m://SubjectClass)
     (todo://Todo) --ad4m://shape--> (todo://TodoShape)
 
     # The shape and its properties:
-    (todo://TodoShape) --rdf://type--> (sh://NodeShape)
-    (todo://TodoShape) --sh://targetClass--> (todo://Todo)
-    (todo://TodoShape) --sh://property--> (todo://Todo.state)
+    (todo://TodoShape) --rdf:type--> (sh:NodeShape)
+    (todo://TodoShape) --sh:targetClass--> (todo://Todo)
+    (todo://TodoShape) --sh:property--> (todo://Todo.state)
 
     # Property shape for "state": the node is {namespace}{Class}.{name},
     # so the property name comes from the node
-    (todo://Todo.state) --rdf://type--> (sh://PropertyShape)
-    (todo://Todo.state) --sh://path--> (todo://state)
-    (todo://Todo.state) --sh://datatype--> (xsd://string)
-    (todo://Todo.state) --sh://maxCount--> (literal:1^^xsd:integer)
-    (todo://Todo.state) --sh://minCount--> (literal:1^^xsd:integer)
+    (todo://Todo.state) --rdf:type--> (sh:PropertyShape)
+    (todo://Todo.state) --sh:path--> (todo://state)
+    (todo://Todo.state) --sh:datatype--> (xsd:string)
+    (todo://Todo.state) --sh:maxCount--> (literal:1^^xsd:integer)
+    (todo://Todo.state) --sh:minCount--> (literal:1^^xsd:integer)
 
     # ... and so on for each property
     ```
@@ -348,7 +348,9 @@ const classes = (await perspective.shapes()).map(s => s.name);
 // Returns: ["Todo"]
 
 // Create a new subject instance
-await perspective.createSubject("Todo", "expression://123");
+await perspective.mutate([
+  { op: "create", class: "Todo", id: "expression://123" },
+]);
 
 // Check if an expression is an instance of a class
 const isTodo = await perspective.isSubjectInstance("expression://123", "Todo");
@@ -357,7 +359,9 @@ const isTodo = await perspective.isSubjectInstance("expression://123", "Todo");
 const todoData = await perspective.getSubjectData("Todo", "expression://123");
 
 // Remove a subject (runs destructor if defined)
-await perspective.removeSubject("Todo", "expression://123");
+await perspective.mutate([
+  { op: "delete", class: "Todo", id: "expression://123" },
+]);
 
 // Get all instances of a class
 const allTodos = await perspective.getAllSubjectInstances("Todo");
@@ -377,9 +381,7 @@ This section introduces flows as social DNA. The [Flows](/flows) page covers the
 <Callout type="info" emoji="ℹ️">
   Flow state is tracked on-graph via `FlowInstance` (per-subject state) and
   `FlowTransitionProposal` (per-vote), not by the ad-hoc `todo://state`-style
-  links used in earlier iterations. See
-  [`docs/flow-interpretation-hints-design.md`](https://github.com/coasys/ad4m/blob/dev/docs/flow-interpretation-hints-design.md)
-  for the full v5 design.
+  links used in earlier iterations.
 </Callout>
 
 Here's a Delivery flow expressed with the `SHACLFlow` class — the shape a group would share as social DNA:
@@ -569,11 +571,6 @@ const todos = await perspective.querySparql(`
           rdf:object <active> .
   }
 `);
-
-// Option 3: Prolog (for backward compatibility)
-const todos = await perspective.infer(
-  'instance(Todo, "Todo"), property_getter("Todo", Todo, "state", "active")'
-);
 ```
 
 ## Best Practices

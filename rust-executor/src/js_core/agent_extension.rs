@@ -46,6 +46,14 @@ use std::collections::HashMap;
 /// The agent of one call into a language. Only `agent_call_token` makes one.
 pub struct CallAgent(AgentContext);
 
+impl CallAgent {
+    /// The agent this call acts as. For ops outside this extension that route by the caller
+    /// (the `HOLOCHAIN_SERVICE` ops pick the caller's cell, #1775).
+    pub(crate) fn agent(&self) -> &AgentContext {
+        &self.0
+    }
+}
+
 // SAFETY: holds no garbage-collected references, so there is nothing to trace.
 unsafe impl deno_core::GarbageCollected for CallAgent {
     fn trace(&self, _visitor: &mut deno_core::v8::cppgc::Visitor) {}
@@ -183,11 +191,7 @@ fn agent_list_user_emails() -> Result<Vec<String>, AnyhowWrapperError> {
     let users = crate::db_backend::db_backend()
         .list_users()
         .map_err(AnyhowWrapperError::from)?;
-    Ok(users
-        .into_iter()
-        .filter(|user| !user.did.is_empty())
-        .map(|user| user.username)
-        .collect())
+    Ok(users.into_iter().filter_map(|user| user.email).collect())
 }
 
 #[op2]
@@ -272,8 +276,8 @@ fn agent() -> Result<Agent, AnyhowWrapperError> {
             .clone()
             .ok_or_else(|| AnyhowWrapperError::from(anyhow::anyhow!("Agent not found")))?;
 
-        if agent.perspective.is_some() {
-            agent.perspective.as_mut().unwrap().verify_link_signatures();
+        if let Some(perspective) = agent.perspective.as_mut() {
+            perspective.verify_link_signatures();
         }
 
         Ok(agent)

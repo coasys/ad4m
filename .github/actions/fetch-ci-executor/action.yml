@@ -1,0 +1,26 @@
+name: Fetch CI executor
+description: Wait at most 45 minutes for CircleCI's public Linux x64 executor, verifying SHA, checksum, size, startup and network.
+inputs:
+  sha:
+    description: Exact checkout commit (PR head, never GitHub's synthetic merge SHA).
+    required: true
+outputs:
+  reused:
+    description: Whether the verified executor is available at target/release/ad4m-executor.
+    value: ${{ steps.fetch.outputs.reused }}
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      shell: bash
+      env:
+        EXECUTOR_SHA: ${{ inputs.sha }}
+      run: |
+        if python3 scripts/fetch-ci-executor.py "$EXECUTOR_SHA" target/release/ad4m-executor &&
+           node scripts/network-seed.cjs check target/release/ad4m-executor development; then
+          echo 'reused=true' >> "$GITHUB_OUTPUT"
+        else
+          rm -f target/release/ad4m-executor
+          echo 'CircleCI executor unavailable or incompatible; falling back to source build'
+          echo 'reused=false' >> "$GITHUB_OUTPUT"
+        fi

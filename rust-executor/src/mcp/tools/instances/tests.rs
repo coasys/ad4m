@@ -25,7 +25,7 @@ const CHANNEL_SDNA: &str = r#"{
   "interpretation_hint": "A chat room that groups messages by topic.",
   "constructor_actions": [
     {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_channel"},
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Channel"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Channel"}
   ],
   "properties": [
     {"path":"flux://channel_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -51,7 +51,7 @@ const MESSAGE_SDNA: &str = r#"{
   "interpretation_hint": "One chat message.",
   "constructor_actions": [
     {"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_message"},
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Message"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Message"}
   ],
   "properties": [
     {"path":"flux://body","name":"body","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -70,7 +70,7 @@ const MESSAGE_SDNA: &str = r#"{
 const USER_SDNA: &str = r#"{
   "target_class": "ns://User",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://User"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://User"}
   ],
   "properties": [
     {"path":"ns://user_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -81,7 +81,7 @@ const USER_SDNA: &str = r#"{
 const POST_SDNA: &str = r#"{
   "target_class": "ns://Post",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Post"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Post"}
   ],
   "properties": [
     {"path":"ns://post_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -99,7 +99,7 @@ const POST_SDNA: &str = r#"{
 const COMMENT_SDNA: &str = r#"{
   "target_class": "ns://Comment",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Comment"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Comment"}
   ],
   "properties": [
     {"path":"ns://comment_text","name":"text","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -158,10 +158,16 @@ fn props(pairs: &[(&str, Value)]) -> Map<String, Value> {
 #[test]
 fn friendly_type_maps_xsd_datatypes() {
     assert_eq!(friendly_type(None), "string");
-    assert_eq!(friendly_type(Some("xsd://string")), "string");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#string")),
+        "string"
+    );
     assert_eq!(friendly_type(Some("xsd:string")), "string");
     assert_eq!(friendly_type(Some("xsd:boolean")), "boolean");
-    assert_eq!(friendly_type(Some("xsd://integer")), "integer");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#integer")),
+        "integer"
+    );
     assert_eq!(friendly_type(Some("xsd:int")), "integer");
     assert_eq!(friendly_type(Some("xsd:decimal")), "number");
     assert_eq!(friendly_type(Some("xsd:double")), "number");
@@ -231,7 +237,7 @@ async fn describe_perspective_reports_schema_as_data() {
 const LOCAL_CACHE_SDNA: &str = r#"{
   "target_class": "cache://Cache",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"cache://Cache"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"cache://Cache"}
   ],
   "properties": [
     {"path":"cache://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -452,7 +458,7 @@ async fn validation_names_property_type_and_cardinality() {
     assert!(ok.scalars.contains_key("name"));
     assert!(ok.scalars.contains_key("isPinned"));
 
-    // Update: no required check, collections refused.
+    // Update: no required check, an array on a collection sets its members.
     let ok = validate_properties(
         &shape,
         &props(&[("description", json!("only this"))]),
@@ -460,18 +466,20 @@ async fn validation_names_property_type_and_cardinality() {
     )
     .expect("partial update");
     assert_eq!(ok.scalars.len(), 1);
-    let errs = validate_properties(
+    let set = validate_properties(
         &shape,
         &props(&[("messages", json!(["flux://m1"]))]),
         WriteMode::Update,
     )
-    .expect_err("collection on update must fail");
-    assert!(errs[0].problem.contains("instance_add_to_collection"));
+    .expect("a collection on update sets its members");
+    assert_eq!(set.collections.len(), 1);
+    let errs = validate_properties(&shape, &props(&[("nope", json!(5))]), WriteMode::Update)
+        .expect_err("an undeclared property is refused");
 
     // The error payload carries the summary in `error` too.
     let payload = parse(&validation_failure("Channel", &errs));
-    assert!(payload["error"].as_str().unwrap().contains("messages"));
-    assert_eq!(payload["validation_errors"][0]["property"], "messages");
+    assert!(payload["error"].as_str().unwrap().contains("nope"));
+    assert_eq!(payload["validation_errors"][0]["property"], "nope");
 }
 
 /// A relation may name a `target_class` the perspective never registered
@@ -528,7 +536,7 @@ fn task_sdna(ns: &str) -> String {
         r#"{{
   "target_class": "{ns}://Task",
   "constructor_actions": [
-    {{"action":"addLink","source":"this","predicate":"rdf://type","target":"{ns}://Task"}}
+    {{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}
   ],
   "properties": [
     {{"path":"{ns}://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1306,7 +1314,8 @@ async fn instance_tools_round_trip_typed_data() {
     assert_eq!(got["isPinned"], false);
     assert_eq!(got["rank"], 3, "untouched property must survive the update");
 
-    let bad_upd = parse(
+    // An array on a relation sets its members: the collection holds exactly those.
+    let set_members = parse(
         &handler
             .instance_update(Parameters(InstanceUpdateParams {
                 perspective_id: uuid.clone(),
@@ -1316,10 +1325,17 @@ async fn instance_tools_round_trip_typed_data() {
             }))
             .await,
     );
-    assert!(bad_upd["error"]
-        .as_str()
-        .unwrap()
-        .contains("instance_add_to_collection"));
+    assert_eq!(set_members["success"], true, "{set_members}");
+    let after_set = parse(
+        &handler
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "Channel".into(),
+                base_uri: channel.clone(),
+            }))
+            .await,
+    );
+    assert_eq!(after_set["messages"], json!([msg1.clone()]), "{after_set}");
 
     // Remove: refuses when the class doesn't match, cascades when it does.
     let wrong = parse(
@@ -1716,6 +1732,157 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
     );
 }
 
+/// A membership link that does not count must not pass the idempotency
+/// check: a forged, uncheckable or flagged member link would otherwise
+/// suppress every legitimate add of that item. The counting cut is the
+/// same one model reads apply — `proof.valid == Some(true)` — so Invalid,
+/// CantCheck and Flagged all fail it.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_add_to_collection_writes_when_the_only_membership_does_not_count() {
+    use crate::agent::signatures::{anchored_signing_bytes, TestSigner};
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, TrustedLog};
+    use crate::identity::verdict::LinkVerdict;
+    use crate::types::{ExpressionProof, Link as CoreLink, LinkExpression, LinkStatus};
+    use ad4m_identity_core::build::Signer;
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let channel = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "Channel".into(),
+                properties: Some(props(&[("name", json!("room"))])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    )["base_uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    let data_for = |target: &str| {
+        CoreLink {
+            source: channel.clone(),
+            predicate: Some("ad4m://has_child".to_string()),
+            target: target.to_string(),
+        }
+        .normalize()
+    };
+    let store = |link: &LinkExpression| {
+        let mut link = link.clone();
+        link.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&link).unwrap();
+    };
+    let verdict_of = |target: &str| {
+        perspective
+            .sparql_store
+            .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .find(|l| l.data.target == target)
+            .and_then(|l| l.verdict)
+    };
+
+    // Invalid: a real signature over the membership, then corrupted.
+    let invalid_item = "flux://item/invalid".to_string();
+    let mut forged: LinkExpression = TestSigner::generate().sign(data_for(&invalid_item)).into();
+    forged.proof.signature = "ab".repeat(64);
+    store(&forged);
+    assert!(
+        matches!(verdict_of(&invalid_item), Some(LinkVerdict::Invalid(_))),
+        "premise: the membership must be invalid, got {:?}",
+        verdict_of(&invalid_item)
+    );
+
+    // CantCheck: genuinely signed and anchored, by a key the key map has
+    // no answer for.
+    let cant_check_item = "flux://item/cantcheck".to_string();
+    let uncheckable: LinkExpression = TestSigner::generate()
+        .sign_anchored(data_for(&cant_check_item), 0)
+        .into();
+    store(&uncheckable);
+    assert_eq!(
+        verdict_of(&cant_check_item),
+        Some(LinkVerdict::CantCheck),
+        "premise: the membership must be uncheckable"
+    );
+
+    // Flagged: the signer's log revoked its key after the link's anchor,
+    // and no stored order says the link arrived first.
+    let mut log = TestLog::new(61);
+    log.revoke_d1();
+    let chain = log.chain();
+    let map = global_key_map();
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: chain.state().clone(),
+            trusted: chain.head().seq,
+        },
+    );
+    let flagged_item = "flux://item/flagged".to_string();
+    let data = data_for(&flagged_item);
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let key = log.device.key();
+    let bytes = anchored_signing_bytes(&data, &timestamp, 0).unwrap();
+    store(&LinkExpression {
+        author: format!("did:key:{key}"),
+        timestamp,
+        data,
+        proof: ExpressionProof {
+            key: format!("did:key:{key}#{key}"),
+            signature: hex::encode(log.device.sign(&bytes)),
+            anchor: Some(0),
+        },
+        status: Some(LinkStatus::Shared),
+    });
+    assert_eq!(
+        verdict_of(&flagged_item),
+        Some(LinkVerdict::Flagged),
+        "premise: the membership must be flagged"
+    );
+
+    for item in [&invalid_item, &cant_check_item, &flagged_item] {
+        let add = parse(
+            &handler
+                .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Channel".into(),
+                    base_uri: channel.clone(),
+                    collection: "messages".into(),
+                    item_uri: item.clone(),
+                }))
+                .await,
+        );
+        assert_eq!(add["success"], true, "{add}");
+        assert_eq!(
+            add["links_added"], 1,
+            "a membership that does not count must not suppress the add: {add}"
+        );
+    }
+
+    // Control: with a counting membership already stored, the add is the
+    // documented no-op.
+    let control_item = "flux://item/control".to_string();
+    for expected in [1, 0] {
+        let add = parse(
+            &handler
+                .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Channel".into(),
+                    base_uri: channel.clone(),
+                    collection: "messages".into(),
+                    item_uri: control_item.clone(),
+                }))
+                .await,
+        );
+        assert_eq!(add["links_added"], expected, "{add}");
+    }
+    map.forget(&log.scid());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn add_child_and_get_children_are_class_agnostic() {
     let (handler, uuid, _guard) = setup(false).await;
@@ -2050,7 +2217,7 @@ async fn legacy_literal_ids_round_trip_through_the_instance_tools() {
 const ALBUM_SDNA: &str = r#"{
   "target_class": "flux://Album",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Album"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Album"}
   ],
   "properties": [
     {"path":"flux://album_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -2155,7 +2322,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
     let batch_id = perspective.create_batch().await;
     for i in 0..total {
         perspective
-            .create_subject(
+            .create_subject_raw(
                 subject_class("Channel"),
                 format!("ad4m://obj/clamp-{i}"),
                 Some(json!({ "name": format!("channel-{i}") })),
@@ -2237,7 +2404,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
 /// failing outright, and a collection-link failing after the subject is
 /// already staged (create.rs). This hits the second one: Channel's
 /// create_subject issues exactly three `add_link_expression` calls for this
-/// input — the two constructor actions (`flux://entry_type`, `rdf://type`)
+/// input — the two constructor actions (`flux://entry_type`, `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`)
 /// plus one `SetSingleTarget` for `name` — so letting three through and
 /// failing the fourth fails the first collection-link add, after the subject
 /// itself has already landed in the batch's diff.
@@ -2408,13 +2575,13 @@ const READABLE_SDNA: &str = r#"{
 const THREAD_SDNA: &str = r#"{
   "target_class": "flux://Thread",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://Thread"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
   ],
   "destructor_actions": [
-    {"action":"removeLink","source":"this","predicate":"rdf://type","target":"flux://Thread"}
+    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://Thread"}
   ],
   "properties": [
-    {"path":"rdf://type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://Thread","min_count":1,"max_count":1},
     {"path":"flux://thread_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
      "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://thread_body","target":"value"}]},
     {"path":"flux://thread_reply","name":"replies","collection":true,"writable":true,
@@ -2766,6 +2933,97 @@ async fn instance_update_returns_the_store_error_of_the_abstract_check() {
             .await,
     );
     assert_eq!(got["body"], "hello", "{got}");
+}
+
+/// A class whose `body` setter invokes a language interaction: any write
+/// that touches it can make an interaction.
+const INTERACT_NOTE_SDNA: &str = r#"{
+  "target_class": "flux://InteractNote",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://InteractNote"}
+  ],
+  "properties": [
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"type","has_value":"flux://InteractNote","min_count":1,"max_count":1},
+    {"path":"flux://note_body","name":"body","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"interact","source":"this","predicate":"update","target":"{}"}]}
+  ]
+}"#;
+
+/// An `instance_*` write whose class can invoke a language interaction needs
+/// the caller's `expression:update` capability — the rule the `perspective.mutate`
+/// RPC applies — asked of the session the MCP session holds, before anything
+/// is written. A class without one writes under `perspective:UPDATE` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_write_needs_expression_update_when_the_class_interacts() {
+    use crate::agent::capabilities::{
+        perspective_update_capability, Capability, EXPRESSION_UPDATE_CAPABILITY, WILD_CARD,
+    };
+    use crate::agent::session::{Principal, Session};
+    let (_admin, uuid, _guard) = setup_with(&[("InteractNote", INTERACT_NOTE_SDNA)], true).await;
+    let caller = |caps: Vec<Capability>| {
+        handler_holding(
+            Session::for_test(Principal::Agent(crate::agent::AgentContext::main_agent()))
+                .with_caps(caps),
+        )
+    };
+    let update = |perspective_id: String| {
+        Parameters(InstanceUpdateParams {
+            perspective_id,
+            class_name: "InteractNote".into(),
+            base_uri: "flux://note-1".into(),
+            properties: props(&[("body", json!("edited"))]),
+        })
+    };
+    let create = |perspective_id: String| {
+        Parameters(InstanceCreateParams {
+            perspective_id,
+            class_name: "InteractNote".into(),
+            properties: Some(props(&[("body", json!("new"))])),
+            base_uri: None,
+            parent: None,
+        })
+    };
+
+    // `perspective:UPDATE` alone is not enough.
+    let write_only = caller(vec![perspective_update_capability(vec![WILD_CARD.into()])]);
+    let refused_update = parse(&write_only.instance_update(update(uuid.clone())).await);
+    assert_eq!(refused_update["status"], 403, "{refused_update}");
+    assert!(
+        refused_update["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{refused_update}"
+    );
+    let refused_create = parse(&write_only.instance_create(create(uuid.clone())).await);
+    assert_eq!(refused_create["status"], 403, "{refused_create}");
+    assert!(
+        refused_create["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{refused_create}"
+    );
+
+    // With the capability the call is admitted; the refusal to go on is the
+    // missing record, not the capability.
+    let admitted = caller(vec![
+        perspective_update_capability(vec![WILD_CARD.into()]),
+        EXPRESSION_UPDATE_CAPABILITY.clone(),
+    ]);
+    let answer = parse(&admitted.instance_update(update(uuid.clone())).await);
+    assert_ne!(
+        answer["status"].as_i64().unwrap_or_default(),
+        403,
+        "{answer}"
+    );
+    assert!(
+        !answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expression:update"),
+        "{answer}"
+    );
 }
 
 /// A WE-like text block whose text property and `we://mention` relation
@@ -3415,8 +3673,6 @@ fn reifier_of(
 /// member who validly signs links in that vocabulary, on the reifier of
 /// someone else's mention, adds no second author, no later time and no "true"
 /// to a link whose signature failed; removals of those facts strip nothing.
-/// The same holds once the store is rebuilt from the links the perspective
-/// kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_links_cannot_write_or_erase_a_mentions_provenance() {
     use crate::agent::signatures::TestSigner;
@@ -3499,31 +3755,14 @@ async fn peer_links_cannot_write_or_erase_a_mentions_provenance() {
         .await
         .expect("the member's removals");
 
-    let only_the_writers_mention = |stage: &'static str| {
-        let perspective = perspective.clone();
-        let (writer, me) = (writer.did.clone(), me.did.clone());
-        async move {
-            let rows = mention_rows_of(&perspective, &me, &[]).await.mentions;
-            assert_eq!(ids_of(&rows), vec!["ad4m://post"], "{stage}: {rows:?}");
-            let mentions = rows[0]["__links"]["mentions"].as_array().unwrap();
-            assert_eq!(mentions.len(), 1, "{stage}: {rows:?}");
-            assert_eq!(mentions[0]["author"], writer.as_str(), "{stage}");
-            assert_eq!(
-                mentions[0]["timestamp"], "2026-10-01T12:01:00.000Z",
-                "{stage}"
-            );
-            assert_eq!(mentions[0]["proof"]["valid"], true, "{stage}");
-            assert_eq!(mentions[0]["data"]["target"], me.as_str(), "{stage}");
-        }
-    };
-    only_the_writers_mention("as the links arrived").await;
-
-    let kept = perspective
-        .get_links(&crate::types::LinkQuery::default())
-        .await
-        .unwrap();
-    perspective.sync_existing_links_to_sparql(&kept).unwrap();
-    only_the_writers_mention("after a rebuild from the kept links").await;
+    let rows = mention_rows_of(&perspective, &me.did, &[]).await.mentions;
+    assert_eq!(ids_of(&rows), vec!["ad4m://post"], "{rows:?}");
+    let mentions = rows[0]["__links"]["mentions"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1, "{rows:?}");
+    assert_eq!(mentions[0]["author"], writer.did.as_str());
+    assert_eq!(mentions[0]["timestamp"], "2026-10-01T12:01:00.000Z");
+    assert_eq!(mentions[0]["proof"]["valid"], true);
+    assert_eq!(mentions[0]["data"]["target"], me.did.as_str());
 }
 
 // ── Containers (#1446): We's shapes as We writes them ───────────────────────
@@ -3761,7 +4000,7 @@ async fn a_we_calls_blocks_are_its_children() {
 const TEMPLATE_SDNA: &str = r#"{
   "target_class": "we://Template",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"we://Template"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"we://Template"}
   ],
   "properties": [
     {"path":"we://name","name":"name","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -3943,6 +4182,44 @@ async fn template_update_saves_the_schema_and_its_version_in_one_write() {
     );
 }
 
+/// `write_record` writes a property to clear (`null`) as well as the scalars: the values map
+/// `instance_update` builds, not the scalars alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn template_write_record_clears_a_property_the_record_sets_to_null() {
+    let sdna = literal_template_sdna();
+    let (handler, uuid, _guard, base_uri) =
+        template_setup(&sdna, json!(small_template().to_string())).await;
+    let mut properties = Map::new();
+    properties.insert("name".into(), Value::Null);
+    properties.insert("version".into(), json!(2));
+    handler
+        .write_record(&uuid, "Template", &base_uri, properties, Vec::new())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                match e {
+                    super::template_tools::WriteError::Changed => "changed".to_string(),
+                    super::template_tools::WriteError::Refused(m) => m,
+                }
+            )
+        });
+    let after = parse(
+        &handler
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "Template".into(),
+                base_uri: base_uri.clone(),
+            }))
+            .await,
+    );
+    assert_eq!(after["version"], 2, "{after}");
+    assert!(
+        after.get("name").is_none_or(|n| n.is_null() || n == ""),
+        "the name is cleared: {after}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn template_update_writes_nothing_the_class_schema_refuses() {
     // A literal schema property cannot take the file the tool writes: nothing is written, the
@@ -3981,7 +4258,7 @@ async fn template_update_writes_nothing_the_class_schema_refuses() {
 const SIGHTING_SDNA: &str = r#"{
   "target_class": "ns://Sighting",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Sighting"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Sighting"}
   ],
   "properties": [
     {"path":"ns://species","name":"species","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4577,7 +4854,7 @@ async fn the_template_documentation_is_served_to_anyone() {
 const ATTACHMENT_SDNA: &str = r#"{
   "target_class": "ns://Attachment",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Attachment"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Attachment"}
   ],
   "properties": [
     {"path":"ns://attachment_title","name":"title","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
@@ -4631,9 +4908,415 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
     assert_eq!(on_a_file["success"], true, "{on_a_file}");
 }
 
+/// A channel class for the verdict tests: constructor plus one `local: true`
+/// collection (`messages`), so a `http://www.w3.org/ns/shacl#path` or an `ad4m://local` link exists
+/// to corrupt.
+const VERDICT_CHANNEL_SDNA: &str = r#"{
+  "target_class": "flux://VerdictedChannel",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"flux://VerdictedChannel"}
+  ],
+  "properties": [
+    {"path":"flux://vc_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://vc_name","target":"value"}]},
+    {"path":"ad4m://has_child","name":"messages","collection":true,"writable":true,"local":true,
+     "adder":[{"action":"addLink","source":"this","predicate":"ad4m://has_child","target":"value"}],
+     "remover":[{"action":"removeLink","source":"this","predicate":"ad4m://has_child","target":"value"}]}
+  ]
+}"#;
+
+/// Write `class`'s SHACL into the perspective's store as a peer would send
+/// it: every link signed by a second signer so it counts, except the
+/// (source-suffix, predicate) pairs in `not_counting`, whose signatures are
+/// corrupted after signing — the store keeps them, judges them `invalid`,
+/// and no schema read may take them. Returns the links as written, so a
+/// test can re-judge one.
+fn store_shacl_links(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    class: &str,
+    sdna: &str,
+    not_counting: &[(&str, &str)],
+) -> Vec<crate::types::LinkExpression> {
+    use crate::agent::signatures::TestSigner;
+    use crate::types::{LinkExpression, LinkStatus};
+
+    let signer = TestSigner::generate();
+    let mut written = Vec::new();
+    for l in crate::perspectives::shacl_parser::parse_shacl_to_links(sdna, class).unwrap() {
+        let mut le = LinkExpression::from(signer.sign(l.normalize()));
+        if not_counting.iter().any(|(suffix, predicate)| {
+            le.data.source.ends_with(suffix) && le.data.predicate.as_deref() == Some(predicate)
+        }) {
+            le.proof.signature = "ab".repeat(64);
+        }
+        le.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&le).unwrap();
+        written.push(le);
+    }
+    // The links went past the perspective, so tell it the installed shapes changed.
+    perspective.clear_shape_cache();
+    written
+}
+
+/// A collection whose only `http://www.w3.org/ns/shacl#path` does not count is no collection: the
+/// add resolves no predicate from it and writes nothing — a definition link
+/// a peer sent that does not count must not decide the predicate of an
+/// authorised write. The counting control keeps its collection.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_add_to_collection_does_not_use_a_path_that_does_not_count() {
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(
+        &perspective,
+        "VerdictedChannel",
+        VERDICT_CHANNEL_SDNA,
+        &[(
+            "VerdictedChannel.messages",
+            "http://www.w3.org/ns/shacl#path",
+        )],
+    );
+    store_shacl_links(
+        &perspective,
+        "CountedChannel",
+        &VERDICT_CHANNEL_SDNA.replace("VerdictedChannel", "CountedChannel"),
+        &[],
+    );
+
+    for (class_name, want_error) in [("VerdictedChannel", true), ("CountedChannel", false)] {
+        let channel = parse(
+            &handler
+                .instance_create(Parameters(InstanceCreateParams {
+                    perspective_id: uuid.clone(),
+                    class_name: class_name.into(),
+                    properties: Some(props(&[("name", json!("vc"))])),
+                    base_uri: None,
+                    parent: None,
+                }))
+                .await,
+        )["base_uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let add = parse(
+            &handler
+                .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
+                    perspective_id: uuid.clone(),
+                    class_name: class_name.into(),
+                    base_uri: channel.clone(),
+                    collection: "messages".into(),
+                    item_uri: "flux://item/1".into(),
+                }))
+                .await,
+        );
+        if want_error {
+            assert!(
+                add["error"]
+                    .as_str()
+                    .map(|e| e.contains("unknown collection"))
+                    .unwrap_or(false),
+                "{class_name}: a path that does not count must leave the write refused: {add}"
+            );
+        } else {
+            assert_eq!(add["links_added"], 1, "the counting control writes: {add}");
+        }
+    }
+}
+
+/// `ad4m://local` decides the `LinkStatus` of a write that bypasses the
+/// property's actions. A local declaration that does not count leaves the
+/// collection Shared — the safe direction is the one that withholds, never
+/// the one that gossips what a revoked definition asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_create_writes_a_collection_shared_when_its_local_does_not_count() {
+    use crate::types::{LinkQuery, LinkStatus};
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(
+        &perspective,
+        "VerdictedChannel",
+        VERDICT_CHANNEL_SDNA,
+        &[("VerdictedChannel.messages", "ad4m://local")],
+    );
+
+    let created = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "VerdictedChannel".into(),
+                properties: Some(props(&[
+                    ("name", json!("vc")),
+                    ("messages", json!(["flux://item/1"])),
+                ])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let membership = perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://has_child".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(membership.len(), 1, "{membership:?}");
+    assert_eq!(
+        membership[0].status,
+        Some(LinkStatus::Shared),
+        "an ad4m://local that does not count must not be read: {membership:?}"
+    );
+}
+
+/// `ad4m://local` declares per-replica storage, and locality fails toward
+/// Local: a `true` declaration whose judgement is still `cantCheck` keeps
+/// the collection local exactly as a verified `true` does — the verdict
+/// says only that this replica cannot confirm it yet, which is no license
+/// to gossip the property's links. Only an `invalid` declaration stays out.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_create_writes_a_collection_local_when_its_local_is_unresolved() {
+    use crate::identity::verdict::LinkVerdict;
+    use crate::types::{LinkQuery, LinkStatus};
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    let links = store_shacl_links(&perspective, "VerdictedChannel", VERDICT_CHANNEL_SDNA, &[]);
+
+    // Store the `ad4m://local` link with the verdict `cantCheck`, as it stands
+    // when it arrives while the signer's log is still pending. A write never
+    // turns a stored `valid` into `cantCheck`, so the link is removed and
+    // written again.
+    let local_decl = links
+        .iter()
+        .find(|l| {
+            l.data.predicate.as_deref() == Some("ad4m://local")
+                && l.data.source.ends_with("VerdictedChannel.messages")
+        })
+        .expect("the collection's ad4m://local link")
+        .clone();
+    let key = local_decl
+        .author
+        .strip_prefix("did:key:")
+        .unwrap()
+        .to_string();
+    let map = crate::identity::cache::global_key_map();
+    perspective.sparql_store.remove_link(&local_decl).unwrap();
+    map.note_pending(&key);
+    perspective.sparql_store.rejudge_link(&local_decl).unwrap();
+    map.note_no_log(&key);
+    let stored = perspective
+        .sparql_store
+        .get_link(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &local_decl.data.source,
+            local_decl.data.predicate.as_deref(),
+            &local_decl.data.target,
+            &local_decl.author,
+            &local_decl.timestamp,
+        )
+        .unwrap()
+        .expect("the declaration is stored");
+    assert_eq!(
+        stored.verdict,
+        Some(LinkVerdict::CantCheck),
+        "the fixture's declaration is unresolved: {stored:?}"
+    );
+
+    // The shape read fails toward Local.
+    let shape = perspective.get_shape("VerdictedChannel").expect("shape");
+    let messages = shape
+        .properties
+        .iter()
+        .find(|p| p.name == "messages")
+        .expect("the collection property");
+    assert!(
+        messages.local,
+        "an unresolved ad4m://local true still declares the property local: {messages:?}"
+    );
+
+    // And so does a write through it: the membership link stays on this
+    // executor.
+    let created = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "VerdictedChannel".into(),
+                properties: Some(props(&[
+                    ("name", json!("vc")),
+                    ("messages", json!(["flux://item/1"])),
+                ])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let membership = perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://has_child".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(membership.len(), 1, "{membership:?}");
+    assert_eq!(
+        membership[0].status,
+        Some(LinkStatus::Local),
+        "an unresolved ad4m://local true writes Local: {membership:?}"
+    );
+}
+
+/// Lal's P2 at 00fc3580d: a counting `ad4m://local false` beside the
+/// counting `true` must not make the property Shared, whichever was stored
+/// first: `load_shape` reads locality from every row, as `mcp/shacl.rs` does.
+///
+/// Red while `load_shape` reads `first["local"]`: in one of the two orders
+/// the `false` row comes first and the collection loads Shared.
+///
+/// (Test by Data, review 5834928639.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counting_local_false_beside_true_keeps_the_property_local_in_both_orders() {
+    use crate::agent::signatures::TestSigner;
+    use crate::types::{Link, LinkExpression, LinkStatus};
+
+    let mut seen = Vec::new();
+    for false_first in [true, false] {
+        let (_handler, uuid, _guard) = setup(false).await;
+        let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+        let prop = crate::perspectives::shacl_parser::parse_shacl_to_links(
+            VERDICT_CHANNEL_SDNA,
+            "VerdictedChannel",
+        )
+        .unwrap()
+        .into_iter()
+        .find(|l| l.predicate.as_deref() == Some("ad4m://local") && l.source.ends_with(".messages"))
+        .expect("the collection's ad4m://local link")
+        .source;
+        let add_false = || {
+            let link = Link {
+                source: prop.clone(),
+                predicate: Some("ad4m://local".to_string()),
+                target: "literal:false".to_string(),
+            };
+            let mut le = LinkExpression::from(TestSigner::generate().sign(link.normalize()));
+            le.status = Some(LinkStatus::Shared);
+            perspective.sparql_store.add_link(&le).unwrap();
+        };
+        if false_first {
+            add_false();
+        }
+        let links = store_shacl_links(&perspective, "VerdictedChannel", VERDICT_CHANNEL_SDNA, &[]);
+        assert!(
+            links
+                .iter()
+                .any(|l| l.data.predicate.as_deref() == Some("ad4m://local")
+                    && l.data.source == prop
+                    && l.data.target == "literal:true"),
+            "the fixture's `true` sits on the property shape the `false` names"
+        );
+        if !false_first {
+            add_false();
+        }
+        let shape = crate::perspectives::model_query::shape::load_shape(
+            &perspective.sparql_store,
+            "VerdictedChannel",
+        )
+        .expect("shape");
+        let messages = shape
+            .properties
+            .iter()
+            .find(|p| p.name == "messages")
+            .expect("the collection property");
+        seen.push((false_first, messages.local));
+    }
+    assert!(
+        seen.iter().all(|(_, local)| *local),
+        "(false stored first, loaded local): {seen:?}"
+    );
+}
+
+/// The locality read itself failing is the same direction as a `cantCheck`
+/// declaration: `instance_create` writes the membership `Local`, never
+/// `Shared` on a guess.
+///
+/// Red while the `Err` arm of the `ad4m://local` `get_links` in
+/// `mcp/shacl.rs` answers `false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_create_writes_a_collection_local_when_the_locality_lookup_fails() {
+    use crate::types::{LinkQuery, LinkStatus};
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(&perspective, "VerdictedChannel", VERDICT_CHANNEL_SDNA, &[]);
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *crate::mcp::shacl::LOCAL_LOOKUP_FAILS_FOR.lock().unwrap() = None;
+        }
+    }
+    let _reset = Reset;
+    *crate::mcp::shacl::LOCAL_LOOKUP_FAILS_FOR.lock().unwrap() =
+        Some("VerdictedChannel".to_string());
+
+    let created = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "VerdictedChannel".into(),
+                properties: Some(props(&[
+                    ("name", json!("vc")),
+                    ("messages", json!(["flux://item/1"])),
+                ])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let membership = perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://has_child".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(membership.len(), 1, "{membership:?}");
+    assert_eq!(
+        membership[0].status,
+        Some(LinkStatus::Local),
+        "a failed ad4m://local lookup writes Local: {membership:?}"
+    );
+}
+
+/// The MCP loader's own reads get the same cut: with the class's only
+/// `ad4m://shacl_shape_uri` link not counting, the raw-link parser finds no
+/// shape — `resolve_property_predicate` refuses rather than guessing a
+/// predicate off a definition that does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_count() {
+    let (_handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(
+        &perspective,
+        "VerdictedChannel",
+        VERDICT_CHANNEL_SDNA,
+        &[("flux://VerdictedChannel", "ad4m://shape")],
+    );
+
+    let result =
+        crate::mcp::shacl::resolve_property_predicate(&perspective, "VerdictedChannel", "messages")
+            .await;
+    assert!(
+        matches!(&result, Err(e) if e.contains("No SHACL shape found")),
+        "the shape pointer is required reading and must count: {result:?}"
+    );
+}
+
 // ---- sh:in (allowed values) --------------------------------------------------
 //
-// WE writes property `options` as `sh://in` links (one JSON array per
+// WE writes property `options` as `http://www.w3.org/ns/shacl#in` links (one JSON array per
 // property). The executor decodes them into `ShapeProperty.in_values` and
 // `coerce_scalar` enforces them on every validated write — instance_create,
 // instance_update, and collection items. A class with no `in` is
@@ -4646,7 +5329,7 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
 const TASK_SDNA: &str = r#"{
   "target_class": "ns://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
   ],
   "properties": [
     {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -4928,7 +5611,7 @@ async fn describe_perspective_lists_allowed_values() {
 const TAGGED_SDNA: &str = r#"{
   "target_class": "ns://Tagged",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Tagged"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Tagged"}
   ],
   "properties": [
     {"path":"ns://tagged_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5137,7 +5820,10 @@ async fn a_legacy_spelled_instance_is_updated_and_removed_where_it_is_stored() {
             .expect("fixture perspective");
         for (predicate, target) in [
             ("flux://entry_type", "flux://has_channel"),
-            ("rdf://type", "flux://Channel"),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "flux://Channel",
+            ),
             ("flux://channel_name", "literal:string:Old"),
         ] {
             perspective
@@ -5223,7 +5909,7 @@ fn an_ambiguous_class_error_names_the_candidate_iris() {
 const TASK_A_SDNA: &str = r#"{
   "target_class": "a://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"a://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"a://Task"}
   ],
   "properties": [
     {"path":"a://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5234,7 +5920,7 @@ const TASK_A_SDNA: &str = r#"{
 const TASK_B_SDNA: &str = r#"{
   "target_class": "b://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"b://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"b://Task"}
   ],
   "properties": [
     {"path":"b://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -5311,8 +5997,14 @@ async fn a_generated_write_on_a_shared_name_is_refused_naming_both_iris() {
     // Nothing was written: no instance typed against either class, no title.
     let perspective = crate::perspectives::get_perspective(&uuid).expect("perspective");
     for (predicate, target) in [
-        ("rdf://type", Some("a://Task")),
-        ("rdf://type", Some("b://Task")),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("a://Task"),
+        ),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("b://Task"),
+        ),
         ("a://task_title", None),
     ] {
         let links = perspective

@@ -792,3 +792,55 @@ async fn a_slow_rpc_logs_one_warning_with_its_timings() {
     );
     socket.close().await;
 }
+
+/// The same `rpc.slow` warning, written for a reply over 1,000,000 bytes: the line a slow
+/// RPC gets, with no wait past the 2 s bound. One warning, at warn level from `ws_rpc`, with
+/// the method, the caller, the reason, the timings and the reply's size. The size bound
+/// itself is pinned by `ws_rpc::size_trigger_tests::strict_size_and_latency_thresholds`.
+#[tokio::test]
+async fn a_large_reply_logs_one_rpc_slow_warning_with_its_timings() {
+    use crate::call_diag::capture;
+    let mut handlers = HandlerMap::new();
+    handlers
+        .method::<Value, String>("test.largeCall", |_, _| async {
+            Ok(json!("x".repeat(1_000_001)))
+        })
+        .guard(crate::api::guards::Guard::Open);
+    let mut socket = Socket::open_with_handlers(handlers).await;
+    let conn = format!("conn={}", socket.connection_id);
+
+    socket.send(json!({ "id": "large", "type": "test.largeCall" }));
+    let large = socket.reply("large").await;
+    assert_eq!(large["result"].as_str().map(str::len), Some(1_000_001));
+
+    // A loaded runner can also pass the 2 s bound: the reason is then `slow,size`.
+    let lines = capture::lines("rpc.slow", &[&conn, "method=test.largeCall"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let warning = &lines[0];
+    assert_eq!(warning.level, log::Level::Warn);
+    assert_eq!(warning.target, "rust_executor::api::ws_rpc");
+    capture::assert_format(&warning.line);
+    let field = |key| capture::field(&warning.line, key).unwrap_or_else(|| panic!("no {key}"));
+    assert_eq!(field("method"), "test.largeCall");
+    assert_eq!(field("did"), "admin");
+    assert!(
+        matches!(field("reason").as_str(), "size" | "slow,size"),
+        "{}",
+        warning.line
+    );
+    assert_eq!(field("kind"), "response");
+    assert_eq!(field("outcome"), "ok");
+    let handler_ms: u64 = field("handler_ms").parse().unwrap();
+    let queued_ms: u64 = field("queued_ms").parse().unwrap();
+    let total_ms: u64 = field("total_ms").parse().unwrap();
+    assert!(total_ms >= handler_ms, "{}", warning.line);
+    assert!(total_ms >= queued_ms, "{}", warning.line);
+    assert_eq!(
+        field("response_bytes"),
+        json!({"id": "large", "result": "x".repeat(1_000_001)})
+            .to_string()
+            .len()
+            .to_string()
+    );
+    socket.close().await;
+}

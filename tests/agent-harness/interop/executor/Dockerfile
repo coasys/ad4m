@@ -21,7 +21,7 @@ RUN useradd -m -s /bin/bash ad4m && mkdir -p /data /opt/ad4m /usr/local/lib/ad4m
 COPY ad4m-executor ad4m /usr/local/bin/
 COPY seed/docker_seed.json /opt/ad4m/docker_seed.json
 COPY seed/languages/ /opt/ad4m/bootstrap-languages/
-COPY seed/language-language-kv/ /opt/ad4m/language-language-kv/
+COPY seed/language-language-store/ /opt/ad4m/language-language-store/
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # Sourced by docker-entrypoint.sh, at the path the root Dockerfile uses.
 COPY --chmod=644 ai-env.sh /usr/local/lib/ad4m/ai-env.sh

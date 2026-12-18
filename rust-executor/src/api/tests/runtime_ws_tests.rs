@@ -104,11 +104,18 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
             "runtime.importData",
             json!({ "type": "db", "filePath": "/nonexistent/dump.json" }),
         ),
+        (
+            "runtime.importData",
+            json!({ "type": "perspective", "filePath": "/nonexistent/export.json", "perspectiveUuid": "p1" }),
+        ),
+        ("runtime.unytReset", json!({})),
         ("runtime.unytAgentKey", json!({})),
         (
             "runtime.unytSendHot",
             json!({ "recipient": "r", "amount": "1" }),
         ),
+        ("runtime.unytIncomingProposals", json!({})),
+        ("runtime.unytCommit", json!({ "proposal": "p" })),
     ] {
         for ctx in [&app, &user] {
             let err = map
@@ -124,22 +131,167 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
     }
 }
 
-// The unyt stubs have no implementation: the operator, the only caller the guard admits,
-// gets the 501.
+// The Unyt wallet methods need the conductor: without one the operator gets 409 at once,
+// not a 501 and not a hang.
 #[tokio::test]
-async fn unyt_stubs_answer_the_operator_not_implemented() {
+async fn unyt_wallet_methods_answer_409_without_a_conductor() {
+    let running = crate::holochain_service::interface::take_holochain_service().await;
     for (method, params) in [
+        ("runtime.unytReset", json!({})),
         ("runtime.unytAgentKey", json!({})),
-        (
-            "runtime.unytSendHot",
-            json!({ "recipient": "r", "amount": "1" }),
-        ),
         ("runtime.unytWalletBalance", json!({})),
         ("runtime.unytWalletHistory", json!({})),
         ("runtime.unytHotAgentPubkey", json!({})),
-        ("runtime.unytReinstallDna", json!({})),
+        ("runtime.unytIncomingProposals", json!({})),
     ] {
-        assert_eq!(error_code(method, params, true).await, 501, "{method}");
+        assert_eq!(error_code(method, params, true).await, 409, "{method}");
+    }
+    if let Some(service) = running {
+        crate::holochain_service::interface::set_holochain_service(service).await;
+    }
+}
+
+// A provision without the alliance role or its proof is refused before anything is stored.
+#[tokio::test]
+async fn unyt_join_refuses_a_malformed_provision() {
+    for provision in [
+        json!({}),
+        json!({ "membrane_proofs": { "uhC0k": "cHJvb2Y=" } }),
+        json!({ "roles": { "alliance": { "dna_modifiers": {
+            "network_seed": "prod-1-0-0",
+            "properties": { "progenitor_pubkey": "uhCAkA", "joining_server_signer": "uhCAkB" }
+        } } } }),
+    ] {
+        assert_eq!(
+            error_code("runtime.unytJoin", json!({ "provision": provision }), true).await,
+            400
+        );
+    }
+    assert_eq!(error_code("runtime.unytJoin", json!({}), true).await, 400);
+}
+
+// A recipient that is no agent key is refused before a proposal is made.
+#[tokio::test]
+async fn unyt_send_hot_refuses_a_bad_recipient() {
+    assert_eq!(
+        error_code(
+            "runtime.unytSendHot",
+            json!({ "recipient": "r", "amount": "1" }),
+            true
+        )
+        .await,
+        400
+    );
+}
+
+// A1: the calls that move funds or remove the wallet cell are for the operator on this machine,
+// and only with the admin credential. A tokenless loopback operator (an executor started without
+// an admin credential: any local process or web page), the admin credential on a network
+// listener, and an operator from a key login all get 403 before the handler runs.
+#[tokio::test]
+async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_machine() {
+    use crate::agent::capabilities::ListenerReach;
+    use crate::agent::session::{Principal, Session};
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let recipient = holochain::prelude::AgentPubKey::from_raw_32(vec![7u8; 32]).to_string();
+    let tokenless = Session::open("", &None, ListenerReach::Loopback).unwrap();
+    assert!(
+        tokenless.is_operator(),
+        "the tokenless loopback caller is the operator"
+    );
+    let callers = [
+        ("tokenless loopback", tokenless),
+        (
+            "credential on network",
+            Session::for_test(Principal::Operator).on_network(),
+        ),
+        (
+            "key login",
+            Session::for_test(Principal::Operator).with_key_login(),
+        ),
+    ];
+    for (who, session) in callers {
+        for (method, params) in [
+            (
+                "runtime.unytSendHot",
+                json!({ "recipient": recipient, "amount": "1" }),
+            ),
+            ("runtime.unytReset", json!({})),
+            ("runtime.unytReinstallDna", json!({})),
+            ("runtime.unytInitializeNetwork", json!({})),
+            ("runtime.unytJoin", json!({ "provision": {} })),
+            (
+                "runtime.unytCommit",
+                json!({ "proposal": "uhCkkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+            ),
+            // A second install path: same guard as the join (review P2-5).
+            (
+                "runtime.setUnytMembraneProof",
+                json!({ "proof": "cHJvb2Y=" }),
+            ),
+        ] {
+            let err = map
+                .dispatch(
+                    method,
+                    params,
+                    Arc::new(RequestContext::for_session(session.clone())),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 403, "{who}: {method}: {}", err.message);
+        }
+    }
+}
+
+// A proposal that is no action hash is refused before any zome call; so is an empty one or
+// a body without one.
+#[tokio::test]
+async fn unyt_commit_refuses_a_proposal_that_is_no_action_hash() {
+    for params in [
+        json!({}),
+        json!({ "proposal": "" }),
+        json!({ "proposal": "not-a-hash" }),
+    ] {
+        assert_eq!(
+            error_code("runtime.unytCommit", params.clone(), true).await,
+            400,
+            "{params}"
+        );
+    }
+}
+
+// The reset answers the new Unyt agent key as `string`, no params.
+#[test]
+fn unyt_reset_is_a_string_method() {
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let specs = map.specs();
+    let reset = specs
+        .iter()
+        .find(|spec| spec.name == "runtime.unytReset")
+        .expect("runtime.unytReset is registered");
+    assert_eq!(reset.params.name, "Record<string, never>");
+    assert_eq!(reset.result.name, "string");
+}
+
+// A1: an amount that is not a positive decimal is refused before any zome call.
+#[tokio::test]
+async fn unyt_send_hot_refuses_an_amount_that_is_not_a_positive_decimal() {
+    let recipient = holochain::prelude::AgentPubKey::from_raw_32(vec![7u8; 32]).to_string();
+    for amount in [
+        "0", "0.000", "-1", "--5", "abc", "1e400", "1.", ".5", " 1", "1,5", "NaN", "",
+    ] {
+        assert_eq!(
+            error_code(
+                "runtime.unytSendHot",
+                json!({ "recipient": recipient, "amount": amount }),
+                true
+            )
+            .await,
+            400,
+            "amount {amount:?}"
+        );
     }
 }
 
@@ -162,6 +314,165 @@ async fn set_free_hosting_enabled_refuses_an_app_without_every_capability() {
         .await
         .unwrap_err();
     assert_eq!(err.code, 403, "{}", err.message);
+}
+
+// `runtime.importData {type:"perspective"}` bulk-loads a snapshot file into a named
+// perspective: without `perspectiveUuid` it is a 400 before any lookup. An unknown uuid is
+// `get_perspective_or_404`'s usual 404 (it reads the global config on a miss, which this
+// file's cases leave alone), and a caller the operator guard turns away never reaches
+// either (`operator_only_methods_refuse_an_app_holding_every_capability_and_users`).
+#[tokio::test]
+async fn perspective_import_needs_a_perspective_uuid() {
+    assert_eq!(
+        error_code(
+            "runtime.importData",
+            json!({ "type": "perspective", "filePath": "/nonexistent/export.json" }),
+            true,
+        )
+        .await,
+        400
+    );
+}
+
+// A file that is not a perspective export is the caller's mistake: 400, not 500.
+#[tokio::test]
+async fn perspective_import_of_a_malformed_file_is_a_400() {
+    use crate::perspectives::perspective_instance::PerspectiveInstance;
+    use crate::perspectives::register_perspective;
+    use crate::types::{PerspectiveHandle, PerspectiveState};
+
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let perspective = PerspectiveInstance::new(
+        PerspectiveHandle {
+            uuid: uuid.clone(),
+            name: Some("import refusal".to_string()),
+            neighbourhood: None,
+            shared_url: None,
+            state: PerspectiveState::Private,
+            owners: None,
+        },
+        None,
+    );
+    register_perspective(uuid.clone(), perspective);
+    let _registered = super::support::Registered(uuid.clone());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "{\"nope\": 1}").unwrap();
+
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let err = map
+        .dispatch(
+            "runtime.importData",
+            json!({
+                "type": "perspective",
+                "filePath": file.path().to_str().unwrap(),
+                "perspectiveUuid": uuid,
+            }),
+            Arc::new(RequestContext::operator_for_test()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 400, "{}", err.message);
+}
+
+// The operator's import lands in the perspective's store: links a query then finds,
+// with the counts the load reports.
+#[tokio::test]
+async fn operator_imports_a_perspective_snapshot_into_the_store() {
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::perspective_instance::PerspectiveInstance;
+    use crate::perspectives::register_perspective;
+    use crate::types::domain::Perspective as DomainPerspective;
+    use crate::types::{
+        DecoratedLinkExpression, Link, LinkStatus, PerspectiveHandle, PerspectiveState,
+    };
+
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let perspective = PerspectiveInstance::new(
+        PerspectiveHandle {
+            uuid: uuid.clone(),
+            name: Some("import test".to_string()),
+            neighbourhood: None,
+            shared_url: None,
+            state: PerspectiveState::Private,
+            owners: None,
+        },
+        None,
+    );
+    register_perspective(uuid.clone(), perspective.clone());
+    let _registered = super::support::Registered(uuid.clone());
+
+    // The snapshot file, as `runtime.exportData {type:"perspective"}` writes it.
+    let signer = TestSigner::generate();
+    let links: Vec<DecoratedLinkExpression> = (0..3)
+        .map(|i| {
+            let signed = signer.sign(
+                Link {
+                    source: format!("ad4m://s/{i}"),
+                    predicate: Some("ad4m://p".to_string()),
+                    target: format!("ad4m://t/{i}"),
+                }
+                .normalize(),
+            );
+            DecoratedLinkExpression {
+                author: signed.author,
+                timestamp: signed.timestamp,
+                data: signed.data,
+                proof: crate::types::DecoratedExpressionProof {
+                    key: signed.proof.key,
+                    signature: signed.proof.signature,
+                    valid: None,
+                    invalid: None,
+                    anchor: signed.proof.anchor,
+                },
+                status: Some(LinkStatus::Shared),
+                verdict: None,
+                person: None,
+                by_bot: None,
+            }
+        })
+        .collect();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let snapshot = DomainPerspective { links };
+    std::fs::write(
+        file.path(),
+        serde_json::to_string_pretty(&snapshot).unwrap(),
+    )
+    .unwrap();
+
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let result = map
+        .dispatch(
+            "runtime.importData",
+            json!({
+                "type": "perspective",
+                "filePath": file.path().to_str().unwrap(),
+                "perspectiveUuid": uuid,
+            }),
+            Arc::new(RequestContext::operator_for_test()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, json!({ "imported": 3, "covered": 0, "skipped": 0 }));
+
+    let stored = perspective
+        .get_links(&crate::types::LinkQuery {
+            source: None,
+            target: None,
+            predicate: None,
+            from_date: None,
+            until_date: None,
+            limit: None,
+            include_unverified: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 3);
+    // The import is offline: the signer's key log is not in the store's key map, so its
+    // unanchored links wait (`cantCheck`) for the periodic re-check, never `valid` unseen.
+    assert!(stored.iter().all(|l| l.proof.valid == Some(false)
+        && l.verdict == Some(crate::identity::verdict::LinkVerdict::CantCheck)));
 }
 
 // Nothing delivers a friend message and the outbox has no owner, so storing one would let

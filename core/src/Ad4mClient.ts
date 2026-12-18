@@ -6,7 +6,7 @@ import { RuntimeClient } from './runtime/RuntimeClient'
 import { ExpressionClient } from './expression/ExpressionClient'
 import { AIClient } from './ai/AIClient'
 import { IdentityClient } from './identity/IdentityClient'
-import { ApiClient, EventFilter } from './apiClient'
+import { ApiClient, EventFilter, RpcError } from './apiClient'
 import type { EventMap, EventName } from './generated/api/Events'
 import { Ad4mModel } from './model/Ad4mModel'
 
@@ -121,6 +121,16 @@ export class Ad4mClient {
     }
 
     /**
+     * Call `callback` with the `RpcError` of every reply that refuses a call
+     * for lack of compute credits — how a hosted executor answers metered
+     * calls once the user's balance is gone. Returns a function that removes
+     * the callback.
+     */
+    onInsufficientCredits(callback: (error: RpcError) => void): () => void {
+        return this.#apiClient.onInsufficientCredits(callback)
+    }
+
+    /**
      * Reconnect now if the connection to the executor dropped and the client is
      * waiting out its backoff: for a host that knows the executor is back (it
      * restarted it, or the device woke). A no-op while connected or connecting.
@@ -129,9 +139,22 @@ export class Ad4mClient {
         this.#apiClient.reconnectNow()
     }
 
-    /** Close all event connections and clear in-memory caches */
+    /**
+     * Use `token` from now on, for every call and the next connection: the
+     * token `agent.renewSession` answers, so a socket that reconnects after the
+     * old token expired still opens. A socket opened with a different token is
+     * replaced — its session is that token's principal's — while calls in
+     * flight on it finish there. The token must act as the same principal: the
+     * client's mirror keeps values that outlive a socket (expressions, other
+     * agents' profiles), so another principal needs a new client.
+     */
+    setToken(token: string): void {
+        this.#token = token
+        this.#apiClient.setToken(token)
+    }
+
+    /** Close all event connections. The client's mirror goes with the client. */
     close(): void {
-        this.#agentClient.clearByDidCache()
         this.#apiClient.closeAll()
     }
 }
