@@ -157,3 +157,66 @@ async fn activity_order_holds_with_a_filter() {
     };
     assert_eq!(ids(&store, q).await, vec!["pt://topic/2", "pt://topic/1"]);
 }
+
+/// The activity plan sorts by activity alone: a second key would be silently
+/// ignored, so the query is refused.
+#[tokio::test]
+async fn an_activity_order_with_a_second_key_is_refused() {
+    let store = SparqlStore::new(None).unwrap();
+    seed(&store);
+    let q = ModelQueryInput {
+        order: Some(vec![
+            ("activity".to_string(), OrderDirection::DESC),
+            ("title".to_string(), OrderDirection::DESC),
+        ]),
+        ..Default::default()
+    };
+    let err = execute_model_query_from_json(&store, "Topic", &q, TOPIC_SHAPE_JSON)
+        .await
+        .expect_err("a second key after activity must be refused");
+    assert!(err.to_string().contains("only key"), "{err}");
+}
+
+/// A shape that declares a scalar property named `activity` keeps ordering by
+/// that property's value, not by last activity.
+#[tokio::test]
+async fn a_declared_activity_property_orders_by_its_value() {
+    const SHAPE: &str = r#"{
+    "className": "Topic",
+    "properties": {
+        "type": {"predicate":"ad4m://type","required":true,"flag":true,"initial":"pt://Topic"},
+        "activity": {"predicate":"pt://activity"}
+    },
+    "relations": {}
+}"#;
+    let store = SparqlStore::new(None).unwrap();
+    let a = TestSigner::generate();
+    // Topic 1 is older but has the higher value.
+    add(&store, &a, "pt://topic/1", "ad4m://type", "pt://Topic", 1);
+    add(
+        &store,
+        &a,
+        "pt://topic/1",
+        "pt://activity",
+        "literal:number:100",
+        1,
+    );
+    add(&store, &a, "pt://topic/2", "ad4m://type", "pt://Topic", 2);
+    add(
+        &store,
+        &a,
+        "pt://topic/2",
+        "pt://activity",
+        "literal:number:1",
+        2,
+    );
+    let got: Vec<String> =
+        execute_model_query_from_json(&store, "Topic", &ordered("activity", None), SHAPE)
+            .await
+            .unwrap()
+            .instances
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect();
+    assert_eq!(got, vec!["pt://topic/1", "pt://topic/2"]);
+}

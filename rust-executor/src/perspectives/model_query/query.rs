@@ -371,6 +371,17 @@ fn total_from_short_page(
 /// all count as recent.
 pub const ACTIVITY_ORDER_KEY: &str = "activity";
 
+/// Whether `key` orders by last activity: [`ACTIVITY_ORDER_KEY`], unless the shape declares a
+/// scalar property of that name. A declared property keeps its value order, as before the
+/// metadata key existed.
+fn is_activity_key(shape: &ModelShape, key: &str) -> bool {
+    key == ACTIVITY_ORDER_KEY
+        && !shape
+            .properties
+            .iter()
+            .any(|p| p.name == key && !p.is_collection && !p.predicate.is_empty())
+}
+
 /// Execute a model query against the Oxigraph store.
 ///
 /// This is the main public entry point.  It delegates to
@@ -733,7 +744,16 @@ pub(super) async fn execute_model_query_inner(
         .order
         .as_ref()
         .and_then(|o| o.first())
-        .is_some_and(|(key, _)| key == ACTIVITY_ORDER_KEY);
+        .is_some_and(|(key, _)| is_activity_key(shape, key));
+    // The activity plan sorts in the store by activity alone and the window is applied
+    // without sorting again, so a later key would be ignored. Refused, as the anchor and
+    // walk scopes refuse an order they cannot apply.
+    if order_by_activity && query_input.order.as_ref().is_some_and(|o| o.len() > 1) {
+        return Err(Error::msg(
+            "An `activity` order must be the only key: the store sorts by last activity alone, \
+             so a second key would not be applied.",
+        ));
+    }
     // A containment walk with no order keeps the walk's order, which the
     // store cannot sort by: it is applied below, with the window, after
     // hydration.
@@ -755,7 +775,7 @@ pub(super) async fn execute_model_query_inner(
                 let key = &order[0].0;
                 if key == "timestamp" || key == "createdAt" || key == "updatedAt" {
                     SortKey::Timestamp
-                } else if key == ACTIVITY_ORDER_KEY {
+                } else if is_activity_key(shape, key) {
                     SortKey::Activity
                 } else if let Some(prop) = shape
                     .properties
