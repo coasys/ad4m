@@ -504,6 +504,26 @@ describe("report", () => {
     assert.equal(evaluateRun(records, checks, "r4", []).results[0].median, s.baseline);
   });
 
+  test("a prefix accept resets the drawn baseline as it resets check's", () => {
+    const rec = (d, value, metric = "sfu.t6.m") => ({ job: "j", metric, value, unit: "ms", better: "lower", params: {}, run_id: `r${d}`, run_at: `2026-11-${String(d).padStart(2, "0")}T00:00:00Z`, status: "passed", ad4m_sha: SHA });
+    const records = [1, 2, 3, 4, 5, 6, 7].map((d) => rec(d, 100)).concat([rec(8, 300), rec(9, 300), rec(10, 300)]);
+    const checks = [{ run_id: "r8", verdict: "regressed", regressions: [{ metric: "sfu.t6.m", params: {} }] }, { run_id: "r8", verdict: "accepted", metric: "sfu.t6.", regressions: [] }];
+    const [s] = seriesOf(records, checks, 90);
+    assert.equal(s.baseline, evaluateRun(records, checks, "r10", []).results[0].median);
+    assert.equal(s.baseline, 300);
+  });
+
+  test("a prefix accept keeps the run's other regressions red", () => {
+    const rec = (metric, value) => ({ job: "j", metric, value, unit: "ms", better: "lower", params: {}, run_id: "r1", run_at: "2026-11-01T00:00:00Z", status: "passed", ad4m_sha: SHA });
+    const records = [rec("sfu.t6.m", 300), rec("sfu.t7.m", 300)];
+    const checks = [
+      { run_id: "r1", verdict: "regressed", regressions: [{ metric: "sfu.t6.m", params: {} }, { metric: "sfu.t7.m", params: {} }] },
+      { run_id: "r1", verdict: "accepted", metric: "sfu.t6.", regressions: [] },
+    ];
+    const cls = Object.fromEntries(seriesOf(records, checks, 90).map((x) => [x.metric, x.points[0].cls]));
+    assert.equal(cls["sfu.t7.m"], "regressed");
+  });
+
   test("draws one chart per series with commit links", () => {
     const h = history();
     for (let d = 1; d <= 3; d++) recordValue(h, `r${d}`, d, 100 + d);
