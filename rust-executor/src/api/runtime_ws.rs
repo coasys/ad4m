@@ -30,12 +30,9 @@ use super::types::{
 use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 
 async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    // The network descriptor does not need an agent: a fresh executor reports it too, so a
+    // client can key its tokens and caches on the seed hash before `agent.generate`.
     let info = AgentService::with_global_instance(|agent_service| {
-        agent_service
-            .agent
-            .clone()
-            .ok_or(WsRpcError::not_found("Agent not found"))?;
-
         Ok::<RuntimeInfo, WsRpcError>(RuntimeInfo {
             is_initialized: agent_service.is_initialized(),
             is_unlocked: agent_service.is_unlocked(),
