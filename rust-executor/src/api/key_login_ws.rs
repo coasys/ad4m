@@ -49,10 +49,15 @@ async fn login_with_key(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     answer(key_login::login(&service, params, now()).await?)
 }
 
-async fn redeem_code(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn redeem_code(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let params: RedeemCodeParams = parse(params)?;
     let service = crate::identity::service()?;
-    answer(key_login::redeem_code(&service, params, now())?)
+    answer(key_login::redeem_code(
+        &service,
+        params,
+        ctx.origin.as_deref(),
+        now(),
+    )?)
 }
 
 async fn renew_session(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {

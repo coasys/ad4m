@@ -44,6 +44,9 @@ pub struct RequestContext {
     /// ended. `None` outside the WS RPC dispatcher — those calls are not
     /// per-connection limited.
     pub query_slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// The `Origin` header the WS RPC connection opened with, when it had one. `None` outside
+    /// the WS RPC socket, and for a client that sends none (a native one).
+    pub origin: Option<String>,
 }
 
 impl RequestContext {
@@ -66,6 +69,7 @@ impl RequestContext {
             peer: None,
             client_ip: None,
             query_slots: None,
+            origin: None,
         })
     }
 
@@ -82,6 +86,7 @@ impl RequestContext {
             peer,
             client_ip: None,
             query_slots: None,
+            origin: None,
         }
     }
 
@@ -121,6 +126,7 @@ impl RequestContext {
             peer: None,
             client_ip: None,
             query_slots: None,
+            origin: None,
         }
     }
 
