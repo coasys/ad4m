@@ -33,7 +33,7 @@ const EMPTY: &str = "QmWebEmptyLanguage";
 const BY_EXPORTS: &str = "QmWebByExportsLanguage";
 /// The flat exports the TS host's dispatch table serves
 /// (web-executor/js/language-host.ts `EXPORTS`).
-const DISPATCHED: [&str; 17] = [
+const DISPATCHED: [&str; 18] = [
     "expressionGet",
     "expressionCreate",
     "languageGetSource",
@@ -49,6 +49,7 @@ const DISPATCHED: [&str; 17] = [
     "telepresenceGetOnlineAgents",
     "telepresenceSendSignal",
     "telepresenceSendBroadcast",
+    "handleHolochainSignal",
     "identityLog",
     "identityKeyOwner",
 ];
@@ -320,7 +321,7 @@ async fn a_hung_call_blocks_only_its_own_language() {
 #[wasm_bindgen_test]
 async fn registration_refuses_exports_the_host_does_not_dispatch() {
     boot_host();
-    // Every dispatched export registers, the 13 together.
+    // Every dispatched export registers, all together.
     host::register_language_exports(
         BY_EXPORTS,
         DISPATCHED.iter().map(|export| export.to_string()).collect(),
