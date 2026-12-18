@@ -275,6 +275,8 @@ impl Session {
 
     /// This session with `did` as the DID of the agent it acts as: for an in-process session
     /// whose caller knows the DID already (a perspective's owner list names it).
+    // Only the native event stream reaches for a session's DID like this.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn with_did(self, did: &str) -> Session {
         Session {
             did: OnceLock::from(did.to_string()),
@@ -412,7 +414,7 @@ impl Session {
     /// A user session's grant: what `user.revokeAllSessions` reads.
     pub fn user_grant(&self) -> Option<&Arc<LiveGrant>> {
         match &self.principal {
-            Principal::Agent(AgentContext::Managed { .. }) => self.grant.as_ref(),
+            Principal::Agent(agent) if agent.managed_did().is_some() => self.grant.as_ref(),
             _ => None,
         }
     }
@@ -474,6 +476,9 @@ impl Session {
     /// every perspective the main agent owns. The operator acts as the main agent too: it gets
     /// the main agent's events, not every agent's. The stream itself ends once
     /// [`Session::check`] fails.
+    // Only the native event stream asks this; under wasm32 `events_ws` names it
+    // but the socket that drives the stream is absent.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn may_receive(&self, event: &Event) -> bool {
         // The custody service holds no capability: it gets the events for the operator on
         // this machine (`link-ticket`, `inbox-message`), which its calls follow, and no other.
@@ -573,19 +578,19 @@ impl Session {
 
     /// This session as the custody service's, as `Session::open` gives the custody credential
     /// on this session's listener: no capability, no operator source.
-    pub(crate) fn as_custody(self) -> Session {
+    pub(crate) fn as_custody(&self) -> Session {
         Session {
             principal: Principal::Custody,
             caps: vec![],
             grant: None,
             operator_source: None,
-            ..self
+            ..self.clone()
         }
     }
 
     /// This operator session, from a key login: the operator role within a grant with that
     /// role, as `Session::open` gives a device key of the operator record's identity.
-    pub(crate) fn from_key_login(self) -> Session {
+    pub(crate) fn with_key_login(self) -> Session {
         let grant =
             LiveGrant::for_test("key-login", AgentContext::main_agent(), u64::MAX).operator_role();
         Session {
@@ -707,7 +712,7 @@ mod resolution_tests {
     /// forwarded port makes a remote device key look local): `.local_only()` refuses it.
     #[test]
     fn an_operator_from_a_key_login_is_not_on_this_machine_on_a_loopback_listener() {
-        let key = Session::for_test(Principal::Operator).from_key_login();
+        let key = Session::for_test(Principal::Operator).with_key_login();
         assert_eq!(key.reach, ListenerReach::Loopback);
         assert!(key.is_operator());
         assert_eq!(key.operator_source(), Some(OperatorSource::Key));
@@ -963,8 +968,10 @@ mod resolution_tests {
         let mut sessions = open();
         let multi_user = MultiUserMode::on();
         // Multi-user mode starts on a fresh database: the user signs up there too.
-        crate::db::Ad4mDb::with_global_instance(|db| db.add_user(email, &expected_did, "pw"))
-            .unwrap();
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.add_user(&expected_did, Some(email), Some("pw"))
+        })
+        .unwrap();
         sessions.extend(open());
         drop(multi_user);
 

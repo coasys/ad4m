@@ -478,7 +478,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         let chain = chain_of(self.executor, &self.did).await?;
         if current_index(&chain, &self.seed)? != index {
             return Err(ClientError::Protocol(format!(
-                "master #{index} of this restore was replaced; restore again with the words"
+                "master #{index} of this restore was rotated out; restore again with the words"
             )));
         }
         // The custody epoch before the acquisition: the intent names it. A device the log
@@ -655,7 +655,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     async fn bind_listed(&self, added: u64) -> Result<(), ClientError> {
         let mut events = self.executor.events(&self.did).await?;
         events.retain(|event| event.seq == added);
-        self.executor.publish(&events, None).await?;
+        self.executor.publish(&events).await?;
         if self.executor.status().await?.did.as_deref() != Some(self.did.as_str()) {
             return Err(ClientError::Protocol(format!(
                 "the log of {} lists this device's key, but its executor does not speak for it yet",

@@ -12,7 +12,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::RwLock;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 /// How every DID document the wallet hands out is serialized: public keys only.
@@ -262,6 +264,12 @@ pub struct Wallet {
 
 lazy_static! {
     static ref WALLET: Arc<Mutex<Option<Wallet>>> = Arc::new(Mutex::new(None));
+}
+
+impl Default for Wallet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Wallet {
@@ -1489,8 +1497,8 @@ mod tests {
             .create();
 
         // GET /keys/test_key → key material (for write-through cache)
-        let secret = base64::engine::general_purpose::STANDARD.encode(&[1u8; 32]);
-        let public = base64::engine::general_purpose::STANDARD.encode(&[2u8; 32]);
+        let secret = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        let public = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
         let mock_get = server
             .mock("GET", "/keys/test_key")
             .match_header("Authorization", "Bearer test-token")
@@ -1516,8 +1524,8 @@ mod tests {
         let mut server = mockito::Server::new();
         let url = server.url();
 
-        let secret = base64::engine::general_purpose::STANDARD.encode(&[1u8; 32]);
-        let public = base64::engine::general_purpose::STANDARD.encode(&[2u8; 32]);
+        let secret = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        let public = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
         let mock = server
             .mock("GET", "/keys/cached_key")
             .match_header("Authorization", "Bearer tok")

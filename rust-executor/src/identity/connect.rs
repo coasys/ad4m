@@ -59,6 +59,9 @@ fn is_verifier(verifier: &str) -> bool {
 /// A login waiting for its code to be redeemed.
 struct Pending {
     code_challenge: String,
+    /// The origin the code was issued for. Redeeming checks the verifier alone; the tests read
+    /// this through `Codes::origin_of` to pin that a login binds the statement's origin.
+    #[cfg_attr(not(test), allow(dead_code))]
     origin: String,
     expires: u64,
     /// The session the code opens; its token is not released before the redeem.

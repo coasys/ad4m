@@ -42,6 +42,11 @@ pub struct LogPage {
     pub vouched: bool,
 }
 
+/// The interface number a store serves in `GET /v1/health` (`protocol`), and the lowest one this
+/// build of the executor works with. A store gains a number whenever a route or a rule the
+/// executor needs is added, so an executor can tell a store too old for it before a flow fails
+/// with an empty 404.
+pub const STORE_PROTOCOL: u32 = 1;
 /// The most events a log page carries.
 pub const LOG_PAGE_EVENTS: u32 = 256;
 /// The largest request body a store takes, so the largest one event can be.
@@ -73,34 +78,15 @@ pub struct Pow {
     /// base58btc, 16 bytes.
     pub nonce: String,
     pub bits: u8,
-    /// The `nonce` of the `PowChallenge` the proof commits to; left out reads as empty, which
-    /// the store refuses.
-    #[serde(default)]
-    pub challenge: String,
-}
-
-/// The one-use challenge `GET /v1/pow` mints for the next proof.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PowChallenge {
-    /// The token the proof's `challenge` carries and hashes over: base58btc of
-    /// `expires` ‖ `bits` ‖ 16 random ‖ the store's tag (over all of them).
-    pub nonce: String,
-    /// Unix seconds the token is good until; a proof that arrives past it is refused.
-    pub expires: u64,
 }
 
 /// `GET /v1/pow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PowParams {
-    /// The leading zero bits a proof must have: the cost the challenge below was issued at,
-    /// which the store checks the proof against whatever its cost is by then.
     pub bits: u8,
-    /// A fresh challenge for the next proof; the caller solves over `challenge.nonce` and must
-    /// fetch again for another log (the store spends each challenge once and at most to
-    /// `expires`).
-    pub challenge: PowChallenge,
+    pub previous_bits: u8,
+    pub changed_at: u64,
 }
 
 /// `GET /v1/keys/{multikey}`: the identity a key belongs to.
@@ -112,7 +98,7 @@ pub struct KeyIndexEntry {
     /// "d3".
     pub key_id: String,
     pub added: u64,
-    /// Seq of the revoke that ended it, the rotate that replaced it (a master key), or the event
+    /// Seq of the revoke that ended it, the rotate that rotated it out (a master key), or the event
     /// that ended the log. `None` for a key that was only unlinked.
     #[serde(default)]
     pub revoked: Option<u64>,

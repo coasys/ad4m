@@ -21,7 +21,7 @@ const sig = proofValue(new Uint8Array(await crypto.subtle.sign("Ed25519", key, p
 const header = preInboxHeader(auth, sig);    // X-Coasys-Inbox
 ```
 
-Exports (see `pkg/identity.d.ts`): `EncKey`, `KelChain` / `KelHandle` (`deviceKeyId`), `Pow`,
+Exports (see `pkg/identity.d.ts`): `EncKey`, `KelChain` / `KelHandle` (`deviceKeyId`),
 `deviceString`, `newR`, `preInboxAddress`, `preInboxBytes`, `preInboxHeader`, `openMessage`,
 `ticketScid`, `checkMessage`, `claimBytes`, `claim`, `matchCode`, `bodyHash`, `requestBytes`,
 `requestHeader`, `openRecord`, `pickerDevices`, `statementBytes`, `signedStatement`,

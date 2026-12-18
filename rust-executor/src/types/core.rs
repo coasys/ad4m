@@ -520,13 +520,9 @@ impl TryFrom<String> for ExpressionRef {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         // Handle both legacy literal:// and new literal: prefix
-        let literal_content = if let Some(stripped) = value.strip_prefix("literal://") {
-            Some(stripped)
-        } else if let Some(stripped) = value.strip_prefix("literal:") {
-            Some(stripped)
-        } else {
-            None
-        };
+        let literal_content = value
+            .strip_prefix("literal://")
+            .or_else(|| value.strip_prefix("literal:"));
         if let Some(content) = literal_content {
             let language_ref = LanguageRef {
                 address: "literal".to_string(),
@@ -1225,10 +1221,12 @@ pub struct AiEndpointStatusEvent {
 #[derive(Default, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
-    pub username: String,
+    /// The managed agent that owns the account: the account's key.
     pub did: String,
+    /// The login name; `None` for an account that signs in with a key.
+    pub email: Option<String>,
     #[serde(skip_serializing)]
-    pub password_hash: String, // Argon2id hash - never serialize or expose
+    pub password_hash: Option<String>, // Argon2id hash - never serialize or expose
     pub last_seen: Option<i64>,
 }
 
@@ -1236,8 +1234,8 @@ pub struct User {
 impl std::fmt::Debug for User {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("User")
-            .field("username", &self.username)
             .field("did", &self.did)
+            .field("email", &self.email)
             .field("password_hash", &"***redacted***")
             .field("last_seen", &self.last_seen)
             .finish()
@@ -1249,8 +1247,8 @@ impl std::fmt::Debug for User {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInfo {
-    pub username: String,
     pub did: String,
+    pub email: Option<String>,
     pub last_seen: Option<i64>,
 }
 

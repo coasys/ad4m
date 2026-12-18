@@ -28,7 +28,7 @@ fn read_all(t: &mut Transfers, person: &str, p: &Prepared, now: u64) -> Vec<u8> 
     for index in 0..p.chunks {
         all.extend(
             STANDARD
-                .decode(t.chunk(person, &p.export_id, index, now).unwrap())
+                .decode(t.chunk(person, &p.export_id, index, None, now).unwrap())
                 .unwrap(),
         );
     }
@@ -39,7 +39,7 @@ fn read_all(t: &mut Transfers, person: &str, p: &Prepared, now: u64) -> Vec<u8> 
 fn an_export_is_read_in_one_mib_chunks_that_join_to_the_hashed_file() {
     let mut t = Transfers::default();
     let bytes = big(CHUNK_BYTES * 2 + 17);
-    let p = t.prepare("p-chunks", bytes.clone(), T0).unwrap();
+    let p = t.prepare("p-chunks", bytes.clone(), vec![], T0).unwrap();
     assert_eq!(p.chunks, 3);
     assert_eq!(p.size, bytes.len() as u64);
     assert_eq!(p.sha256, hex::encode(Sha256::digest(&bytes)));
@@ -47,7 +47,7 @@ fn an_export_is_read_in_one_mib_chunks_that_join_to_the_hashed_file() {
     assert_eq!(joined, bytes);
     // The last chunk ended it.
     assert_eq!(
-        t.chunk("p-chunks", &p.export_id, 0, T0 + 2),
+        t.chunk("p-chunks", &p.export_id, 0, None, T0 + 2),
         Err(TransferError::NotFound)
     );
 }
@@ -55,28 +55,28 @@ fn an_export_is_read_in_one_mib_chunks_that_join_to_the_hashed_file() {
 #[test]
 fn an_export_belongs_to_the_person_that_prepared_it() {
     let mut t = Transfers::default();
-    let p = t.prepare("p-owner", big(10), T0).unwrap();
+    let p = t.prepare("p-owner", big(10), vec![], T0).unwrap();
     assert_eq!(
-        t.chunk("p-other", &p.export_id, 0, T0),
+        t.chunk("p-other", &p.export_id, 0, None, T0),
         Err(TransferError::NotFound)
     );
-    assert!(t.chunk("p-owner", &p.export_id, 0, T0).is_ok());
+    assert!(t.chunk("p-owner", &p.export_id, 0, None, T0).is_ok());
 }
 
 #[test]
 fn one_export_at_a_time_and_four_an_hour() {
     let mut t = Transfers::default();
-    let p = t.prepare("p-rate", big(10), T0).unwrap();
+    let p = t.prepare("p-rate", big(10), vec![], T0).unwrap();
     assert_eq!(
-        t.prepare("p-rate", big(10), T0 + 1),
+        t.prepare("p-rate", big(10), vec![], T0 + 1),
         Err(TransferError::Busy)
     );
     read_all(&mut t, "p-rate", &p, T0 + 1);
     for n in 1..EXPORTS_PER_HOUR as u64 {
-        let p = t.prepare("p-rate", big(10), T0 + 10 * n).unwrap();
+        let p = t.prepare("p-rate", big(10), vec![], T0 + 10 * n).unwrap();
         read_all(&mut t, "p-rate", &p, T0 + 10 * n);
     }
-    let limited = t.prepare("p-rate", big(10), T0 + 100);
+    let limited = t.prepare("p-rate", big(10), vec![], T0 + 100);
     assert_eq!(
         limited,
         Err(TransferError::RateLimited {
@@ -84,25 +84,51 @@ fn one_export_at_a_time_and_four_an_hour() {
         })
     );
     // An hour after the first, one more is allowed.
-    assert!(t.prepare("p-rate", big(10), T0 + HOUR_SECS).is_ok());
+    assert!(t.prepare("p-rate", big(10), vec![], T0 + HOUR_SECS).is_ok());
 }
 
 #[test]
 fn an_export_expires_fifteen_minutes_after_its_last_chunk() {
     let mut t = Transfers::default();
-    let p = t.prepare("p-expiry", big(CHUNK_BYTES + 1), T0).unwrap();
-    t.chunk("p-expiry", &p.export_id, 0, T0 + EXPIRY_SECS - 1)
+    let p = t
+        .prepare("p-expiry", big(CHUNK_BYTES + 1), vec![], T0)
+        .unwrap();
+    t.chunk("p-expiry", &p.export_id, 0, None, T0 + EXPIRY_SECS - 1)
         .unwrap();
     // The chunk renewed it.
-    t.chunk("p-expiry", &p.export_id, 1, T0 + 2 * EXPIRY_SECS - 2)
+    t.chunk("p-expiry", &p.export_id, 1, None, T0 + 2 * EXPIRY_SECS - 2)
         .unwrap();
     let q = t
-        .prepare("p-expiry", big(10), T0 + 3 * EXPIRY_SECS)
+        .prepare("p-expiry", big(10), vec![], T0 + 3 * EXPIRY_SECS)
         .unwrap();
     assert_eq!(
-        t.chunk("p-expiry", &q.export_id, 0, T0 + 4 * EXPIRY_SECS),
+        t.chunk("p-expiry", &q.export_id, 0, None, T0 + 4 * EXPIRY_SECS),
         Err(TransferError::NotFound)
     );
+}
+
+#[test]
+fn imports_of_many_people_share_one_host_wide_cap() {
+    let mut t = Transfers::default();
+    let each = MAX_IMPORT_BYTES;
+    let people = (MAX_HOST_IMPORT_BYTES / each) as usize;
+    let ids: Vec<String> = (0..people)
+        .map(|n| {
+            t.begin_import(&format!("cap-{n}"), each, "00", MAX_IMPORT_BYTES, T0)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        t.begin_import("cap-extra", 1, "00", MAX_IMPORT_BYTES, T0),
+        Err(TransferError::Busy),
+        "the host's open imports are at the cap"
+    );
+    assert!(
+        t.begin_import("cap-extra", 1, "00", MAX_IMPORT_BYTES, T0 + 2 * EXPIRY_SECS)
+            .is_ok(),
+        "expired imports free their share"
+    );
+    assert_eq!(ids.len(), people);
 }
 
 #[test]

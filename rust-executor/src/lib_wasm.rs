@@ -6,6 +6,9 @@ extern crate lazy_static;
 
 // ---- ring 2: the executor's own modules, unchanged ----
 pub mod agent;
+// The wasm api tree keeps every item ring 2 names, including the event-stream
+// machinery only the native axum socket drives.
+#[allow(dead_code)]
 #[path = "api/mod_wasm.rs"]
 pub mod api;
 pub mod billing;
@@ -14,6 +17,8 @@ pub mod config;
 pub mod config_file;
 pub mod db;
 pub mod db_backend;
+// Event constructors and the audience routing that only native services use.
+#[allow(dead_code)]
 mod events;
 mod globals;
 pub mod helpers;
@@ -21,6 +26,9 @@ pub mod log_files;
 pub mod log_filter;
 pub mod logging;
 pub mod metrics;
+// The flow engine and the instance machinery it reaches run on native services
+// that are stubbed here, so they compile but nothing calls in.
+#[allow(dead_code)]
 pub mod perspectives;
 pub mod presence;
 // Public on wasm32 so web-executor-link-test can call the stub. Native keeps this private.

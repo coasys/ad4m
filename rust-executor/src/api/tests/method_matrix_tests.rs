@@ -455,7 +455,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "user.requestVerification",
         || json!({ "email": "new@example.org" }),
     ),
-    ("user.wallet", || json!({ "email": "new@example.org" })),
+    ("user.wallet", || json!({ "did": "did:key:new" })),
     ("user.emailTest", || json!({ "action": "clear" })),
     (
         "neighbourhood.join",
@@ -514,18 +514,21 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "filter": "ws_rpc=debug" }),
     ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
+    ("runtime.unytReset", || json!({})),
+    ("runtime.unytJoin", || json!({ "provision": {} })),
     (
         "runtime.unytSendHot",
         || json!({ "recipient": "r", "amount": "1" }),
     ),
+    ("runtime.unytCommit", || json!({ "proposal": "p" })),
     ("user.setMultiUserEnabled", || json!({ "enabled": true })),
     (
         "user.freeAccess",
-        || json!({ "email": "new@example.org", "enabled": true }),
+        || json!({ "did": "did:key:new", "enabled": true }),
     ),
     (
         "user.credits",
-        || json!({ "email": "new@example.org", "amount": 1.0 }),
+        || json!({ "did": "did:key:new", "amount": 1.0 }),
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
@@ -697,8 +700,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "didUrl": "did:scid:coasys:1:Qm" }),
     ),
     ("identity.cosignIncept", || json!({ "event": {} })),
-    ("identity.publish", || json!({ "events": [], "pow": null })),
-    ("identity.attachNote", || json!({ "token": "t" })),
+    ("identity.publish", || json!({ "events": [] })),
     ("identity.unlinkSelf", || json!({})),
     (
         "identity.openOffer",
@@ -900,7 +902,7 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         ),
         Caller::OperatorFromKeyLogin => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login(),
+                .with_key_login(),
         ),
         Caller::AppWithout => RequestContext::app_for_test(vec![]),
         Caller::AppWith => RequestContext::app_for_test(caps()),
@@ -947,8 +949,10 @@ impl World {
         }
         // The two users' accounts: an email names its user's agent only through `users`.
         for (email, did) in [(USER_EMAIL, USER_DID), (OTHER_USER_EMAIL, OTHER_USER_DID)] {
-            crate::db::Ad4mDb::with_global_instance(|db| db.add_user_prehashed(email, did, ""))
-                .expect("a user account");
+            crate::db::Ad4mDb::with_global_instance(|db| {
+                db.add_user_prehashed(did, Some(email), None)
+            })
+            .expect("a user account");
         }
         let main_did = AgentService::with_global_instance(|a| a.did.clone()).expect("main DID");
         let run = uuid::Uuid::new_v4();
@@ -1237,7 +1241,7 @@ async fn no_local_only_method_admits_an_operator_from_a_key_login() {
     let map = build_handler_map();
     let key = RequestContext::for_session(
         crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-            .from_key_login(),
+            .with_key_login(),
     );
     let local_only = map.local_only_methods();
     assert!(!local_only.is_empty());
@@ -1277,6 +1281,13 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "identity.unwrapRecordKey",
             "runtime.quit",
             "runtime.restart",
+            "runtime.setUnytMembraneProof",
+            "runtime.unytCommit",
+            "runtime.unytInitializeNetwork",
+            "runtime.unytJoin",
+            "runtime.unytReinstallDna",
+            "runtime.unytReset",
+            "runtime.unytSendHot",
         ]
     );
 }
@@ -1300,7 +1311,7 @@ async fn an_operator_from_a_key_login_moves_the_data_folder_but_stays_off_this_m
     let key_login = |on_network: bool| {
         let session =
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login();
+                .with_key_login();
         RequestContext::for_session(if on_network {
             session.on_network()
         } else {
@@ -1416,6 +1427,8 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
 /// with an unrelated narrow capability cannot end the user's logins and apps.
 #[tokio::test]
 async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = context(Caller::UserAppWithout, None);
     let refused = map
@@ -1436,6 +1449,8 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 /// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = RequestContext::app_for_test(vec![
         crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
@@ -1573,9 +1588,15 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.setLogFilter",
             "runtime.setUnytMembraneProof",
             "runtime.unytAgentKey",
+            "runtime.unytCommit",
             "runtime.unytHotAgentPubkey",
+            "runtime.unytIncomingProposals",
+            "runtime.unytInitializeNetwork",
+            "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
+            "runtime.unytStatus",
             "runtime.unytWalletBalance",
             "runtime.unytWalletHistory",
             "sfu.ensureMembership",
@@ -1752,6 +1773,98 @@ async fn perspective_get_answers_null_and_query_links_404_for_another_users_pers
         (err.code, err.message),
         (404, format!("Perspective {theirs} not found")),
         "not the caller's answers as a missing one does"
+    );
+    world.remove().await;
+}
+
+/// `perspective.status` answers the perspective's owner and the operator, and another user
+/// as if the perspective were missing.
+#[tokio::test]
+async fn perspective_status_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+
+    let status = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::User),
+        )
+        .await
+        .expect("its owner reads its status");
+    assert_eq!(status["uuid"], json!(mine));
+    assert_eq!(status["state"], json!("PRIVATE"));
+    assert_eq!(status["sharedWith"], json!(1));
+    assert_eq!(status["outbound"]["queuedDiffs"], json!(0));
+    assert_eq!(status["store"]["links"], json!(0));
+    assert!(
+        status.get("language").is_none(),
+        "a private perspective has no link language: {status}"
+    );
+
+    let operator = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::Operator),
+        )
+        .await
+        .expect("the operator reads any perspective's status");
+    assert_eq!(operator["uuid"], json!(mine));
+
+    let err = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::OtherUser),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
+    );
+    world.remove().await;
+}
+
+/// `perspective.languageLog` has the access of `perspective.status`: its owner and the
+/// operator get past the access check (to the answer for a perspective with no link
+/// language), another user gets a 404.
+#[tokio::test]
+async fn perspective_language_log_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+    let params = json!({ "uuid": mine, "after": 0, "minLevel": "warn" });
+
+    for who in [Caller::User, Caller::Operator] {
+        let err = map
+            .dispatch("perspective.languageLog", params.clone(), caller(who))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.message),
+            (
+                400,
+                format!("Perspective {mine} is not a neighbourhood: it has no link language")
+            ),
+        );
+    }
+
+    let err = map
+        .dispatch("perspective.languageLog", params, caller(Caller::OtherUser))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
     );
     world.remove().await;
 }

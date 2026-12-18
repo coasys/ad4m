@@ -6,11 +6,11 @@ use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use std::sync::{Arc, Mutex};
 
-const SCID: &str = "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+pub(crate) const SCID: &str = "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const INDEX_DID: &str = "did:key:z6MkindexindexindexindexindexindexindexindexXX";
 const CHALLENGE: &str = "Zm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9vYmE";
 
-fn signer() -> SigningKey {
+pub(crate) fn signer() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
 }
 
@@ -55,18 +55,22 @@ fn the_statement_encodes_as_the_platforms_signin_does() {
 // ── a local index ──────────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     /// The audience `/challenge` names (`/info` always names `INDEX_DID`).
     challenge_audience: Mutex<Option<String>>,
-    sessions_opened: Mutex<u32>,
-    listing: Mutex<Option<Value>>,
+    pub(crate) sessions_opened: Mutex<u32>,
+    pub(crate) listing: Mutex<Option<Value>>,
     /// Answer 401 `unauthorized` to the next authenticated call.
     expire_next: Mutex<bool>,
     /// Refuse sign-in as `not-allowed`.
     refuse_sign_in: Mutex<bool>,
+    /// Keep the next published listing, then answer 500: the index took it, the answer is lost.
+    pub(crate) lose_publish_answer: Mutex<bool>,
+    /// Answer 500 to `GET /me`.
+    pub(crate) fail_me: Mutex<bool>,
 }
 
-type Shared = Arc<Fake>;
+pub(crate) type Shared = Arc<Fake>;
 
 fn error(status: u16, code: &str) -> (StatusCode, Json<Value>) {
     (
@@ -158,6 +162,9 @@ async fn me(
     h: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorise(&f, &h)?;
+    if *f.fail_me.lock().unwrap() {
+        return Err(error(500, "me-down"));
+    }
     let listing = f.listing.lock().unwrap().clone().unwrap_or(Value::Null);
     Ok(Json(
         json!({ "scid": SCID, "allowed": true, "listing": listing, "proof": null }),
@@ -172,6 +179,9 @@ async fn put_listing(
     authorise(&f, &h)?;
     let view = own(&draft);
     *f.listing.lock().unwrap() = Some(view.clone());
+    if std::mem::take(&mut *f.lose_publish_answer.lock().unwrap()) {
+        return Err(error(500, "answer-lost"));
+    }
     Ok(Json(view))
 }
 
@@ -181,13 +191,18 @@ async fn delete_listing(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorise(&f, &h)?;
     let mut listing = f.listing.lock().unwrap();
-    if let Some(l) = listing.as_mut() {
-        l["state"] = json!("withdrawn");
-    }
+    // As the index does: a withdrawal with no listing is a 404.
+    let Some(l) = listing.as_mut() else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "NOT_FOUND", "message": "Listing not found" } })),
+        ));
+    };
+    l["state"] = json!("withdrawn");
     Ok(Json(json!({ "state": "withdrawn" })))
 }
 
-async fn start() -> (IndexClient, Shared) {
+pub(crate) async fn start() -> (IndexClient, Shared) {
     let fake: Shared = Arc::default();
     let app = Router::new()
         .route("/v1/index/info", get(info))
@@ -255,12 +270,57 @@ async fn signs_in_publishes_reads_and_withdraws() {
         "Home 2"
     );
 
-    client.withdraw(&session).await.unwrap();
+    assert!(client.withdraw(&session).await.unwrap());
     assert_eq!(
         client.me(&session).await.unwrap().listing.unwrap().state,
         "withdrawn"
     );
     assert_eq!(*fake.sessions_opened.lock().unwrap(), 1);
+}
+
+/// The index answers `404` to a withdrawal when it holds no listing: none stands there, which is
+/// what the withdrawal asks for.
+#[tokio::test]
+async fn a_withdrawal_with_no_listing_at_the_index_succeeds() {
+    let (client, _fake) = start().await;
+    let session = client
+        .sign_in(&signer(), SCID, 1_760_500_000)
+        .await
+        .unwrap();
+    assert!(!client.withdraw(&session).await.unwrap());
+    assert!(client.me(&session).await.unwrap().listing.is_none());
+}
+
+/// One index has one URL, whichever way it is spelled; a record stored with another spelling is
+/// still at that index.
+#[test]
+fn an_index_has_one_canonical_url() {
+    let canonical = IndexClient::new("https://Index.Example/v1/index").unwrap();
+    for spelled in [
+        "https://index.example:443/v1/index",
+        " https://index.example/v1/index/ ",
+        "https://INDEX.example/v1/index",
+    ] {
+        assert_eq!(IndexClient::new(spelled).unwrap().url(), canonical.url());
+    }
+    assert_eq!(canonical.url(), "https://index.example/v1/index");
+    assert_ne!(
+        IndexClient::new("https://index.example:8443/v1/index")
+            .unwrap()
+            .url(),
+        canonical.url()
+    );
+    let record = LocalListing {
+        index_url: "https://index.example:443/v1/index/".into(),
+        listing_id: String::new(),
+        draft: draft().text,
+        state: "withdrawn".into(),
+        reason: None,
+        published_at: 1,
+        rates_hash: String::new(),
+    };
+    assert!(record.is_at(canonical.url()));
+    assert!(!record.is_at("https://other.example/v1/index"));
 }
 
 #[tokio::test]
@@ -295,6 +355,15 @@ async fn an_ended_session_is_reported_as_unauthorized() {
 }
 
 #[tokio::test]
+async fn a_session_belongs_to_the_index_that_opened_it() {
+    let (client, _fake) = start().await;
+    let (other, _other_fake) = start().await;
+    let session = client.sign_in(&signer(), SCID, 1).await.unwrap();
+    assert!(session.is_for(&client));
+    assert!(!session.is_for(&other));
+}
+
+#[tokio::test]
 async fn an_unreachable_index_is_a_transport_error() {
     let client = IndexClient::new("http://127.0.0.1:1/v1/index").unwrap();
     let err = client.info().await.unwrap_err();
@@ -313,6 +382,7 @@ fn only_https_or_loopback_http_urls_are_accepted() {
 
 fn local(state: &str, published_at: u64, hash: &str) -> LocalListing {
     LocalListing {
+        index_url: "https://index.example/v1/index".into(),
         listing_id: "l".into(),
         draft: ListingText {
             name: "n".into(),
@@ -415,5 +485,18 @@ fn a_listing_is_published_daily_while_it_is_on_the_index() {
             3 * day
         ));
         assert_eq!(pending, None);
+    }
+}
+
+#[test]
+fn a_url_with_a_query_or_a_fragment_is_refused() {
+    for url in [
+        "https://api.coasys.app/v1/index?x=1",
+        "https://api.coasys.app/v1/index#top",
+        "http://127.0.0.1:9/v1/index?",
+        "http://127.0.0.1:9/v1/index#",
+    ] {
+        let err = IndexClient::new(url).err().unwrap();
+        assert!(matches!(err, IndexError::Malformed(_)), "{url}: {err}");
     }
 }

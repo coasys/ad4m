@@ -18,7 +18,7 @@ import { ChildProcess } from "child_process";
 import { Ad4mClient } from "@coasys/ad4m";
 import { baseUrl, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
-import { buildIdentityTools, Holder, IdentityStore, VouchService } from "../helpers/identity";
+import { buildIdentityTools, Holder, IdentityStore } from "../helpers/identity";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
@@ -55,7 +55,6 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
     this.timeout(600_000);
 
     let store: IdentityStore;
-    let vouch: VouchService;
     let holder: Holder;
     let a: Node;
     let h: Node;
@@ -122,16 +121,12 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         buildIdentityTools();
         const [storePort] = await getFreePorts(1);
         registerPorts([storePort]);
-        vouch = await VouchService.start();
-        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-host"), storePort, { vouch });
+        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-host"), storePort);
         a = await startNode("a");
         holder = new Holder();
         await holder.send({ cmd: "connect", url: baseUrl(a.ports[0]), token: "" });
         did = (await holder.send({ cmd: "create" })).did;
-        // A host asks for a vouching note beside the identity's log (check 8): A's device key
-        // attaches the note an email check gave.
-        await vouch.give("tok-host-tenants", "person-host@example.org");
-        await a.client.identity.attachNote("tok-host-tenants");        h = await startNode("h", ADMIN_CREDENTIAL);
+        h = await startNode("h", ADMIN_CREDENTIAL);
         await h.client.runtime.setMultiUserEnabled(true);
     });
 
@@ -143,7 +138,6 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         }
         await store?.stop();
         if (store) deregisterPorts([store.port]);
-        await vouch?.stop();
     });
 
     it("answers `host.info` to anyone and refuses every join while sign-up is `No one`", async () => {

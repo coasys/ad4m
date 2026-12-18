@@ -29,17 +29,28 @@ pub struct HostInfo {
     pub run_by_coasys: bool,
     /// The tenant cap is reached.
     pub full: bool,
-    /// The operator's full `did:scid:coasys:1:...`; `null` while the executor has no operator.
-    /// The hosting index's health check compares it with the listing.
+    /// The operator's full `did:scid:coasys:1:...`; `null` while the executor has no operator or
+    /// is not listed in the hosting index (the index switch is off, or nothing was published or
+    /// the listing is withdrawn). The index's health check compares it with the listing.
     pub operator_did: Option<String>,
     /// This executor's main device key as `did:key` (AR-05-R54); `null` while the main agent
-    /// has no key to read. The health check compares it with the listing.
+    /// has no key to read, or while it is not listed (as `operator_did`). The health check
+    /// compares it with the listing.
     pub executor_did: Option<String>,
     /// `signup == anyone` (AR-07-R50).
     pub admits_guests: bool,
     /// No charge for tenants (the free-hosting switch).
     pub free_access: bool,
     pub version: String,
+}
+
+/// `host.info`'s params.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct HostInfoParams {
+    /// The person asking: a pending join of theirs does not make the host full for them.
+    pub did_scid: Option<String>,
 }
 
 /// `host.joinStatus`'s params.
@@ -167,30 +178,46 @@ fn session_tenant(ctx: &RequestContext) -> Result<Tenant, HostRefusal> {
     tenants::live_tenant_of_device(did)?.ok_or(HostRefusal::NotATenant)
 }
 
-async fn info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn info(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: HostInfoParams = params(raw)?;
     let env = LiveEnv;
     let policy = policy::current()?;
     let backend = crate::db_backend::db_backend();
+    let listed = super::index_ws::is_listed();
     value(HostInfo {
         multi_user: env.multi_user(),
         admits_guests: policy.signup == SignupPolicy::Anyone,
         signup: policy.signup,
         name: policy.display.name,
         run_by_coasys: policy.display.run_by_coasys,
-        full: tenants::is_full()?,
-        operator_did: backend.operator_record().ok().flatten().map(|r| r.scid),
-        executor_did: crate::agent::did_for_context(&AgentContext::Main).ok(),
+        full: tenants::is_full(p.did_scid.as_deref())?,
+        operator_did: backend
+            .operator_record()
+            .ok()
+            .flatten()
+            .map(|r| r.scid)
+            .filter(|_| listed),
+        executor_did: crate::agent::did_for_context(&AgentContext::Main)
+            .ok()
+            .filter(|_| listed),
         free_access: backend.get_free_hosting_enabled().unwrap_or(true),
         version: crate::globals::AD4M_VERSION.clone(),
     })
 }
 
+/// The address `host.join` budgets by: the client the trusted-proxy rule resolved for the
+/// connection (behind the reverse proxy, the forwarded address, not the proxy's), else the
+/// socket peer.
+fn join_source(ctx: &RequestContext) -> String {
+    ctx.client_ip
+        .clone()
+        .or_else(|| ctx.peer.map(|p| p.to_string()))
+        .unwrap_or_else(|| "local".into())
+}
+
 async fn join(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let request: JoinRequest = params(raw)?;
-    let peer = ctx
-        .peer
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| "local".into());
+    let peer = join_source(&ctx);
     let result: JoinResult =
         tenants::join(&LiveEnv, tenants::join_limiter(), &peer, request).await?;
     value(result)
@@ -278,7 +305,7 @@ async fn remove_tenant(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, W
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    map.method::<NoParams, HostInfo>("host.info", info)
+    map.method::<HostInfoParams, HostInfo>("host.info", info)
         .read()
         .guard(Guard::Open);
     map.method::<JoinRequest, JoinResult>("host.join", join)
@@ -310,4 +337,32 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<RemoveTenantParams, RemoveTenantResult>("host.removeTenant", remove_tenant)
         .long()
         .guard(Guard::Operator);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_budgets_by_the_resolved_client_not_the_proxy() {
+        let mut ctx = RequestContext::operator_for_test();
+        assert_eq!(join_source(&ctx), "local");
+        ctx.peer = Some("10.0.0.2".parse().unwrap());
+        assert_eq!(join_source(&ctx), "10.0.0.2");
+        ctx.client_ip = Some("198.51.100.7".into());
+        assert_eq!(join_source(&ctx), "198.51.100.7");
+    }
+
+    #[test]
+    fn host_info_takes_no_params_or_the_asking_identity() {
+        use serde_json::json;
+        for (raw, expected) in [
+            (json!({}), None),
+            (json!({ "didScid": null }), None),
+            (json!({ "didScid": "did:scid:x" }), Some("did:scid:x")),
+        ] {
+            let p: HostInfoParams = params(raw).unwrap();
+            assert_eq!(p.did_scid.as_deref(), expected);
+        }
+    }
 }

@@ -10,9 +10,22 @@ import type { ListingText } from "./ListingText";
  * Differs from the spec's record in two encodings: `published_at` is unix seconds and
  * `rates_hash` is lower-case hex, so the row is plain JSON that crosses the SDK as it is.
  */
-export type LocalListing = { listingId: string, draft: ListingText, 
+export type LocalListing = { 
 /**
- * `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered.
+ * The index this listing was published to (its normalized base URL). The record is the
+ * intent to keep that index's listing renewed: it is never sent to another index.
+ */
+indexUrl: string, 
+/**
+ * The id the index assigned, taken from its answer; empty until the record's own index has
+ * answered with this listing (a publish moved to a new index stores it empty: that index
+ * may hold a listing whose answer was lost). A `withdrawn` record may move to another
+ * index only once this is set.
+ */
+listingId: string, draft: ListingText, 
+/**
+ * `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
+ * `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
  */
 state: string, reason: string | null, 
 /**

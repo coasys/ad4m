@@ -15,7 +15,6 @@ pub enum HostRefusal {
     NotAHost,
     SignupsClosed,
     InviteInvalid,
-    EmailCheckRequired,
     AlreadyATenant,
     HostFull,
     UnknownIdentity,
@@ -39,7 +38,6 @@ impl HostRefusal {
             HostRefusal::NotAHost => "not-a-host",
             HostRefusal::SignupsClosed => "signups-closed",
             HostRefusal::InviteInvalid => "invite-invalid",
-            HostRefusal::EmailCheckRequired => "email-check-required",
             HostRefusal::AlreadyATenant => "already-a-tenant",
             HostRefusal::HostFull => "host-full",
             HostRefusal::UnknownIdentity => "unknown-identity",
@@ -59,7 +57,6 @@ impl HostRefusal {
             HostRefusal::NotAHost | HostRefusal::UnknownIdentity => 404,
             HostRefusal::SignupsClosed
             | HostRefusal::InviteInvalid
-            | HostRefusal::EmailCheckRequired
             | HostRefusal::NotAdmitted
             | HostRefusal::NotATenant => 403,
             HostRefusal::AlreadyATenant | HostRefusal::PinnedByConfig => 409,
@@ -77,7 +74,6 @@ impl std::fmt::Display for HostRefusal {
             HostRefusal::NotAHost => "multi-user mode is off",
             HostRefusal::SignupsClosed => "the host's sign-up setting is No one",
             HostRefusal::InviteInvalid => "no invite, or it is used, revoked, expired or unknown",
-            HostRefusal::EmailCheckRequired => "no vouching note sits beside the identity's log",
             HostRefusal::AlreadyATenant => "a live record exists for this identity",
             HostRefusal::HostFull => "the host has reached its tenant cap",
             HostRefusal::UnknownIdentity => "the store has no key log for this identity",

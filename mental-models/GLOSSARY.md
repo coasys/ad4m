@@ -50,8 +50,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap seed** (`BootstrapSeed`, `mainnet_seed.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
-**Brake** (`identity-store/src/brake.rs`): The identity store's limit on new key logs that carry no vouching note: a proof of work, a token bucket per sender address and one for the whole store. Example: "The brake refuses a fourth new log from one address in a day." [Log admission](agents/identity/person-identity/log-admission.md)
-
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Call** (SDK `Session` in `core/src/neighbourhood/Session.ts`, `createSession`, `SessionTopology`): An audio and video connection among members of a neighbourhood. Media goes directly between the participants (mesh) or through the executor's SFU. In RPC pages, "method call" names a request to an RPC method. Example: "Three members join the call through the SFU." [Neighbourhood calls](perspectives/neighbourhoods/calls.md)
@@ -67,6 +65,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Connect** (`@coasys/connect`, `connect-lib/`): The app's side of Coasys Connect on the web. It opens the Connect frame, redeems a one-time code with a PKCE verifier, and keeps the token in memory. Example: "The app gets its `Ad4mClient` from Connect." [Connect](agents/interfaces/typescript-sdk/connect.md)
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
+
+**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`, `ad4m://derived/current-shared`): The one value of a single-valued property that the executor selects from the links: the latest timestamp (compared as instants), then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
 
 **Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
@@ -148,7 +148,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Language language** (`bootstrap-languages/language-language/`, alias `lang`, `LanguageMeta`): The system language that stores language bundles and their signed language meta: name, address, author and template fields. Example: "Publishing a language stores its bundle in the language language." [Language language](languages/runtime/installing/language-language.md)
 
-**Launcher** (`ui/src-tauri`): The desktop application that embeds the executor, holds the admin credential and shows the operator's UI. Example: "The launcher starts the executor with its admin credential." [Executor](agents/executor/README.md)
+**Launcher** (`ui/src-tauri`): The desktop application that embeds the executor, holds the admin credential and shows the operator's UI. No release ships it. Example: "The launcher starts the executor with its admin credential." [Executor](agents/executor/README.md)
 
 **Link** (`Link` in `types/core.rs`): A triple of source, optional predicate and target. Example: "The link `alice://self ad4m://has_post post://1` has a source, a predicate and a target." [Links](perspectives/links/link-expressions.md)
 
@@ -216,7 +216,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
-**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
+**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop's agent and the phone speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity/README.md)
 
@@ -227,6 +227,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Perspective diff sync** (`bootstrap-languages/p-diff-sync/`): The Holochain link language that syncs perspective diffs as a revision graph. Only its scribe makes merge commits. Short form: p-diff-sync. Example: "p-diff-sync syncs the neighbourhood over Holochain." [Perspective diff sync](languages/link-languages/perspective-diff-sync.md)
 
 **Perspective state** (`PerspectiveState`): The stage that a perspective has reached with its neighbourhood: `Private`, `NeighbourhoodCreationInitiated`, `NeighbourhoodJoinInitiated`, `LinkLanguageFailedToInstall`, `LinkLanguageInstalledButNotSynced` or `Synced`. It is not the link language sync status, which is one input to it. Example: "The perspective state is `Synced` after each good `sync()`." [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
+
+**Prefix table** (`types/prefixes.rs`, `PREFIXES`): The fixed short forms (`rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:`, `ldp:`, `ad4m:`) that the executor expands to full IRIs. Example: "The prefix table expands `rdf:type` before the link is signed." [Links](perspectives/links/link-expressions.md)
 
 **Principal** (`Principal` in `agent/session.rs`, `anonymous_capabilities`): The kind of caller behind a session: operator, agent, custody service or anonymous. An anonymous caller can only request a capability and, in multi-user mode, sign up or log in. Example: "The principal of this session is an agent." [Sessions](agents/access/sessions.md)
 
@@ -276,6 +278,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Templated language** (`language_apply_template_on_source`, `//!@ad4m-template-variable`, `apply_template_data`): A language that the executor makes from a source language by replacing the constants that a template comment marks. Its language meta records `templateAppliedParams` and `templateSourceLanguageAddress`. Example: "The templated language has the `UID` of its neighbourhood." [Language trust and templates](languages/runtime/installing/trust-and-templates.md)
 
+**Tenant** (`TenantState`, `host.join`): A person whose identity a multi-user executor serves as one of its devices, through a managed agent. The host's sign-up policy alone decides who may join. Example: "A tenant leaves with `keepData` and joins again onto the same data." [Tenants](agents/executor/tenants.md)
+
 **Tombstone** (`ad4m://retracted`, `retraction_for`, `retraction_effects`): A signed link `<source> ad4m://retracted literal:string:<signature>` with which the author of a `Shared` link under a monotonic predicate ends that link. Each executor removes the named link from its store and stores no later copy of it. "Removal" is the local act of deleting a link; a tombstone is the signed link that other executors apply. Example: "The author's tombstone ends the accepted link on every executor." [Flows](perspectives/social-dna/flows/README.md)
 
 **Tool bundle** (`tool_bundles/`, `BundleSandbox`, `tool_bundles::builtin`): The JavaScript of an app's agent tools, which the executor runs in a sandbox isolate with no access to the executor. The executor compiles in one tool bundle, WE's, behind `template_read` and `template_update`. Example: "The tool bundle runs `template_read` in a sandbox isolate." [MCP server](agents/interfaces/mcp-server.md)
@@ -287,6 +291,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Trusted agent** (`RuntimeService::get_trusted_agents`): A DID whose languages this executor installs with no template check. The list holds the seed's agents, the main agent and the agents in the database. Example: "The executor installs the language with no template check because its author is a trusted agent." [Language trust and templates](languages/runtime/installing/trust-and-templates.md)
 
 **Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys against the log up to this seq, not against a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity/README.md)
+
+**Type index** (`type_index.rs`, `ad4m://derived/shared`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 
@@ -301,8 +307,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Vault id** (`VaultId`, `Vault::vault_id`): The random value that names one physical vault for one person identity. A private record entry that holds the master key names it, so copies are counted by vault. Example: "Two apps on one vault have the same vault id." [Copies](agents/identity/person-identity/master-key/copies.md)
 
 **ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
-
-**Vouching note** (`VouchNote`, `identity.attachNote`): The note that the platform's vouching service redeemed for a key log, kept beside the log in the identity store. A log with one skips the brake. Example: "The store serves the vouching note with the log's last page." [Log admission](agents/identity/person-identity/log-admission.md)
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
 

@@ -39,7 +39,6 @@ import type { AiUpdateTaskParams } from "./AiUpdateTaskParams";
 import type { AiUpstreamModelParams } from "./AiUpstreamModelParams";
 import type { ApplyTemplateRequest } from "./ApplyTemplateRequest";
 import type { Apps } from "./Apps";
-import type { AttachNoteParams } from "./AttachNoteParams";
 import type { CallSessionInfo } from "./CallSessionInfo";
 import type { CancelJoinParams } from "./CancelJoinParams";
 import type { ClaimOfferParams } from "./ClaimOfferParams";
@@ -92,6 +91,7 @@ import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
 import type { HolderFact } from "./HolderFact";
 import type { HostInfo } from "./HostInfo";
+import type { HostInfoParams } from "./HostInfoParams";
 import type { HostJoinStatus } from "./HostJoinStatus";
 import type { HostJoinStatusParams } from "./HostJoinStatusParams";
 import type { HostLeaveParams } from "./HostLeaveParams";
@@ -128,6 +128,7 @@ import type { KeySessionResult } from "./KeySessionResult";
 import type { LanguageAddressParams } from "./LanguageAddressParams";
 import type { LanguageHandle } from "./LanguageHandle";
 import type { LanguageListParams } from "./LanguageListParams";
+import type { LanguageLog } from "./LanguageLog";
 import type { LanguageMeta } from "./LanguageMeta";
 import type { LanguageRef } from "./LanguageRef";
 import type { LanguageWriteSettingsParams } from "./LanguageWriteSettingsParams";
@@ -178,6 +179,7 @@ import type { PerspectiveFlowStatesParams } from "./PerspectiveFlowStatesParams"
 import type { PerspectiveFlowValidOutputsParams } from "./PerspectiveFlowValidOutputsParams";
 import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDataParams";
 import type { PerspectiveHandle } from "./PerspectiveHandle";
+import type { PerspectiveLanguageLogParams } from "./PerspectiveLanguageLogParams";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
 import type { PerspectiveMintFlowReceiptParams } from "./PerspectiveMintFlowReceiptParams";
@@ -197,6 +199,7 @@ import type { PerspectiveResolveInterpretationParams } from "./PerspectiveResolv
 import type { PerspectiveResynced } from "./PerspectiveResynced";
 import type { PerspectiveShapesParams } from "./PerspectiveShapesParams";
 import type { PerspectiveSparqlParams } from "./PerspectiveSparqlParams";
+import type { PerspectiveStatus } from "./PerspectiveStatus";
 import type { PerspectiveSubjectClassesOfParams } from "./PerspectiveSubjectClassesOfParams";
 import type { PerspectiveSubscribeParams } from "./PerspectiveSubscribeParams";
 import type { PerspectiveSubscribed } from "./PerspectiveSubscribed";
@@ -206,7 +209,6 @@ import type { PerspectiveUpdateParams } from "./PerspectiveUpdateParams";
 import type { PerspectiveUuidParams } from "./PerspectiveUuidParams";
 import type { PerspectiveVerifyFlowReceiptParams } from "./PerspectiveVerifyFlowReceiptParams";
 import type { PostRequestParams } from "./PostRequestParams";
-import type { PowParams } from "./PowParams";
 import type { PrepareDeviceParams } from "./PrepareDeviceParams";
 import type { PreparedDevice } from "./PreparedDevice";
 import type { PreparedEnded } from "./PreparedEnded";
@@ -244,6 +246,7 @@ import type { RuntimeInfo } from "./RuntimeInfo";
 import type { RuntimeNotificationIdParams } from "./RuntimeNotificationIdParams";
 import type { RuntimeSendFriendMessageParams } from "./RuntimeSendFriendMessageParams";
 import type { RuntimeSetFreeHostingEnabledParams } from "./RuntimeSetFreeHostingEnabledParams";
+import type { RuntimeUnytCommitParams } from "./RuntimeUnytCommitParams";
 import type { RuntimeUnytSendHotParams } from "./RuntimeUnytSendHotParams";
 import type { RuntimeUnytWalletHistoryParams } from "./RuntimeUnytWalletHistoryParams";
 import type { RuntimeUpdateNotificationParams } from "./RuntimeUpdateNotificationParams";
@@ -292,11 +295,14 @@ import type { TenantView } from "./TenantView";
 import type { TrustedAgentsWrapper } from "./TrustedAgentsWrapper";
 import type { UnlockAgentRequest } from "./UnlockAgentRequest";
 import type { UnwrapRecordKeyParams } from "./UnwrapRecordKeyParams";
+import type { UnytJoinParams } from "./UnytJoinParams";
+import type { UnytJoinResult } from "./UnytJoinResult";
+import type { UnytStatus } from "./UnytStatus";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
 import type { UserCreationResult } from "./UserCreationResult";
 import type { UserStatistics } from "./UserStatistics";
-import type { UsersEmailParams } from "./UsersEmailParams";
+import type { UsersDidParams } from "./UsersDidParams";
 import type { UsersEmailTestParams } from "./UsersEmailTestParams";
 import type { UsersEmailTestResult } from "./UsersEmailTestResult";
 import type { UsersLoginParams } from "./UsersLoginParams";
@@ -307,7 +313,6 @@ import type { UsersVerifyEmailParams } from "./UsersVerifyEmailParams";
 import type { ValidOutput } from "./ValidOutput";
 import type { VerificationRequestResult } from "./VerificationRequestResult";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
-import type { VouchNote } from "./VouchNote";
 
 /** Every executor RPC method: its params and result. */
 export interface RpcMethods {
@@ -387,7 +392,7 @@ export interface RpcMethods {
   "expression.interact": { params: ExpressionInteractRequest; result: string };
   "expression.interactions": { params: ExpressionUrlRequest; result: Array<InteractionMeta> };
   "host.createInvite": { params: CreateInviteParams; result: CreateInviteResult };
-  "host.info": { params: Record<string, never>; result: HostInfo };
+  "host.info": { params: HostInfoParams; result: HostInfo };
   "host.join": { params: JoinRequest; result: JoinResult };
   "host.joinStatus": { params: HostJoinStatusParams; result: HostJoinStatus };
   "host.leave": { params: HostLeaveParams; result: LeaveResult };
@@ -404,7 +409,6 @@ export interface RpcMethods {
   "hosting.wallet": { params: Record<string, never>; result: HostingWalletResult };
   "hosting.walletHistory": { params: Record<string, never>; result: JsonValue };
   "identity.acceptJoin": { params: AcceptJoinParams; result: JoinAccepted };
-  "identity.attachNote": { params: AttachNoteParams; result: VouchNote };
   "identity.cancelJoin": { params: CancelJoinParams; result: JoinCancelled };
   "identity.claimOffer": { params: ClaimOfferParams; result: ClaimOfferResult };
   "identity.cosignIncept": { params: CosignInceptParams; result: JsonValue };
@@ -422,7 +426,6 @@ export interface RpcMethods {
   "identity.offers": { params: OffersParams; result: Array<OfferListing> };
   "identity.openOffer": { params: OpenOfferParams; result: OfferOpened };
   "identity.postRequest": { params: PostRequestParams; result: RequestPosted };
-  "identity.powParams": { params: Record<string, never>; result: PowParams };
   "identity.prepareDevice": { params: PrepareDeviceParams; result: PreparedDevice };
   "identity.publish": { params: PublishParams; result: SignedHead };
   "identity.record": { params: RecordParams; result: StoredRecord | null };
@@ -476,6 +479,7 @@ export interface RpcMethods {
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
+  "perspective.languageLog": { params: PerspectiveLanguageLogParams; result: LanguageLog };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
@@ -498,6 +502,7 @@ export interface RpcMethods {
   "perspective.runInterpretationWithHarness": { params: RunInterpretationWithHarnessRequest; result: Array<string> };
   "perspective.shapes": { params: PerspectiveShapesParams; result: Array<ShapeSummary> };
   "perspective.snapshot": { params: PerspectiveUuidParams; result: DecoratedPerspective | null };
+  "perspective.status": { params: PerspectiveUuidParams; result: PerspectiveStatus };
   "perspective.subjectClassesOf": { params: PerspectiveSubjectClassesOfParams; result: { [key in string]: Array<string> } };
   "perspective.subscribe": { params: PerspectiveSubscribeParams; result: PerspectiveSubscribed };
   "perspective.update": { params: PerspectiveUpdateParams; result: PerspectiveHandle };
@@ -540,13 +545,19 @@ export interface RpcMethods {
   "runtime.setStatus": { params: SetStatusRequest; result: boolean };
   "runtime.setUnytMembraneProof": { params: SetUnytMembraneProofRequest; result: boolean };
   "runtime.tlsDomain": { params: Record<string, never>; result: string | null };
-  "runtime.unytAgentKey": { params: Record<string, never>; result: null };
-  "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: null };
-  "runtime.unytReinstallDna": { params: Record<string, never>; result: null };
-  "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: null };
+  "runtime.unytAgentKey": { params: Record<string, never>; result: string };
+  "runtime.unytCommit": { params: RuntimeUnytCommitParams; result: string };
+  "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: string };
+  "runtime.unytIncomingProposals": { params: Record<string, never>; result: Array<JsonValue> };
+  "runtime.unytInitializeNetwork": { params: Record<string, never>; result: JsonValue };
+  "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
+  "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
+  "runtime.unytReset": { params: Record<string, never>; result: string };
+  "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
+  "runtime.unytStatus": { params: Record<string, never>; result: UnytStatus };
   "runtime.unytVersionInfo": { params: Record<string, never>; result: UnytVersionInfo };
-  "runtime.unytWalletBalance": { params: Record<string, never>; result: null };
-  "runtime.unytWalletHistory": { params: RuntimeUnytWalletHistoryParams; result: null };
+  "runtime.unytWalletBalance": { params: Record<string, never>; result: JsonValue };
+  "runtime.unytWalletHistory": { params: RuntimeUnytWalletHistoryParams; result: JsonValue };
   "runtime.updateNotification": { params: RuntimeUpdateNotificationParams; result: boolean };
   "runtime.verifySignature": { params: VerifySignatureRequest; result: boolean };
   "sfu.addIceCandidate": { params: SfuAddIceCandidateParams; result: boolean };
@@ -587,7 +598,7 @@ export interface RpcMethods {
   "user.sessionChallenge": { params: Record<string, never>; result: SessionChallenge };
   "user.setMultiUserEnabled": { params: SetMultiUserRequest; result: boolean };
   "user.verifyEmail": { params: UsersVerifyEmailParams; result: string };
-  "user.wallet": { params: UsersEmailParams; result: string };
+  "user.wallet": { params: UsersDidParams; result: string };
 }
 
 export type RpcMethod = keyof RpcMethods;
@@ -635,7 +646,6 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "identity.keyOwner",
   "identity.log",
   "identity.offers",
-  "identity.powParams",
   "identity.record",
   "identity.requests",
   "identity.resolve",
@@ -657,12 +667,14 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.get",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
+  "perspective.languageLog",
   "perspective.modelQuery",
   "perspective.queryLinks",
   "perspective.queryProlog",
   "perspective.querySparql",
   "perspective.shapes",
   "perspective.snapshot",
+  "perspective.status",
   "perspective.subjectClassesOf",
   "perspective.verifyFlowReceipt",
   "runtime.computeLog",
@@ -681,8 +693,9 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.notifications",
   "runtime.outbox",
   "runtime.tlsDomain",
-  "runtime.unytAgentKey",
   "runtime.unytHotAgentPubkey",
+  "runtime.unytIncomingProposals",
+  "runtime.unytStatus",
   "runtime.unytVersionInfo",
   "runtime.unytWalletBalance",
   "runtime.unytWalletHistory",
@@ -717,6 +730,10 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "data.importCommit",
   "host.leave",
   "host.removeTenant",
+  "index.configure",
+  "index.publish",
+  "index.status",
+  "index.withdraw",
   "language.applyTemplate",
   "language.applyTemplateLocal",
   "language.publish",
@@ -727,6 +744,17 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.runInterpretationWithHarness",
   "runtime.importData",
   "runtime.restartHolochain",
+  "runtime.unytCommit",
+  "runtime.unytHotAgentPubkey",
+  "runtime.unytIncomingProposals",
+  "runtime.unytInitializeNetwork",
+  "runtime.unytJoin",
+  "runtime.unytReinstallDna",
+  "runtime.unytReset",
+  "runtime.unytSendHot",
+  "runtime.unytStatus",
+  "runtime.unytWalletBalance",
+  "runtime.unytWalletHistory",
 ]);
 
 /** Calls that open something on the executor that outlives them (a live query): the client cancels one that timed out, as one it aborted. */

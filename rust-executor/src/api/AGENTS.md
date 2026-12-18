@@ -8,7 +8,6 @@ REST/WS shim. Split plan: spec item 6.
 | Route | Handler | Notes |
 |---|---|---|
 | `GET /api/v1/ws` | `ws_rpc.rs` | JSON-RPC-ish: `{type, id, ...params}` → `HandlerMap::dispatch`. Auth once at upgrade (`auth.rs`). Per-request cancel token (`request.cancel`). An `identity.publish` or `identity.cosignIncept` frame whose event names a member twice, or that repeats `params`, `events` or `event`, is refused from the frame's text (`identity_ws::duplicate_member_refusal`, 400 `invalid: DuplicateMember`): the params `Value` keeps only the last. The refusal comes after `HandlerMap::admit`, so a caller the guard refuses gets the access answer. **Also carries events** (`events_ws::build_event_stream`, filtered by `events.watch`) and the connection's live query updates; the only event socket |
-| `POST /api/v1/rpc` | `http_rpc.rs` | `{method, params}` → `{result}` or `{error: {code, message}}`. Runs only methods whose guard is `Open` through the same handler map, as an anonymous caller (never the loopback operator): any other method is 403 `forbidden`, an unknown one 404 `not-found`, a body that is not JSON 400, a body over 64 KiB 413. `code` is the method's own (`error.data.code`, e.g. `not-a-host` from `host.join`), else its status's name. No token or session is read; the global CORS layer (any origin) covers it, which is harmless since it reads no credentials and runs only what any anonymous socket may. Exists for server-side callers (the hosting index's health check) that cannot open a WebSocket |
 | `GET /health`, `POST /internal/shutdown` | `internal.rs` | `INTERNAL_API_TOKEN` |
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
@@ -56,10 +55,10 @@ re-derive it from the token: a token that stops decoding must not turn into the 
 
 **An agent is its DID.** A user session is known by its managed agent's DID
 (`ctx.user_did()`); there is no `ctx.user_email()`. Bill, own, filter and log by that DID. A
-parameter that names a user by email (`runtime.computeLog { userEmail }`, the operator's
-`user.*` calls) resolves to the DID at the handler with `AgentService::did_for_email`; a reply
-field that shows an address (`hosting.info`'s `email`, the compute log's `userEmail`) reads it
-back with `AgentService::email_for_did` or a join on `users.did`.
+parameter that names a user (`runtime.computeLog { userDid }`, the operator's `user.wallet`,
+`user.credits` and `user.freeAccess`) carries the DID, so an account with no email is
+reachable; a reply field that shows an address (`hosting.info`'s `email`, the compute log's
+`email`) is optional and reads from the `users` row.
 
 `RequestContext` (`types/domain.rs`) is the caller for one request: `session: Arc<Session>`
 and the per-request `cancel_token`. It carries no token: a handler acts as the session. The RPC socket opens one per connection (`RequestContext::open`); REST and the
@@ -213,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-275 methods: Cap 93, CapAnyPointer 3, Executor 43, Open 12, Operator 50, Owns 64, UserLoginOrOperator 1, UserOrOperator 9. Local only (the operator on this machine): 15.
+281 methods: Cap 92, CapAnyPointer 3, Executor 43, Open 12, Operator 56, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -303,12 +302,11 @@ the guard checked:
 | `host.tenants` | `Operator` |
 | `host.usage` | `Cap(runtime.hosting:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
-| `hosting.requestPayment` | `Cap(agent:UPDATE)` |
+| `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
-| `identity.attachNote` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cancelJoin` | `Operator`, local only |
 | `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
@@ -326,7 +324,6 @@ the guard checked:
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
 | `identity.postRequest` | `UserOrOperator(agent:UPDATE)` |
-| `identity.powParams` | `Cap(agent:READ)` |
 | `identity.prepareDevice` | `Operator`, local only |
 | `identity.publish` | `UserOrOperator(agent:UPDATE)` |
 | `identity.record` | `UserOrOperator(agent:READ)` |
@@ -380,6 +377,7 @@ the guard checked:
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
@@ -402,6 +400,7 @@ the guard checked:
 | `perspective.runInterpretationWithHarness` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -442,12 +441,18 @@ the guard checked:
 | `runtime.setHostRates` | `Operator` |
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
-| `runtime.setUnytMembraneProof` | `Operator` |
+| `runtime.setUnytMembraneProof` | `Operator`, local only |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
+| `runtime.unytCommit` | `Operator`, local only |
 | `runtime.unytHotAgentPubkey` | `Operator` |
-| `runtime.unytReinstallDna` | `Operator` |
-| `runtime.unytSendHot` | `Operator` |
+| `runtime.unytIncomingProposals` | `Operator` |
+| `runtime.unytInitializeNetwork` | `Operator`, local only |
+| `runtime.unytJoin` | `Operator`, local only |
+| `runtime.unytReinstallDna` | `Operator`, local only |
+| `runtime.unytReset` | `Operator`, local only |
+| `runtime.unytSendHot` | `Operator`, local only |
+| `runtime.unytStatus` | `Operator` |
 | `runtime.unytVersionInfo` | `Cap(runtime.hosting:READ)` |
 | `runtime.unytWalletBalance` | `Operator` |
 | `runtime.unytWalletHistory` | `Operator` |
@@ -584,8 +589,7 @@ them against those two guards.
   voted there) to `Operator` only, as `perspective.flowStates` lets only the operator read it;
   any other agent's to nobody (`replica_state::state_changed_audience`). `auto_processor::events::emit` reads the handle when it publishes, so no emitter
   may hold the perspective's handle lock while it emits. `hosting-user-info-changed` goes out twice
-  (`Event::hosting_user_info`): to the user's DID (looked up by email in the local users table
-  at publish, never imported) with RUNTIME_HOSTING_READ, and to the main agent's with
+  (`Event::hosting_user_info`): to the user's DID (`HostingUserInfo.did`; its `email` is optional) with RUNTIME_HOSTING_READ, and to the main agent's with
   RUNTIME_USER_MANAGEMENT_READ (the operator and apps that may list users see every user's). `model-status` goes to everyone; `ai-endpoint-status` to the main agent's DID; `transcription-text` to the stream
   owner's DID. `agent-status-changed` and `agent-updated` go to the DID the payload names
   (`Audience::agent`; a status without a DID, before `agent.generate()`, to everyone).
@@ -608,7 +612,8 @@ them against those two guards.
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
   `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
-  the calls still running are cancelled (401). A socket whose token opens no session is closed
+  calls still running are cancelled (401), except mutations that already attempted a language
+  interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client
   sends until the client's close, for up to `REPLY_GRACE`: a client writes as soon as the socket
   opens, and a connection dropped under those writes makes the client abort (1006) without
@@ -703,13 +708,7 @@ them against those two guards.
   `core/src/generated/api/`, but not its `index.ts`: add the export line there by hand.
 - `crate::types::core` (domain) vs `crate::types::domain` (wire/input). Some duplicates,
   see spec item 5. Prefer `crate::types::X` re-exports.
-- `WsRpcError { code, message, data }` (`ws_handler.rs`): `data` is `error.data` on the wire; a
-  refusal a client acts on carries its kind there, never only in `message`. The identity
-  refusals: 429 `{"error":"rate-limited","scope","retryAfter"}`, 403 `{"error":"forbidden","reason"}`
-  (`reason` `pow`, `vouch`, ...), 409 `{"error":"already-vouched"}` / `{"error":"no-identity"}`
-  (`identity::service::error_with`). The Rust clients read it as `RpcCallError.data`
-  (`rust-client`) and `RpcError.data` (`ad4m-identity-client`), the SDK as `RpcError.data`.
-  Constructors `bad_request`,
+- `WsRpcError { code, message, data }` (`ws_handler.rs`): constructors `bad_request`,
   `unauthorized`, `forbidden`, `not_found`, `conflict`, `too_many_requests`,
   `internal`, `not_implemented`; `.with_data(value)` adds structured detail, sent as
   `error.data` (`to_wire`) and read by the SDK as `RpcError.data`. No `From` impls for domain

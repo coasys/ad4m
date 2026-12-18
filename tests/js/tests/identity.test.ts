@@ -29,7 +29,7 @@ import {
     baseUrl, executorBinary, executorDataPath, pollUntil, quitExecutor, spawnExecutor, startExecutor,
 } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
-import { buildIdentityTools, ClaimCommand, Holder, IdentityStore, VouchService } from "../helpers/identity";
+import { buildIdentityTools, ClaimCommand, Holder, IdentityStore } from "../helpers/identity";
 import { LinkServerHandle, startLinkServer } from "../utils/linkServer";
 import { publishLinkLanguage, serverLinkLang } from "../utils/linkLangConfig";
 
@@ -127,7 +127,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     this.timeout(600_000);
 
     let store: IdentityStore;
-    let vouch: VouchService;
     let holder: Holder;
     const nodes: Node[] = [];
     let a: Node, b: Node, c: Node;
@@ -219,8 +218,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         buildIdentityTools();
         const [storePort] = await getFreePorts(1);
         registerPorts([storePort]);
-        vouch = await VouchService.start();
-        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store"), storePort, { vouch });
+        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store"), storePort);
         a = await startNode("a");
         holder = new Holder();
         await holder.send({ cmd: "connect", url: baseUrl(a.ports[0]), token: "" });
@@ -234,7 +232,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         }
         await store?.stop();
         if (store) deregisterPorts([store.port]);
-        await vouch?.stop();
         await linkServer?.kill();
     });
 
@@ -244,7 +241,8 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(before.deviceKey).to.match(/^z6Mk/);
         expect(before.deviceEnc).to.match(/^z6LS/);
         // The configured store (AD4M_IDENTITY_STORE_URL/KEYS) wins over the seed's, trusted.
-        expect(before.store).to.deep.equal({ url: store.url, trusted: true });
+        // The store's /v1/health names its interface number (ad4m_ldk STORE_PROTOCOL), which status reports.
+        expect(before.store).to.deep.equal({ url: store.url, trusted: true, protocol: 1, outdated: false });
 
         const created = await holder.send({ cmd: "create" });
         did = created.did;
@@ -271,54 +269,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(page.events).to.have.length(1);
         const log = await a.client.identity.log(did);
         expect(log.events).to.deep.equal(page.events);
-    });
-
-    it("passes the brake headless: the holder solves the proof of work the store asks for", async () => {
-        // The cost through the executor is the store's own `GET /v1/pow`. Its `challenge`
-        // is minted one-use per call, so two answers differ in it — the cost is what compares.
-        const params = await a.client.identity.powParams();
-        const published = await (await fetch(`${store.url}/v1/pow`)).json();
-        expect(params.bits).to.equal(published.bits);
-        expect(params.previousBits).to.equal(published.previousBits);
-        expect(params.changedAt).to.equal(published.changedAt);
-        expect(params.challenge.nonce).to.be.a("string").that.is.not.empty;
-        expect(params.challenge.expires).to.be.a("number");
-        expect(params.bits).to.equal(8);
-        // The holder created the identity above with no vouching token and no window: the
-        // store took its #0 because the holder solved the proof, so the log has no note.
-        const status = await a.client.identity.status();
-        expect(status.did).to.equal(did);
-        expect(status.vouched).to.equal(false);
-        const page = await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json();
-        expect(page.vouched).to.equal(false);
-    });
-
-    it("attaches a vouching note with A's device key: vouched turns true, a second note is refused", async () => {
-        const refused = await a.client.identity.attachNote("never-given").then(
-            () => null,
-            (e: Error) => e.message,
-        );
-        expect(refused).to.match(/vouch/);
-        expect((await a.client.identity.status()).vouched).to.equal(false);
-
-        await vouch.give("tok-a", "person-a@example.org");
-        const note = await a.client.identity.attachNote("tok-a");
-        expect(note.did).to.equal(did);
-        expect(note.method).to.equal("email");
-        expect(note.voucher).to.equal(`did:key:${vouch.key}`);
-        expect(await vouch.redeems()).to.equal(2);
-
-        expect((await a.client.identity.status()).vouched).to.equal(true);
-        const page = await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json();
-        expect(page.vouched).to.equal(true);
-        expect(page.note.did).to.equal(did);
-
-        await vouch.give("tok-b", "person-b@example.org");
-        const again = await a.client.identity.attachNote("tok-b").then(
-            () => null,
-            (e: Error) => e.message,
-        );
-        expect(again).to.match(/already-vouched/);
     });
 
     it("agent.lock and agent.unlock answer, and announce, the identity A speaks for", async () => {
@@ -592,7 +542,9 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         };
         /** The notes that a logic read on the reader counts. */
         const counted = async () => (await RevocationNote.findAll(readerProxy)).map((n) => n.id).sort();
-        const shown = async () =>
+        /** The notes that a model read with the opt-in returns. Class membership reads
+         *  verified links only, so the opt-in does not add a note. */
+        const optedIn = async () =>
             (await RevocationNote.findAll(readerProxy, { includeUnverified: true })).map((n) => n.id).sort();
 
         // 1. d2 signs L1 before the revocation. The reader counts it, for the person.
@@ -692,10 +644,11 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(l3.person).to.equal(did);
 
         // 7. At the end, the logic read counts L1 and L3, not the late link. L1 is still
-        // valid. With includeUnverified, the late link is there too.
+        // valid. The late link is not evidence of class membership, also with includeUnverified.
         expect((await onReaderLink("l1"))!.verdict).to.deep.equal({ kind: "valid" });
         expect(await counted()).to.deep.equal(["rev://l1", "rev://l3"]);
-        expect(await shown()).to.deep.equal(["rev://l1", "rev://l3", "rev://late"]);
+        expect(await optedIn()).to.deep.equal(["rev://l1", "rev://l3"]);
+        expect((await onReaderLink("late"))!.verdict).to.deep.equal({ kind: "flagged" });
     });
 
     it("flags a pre-revocation link for a reader that syncs after the revocation", async () => {
@@ -858,7 +811,12 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         fs.writeFileSync(seedPath, JSON.stringify(seed));
         const e = await startNode("e", [], { seedPath, env: {} });
 
-        expect((await e.client.identity.status()).store).to.deep.equal({ url: store.url, trusted: true });
+        expect((await e.client.identity.status()).store).to.deep.equal({
+            url: store.url,
+            trusted: true,
+            protocol: 1,
+            outdated: false,
+        });
         // The seed's store serves the log under the seed's key: e resolves the DID at its head.
         const resolved = await e.client.identity.resolve(did, { fresh: true });
         const meta = resolved.didResolutionMetadata;

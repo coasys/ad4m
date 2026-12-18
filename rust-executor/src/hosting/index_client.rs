@@ -69,9 +69,17 @@ pub struct ListingDraft {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LocalListing {
+    /// The index this listing was published to (its normalized base URL). The record is the
+    /// intent to keep that index's listing renewed: it is never sent to another index.
+    pub index_url: String,
+    /// The id the index assigned, taken from its answer; empty until the record's own index has
+    /// answered with this listing (a publish moved to a new index stores it empty: that index
+    /// may hold a listing whose answer was lost). A `withdrawn` record may move to another
+    /// index only once this is set.
     pub listing_id: String,
     pub draft: ListingText,
-    /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered.
+    /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
+    /// `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
     pub state: String,
     pub reason: Option<String>,
     /// Unix seconds of the last publish.
@@ -79,6 +87,21 @@ pub struct LocalListing {
     pub published_at: u64,
     /// SHA-256 (hex) of the models and rates last sent (`rates_hash`).
     pub rates_hash: String,
+}
+
+impl LocalListing {
+    /// Whether the record belongs to the index at `url`, however either URL is spelled.
+    pub fn is_at(&self, url: &str) -> bool {
+        canonical_url(&self.index_url)
+            .is_ok_and(|mine| mine == canonical_url(url).unwrap_or_default())
+    }
+
+    /// Whether the index may hold a listing this record is the only way to withdraw: the record
+    /// is not `withdrawn`, or it is but its index never answered for it (no listing id: a publish
+    /// it took whose answer was lost may stand there).
+    pub fn may_be_listed(&self) -> bool {
+        self.state != "withdrawn" || self.listing_id.is_empty()
+    }
 }
 
 /// The SHA-256 of the models and rates a listing carries, in an order that does not depend on
@@ -172,9 +195,16 @@ pub struct IndexSession {
     /// The operator identity the index signed in.
     pub scid: String,
     pub run_by_coasys: bool,
+    /// The index that opened it: its token is sent to that index only.
+    index_url: String,
 }
 
 impl IndexSession {
+    /// Whether `client` talks to the index that opened this session.
+    pub fn is_for(&self, client: &IndexClient) -> bool {
+        self.index_url == client.base
+    }
+
     /// Whether the session still has [`SESSION_MARGIN_S`] left at `now`.
     pub fn is_live(&self, now: u64) -> bool {
         self.expires_at > now + SESSION_MARGIN_S
@@ -272,7 +302,7 @@ impl IndexClient {
     /// A client for the index at `url`. Only `https` is accepted, and `http` for a loopback
     /// host (a local index for development and tests).
     pub fn new(url: &str) -> Result<Self, IndexError> {
-        let base = url.trim().trim_end_matches('/').to_string();
+        let base = canonical_url(url)?;
         let parsed = reqwest::Url::parse(&base)
             .map_err(|e| IndexError::Malformed(format!("the index URL {base:?}: {e}")))?;
         let loopback = parsed.host_str().is_some_and(is_loopback_host);
@@ -281,12 +311,23 @@ impl IndexClient {
                 "the index URL {base} must be https (http only on loopback)"
             )));
         }
+        // The endpoint paths are appended to the base: a query or fragment would swallow them.
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(IndexError::Malformed(format!(
+                "the index URL {base} must have no query or fragment"
+            )));
+        }
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| IndexError::Transport(e.to_string()))?;
         Ok(IndexClient { http, base })
+    }
+
+    /// The normalized base URL of the index this client talks to.
+    pub fn url(&self) -> &str {
+        &self.base
     }
 
     async fn send<T: serde::de::DeserializeOwned>(
@@ -373,6 +414,7 @@ impl IndexClient {
             expires_at: opened.expires_at,
             scid: opened.scid,
             run_by_coasys: opened.run_by_coasys,
+            index_url: self.base.clone(),
         })
     }
 
@@ -421,17 +463,33 @@ impl IndexClient {
         .await
     }
 
-    /// `DELETE /listing`: withdraws the listing; it is hidden at once.
-    pub async fn withdraw(&self, session: &IndexSession) -> Result<(), IndexError> {
-        let _: Value = self
+    /// `DELETE /listing`: withdraws the listing; it is hidden at once. Returns whether the index
+    /// held one: `false` is its word that none stands there.
+    pub async fn withdraw(&self, session: &IndexSession) -> Result<bool, IndexError> {
+        let sent: Result<Value, _> = self
             .send(
                 self.http
                     .delete(format!("{}/listing", self.base))
                     .bearer_auth(&session.token),
             )
-            .await?;
-        Ok(())
+            .await;
+        match sent {
+            // The index holds no listing for this executor (`404`): none stands there, which is
+            // what a withdrawal asks for.
+            Err(IndexError::Refused { status: 404, .. }) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(e) => Err(e),
+        }
     }
+}
+
+/// The URL as the parser serializes it (lower-case host, default port dropped), without the
+/// trailing slash the endpoint paths are appended after: one spelling per index.
+fn canonical_url(url: &str) -> Result<String, IndexError> {
+    let url = url.trim();
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| IndexError::Malformed(format!("the index URL {url:?}: {e}")))?;
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -443,4 +501,4 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

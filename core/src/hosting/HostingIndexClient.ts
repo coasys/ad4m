@@ -49,9 +49,11 @@ export class HostingIndexClient {
     }
 
     /**
-     * `handler` gets the listing each time its state changes: after a publish or a withdraw, and
-     * when the index answers another state (`unreachable`, `delisted`). Returns the unsubscribe
-     * function. Needs `events.watch` on the socket, which `ApiClient.on` sends.
+     * `handler` gets the listing each time its state changes: after a publish, after a withdraw
+     * whose read-back of the listing succeeds (`withdraw` resolves `true` either way; `status()`
+     * shows the listing), and when the index answers another state (`unreachable`,
+     * `delisted`). Returns the unsubscribe function. Needs `events.watch` on the socket, which
+     * `ApiClient.on` sends.
      */
     onListingChanged(handler: (listing: OwnListing) => void): () => void {
         return this.#apiClient.on("index-listing-changed", handler);

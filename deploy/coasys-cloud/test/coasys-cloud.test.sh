@@ -194,6 +194,18 @@ check "  rollback by hand returns to v2 with the data before v3" bash -c "
   [[ \$(basename \$(readlink $T/opt/current)) == v2 && \$(basename \$(readlink $T/opt/previous)) == v3 ]] &&
   ! grep -q v3 $T/home/data/written-by"
 check "  and v2 runs" bash -c "[[ \$(cat $T/state/running) == v2 ]]"
+
+# --- A rollback whose release does not come back keeps the copy, so it can be tried again.
+check "a deploy of v3 gives a new rollback copy" run deploy v3
+touch "$T/state/bad-v2"
+check "a rollback to a release that fails its gate fails" fails rollback
+check "  the rollback copy is still there" bash -c "
+  grep -q v2 $T/home/rollback/written-by && ! grep -q v3 $T/home/rollback/written-by"
+rm "$T/state/bad-v2"
+check "  and the same command succeeds once the release starts" run rollback
+check "  with the data before v3, and the copy spent" bash -c "
+  [[ \$(cat $T/state/running) == v2 ]] && ! grep -q v3 $T/home/data/written-by && [[ ! -e $T/home/rollback ]]"
+
 check "there is no unlock command" fails unlock
 
 # --- The unit.

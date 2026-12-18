@@ -211,11 +211,14 @@ impl LinkSink for LivePerspectives {
 }
 
 /// The export of every perspective `owner` owns (`None`: the main agent's, which have no
-/// owner), as the file holds it. `only` narrows it to those uuids; naming one `owner` does not
-/// own is `Err(uuid)`, so a person's export never holds another's perspective.
+/// owner), as the file holds it. `readable` is the caller's READ scope on perspectives
+/// (`None`: all); a perspective outside it is as good as not owned. `only` narrows the export
+/// to those uuids; naming one that `owner` does not own, or the caller may not read, is
+/// `Err(uuid)`, so an export never holds another's perspective or one the token cannot read.
 pub async fn export_owned(
     owner: Option<&str>,
     only: Option<&[String]>,
+    readable: Option<&std::collections::BTreeSet<String>>,
     executor_did: &str,
     person_did_scid: Option<String>,
     device_did: &str,
@@ -228,7 +231,7 @@ pub async fn export_owned(
             Some(owner) => handle.is_owned_by(owner),
             None => handle.is_unowned(),
         };
-        if owned {
+        if owned && readable.is_none_or(|scope| scope.contains(&handle.uuid)) {
             mine.push((instance, handle));
         }
     }

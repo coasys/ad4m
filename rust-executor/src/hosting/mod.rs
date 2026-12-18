@@ -30,13 +30,6 @@ use ts_rs::TS;
 
 pub use types::{HostRefusal, TenantJoinedEvent, TenantLeftEvent, TenantUsageChangedEvent};
 
-/// What the store says of an identity's log, as the gate needs it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LogFacts {
-    /// A valid vouching note sits beside the log (`LogPage.vouched`).
-    pub vouched: bool,
-}
-
 /// What the store's claim answer says of the offer (C8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaimFacts {
@@ -122,13 +115,15 @@ pub trait HostEnv: Send + Sync {
     fn multi_user(&self) -> bool;
     /// The store's log of `did_scid`: `unknown-identity` for none, `store-unreachable` when
     /// it does not answer.
-    async fn log_facts(&self, did_scid: &str) -> Result<LogFacts, HostRefusal>;
-    /// Makes the tenant's device key (wallet key, saved) and, for a first join, its legacy
-    /// `users` row. Answers `(key name, did:key)`.
+    async fn log_known(&self, did_scid: &str) -> Result<(), HostRefusal>;
+    /// Makes the tenant's device key (wallet key, saved) and its `users` account, keyed by
+    /// the key's DID. A rejoin passes the DID of the key the tenant had (`previous_did`, empty
+    /// when unknown): the kept account and its data move to the new key. Answers
+    /// `(key name, did:key)`.
     async fn make_device(
         &self,
         tenant_id: &str,
-        first_join: bool,
+        previous_did: Option<&str>,
     ) -> Result<(String, String), String>;
     /// Claims `offer` for the tenant's device key (`ClaimService::claim_for_tenant`).
     async fn claim(&self, device_did: &str, offer: &str) -> Result<ClaimFacts, HostRefusal>;
@@ -139,15 +134,16 @@ pub trait HostEnv: Send + Sync {
     /// Ends the tenant's sessions and its binding, then destroys its wallet key (saved).
     fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String>;
     /// Removes the key (`(did, key name)`, when it was made) of a first join that did not
-    /// complete, its data, and the `users` row, with nothing else of the tenant's.
+    /// complete, its data, and its `users` account, with nothing else of the tenant's. With no
+    /// recorded device there is no account to find: nothing is removed.
     async fn undo_first_join(
         &self,
         tenant_id: &str,
         device: Option<(&str, &str)>,
     ) -> Result<(), String>;
-    /// The wallet key (`(key name, did:key)`) of the guest's managed user `username`, which a
-    /// claimed guest keeps as its device key.
-    fn guest_device(&self, username: &str) -> Result<(String, String), String>;
+    /// The wallet key (`(key name, did:key)`) of the guest's managed agent `guest_did`, which
+    /// a claimed guest keeps as its device key.
+    fn guest_device(&self, guest_did: &str) -> Result<(String, String), String>;
     /// The tenant's data, kept or deleted: a deleted tenant loses the perspectives it solely
     /// owns and its name on the ones it shares.
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String>;

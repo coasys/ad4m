@@ -105,10 +105,6 @@ impl TestStore {
                 // within a second (one test runs 200 removals); the store's bucket is not under
                 // test here.
                 identity_burst: 1000,
-                // Every test's identities come from one address; the brake is not under test
-                // here, its proof of work is (`identity.powParams`, the create flow's solve).
-                brake_addr_burst: 100_000,
-                brake_global_per_hour: 100_000,
                 ..Settings::default()
             },
         );
@@ -206,7 +202,6 @@ fn record_scid(request: &SignedRequest, method: &str) -> Result<String, RpcError
         .strip_prefix("/v1/private/")
         .filter(|_| request.req.method == method)
         .ok_or(RpcError {
-            data: None,
             code: 400,
             message: "invalid: the request is not for this identity's record".into(),
         })?;
@@ -340,7 +335,6 @@ impl TestExecutor {
 
     fn refused(code: u16, body: &Value) -> RpcError {
         RpcError {
-            data: None,
             code,
             message: body.to_string(),
         }
@@ -424,7 +418,6 @@ impl TestExecutor {
     /// store signed.
     async fn position(&self) -> Result<(String, String, KelChain, Value), RpcError> {
         let no_identity = || RpcError {
-            data: None,
             code: 409,
             message: "no-identity".into(),
         };
@@ -578,11 +571,8 @@ impl TestExecutor {
                 let scid = self.identity.borrow().clone();
                 let mut key_id = None;
                 let mut revoked = None;
-                let mut vouched = false;
                 if let Some(scid) = &scid {
-                    let page = self.log(scid).await?;
-                    vouched = page["vouched"].as_bool().unwrap_or(false);
-                    let chain = fold_page(&page);
+                    let chain = fold_page(&self.log(scid).await?);
                     key_id = chain.state().key_id_of(&self.device_key()).cloned();
                     revoked = key_id
                         .as_ref()
@@ -599,20 +589,11 @@ impl TestExecutor {
                     "fork": null,
                     "storeBehind": null,
                     "store": { "url": STORE_URL, "trusted": true },
-                    "vouched": vouched,
                 }))
-            }
-            "identity.powParams" => {
-                let (code, body) = self.store.send("GET", "/v1/pow", None, None).await;
-                match code {
-                    200 => Ok(body),
-                    _ => Err(Self::refused(code, &body)),
-                }
             }
             "identity.cosignIncept" => {
                 if self.identity.borrow().is_some() {
                     return Err(RpcError {
-                        data: None,
                         code: 409,
                         message: "identity-exists".into(),
                     });
@@ -620,7 +601,6 @@ impl TestExecutor {
                 let mut event = Event::from_json(&p["event"]).unwrap();
                 let Op::Incept { add, .. } = &event.op else {
                     return Err(RpcError {
-                        data: None,
                         code: 400,
                         message: "not an incept".into(),
                     });
@@ -631,7 +611,6 @@ impl TestExecutor {
                     .iter()
                     .find(|d| d.sign == self.device_key())
                     .ok_or(RpcError {
-                        data: None,
                         code: 400,
                         message: "not-listed".into(),
                     })?;
@@ -663,7 +642,6 @@ impl TestExecutor {
                 let scid = events[0].scid.clone();
                 if self.refuse_publish.replace(false) {
                     return Err(RpcError {
-                        data: None,
                         code: 503,
                         message: "unavailable: the store did not answer".into(),
                     });
@@ -674,8 +652,7 @@ impl TestExecutor {
                     .send(
                         "POST",
                         &format!("/v1/logs/{scid}/events"),
-                        // As the executor does: the proof of work goes to the store unchanged.
-                        Some(&json!({ "events": p["events"], "pow": p["pow"] })),
+                        Some(&json!({ "events": p["events"] })),
                         None,
                     )
                     .await;
@@ -709,13 +686,11 @@ impl TestExecutor {
                     return Err(RpcError {
                         code: 500,
                         message: "the identity was not recorded".into(),
-                        data: None,
                     });
                 }
                 self.record_if_listed(&scid).await?;
                 if self.lose_publish_answer.replace(false) {
                     return Err(RpcError {
-                        data: None,
                         code: 503,
                         message: "the connection closed".into(),
                     });
@@ -793,14 +768,12 @@ impl TestExecutor {
                     (true, Some(enc)) => Some(enc),
                     (true, None) => {
                         return Err(RpcError {
-                            data: None,
                             code: 400,
                             message: "no-custody-enc".into(),
                         })
                     }
                     (false, Some(_)) => {
                         return Err(RpcError {
-                            data: None,
                             code: 400,
                             message: "enc: only with canKeepMaster".into(),
                         })
@@ -819,7 +792,6 @@ impl TestExecutor {
                     .find(|(o, _)| o == offer_id)
                     .map(|(_, s)| s.clone())
                     .ok_or(RpcError {
-                        data: None,
                         code: 404,
                         message: "not-found".into(),
                     })?;
@@ -859,7 +831,6 @@ impl TestExecutor {
                     return Err(RpcError {
                         code: 404,
                         message: "not-found: no claim of this offer awaits accept".into(),
-                        data: None,
                     });
                 }
                 *self.held.borrow_mut() = None;
@@ -872,7 +843,6 @@ impl TestExecutor {
                         message: format!(
                             "another-accepted: the claim of offer {other} is accepted"
                         ),
-                        data: None,
                     });
                 }
                 *self.accepted.borrow_mut() = Some(accepted);
@@ -881,7 +851,6 @@ impl TestExecutor {
             "identity.inboxPut" => {
                 if self.refuse_inbox_put.replace(false) {
                     return Err(RpcError {
-                        data: None,
                         code: 503,
                         message: "unavailable: the store is down".into(),
                     });
@@ -940,7 +909,6 @@ impl TestExecutor {
                 let down = || RpcError {
                     code: 503,
                     message: "unavailable: the store is down".into(),
-                    data: None,
                 };
                 if self.refuse_inbox_ack.replace(false) {
                     return Err(down());
@@ -986,7 +954,6 @@ impl TestExecutor {
                     self.refuse_record_puts
                         .set(self.refuse_record_puts.get().saturating_sub(1));
                     return Err(RpcError {
-                        data: None,
                         code: 503,
                         message: "unavailable: the store is down".into(),
                     });
@@ -999,7 +966,6 @@ impl TestExecutor {
                 // key is signed by it.
                 let mut sealed: record_core::SealedRecord =
                     serde_json::from_value(p["record"].clone()).map_err(|e| RpcError {
-                        data: None,
                         code: 400,
                         message: e.to_string(),
                     })?;
@@ -1007,7 +973,6 @@ impl TestExecutor {
                     let (_, key_id, chain, _) = self.position().await?;
                     if sealed.signer != key_id {
                         return Err(RpcError {
-                            data: None,
                             code: 400,
                             message: format!("signer: not this device's key {key_id}"),
                         });
@@ -1040,7 +1005,6 @@ impl TestExecutor {
                     return Err(RpcError {
                         code: 503,
                         message: "unavailable: the answer was lost".into(),
-                        data: None,
                     });
                 }
                 // As the executor: the store's answer with the envelope's signature.
@@ -1053,7 +1017,6 @@ impl TestExecutor {
                     return Err(RpcError {
                         code: 403,
                         message: "no-custody-channel: only the custody credential".into(),
-                        data: None,
                     });
                 }
                 let (scid, key_id, ..) = self.position().await?;
@@ -1075,7 +1038,6 @@ impl TestExecutor {
                     &self.enc_secret(),
                 )
                 .map_err(|e| RpcError {
-                    data: None,
                     code: 400,
                     message: format!("open: {e}"),
                 })?;
@@ -1105,7 +1067,6 @@ impl TestExecutor {
                     return Err(RpcError {
                         code: 503,
                         message: "unavailable: the store is down".into(),
-                        data: None,
                     });
                 }
                 let (scid, ..) = self.position().await?;
@@ -1140,7 +1101,6 @@ impl TestExecutor {
                 }
             }
             other => Err(RpcError {
-                data: None,
                 code: 404,
                 message: format!("the test executor has no {other}"),
             }),
@@ -1582,48 +1542,6 @@ async fn a_release_written_before_a_retried_creates_receipt_does_not_drop_it() {
     assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::Yes);
     assert_eq!(opened.recovery.unwrap().key, recovery_key_of_words(225));
     assert_eq!(proven_index(&a, &*inner, &did, "d1").await, Some(0));
-}
-
-/// The brake: the store refuses a new log without a proof of work (`403 pow`), and a headless
-/// `create` solves one at the cost the store asks for (`identity.powParams`), so it passes.
-#[tokio::test]
-async fn create_solves_the_proof_of_work_the_store_asks_for() {
-    use ad4m_identity_core::{DeviceKey, KeyLife};
-    let store = TestStore::new();
-    let a = custody(&store, 1);
-    let params = a.pow_params().await.unwrap();
-    assert_eq!(params.bits, 8);
-
-    // An incept published with no proof is refused, and nothing is stored.
-    let status = a.status().await.unwrap();
-    let master = SigningKey::from_bytes(&[91; 32]);
-    let next =
-        ad4m_identity_core::commitment(&Signer::key(&SigningKey::from_bytes(&[92; 32])), "salt");
-    let incept = ad4m_identity_core::build::incept_human(
-        &master,
-        next,
-        vec![DeviceKey {
-            id: "d1".into(),
-            sign: status.device_key.clone(),
-            enc: status.device_enc.clone(),
-            life: KeyLife::Standing,
-        }],
-    )
-    .unwrap();
-    let cosigned = a.cosign_incept(&incept).await.unwrap();
-    let bare = a.publish(std::slice::from_ref(&cosigned), None).await;
-    assert!(
-        matches!(&bare, Err(e) if e.code == 403 && e.message.contains("pow")),
-        "{bare:?}"
-    );
-    assert!(a.status().await.unwrap().did.is_none());
-
-    // A create solves the proof and passes the brake; no note, so not vouched.
-    let vault = MemoryVault::new();
-    let did = create(&a, &vault, 13).await;
-    let status = a.status().await.unwrap();
-    assert_eq!(status.did.as_deref(), Some(did.as_str()));
-    assert!(!status.vouched);
 }
 
 /// A removal that succeeds between the create's store and its receipt wins: the record says this
@@ -2125,6 +2043,8 @@ async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
         Some(ad4m_identity_client::executor::StoreInfo {
             url: STORE_URL.into(),
             trusted: true,
+            protocol: None,
+            outdated: false,
         })
     );
     let events = a.events(&created.did).await.unwrap();
@@ -3515,7 +3435,7 @@ async fn a_done_event_the_vault_cannot_forget_does_not_block_a_revoke() {
     let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
     let event =
         ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), &ends, None).unwrap();
-    a.publish(std::slice::from_ref(&event), None).await.unwrap();
+    a.publish(std::slice::from_ref(&event)).await.unwrap();
 
     let vault = RefusingVault(vault, &["publish_done"]);
     revoke(
@@ -4163,7 +4083,6 @@ impl ExecutorRpc for AlwaysStale<'_> {
             return Err(RpcError {
                 code: 400,
                 message: "invalid: version".into(),
-                data: None,
             });
         }
         self.0.call(method, params).await
@@ -5186,7 +5105,7 @@ async fn a_create_whose_holder_fact_the_vault_refuses_claims_no_master() {
     assert!(opened.recovery.is_some());
 }
 
-/// An app whose push of the new master failed holds a replaced key: it forgets it and asks
+/// An app whose push of the new master failed holds a rotated-out key: it forgets it and asks
 /// for the current one with `send-master`, and the holder's answer gives it master #1.
 #[tokio::test]
 async fn a_stale_holder_gets_the_new_master_through_send_master() {
@@ -5745,9 +5664,9 @@ async fn two_holders_removing_at_once_leave_at_least_one_copy() {
 }
 
 /// `holdsMaster: true` counts as another copy only for the current master: a device whose
-/// entry names an older master index (its vault kept the key a rotation replaced) is not one.
+/// entry names an older master index (its vault kept the key a rotation rotated out) is not one.
 #[tokio::test]
-async fn a_holder_of_a_replaced_master_is_not_another_copy() {
+async fn a_holder_of_a_rotated_out_master_is_not_another_copy() {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let desk = custody(&store, 2);
@@ -6113,7 +6032,7 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     );
 }
 
-/// "Also replace my master key": a device asks for a revocation with a rotation, which the
+/// "Also rotate my master key": a device asks for a revocation with a rotation, which the
 /// holder answers with the words; the holder revokes with a rotation by itself too. Wrong
 /// words, an empty list or an unknown key are refused before anything is published.
 #[tokio::test]
@@ -6660,7 +6579,6 @@ impl ExecutorRpc for RefusingRevoke<'_> {
                 return Err(RpcError {
                     code: 503,
                     message: "the store did not answer".into(),
-                    data: None,
                 });
             }
         }
@@ -6806,7 +6724,7 @@ async fn revoke_and_rotate_sends_the_new_master_to_no_revoked_device() {
     assert_eq!(key_end(&a, &did, &d2).await.1, Some(rotated.head.seq));
 }
 
-/// A rotation whose revoke fails stands: the error says the master key is replaced and the
+/// A rotation whose revoke fails stands: the error says the master key is rotated and the
 /// devices are not yet revoked, and `finish_revoke` with the error's `pending` publishes only
 /// the revoke (no second rotation), with the person's `since`. A `since` later than now is
 /// refused before the rotation, so no rotation is left without its revoke.
@@ -7685,7 +7603,6 @@ impl ExecutorRpc for RefusingPublish<'_> {
             return Err(RpcError {
                 code: 400,
                 message: "invalid: refused".into(),
-                data: None,
             });
         }
         self.0.call(method, params).await
@@ -9237,7 +9154,7 @@ async fn unlist_lost_master_writes_nothing_unless_a_current_key_is_lost() {
     let (_, salt) = words::next_commitment(&seed, 1).unwrap();
     let master = words::master_key(&seed, 1).unwrap();
     let ending = build::rotate(&chain, &master, &salt, None, &[]).unwrap();
-    a.publish(&[ending], None).await.unwrap();
+    a.publish(&[ending]).await.unwrap();
     assert!(!unlist_lost_master(&desk, &desk_vault, &did, &OsRandom)
         .await
         .unwrap());
@@ -10136,7 +10053,6 @@ impl ExecutorRpc for RefusingClaim<'_> {
             return Err(RpcError {
                 code: 503,
                 message: "the store did not answer".into(),
-                data: None,
             });
         }
         self.inner.call(method, params).await
@@ -10663,7 +10579,6 @@ impl ExecutorRpc for RefusingDelete<'_> {
             return Err(RpcError {
                 code: 503,
                 message: "the store did not answer".into(),
-                data: None,
             });
         }
         self.0.call(method, params).await
@@ -11610,7 +11525,7 @@ impl ExecutorRpc for InstallDuringTake<'_> {
 }
 
 /// Lal's P2-3 at 7117f0b10: `refresh_master` reads the kept index (#0, behind the log at #1),
-/// awaits `take_master`, and then forgets the replaced key. Another app sharing the vault installs
+/// awaits `take_master`, and then forgets the rotated-out key. Another app sharing the vault installs
 /// #1 while the call is in flight: the forget is for the custody read before, so it leaves #1.
 #[tokio::test]
 async fn a_refresh_forgets_only_the_key_it_decided_on() {
@@ -12067,7 +11982,6 @@ impl ExecutorRpc for FailsOnceAfterForget<'_> {
             return Err(RpcError {
                 code: 503,
                 message: "the executor is away".into(),
-                data: None,
             });
         }
         self.inner.call(method, params).await
@@ -12164,7 +12078,7 @@ async fn a_refresh_forgets_the_kept_key_of_an_ended_identity() {
     let (_, salt) = words::next_commitment(&seed, 1).unwrap();
     let master = words::master_key(&seed, 1).unwrap();
     let ending = build::rotate(&chain, &master, &salt, None, &[]).unwrap();
-    a.publish(&[ending], None).await.unwrap();
+    a.publish(&[ending]).await.unwrap();
 
     let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
         .await
@@ -15917,7 +15831,6 @@ impl ExecutorRpc for Phased<'_> {
                 Err(RpcError {
                     code: 503,
                     message: "the store went away".into(),
-                    data: None,
                 })
             }
             Removal::Second if method == "identity.status" && !self.fired.get() => {
@@ -16688,7 +16601,6 @@ impl Nested<'_> {
         RpcError {
             code: 503,
             message: "the store went away".into(),
-            data: None,
         }
     }
 }
@@ -18702,7 +18614,6 @@ impl ExecutorRpc for DownAfterClearing<'_> {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let down = || RpcError {
-            data: None,
             code: 503,
             message: "unavailable: the store is down".into(),
         };
@@ -21410,7 +21321,7 @@ async fn a_revoke_another_holder_made_first_does_not_hold_the_master_key_back() 
     let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
     let event =
         ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), ends, None).unwrap();
-    let other = a.publish(std::slice::from_ref(&event), None).await.unwrap();
+    let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
     assert_eq!(other.seq, kept.seq);
     assert_ne!(event, kept);
 
@@ -21457,7 +21368,7 @@ async fn an_unlink_of_a_key_another_holder_revoked_does_not_hold_the_master_key_
         None,
     )
     .unwrap();
-    let other = a.publish(std::slice::from_ref(&event), None).await.unwrap();
+    let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
     assert_eq!(other.seq, kept.seq);
 
     send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
@@ -21492,7 +21403,7 @@ async fn a_done_revoke_is_kept_until_the_mark_holds_its_log() {
         let event =
             ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), ends, None)
                 .unwrap();
-        let other = a.publish(std::slice::from_ref(&event), None).await.unwrap();
+        let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
         assert_eq!(other.seq, kept.seq);
 
         if failure == "check" {
@@ -21641,7 +21552,7 @@ async fn a_multi_key_revoke_partly_made_by_another_holder_is_finished_by_revokin
     let event =
         ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), &both[1..], None)
             .unwrap();
-    let other = a.publish(std::slice::from_ref(&event), None).await.unwrap();
+    let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
     assert_eq!(other.seq, kept.seq);
 
     // d2 is still valid, so the kept revoke holds the master key back.
@@ -21675,9 +21586,7 @@ impl ExecutorRpc for PublishAfterOpen<'_> {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.a.rpc().call(method, params).await?;
         if method == "identity.openOffer" {
-            self.a
-                .publish(std::slice::from_ref(&self.event), None)
-                .await?;
+            self.a.publish(std::slice::from_ref(&self.event)).await?;
         }
         Ok(answer)
     }
@@ -22271,7 +22180,6 @@ impl<R: ExecutorRpc> ExecutorRpc for FailingPublish<'_, R> {
             return Err(RpcError {
                 code: self.code,
                 message: "the publish did not go through".into(),
-                data: None,
             });
         }
         self.inner.call(method, params).await
@@ -23967,7 +23875,7 @@ impl ExecutorRpc for PublishBeforePut<'_> {
         if method == "identity.recordPut" {
             let event = self.event.borrow_mut().take();
             if let Some(event) = event {
-                self.a.publish(std::slice::from_ref(&event), None).await?;
+                self.a.publish(std::slice::from_ref(&event)).await?;
             }
         }
         self.a.rpc().call(method, params).await
@@ -26327,7 +26235,6 @@ impl ExecutorRpc for RotatedOverLostPublish<'_> {
         Err(RpcError {
             code: 503,
             message: "the answer was lost".into(),
-            data: None,
         })
     }
 }
@@ -26472,7 +26379,6 @@ impl ExecutorRpc for RotatedDuringRevokePublish<'_> {
             return Err(RpcError {
                 code: 503,
                 message: "the store did not answer".into(),
-                data: None,
             });
         }
         self.inner.call(method, params).await
@@ -26717,7 +26623,6 @@ impl ExecutorRpc for RequestPostFails<'_> {
             return Err(RpcError {
                 code: 503,
                 message: "store unavailable".into(),
-                data: None,
             });
         }
         self.inner.call(method, params).await
@@ -27486,7 +27391,6 @@ impl<R: ExecutorRpc> ExecutorRpc for LogOutage<'_, R> {
             return Err(RpcError {
                 code: 503,
                 message: "the store did not answer".into(),
-                data: None,
             });
         }
         let answer = self.inner.call(method, params).await?;

@@ -519,7 +519,7 @@ async fn a_revoke_deletes_the_revoked_keys_inbox_in_its_transaction() {
 }
 
 #[tokio::test]
-async fn a_rotate_drops_the_messages_the_replaced_master_wrote() {
+async fn a_rotate_drops_the_messages_the_rotated_out_master_wrote() {
     let t = TestStore::with_identity_burst(100);
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
@@ -1880,7 +1880,7 @@ async fn the_bucket_size_and_refill_come_from_the_settings() {
     let t = TestStore::with_settings(identity_store::Settings {
         identity_burst: 5,
         identity_refill_s: 10,
-        ..TestStore::settings()
+        ..identity_store::Settings::default()
     });
     let alice = Person::new("alice");
     t.publish(&alice).await;

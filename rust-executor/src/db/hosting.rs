@@ -51,7 +51,7 @@ pub(crate) fn create_hosting_tables(conn: &Connection) -> rusqlite::Result<()> {
             did_scid TEXT NOT NULL,
             device_key_name TEXT,
             device_did TEXT,
-            state TEXT NOT NULL CHECK (state IN ('pending','active','held','detached','deleted')),
+            state TEXT NOT NULL CHECK (state IN ('pending','active','held','leaving_keep','leaving_delete','detached','deleted')),
             joined_via TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             activated_at INTEGER,
@@ -373,12 +373,14 @@ impl Ad4mDb {
             .unwrap_or(0))
     }
 
-    /// The bytes of perspective `uuid`'s link rows: the lengths of source, predicate, target,
+    /// The bytes of perspective `uuid`'s link rows: the byte lengths of source, predicate, target,
     /// author and proof (signature and key) (AR-05 4.6, `storage.usedBytes`).
     pub fn link_bytes(&self, uuid: &str) -> Ad4mDbResult<u64> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(source) + LENGTH(predicate) + LENGTH(target)
-                 + LENGTH(author) + LENGTH(signature) + LENGTH(key)), 0) FROM link WHERE perspective = ?1",
+            "SELECT COALESCE(SUM(LENGTH(CAST(source AS BLOB)) + LENGTH(CAST(predicate AS BLOB))
+                 + LENGTH(CAST(target AS BLOB)) + LENGTH(CAST(author AS BLOB))
+                 + LENGTH(CAST(signature AS BLOB)) + LENGTH(CAST(key AS BLOB))), 0)
+                 FROM link WHERE perspective = ?1",
             [uuid],
             |row| row.get::<_, i64>(0),
         )? as u64)
@@ -401,12 +403,33 @@ impl Ad4mDb {
         Ok(())
     }
 
-    /// Deletes the `users` row `username` (a tenant's legacy row, at its delete).
-    pub fn delete_user(&self, username: &str) -> Ad4mDbResult<bool> {
+    /// Deletes the `users` row of the agent `did` (a tenant's account, at its delete).
+    pub fn delete_user(&self, did: &str) -> Ad4mDbResult<bool> {
         Ok(self
             .conn
-            .execute("DELETE FROM users WHERE username = ?1", [username])?
+            .execute("DELETE FROM users WHERE did = ?1", [did])?
             == 1)
+    }
+
+    /// Deletes what the agent `did` owns outside perspectives: its tasks, its notifications and
+    /// its AI sessions with their transcripts. A leaving tenant's data goes with it. Billing rows
+    /// (`compute_log`, `payment_requests`) stay. Answers how many rows went.
+    pub fn delete_agent_rows(&self, did: &str) -> Ad4mDbResult<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut gone = tx.execute(
+            "DELETE FROM ai_messages WHERE session_id IN
+                 (SELECT id FROM ai_sessions WHERE owner_did = ?1)",
+            [did],
+        )?;
+        for (table, column) in [
+            ("ai_sessions", "owner_did"),
+            ("tasks", "agent_did"),
+            ("notifications", "owner_did"),
+        ] {
+            gone += tx.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [did])?;
+        }
+        tx.commit()?;
+        Ok(gone)
     }
 
     /// Drops the identity the local agent `agent_did` speaks for: its device key is gone.
@@ -460,6 +483,50 @@ mod tests {
             detached_at: None,
             pending_expires_at: Some(610),
         }
+    }
+
+    #[test]
+    fn delete_agent_rows_removes_only_that_agents_tasks_sessions_and_notifications() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        for (owner, tag) in [("did:key:gone", "a"), ("did:key:stays", "b")] {
+            db.conn
+                .execute_batch(&format!(
+                    "INSERT INTO ai_sessions (id, owner_did, created_at, updated_at)
+                         VALUES ('s-{tag}', '{owner}', 't', 't');
+                     INSERT INTO ai_messages (id, session_id, seq, role, content, created_at)
+                         VALUES ('m-{tag}', 's-{tag}', 1, 'user', '{{}}', 't');
+                     INSERT INTO tasks (id, name, model_id, system_prompt, prompt_examples,
+                                        created_at, updated_at, agent_did)
+                         VALUES ('k-{tag}', 'n', 'm', 'p', '[]', 't', 't', '{owner}');
+                     INSERT INTO notifications (id, granted, description, appName, appUrl,
+                                        trigger, perspective_ids, webhookUrl, webhookAuth, owner_did)
+                         VALUES ('n-{tag}', 1, 'd', 'a', 'u', 't', '[]', 'w', 'x', '{owner}');"
+                ))
+                .unwrap();
+        }
+        assert_eq!(db.delete_agent_rows("did:key:gone").unwrap(), 4);
+        let count = |table: &str| -> i64 {
+            db.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        for table in ["ai_sessions", "ai_messages", "tasks", "notifications"] {
+            assert_eq!(count(table), 1, "{table}: only the other agent's row stays");
+        }
+    }
+
+    #[test]
+    fn link_bytes_counts_bytes_not_characters() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        // "é" is one character and two bytes; six columns of it are 12 bytes.
+        db.conn
+            .execute(
+                "INSERT INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status)
+                 VALUES ('p', 'é', 'é', 'é', 'é', 't', 'é', 'é', 's')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.link_bytes("p").unwrap(), 12);
     }
 
     #[test]

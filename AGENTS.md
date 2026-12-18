@@ -16,6 +16,7 @@ before you work there.
 | `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
 | `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
+| `ad4m-custody/`, `ad4m-phone-custody/`, `ad4m-identity-steps/` | their own `AGENTS.md` (the master key's custody: the desktop service and sidecar, the phone's uniffi library, the identity steps both share; none may link the executor) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect-lib/` | `@coasys/connect`, the app's side of Coasys Connect on the web: opens the Connect frame, checks its answer, redeems the one-time code with a PKCE verifier (`user.redeemCode`); replaces `@coasys/ad4m-connect`; `connect-lib/AGENTS.md` |
@@ -28,9 +29,25 @@ before you work there.
 | `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
 | `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
 | `test-runner/` | Language test harness |
-| `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
+| `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |
+| `we.ref`, `we/` | `we.ref` pins the commit of WE (the Coasys apps, https://github.com/coasys/we). `we/` is a git-ignored checkout of it, not part of this repo's pnpm or Cargo workspace; its own `AGENTS.md` |
+
+## The WE pin
+
+ad4m pins the WE commit in `we.ref` (one line); the release builds the Coasys app from that
+commit against this checkout's packages. WE releases and deploys WE itself (its own Electron
+app, its Netlify site, its phone CI, `@we/agent-tools`); ad4m ships only the Coasys app. WE's own ad4m pin (`pnpm.overrides` in WE) serves only WE's
+development and CI. WE is not a submodule: the jobs that build it fetch it
+(`.github/actions/setup-build-we`), and `scripts/build-we.sh` clones the pinned commit into
+an empty `we/` (or `WE_DIR`). `scripts/build-we.sh <target>`
+(`web`, `electron-linux`, `electron-mac`, `android`, `verify`) builds the Coasys
+app (WE with `seeds/coasys.seed.json`) or tests WE against the ad4m code of this checkout: the
+`@coasys/*` packages, the phone's Rust and the executor all come from here, not
+from the versions WE pins. The release workflows, the PR check and CircleCI's
+`we-live` job all run it; its header lists the environment it reads. Change WE in
+coasys/we, then move the pin (`bump-we.yml` does so daily).
 
 There is no `executor/` package any more: ignore references to it in older docs.
 
@@ -73,6 +90,10 @@ There is no `executor/` package any more: ignore references to it in older docs.
     Index): change it there, and on any other page write at most one clause with
     a link. A fact the PR adds goes on that owner page; the parent's Parts entry
     may summarise a new component in one line with a link.
+  - A new or renamed command, RPC or option: search `mental-models/` for the
+    name of a sibling (another subcommand of the same command, another method of
+    the same RPC group) and update every page that lists them, not only the
+    owner page.
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After

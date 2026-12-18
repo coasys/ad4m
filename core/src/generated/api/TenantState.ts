@@ -3,4 +3,4 @@
 /**
  * Where a tenant is in its life on this host.
  */
-export type TenantState = "pending" | "active" | "held" | "detached" | "deleted";
+export type TenantState = "pending" | "active" | "held" | "leaving_keep" | "leaving_delete" | "detached" | "deleted";

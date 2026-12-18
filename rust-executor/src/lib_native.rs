@@ -27,7 +27,9 @@ pub mod rt;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod unyt_join;
 pub mod unyt_service;
+pub mod unyt_testnet;
 pub mod user_management;
 pub mod utils;
 pub mod wallet;
@@ -107,17 +109,7 @@ async fn holochain_signal_receiver() {
                     } => {
                         let dna_hash_raw = cell_id.dna_hash().get_raw_39().to_vec();
                         let agent_pubkey_raw = cell_id.agent_pubkey().get_raw_39().to_vec();
-                        let cell_id_key = format!(
-                            "{}:{}",
-                            dna_hash_raw
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>(),
-                            agent_pubkey_raw
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>()
-                        );
+                        let cell_id_key = unyt_service::cell_id_key(&cell_id);
 
                         // Decode the signal payload from msgpack to JSON using rmpv
                         // for proper Binary type handling
@@ -144,14 +136,8 @@ async fn holochain_signal_receiver() {
                                 }
                             }
                         };
-                        // Check if this signal is from the Unyt alliance DNA
-                        if unyt_service::is_alliance_cell(&cell_id_key).await {
-                            let payload_json: serde_json::Value =
-                                serde_json::from_str(&payload_str)
-                                    .unwrap_or(serde_json::Value::Null);
-                            tokio::spawn(async move {
-                                unyt_service::handle_signal(&payload_json).await;
-                            });
+                        // A signal from the Unyt alliance DNA goes to the Unyt service.
+                        if unyt_service::route_alliance_signal(&cell_id, &payload_str).await {
                             continue;
                         }
 
@@ -324,6 +310,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // The graceful stop: `runtime.quit`, `runtime.restart`, the signals and `--watch-stdin`
     // start it (`exit::request_shutdown`), and it exits with the reason they give.
     let shutdown_rx = exit::graceful_stop_channel();
+
+    // A data folder of another network is not run, and nothing in it is opened or swept first:
+    // it holds that network's identities and store. A seed file whose network cannot be read
+    // refuses the same way. With no `app_data_path`, the folder checked is the default that
+    // `prepare` picks later.
+    if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
+        return failed_start(e.to_string());
+    }
 
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
     // It is the process's only handler for them: the executor binaries install none of their
@@ -676,25 +670,11 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 .expect("Failed to enable multi-user mode");
         }
     }
-    // The config file's `host` section becomes the stored host policy (AR-05 4.3).
-    if let Some(section) = &config.host {
-        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
-            return failed_start(format!(
-                "Could not apply the config file's host section: {e}"
-            ));
-        }
-    }
     // `check_admin_credential` refused `--enable-multi-user` without a credential; the mode
     // may also be on in the database, from `user.setMultiUserEnabled` on an earlier run.
     let multi_user_on = crate::user_management::is_multi_user_enabled();
     if let Err(reason) =
         crate::config::refuse_multi_user_from_db(&config.admin_credential, multi_user_on)
-            .and_then(|()| {
-                crate::config::refuse_custody_channel_with_multi_user(
-                    config.custody_channel == Some(true),
-                    multi_user_on,
-                )
-            })
             .and_then(|()| {
                 crate::config::refuse_custody_channel_without_its_credential(
                     config.custody_channel == Some(true),
@@ -715,11 +695,28 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // The config file's `host` section becomes the stored host policy (AR-05 4.3). After the
+    // checks above, so a refused start leaves the stored policy as it was.
+    if let Some(section) = &config.host {
+        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
+            return failed_start(format!(
+                "Could not apply the config file's host section: {e}"
+            ));
+        }
+    }
+
     // Before the AI service loads, so the models the config file names start with it.
     if let Some(ai_settings) = &config.ai_settings {
         ai_service::endpoints::config::apply(ai_settings, |var| std::env::var(var).ok());
     }
 
+    config_rpc::register_config_key(config_rpc::ConfigKeySpec {
+        key: "hosting_index",
+        class: config_rpc::KeyClass::Restart,
+        validator: Some(std::sync::Arc::new(|value| {
+            Box::pin(async move { api::index_ws::check_config_value(value) })
+        })),
+    });
     if let Some(hosting_index) = &config.hosting_index {
         if let Err(e) = api::index_ws::seed_config(hosting_index) {
             return refused_start(
@@ -925,9 +922,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 return;
             }
             // Wait for the conductor without a limit: the agent unlock may take a while.
-            while !crate::holochain_service::maybe_get_holochain_service()
+            while crate::holochain_service::maybe_get_holochain_service()
                 .await
-                .is_some_and(|service| !service.is_stopped())
+                .is_none_or(|service| service.is_stopped())
             {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             }
@@ -962,7 +959,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
             // Drain dirty users
-            let dirty_emails: Vec<String> = {
+            let dirty_dids: Vec<String> = {
                 let mut set = match DIRTY_CREDIT_USERS.lock() {
                     Ok(set) => set,
                     Err(e) => {
@@ -973,7 +970,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 set.drain().collect()
             };
 
-            if dirty_emails.is_empty() {
+            if dirty_dids.is_empty() {
                 continue;
             }
 
@@ -985,16 +982,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     true // default to free on transient errors to avoid wrongly blocking users
                 }
             };
-            for email in &dirty_emails {
+            for did in &dirty_dids {
                 let free_access = if global_free {
                     true
                 } else {
-                    match crate::db_backend::db_backend().get_user_free_access(email) {
+                    match crate::db_backend::db_backend().get_agent_free_access(did) {
                         Ok(v) => v,
                         Err(e) => {
                             error!(
-                                "Credit flush: get_user_free_access failed for {}: {}",
-                                email, e
+                                "Credit flush: get_agent_free_access failed for {}: {}",
+                                did, e
                             );
                             continue;
                         }
@@ -1003,28 +1000,32 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 let remaining_credits = if free_access {
                     "unlimited".to_string()
                 } else {
-                    match crate::db_backend::db_backend().get_user_credits(email) {
+                    match crate::db_backend::db_backend().get_agent_credits(did) {
                         Ok(credits) => format!("{}", credits),
                         Err(e) => {
-                            error!("Credit flush: get_user_credits failed for {}: {}", email, e);
+                            error!("Credit flush: get_agent_credits failed for {}: {}", did, e);
                             continue;
                         }
                     }
                 };
                 let hot_wallet_address =
-                    match crate::db_backend::db_backend().get_user_hot_wallet(email) {
+                    match crate::db_backend::db_backend().get_agent_hot_wallet(did) {
                         Ok(v) => v,
                         Err(e) => {
                             error!(
-                                "Credit flush: get_user_hot_wallet failed for {}: {}",
-                                email, e
+                                "Credit flush: get_agent_hot_wallet failed for {}: {}",
+                                did, e
                             );
                             continue;
                         }
                     };
 
                 let info = crate::types::HostingUserInfo {
-                    email: email.clone(),
+                    did: did.clone(),
+                    email: crate::db_backend::db_backend()
+                        .get_email_by_did(did)
+                        .ok()
+                        .flatten(),
                     remaining_credits,
                     hot_wallet_address,
                     free_access,

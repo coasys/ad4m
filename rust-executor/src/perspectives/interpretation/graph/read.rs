@@ -205,7 +205,7 @@ pub fn build_speaker_name_map(
     let mut map = std::collections::HashMap::new();
     for did in unique_dids {
         let resolved = crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_email_by_did(did)
             .ok()
             .flatten();
         if let Some(name) = resolved {

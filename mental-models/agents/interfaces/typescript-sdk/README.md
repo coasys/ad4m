@@ -14,7 +14,7 @@
 <details><summary>How it works</summary>
 
 1. `new Ad4mClient(baseUrl, token, options?)` builds one `ApiClient(baseUrl, token)`. The socket URL is `<ws base>/api/v1/ws?token=<token>`.
-2. `ApiClient.call(type, params, { signal?, timeoutMs? })` sends `{ id, type, params }` and waits for the reply. The default timeout is 30 s, and 20 min for `LONG_METHODS`. Aborting sends `request.cancel`. Errors are `RpcError { status, body }`.
+2. `ApiClient.call(type, params, { signal?, timeoutMs? })` sends `{ id, type, params }` and waits for the reply. The default timeout is 30 s, and 20 min for `LONG_METHODS`. Aborting sends `request.cancel`. Errors are `RpcError { status, body }`. A reply whose message carries `Insufficient compute credits` — a hosted executor's refusal of a metered call once the balance is gone — also calls `onInsufficientCredits` callbacks with the `RpcError`.
 3. `ApiClient.on(event, handler, { perspective? })` registers a handler and keeps `events.watch` in step with the registered events (retried up to 5 times).
 4. Reconnect uses backoff (0.5 s to 30 s). A socket that does not answer a ping within a ping interval (10 s) counts as closed and reconnects the same way. `Ad4mClient.reconnectNow()` ends a pending wait and dials at once; in a browser the client calls it itself on `online` and when the page becomes visible. Calls in `READ_METHODS` are retried after a reconnect, and `onReconnect` callbacks fire.
 5. Close code 1008 (or a 401 reply) → `onAuthFailed(reason)`: every call fails with 401, and the client stops reconnecting. Close code 1013 (locked) → reconnect and keep the token. `Ad4mClient.setToken(token)` clears the failure and moves the client to a new socket for the token, which opens as a reconnect does. The token must act as the same principal (a renewed session); another principal needs a new client.
@@ -26,7 +26,7 @@
 <details><summary>Where in the code</summary>
 
 - [core/src/Ad4mClient.ts](../../../../core/src/Ad4mClient.ts): `Ad4mClient`, the sub-client getters.
-- [core/src/apiClient.ts](../../../../core/src/apiClient.ts): `ApiClient`, `RpcError`, `LONG_TIMEOUT_MS`, `onAuthFailed`, `onReconnect`.
+- [core/src/apiClient.ts](../../../../core/src/apiClient.ts): `ApiClient`, `RpcError`, `LONG_TIMEOUT_MS`, `onAuthFailed`, `onInsufficientCredits`, `onReconnect`.
 - [core/src/agent/AgentClient.ts](../../../../core/src/agent/AgentClient.ts): agent, auth and user calls.
 - [core/src/identity/IdentityClient.ts](../../../../core/src/identity/IdentityClient.ts): the `identity.*` calls ([Person identity](../../identity/person-identity/README.md)).
 - [core/src/generated/api/](../../../../core/src/generated/api): `RpcMethods.ts` (`RpcMethods`, `READ_METHODS`, `LONG_METHODS`), `Events.ts`, one file per wire type. `generate:api-types` writes these files; [index.ts](../../../../core/src/generated/api/index.ts) is written by hand and needs an export line for each new type.

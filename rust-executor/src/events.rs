@@ -8,7 +8,7 @@
 
 use crate::agent::capabilities::types::{Capability, Resource};
 use crate::agent::capabilities::{self as caps};
-use crate::agent::{did_for_context, AgentContext, AgentService};
+use crate::agent::{did_for_context, AgentContext};
 use crate::types::{Agent, AgentStatus, Apps, ExceptionInfo, ExceptionType, HostingUserInfo};
 use serde::Serialize;
 use serde_json::Value;
@@ -353,13 +353,9 @@ impl Event {
     /// account only). The main agent's copy goes to its sessions that may list the users
     /// (`user.list`, `user.wallet`: RUNTIME_USER_MANAGEMENT_READ), not to every app that
     /// reads hosting: the info names the user's email, credits and wallet. The info names its
-    /// user by email; the DID comes from this executor's users table, which a publish never
-    /// imports into.
+    /// user by DID.
     pub fn hosting_user_info(info: &HostingUserInfo) -> [Event; 2] {
-        let user = AgentService::local_did_for_email(&info.email);
-        if user.is_none() {
-            log::warn!("hosting-user-info-changed: no local user has an agent for the email");
-        }
+        let user = Some(info.did.clone());
         let main = did_for_context(&AgentContext::main_agent()).ok();
         let topic = Topic::HostingUserInfoChanged;
         [

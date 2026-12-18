@@ -57,13 +57,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
 | `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
-| `hosting/index_client.rs` | The hosting index client (AR-07): sign in to the index with the main device key (`sign_index_statement`: `KeyStatement` under `coasys:session`, no `audience`, the index's `did:key` as `executor`, byte-for-byte as the platform's `worker/src/index/signin.ts`; a test pins a vector from that code), `PUT`/`DELETE /listing`, `GET /me`. Touches no globals. The `index.*` calls (Operator) are in `api/index_ws.rs`; `host.info` (Open, what the index's health check reads: `operatorDid`, `executorDid`, `signup`, `admitsGuests`, `freeAccess`, `full`, `version`) is the host's own, in `api/host_ws.rs`; the index URL and switch are the `hosting_index.config` setting (`index.configure`, or the config file's `hosting_index` {`url`, `enabled`}, a `restart`-class key written to the setting at each start by `index_ws::seed_config`), the session token lives in memory only; `LocalListing` (the `index_listing` setting) is the operator's text and the last state the index answered, so `index.status` answers (`local`, `indexError`) while the index is down; a republisher (`index_ws::spawn_republisher`, every 20 s) publishes again 60 s after the models or rates change (`republish_due`) and daily, reads the listing hourly, and every change of state is `index-listing-changed` (operator) | `src/hosting/index_client.rs` |
+| `hosting/index_client.rs` | The hosting index client (AR-07): sign in to the index with the main device key (`sign_index_statement`: `KeyStatement` under `coasys:session`, no `audience`, the index's `did:key` as `executor`, byte-for-byte as the platform's `worker/src/index/signin.ts`; a test pins a vector from that code), `PUT`/`DELETE /listing`, `GET /me`. Touches no globals. The `index.*` calls (Operator) are in `api/index_ws.rs`; `host.info` (Open, what the index's health check reads: `operatorDid` and `executorDid` (only while the index switch is on and the record may hold a listing, `index_ws::is_listed`), `signup`, `admitsGuests`, `freeAccess`, `full`, `version`) is the host's own, in `api/host_ws.rs`; the index URL and switch are the `hosting_index.config` setting (`index.configure`, or the config file's `hosting_index` {`url`, `enabled`}, a `restart`-class key written to the setting at each start by `index_ws::seed_config`), the session token lives in memory only and carries the index URL that opened it (`IndexSession::is_for`; another index never gets it); the `index_listing` record carries the URL of the index it was published to (`LocalListing.indexUrl`): `index.configure` to another URL keeps it, but the republisher and the hourly read ignore it (an explicit `index.publish` rebinds it only when the record is `withdrawn` and carries the listing id its index assigned, else it is refused; every publish send is preceded by storing the record bound to the target index with the new text and, unless that index confirmed a live listing, an empty listing id; index URLs are compared canonical, `LocalListing::is_at`), and `index.withdraw` addresses the stored URL and records `withdrawing` (never renewed; `observe` keeps it until the index says `withdrawn`) before the call; `index.configure`, `index.publish`, `index.status` and `index.withdraw` are `.long()`; a publish, a republish, a withdraw, the hourly read and `index.status` (its config and record reads too) hold `LISTING_LOCK`, and the republish and the hourly read re-read the record, config and renewal triggers under it and send nothing once the listing is withdrawn, moved or already renewed; `runtime.setConfig` validates `hosting_index` with `index_ws::check_config_value` (registered in `lib_native.rs`); `LocalListing` (the `index_listing` setting) is the operator's text and the last state the index answered, so `index.status` answers (`local`, `indexError`) while the index is down; a republisher (`index_ws::spawn_republisher`, every 20 s) publishes again 60 s after the models or rates change (`republish_due`) and daily, reads the listing hourly, and every change of state is `index-listing-changed` (operator) | `src/hosting/index_client.rs` |
 | `db.rs`, `db/` | All SQLite access (`rusqlite`): `impl Ad4mDb` in `db.rs` plus child modules in `db/`. Executor code reaches it through `db_backend::db_backend()`, never `Ad4mDb` directly. Perspective **links** are not here (they are in `perspectives/sparql_store.rs`); `db` holds handles, diffs, agent data, AI models/tasks, users, billing, notifications. | `src/db/AGENTS.md` |
 | `db_backend.rs` | `DbBackend`: the executor's database, one domain method per `Ad4mDb` method that executor code calls (`ad4m_db_methods!`), plus key-value methods for the shared records. `LocalDb` runs on SQLite; `SharedDb` (`config.db_backend == "shared"`) serves the key-value methods from the platform Worker over HTTP and every domain method from SQLite | `src/db/AGENTS.md` |
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
 | `pubsub.rs` | Global broadcast bus: one channel of typed events (`events.rs`: `Topic`, `Audience`, `Event`) for every event (live query updates too, as `Event::for_connection`); feeds `api/events_ws.rs` | `src/api/AGENTS.md` |
 | `types/` | `core.rs` = domain types (Link, Expression, Perspective…), `domain.rs` = wire/input types; some duplicates, see spec item 5 | — |
-| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt/mHOT currency DNA + payments | — |
+| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt alliance DNA + HoloFuel (HF) payments | — |
 
 ## Cross-cutting facts you need before editing
 
@@ -73,14 +73,17 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   Do not add new ones; spec item 11 introduces `AppContext`.
 - **Perspective links live in the per-perspective `SparqlStore`** (oxigraph), not SQLite.
   `PerspectiveInstance` is `Clone` and cheap: all state is behind `Arc`. `get_perspective()` returns a clone.
-- **Open files.** Each perspective's RocksDB store holds about 70 descriptors and at most 274
-  (see `perspectives/AGENTS.md`), so a 256 soft `RLIMIT_NOFILE` ran out at about a dozen
-  perspectives ("Too many open files"). The executor raises its soft limit at startup in
-  `fd_limit::raise_fd_limit_at_startup` (#1462); do not add another.
+- **Open files.** Each perspective's RocksDB store holds about 17 fixed descriptors plus one
+  per SST file its table cache keeps open (about 70 SSTs for a typical store). The cap is
+  `table_cache_files`, from 266 to 4106, chosen at open and then cut back by one
+  process-wide pool of extras above 266 (see `perspectives/AGENTS.md`). A 256
+  soft `RLIMIT_NOFILE` ran out at about a dozen perspectives ("Too many open files"). The
+  executor raises its soft limit at startup in `fd_limit::raise_fd_limit_at_startup` (#1462);
+  do not add another.
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
-  `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
+  `--custody-channel` without a custody credential of at least 32 bytes
   on stdin's first line,
   or with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set), 79 another
   executor holds
@@ -129,13 +132,12 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
-  `AgentContext` (`agent/mod.rs`) is `Main` (agent #0, `is_main_agent()`) or `Managed { did }`
-  (`managed_did()`). An email is only the login name of the user account that owns a managed
-  agent: it resolves to the DID once, where a caller names an address (login, signup, email
-  verification, `runtime.computeLog { userEmail }`, the language host's `*ForUser(email)` ops) via
-  `AgentService::did_for_email` / `managed_agent_for_email`. Code that needs an address (SMTP,
-  hosting info, the profile directory) looks it up with `AgentService::email_for_did`; nothing
-  else carries an email. `users.did` is unique (partial index, empty DIDs excluded).
+  `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
+  `managed(did)` (`managed_did()`). An email is only the optional login name of the user account that owns a managed
+  agent (`users.did` is the primary key, `users.email` is nullable and unique): it resolves to the DID once, where a caller names an address (login, signup, email
+  verification, the language host's `*ForUser(email)` ops) via
+  `AgentService::did_for_email` / `managed_agent_for_email`. The operator's `user.*` calls and `runtime.computeLog { userDid }` name the user by DID, so an account with no email is reachable. Code that needs an address (SMTP,
+  hosting info) looks it up with `AgentService::email_for_did` and handles `None`; the profile directory is named by the email, else by the DID with `:` as `_` (`profile_dir_name`). A wallet that cannot rename keys (a shared wallet) names a managed key by email, so it refuses an account with none.
   `agent/session.rs` opens one `Session` per connection: `Principal::Operator` (the admin
   credential: the executor's administrator role, not an agent), `Principal::Agent(AgentContext)`
   (a grant on the main agent or on a managed agent, by DID), or `Principal::Anonymous`.
@@ -256,18 +258,19 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `identity.storeUrl` and `identity.storeKeys` become the agent language's `storeUrl` and
   `storeKeys` settings at every start (unset removes them; with neither set, the store and
   keys are the network seed's `identityStore` (the compiled-in `mainnet_seed.json` names
-  `https://store.ad4m.dev`, today's staging network; a seed file without one, as an older
+  `https://store.ad4m.dev` and `"network": "development"`; a staging release seals it
+  with `scripts/network-seed.cjs staging` (`"network": "staging"`, same store), a production release
+  with `scripts/network-seed.cjs production` to `store.coasys.id` and `"network": "production"`,
+  and a production executor refuses a store from config, and every executor a seed of another
+  network; a seed with no `network` is staging's. Each network has its own default data folder
+  (`~/.ad4m` production, `~/.ad4m-staging`, `~/.ad4m-dev`: `utils::ad4m_data_directory`, from
+  `Network::folder_suffix`), so a hand-built executor never touches the installed apps'
+  (`ad4m_ldk::network::Network`, checked by `runtime_service::check_seed`); a seed file without one, as an older
   `init` wrote, gets the compiled-in seed's), and without one there is no store; a
   `storeUrl` without `storeKeys` has no key; without a key the executor warns at start: no
   `did:scid` record verifies). A different event at a held seq that holds on the prefix
   records a fork, keeps the history and fires `identity-fork`; a store answering a shorter log
   is behind (or an unverified conflict), records nothing, and the cache answers.
-  The executor never builds event #0 and never solves a proof of work: the party that
-  builds #0 (an app through `ad4m-identity-client`) reads `identity.powParams` (the store's
-  `GET /v1/pow`), solves, and `identity.publish {events, pow}` sends that `pow` unchanged.
-  `identity.attachNote {token}` asks the store for a vouching note for the main agent's
-  identity (the device key signs the request, through the agent language) and answers the
-  `VouchNote`; `identity.status.vouched` is the store's `vouched` on the page at the head.
   `ad4m-executor init --operator <did:scid>` records the operator (`operator_record`, never
   replaced by `init`); `identity.claimOffer` claims with the wallet key of the calling agent
   (the operator for the main agent, or a managed user) and refuses `already-linked` there, and

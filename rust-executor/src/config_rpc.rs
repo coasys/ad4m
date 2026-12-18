@@ -352,10 +352,6 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
         next.port,
         next.listens_on_network(),
     )?;
-    crate::config::refuse_custody_channel_with_multi_user(
-        start.custody_channel == Some(true),
-        next.enable_multi_user == Some(true),
-    )?;
     crate::config::refuse_custody_channel_without_loopback_listener(
         start.custody_channel == Some(true),
         next.localhost,
@@ -892,7 +888,7 @@ mod tests {
     }
 
     /// The checks the CLI applies before `run`, with this start's flags: multi-user mode needs
-    /// an admin credential, and never runs with the custody channel.
+    /// an admin credential; the custody channel (owner's main agent only) does not stop it.
     #[tokio::test]
     async fn multi_user_mode_is_invalid_where_the_next_start_refuses_it() {
         let (_dir, path) = config_file("{}");
@@ -907,16 +903,10 @@ mod tests {
         let mut with_credential = custody.clone();
         with_credential.custody_channel = None;
 
-        for (start, why) in [
-            (
-                &without_credential,
-                crate::config::MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR,
-            ),
-            (
-                &custody,
-                crate::config::CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR,
-            ),
-        ] {
+        for (start, why) in [(
+            &without_credential,
+            crate::config::MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR,
+        )] {
             let result = set_config(start, true, multi_user.clone(), VALIDATOR_LIMIT)
                 .await
                 .unwrap();
@@ -927,10 +917,15 @@ mod tests {
             assert_eq!(result.refused[0].detail.as_deref(), Some(why));
             assert!(read_values(&path).unwrap().is_empty());
         }
-        let written = set_config(&with_credential, true, multi_user, VALIDATOR_LIMIT)
+        let written = set_config(&with_credential, true, multi_user.clone(), VALIDATOR_LIMIT)
             .await
             .unwrap();
         assert!(written.refused.is_empty(), "{written:?}");
+        // Custody serves the owner's main agent only, so multi-user mode passes with it.
+        let with_custody = set_config(&custody, true, multi_user, VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(with_custody.refused.is_empty(), "{with_custody:?}");
     }
 
     /// The custody channel needs a loopback listener: with it, a file that would bind only the
@@ -1026,6 +1021,40 @@ mod tests {
             class: KeyClass::Restart,
             validator: None,
         });
+    }
+
+    /// `hosting_index` with the validator `lib_native` registers: a URL the next start would
+    /// refuse is refused now, and the file keeps its value.
+    #[tokio::test]
+    async fn a_hosting_index_url_the_next_start_refuses_is_refused_now() {
+        register_config_key(ConfigKeySpec {
+            key: "hosting_index",
+            class: KeyClass::Restart,
+            validator: Some(Arc::new(|value| {
+                Box::pin(async move { crate::api::index_ws::check_config_value(value) })
+            })),
+        });
+        let (_dir, path) = config_file("{}");
+        let result = set_config(
+            &started(Some(&path), &[]),
+            true,
+            set(json!({ "hosting_index": { "url": "http://index.example.org/v1/index", "enabled": true } })),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        register_config_key(ConfigKeySpec {
+            key: "hosting_index",
+            class: KeyClass::Restart,
+            validator: None,
+        });
+        assert_eq!(result.refused.len(), 1, "{result:?}");
+        assert_eq!(result.refused[0].reason, RefusalReason::Invalid);
+        assert!(result.refused[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("https")));
+        assert!(!read_values(&path).unwrap().contains_key("hosting_index"));
     }
 
     /// The limit: a validator that does not answer in time refuses its key.

@@ -232,7 +232,7 @@ impl PerspectiveInstance {
             if batch.additions.is_empty() {
                 continue;
             }
-            if let Err(e) = link_language.commit(batch).await {
+            if let Err(e) = self.commit_to_language(&mut link_language, batch).await {
                 log::error!(
                     "Error calling link language's commit in ensure_public_links_are_shared: {:?}",
                     e

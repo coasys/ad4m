@@ -423,6 +423,12 @@ pub struct HandlerMap {
     specs: Vec<MethodSpec>,
 }
 
+impl Default for HandlerMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandlerMap {
     pub fn new() -> Self {
         Self {
@@ -541,6 +547,9 @@ impl HandlerMap {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
+            // An interaction command in it runs a language interaction, so a handler that
+            // can run one (`perspective.mutate`) requires `expression:update` of the session
+            // itself before writing, as `expression.interact` does.
             Ok(()) => {
                 let did = ctx.session.acts_as_did();
                 crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await
@@ -594,14 +603,15 @@ impl HandlerMap {
                 crate::identity::custody::admit_call(msg_type, &ctx.session)
             }
             Some(guard) => {
-                // A `Held` tenant's session is limited to reads, exports, its usage and
-                // leaving (AR-05 R64). The one place a session is admitted.
-                if let Some(did) = ctx.session.managed_did() {
-                    crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
-                }
                 guard.admit(msg_type, params, ctx).await?;
                 if entry.local_only && !ctx.session.is_operator_on_this_machine() {
                     return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
+                }
+                // A `Held` tenant's session is limited to reads, exports, its usage and
+                // leaving (AR-05 R64). The one place a session is admitted. It reads the
+                // tenant table, so it comes after every refusal that needs no database.
+                if let Some(did) = ctx.session.managed_did() {
+                    crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
                 }
                 Ok(())
             }
@@ -616,6 +626,11 @@ impl HandlerMap {
     /// Number of registered handlers (useful for logging at startup).
     pub fn len(&self) -> usize {
         self.handlers.len()
+    }
+
+    /// Whether no handler is registered.
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
     }
 
     /// Panics, naming them, if any dispatched method has no guard. The API thread builds the
