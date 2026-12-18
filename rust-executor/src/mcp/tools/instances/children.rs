@@ -15,9 +15,9 @@
 
 use super::walk::{class_shapes, millis, name_children, rows_pointing_to, Neighbour};
 use super::{
-    error_json, link_target, pretty, run_model_query, Ad4mMcpHandler, DEFAULT_QUERY_LIMIT,
-    MAX_QUERY_LIMIT,
+    error_json, link_target, pretty, Ad4mMcpHandler, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT,
 };
+use crate::perspectives::instances::run_model_query_stopped;
 use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
@@ -96,8 +96,20 @@ impl Ad4mMcpHandler {
             return error_json("parent and child must both be non-empty URIs");
         }
         let (parent, child) = (link_target(parent), link_target(child));
+        // The write runs through `Container`'s adder, which can invoke a
+        // language interaction.
+        let targets = [(CONTAINER_URI.to_string(), Some(parent.clone()))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match perspective
-            .add_to_container(&parent, &child, None, &agent_context)
+            .add_to_container(
+                &parent,
+                &child,
+                &crate::perspectives::perspective_instance::Staged::none(),
+                None,
+                &agent_context,
+            )
             .await
         {
             Ok(()) => pretty(&json!({
@@ -115,8 +127,8 @@ impl Ad4mMcpHandler {
     )]
     pub async fn get_children(&self, params: Parameters<GetChildrenParams>) -> String {
         let p = &params.0;
-        let perspective = match self.get_readable_perspective(&p.perspective_id).await {
-            Ok(perspective) => perspective,
+        let (perspective, gate) = match self.gated_readable_perspective(&p.perspective_id).await {
+            Ok(v) => v,
             Err(e) => return e,
         };
         let parent = p.parent.trim();
@@ -131,7 +143,7 @@ impl Ad4mMcpHandler {
         let limit = p.limit.unwrap_or(DEFAULT_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
         if via != Via::Containment {
             return self
-                .children_via_relations(&perspective, &parent, via, limit)
+                .children_via_relations(&perspective, &gate, &parent, via, limit)
                 .await;
         }
         // One Container row: its `children` are everything it holds, oldest
@@ -141,7 +153,9 @@ impl Ad4mMcpHandler {
             "properties": ["children"],
             "links": ["children"],
         });
-        let rows = match run_model_query(&perspective, CONTAINER_URI, &query).await {
+        let rows = match run_model_query_stopped(&gate.stop(), &perspective, CONTAINER_URI, &query)
+            .await
+        {
             Ok((rows, _)) => rows,
             Err(e) => return error_json(format!("Error getting children: {e}")),
         };
@@ -191,12 +205,13 @@ impl Ad4mMcpHandler {
     async fn children_via_relations(
         &self,
         perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+        gate: &crate::perspectives::sparql_store::EvalGate,
         parent: &str,
         via: Via,
         limit: usize,
     ) -> String {
         let classes = class_shapes(perspective).await;
-        let mut rows = match rows_pointing_to(perspective, &classes, parent).await {
+        let mut rows = match rows_pointing_to(&gate.stop(), perspective, &classes, parent).await {
             Ok(rows) => rows,
             Err(e) => return error_json(format!("Error getting children: {e}")),
         };
@@ -206,10 +221,13 @@ impl Ad4mMcpHandler {
                 "properties": ["children"],
                 "links": ["children"],
             });
-            let row = match run_model_query(perspective, CONTAINER_URI, &query).await {
-                Ok((rows, _)) => rows.into_iter().next().unwrap_or(Value::Null),
-                Err(e) => return error_json(format!("Error getting children: {e}")),
-            };
+            let row =
+                match run_model_query_stopped(&gate.stop(), perspective, CONTAINER_URI, &query)
+                    .await
+                {
+                    Ok((rows, _)) => rows.into_iter().next().unwrap_or(Value::Null),
+                    Err(e) => return error_json(format!("Error getting children: {e}")),
+                };
             let links = row["__links"]["children"]
                 .as_array()
                 .cloned()
@@ -237,7 +255,7 @@ impl Ad4mMcpHandler {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Err(e) = name_children(perspective, &classes, &mut held).await {
+            if let Err(e) = name_children(&gate.stop(), perspective, &classes, &mut held).await {
                 return error_json(format!("Error getting children: {e}"));
             }
             rows.extend(held);

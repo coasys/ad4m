@@ -17,7 +17,7 @@
     "test-link": "node build/cli.js --test ./example/link.test.js --bundle \"example/languages/social-context.js\" --meta '{\"name\":\"social-context\",\"description\":\"Shortform expression for flux application\",\"sourceCodeLink\":\"https://github.com/juntofoundation/ad4m-languages\",\"possibleTemplateParams\":[\"uid\",\"name\"]}'",
     "test-ui": "node build/cli.js --ui --bundle \"example/languages/note-ipfs.js\" --meta '{\"name\":\"note-ipfs\",\"description\":\"Shortform expression for flux application\",\"sourceCodeLink\":\"https://github.com/juntofoundation/ad4m-languages\",\"possibleTemplateParams\":[\"uid\",\"name\"]}'",
     "ad4m-test": "./build/cli.js",
-    "prepublishOnly": "cd ../tests/js && pnpm run prepare-test && cd ../../test-runner && tsc && cp ../tests/js/bootstrapSeed.json ./bootstrapSeed.json"
+    "prepublishOnly": "cd ../tests/js && pnpm run prepare-test && cd ../../test-runner && tsc && node ../scripts/network-seed.cjs name-network production ../tests/js/bootstrapSeed.json ./bootstrapSeed.json"
   },
   "preferGlobal": true,
   "dependencies": {
@@ -60,5 +60,5 @@
   "bugs": {
     "url": "https://github.com/coasys/ad4m/issues"
   },
-  "version": "0.13.1-staging.14"
+  "version": "0.13.1-staging.30"
 }

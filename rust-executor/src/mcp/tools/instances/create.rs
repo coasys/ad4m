@@ -1,7 +1,8 @@
 //! `instance_create` — create an instance of any subject class.
 
-use super::{common_error, error_json, pretty, Ad4mMcpHandler};
+use super::{common_error, error_json, link_target, pretty, Ad4mMcpHandler};
 use crate::perspectives::instances::{self as shared, InstanceError, WriteStep};
+use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
 use rmcp::{handler::server::wrapper::Parameters, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,20 @@ impl Ad4mMcpHandler {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+        // The write can invoke the class's constructor interaction; a parent
+        // is written through `Container`, which can invoke its own adder.
+        let mut targets = vec![(p.class_name.clone(), None)];
+        if let Some(parent) = p
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            targets.push((CONTAINER_URI.to_string(), Some(link_target(parent))));
+        }
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         let created = match shared::create(
             &mut perspective,
             &agent_context,

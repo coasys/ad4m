@@ -8,33 +8,23 @@ use super::projection::{
 use super::shape::parse_shape_from_json;
 use super::sparql_builder::{build_instance_sparql, LinkGuard};
 use super::test_helpers::{
-    evaluate_getters_batch_from_json, execute_model_query_from_json, StaticShapeResolver,
+    evaluate_getters_batch_from_json, execute_model_query_from_json, signed_link,
+    StaticShapeResolver,
 };
 use super::types::{ModelQueryInput, ModelShape, Scope, ScopeDirection, ShapeProperty};
 use super::utils::literal_percent_encode;
 use super::*;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression};
+use crate::types::LinkExpression;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
+/// Signed for real: the classifier these fixtures feed (`subject_classes_of`,
+/// the polymorphic include) counts a link only when its stored verdict is
+/// `valid`, so a fake proof reads as no link at all. `ts` stays the stored
+/// timestamp verbatim when it names a date.
 fn make_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    LinkExpression {
-        author: "did:key:test123".to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-        },
-        // The store refuses status-less inserts; Shared is the plain case,
-        // `make_link_with_status` overrides for the local-property tests.
-        status: Some(crate::types::LinkStatus::Shared),
-    }
+    signed_link(source, predicate, target, ts)
 }
 
 /// `make_link` with an explicit [`LinkStatus`], for the local-property read tests.
@@ -73,7 +63,7 @@ async fn fixture_query(
     shape: &ModelShape,
     query: &ModelQueryInput,
     resolver: &dyn super::types::ShapeResolver,
-) -> Result<super::types::ModelQueryResult, deno_core::anyhow::Error> {
+) -> Result<super::types::ModelQueryResult, anyhow::Error> {
     super::query::execute_model_query(store, shape, &with_unverified(query), resolver).await
 }
 
@@ -82,7 +72,7 @@ async fn fixture_query_from_json(
     class_name: &str,
     query: &ModelQueryInput,
     shape_json: &str,
-) -> Result<super::types::ModelQueryResult, deno_core::anyhow::Error> {
+) -> Result<super::types::ModelQueryResult, anyhow::Error> {
     execute_model_query_from_json(store, class_name, &with_unverified(query), shape_json).await
 }
 
@@ -1244,10 +1234,11 @@ async fn test_deep_query_flag_controls_property_getters() {
     let shape = parse_shape_from_json(shape_json, "TestModel").unwrap();
 
     // With deep_query=false, only relation getters (is_collection/is_scalar_relation) should be collected
+    let deep_query = false;
     let getter_props_shallow: Vec<&ShapeProperty> = shape
         .properties
         .iter()
-        .filter(|p| p.getter.is_some() && (false || p.is_collection || p.is_scalar_relation))
+        .filter(|p| p.getter.is_some() && (deep_query || p.is_collection || p.is_scalar_relation))
         .collect();
     assert_eq!(
         getter_props_shallow.len(),
@@ -1257,10 +1248,11 @@ async fn test_deep_query_flag_controls_property_getters() {
     assert_eq!(getter_props_shallow[0].name, "children");
 
     // With deep_query=true, all getters should be collected
+    let deep_query = true;
     let getter_props_deep: Vec<&ShapeProperty> = shape
         .properties
         .iter()
-        .filter(|p| p.getter.is_some() && (true || p.is_collection || p.is_scalar_relation))
+        .filter(|p| p.getter.is_some() && (deep_query || p.is_collection || p.is_scalar_relation))
         .collect();
     assert_eq!(
         getter_props_deep.len(),
@@ -2265,10 +2257,10 @@ async fn test_where_filter_multiple_conditions() {
     );
     where_filter.insert(
         "priority".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(3.0),
             ..Default::default()
-        }),
+        })),
     );
     let mut where_predicates = HashMap::new();
     where_predicates.insert("status".to_string(), "ns://status".to_string());
@@ -2735,10 +2727,10 @@ async fn test_full_model_query_signed_expression_numeric_where() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
 
     let query = ModelQueryInput {
@@ -2917,10 +2909,10 @@ async fn test_full_model_query_where_ops_not() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "status".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::String("done".to_string())),
             ..Default::default()
-        }),
+        })),
     );
 
     let query = ModelQueryInput {
@@ -2938,7 +2930,7 @@ async fn test_full_model_query_where_ops_not() {
 // -----------------------------------------------------------------------
 // build_instance_sparql: predicate projection tests
 //
-// Verifies that the VALUES ?predicate clause correctly excludes
+// Verifies that the `FILTER(?predicate IN …)` clause correctly excludes
 // collection properties that have SPARQL getters (i.e. typed @HasMany
 // relations resolved by evaluate_getters) while retaining scalar
 // properties, flags, and raw-predicate collections without getters.
@@ -3011,7 +3003,7 @@ fn make_shape(props: Vec<ShapeProperty>) -> ModelShape {
 #[tokio::test]
 async fn test_build_instance_sparql_scalar_only_model_uses_values_clause() {
     // A model with only scalar properties (like ChannelSummary) should
-    // produce a VALUES ?predicate clause listing only those predicates.
+    // produce a predicate filter listing only those predicates.
     let shape = make_shape(vec![
         scalar_prop("type", "flux://entry_type", true, true),
         scalar_prop("name", "flux://name", false, false),
@@ -3021,8 +3013,8 @@ async fn test_build_instance_sparql_scalar_only_model_uses_values_clause() {
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
     assert!(
-        sparql.contains("VALUES ?predicate"),
-        "Should have VALUES clause, got:\n{}",
+        sparql.contains("FILTER(?predicate IN"),
+        "Should have the predicate filter, got:\n{}",
         sparql
     );
     assert!(sparql.contains("<flux://entry_type>"));
@@ -3055,8 +3047,8 @@ async fn test_build_instance_sparql_excludes_getter_backed_collections() {
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
     assert!(
-        sparql.contains("VALUES ?predicate"),
-        "Should have VALUES clause"
+        sparql.contains("FILTER(?predicate IN"),
+        "Should have the predicate filter"
     );
     assert!(sparql.contains("<flux://entry_type>"));
     assert!(sparql.contains("<flux://name>"));
@@ -3088,7 +3080,7 @@ async fn test_build_instance_sparql_retains_raw_predicate_collections() {
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
-    assert!(sparql.contains("VALUES ?predicate"));
+    assert!(sparql.contains("FILTER(?predicate IN"));
     assert!(sparql.contains("<flux://entry_type>"));
     assert!(
         sparql.contains("<flux://has_participant>"),
@@ -3119,7 +3111,7 @@ async fn test_build_instance_sparql_shared_predicate_mixed_getter() {
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
-    assert!(sparql.contains("VALUES ?predicate"));
+    assert!(sparql.contains("FILTER(?predicate IN"));
     // ad4m://has_child should appear because raw_children needs it
     assert!(
         sparql.contains("<ad4m://has_child>"),
@@ -3130,14 +3122,14 @@ async fn test_build_instance_sparql_shared_predicate_mixed_getter() {
 #[tokio::test]
 async fn test_build_instance_sparql_empty_shape_falls_back_to_wildcard() {
     // A shape with no properties at all should fall back to the
-    // unrestricted wildcard (no VALUES clause).
+    // unrestricted wildcard (no predicate filter).
     let shape = make_shape(vec![]);
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
     assert!(
-        !sparql.contains("VALUES ?predicate"),
-        "Empty shape should produce wildcard (no VALUES clause)"
+        !sparql.contains("FILTER(?predicate IN"),
+        "Empty shape should produce wildcard (no predicate filter)"
     );
     // Should still have the basic pattern
     assert!(sparql.contains("?source ?predicate ?target"));
@@ -3155,16 +3147,16 @@ async fn test_build_instance_sparql_values_clause_is_deduplicated() {
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
-    assert!(sparql.contains("VALUES ?predicate"));
+    assert!(sparql.contains("FILTER(?predicate IN"));
     // Count occurrences of the shared predicate in the VALUES clause
     let values_line = sparql
         .lines()
-        .find(|l| l.contains("VALUES ?predicate"))
+        .find(|l| l.contains("FILTER(?predicate IN"))
         .unwrap();
     let count = values_line.matches("<ns://shared_pred>").count();
     assert_eq!(
         count, 1,
-        "Shared predicate should appear exactly once in VALUES clause"
+        "Shared predicate should appear exactly once in the predicate filter"
     );
 }
 
@@ -3301,10 +3293,10 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3323,10 +3315,10 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             lt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3345,10 +3337,10 @@ async fn test_full_model_query_ops_gt_lt_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             between: Some((30.0, 70.0)),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3402,10 +3394,10 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "val".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gte: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3424,10 +3416,10 @@ async fn test_full_model_query_ops_gte_lte_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "val".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             lte: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3476,10 +3468,10 @@ async fn test_full_model_query_ops_not_string_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "status".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::String("done".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3523,13 +3515,13 @@ async fn test_full_model_query_ops_not_array_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "phase".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::Array(vec![
                 Value::String("alpha".to_string()),
                 Value::String("gamma".to_string()),
             ])),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3583,10 +3575,10 @@ async fn test_full_model_query_ops_with_pagination_pushed() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gte: Some(30.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3642,10 +3634,10 @@ async fn test_full_model_query_ops_contains_sparql_push() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             contains: Some(Value::String("alice".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3704,10 +3696,10 @@ async fn test_full_model_query_ops_contains_with_pagination() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             contains: Some(Value::String("alice".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -3776,7 +3768,7 @@ async fn test_plain_literal_where_paginate_count() {
     let store = SparqlStore::new(None).unwrap();
     let ts_base = 1700000000000i64;
 
-    let items = vec![
+    let items = [
         ("test://item-1", "active", "Alpha"),
         ("test://item-2", "active", "Beta"),
         ("test://item-3", "inactive", "Gamma"),
@@ -3941,10 +3933,10 @@ async fn test_plain_literal_contains_filter() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "body".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             contains: Some(Value::String("hello".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -4020,7 +4012,7 @@ async fn test_perf_large_dataset_paginated_query() {
         WhereCondition::String("test://channel-1".to_string()),
     );
 
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let result = fixture_query_from_json(
         &store,
         "Message",
@@ -4129,7 +4121,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     }"#;
 
     // Query: get 30 most recent messages from channel-2 (ORDER BY createdAt DESC)
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let result = fixture_query_from_json(
         &store,
         "Message",
@@ -4185,7 +4177,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
 
     // --- Raw SPARQL comparison: flag-reifier vs parent-reifier vs no ORDER ---
     // Test 1: No ORDER BY (just the conformance)
-    let t_no_order = std::time::Instant::now();
+    let t_no_order = web_time::Instant::now();
     let q_no_order = r#"SELECT DISTINCT ?source WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4199,7 +4191,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] no ORDER BY: {:?}", t_no_order.elapsed());
 
     // Test 2: Flag-reifier probe (what we currently generate)
-    let t_flag = std::time::Instant::now();
+    let t_flag = web_time::Instant::now();
     let q_flag = r#"SELECT DISTINCT ?source ?_first_ts WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4212,7 +4204,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] flag-reifier ORDER BY: {:?}", t_flag.elapsed());
 
     // Test 3: Parent-reifier probe (uses the fully-bound parent IRI)
-    let t_parent = std::time::Instant::now();
+    let t_parent = web_time::Instant::now();
     let q_parent = r#"SELECT DISTINCT ?source ?_first_ts WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4228,7 +4220,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] parent-reifier ORDER BY: {:?}", t_parent.elapsed());
 
     // Test 4: Wildcard reifier (the old expensive pattern)
-    let t_wild = std::time::Instant::now();
+    let t_wild = web_time::Instant::now();
     let q_wild = r#"SELECT DISTINCT ?source ?_first_ts WHERE {
         <test://channel-2> <ad4m://has_child> ?source .
         ?source <flux://entry_type> <flux://has_message> .
@@ -4242,7 +4234,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
     eprintln!("[RAW] wildcard-reifier ORDER BY: {:?}", t_wild.elapsed());
 
     // Test 5: Full outer query (the actual generated pattern)
-    let t_full = std::time::Instant::now();
+    let t_full = web_time::Instant::now();
     let q_full = r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {
         {
             SELECT DISTINCT ?source ?_first_ts WHERE {
@@ -4291,7 +4283,7 @@ async fn test_perf_flux_message_parent_scope_paginated() {
         .map(|s| format!("<{s}>"))
         .collect::<Vec<_>>()
         .join(" ");
-    let t_outer = std::time::Instant::now();
+    let t_outer = web_time::Instant::now();
     let q_outer = format!(
         r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
         VALUES ?source {{ {source_values} }}
@@ -4446,6 +4438,68 @@ async fn test_full_model_query_order_by_property_string_signed_envelope() {
     assert_eq!(result.total_count.unwrap(), 3);
     assert_eq!(result.instances[0]["name"].as_str().unwrap(), "Alice");
     assert_eq!(result.instances[1]["name"].as_str().unwrap(), "Bob");
+}
+
+/// Dates sort by instant, not as text. The three values below sort `a, b, c` as text and
+/// `b, c, a` by instant (the offsets move `a` to the end). The store orders with an
+/// `xsd:dateTime` cast, and a read with no page orders the hydrated rows the same way.
+#[tokio::test]
+async fn test_order_by_date_property_sorts_by_instant_not_text() {
+    let store = SparqlStore::new(None).unwrap();
+    let ts = "1700000000000";
+    let dates = [
+        ("a", "2024-01-01T23:00:00-05:00"), // 2024-01-02T04:00Z
+        ("b", "2024-01-02T01:00:00+00:00"), // 2024-01-02T01:00Z
+        ("c", "2024-01-02T02:30:00+01:00"), // 2024-01-02T01:30Z
+    ];
+    let mut as_text: Vec<&str> = dates.iter().map(|(_, d)| *d).collect();
+    as_text.sort();
+    assert_eq!(
+        as_text,
+        [dates[0].1, dates[1].1, dates[2].1],
+        "text order is a, b, c"
+    );
+    for (id, date) in dates {
+        let item = format!("test://dated-{id}");
+        store
+            .add_link(&make_link(&item, "ns://type", "ns://dated", ts))
+            .unwrap();
+        store
+            .add_link(&make_link(&item, "ns://when", &signed_literal(date), ts))
+            .unwrap();
+    }
+    let shape_json = r#"{
+        "className": "Dated",
+        "properties": {
+            "type": { "predicate": "ns://type", "required": true, "flag": true, "initial": "ns://dated" },
+            "when": { "predicate": "ns://when", "required": false, "resolveLanguage": "literal" }
+        },
+        "relations": {}
+    }"#;
+    for limit in [Some(3), None] {
+        let result = fixture_query_from_json(
+            &store,
+            "Dated",
+            &ModelQueryInput {
+                limit,
+                order: Some(vec![("when".to_string(), OrderDirection::ASC)]),
+                ..Default::default()
+            },
+            shape_json,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = result
+            .instances
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["test://dated-b", "test://dated-c", "test://dated-a"],
+            "limit {limit:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -5121,7 +5175,7 @@ async fn test_sort_by_relation_property_desc() {
 /// Regression test: real-world literal storage wraps values in a signed
 /// expression envelope (`literal:json:{"author":...,"data":<value>,"proof":...}`),
 /// not a bare `literal:string:<value>`. The pagination subquery's sort-value
-/// extraction must unwrap that envelope via `fn/parse_literal` — a naive
+/// extraction must unwrap that envelope via `fn/expression_data` — a naive
 /// fixed-offset SUBSTR over the raw IRI string previously extracted the whole
 /// envelope blob instead, which happens to sort by the embedded `timestamp`
 /// field (since it precedes `data` in the JSON) rather than the actual value.
@@ -5330,7 +5384,7 @@ async fn test_sort_by_relation_property_with_missing_relation() {
 
 #[test]
 fn bench_indexed_literal_vs_str_filter() {
-    use std::time::Instant;
+    use web_time::Instant;
 
     // Skip in debug builds — comparing per-row function call to an index probe
     // is meaningless without optimisations.
@@ -5495,10 +5549,10 @@ async fn test_persistent_store_typed_literal_comparison() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "score".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(50.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -5522,10 +5576,10 @@ async fn test_persistent_store_typed_literal_comparison() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::String("Alpha".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -5549,13 +5603,13 @@ async fn test_persistent_store_typed_literal_comparison() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "name".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(Value::Array(vec![
                 Value::String("Alpha".to_string()),
                 Value::String("Beta".to_string()),
             ])),
             ..Default::default()
-        }),
+        })),
     );
     let result = fixture_query_from_json(
         &store,
@@ -5851,7 +5905,7 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
 /// classes alike.
 #[tokio::test]
 async fn test_subject_classes_of_batch() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
 
@@ -5864,7 +5918,12 @@ async fn test_subject_classes_of_batch() {
         ("ns://models/Untagged", "ns://models/UntaggedShape"),
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
         store
             .add_link(&make_link(uri, "ad4m://shape", shape_uri, "1"))
@@ -5929,11 +5988,12 @@ async fn test_subject_classes_of_batch() {
         "ns://c".to_string(),
         "ns://nothing".to_string(),
     ];
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &uris,
+        &[],
     )
     .unwrap();
 
@@ -5957,13 +6017,13 @@ async fn test_subject_classes_of_batch() {
 /// batch's query and every well-formed URI alongside it.
 #[tokio::test]
 async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     store
         .add_link(&make_link(
             "ns://models/TextBlock",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
             "1",
         ))
@@ -5995,11 +6055,12 @@ async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
         ":leading-colon".to_string(),
         "ns://b".to_string(),
     ];
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &uris,
+        &[],
     )
     .expect("the batch still resolves");
 
@@ -6023,12 +6084,17 @@ async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
 /// instances of that class.
 #[tokio::test]
 async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     for uri in ["ns://models/Broken", "ns://models/TextBlock"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -6061,11 +6127,12 @@ async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
         .add_link(&make_link("ns://a", "title", "literal:string:hi", "2"))
         .unwrap();
 
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .expect("the batch resolves");
 
@@ -6081,13 +6148,13 @@ async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
 /// asks and therefore what this has to agree with.
 #[tokio::test]
 async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     store
         .add_link(&make_link(
             "ns://models/TextBlock",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
             "1",
         ))
@@ -6111,11 +6178,12 @@ async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
         .add_link(&make_link("ns://a", "ns://flag", "ns://text_block", "2"))
         .unwrap();
 
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .unwrap();
 
@@ -6129,12 +6197,17 @@ async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
 /// is returned — ordered most specific first, but none of them dropped.
 #[tokio::test]
 async fn test_subject_classes_of_returns_every_class_most_specific_first() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     for uri in ["ns://models/Post", "ns://models/ImagePost"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -6174,11 +6247,12 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
         .add_link(&make_link("ns://a", "ns://text", "literal:string:hi", "2"))
         .unwrap();
 
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .unwrap();
 
@@ -6193,6 +6267,106 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
         Some("ImagePost"),
         "callers that can only act on one class take the head and get the derived one",
     );
+}
+
+/// The type index gives the same answer as the structural rule for the two cases pinned above:
+/// a flag without its required text is no instance, and an ImagePost is also a Post.
+#[tokio::test]
+async fn test_type_index_agrees_with_the_structural_rule() {
+    use crate::perspectives::sparql_store::type_index::{types_of, TypeRules, ALL_GRAPH};
+    use crate::perspectives::subject_classes_of::{
+        class_rules, subject_class_iris_of_with_pending,
+    };
+
+    let store = SparqlStore::new(None).unwrap();
+    let resolver = StaticShapeResolver::new();
+    resolver.register(
+        "TextBlock",
+        parse_shape_from_json(
+            r#"{"className":"TextBlock","properties":{
+                 "flag":{"predicate":"ns://flag","required":true,"flag":true,"initial":"ns://text_block"},
+                 "text":{"predicate":"ns://text","required":true}
+               },"relations":{}}"#,
+            "TextBlock",
+        )
+        .unwrap(),
+    );
+    resolver.register(
+        "Post",
+        parse_shape_from_json(
+            r#"{"className":"Post","properties":{
+                 "kind":{"predicate":"ns://kind","required":true,"flag":true,"initial":"ns://node"}
+               },"relations":{}}"#,
+            "Post",
+        )
+        .unwrap(),
+    );
+    resolver.register(
+        "ImagePost",
+        parse_shape_from_json(
+            r#"{"className":"ImagePost","properties":{
+                 "kind":{"predicate":"ns://kind","required":true,"flag":true,"initial":"ns://node"},
+                 "flag":{"predicate":"ns://flag","required":true,"flag":true,"initial":"ns://text_block"},
+                 "text":{"predicate":"ns://text","required":true}
+               },"relations":{}}"#,
+            "ImagePost",
+        )
+        .unwrap(),
+    );
+    let classes: Vec<String> = ["TextBlock", "Post", "ImagePost"]
+        .iter()
+        .map(|c| format!("ns://models/{c}"))
+        .collect();
+    for class in &classes {
+        store
+            .add_link(&make_link(
+                class,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
+            .unwrap();
+    }
+    store
+        .set_type_rules(TypeRules {
+            classes: class_rules(&resolver, classes),
+            ..TypeRules::default()
+        })
+        .unwrap();
+
+    // The flag alone: no class, in the index as in the structural read.
+    store
+        .add_link(&make_link("ns://a", "ns://flag", "ns://text_block", "2"))
+        .unwrap();
+    assert!(types_of(&store, ALL_GRAPH, "ns://a").is_empty());
+
+    // The required text and the node kind: every class it conforms to, in both reads.
+    store
+        .add_link(&make_link("ns://a", "ns://kind", "ns://node", "2"))
+        .unwrap();
+    store
+        .add_link(&make_link("ns://a", "ns://text", "literal:string:hi", "2"))
+        .unwrap();
+    let mut structural = subject_class_iris_of_with_pending(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        &store,
+        &resolver,
+        &["ns://a".to_string()],
+        &[],
+    )
+    .unwrap()
+    .remove("ns://a")
+    .unwrap();
+    structural.sort();
+    assert_eq!(
+        structural,
+        [
+            "ns://models/ImagePost",
+            "ns://models/Post",
+            "ns://models/TextBlock"
+        ]
+    );
+    assert_eq!(types_of(&store, ALL_GRAPH, "ns://a"), structural);
 }
 
 /// A disjunction filters in SPARQL, and keeps its ordering and limit.
@@ -6380,10 +6554,10 @@ async fn test_and_with_two_conditions_on_one_property() {
         "title":{"predicate":"ns://title","resolveLanguage":"literal"}},"relations":{}}"#;
 
     let contains = |v: &str| {
-        super::types::WhereCondition::Ops(super::types::WhereOps {
+        super::types::WhereCondition::Ops(Box::new(super::types::WhereOps {
             contains: Some(serde_json::Value::String(v.to_string())),
             ..Default::default()
-        })
+        }))
     };
 
     let query = ModelQueryInput {
@@ -6441,10 +6615,10 @@ async fn test_not_on_a_property_also_constrained_outside() {
         "title":{"predicate":"ns://title","resolveLanguage":"literal"}},"relations":{}}"#;
 
     let contains = |v: &str| {
-        super::types::WhereCondition::Ops(super::types::WhereOps {
+        super::types::WhereCondition::Ops(Box::new(super::types::WhereOps {
             contains: Some(serde_json::Value::String(v.to_string())),
             ..Default::default()
-        })
+        }))
     };
 
     // title contains "alpha" AND NOT title contains "beta"
@@ -6571,11 +6745,11 @@ async fn test_relation_quantifiers_filter_by_linked_records() {
             ModelQueryInput {
                 where_clause: Some(BTreeMap::from([(
                     "comments".to_string(),
-                    super::types::WhereCondition::Ops(super::types::WhereOps {
+                    super::types::WhereCondition::Ops(Box::new(super::types::WhereOps {
                         some,
                         none,
                         ..Default::default()
-                    }),
+                    })),
                 )])),
                 ..Default::default()
             }
@@ -6855,13 +7029,13 @@ async fn test_relation_quantifier_requires_the_target_class() {
     let query = ModelQueryInput {
         where_clause: Some(BTreeMap::from([(
             "comments".to_string(),
-            WhereCondition::Ops(super::types::WhereOps {
+            WhereCondition::Ops(Box::new(super::types::WhereOps {
                 some: Some(BTreeMap::from([(
                     "body".to_string(),
                     WhereCondition::String("spam".to_string()),
                 )])),
                 ..Default::default()
-            }),
+            })),
         )])),
         ..Default::default()
     };
@@ -6916,7 +7090,12 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         "we://models/ImageBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7018,8 +7197,14 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         .find(|c| c["id"] == "we://i/1")
         .expect("the image block");
 
-    assert_eq!(text["__subjectClass"].as_str(), Some("TextBlock"));
-    assert_eq!(image["__subjectClass"].as_str(), Some("ImageBlock"));
+    assert_eq!(
+        text["__subjectClass"].as_str(),
+        Some("we://models/TextBlock")
+    );
+    assert_eq!(
+        image["__subjectClass"].as_str(),
+        Some("we://models/ImageBlock")
+    );
     // The property that only exists on the concrete class — the thing a
     // base-class hydration silently drops.
     assert_eq!(text["text"].as_str(), Some("hello"));
@@ -7047,7 +7232,12 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
         "we://models/TextBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7135,7 +7325,10 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
     assert_eq!(children.len(), 1, "one link, one child");
 
     let child = &children[0];
-    assert_eq!(child["__subjectClass"].as_str(), Some("TextBlock"));
+    assert_eq!(
+        child["__subjectClass"].as_str(),
+        Some("we://models/TextBlock")
+    );
     // `text` exists only on the subclass, so its presence is the proof that the
     // subclass's shape did the hydrating and not the parent's.
     assert_eq!(child["text"].as_str(), Some("hello"));
@@ -7143,7 +7336,7 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
     // simply true, and it is reported.
     assert_eq!(
         child["__subjectClasses"],
-        serde_json::json!(["TextBlock", "Block"]),
+        serde_json::json!(["we://models/TextBlock", "we://models/Block"]),
         "the whole set, most specific first"
     );
 }
@@ -7171,7 +7364,12 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
         "we://models/TextBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7267,7 +7465,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
     assert_eq!(child["id"].as_str(), Some("we://b/1"));
     assert_eq!(
         child["__subjectClass"].as_str(),
-        Some("Bookmark"),
+        Some("we://models/Bookmark"),
         "the ranking ties, so the tie-break decides — and decides the same way everywhere"
     );
     assert_eq!(child["url"].as_str(), Some("https://ad4m.dev"));
@@ -7275,7 +7473,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
     // `TextBlock` for it directly.
     assert_eq!(
         child["__subjectClasses"],
-        serde_json::json!(["Bookmark", "TextBlock"])
+        serde_json::json!(["we://models/Bookmark", "we://models/TextBlock"])
     );
 }
 
@@ -7292,7 +7490,12 @@ async fn test_limit_on_a_polymorphic_include_is_rejected() {
 
     for uri in ["we://models/Collection", "we://models/TextBlock"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7368,7 +7571,12 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
         "we://models/ImagePost",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7456,7 +7664,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
 
     assert_eq!(
         entry["__subjectClass"].as_str(),
-        Some("Post"),
+        Some("we://models/Post"),
         "the caller named Post, and the target is one"
     );
     assert_eq!(entry["title"].as_str(), Some("Chocolate Cake"));
@@ -7465,7 +7673,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
     // preference was applied precisely because the head is not the chosen class.
     assert_eq!(
         entry["__subjectClasses"],
-        serde_json::json!(["ImagePost", "Post"]),
+        serde_json::json!(["we://models/ImagePost", "we://models/Post"]),
         "the whole set, still most specific first"
     );
 }
@@ -7483,7 +7691,12 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
 
     for uri in ["we://models/Feed", "we://models/Post", "we://models/Recipe"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7579,7 +7792,10 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
         .iter()
         .find(|e| e["id"] == "we://r/1")
         .expect("the unnamed class is still a member");
-    assert_eq!(recipe["__subjectClass"].as_str(), Some("Recipe"));
+    assert_eq!(
+        recipe["__subjectClass"].as_str(),
+        Some("we://models/Recipe")
+    );
     assert_eq!(recipe["ingredients"].as_str(), Some("flour, sugar"));
 }
 
@@ -7596,7 +7812,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected_even_with_no_targets() 
     store
         .add_link(&make_link(
             "we://models/Collection",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
             "1",
         ))
@@ -7693,7 +7909,12 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         "we://models/Board",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7808,8 +8029,11 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         .find(|c| c["id"] == "we://b/1")
         .expect("the board");
 
-    assert_eq!(collection["__subjectClass"].as_str(), Some("Collection"));
-    assert_eq!(board["__subjectClass"].as_str(), Some("Board"));
+    assert_eq!(
+        collection["__subjectClass"].as_str(),
+        Some("we://models/Collection")
+    );
+    assert_eq!(board["__subjectClass"].as_str(), Some("we://models/Board"));
     // The property that exists only on the concrete class — before this, both
     // took the same path through the declared target class and arrived empty.
     assert_eq!(collection["title"].as_str(), Some("Reading list"));
@@ -8537,10 +8761,10 @@ async fn a_level_walk_survives_a_where_clause_it_cannot_push_down() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "author".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::json!(["did:key:muted"])),
             ..Default::default()
-        }),
+        })),
     );
 
     let query = ModelQueryInput {
@@ -8633,10 +8857,10 @@ async fn global_limit_applies_when_the_filter_cannot_be_pushed() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "author".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::json!(["did:key:muted"])),
             ..Default::default()
-        }),
+        })),
     );
     let query = ModelQueryInput {
         parent: Some(traverse_scope(
@@ -8853,7 +9077,7 @@ const LOOSE_SHAPE_JSON: &str = r#"{
 fn lopsided_property_store() -> SparqlStore {
     let store = SparqlStore::new(None).unwrap();
     let mut t = 1000;
-    let mut link = |s: &str, p: &str, o: &str, t: &mut i32| {
+    let link = |s: &str, p: &str, o: &str, t: &mut i32| {
         *t += 1;
         store
             .add_link(&make_link(s, p, o, &format!("2026-01-01T00:00:{:04}Z", t)))
@@ -9058,10 +9282,10 @@ async fn a_per_anchor_limit_refuses_an_order_the_store_cannot_express() {
     let mut where_clause = BTreeMap::new();
     where_clause.insert(
         "author".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::json!(["did:key:muted"])),
             ..Default::default()
-        }),
+        })),
     );
     let unpushable_filter = ModelQueryInput {
         parent: Some(traverse_scope(
@@ -9349,8 +9573,15 @@ fn link_by(author: &str, source: &str, predicate: &str, target: &str, ts: &str) 
 }
 
 /// Role instance created at T0 (type + name by admin), one member added at T1
-/// by admin, and — when `revoked` — a tombstone on the instance at T2.
-fn seed_role(store: &SparqlStore, role: &str, member: &str, revoked: bool) {
+/// by admin, and — when `revoked` — a tombstone on the instance at T2, which
+/// the caller gets back: each one is signed fresh, so a test comparing a row
+/// against it needs the very link that landed, not a second mint of it.
+fn seed_role(
+    store: &SparqlStore,
+    role: &str,
+    member: &str,
+    revoked: bool,
+) -> Option<LinkExpression> {
     for l in [
         link_by(ROLE_ADMIN, role, "ad4m://type", "role://Reviewer", ROLE_T0),
         link_by(
@@ -9365,9 +9596,11 @@ fn seed_role(store: &SparqlStore, role: &str, member: &str, revoked: bool) {
         store.add_link(&l).unwrap();
     }
     if revoked {
-        store
-            .add_link(&link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2))
-            .unwrap();
+        let tombstone = link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2);
+        store.add_link(&tombstone).unwrap();
+        Some(tombstone)
+    } else {
+        None
     }
 }
 
@@ -9383,7 +9616,7 @@ fn links_query(keys: &[&str]) -> ModelQueryInput {
 /// the full signed link.
 ///
 /// Before `links` there was no way to reach it through the class layer at all:
-/// the instance query binds `VALUES ?predicate` to the shape's predicates and
+/// the instance query keeps `?predicate` to the shape's predicates and
 /// hydration drops the rest, so a revoked role kept voting unless the caller
 /// went around `model_query` to raw `get_links`. Fails on `dev`: `__links` is
 /// absent (the `links` key is ignored by deserialization).
@@ -9392,7 +9625,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     let store = SparqlStore::new(None).unwrap();
     let role = "role://instance/1";
     let member = "did:key:zMember";
-    seed_role(&store, role, member, true);
+    let tombstone = seed_role(&store, role, member, true).expect("seeded");
 
     let result = fixture_query_from_json(
         &store,
@@ -9417,7 +9650,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     // deserialize it and check the signature, which is what the flow engine's
     // revocation rule does.
     let parsed: LinkExpression = serde_json::from_value(rows[0].clone()).expect("LinkExpression");
-    assert_eq!(parsed, link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2));
+    assert_eq!(parsed, tombstone);
 }
 
 /// A `__links` row carries the link's status, spelled as `perspective.get`
@@ -9907,7 +10140,12 @@ async fn placement_fixture() -> (SparqlStore, StaticShapeResolver, std::sync::Ar
         "we://models/NoteBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
     for (p, target, ts) in [
@@ -10044,9 +10282,9 @@ async fn test_polymorphic_has_one_hydrates_as_one_record_of_its_own_class() {
         task.is_object(),
         "a to-one hydrates as one object, got {task}"
     );
-    assert_eq!(task["__subjectClass"], "TaskBlock");
+    assert_eq!(task["__subjectClass"], "we://models/TaskBlock");
     assert_eq!(task["title"], "ship");
-    assert_eq!(note["__subjectClass"], "NoteBlock");
+    assert_eq!(note["__subjectClass"], "we://models/NoteBlock");
     assert_eq!(note["text"], "hello");
 }
 
@@ -10295,4 +10533,122 @@ async fn a_stopped_getter_fails_the_call_instead_of_dropping_the_property() {
 
     let err = result.expect_err("a stopped getter must fail the call, not drop the property");
     assert!(err.to_string().contains("cancelled"), "{err}");
+}
+
+#[test]
+fn literal_flags_agree_and_failed_shape_refresh_uses_new_structure() {
+    use super::test_helpers::{flag, shape};
+    use crate::perspectives::{
+        sparql_store::{type_index::TypeRules, EvalStop},
+        subject_classes_of::*,
+    };
+    let store = SparqlStore::new(None).unwrap();
+    let class = "ns://models/Item";
+    store
+        .add_link(&make_link(
+            class,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://SubjectClass",
+            "1",
+        ))
+        .unwrap();
+    let uris = ["ns://a".to_string(), "ns://b".to_string()];
+    let pending_resolver = StaticShapeResolver::new();
+    pending_resolver.register(
+        "Item",
+        shape(class, vec![flag("flag", "ns://flag", "literal:string:a b")]),
+    );
+    let staged = subject_classes_of_with_pending(
+        &EvalStop::none(),
+        &store,
+        &pending_resolver,
+        &uris,
+        &[(
+            uris[0].clone(),
+            "ns://flag".into(),
+            "literal:string:a b".into(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(staged.get(&uris[0]), Some(&vec!["Item".to_string()]));
+    let values = ["literal:string:hello", "literal:number:42"];
+    for (uri, value) in uris.iter().zip(values) {
+        store
+            .add_link(&make_link(uri, "ns://flag", value, "2"))
+            .unwrap();
+    }
+    for (i, value) in values.iter().enumerate() {
+        let resolver = StaticShapeResolver::new();
+        resolver.register("Item", shape(class, vec![flag("flag", "ns://flag", value)]));
+        let expected =
+            subject_classes_of_with_pending(&EvalStop::none(), &store, &resolver, &uris, &[])
+                .unwrap();
+        assert_eq!(expected.get(&uris[i]), Some(&vec!["Item".to_string()]));
+        let stale = store.invalidate_types();
+        let generation = store.invalidate_types();
+        assert!(store
+            .publish_types(generation, Err(anyhow::anyhow!("shape read failed")))
+            .is_err());
+        store
+            .publish_types(stale, Ok(TypeRules::default()))
+            .unwrap();
+        assert!(store.types_dirty());
+        assert_eq!(
+            indexed_subject_classes_of(&store, &resolver, &uris),
+            expected
+        );
+        store
+            .publish_types(
+                generation,
+                Ok(TypeRules {
+                    classes: class_rules(&resolver, [class.to_string()]),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(!store.types_dirty());
+        assert_eq!(
+            indexed_subject_classes_of(&store, &resolver, &uris),
+            expected
+        );
+    }
+}
+
+#[test]
+fn missing_rule_checks_flag_structurally() {
+    struct Missing;
+    impl super::types::ShapeResolver for Missing {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn get_shape(&self, _: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error> {
+            unreachable!()
+        }
+    }
+    let store = SparqlStore::new(None).unwrap();
+    store
+        .add_link(&make_link("ns://a", "ns://flag", "literal:number:42", "1"))
+        .unwrap();
+    let shape = super::test_helpers::shape(
+        "ns://Item",
+        vec![super::test_helpers::flag(
+            "flag",
+            "ns://flag",
+            "literal:number:42",
+        )],
+    );
+    let pattern = super::sparql_builder::class_member(
+        &shape,
+        LinkGuard::default(),
+        "?s",
+        true,
+        Some(&Missing),
+    );
+    let rows = store
+        .query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &format!("SELECT ?s WHERE {{ {pattern} }}"),
+        )
+        .unwrap();
+    assert!(rows.contains("ns://a"), "{rows}");
 }

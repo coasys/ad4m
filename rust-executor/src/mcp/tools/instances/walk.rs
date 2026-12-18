@@ -6,7 +6,7 @@
 //! walk when a class declares it as a forward relation with a target class.
 //! No class name and no predicate is known in advance.
 
-use super::run_model_query;
+use crate::perspectives::instances::run_model_query_stopped;
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::ACTIVITY_ORDER_KEY;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
@@ -135,10 +135,7 @@ pub(crate) fn outline_row(shape: &ModelShape, instance: &Value) -> Value {
 pub(crate) async fn class_shapes(
     perspective: &PerspectiveInstance,
 ) -> Vec<(String, Arc<ModelShape>)> {
-    let mut names = perspective
-        .get_subject_classes_from_shacl()
-        .await
-        .unwrap_or_default();
+    let mut names = perspective.class_names().unwrap_or_default();
     names.sort();
     names.dedup();
     names
@@ -187,6 +184,7 @@ impl Neighbour {
 /// of `classes`: one model query per (class, relation), filtered on the
 /// relation value, as `instance_query(filter: {relation: node})` does.
 pub(crate) async fn rows_pointing_to(
+    stop: &crate::perspectives::sparql_store::EvalStop,
     perspective: &PerspectiveInstance,
     classes: &[(String, Arc<ModelShape>)],
     node: &str,
@@ -202,7 +200,7 @@ pub(crate) async fn rows_pointing_to(
                 "where": { relation: node },
                 "properties": properties,
             });
-            let (rows, _) = run_model_query(perspective, class_name, &query).await?;
+            let (rows, _) = run_model_query_stopped(stop, perspective, class_name, &query).await?;
             for row in rows {
                 let Some(id) = row["id"].as_str() else {
                     continue;
@@ -224,6 +222,7 @@ pub(crate) async fn rows_pointing_to(
 /// Fill in the class and title of the containment children in `rows` that
 /// have none: the first class (by name) that has an instance at the id.
 pub(crate) async fn name_children(
+    stop: &crate::perspectives::sparql_store::EvalStop,
     perspective: &PerspectiveInstance,
     classes: &[(String, Arc<ModelShape>)],
     rows: &mut [Neighbour],
@@ -243,7 +242,7 @@ pub(crate) async fn name_children(
             "where": { "id": ids },
             "properties": properties,
         });
-        let (found, _) = run_model_query(perspective, class_name, &query).await?;
+        let (found, _) = run_model_query_stopped(stop, perspective, class_name, &query).await?;
         for instance in found {
             let Some(id) = instance["id"].as_str() else {
                 continue;

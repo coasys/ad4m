@@ -1,108 +1,76 @@
-import { ref, effect, shallowRef, watch } from "vue";
+import { computed, onScopeDispose, shallowRef, watch } from "vue";
 import { Ad4mClient, PerspectiveProxy } from "@coasys/ad4m";
+import { useLive } from "./useLive";
 
 type UUID = string;
 
-const perspectives = shallowRef<{ [x: UUID]: PerspectiveProxy }>({});
-const neighbourhoods = shallowRef<{ [x: UUID]: PerspectiveProxy }>({});
-const onAddedLinkCbs = ref<Function[]>([]);
-const onRemovedLinkCbs = ref<Function[]>([]);
-const hasFetched = ref(false);
-
-watch(
-  () => perspectives.value,
-  (newPers) => {
-    neighbourhoods.value = Object.keys(newPers).reduce((acc, key) => {
-      if (newPers[key]?.sharedUrl) {
-        return {
-          ...acc,
-          [key]: newPers[key],
-        };
-      } else {
-        return acc;
-      }
-    }, {});
-  },
-  { immediate: true }
-);
-
-function addListeners(p: PerspectiveProxy) {
-  p.on("link-added", ({ link }) => {
-    onAddedLinkCbs.value.forEach((cb) => {
-      cb(p, link);
-    });
-  });
-
-  p.on("link-removed", ({ link }) => {
-    onRemovedLinkCbs.value.forEach((cb) => {
-      cb(p, link);
-    });
-  });
-}
-
+/**
+ * The agent's perspectives, read from the client's mirror: the executor's
+ * `perspective-added`, `-updated` and `-removed` events change the list, a reconnect
+ * reloads it. Calls with one client share the list and its proxies; two clients share
+ * nothing. Link callbacks fire for every perspective listed.
+ */
 export function usePerspectives(client: Ad4mClient) {
-  effect(async () => {
-    if (hasFetched.value) return;
-    // First component that uses this hook will set this to true,
-    // so the next components will not fetch and add listeners
-    hasFetched.value = true;
+  const snapshot = useLive(client.perspective.all());
+  const perspectives = shallowRef<{ [x: UUID]: PerspectiveProxy }>({});
+  const onAddedLinkCbs: Function[] = [];
+  const onRemovedLinkCbs: Function[] = [];
+  /** Per listed proxy, what releases this call's link listeners. The proxy is shared. */
+  const listening = new Map<PerspectiveProxy, (() => void)[]>();
 
-    // Get all perspectives
-    const allPerspectives = await client.perspective.all();
+  const addListeners = (p: PerspectiveProxy) => [
+    p.on("link-added", ({ link }) => {
+      onAddedLinkCbs.forEach((cb) => {
+        cb(p, link);
+      });
+    }),
 
-    perspectives.value = allPerspectives.reduce((acc, p) => {
-      return { ...acc, [p.uuid]: p };
-    }, {});
+    p.on("link-removed", ({ link }) => {
+      onRemovedLinkCbs.forEach((cb) => {
+        cb(p, link);
+      });
+    }),
 
-    // Add each perspective to our state
-    allPerspectives.forEach((p) => {
-      addListeners(p);
-    });
+    // An update replaces a link: the old one leaves, the new one arrives.
+    p.on("link-updated", ({ oldLink, newLink }) => {
+      onRemovedLinkCbs.forEach((cb) => cb(p, oldLink));
+      onAddedLinkCbs.forEach((cb) => cb(p, newLink));
+    }),
+  ];
 
-    client.on("perspective-updated", async ({ perspective: handle }) => {
-      const perspective = await client.perspective.byUUID(handle.uuid);
+  /** Releases the listeners of every proxy that is not in `keep`. */
+  function releaseAllBut(keep: Set<PerspectiveProxy>) {
+    for (const [p, releases] of listening) {
+      if (keep.has(p)) continue;
+      releases.forEach((release) => release());
+      listening.delete(p);
+    }
+  }
 
-      if (perspective) {
-        perspectives.value = {
-          ...perspectives.value,
-          [handle.uuid]: perspective,
-        };
-      }
-    });
+  watch(
+    () => snapshot.value.value,
+    (listed) => {
+      if (!listed) return;
+      releaseAllBut(new Set(listed));
+      for (const p of listed) if (!listening.has(p)) listening.set(p, addListeners(p));
+      perspectives.value = Object.fromEntries(listed.map((p) => [p.uuid, p]));
+    },
+    { immediate: true }
+  );
 
-    // Add new incoming perspectives
-    client.on("perspective-added", async ({ perspective: handle }) => {
-      const perspective = await client.perspective.byUUID(handle.uuid);
+  // The listeners go with the calling effect scope.
+  onScopeDispose(() => releaseAllBut(new Set()));
 
-      if (perspective) {
-        perspectives.value = {
-          ...perspectives.value,
-          [handle.uuid]: perspective,
-        };
-        addListeners(perspective);
-      }
-    });
-
-    // Remove new deleted perspectives
-    client.on("perspective-removed", ({ perspectiveUuid: uuid }) => {
-      perspectives.value = Object.keys(perspectives.value).reduce(
-        (acc, key) => {
-          const p = perspectives.value[key];
-          return key === uuid ? acc : { ...acc, [key]: p };
-        },
-        {}
-      );
-    });
-  }, {});
-
-  function fetchPerspectives() {}
+  const neighbourhoods = computed(() =>
+    Object.fromEntries(Object.entries(perspectives.value).filter(([, p]) => p.sharedUrl))
+  );
 
   function onLinkAdded(cb: Function) {
-    onAddedLinkCbs.value.push(cb);
+    onAddedLinkCbs.push(cb);
   }
 
   function onLinkRemoved(cb: Function) {
-    onRemovedLinkCbs.value.push(cb);
+    onRemovedLinkCbs.push(cb);
   }
 
   return { perspectives, neighbourhoods, onLinkAdded, onLinkRemoved };

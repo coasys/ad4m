@@ -20,7 +20,12 @@
 //!   3. Ask the configured LLM (`AIService::prompt` on the task registered by
 //!      `ensure_interpretation_task`), retrying the parse a few times because local
 //!      models emit half-valid JSON (`retry_interpretation_parse` +
-//!      `parse_interpretation_response` -> `ProposedInstance`s).
+//!      `parse_interpretation_response` -> `ProposedInstance`s). A parsed answer
+//!      with nothing in it, on a pass that had transcript items, is asked once
+//!      more, and that call does not nest the thinking-off retry. If thinking
+//!      is already off, the ask adds one line that the transcript contains
+//!      items to classify. An answer that named instances and then lost them
+//!      as already present or as no-op updates is not asked again.
 //!   4. Drop anything already present (`filter_already_present`, order-preserving),
 //!      then plan the writes (`plan_interpretation_ops_with_context`): a proposal
 //!      carrying an `id` becomes an `Update`, otherwise a `Create`, and relation
@@ -46,10 +51,6 @@ mod graph;
 #[cfg(test)]
 mod harness_pass_tests;
 mod overflow;
-pub(crate) use overflow::SliceScopeLink;
-pub(crate) use run::{
-    run_interpretation_observed_linked, run_interpretation_with_strategy_and_model_linked,
-};
 pub(crate) mod overlay;
 mod parse;
 mod prompt;

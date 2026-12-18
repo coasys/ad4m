@@ -289,7 +289,7 @@ fn topic_of_mark(mark: Mark) -> Option<String> {
 /// One pass of one arm, measured and printed.
 async fn one_pass(arm: &str, run: usize) {
     let (mut p, shapes, ctx) = fixture().await;
-    let uuid = p.persisted.lock().await.uuid.clone();
+    let uuid = p.persisted.load().uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), p.clone());
     let transcript: Vec<TranscriptTurn> = BATCH
         .iter()
@@ -346,6 +346,7 @@ async fn one_pass(arm: &str, run: usize) {
             &DedupStrategy::default(),
             false,
             Some(counting.clone()),
+            &[],
         )
         .await
     };
