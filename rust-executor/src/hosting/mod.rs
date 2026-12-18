@@ -126,11 +126,12 @@ pub trait HostEnv: Send + Sync {
         tenant_id: &str,
         previous_did: Option<&str>,
     ) -> Result<(String, String), String>;
-    /// Moves the kept account of a rejoin and its data from `previous_did` (empty when the
-    /// record kept none) to the new key `device_did`, with its credits, perspectives,
-    /// notifications, flow bookkeeping, tasks, AI sessions and billing rows. A move that fails
-    /// puts the account back under `previous_did`.
-    async fn move_kept_account(&self, previous_did: &str, device_did: &str) -> Result<(), String>;
+    /// Moves the kept account of a rejoin and its data from the DID `from` (empty when the
+    /// record kept none) to the DID `to`, with its credits, perspectives, notifications, flow
+    /// bookkeeping, tasks, AI sessions and billing rows. It runs from the previous key to the
+    /// new one, and, to undo a move, the other way. Run again after a failure or a stop it
+    /// moves what is left, so a caller finishes or reverses an interrupted move by calling it.
+    async fn move_kept_account(&self, from: &str, to: &str) -> Result<(), String>;
     /// Whether a `users` account is keyed by `did`.
     fn holds_account(&self, did: &str) -> Result<bool, String>;
     /// Claims `offer` for the tenant's device key (`ClaimService::claim_for_tenant`).
@@ -139,6 +140,8 @@ pub trait HostEnv: Send + Sync {
     async fn key_standing(&self, did_scid: &str, device_did: &str) -> KeyStanding;
     /// Records that the agent `device_did` speaks for `did_scid` (key login finds it there).
     fn bind_device(&self, device_did: &str, did_scid: &str, now: u64) -> Result<(), String>;
+    /// Removes the record that the agent `device_did` speaks for a person (the key stays).
+    fn unbind_device(&self, device_did: &str) -> Result<(), String>;
     /// Ends the tenant's sessions and its binding, then destroys its wallet key (saved).
     fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String>;
     /// Removes the key (`(did, key name)`, when it was made) of a first join that did not

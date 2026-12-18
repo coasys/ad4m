@@ -47,6 +47,14 @@ struct FakeEnv {
     accounts: Mutex<std::collections::HashSet<String>>,
     /// Whether `move_kept_account` fails (and leaves the account where it was).
     fail_move: Mutex<bool>,
+    /// Whether the move to the new key moves the account, then fails.
+    partial_move: Mutex<bool>,
+    /// Whether the move back to the old key fails.
+    fail_move_back: Mutex<bool>,
+    /// Whether the move to the new key never answers.
+    pend_move: Mutex<bool>,
+    /// What `bind_device` does first, once: a change another call made while the bind was out.
+    on_bind: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 const T0: u64 = 1_000_000;
@@ -79,6 +87,10 @@ impl FakeEnv {
             fill_on_standing: Mutex::new(None),
             accounts: Mutex::new(Default::default()),
             fail_move: Mutex::new(false),
+            partial_move: Mutex::new(false),
+            fail_move_back: Mutex::new(false),
+            pend_move: Mutex::new(false),
+            on_bind: Mutex::new(None),
         }
     }
 
@@ -141,14 +153,29 @@ impl HostEnv for FakeEnv {
         }
         Ok((format!("key-{n}"), format!("did:key:dev{n}")))
     }
-    async fn move_kept_account(&self, previous_did: &str, device_did: &str) -> Result<(), String> {
-        if *self.fail_move.lock().unwrap() {
-            return Err("the kept data did not move".into());
+    async fn move_kept_account(&self, from: &str, to: &str) -> Result<(), String> {
+        // The move to the key the latest `make_device` made is the forward one; any other is
+        // the move back to the key the tenant had.
+        let forward = to == format!("did:key:dev{}", *self.made.lock().unwrap());
+        if forward {
+            if *self.fail_move.lock().unwrap() {
+                return Err("the kept data did not move".into());
+            }
+            if *self.pend_move.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
+        } else if *self.fail_move_back.lock().unwrap() {
+            return Err("the kept data did not move back".into());
         }
-        self.note(format!("move {previous_did} {device_did}"));
-        let mut accounts = self.accounts.lock().unwrap();
-        accounts.remove(previous_did);
-        accounts.insert(device_did.to_string());
+        self.note(format!("move {from} {to}"));
+        {
+            let mut accounts = self.accounts.lock().unwrap();
+            accounts.remove(from);
+            accounts.insert(to.to_string());
+        }
+        if forward && *self.partial_move.lock().unwrap() {
+            return Err("the kept data moved in part".into());
+        }
         Ok(())
     }
     fn holds_account(&self, did: &str) -> Result<bool, String> {
@@ -175,7 +202,14 @@ impl HostEnv for FakeEnv {
         }
         *self.standing.lock().unwrap()
     }
+    fn unbind_device(&self, device_did: &str) -> Result<(), String> {
+        self.note(format!("unbind {device_did}"));
+        Ok(())
+    }
     fn bind_device(&self, device_did: &str, did_scid: &str, _now: u64) -> Result<(), String> {
+        if let Some(change) = self.on_bind.lock().unwrap().take() {
+            change();
+        }
         if *self.fail_bind.lock().unwrap() {
             return Err("store busy".into());
         }
@@ -1014,6 +1048,7 @@ async fn a_pending_record_without_a_device_expires_too() {
         activated_at: None,
         detached_at: None,
         pending_expires_at: Some(T0 + PENDING_SECS),
+        moving_to: None,
     };
     db_backend().insert_tenant(&row).unwrap();
     assert!(sweep_pending(&env).await.unwrap().expired.is_empty());
@@ -1475,6 +1510,7 @@ async fn a_held_tenant_does_not_take_a_slot_that_filled_during_the_key_check() {
         activated_at: Some(T0),
         detached_at: None,
         pending_expires_at: None,
+        moving_to: None,
     });
     assert_eq!(
         join_from(&env, "g", None, "did:key:guest-g")
@@ -1826,11 +1862,14 @@ async fn an_email_tenants_leave_ends_its_key_and_deletes_its_account() {
 
 // ---- The email sign-up as one step ------------------------------------------------------------
 
+/// [`sign_up_email_tenant`] with a `create` that makes the account `did` as `create_local_user`
+/// does: the key, then `record`, then the login (counted in `logins`).
 fn sign_up(
     env: &FakeEnv,
     operator: bool,
     did: &str,
     published: &std::sync::atomic::AtomicU32,
+    logins: &std::sync::atomic::AtomicU32,
 ) -> Result<String, HostRefusal> {
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1838,9 +1877,11 @@ fn sign_up(
         .block_on(sign_up_email_tenant(
             env,
             operator,
-            || {
+            |record| {
                 // The time a password hash takes: every sign-up has passed the check by now.
                 std::thread::sleep(std::time::Duration::from_millis(30));
+                record(did)?;
+                logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok((did.to_string(), ()))
             },
             |_, _| {
@@ -1860,11 +1901,20 @@ fn concurrent_email_sign_ups_do_not_overshoot_the_cap() {
     .unwrap();
     let env = FakeEnv::new();
     let published = std::sync::atomic::AtomicU32::new(0);
+    let logins = std::sync::atomic::AtomicU32::new(0);
     let answers: Vec<_> = std::thread::scope(|s| {
         let spawned: Vec<_> = (0..6)
             .map(|i| {
-                let (env, published) = (&env, &published);
-                s.spawn(move || sign_up(env, false, &format!("did:key:email-c{i}"), published))
+                let (env, published, logins) = (&env, &published, &logins);
+                s.spawn(move || {
+                    sign_up(
+                        env,
+                        false,
+                        &format!("did:key:email-c{i}"),
+                        published,
+                        logins,
+                    )
+                })
             })
             .collect();
         spawned.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1893,10 +1943,11 @@ fn the_operator_adds_an_email_account_on_a_full_host() {
     .unwrap();
     let env = FakeEnv::new();
     let published = std::sync::atomic::AtomicU32::new(0);
-    sign_up(&env, true, "did:key:email-op1", &published).unwrap();
-    sign_up(&env, true, "did:key:email-op2", &published).unwrap();
+    let logins = std::sync::atomic::AtomicU32::new(0);
+    sign_up(&env, true, "did:key:email-op1", &published, &logins).unwrap();
+    sign_up(&env, true, "did:key:email-op2", &published, &logins).unwrap();
     assert_eq!(
-        sign_up(&env, false, "did:key:email-op3", &published).unwrap_err(),
+        sign_up(&env, false, "did:key:email-op3", &published, &logins).unwrap_err(),
         HostRefusal::SignupsClosed
     );
     assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1920,18 +1971,61 @@ fn a_sign_up_whose_record_fails_takes_the_account_and_its_key_out_and_publishes_
             activated_at: Some(T0),
             detached_at: None,
             pending_expires_at: None,
+            moving_to: None,
         })
         .unwrap();
     let published = std::sync::atomic::AtomicU32::new(0);
+    let logins = std::sync::atomic::AtomicU32::new(0);
     assert_eq!(
-        sign_up(&env, false, "did:key:email-dup", &published).unwrap_err(),
+        sign_up(&env, false, "did:key:email-dup", &published, &logins).unwrap_err(),
         HostRefusal::AlreadyATenant
+    );
+    assert_eq!(
+        logins.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no login is written for an account without its record"
     );
     assert!(
         env.calls()
             .contains(&"undo did:key:email-dup key=true".to_string()),
         "{:?}",
         env.calls()
+    );
+    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_sign_up_whose_cleanup_fails_too_leaves_no_account_to_sign_in_to() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    db_backend()
+        .insert_tenant(&TenantRow {
+            id: "t-taken".into(),
+            did_scid: "did:key:email-stuck".into(),
+            device_key_name: None,
+            device_did: None,
+            state: TenantState::Active.as_str().into(),
+            joined_via: JoinRoute::Anyone.json(),
+            created_at: T0,
+            activated_at: Some(T0),
+            detached_at: None,
+            pending_expires_at: None,
+            moving_to: None,
+        })
+        .unwrap();
+    // Taking the key back out fails as well.
+    *env.fail_undo.lock().unwrap() = Some("did:key:email-stuck".into());
+    let published = std::sync::atomic::AtomicU32::new(0);
+    let logins = std::sync::atomic::AtomicU32::new(0);
+    assert_eq!(
+        sign_up(&env, false, "did:key:email-stuck", &published, &logins).unwrap_err(),
+        HostRefusal::AlreadyATenant
+    );
+    assert_eq!(
+        logins.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the login is written only after the record"
     );
     assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
@@ -2101,4 +2195,287 @@ async fn a_held_device_may_call_host_join_but_a_leaving_one_may_not() {
         admit_call("did:key:guest-2", "host.join", false),
         Err(HostRefusal::NotAdmitted)
     );
+}
+
+// ---- An activation is for the attempt it was decided on ------------------------------------------
+
+#[tokio::test]
+async fn a_pending_row_that_a_retry_replaced_during_the_bind_is_not_activated() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let joined = join_as(&env, "a", None).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    // A retry gives the row a new device while the sweep binds the old one.
+    let id = joined.tenant_id.clone();
+    *env.on_bind.lock().unwrap() = Some(Box::new(move || {
+        let mut row = row_of(&id).row;
+        row.device_did = Some("did:key:retry".into());
+        assert!(db_backend()
+            .transition_tenant(&id, &["pending"], &row)
+            .unwrap());
+    }));
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    let now = row_of(&joined.tenant_id);
+    assert_eq!(now.state, TenantState::Pending, "the retry's row stays");
+    assert_eq!(now.row.device_did.as_deref(), Some("did:key:retry"));
+    assert!(
+        env.calls()
+            .contains(&format!("unbind {}", joined.device_did)),
+        "the bind of the replaced attempt is undone: {:?}",
+        env.calls()
+    );
+    assert!(env.events().is_empty(), "no tenant joined");
+}
+
+#[tokio::test]
+async fn the_device_is_bound_while_the_row_is_pending_and_the_write_follows() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let joined = join_as(&env, "a", None).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    let at_bind = std::sync::Arc::new(Mutex::new(None));
+    let (id, seen) = (joined.tenant_id.clone(), at_bind.clone());
+    *env.on_bind.lock().unwrap() = Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(row_of(&id).state);
+    }));
+    assert_eq!(
+        sweep_pending(&env).await.unwrap().activated,
+        vec![joined.tenant_id.clone()]
+    );
+    assert_eq!(
+        *at_bind.lock().unwrap(),
+        Some(TenantState::Pending),
+        "the bind comes before the row turns Active"
+    );
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("unbind ")),
+        "{:?}",
+        env.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_held_promotion_that_loses_its_row_spends_no_invite_and_unbinds_nothing() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
+    let (invite_id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    // The record leaves `held` while the promotion binds the device.
+    *env.on_bind.lock().unwrap() = Some(Box::new(|| {
+        let mut row = row_of("did:key:guest-1").row;
+        row.state = TenantState::Detached.as_str().into();
+        assert!(db_backend()
+            .transition_tenant("did:key:guest-1", &["held"], &row)
+            .unwrap());
+    }));
+    assert_eq!(
+        join_from(&env, "g", Some(&secret), "did:key:guest-1")
+            .await
+            .unwrap_err(),
+        HostRefusal::AlreadyATenant
+    );
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Detached);
+    assert_eq!(
+        db_backend().invite(&invite_id).unwrap().unwrap().used_by,
+        None,
+        "the invite is spent with the promotion or not at all"
+    );
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("unbind ")),
+        "a held device was bound when it was claimed: {:?}",
+        env.calls()
+    );
+}
+
+// ---- A move of kept data is finished or reversed ----------------------------------------------------
+
+/// A tenant `a` that left keeping its data, so a join of `a` is a rejoin: the old key
+/// `did:key:dev1` holds the account, and the rejoin makes `did:key:dev2`.
+async fn kept_tenant(env: &FakeEnv) -> JoinResult {
+    let first = active(env, "a").await;
+    leave(env, &first.tenant_id, true).await.unwrap();
+    first
+}
+
+#[tokio::test]
+async fn a_rejoin_whose_move_stops_part_way_gives_the_data_back_to_the_old_key() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+
+    *env.partial_move.lock().unwrap() = true;
+    assert!(join_as(&env, "a", None).await.is_err());
+    let back = row_of(&first.tenant_id);
+    assert_eq!(back.state, TenantState::Detached);
+    assert_eq!(
+        back.row.device_did.as_deref(),
+        Some(first.device_did.as_str()),
+        "the record names the key that owns the data again"
+    );
+    assert_eq!(back.row.moving_to, None);
+    assert!(env.holds_account(&first.device_did).unwrap());
+    assert!(!env.holds_account("did:key:dev2").unwrap());
+    assert!(
+        env.calls()
+            .contains(&"move did:key:dev2 did:key:dev1".to_string()),
+        "the part that moved goes back: {:?}",
+        env.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_move_back_that_fails_leaves_the_marker_and_the_sweep_finishes_it() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+
+    *env.partial_move.lock().unwrap() = true;
+    *env.fail_move_back.lock().unwrap() = true;
+    assert!(join_as(&env, "a", None).await.is_err());
+    let stuck = row_of(&first.tenant_id);
+    assert_eq!(
+        stuck.state,
+        TenantState::Pending,
+        "the record is not given up"
+    );
+    assert_eq!(stuck.row.moving_to.as_deref(), Some("did:key:dev2"));
+
+    // Valid key, move outstanding: the row does not turn Active.
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+
+    // The move back works again, and the pass at the expiry finishes it.
+    *env.fail_move_back.lock().unwrap() = false;
+    *env.partial_move.lock().unwrap() = false;
+    env.advance(PENDING_SECS + 1);
+    assert_eq!(
+        sweep_pending(&env).await.unwrap().expired,
+        vec![first.tenant_id.clone()]
+    );
+    let back = row_of(&first.tenant_id);
+    assert_eq!(back.state, TenantState::Detached);
+    assert_eq!(
+        back.row.device_did.as_deref(),
+        Some(first.device_did.as_str())
+    );
+    assert_eq!(back.row.moving_to, None);
+    assert!(env.holds_account(&first.device_did).unwrap());
+}
+
+#[tokio::test]
+async fn a_rejoin_whose_move_never_answers_is_not_activated_and_is_reversed_at_its_expiry() {
+    use futures::FutureExt;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+
+    *env.pend_move.lock().unwrap() = true;
+    // The join is stopped at the move (the process ends there): the record carries the target.
+    assert!(join_as(&env, "a", None).now_or_never().is_none());
+    let stuck = row_of(&first.tenant_id);
+    assert_eq!(stuck.state, TenantState::Pending);
+    assert_eq!(stuck.row.moving_to.as_deref(), Some("did:key:dev2"));
+
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    assert_eq!(
+        sweep_pending(&env).await.unwrap(),
+        SweepReport::default(),
+        "no Active tenant while the data may be in two places"
+    );
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+
+    *env.pend_move.lock().unwrap() = false;
+    env.advance(PENDING_SECS + 1);
+    assert_eq!(
+        sweep_pending(&env).await.unwrap().expired,
+        vec![first.tenant_id.clone()]
+    );
+    let back = row_of(&first.tenant_id);
+    assert_eq!(back.state, TenantState::Detached);
+    assert_eq!(
+        back.row.device_did.as_deref(),
+        Some(first.device_did.as_str())
+    );
+    assert!(env.holds_account(&first.device_did).unwrap());
+}
+
+#[tokio::test]
+async fn a_rejoin_that_finishes_its_move_clears_the_marker_and_may_activate() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+    let joined = join_as(&env, "a", None).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).row.moving_to, None);
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    assert_eq!(
+        sweep_pending(&env).await.unwrap().activated,
+        vec![joined.tenant_id]
+    );
+}
+
+// ---- The last slot --------------------------------------------------------------------------------
+
+/// An email sign-up and a `host.join` that race for the last slot: exactly one gets it.
+#[test]
+fn an_email_sign_up_and_a_join_that_race_for_the_last_slot_leave_exactly_one_winner() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    env.knows(&did("racer"));
+    let start = std::sync::Barrier::new(2);
+    let (email, joined) = std::thread::scope(|s| {
+        let email = s.spawn(|| {
+            start.wait();
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(sign_up_email_tenant(
+                    &env,
+                    false,
+                    |record| {
+                        record("did:key:email-racer")?;
+                        Ok(("did:key:email-racer".to_string(), ()))
+                    },
+                    |_, _| {},
+                ))
+        });
+        let join = s.spawn(|| {
+            start.wait();
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(join_as(&env, "racer", None))
+        });
+        (email.join().unwrap(), join.join().unwrap())
+    });
+    assert_eq!(
+        email.is_ok() as u32 + joined.is_ok() as u32,
+        1,
+        "{email:?} {joined:?}"
+    );
+    let refusal = match (email, joined) {
+        (Ok(_), Err(e)) => e,
+        (Err(e), Ok(_)) => e,
+        both => panic!("exactly one wins: {both:?}"),
+    };
+    assert_eq!(refusal, HostRefusal::HostFull);
+    assert_eq!(db_backend().count_serving_tenants().unwrap(), 1);
 }

@@ -139,7 +139,7 @@ async fn create_user(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     let did = crate::hosting::tenants::sign_up_email_tenant(
         &env,
         operator,
-        || um::create_local_user(&email, &body.password),
+        |record| um::create_local_user(&email, &body.password, record),
         |did, record| um::publish_user(&email, did, record),
     )
     .await?;

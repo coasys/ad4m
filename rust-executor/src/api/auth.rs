@@ -282,6 +282,7 @@ mod session_tests {
             activated_at: Some(11),
             detached_at: None,
             pending_expires_at: None,
+            moving_to: None,
         };
         db.insert_tenant(&held).unwrap();
 

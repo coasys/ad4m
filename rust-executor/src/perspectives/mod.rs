@@ -142,8 +142,33 @@ pub struct SerializedPerspective {
 static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
+/// The uuids of the perspectives the start-up (`initialize_from_db`) could not open. They stay in
+/// the database; nothing that deletes a perspective's files may count them as handled.
+pub static FAILED_TO_OPEN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Records that perspective `uuid` did not open (or, with `opened`, that it does now).
+pub(crate) fn note_open(uuid: &str, opened: bool) {
+    let mut failed = FAILED_TO_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if opened {
+        failed.remove(uuid);
+    } else {
+        failed.insert(uuid.to_string());
+    }
+}
+
+/// Whether the start-up could not open perspective `uuid`.
+pub fn failed_to_open(uuid: &str) -> bool {
+    FAILED_TO_OPEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(uuid)
+}
+
 /// Opens every perspective in the database at start-up and marks them opened once all the
-/// tasks have ended, whether each opened or not (see [`opened`]).
+/// tasks have ended, whether each opened or not (see [`opened`]). A perspective that did not
+/// open is listed by [`failed_to_open`].
 pub fn open_at_start() {
     let tasks = initialize_from_db();
     crate::rt::spawn(async move {
@@ -221,6 +246,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         handle_clone.uuid,
                         e
                     );
+                    note_open(&handle_clone.uuid, false);
                     return;
                 }
             }
@@ -270,6 +296,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                     false
                 } else {
                     perspectives.insert(handle_clone.uuid.clone(), RwLock::new(p.clone()));
+                    note_open(&handle_clone.uuid, true);
                     true
                 }
             };
