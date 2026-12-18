@@ -1,7 +1,4 @@
-# Builds and deploys origin/dev when it has moved. The script is the staging
-# updater (deploy/staging/update.sh), installed at
-# ~/.local/share/ad4m-dev/bin/update.sh. Every value below overrides a staging
-# default, so a missing line cannot deploy staging.
+# The dev entry point sets the instance for scheduled and manual runs.
 # Started by ad4m-dev-update.timer, or by hand:
 #   systemctl --user start ad4m-dev-update.service
 [Unit]
@@ -15,17 +12,6 @@ Type=oneshot
 # Only a PATH= line. EnvironmentFile= overrides Environment=, so this file
 # must not set AD4M_STAGING_* or AD4M_LINK_SERVER_*.
 EnvironmentFile=%h/.config/ad4m-dev/update.env
-Environment=AD4M_STAGING_BRANCH=dev
-Environment=AD4M_STAGING_SRC=%h/ad4m-dev-src
-Environment=AD4M_STAGING_STATE=%h/.local/share/ad4m-dev
-Environment=AD4M_STAGING_CONFIG=%h/.config/ad4m-dev
-Environment=AD4M_STAGING_DATA=%h/.ad4m-dev
-Environment=AD4M_STAGING_PUBLIC_STATUS=/var/www/ad4m-dev/status.json
-Environment=AD4M_STAGING_UNIT=ad4m-dev.service
-Environment=AD4M_STAGING_URL=http://127.0.0.1:12600
-Environment=AD4M_STAGING_NETWORK=development
-Environment=AD4M_LINK_SERVER_INSTANCE=dev
-Environment=AD4M_LINK_SERVER_ALSO_PROD=0
 ExecStart=%h/.local/share/ad4m-dev/bin/update.sh
 # The build shares the box with production and CI: lowest CPU and IO priority.
 Nice=19

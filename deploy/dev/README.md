@@ -1,11 +1,9 @@
 # deploy/dev
 
 The on-machine deployer for the `dev` branch. It is the staging updater
-([`deploy/staging/update.sh`](../staging/update.sh)) with the environment
-below. It is not a second copy of the script. The installed copy is
-`~/.local/share/ad4m-dev/bin/update.sh`, the same pattern as staging: setup
-copies `deploy/staging/update.sh` there, and `ad4m-dev-update.service` runs
-that path.
+([`deploy/staging/update.sh`](../staging/update.sh)) with a small
+[dev entry point](update.sh). The timer and manual commands use this entry
+point. Never run `update-common.sh` directly: its defaults target staging.
 
 A push to `dev` is a fetch and a build on this machine. It is not an SSH
 session from `ubuntu-latest`.
@@ -21,6 +19,9 @@ path.
 Link instance `dev` is the one `deploy-link-server.sh` already deploys
 (`link-dev.coasys.app`, unit `ad4m-link-server-dev.service`). This updater
 sets `AD4M_LINK_SERVER_ALSO_PROD=0`, so it does not also deploy prod.
+This does not retarget clients: the stock server-link-language still
+defaults to `link.ad4m.dev`. The executor health check does not test
+whether a neighbourhood uses link-dev.
 
 `hosting-dev-executor.service` is a different unit (the Unyt test
 progenitor). Do not retarget it, and do not retarget
@@ -28,12 +29,13 @@ progenitor). Do not retarget it, and do not retarget
 
 There is no public executor URL. The config sets no `public_origins` (a
 loopback-only executor accepts its own loopback origins). nginx is not
-added. The config sets no `sfu_udp_port`, and nothing forwards one. This
+added. The SFU binds an ephemeral UDP port on loopback only. This
 change does not enable or start the units.
 
 Status values, the health gate and rollback are the staging updater's:
-[`deploy/staging/README.md`](../staging/README.md). The dev paths and the
-unit names below are the only difference.
+[`deploy/staging/README.md`](../staging/README.md). For manual recovery use the
+[dev procedure](https://github.com/coasys/ops/blob/2fd0d9b9ddde014c1b521de156e5a14f01e42170/deploy/dev-executor.md).
+Do not run the staging commands unchanged.
 
 ## At a glance
 
@@ -49,16 +51,15 @@ unit names below are the only difference.
 | Source | `~/ad4m-dev-src`, a detached worktree of `~/nico/ad4m` |
 | Public status file | `/var/www/ad4m-dev/status.json` when that directory exists; this change does not create it |
 
-`ad4m-dev-update.service` sets every staging default, so an unset variable
-cannot deploy staging:
+`deploy/dev/update.sh` sets these values before it starts the shared updater:
 
 | Variable | Value |
 |---|---|
 | `AD4M_STAGING_BRANCH` | `dev` |
-| `AD4M_STAGING_SRC` | `%h/ad4m-dev-src` |
-| `AD4M_STAGING_STATE` | `%h/.local/share/ad4m-dev` |
-| `AD4M_STAGING_CONFIG` | `%h/.config/ad4m-dev` |
-| `AD4M_STAGING_DATA` | `%h/.ad4m-dev` |
+| `AD4M_STAGING_SRC` | `$HOME/ad4m-dev-src` |
+| `AD4M_STAGING_STATE` | `$HOME/.local/share/ad4m-dev` |
+| `AD4M_STAGING_CONFIG` | `$HOME/.config/ad4m-dev` |
+| `AD4M_STAGING_DATA` | `$HOME/.ad4m-dev` |
 | `AD4M_STAGING_PUBLIC_STATUS` | `/var/www/ad4m-dev/status.json` |
 | `AD4M_STAGING_UNIT` | `ad4m-dev.service` |
 | `AD4M_STAGING_URL` | `http://127.0.0.1:12600` |
@@ -66,13 +67,15 @@ cannot deploy staging:
 | `AD4M_LINK_SERVER_INSTANCE` | `dev` |
 | `AD4M_LINK_SERVER_ALSO_PROD` | `0` |
 
-`%h` is the service user's home. The update unit is `Nice=19`, batch, idle,
+`$HOME` is the service user's home. The update unit is `Nice=19`, batch, idle,
 the same as `ad4m-staging-update.service`. The timer is 10 minutes.
 
 ## Setup
 
 Documented for an operator. This change does not enable or start the units.
-Run the steps as the service user, from a checkout of this repository.
+Use a separate dev service account and its own checkout. Build scripts
+from `origin/dev` run with that account’s permissions before the health gate.
+Do not give it access to staging or production data or credentials.
 **Never print a secret.**
 
 1. **Config directory:**
@@ -83,15 +86,15 @@ Run the steps as the service user, from a checkout of this repository.
 
    Expected: no output.
 
-2. **Scripts.** The source is the staging updater, not a file under
-   `deploy/dev/`. `agent.mjs` sits next to it: the gate runs
+2. **Scripts.** Install the shared updater and the dev entry point. `agent.mjs` sits next to it: the gate runs
    `$HERE/agent.mjs`.
 
    ```bash
-   install -D -m 0755 -t ~/.local/share/ad4m-dev/bin deploy/staging/update.sh deploy/staging/agent.mjs
+   install -D -m 0755 deploy/staging/update.sh ~/.local/share/ad4m-dev/bin/update-common.sh
+   install -D -m 0755 -t ~/.local/share/ad4m-dev/bin deploy/dev/update.sh deploy/staging/agent.mjs
    ```
 
-   Expected: no output. Run this again whenever `update.sh` or `agent.mjs`
+   Expected: no output. Run this again whenever either updater or `agent.mjs`
    changes.
 
 3. **Executor config.** `app_data_path` in the file is
@@ -145,6 +148,7 @@ systemctl --user enable ad4m-dev.service && systemctl --user enable --now ad4m-d
 
 Expected: two `Created symlink …` lines. The first deploy and the agent are
 staging's setup steps 12 to 14 with `ad4m-dev` in the unit names and the
-paths, and `http://127.0.0.1:12600`. Do not enable
+paths, and **explicitly set `AD4M_URL=http://127.0.0.1:12600` for every manual
+`agent.mjs` command**. Its default port is staging (12400). Do not enable
 `ad4m-staging-update.timer` for this, and do not point
 `hosting-dev-executor.service` here.
