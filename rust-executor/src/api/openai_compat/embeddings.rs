@@ -5,25 +5,28 @@
 //! AD4M-native clients that consume it for bandwidth reasons.  External
 //! SDKs (`openai`, LangChain, …) expect plain JSON numbers and that's
 //! what they get here.
+//!
+//! The batch is one call to [`AIService::embed_batch`], as `ai.embed` and semantic dedup
+//! make it: one request to the model's endpoint.
 
 use axum::Json;
 
 use super::errors::OpenAIJson;
 
 use super::errors::{OpenAIError, OpenAIResult};
-use super::model_selector::resolve_model;
+use super::model_selector::resolve;
 use super::types::{EmbeddingItem, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};
-use crate::agent::capabilities::{check_capability, AI_PROMPT_CAPABILITY};
+use crate::agent::capabilities::AI_PROMPT_CAPABILITY;
 use crate::ai_service::AIService;
-use crate::api::auth::AuthContext;
 use crate::billing::check_compute_credits;
-use crate::types::ModelType;
+use crate::types::{EndpointKind, ModelType, RequestContext};
 
 pub async fn embeddings(
-    auth: AuthContext,
+    auth: RequestContext,
     OpenAIJson(req): OpenAIJson<EmbeddingRequest>,
 ) -> OpenAIResult<Json<EmbeddingResponse>> {
-    check_capability(&auth.capabilities, &AI_PROMPT_CAPABILITY).map_err(OpenAIError::forbidden)?;
+    auth.require(&AI_PROMPT_CAPABILITY)
+        .map_err(OpenAIError::forbidden)?;
 
     if let Some(ref fmt) = req.encoding_format {
         if fmt != "float" {
@@ -33,13 +36,17 @@ pub async fn embeddings(
         }
     }
 
-    let model_id = resolve_model(&req.model, ModelType::Embedding).await?;
-    let model_id_response = req.model.clone();
+    let resolved = resolve(&req.model, ModelType::Embedding).await?;
+    if resolved.endpoint.kind == EndpointKind::Anthropic {
+        return Err(OpenAIError::model_not_supported(format!(
+            "Model '{}' is on an Anthropic endpoint, which serves no embeddings",
+            req.model
+        )));
+    }
     let inputs = req.input.into_vec();
 
-    if let Some(email) = crate::agent::capabilities::user_email_from_token(auth.auth_token.clone())
-    {
-        check_compute_credits(&email)
+    if let Some(agent_did) = auth.user_did() {
+        check_compute_credits(agent_did)
             .map_err(|_| OpenAIError::insufficient_quota("Insufficient compute credits"))?;
     }
 
@@ -47,37 +54,36 @@ pub async fn embeddings(
         .await
         .map_err(|e| OpenAIError::internal(e.to_string()))?;
 
-    let mut data: Vec<EmbeddingItem> = Vec::with_capacity(inputs.len());
-    let mut total_tokens: u64 = 0;
     let batch_started = std::time::Instant::now();
     let batch_n = inputs.len();
-
-    for (index, text) in inputs.into_iter().enumerate() {
-        let result = service
-            .embed(model_id.clone(), text, Some(auth.auth_token.clone()))
-            .await
-            .map_err(|e| OpenAIError::internal(e.to_string()))?;
-        total_tokens += result.token_count as u64;
-        data.push(EmbeddingItem {
-            object: "embedding",
-            index,
-            embedding: result.embeddings,
-        });
-    }
-    // Batch-level info replaces the per-call info in AIService::embed (now
-    // debug). See rust-executor/LOGGING.md.
+    let batch = service
+        .embed_batch(&resolved.model.id, inputs, Some(&auth))
+        .await
+        // `embed_batch` already acted on what the failure says about the endpoint.
+        .map_err(|e| resolved.failure(e))?;
+    // One info line per batch; see rust-executor/LOGGING.md.
     log::info!(
         "🤖 embed batch model={} n={} tokens_in={} latency_total={}ms (openai-compat)",
-        model_id,
+        resolved.model.name,
         batch_n,
-        total_tokens,
+        batch.token_count,
         batch_started.elapsed().as_millis()
     );
 
+    let total_tokens = batch.token_count as u64;
     Ok(Json(EmbeddingResponse {
         object: "list",
-        data,
-        model: model_id_response,
+        data: batch
+            .vectors
+            .into_iter()
+            .enumerate()
+            .map(|(index, embedding)| EmbeddingItem {
+                object: "embedding",
+                index,
+                embedding,
+            })
+            .collect(),
+        model: req.model,
         usage: EmbeddingUsage {
             prompt_tokens: total_tokens,
             total_tokens,

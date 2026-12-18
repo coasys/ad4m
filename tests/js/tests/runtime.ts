@@ -52,8 +52,9 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
         it('CRUD for known LinkLanguage templates', async () => {
             const ad4mClient = testContext.ad4mClient!
 
-            const addresses = await ad4mClient.runtime.knownLinkLanguageTemplates();
-            expect(addresses).to.eql([ DIFF_SYNC_OFFICIAL ])
+            const templates = await ad4mClient.runtime.knownLinkLanguageTemplates();
+            expect(templates.map(t => t.address)).to.eql([ DIFF_SYNC_OFFICIAL ])
+            expect(templates[0].possibleTemplateParams).to.eql([ "uid", "name", "description" ])
 
             const addAddresses = await ad4mClient.runtime.addKnownLinkLanguageTemplates(["Qm123", "Qmabc"]);
             expect(addAddresses).to.eql([ DIFF_SYNC_OFFICIAL, 'Qm123', 'Qmabc' ].sort())
@@ -62,8 +63,9 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             const addDuplicate = await ad4mClient.runtime.addKnownLinkLanguageTemplates(["Qm123", "Qmabc"]);
             expect(addDuplicate).to.eql([ DIFF_SYNC_OFFICIAL, 'Qm123', 'Qmabc' ].sort())
 
+            // Qm123 and Qmabc were never published: without a meta they are left out.
             const get = await ad4mClient.runtime.knownLinkLanguageTemplates();
-            expect(get).to.eql([ DIFF_SYNC_OFFICIAL, 'Qm123', 'Qmabc' ].sort())
+            expect(get.map(t => t.address)).to.eql([ DIFF_SYNC_OFFICIAL ])
 
             const deleted = await ad4mClient.runtime.removeKnownLinkLanguageTemplates(["Qm123"])
             expect(deleted).to.eql([ DIFF_SYNC_OFFICIAL, "Qmabc" ].sort())
@@ -72,7 +74,7 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             expect(deleted2).to.eql([ DIFF_SYNC_OFFICIAL ])
 
             const getPostDelete = await ad4mClient.runtime.knownLinkLanguageTemplates();
-            expect(getPostDelete).to.eql([ DIFF_SYNC_OFFICIAL  ])
+            expect(getPostDelete.map(t => t.address)).to.eql([ DIFF_SYNC_OFFICIAL ])
         })
 
         it('CRUD for friends', async () => {
@@ -107,8 +109,8 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
 
             await ad4mClient.runtime.addFriends(["did:test:1", "did:test:2"]);
 
-            const addresses = await ad4mClient.runtime.knownLinkLanguageTemplates();
-            expect(addresses).to.eql([ DIFF_SYNC_OFFICIAL ])
+            const templates = await ad4mClient.runtime.knownLinkLanguageTemplates();
+            expect(templates.map(t => t.address)).to.eql([ DIFF_SYNC_OFFICIAL ])
 
             const initalAgents = await ad4mClient.runtime.getTrustedAgents();
             expect(initalAgents).to.eql([ did, PERSPECT3VISM_AGENT, PUBLISHING_AGENT ].sort())
@@ -127,7 +129,8 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             const deleted = await ad4mClient.runtime.removeFriends(["did:test:1", "agentPubKey", "Qm123"])
             expect(deleted).to.eql(["did:test:2" ])
 
-            const postDeleteAddresses = await ad4mClient.runtime.knownLinkLanguageTemplates()
+            // Adding none returns every stored address, published or not.
+            const postDeleteAddresses = await ad4mClient.runtime.addKnownLinkLanguageTemplates([])
             expect(postDeleteAddresses).to.eql([ DIFF_SYNC_OFFICIAL, 'Qm123', 'Qmabc' ].sort())
 
             const postDeleteAgents = await ad4mClient.runtime.getTrustedAgents()
@@ -160,12 +163,14 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             }
         })
 
-        it("setUnytMembraneProof() refuses an empty proof", async () => {
+        it("setUnytMembraneProof() needs the admin credential", async () => {
             const ad4mClient = testContext.ad4mClient!
-            // A non-empty proof starts the Unyt DNA install, so only the
-            // validation path runs here.
+            // The test executors run without an admin credential, so this client
+            // is the tokenless loopback operator. The call replaces the wallet and
+            // refuses that operator before it reads the proof. The empty-proof
+            // validation runs with an admin credential in the Rust api tests.
             const error = await ad4mClient.runtime.setUnytMembraneProof("").catch(e => e)
-            expect(error.status, error.message).to.equal(400)
+            expect(error.status, error.message).to.equal(403)
         })
 
         it("unytVersionInfo() reports the bundled version and the install state", async () => {
@@ -179,6 +184,8 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
             const ad4mClient = testContext.ad4mClient!
             const runtimeInfo = await ad4mClient.runtime.info();
             expect(runtimeInfo.ad4mExecutorVersion).to.be.equal(process.env.npm_package_version);
+            // Built from a git checkout here, so the commit is known.
+            expect(runtimeInfo.ad4mExecutorCommit).to.match(/^[0-9a-f]{40}$/);
             expect(runtimeInfo.isUnlocked).to.be.true;
             expect(runtimeInfo.isInitialized).to.be.true;
         })
@@ -216,7 +223,9 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                         expect(requestedNotification.trigger).to.equal(notification.trigger);
                         expect(requestedNotification.perspectiveIds).to.eql(notification.perspectiveIds);
                         expect(requestedNotification.webhookUrl).to.equal(notification.webhookUrl);
-                        expect(requestedNotification.webhookAuth).to.equal(notification.webhookAuth);
+                        // The request shows only whether a webhook credential is set.
+                        expect(requestedNotification.hasWebhookAuth).to.be.true;
+                        expect(exception.addon).to.not.include(notification.webhookAuth);
                     }
                     // Automatically resolve without needing to manually manage a Promise
                     return null;
@@ -350,12 +359,12 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                 appUrl: "https://flux.app",
                 appIconPath: "/flux-icon.png",
                 // Realistic Flux mention-detection query:
-                // - fn::parse_literal decodes the literal:json:{...} target and extracts the `data` field
+                // - fn::expression_data decodes the literal:json:{...} target and extracts the `data` field
                 // - fn::strip_html strips HTML tags for a plain-text copy
                 // - All intermediate values are bound as named variables so the
                 //   notification trigger payload exposes message_id, message_content,
                 //   plain_text, mentioned_agent, and perspective_id.
-                trigger: `SELECT ?message_id ?message_content ?plain_text ?mentioned_agent ?perspective_id WHERE { ?message_id <flux://has_message> ?target . BIND(<ad4m://fn/parse_literal>(?target) AS ?message_content) BIND(<ad4m://fn/strip_html>(?message_content) AS ?plain_text) FILTER(CONTAINS(LCASE(STR(?message_content)), "${agentDid!.toLowerCase()}")) BIND("${agentDid}" AS ?mentioned_agent) BIND("${notificationPerspective.uuid}" AS ?perspective_id) }`,
+                trigger: `SELECT ?message_id ?message_content ?plain_text ?mentioned_agent ?perspective_id WHERE { ?message_id <flux://has_message> ?target . BIND(<ad4m://fn/expression_data>(?target) AS ?message_content) BIND(<ad4m://fn/strip_html>(?message_content) AS ?plain_text) FILTER(CONTAINS(LCASE(STR(?message_content)), "${agentDid!.toLowerCase()}")) BIND("${agentDid}" AS ?mentioned_agent) BIND("${notificationPerspective.uuid}" AS ?perspective_id) }`,
                 perspectiveIds: [notificationPerspective.uuid],
                 webhookUrl: "https://test.webhook",
                 webhookAuth: "test-auth"

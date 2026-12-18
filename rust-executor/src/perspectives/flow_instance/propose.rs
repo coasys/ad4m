@@ -7,7 +7,7 @@
 //!
 //! The invariants enforced here, each with a matching test:
 //! 1. `toState` must be reachable from the instance's **derived** state
-//!    (not the `currentState` Local cache).
+//!    (not this agent's recorded state).
 //! 2. If the target state carries a `requires` guard it must be satisfied on
 //!    this replica at mint time; an unmet guard is a hard error, not a skip.
 //!    The seal comes from [`recompute_evidence_seal`] — the same code every
@@ -64,13 +64,15 @@
 //! behaviour-preserving. Left for the change that owns the engine pass. See
 //! [`proposal_already_exists`](crate::perspectives::flow_evaluator).
 
-use super::accept::{accept_flow_proposal, load_outputs};
+use super::accept::{accept_flow_proposal_locked, load_outputs};
 use super::atom::{
-    check_outputs_commitment, normalised_outputs, outputs_hash, OutputRef, OutputsRefusal,
-    TransitionAtom,
+    check_outputs_commitment, normalised_outputs, outputs_hash, OutputRef, TransitionAtom,
 };
-use super::pass::{run_flow_consensus_pass, FireOutcome};
+use super::pass::{
+    catch_up_before_own_vote, run_flow_consensus_pass, run_flow_pass_for_co_owners, FireOutcome,
+};
 use super::receipt::is_terminal_state;
+use super::refusal::{FlowError, FlowRefusal};
 use super::FlowInstance;
 use crate::agent::AgentContext;
 use crate::perspectives::flow_context::FlowInstanceRecord;
@@ -81,6 +83,7 @@ use crate::perspectives::flow_evaluator::{
     find_live_proposals, recompute_evidence_seal, write_proposal, EvidenceSeal, SatisfiedTransition,
 };
 use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::types::LinkQuery;
 
 /// What one `propose_flow_transition` call did, and where the flow stands
@@ -119,8 +122,9 @@ pub struct ProposeOutcome {
 
 /// Mint — or co-sign — a manual flow-transition proposal for the acting agent.
 ///
-/// See the module doc for the invariants. Errors when:
-/// - the instance or its flow cannot be loaded,
+/// See the module doc for the invariants. A [`FlowError::Refused`] (see
+/// [`FlowRefusal`]) comes back when:
+/// - there is no instance at `instance_uri`,
 /// - the instance is contested,
 /// - `to_state` is not reachable from the derived state,
 /// - the target state has a `requires` guard that is not currently satisfied
@@ -129,8 +133,10 @@ pub struct ProposeOutcome {
 /// - `outputs` is non-empty and `to_state` is not terminal,
 /// - `to_state` is terminal and an entry of `outputs` is not an instance of
 ///   its class on this replica,
-/// - an open proposal on this edge names different outputs,
-/// - a store lookup fails.
+/// - an open proposal on this edge names different outputs.
+///
+/// A [`FlowError::Failed`] comes back when the flow is not in the catalogue
+/// or a store lookup fails.
 ///
 /// `outputs` is ignored in order and duplicates: the proposal names the
 /// sorted, deduplicated refs and commits to their content as this replica
@@ -142,13 +148,19 @@ pub async fn propose_flow_transition(
     outputs: &[OutputRef],
     rationale: Option<&str>,
     context: &AgentContext,
-) -> anyhow::Result<ProposeOutcome> {
-    let flows = load_shacl_flows(perspective).await?;
+) -> Result<ProposeOutcome, FlowError> {
+    // Held from the read that decides through the vote's own pass — see
+    // `accept_flow_proposal`.
+    let lock = perspective.flow_pass_lock.clone();
+    let _passes = lock.lock().await;
+    let flows = load_shacl_flows(&EvalStop::none(), perspective).await?;
     let instances = load_all_flow_instances(perspective).await?;
     let record = instances
         .iter()
         .find(|r| r.instance_uri == instance_uri)
-        .ok_or_else(|| anyhow::anyhow!("no FlowInstance at {instance_uri}"))?;
+        .ok_or_else(|| FlowRefusal::NoInstance {
+            instance: instance_uri.to_string(),
+        })?;
     let flow = flows
         .get(&record.flow_uri)
         .ok_or_else(|| anyhow::anyhow!("flow `{}` is not in the catalogue", record.flow_uri))?;
@@ -156,11 +168,11 @@ pub async fn propose_flow_transition(
     let instance = FlowInstance::from_record(record, flow);
     let derived = instance.derive_state(perspective).await?;
     if let Some(contention) = &derived.contested {
-        return Err(anyhow::anyhow!(
-            "{instance_uri} is contested in `{}` — two edges out of it already carry quorum, \
-             so a further proposal cannot resolve it; no proposal written",
-            contention.from_state
-        ));
+        return Err(FlowRefusal::Contested {
+            instance: instance_uri.to_string(),
+            from: contention.from_state.clone(),
+        }
+        .into());
     }
     let acting_did = crate::agent::did_for_context(context)?;
 
@@ -168,11 +180,9 @@ pub async fn propose_flow_transition(
     let target_state = reachable
         .iter()
         .find(|s| s.name == to_state)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "`{to_state}` is not reachable from `{}` — no proposal written",
-                derived.state
-            )
+        .ok_or_else(|| FlowRefusal::NotReachable {
+            from: derived.state.clone(),
+            to: to_state.to_string(),
         })?;
 
     // The outputs commitment (#1104): only a run that ends here produces
@@ -180,15 +190,26 @@ pub async fn propose_flow_transition(
     // co-signer runs.
     let terminal = is_terminal_state(flow, to_state);
     let outputs = if terminal {
-        let named = normalised_outputs(outputs);
+        // Each output is named by its class's target class IRI: a bare name
+        // reads the least IRI of that name, which a class registered later
+        // can change. A name no class reads stays, and is refused below.
+        let by_iri: Vec<OutputRef> = outputs
+            .iter()
+            .map(|o| OutputRef {
+                class_name: perspective
+                    .get_shape(&o.class_name)
+                    .map_or_else(|_| o.class_name.clone(), |s| s.target_class.clone()),
+                id: o.id.clone(),
+            })
+            .collect();
+        let named = normalised_outputs(&by_iri);
         let loaded = load_outputs(&*perspective, &named).await?;
         if let Some(missing) = named.iter().find(|r| !loaded.contains_key(*r)) {
-            return Err(anyhow::anyhow!(
-                "a voter would refuse this proposal: {} — no proposal written",
-                OutputsRefusal::OutputNotInstance {
-                    output: missing.clone()
-                }
-            ));
+            return Err(FlowRefusal::OutputNotInstance {
+                output: missing.clone(),
+                proposal: None,
+            }
+            .into());
         }
         // Hashed over exactly what a co-signer's `load_outputs` reads, so the
         // commitment is the one `check_outputs_commitment` recomputes. Every
@@ -200,10 +221,10 @@ pub async fn propose_flow_transition(
             .collect();
         Some(items)
     } else if !outputs.is_empty() {
-        return Err(anyhow::anyhow!(
-            "`{to_state}` is not terminal, so a run does not end there and has no outputs to \
-             name — no proposal written"
-        ));
+        return Err(FlowRefusal::NotTerminal {
+            to: to_state.to_string(),
+        }
+        .into());
     } else {
         None
     };
@@ -223,9 +244,10 @@ pub async fn propose_flow_transition(
         recompute_evidence_seal(perspective, flow, &record_now, to_state, &acting_did).await?;
     let Some(evidence_hash_val) = sealed.seal.hash() else {
         debug_assert_eq!(sealed.seal, EvidenceSeal::Unmet);
-        return Err(anyhow::anyhow!(
-            "guard for `{to_state}` is not satisfied on this replica — proposal not written"
-        ));
+        return Err(FlowRefusal::GuardUnmet {
+            to: to_state.to_string(),
+        }
+        .into());
     };
     let evidence = sealed.evidence;
     let evidence_ids: Vec<String> = evidence.iter().map(|e| e.id.clone()).collect();
@@ -250,7 +272,14 @@ pub async fn propose_flow_transition(
     // the two. Classifying only the first would mint past a joinable proposal
     // sitting behind a foreign one — and mint again on the next press, which is
     // invariant 4 broken in the one shape it exists to cover.
-    let live = find_live_proposals(perspective, &transition).await?;
+    let live = find_live_proposals(
+        &crate::perspectives::flow_evaluator::AgentProposals {
+            perspective,
+            agent_did: &acting_did,
+        },
+        &transition,
+    )
+    .await?;
     let mut already_voted = None;
     let mut joinable = None;
     let mut other_outputs = Vec::new();
@@ -316,7 +345,7 @@ pub async fn propose_flow_transition(
         // second sweep here would find every mark already written and return
         // nothing.
         (None, Some(uri)) => {
-            let outcomes = accept_flow_proposal(perspective, &uri, context).await?;
+            let outcomes = accept_flow_proposal_locked(perspective, &uri, context).await?;
             (uri, false, true, outcomes)
         }
         // An open proposal on this edge commits to other outputs. A twin
@@ -324,11 +353,12 @@ pub async fn propose_flow_transition(
         // for such a run is refused (`OutputsCommitmentConflict`), so the
         // disagreement goes back to the caller instead.
         (None, None) if !other_outputs.is_empty() => {
-            return Err(anyhow::anyhow!(
-                "{instance_uri} → {to_state}: open proposal(s) {} on this edge name different \
-                 outputs; co-sign one or reject it — no proposal written",
-                other_outputs.join(", ")
-            ));
+            return Err(FlowRefusal::DifferentOutputs {
+                instance: instance_uri.to_string(),
+                to: to_state.to_string(),
+                proposals: other_outputs,
+            }
+            .into());
         }
         // Either nothing shares the key, or everything that does belongs to
         // another edge. Both mean this edge has no open proposal to join.
@@ -378,6 +408,9 @@ async fn mint(
     rationale: Option<&str>,
     context: &AgentContext,
 ) -> anyhow::Result<(String, bool, bool, Vec<FireOutcome>)> {
+    // So the sweep reports what this proposal settles, even when it is this
+    // agent's first contact with the instance.
+    catch_up_before_own_vote(perspective, context, &transition.instance_uri).await;
     let uri = write_proposal(perspective, transition, acting_did, rationale, context).await?;
     let outcomes = sweep(perspective, &transition.instance_uri, context).await;
     Ok((uri, true, true, outcomes))
@@ -389,7 +422,9 @@ async fn sweep(
     context: &AgentContext,
 ) -> Vec<FireOutcome> {
     let only = [instance_uri.to_string()];
-    run_flow_consensus_pass(perspective, None, context, None, Some(&only)).await
+    let outcomes = run_flow_consensus_pass(perspective, None, context, None, Some(&only)).await;
+    run_flow_pass_for_co_owners(perspective, context, None, Some(&only)).await;
+    outcomes
 }
 
 /// What an already-open proposal carrying our dedup key means for this call.

@@ -5,7 +5,7 @@ use super::*;
 
 /// **Lal's attack, live-graph variant.** Alice proposes the final edge
 /// committing to [`TASK`], Bob co-signs, the edge settles — and Alice then
-/// deletes her `outputs_hash`/`output` links and re-signs new ones under the
+/// retracts her `outputs_hash`/`output` links and re-signs new ones under the
 /// same URI. On a random URI the fold re-read the proposal with the swapped
 /// commitment and both votes intact. The URI is a content address now, so
 /// the re-signed fields no longer address it: the proposal stops being an
@@ -51,9 +51,14 @@ async fn a_live_graph_outputs_swap_after_the_co_sign_uncounts_the_votes() {
         })
         .map(LinkExpression::from)
         .collect();
-    assert!(!stale.is_empty(), "the commitment links exist to remove");
+    assert!(!stale.is_empty(), "the commitment links exist to retract");
+    let tombstones = stale
+        .iter()
+        .map(crate::perspectives::monotonic::retraction_for)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("tombstones");
     f.perspective
-        .remove_links(stale, None)
+        .add_links(tombstones, LinkStatus::Shared, None, &f.ctx)
         .await
         .expect("retract the committed outputs");
     f.link(
@@ -108,7 +113,9 @@ async fn an_honest_run_through_the_real_co_sign_path_mints_a_verifying_receipt()
         .expect("the real co-sign path signs the committed proposal");
     assert_eq!(f.derived().await.state, "scoped", "n = 2 settled");
 
-    let flows = load_shacl_flows(&f.perspective).await.expect("flows");
+    let flows = load_shacl_flows(&EvalStop::none(), &f.perspective)
+        .await
+        .expect("flows");
     let flow = &flows[&f.flow_uri];
     let loaded = load_outputs(&f.perspective, &[task_ref(TASK)])
         .await
@@ -136,12 +143,9 @@ async fn an_honest_run_through_the_real_co_sign_path_mints_a_verifying_receipt()
 /// relation-shaped class drops both with a "declares no setter" warning.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_registered_relation_shape_does_not_drop_the_proposal_collections() {
-    use crate::perspectives::flow_classes::{
-        FLOW_TRANSITION_PROPOSAL_CLASS, FLOW_TRANSITION_PROPOSAL_SDNA,
-    };
+    use crate::perspectives::flow_classes::FLOW_TRANSITION_PROPOSAL_SDNA;
     use crate::perspectives::flow_instance::atom::OUTPUT_PREDICATE;
     use crate::perspectives::flow_instance::produced::mint_flow_receipt;
-    use crate::perspectives::perspective_instance::SdnaType;
 
     let mut f = seed_satisfied_fixture(None).await;
 
@@ -162,13 +166,7 @@ async fn a_client_registered_relation_shape_does_not_drop_the_proposal_collectio
     }
     let ctx = f.ctx.clone();
     f.perspective
-        .add_sdna(
-            FLOW_TRANSITION_PROPOSAL_CLASS.to_string(),
-            String::new(),
-            SdnaType::SubjectClass,
-            Some(shape.to_string()),
-            &ctx,
-        )
+        .register_shape_json(&shape.to_string(), &ctx)
         .await
         .expect("register the relation-style proposal shape");
 

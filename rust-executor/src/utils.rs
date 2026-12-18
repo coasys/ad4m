@@ -1,12 +1,19 @@
 use dirs::home_dir;
+#[cfg(not(target_arch = "wasm32"))]
 use portpicker;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 static LANGUAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) fn ad4m_data_directory() -> PathBuf {
-    home_dir().unwrap().join(".ad4m")
+/// The data folder an executor uses when none is given: `~/.ad4m` for a production build,
+/// `~/.ad4m-staging` for staging, `~/.ad4m-dev` for development, so copies of different networks
+/// on one computer share no data.
+pub fn ad4m_data_directory() -> PathBuf {
+    home_dir().unwrap().join(format!(
+        ".ad4m{}",
+        crate::runtime_service::built_for().folder_suffix()
+    ))
 }
 
 /// Set the languages directory based on the app data path.
@@ -28,6 +35,7 @@ pub fn language_storage_directory(language_address: &str) -> PathBuf {
     languages_directory().join(language_address)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn find_port(start_port: u16, end_port: u16) -> Result<u16, String> {
     for x in start_port..end_port {
         if portpicker::is_free(x) {
@@ -60,16 +68,10 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= a_byte ^ b_byte;
     }
 
-    // Also XOR the length difference to ensure different lengths are detected
-    // Note: This only works if lengths fit in u8, but for tokens/hashes this is fine
-    // For longer strings, we'd need a more sophisticated approach
-    if a_bytes.len() <= 255 && b_bytes.len() <= 255 {
-        diff |= (a_bytes.len() as u8) ^ (b_bytes.len() as u8);
-    } else {
-        // For very long strings, compare length bytes directly
-        let len_diff = a_bytes.len() ^ b_bytes.len();
-        diff |= (len_diff & 0xFF) as u8;
-        diff |= ((len_diff >> 8) & 0xFF) as u8;
+    // Fold in every byte of the length difference, so strings of different lengths differ
+    // whatever the lengths (a value followed by NUL padding is not equal to it).
+    for byte in (a_bytes.len() ^ b_bytes.len()).to_le_bytes() {
+        diff |= byte;
     }
 
     // Return true only if all bytes match and lengths are equal
@@ -117,4 +119,22 @@ pub(crate) fn other_literal_spelling(value: &str) -> Option<String> {
     }
     let rest = value.strip_prefix("literal:")?;
     rest.contains(':').then(|| format!("literal://{rest}"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod data_directory_tests {
+    use super::*;
+    use ad4m_ldk::network::Network;
+
+    /// A build keeps to the data folder of its own network, so a hand-built development
+    /// executor never opens the production folder.
+    #[test]
+    fn the_default_data_folder_is_the_built_networks() {
+        let name = match crate::runtime_service::built_for() {
+            Network::Production => ".ad4m",
+            Network::Staging => ".ad4m-staging",
+            Network::Development => ".ad4m-dev",
+        };
+        assert_eq!(ad4m_data_directory(), home_dir().unwrap().join(name));
+    }
 }

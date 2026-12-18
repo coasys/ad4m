@@ -1,207 +1,75 @@
 /**
- * Local link store — wraps the storage adapter KV API to maintain
- * a link store with indexes, plus sync-cursor bookkeeping (revision +
- * sequence number) so incremental HTTP sync can resume after restart.
+ * The language's local state: where it is in the room's log, and the entries
+ * it could not open yet. It holds no link: every inbound link goes to the
+ * executor (`emitPerspectiveDiff`), which keeps the perspective.
  *
  * Key scheme:
- *   links/{link-hash}                → serialized LinkExpression
- *   links-by-source/{source}/{hash}  → link-hash
- *   links-by-target/{target}/{hash}  → link-hash
- *   links-by-pred/{predicate}/{hash} → link-hash
- *   revision                         → last known server revision hash
- *   sequence                         → last applied server sequence number
+ *   cursor              → {sequence, revision}: the last log entry applied,
+ *                         and the room's revision just after it
+ *   held/{sequence}     → key_version: an entry applied without its links,
+ *                         as no room key this agent holds opened it yet
+ *                         (see sync.ts, retryHeld)
+ *
+ * No cursor means the language has not read the room yet: its first pull
+ * renders the room (see sync.ts).
  */
 
 import { getStorage } from "./adapters.js";
-import type { LinkExpression, PerspectiveDiff, Perspective } from "./types.js";
 
-let _hashFn: ((data: string) => string) | null = null;
-
-export function initStore(hashFn?: (data: string) => string): void {
-    _hashFn = hashFn ?? null;
+export interface Cursor {
+    sequence: number;
+    /** The room's revision just after `sequence`, hex. */
+    revision: string;
 }
 
-function getHashFn(): (data: string) => string {
-    if (!_hashFn) {
-        throw new Error(
-            "Store not initialized with a hash function. Call initStore(hashFn) during language init().",
-        );
-    }
-    return _hashFn;
+/** An entry held for a key: its sequence and the key version that opens it. */
+export interface HeldEntry {
+    sequence: number;
+    keyVersion: number;
 }
 
-// ---------------------------------------------------------------------------
-// Key helpers
-// ---------------------------------------------------------------------------
+const CURSOR_KEY = "cursor";
+const HELD_PREFIX = "held/";
 
-function linkKey(linkHash: string): string {
-    return `links/${linkHash}`;
+/** The cursor, or null before the first render. */
+export function getCursor(): Cursor | null {
+    const raw = getStorage().get(CURSOR_KEY);
+    return raw ? (JSON.parse(raw) as Cursor) : null;
 }
 
-function sourceIndexKey(source: string, linkHash: string): string {
-    return `links-by-source/${source}/${linkHash}`;
+/** The sequence of the last entry applied, 0 before the first. */
+export function cursorSequence(): number {
+    return getCursor()?.sequence ?? 0;
 }
 
-function targetIndexKey(target: string, linkHash: string): string {
-    return `links-by-target/${target}/${linkHash}`;
+export function setCursor(cursor: Cursor): void {
+    getStorage().put(CURSOR_KEY, JSON.stringify({ sequence: cursor.sequence, revision: cursor.revision }));
 }
 
-function predIndexKey(predicate: string, linkHash: string): string {
-    return `links-by-pred/${predicate}/${linkHash}`;
-}
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-export function hashLink(link: LinkExpression): string {
-    // Normalize predicate to null when missing/undefined — must match the
-    // server's canonicalLinkPayload (link-server/src/types.ts) exactly so
-    // client-side hashes equal server-side hashes for the same link.
-    const content = JSON.stringify({
-        source: link.data.source,
-        predicate: link.data.predicate ?? null,
-        target: link.data.target,
-        author: link.author,
-        timestamp: link.timestamp,
-    });
-    return getHashFn()(content);
-}
-
-export function putLink(link: LinkExpression): string {
-    const h = hashLink(link);
+/** Drops the cursor and every held entry: the next pull renders the room. */
+export function resetCursor(): void {
     const storage = getStorage();
-    storage.put(linkKey(h), JSON.stringify(link));
-
-    const source = link.data.source || "";
-    const target = link.data.target || "";
-    const predicate = link.data.predicate || "";
-
-    if (source) storage.put(sourceIndexKey(source, h), h);
-    if (target) storage.put(targetIndexKey(target, h), h);
-    if (predicate) storage.put(predIndexKey(predicate, h), h);
-
-    return h;
+    for (const key of storage.listKeys(HELD_PREFIX)) storage.delete(key);
+    storage.delete(CURSOR_KEY);
 }
 
-export function removeLink(link: LinkExpression): void {
-    const h = hashLink(link);
+/** Keeps entry `sequence` until key `keyVersion` opens it. */
+export function hold(sequence: number, keyVersion: number): void {
+    getStorage().put(HELD_PREFIX + sequence, String(keyVersion));
+}
+
+export function release(sequence: number): void {
+    getStorage().delete(HELD_PREFIX + sequence);
+}
+
+/** Every held entry, by sequence. */
+export function heldEntries(): HeldEntry[] {
     const storage = getStorage();
-    storage.delete(linkKey(h));
-
-    const source = link.data.source || "";
-    const target = link.data.target || "";
-    const predicate = link.data.predicate || "";
-
-    if (source) storage.delete(sourceIndexKey(source, h));
-    if (target) storage.delete(targetIndexKey(target, h));
-    if (predicate) storage.delete(predIndexKey(predicate, h));
-}
-
-function getLink(linkHash: string): LinkExpression | null {
-    const raw = getStorage().get(linkKey(linkHash));
-    if (!raw) return null;
-    return JSON.parse(raw) as LinkExpression;
-}
-
-export function applyDiff(diff: PerspectiveDiff): void {
-    for (const addition of diff.additions) {
-        putLink(addition);
+    const held: HeldEntry[] = [];
+    for (const key of storage.listKeys(HELD_PREFIX)) {
+        const raw = storage.get(key);
+        if (raw === null) continue;
+        held.push({ sequence: Number(key.slice(HELD_PREFIX.length)), keyVersion: Number(raw) });
     }
-    for (const removal of diff.removals) {
-        removeLink(removal);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Query
-// ---------------------------------------------------------------------------
-
-export interface LinkQuery {
-    source?: string;
-    target?: string;
-    predicate?: string;
-}
-
-export function queryLinks(query: LinkQuery): LinkExpression[] {
-    const { source, target, predicate } = query;
-    const storage = getStorage();
-
-    let candidateHashes: string[];
-
-    if (source) {
-        const keys = storage.listKeys(`links-by-source/${source}/`);
-        candidateHashes = keys.map((k: string) => storage.get(k) || "").filter(Boolean);
-    } else if (target) {
-        const keys = storage.listKeys(`links-by-target/${target}/`);
-        candidateHashes = keys.map((k: string) => storage.get(k) || "").filter(Boolean);
-    } else if (predicate) {
-        const keys = storage.listKeys(`links-by-pred/${predicate}/`);
-        candidateHashes = keys.map((k: string) => storage.get(k) || "").filter(Boolean);
-    } else {
-        const keys = storage.listKeys("links/");
-        candidateHashes = keys.map((k: string) => k.replace("links/", ""));
-    }
-
-    const results: LinkExpression[] = [];
-    const seen = new Set<string>();
-
-    for (const h of candidateHashes) {
-        if (seen.has(h)) continue;
-        seen.add(h);
-
-        const link = getLink(h);
-        if (!link) continue;
-
-        if (source && link.data.source !== source) continue;
-        if (target && link.data.target !== target) continue;
-        if (predicate && link.data.predicate !== predicate) continue;
-
-        results.push(link);
-    }
-
-    return results;
-}
-
-export function allLinks(): Perspective {
-    const keys = getStorage().listKeys("links/");
-    const links: LinkExpression[] = [];
-
-    for (const key of keys) {
-        const raw = getStorage().get(key);
-        if (raw) {
-            links.push(JSON.parse(raw) as LinkExpression);
-        }
-    }
-
-    return { links };
-}
-
-// ---------------------------------------------------------------------------
-// Revision / sequence tracking (sync cursor)
-// ---------------------------------------------------------------------------
-
-const REVISION_KEY = "revision";
-const SEQUENCE_KEY = "sequence";
-
-export function getRevision(): string | null {
-    return getStorage().get(REVISION_KEY);
-}
-
-export function setRevision(rev: string): void {
-    if (!rev) return;
-    getStorage().put(REVISION_KEY, rev);
-}
-
-/** Last server sequence number this instance has applied. 0 if never synced. */
-export function getSequence(): number {
-    const raw = getStorage().get(SEQUENCE_KEY);
-    if (!raw) return 0;
-    const n = parseInt(raw, 10);
-    return Number.isFinite(n) ? n : 0;
-}
-
-export function setSequence(seq: number): void {
-    if (!Number.isFinite(seq)) return;
-    getStorage().put(SEQUENCE_KEY, String(seq));
+    return held.sort((a, b) => a.sequence - b.sequence);
 }

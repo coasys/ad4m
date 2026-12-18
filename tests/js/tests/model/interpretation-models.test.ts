@@ -30,10 +30,10 @@ import { startAgent } from "../../helpers/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// LLM E2E gate — this suite drives the executor's real LLM path. Skipped by
-// default (unset `LLM_E2E`); the nightly `llm-e2e` workflow on `dev` runs it
-// against Marvin's Ollama. Run locally with `LLM_E2E=1`, or the umbrella
-// `./scripts/run-llm-e2e.sh` at the repo root.
+// LLM E2E gate. Skipped unless `LLM_E2E=1`. The nightly `llm-e2e` job sets
+// that and runs this file with the rest of `test-model`. The file writes
+// graph links by hand and does not call a model. Run locally with
+// `LLM_E2E=1`, or the umbrella `./scripts/run-llm-e2e.sh` at the repo root.
 const describeIfLLM: Mocha.SuiteFunction = (process.env.LLM_E2E === "1"
   ? describe
   : (describe.skip as unknown as Mocha.SuiteFunction));
@@ -138,7 +138,7 @@ describeIfLLM("InterpretationOverlay / InterpretationRun / AutoProcessorConfig �
 
   it("AutoProcessorConfig.findAll() returns processor configuration nodes", async () => {
     // Simulate what addAutoProcessor writes to the perspective. No
-    // `rdf://type` link needed — the class dropped its type discriminator;
+    // `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` link needed — the class dropped its type discriminator;
     // conformance is by the presence of the required scalars
     // (`processor_id`, `source_scope_query`, `debounce_ms`, `batch_max`,
     // `claim_ttl_ms`, `interpretation_class`).

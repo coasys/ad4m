@@ -1,10 +1,8 @@
 //! Deterministic flow-spawn candidate selection.
 //!
-//! Design authority: `docs/flow-interpretation-hints-design.md` §8 (available
-//! actions — the spawn pass) and §10, which puts **"simple deterministic
-//! flow-spawn (on new instance matching any `inputTypes` URI)"** in v1 and
-//! defers **"LLM-driven flow *creation* via `creationHint`"** to v1.5+. So
-//! nothing here consults `creationHint` or an LLM: a candidate is decided
+//! Spawning is simple and deterministic: a flow starts on a new instance that
+//! matches any of its `inputTypes` URIs. LLM-driven flow creation via
+//! `creationHint` is not part of it. So nothing here consults `creationHint` or an LLM: a candidate is decided
 //! entirely from the item's registered subject classes and the live instances
 //! already on the graph.
 //!
@@ -22,6 +20,7 @@ use super::flow_classes::mint_flow_instance;
 use super::flow_context::{load_flow_instances, load_shacl_flows, FlowInstanceRecord};
 use super::perspective_instance::PerspectiveInstance;
 use super::shacl_parser::SHACLFlow;
+use super::sparql_store::EvalStop;
 use crate::agent::AgentContext;
 
 /// One flow that should be started on a given item.
@@ -48,7 +47,7 @@ pub struct SpawnCandidate {
 /// 2. no live `FlowInstance` already pairs that flow with that subject.
 ///
 /// `subject_classes` is what
-/// [`subject_classes_of`](super::subject_classes_of::subject_classes_of)
+/// [`PerspectiveInstance::subject_classes_of`]
 /// returns for the item — most-specific first, and *absent* (here: empty) when
 /// the URI matches no registered class. An item of no known class spawns
 /// nothing, which is the same answer as an item whose classes no flow accepts.
@@ -108,14 +107,16 @@ pub fn spawn_candidates(
 ///
 /// `states[0]` by the ordering convention documented on TS
 /// `SHACLFlow.fromLinks` and enforced in `parse_flow_from_links`: states are
-/// sorted by declared `value`, because link order isn't preserved on the graph.
+/// sorted by declared `value`, ties broken by state name (#1202), because
+/// link order isn't preserved on the graph and differs between replicas.
 /// `None` for a zero-state (atomic-action) flow.
 ///
 /// Also `None` when `states[0]` has an empty name. A `hasState` edge whose
 /// `stateName` link hasn't synced yet parses as `""` at value `0.0` and sorts
-/// to (or ties for) the front — partially-observed revisions are a real
+/// to the front (`""` is the smallest name, so it wins any tie at the lowest
+/// value) — partially-observed revisions are a real
 /// phenomenon (see the 2026-08-20 flake notes in `interpretation/overlay`).
-/// An instance minted at `currentState: ""` would be permanently stuck: no
+/// An instance minted at state `""` would be permanently stuck: no
 /// transition leaves `""`, and dedup suppresses on `(flow_uri, subject)`
 /// regardless of state, so the correct instance could never be minted either.
 /// A half-synced definition must spawn nothing.
@@ -176,7 +177,7 @@ pub async fn run_flow_spawn_pass(
         return Vec::new();
     }
 
-    let mut flows = match load_shacl_flows(perspective).await {
+    let mut flows = match load_shacl_flows(&EvalStop::none(), perspective).await {
         Ok(flows) if !flows.is_empty() => flows,
         Ok(_) => return Vec::new(),
         Err(e) => {
@@ -313,6 +314,26 @@ pub async fn run_flow_spawn_pass(
              {created_bases:?}, and spawn is not retried for these items: {e:#}"
         );
         return Vec::new();
+    }
+
+    // Only now are the instances on the graph, so only now do they get the
+    // minter's bookkeeping row (`mint_flow_instance` defers it for a batch).
+    // A failed write cannot undo the commit: that instance's first pass is
+    // then a catch-up — its state is still recorded, its first settle is not
+    // reported.
+    for outcome in &spawned {
+        if let Err(e) = super::flow_classes::record_minted_state(
+            perspective,
+            &outcome.instance_uri,
+            &outcome.initial_state,
+            context,
+        ) {
+            log::warn!(
+                "run_flow_spawn_pass: {} is spawned, but its minter row was not written; \
+                 its first pass will catch up: {e:#}",
+                outcome.instance_uri
+            );
+        }
     }
 
     spawned
@@ -563,7 +584,7 @@ mod tests {
     #[test]
     fn half_synced_flow_with_empty_state_name_yields_no_initial_state() {
         // A `hasState` edge whose `stateName` link hasn't synced parses as
-        // `""` at value 0.0 and sorts to the front. Minting `currentState: ""`
+        // `""` at value 0.0 and sorts to the front. Minting at state `""`
         // would wedge the instance forever (no transition leaves `""`) AND
         // suppress the correct mint via (flow_uri, subject) dedup — so the
         // accessor must answer "spawn nothing" instead.
@@ -632,7 +653,7 @@ mod tests {
         // sees exactly what a real run hands it.
         let base = "ad4m://task/onboarding".to_string();
         perspective
-            .create_subject(
+            .create_subject_raw(
                 crate::perspectives::perspective_instance::SubjectClassOption {
                     class_name: Some("Task".to_string()),
                     query: None,
@@ -647,7 +668,7 @@ mod tests {
 
         // Stage checks, so a failure names the broken link in the chain rather
         // than just "nothing spawned".
-        let catalogue_on_graph = load_shacl_flows(&perspective)
+        let catalogue_on_graph = load_shacl_flows(&EvalStop::none(), &perspective)
             .await
             .expect("load_shacl_flows");
         let on_graph = catalogue_on_graph
@@ -673,7 +694,7 @@ mod tests {
             "states must round-trip in value order"
         );
         let classes = perspective
-            .subject_classes_of(&[base.clone()])
+            .subject_classes_of(std::slice::from_ref(&base))
             .expect("subject_classes_of");
         assert_eq!(
             classes.get(&base).map(|v| v.as_slice()),
@@ -681,7 +702,7 @@ mod tests {
             "the created item must classify as Task, got {classes:?}"
         );
 
-        let live = load_flow_instances(&perspective, &[base.clone()]).await;
+        let live = load_flow_instances(&perspective, std::slice::from_ref(&base)).await;
         let candidates = spawn_candidates(
             &catalogue_on_graph,
             live.as_deref().unwrap_or(&[]),
@@ -694,7 +715,8 @@ mod tests {
             "the pure rule must produce a candidate on these exact inputs; live={live:?}"
         );
 
-        let spawned = run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, None).await;
+        let spawned =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
 
         assert_eq!(
             spawned.len(),
@@ -709,18 +731,30 @@ mod tests {
         );
 
         // It's on the graph, not just in the return value.
-        let live = load_flow_instances(&perspective, &[base.clone()])
+        let live = load_flow_instances(&perspective, std::slice::from_ref(&base))
             .await
             .expect("load_flow_instances");
         assert_eq!(live.len(), 1, "the mint must be readable back");
         assert_eq!(live[0].instance_uri, spawned[0].instance_uri);
-        assert_eq!(live[0].current_state, "identified");
         assert_eq!(live[0].flow_uri, "delivery://DeliveryFlow");
+        // The minter records the initial state for itself (#1424).
+        let did = crate::agent::did_for_context(&ctx).expect("did");
+        assert_eq!(
+            crate::perspectives::flow_instance::replica_state::FlowReplicaState::current_state(
+                &perspective.uuid,
+                &did,
+                &live[0].instance_uri,
+            )
+            .expect("recorded state")
+            .as_deref(),
+            Some("identified")
+        );
 
         // Running again must not double-spawn — the live instance suppresses
         // the candidate. This is what makes the pass safe to call on every
         // interpretation run.
-        let again = run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, None).await;
+        let again =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
         assert!(
             again.is_empty(),
             "second pass must mint nothing, got {again:?}"
@@ -732,6 +766,136 @@ mod tests {
                 .len(),
             1,
             "still exactly one instance on the graph"
+        );
+    }
+
+    /// A perspective with a `Task` on it and two flows that both accept
+    /// `Task`, so one spawn pass mints two instances in one batch.
+    async fn two_flows_on_a_task() -> (PerspectiveInstance, AgentContext, String) {
+        use crate::perspectives::interpretation_test_support::{
+            setup_perspective_no_llm, TASK_SDNA,
+        };
+        let (mut perspective, _shapes, ctx) =
+            setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        seed_flow(
+            &mut perspective,
+            &ctx,
+            &delivery_flow_json_for("Task"),
+            "Delivery",
+        )
+        .await;
+        let review = delivery_flow_json_for("Task")
+            .replace("\"Delivery\"", "\"Review\"")
+            .replace("delivery://", "review://");
+        seed_flow(&mut perspective, &ctx, &review, "Review").await;
+        let base = format!("ad4m://task/{}", uuid::Uuid::new_v4());
+        perspective
+            .create_subject_raw(
+                crate::perspectives::perspective_instance::SubjectClassOption {
+                    class_name: Some("Task".to_string()),
+                    query: None,
+                },
+                base.clone(),
+                Some(serde_json::json!({ "title": "spawn twice" })),
+                None,
+                &ctx,
+            )
+            .await
+            .expect("create_subject(Task)");
+        (perspective, ctx, base)
+    }
+
+    /// The instances this agent has bookkeeping rows for on `perspective` —
+    /// what `perspective.flowStates` lists.
+    fn rows_of(perspective: &PerspectiveInstance, ctx: &AgentContext) -> Vec<String> {
+        let did = crate::agent::did_for_context(ctx).expect("did");
+        crate::perspectives::flow_instance::replica_state::FlowReplicaState::entries(
+            &perspective.uuid,
+            &did,
+            None,
+        )
+        .expect("entries")
+        .into_iter()
+        .map(|e| e.instance)
+        .collect()
+    }
+
+    /// A batch whose commit fails publishes nothing, so it must record no
+    /// minter row either: `flowStates` would list instances that never
+    /// existed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_spawn_commit_leaves_no_replica_rows() {
+        let (mut perspective, ctx, base) = two_flows_on_a_task().await;
+
+        perspective.fail_next_commit_batch();
+        let spawned =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
+
+        assert!(spawned.is_empty(), "a failed commit spawns nothing");
+        assert!(
+            load_flow_instances(&perspective, &[base])
+                .await
+                .expect("load_flow_instances")
+                .is_empty(),
+            "nothing reached the graph"
+        );
+        assert_eq!(
+            rows_of(&perspective, &ctx),
+            Vec::<String>::new(),
+            "and no row names an instance that never existed"
+        );
+    }
+
+    /// Two mints in one pass; the second fails, so the pass discards the
+    /// whole batch. The first mint succeeded before that — and must not have
+    /// left a row behind for its discarded instance.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_failed_mint_leaves_no_row_for_the_earlier_one() {
+        use crate::types::LinkQuery;
+        let (mut perspective, ctx, base) = two_flows_on_a_task().await;
+
+        // A standalone mint first: it registers the flow classes (so the
+        // pass's mints make no registration writes) and tells us how many
+        // link writes one mint makes. It writes its own row, as it should.
+        let warm_up = mint_flow_instance(
+            &mut perspective,
+            "delivery://DeliveryFlow",
+            "ad4m://task/warm-up",
+            "identified",
+            &uuid::Uuid::new_v4().to_string(),
+            None,
+            &ctx,
+        )
+        .await
+        .expect("standalone mint");
+        let per_mint = perspective
+            .get_links(&LinkQuery {
+                source: Some(warm_up.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("get_links")
+            .len() as i64;
+        assert!(per_mint > 0, "a mint writes links");
+        assert_eq!(rows_of(&perspective, &ctx), vec![warm_up.clone()]);
+
+        // The pass's first mint goes through; the second's first write fails.
+        perspective.fail_next_add_link(per_mint);
+        let spawned =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
+
+        assert!(spawned.is_empty(), "a failed mint discards the pass");
+        assert!(
+            load_flow_instances(&perspective, &[base])
+                .await
+                .expect("load_flow_instances")
+                .is_empty(),
+            "neither instance reached the graph"
+        );
+        assert_eq!(
+            rows_of(&perspective, &ctx),
+            vec![warm_up],
+            "only the standalone mint has a row; the discarded one has none"
         );
     }
 
@@ -795,7 +959,7 @@ mod tests {
         .await;
         let base = "ad4m://task/selection".to_string();
         perspective
-            .create_subject(
+            .create_subject_raw(
                 crate::perspectives::perspective_instance::SubjectClassOption {
                     class_name: Some("Task".to_string()),
                     query: None,
@@ -812,7 +976,7 @@ mod tests {
         let none_selected: Vec<String> = vec![];
         let spawned = run_flow_spawn_pass(
             &mut perspective,
-            &[base.clone()],
+            std::slice::from_ref(&base),
             &ctx,
             Some(&none_selected),
         )
@@ -821,10 +985,15 @@ mod tests {
 
         // A selection naming some other flow spawns nothing either.
         let other = vec!["coasys://SomethingElseFlow".to_string()];
-        let spawned =
-            run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, Some(&other)).await;
+        let spawned = run_flow_spawn_pass(
+            &mut perspective,
+            std::slice::from_ref(&base),
+            &ctx,
+            Some(&other),
+        )
+        .await;
         assert!(spawned.is_empty(), "unrelated selection must not spawn");
-        let live = load_flow_instances(&perspective, &[base.clone()])
+        let live = load_flow_instances(&perspective, std::slice::from_ref(&base))
             .await
             .expect("load_flow_instances");
         assert!(
@@ -834,8 +1003,13 @@ mod tests {
 
         // Naming the flow spawns it.
         let selected = vec!["delivery://DeliveryFlow".to_string()];
-        let spawned =
-            run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, Some(&selected)).await;
+        let spawned = run_flow_spawn_pass(
+            &mut perspective,
+            std::slice::from_ref(&base),
+            &ctx,
+            Some(&selected),
+        )
+        .await;
         assert_eq!(spawned.len(), 1, "selected flow must spawn: {spawned:?}");
         assert_eq!(spawned[0].flow_uri, "delivery://DeliveryFlow");
     }

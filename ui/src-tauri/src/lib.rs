@@ -11,7 +11,6 @@ use rust_executor::config_file::ExecutorSecrets;
 use rust_executor::logging::{get_default_log_config, init_launcher_logging};
 use rust_executor::utils::find_port;
 use rust_executor::Ad4mConfig;
-use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;
@@ -325,7 +324,7 @@ pub fn run() {
             // change, setup fails with the reason logged instead of a panic.
             let mut config = config_file
                 .to_ad4m_config(&ExecutorSecrets {
-                    admin_credential: Some(req_credential.to_string()),
+                    admin_credential: Some(req_credential.clone().into()),
                     smtp_password,
                     unlock_passphrase: None,
                 })

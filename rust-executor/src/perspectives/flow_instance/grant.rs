@@ -21,7 +21,7 @@
 //!
 //! ```text
 //!   F --ad4m://flow/flow_receipt--> receipt      (F's index, anyone writes)
-//!            │ load_flow_receipts: scoped to F, refuses over budget
+//!            │ load_flow_receipts: scoped to F, content-addressed candidates
 //!            ▼
 //!   produced::first_produced_at(own catalogue, F, state)
 //!            │ verify_receipt per receipt; flow, state, (class, id)
@@ -67,16 +67,18 @@
 //! Referencing the granting receipt by hash, optionally carrying it, and
 //! transitive verification with a depth budget are deferred to #1140.
 //!
-//! # A receipt flood is an error, never "not a member"
+//! # A failed read is an error, never "not a member"
 //!
-//! Anyone can write F's index. Over
-//! [`MAX_FLOW_RECEIPTS`](super::produced::MAX_FLOW_RECEIPTS) the read is a
-//! [`ReceiptBudgetExceeded`](super::produced::ReceiptBudgetExceeded) error,
-//! and [`resolve_role_grants`](super::roles::resolve_role_grants) propagates
-//! it, so the flow whose rule asked cannot derive a state until the flood is
-//! gone. "I could not read every receipt" is neither "not granted" (a
-//! truncated read hides the witness) nor "granted". It is loud, and it
-//! stops only the flows gated on F.
+//! Anyone can write F's index. Junk under it is skipped by
+//! [`load_flow_receipts`](super::produced::load_flow_receipts) — only a
+//! body that is the receipt its URI names, for F, is a candidate — and no
+//! amount of junk can hide or refuse the honest receipt beside it (#1177).
+//! But a read that fails (a store error) is an error that
+//! [`resolve_role_grants`](super::roles::resolve_role_grants) propagates, so
+//! the flow whose rule asked cannot derive a state until it is resolved. "I
+//! could not read every receipt" is neither "not granted" (a truncated read
+//! hides the witness) nor "granted". It is loud, and it stops only the flows
+//! gated on F.
 //!
 //! A granting flow this replica holds no definition for is an error for the
 //! same reason: no receipt for it can be verified. That is the rule
@@ -87,13 +89,13 @@
 //!
 //! An instance with no `produced_at` contributes **no window**, exactly as if
 //! the role query had not matched it. It is an ordinary "not a member"
-//! answer, not the fail-closed abort that
+//! answer, the same one
 //! [`RoleGrantEvidence::resolve`](super::roles::RoleGrantEvidence::resolve)
-//! raises for a grant it cannot place in time.
+//! gives for any grant no link can date.
 //!
 //! **There is no fallback.** When a role query carries `producedByFlow`,
-//! neither the assignment links nor `asserted_instance_timestamp` can date the
-//! grant — if they could, writing a plain assignment link would grant the role
+//! the links that date other grants ([`roles`](super::roles) § *Where the
+//! timestamps come from*) cannot date this one — if they could, writing a plain assignment link would grant the role
 //! with no receipt at all, and the gate would be decorative.
 //!
 //! **A `count` satisfied by zero is refused** (`{ max: 0 }` with the gate):
@@ -114,7 +116,7 @@
 //! tombstone — a new signed event, per [`roles`](super::roles) § *What a grant
 //! is*: `instance --ad4m://flow/role_grant_revoked--> did`, honoured from its
 //! own timestamp, and only from an author
-//! [`revocation_authorised`](super::roles::evidence::revocation_authorised) accepts.
+//! [`granter_authorised`](super::roles::evidence::granter_authorised) accepts.
 //! So, concretely, for anyone writing social DNA:
 //!
 //! | Role query's `where.author` | Who can un-grant |
@@ -128,9 +130,10 @@
 //! revocable needs an authority in the role query that is going to be there
 //! later.
 
-use super::produced::first_produced_at;
+use super::produced::{first_produced_at, output_matches_class};
 use crate::perspectives::flow_evaluator::RequiresQueryable;
 use crate::perspectives::shacl_parser::ProducedByFlow;
+use crate::perspectives::sparql_store::EvalStop;
 use std::collections::BTreeMap;
 
 /// When flow `spec` first produced each instance of `role_class`, by
@@ -144,10 +147,13 @@ use std::collections::BTreeMap;
 ///
 /// `role_class` must be the role query's `className` from this replica's own
 /// flow definition: an output committed as another class is not a produced
-/// member of this one.
+/// member of this one. The classes match as the `producedByFlow` query filter
+/// matches them ([`output_matches_class`]): as written, or through the class
+/// each reads here, so a role named `Reviewer` is the output a proposal
+/// signed as `coasys://Reviewer`.
 ///
 /// Errors, never an empty map, when the answer cannot be decided: F is not in
-/// this replica's catalogue, or F's index is over budget (module header).
+/// this replica's catalogue, or F's index could not be read (module header).
 pub(crate) async fn produced_at_by_instance<Q: RequiresQueryable + ?Sized>(
     perspective: &Q,
     role_class: &str,
@@ -167,13 +173,35 @@ pub(crate) async fn produced_at_by_instance<Q: RequiresQueryable + ?Sized>(
             spec.flow
         ))
     })?;
-    Ok(
-        first_produced_at(&catalogue, &spec.flow, Some(&spec.state), &receipts)
-            .into_iter()
-            .filter(|(output, _)| output.class_name == role_class)
-            .map(|(output, at)| (output.id, at))
-            .collect(),
+    // As at every receipt read: refresh the carried signers' logs before the
+    // fold re-judges them under the live window (see `produced::valid_outputs`).
+    // The answers the prepare skipped on stay held until the fold is done.
+    let held = super::produced::prepare_receipt_signers(
+        &EvalStop::none(),
+        &catalogue,
+        &receipts,
+        perspective.receipt_verdict_memo(),
     )
+    .await?;
+    let role_iri = perspective.class_iri(role_class);
+    let role_iri = role_iri.as_deref().unwrap_or(role_class);
+    let first = first_produced_at(
+        &EvalStop::none(),
+        &catalogue,
+        &spec.flow,
+        Some(&spec.state),
+        &receipts,
+        perspective.receipt_verdict_memo(),
+    );
+    drop(held);
+    Ok(first
+        .into_iter()
+        .filter(|(output, _)| {
+            let resolved = perspective.class_iri(&output.class_name);
+            output_matches_class(output, resolved.as_deref(), role_class, role_iri)
+        })
+        .map(|(output, at)| (output.id, at))
+        .collect())
 }
 
 #[cfg(test)]
@@ -186,7 +214,7 @@ mod tests {
         PROPOSER_PREDICATE, ROLE_GRANT_REVOKED_PREDICATE, TO_STATE_PREDICATE,
     };
     use crate::perspectives::flow_instance::fold_read_set;
-    use crate::perspectives::flow_instance::produced::{produced_by_flow, ReceiptBudgetExceeded};
+    use crate::perspectives::flow_instance::produced::produced_by_flow;
     use crate::perspectives::flow_instance::receipt::FlowReceipt;
     use crate::perspectives::flow_instance::roles::{
         resolve_role_grants, RoleGrant, RoleGrantEvidence, RoleGrantWindow, RoleInstanceHistory,
@@ -394,8 +422,8 @@ mod tests {
             instances: vec![RoleInstanceHistory {
                 instance_id: ROLE_INSTANCE.into(),
                 grant_links: vec![assignment(ROLE_INSTANCE)],
+                grantees_own_links: Vec::new(),
                 revocation_links: revocations,
-                asserted_instance_timestamp: Some(ASSIGNMENT_LINK_AT.into()),
                 produced_at: produced_at.map(str::to_string),
             }],
         }
@@ -429,7 +457,8 @@ mod tests {
     struct GateStore {
         instances: Vec<&'static str>,
         catalogue: HashMap<String, SHACLFlow>,
-        receipts: Result<Vec<FlowReceipt>, ReceiptBudgetExceeded>,
+        /// `Err` is the loader failing to read, as a store error would.
+        receipts: Result<Vec<FlowReceipt>, String>,
         asked: Mutex<Vec<String>>,
     }
 
@@ -470,11 +499,20 @@ mod tests {
 
         async fn flow_receipts(&self, flow_uri: &str) -> anyhow::Result<Vec<FlowReceipt>> {
             self.asked.lock().unwrap().push(flow_uri.to_string());
-            self.receipts.clone().map_err(anyhow::Error::from)
+            self.receipts.clone().map_err(|e| anyhow::anyhow!(e))
         }
 
         async fn flow_catalogue(&self) -> anyhow::Result<HashMap<String, SHACLFlow>> {
             Ok(self.catalogue.clone())
+        }
+
+        /// [`ROLE`] and [`TASK_CLASS`] are registered: each reads by its IRI
+        /// and by its name.
+        fn class_iri(&self, class: &str) -> Option<String> {
+            [ROLE, TASK_CLASS]
+                .into_iter()
+                .find(|iri| *iri == class || iri.rsplit('/').next() == Some(class))
+                .map(str::to_string)
         }
     }
 
@@ -693,7 +731,15 @@ mod tests {
             );
             assert_eq!(
                 windows == 1,
-                produced_by_flow(&cat, &this, &granting.flow_uri(), Some("done"), &receipts),
+                produced_by_flow(
+                    &EvalStop::none(),
+                    &cat,
+                    &this,
+                    &granting.flow_uri(),
+                    Some("done"),
+                    &receipts,
+                    None
+                ),
                 "{label}: the role gate and `produced_by_flow` must give ONE answer"
             );
         }
@@ -730,6 +776,41 @@ mod tests {
             1,
             "so the refusal above is the class, not a receipt that never verified"
         );
+    }
+
+    /// **A gate names its role class by name, the receipt by IRI.** A
+    /// proposal signs each output under its class's target class IRI, and a
+    /// flow definition's `fromRole.className` is often the bare name. The
+    /// gate matches them through the class the name reads here, the same
+    /// rule as the `producedByFlow` query filter (`output_matches_class`), so
+    /// a role named `Reviewer` is granted by an output committed as
+    /// `coasys://Reviewer` and by nothing committed as `coasys://Task`.
+    ///
+    /// Red if the gate compares the two class strings as written.
+    #[tokio::test]
+    async fn a_role_named_by_name_is_granted_by_an_output_committed_by_iri() {
+        let granting = granting_flow("Onboarding");
+        let gate_spec = spec(&granting.flow_uri(), "done");
+        let receipt = receipt_for(
+            &granting,
+            "done",
+            T1,
+            &[role_item(ROLE_INSTANCE), item(TASK_CLASS, SOMEBODY_ELSE)],
+        );
+        let db = store(&[&granting], vec![receipt]);
+
+        let by_name = produced_at_by_instance(&db, "Reviewer", &gate_spec)
+            .await
+            .expect("the gate can be decided");
+        assert_eq!(
+            by_name.keys().collect::<Vec<_>>(),
+            vec![ROLE_INSTANCE],
+            "the Reviewer output grants a gate naming `Reviewer`; the Task output does not"
+        );
+        let by_iri = produced_at_by_instance(&db, ROLE, &gate_spec)
+            .await
+            .expect("the gate can be decided");
+        assert_eq!(by_iri, by_name, "the name and the IRI are one class");
     }
 
     /// The binding is **per instance**: two matched instances of the same
@@ -871,43 +952,40 @@ mod tests {
 
     // ---- what the loader refuses to decide ---------------------------------
 
-    /// **A receipt flood is an error, not a silent deny.** Lal's review of
-    /// #1127, applied to roles: if the granting flow's index is over budget,
-    /// the role cannot be decided, and `resolve_role_grants` must say so with
-    /// the typed error. Mapping it to "no receipts" would answer "not a
-    /// member" for every candidate on a read that did not finish.
+    /// **A failed receipt read is an error, not a silent deny.** Lal's
+    /// review of #1127, applied to roles: if the granting flow's receipts
+    /// cannot be read, the role cannot be decided, and `resolve_role_grants`
+    /// must say so with the loader's error. Mapping it to "no receipts" would
+    /// answer "not a member" for every candidate on a read that did not
+    /// finish. (A junk flood is not such a read any more: the loader skips
+    /// junk, #1177.)
     ///
     /// And a role WITHOUT `producedByFlow` never reads receipts, so the same
-    /// flood cannot touch it.
+    /// failure cannot touch it.
     ///
     /// Red if the loader error is swallowed into an empty list, or if the
-    /// context wrapping hides the typed error from `downcast_ref`.
+    /// context wrapping loses the loader's own message.
     #[tokio::test]
-    async fn a_receipt_flood_is_a_budget_error_not_a_silent_deny() {
+    async fn a_failed_receipt_read_is_an_error_not_a_silent_deny() {
         let granting = granting_flow("Onboarding");
         let gate_spec = spec(&granting.flow_uri(), "done");
         let gated = gated_flow(&gate_spec);
-        let flood = ReceiptBudgetExceeded {
-            flow: granting.flow_uri(),
-            found: 257,
-            cap: 256,
-        };
-        let flooded = || GateStore {
-            receipts: Err(flood.clone()),
+        let failure = "the receipt store is unreadable".to_string();
+        let failing = || GateStore {
+            receipts: Err(failure.clone()),
             ..store(&[&granting], Vec::new())
         };
 
-        let err = collect(&flooded(), &role(Some(&gate_spec)), &gated)
+        let err = collect(&failing(), &role(Some(&gate_spec)), &gated)
             .await
-            .expect_err("an over-budget index must not resolve to anything");
-        assert_eq!(
-            err.downcast_ref::<ReceiptBudgetExceeded>(),
-            Some(&flood),
-            "the typed budget error reaches the caller: {err:#}"
+            .expect_err("an unreadable index must not resolve to anything");
+        assert!(
+            format!("{err:#}").contains(&failure),
+            "the loader's error reaches the caller: {err:#}"
         );
 
-        // An ordinary role never asks, so F's flood cannot reach it.
-        let plain = flooded();
+        // An ordinary role never asks, so F's failure cannot reach it.
+        let plain = failing();
         collect(&plain, &role(None), &gated)
             .await
             .expect("a role without producedByFlow does not read receipts");

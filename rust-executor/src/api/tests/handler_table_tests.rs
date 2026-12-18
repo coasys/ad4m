@@ -2,12 +2,11 @@
 //!
 //! Writes `RpcMethods.ts` — every method registered in the WS-RPC
 //! `HandlerMap` with the TypeScript types of its params and result, and its
-//! `read` / `long` flags — next to the ts-rs types it imports. Same trigger
-//! and destination as ts-rs: `cargo test --lib` writes to `$TS_RS_EXPORT_DIR`
-//! (default `bindings/`); `pnpm run generate:api-types` in `core/` points it
-//! at `core/src/generated/api/`.
+//! `read` / `long` flags — next to the ts-rs types it imports. `cargo test
+//! --lib` writes them when `$TS_RS_EXPORT_DIR` is set; `pnpm run
+//! generate:api-types` in `core/` points it at `core/src/generated/api/`.
 //!
-//! Also writes `Events.ts` — every event the events socket emits, with the
+//! Also writes `Events.ts` — every event the executor emits, with the
 //! TypeScript type of its payload, and the perspective-scoped ones.
 //!
 //! `request.cancel` and `ping` are handled inline by the socket reader, not
@@ -16,7 +15,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::agent::capabilities::Capability;
 use crate::api::events_ws::{event_specs, EventSpec};
+use crate::api::guards::Guard;
 use crate::api::ws_handler::{build_handler_map, HandlerMap};
 
 const FILE_NAME: &str = "RpcMethods.ts";
@@ -58,13 +59,17 @@ pub(crate) fn render_events(specs: &[EventSpec]) -> String {
     }
     out.push_str("\n/** Every event the executor emits: its payload (the message without `type`). */\nexport interface EventMap {\n");
     for s in specs {
-        out.push_str(&format!("  \"{}\": {};\n", s.name, s.payload.name));
+        out.push_str(&format!(
+            "  \"{}\": {};\n",
+            s.topic.as_str(),
+            s.payload.name
+        ));
     }
     out.push_str("}\n\nexport type EventName = keyof EventMap;\n\n");
     let scoped: Vec<String> = specs
         .iter()
         .filter(|s| s.scoped)
-        .map(|s| format!("\"{}\"", s.name))
+        .map(|s| format!("\"{}\"", s.topic.as_str()))
         .collect();
     out.push_str("/** Events about one perspective: they carry `perspectiveUuid`. */\n");
     out.push_str(&format!(
@@ -77,7 +82,7 @@ pub(crate) fn render_events(specs: &[EventSpec]) -> String {
         specs
             .iter()
             .filter(|s| s.scoped)
-            .map(|s| s.name.to_string()),
+            .map(|s| s.topic.as_str().to_string()),
     ));
     out.push_str("]);\n");
     out
@@ -140,15 +145,27 @@ pub(crate) fn render_rpc_methods(map: &HandlerMap) -> String {
     out.push_str(&quoted(
         specs.iter().filter(|s| s.long).map(|s| s.name.clone()),
     ));
+    out.push_str("]);\n\n");
+    out.push_str(
+        "/** Calls that open something on the executor that outlives them (a live query): the client cancels one that timed out, as one it aborted. */\n",
+    );
+    out.push_str("export const OPENS_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([\n");
+    out.push_str(&quoted(
+        specs.iter().filter(|s| s.opens).map(|s| s.name.clone()),
+    ));
     out.push_str("]);\n");
     out
 }
 
-/// Writes the table and every type it uses to the ts-rs export directory.
+/// Writes the table and every type it uses to the ts-rs export directory, on a
+/// generation run (`pnpm run generate:api-types` in core/, which sets
+/// `TS_RS_EXPORT_DIR`). A plain test run has nowhere to write to.
 #[test]
 fn export_rpc_methods() {
+    let Ok(dir) = std::env::var("TS_RS_EXPORT_DIR") else {
+        return;
+    };
     let cfg = ts_rs::Config::from_env();
-    let dir = std::env::var("TS_RS_EXPORT_DIR").unwrap_or_else(|_| "bindings".to_string());
     std::fs::create_dir_all(&dir).expect("create export dir");
     let map = build_handler_map();
     for spec in map.specs() {
@@ -215,6 +232,192 @@ fn committed_sdk_rpc_methods_are_current() {
     assert!(stale.is_empty(), "stale generated types {stale:?}: {hint}");
 }
 
+// ── The guard table in api/AGENTS.md ──
+
+const GUARD_TABLE_START: &str = "<!-- guard-table:start (generated from the handler map) -->";
+const GUARD_TABLE_END: &str = "<!-- guard-table:end -->";
+
+fn agents_md() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/AGENTS.md")
+}
+
+/// How the guard table names a capability: `domain:CAN` (the pointers when they are not `*`).
+fn render_capability(cap: &Capability) -> String {
+    let pointers = if cap.with.pointers.iter().all(|p| p == "*") {
+        String::new()
+    } else {
+        format!("[{}]", cap.with.pointers.join(","))
+    };
+    format!("{}{}:{}", cap.with.domain, pointers, cap.can.join(","))
+}
+
+/// How the guard table names `guard`. An owner guard names the resource and the param it
+/// reads the id from (`Owns(Perspective uuid, ..)`); a capability built from the resource's
+/// id shows `*`.
+fn render_guard(guard: &Guard) -> String {
+    match guard {
+        Guard::Open => "`Open`".to_string(),
+        Guard::Operator => "`Operator`".to_string(),
+        Guard::Cap(cap) => format!("`Cap({})`", render_capability(cap)),
+        Guard::CapAnyPointer(cap) => {
+            format!("`CapAnyPointer({})`", render_capability(cap))
+        }
+        Guard::Executor(cap) => format!("`Executor({})`", render_capability(cap)),
+        Guard::UserOrOperator(cap) => format!("`UserOrOperator({})`", render_capability(cap)),
+        Guard::UserLoginOrOperator(cap) => {
+            format!("`UserLoginOrOperator({})`", render_capability(cap))
+        }
+        Guard::Owns { cap, id, owner } => format!(
+            "`Owns({owner:?} {id}, {})`",
+            render_capability(&cap(vec!["*".to_string()]))
+        ),
+    }
+}
+
+/// Every dispatched method's guard as a markdown table, with the number of methods per guard
+/// kind: what `api/AGENTS.md` shows between the guard-table markers.
+pub(crate) fn render_guard_table(map: &HandlerMap) -> String {
+    let guards = map.guards();
+    let or_null = map.or_null_methods();
+    let local_only = map.local_only_methods();
+    let kind = |guard: Option<&Guard>| match guard {
+        Some(Guard::Open) => "Open",
+        Some(Guard::Operator) => "Operator",
+        Some(Guard::Cap(_)) => "Cap",
+        Some(Guard::CapAnyPointer(_)) => "CapAnyPointer",
+        Some(Guard::Executor(_)) => "Executor",
+        Some(Guard::UserOrOperator(_)) => "UserOrOperator",
+        Some(Guard::UserLoginOrOperator(_)) => "UserLoginOrOperator",
+        Some(Guard::Owns { .. }) => "Owns",
+        None => "none",
+    };
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (_, guard) in &guards {
+        let k = kind(*guard);
+        match counts.iter_mut().find(|(name, _)| *name == k) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((k, 1)),
+        }
+    }
+    counts.sort();
+    let mut out = format!("{GUARD_TABLE_START}\n\n");
+    out.push_str(&format!(
+        "{} methods: {}. Local only (the operator on this machine): {}.\n\n",
+        guards.len(),
+        counts
+            .iter()
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        local_only.len()
+    ));
+    out.push_str("| Method | Guard |\n|---|---|\n");
+    for (name, guard) in guards {
+        let rendered = guard.map_or("none".to_string(), render_guard);
+        let null = if or_null.contains(&name) {
+            ", 404 → `null`"
+        } else {
+            ""
+        };
+        let local = if local_only.contains(&name) {
+            ", local only"
+        } else {
+            ""
+        };
+        out.push_str(&format!("| `{name}` | {rendered}{null}{local} |\n"));
+    }
+    out.push('\n');
+    out.push_str(GUARD_TABLE_END);
+    out
+}
+
+/// `text` with the guard table between the markers replaced by `table`.
+fn with_guard_table(text: &str, table: &str) -> String {
+    let start = text
+        .find(GUARD_TABLE_START)
+        .expect("api/AGENTS.md has the guard-table start marker");
+    let end = text
+        .find(GUARD_TABLE_END)
+        .expect("api/AGENTS.md has the guard-table end marker")
+        + GUARD_TABLE_END.len();
+    format!("{}{}{}", &text[..start], table, &text[end..])
+}
+
+/// An owner guard's row names the param it reads the resource's id from, so moving the id
+/// to another field changes the table (and so fails `the_guard_table_in_agents_md_is_current`
+/// until the table is regenerated).
+#[test]
+fn the_guard_table_names_the_param_an_owner_guard_reads() {
+    let table = render_guard_table(&build_handler_map());
+    let row = |method: &str| {
+        table
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{method}` |")))
+            .unwrap_or_else(|| panic!("{method} has a row"))
+            .to_string()
+    };
+    for (method, param) in [
+        ("perspective.addLink", "Perspective uuid"),
+        ("ai.updateTask", "Task task.taskId"),
+        ("ai.prompt", "Task taskId"),
+        ("ai.removeTask", "Task id"),
+        ("agent.removeApp", "Grant id"),
+        ("agent.revokeToken", "Grant token"),
+        ("ai.sessionUpdate", "AiSession id"),
+        ("ai.sessionDelete", "AiSession id"),
+        ("ai.sessionSend", "AiSession sessionId"),
+        ("ai.sessionCancel", "AiSession sessionId"),
+        ("agent.permitCapability", "Request auth(JSON).requestId"),
+        (
+            "neighbourhood.publish",
+            "Perspective perspectiveUuid or perspectiveUUID",
+        ),
+    ] {
+        let row = row(method);
+        assert!(row.contains(&format!("`Owns({param}, ")), "{row}");
+    }
+}
+
+/// A `|` inside a cell, code span or not, splits a GFM table row: every row of the guard
+/// table has its two cells and no more.
+#[test]
+fn every_guard_table_row_has_two_cells() {
+    let table = render_guard_table(&build_handler_map());
+    for line in table.lines().filter(|line| line.starts_with('|')) {
+        assert_eq!(line.matches('|').count(), 3, "{line}");
+    }
+}
+
+/// Rewrites the guard table in `api/AGENTS.md` on a generation run (`pnpm run
+/// generate:api-types` in core/, which sets `TS_RS_EXPORT_DIR`), as `export_rpc_methods`
+/// rewrites the SDK's copy of the contracts.
+#[test]
+fn export_guard_table() {
+    if std::env::var("TS_RS_EXPORT_DIR").is_err() {
+        return;
+    }
+    let text = std::fs::read_to_string(agents_md()).expect("read api/AGENTS.md");
+    let table = render_guard_table(&build_handler_map());
+    std::fs::write(agents_md(), with_guard_table(&text, &table)).expect("write api/AGENTS.md");
+}
+
+/// The guard table in `api/AGENTS.md` matches the handler map, so a guard cannot change
+/// without the table.
+#[test]
+fn the_guard_table_in_agents_md_is_current() {
+    if std::env::var("TS_RS_EXPORT_DIR").is_ok() {
+        // Generation run: `export_guard_table` is rewriting it.
+        return;
+    }
+    let text = std::fs::read_to_string(agents_md()).expect("read api/AGENTS.md");
+    let table = render_guard_table(&build_handler_map());
+    assert!(
+        text == with_guard_table(&text, &table),
+        "the guard table in rust-executor/src/api/AGENTS.md is stale: run `pnpm run \
+         generate:api-types` in core/"
+    );
+}
+
 /// Dispatch checks params against the method's contract before the handler
 /// runs (here `expression.get` without its required `url`).
 #[tokio::test]
@@ -230,4 +433,69 @@ async fn dispatch_rejects_params_outside_the_contract() {
         "{}",
         err.message
     );
+}
+
+/// `perspective.interpretationOverlays` takes only a raw `{ id, predicate }`
+/// scope: another shape, or a predicate that is not an IRI, is a 400 and
+/// nothing is listed. A raw scope lists only the overlays on its targets.
+#[tokio::test]
+async fn interpretation_overlays_scope_is_raw_only_and_filters() {
+    use serde_json::json;
+    let p = crate::api::tests::support::registered_perspective(&[]).await;
+    let call = |params: serde_json::Value| {
+        let handlers = build_handler_map();
+        async move {
+            handlers
+                .dispatch(
+                    "perspective.interpretationOverlays",
+                    params,
+                    crate::api::tests::support::admin_ctx(),
+                )
+                .await
+        }
+    };
+    let add = |source: &'static str, predicate: &'static str, target: &'static str| {
+        let handlers = build_handler_map();
+        let uuid = p.0.clone();
+        async move {
+            handlers
+                .dispatch(
+                    "perspective.addLink",
+                    json!({ "uuid": uuid, "link": { "source": source, "predicate": predicate, "target": target } }),
+                    crate::api::tests::support::admin_ctx(),
+                )
+                .await
+                .expect("addLink")
+        }
+    };
+    for base in ["soa://in", "soa://out"] {
+        add(base, "ad4m://interp/kind", "literal:string:create").await;
+    }
+    add("soa://parent", "ad4m://has_child", "soa://in").await;
+
+    let all = call(json!({ "uuid": p.0 })).await.expect("unscoped");
+    assert_eq!(all.as_array().unwrap().len(), 2);
+
+    let scoped = call(json!({
+        "uuid": p.0, "scope": { "id": "soa://parent", "predicate": "ad4m://has_child" }
+    }))
+    .await
+    .expect("raw scope");
+    let bases: Vec<&str> = scoped
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["base"].as_str().unwrap())
+        .collect();
+    assert_eq!(bases, vec!["soa://in"]);
+
+    for scope in [
+        json!({ "model": "Task", "id": "soa://parent", "field": null }),
+        json!({ "id": "soa://parent", "predicate": "not an iri" }),
+    ] {
+        let err = call(json!({ "uuid": p.0, "scope": scope }))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code, 400, "{scope}: {}", err.message);
+    }
 }

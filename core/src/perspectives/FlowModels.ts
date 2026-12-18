@@ -3,8 +3,9 @@
  * flow runtime. Apps can import these to query the perspective graph for
  * pending flow-transition proposals without knowing the raw link predicates.
  *
- * Registration:
- *   await FlowTransitionProposal.register(perspective);
+ * Do not register them: the classes are hard-wired in the executor, which
+ * registers each before writing its first instance and reads one not
+ * registered yet as empty.
  *
  * Querying:
  *   const pending = await FlowTransitionProposal.findAll(perspective);
@@ -30,7 +31,7 @@ import { Model } from "../model/decorators";
  * `ACCEPTED_BY_GETTER` must.
  */
 export const PROPOSER_GETTER =
-  'SELECT ?target WHERE { ?source <ad4m://flow/proposer> ?target . FILTER EXISTS { ?_claim <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ad4m://flow/proposer> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
+  'SELECT ?target WHERE { ?source <ad4m://flow/proposer> ?target . FILTER EXISTS { ?_claim rdf:reifies <<( ?source <ad4m://flow/proposer> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
 
 /**
  * The engine's vote rule (`signed_by`: the link's author is the DID it names,
@@ -40,7 +41,7 @@ export const PROPOSER_GETTER =
  * shape.
  */
 export const ACCEPTED_BY_GETTER =
-  'SELECT ?target WHERE { ?source <ad4m://acceptedBy> ?target . FILTER EXISTS { ?_vote <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ad4m://acceptedBy> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
+  'SELECT ?target WHERE { ?source <ad4m://acceptedBy> ?target . FILTER EXISTS { ?_vote rdf:reifies <<( ?source <ad4m://acceptedBy> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
 
 // ── FlowTransitionProposal ──────────────────────────────────────────────────
 // Mirrors the Rust hardwired `flow_transition_proposal.json` SDNA (once wired
@@ -159,15 +160,10 @@ export class FlowTransitionProposal extends Ad4mModel {
   @HasMany({ through: "ad4m://acceptedBy", getter: ACCEPTED_BY_GETTER, readOnly: true })
   acceptedBy: string[] = [];
 
-  /**
-   * `"fired"` once this replica's consensus pass has recorded the transition
-   * this proposal settled. Per-replica bookkeeping, never an input to the
-   * engine's own derivation. Only this replica's own `Local` mark is read:
-   * a Shared one a peer wrote says nothing about what happened here.
-   * Read-only.
-   */
-  @Optional({ through: "ad4m://flow/resolved_as", readOnly: true, local: true })
-  resolvedAs?: string;
+  // Whether this proposal settled an edge is not on the record: the
+  // executor keeps that per agent, outside the graph (#1424). Ask
+  // `PerspectiveProxy.flowFired(instances)` for the proposals your replica
+  // recorded as fired, or listen with `onFlowStateChanged`.
 
   // "When was this proposal written?" is answered by `Ad4mModel`'s built-in
   // `createdAt`, synthesized on hydration from the earliest link timestamp
@@ -178,8 +174,6 @@ export class FlowTransitionProposal extends Ad4mModel {
 // On-graph node minted by the engine when a flow is started on a specific
 // base expression. Its URI is the value that `FlowTransitionProposal.flowInstance`
 // references. Mirrors `rust-executor/src/perspectives/hardwired_sdna/flow_instance.json`.
-//
-// Design authority: `docs/flow-interpretation-hints-design.md` §4.3.
 //
 // This class is the raw on-graph record (@Model over the SDNA shape). The
 // object-oriented handle callers work with is `FlowInstance` in
@@ -226,15 +220,10 @@ export class FlowInstanceRecord extends Ad4mModel {
   @Property({ through: "ad4m://flow/base", required: true })
   subject: string = "";
 
-  /**
-   * The state name this replica's executor last derived for the flow — a
-   * per-replica cache written as a `local` link, never the authority (the
-   * fold over the signed proposals is). Optional on the shape: a row that
-   * synced in from a peer carries no value until the local consensus pass
-   * has run, so an empty string means "not yet derived here".
-   */
-  @Property({ through: "ad4m://flow/current_state", local: true })
-  currentState: string = "";
+  // The flow's state is not on the record. It is derived from the signed
+  // proposals, and each agent's executor keeps what it last derived outside
+  // the graph (#1424): read it with `PerspectiveProxy.flowStates`, or use
+  // the `FlowInstance` wrapper, whose `currentStateName` is filled from it.
 
   // "When was this flow started?" is answered by `Ad4mModel`'s built-in
   // `createdAt`, synthesized on hydration from the earliest link timestamp

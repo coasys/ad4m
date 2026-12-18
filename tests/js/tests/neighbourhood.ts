@@ -1,6 +1,6 @@
 import { PerspectiveExpression, Link, Perspective, LinkExpression, ExpressionProof, LinkQuery, PerspectiveState, NeighbourhoodProxy, PerspectiveUnsignedInput, PerspectiveProxy, PerspectiveHandle } from "@coasys/ad4m";
 import { TestContext } from './test-context'
-import { assertStaysFalse, pollUntil, sleep } from "../utils/utils";
+import { assertStaysFalse, listenForSignals, pollUntil, sleep } from "../utils/utils";
 import { LinkLangConfig, publishLinkLanguage } from "../utils/linkLangConfig";
 import { expect } from "chai";
 
@@ -44,11 +44,13 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                 expect(perspective?.neighbourhood!.data.linkLanguage).to.be.equal(socialContext.address);
                 expect(perspective?.neighbourhood!.data.meta.links.length).to.be.equal(1);
                 
-                // The perspective should have left Private state. It may still be in
-                // NeighbourhoodCreationInitiated, or may have already reached Synced if
-                // the link-language startup completed before this poll returned — both are valid.
+                // The perspective should have left Private state. A publish wakes the
+                // attach at once, so this poll can see any step on the way to Synced:
+                // NeighbourhoodCreationInitiated, the link language installed but not
+                // yet synced, or Synced.
                 expect([
                     PerspectiveState.NeighboudhoodCreationInitiated,
+                    PerspectiveState.LinkLanguageInstalledButNotSynced,
                     PerspectiveState.Synced,
                 ]).to.include(perspective?.state);
                 
@@ -96,7 +98,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                 let bobP1 = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
 
-                await testContext.makeAllNodesKnown()
+                await testContext.makeAllNodesKnown([alice, aliceP1.uuid], [bob, bobP1.uuid])
 
                 expect(bobP1!.name).not.to.be.undefined;
                 expect(bobP1!.sharedUrl).to.be.equal(neighbourhoodUrl)
@@ -115,8 +117,10 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                 let bobP1 = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
 
-                await testContext.makeAllNodesKnown()
-                expect(bobP1!.state).to.be.oneOf([PerspectiveState.LinkLanguageInstalledButNotSynced, PerspectiveState.Synced]);
+                await testContext.makeAllNodesKnown([alice, aliceP1.uuid], [bob, bobP1.uuid])
+                // The join returns before Bob's link language is installed:
+                // its state changes arrive as events from here on.
+                expect(bobP1!.state).to.be.equal(PerspectiveState.NeighbourhoodJoinInitiated);
 
                 // Wait for Alice's link language to be wired.
                 // publishFromPerspective sets state=NeighbourhoodCreationInitiated.
@@ -147,6 +151,56 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
             })
 
 
+            // #1176: under the flow vocabulary a Shared link ends only by its
+            // author's signed retraction. Bob's executor refuses his removal of
+            // Alice's vote, so it never reaches the link language and Alice keeps
+            // it. (A removal that does arrive by sync is dropped on ingest; the
+            // Rust test t1_remote_removal_of_a_monotonic_link_is_dropped covers that.)
+            it("Bob's removal of Alice's acceptedBy link is refused and Alice keeps it", async () => {
+                const alice = testContext.alice
+                const bob = testContext.bob
+
+                const aliceP = await alice.perspective.add("monotonic")
+                const socialContext = await publishLinkLanguage(alice, getLinkLang(), "Alice's neighbourhood with Bob test monotonic links");
+                const neighbourhoodUrl = await alice.neighbourhood.publishFromPerspective(aliceP.uuid, socialContext.address, new Perspective())
+                const bobP = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
+
+                await testContext.makeAllNodesKnown()
+                await pollUntil(async () => {
+                    const p = await alice.perspective.byUUID(aliceP.uuid);
+                    const s = p?.state;
+                    return s !== PerspectiveState.Private
+                        && s !== PerspectiveState.NeighboudhoodCreationInitiated;
+                }, { timeoutMs: 30000, intervalMs: 500, label: "Alice link language wired (monotonic)" });
+
+                const aliceDid = (await alice.agent.me()).did
+                const query = new LinkQuery({source: 'ad4m://proposal-1176', predicate: 'ad4m://acceptedBy'})
+                await alice.perspective.addLink(aliceP.uuid, {source: 'ad4m://proposal-1176', predicate: 'ad4m://acceptedBy', target: aliceDid})
+
+                let bobLinks = await bob.perspective.queryLinks(bobP.uuid, query)
+                for (let tries = 0; bobLinks.length < 1 && tries < 60; tries++) {
+                    await sleep(1000)
+                    bobLinks = await bob.perspective.queryLinks(bobP.uuid, query)
+                }
+                expect(bobLinks.length, "Bob received Alice's vote").to.be.equal(1)
+
+                let refusal: any = null
+                try {
+                    await bob.perspective.removeLink(bobP.uuid, bobLinks[0])
+                } catch (e) {
+                    refusal = e
+                }
+                expect(refusal, "Bob's removeLink must fail").to.not.be.null
+                expect(String(refusal?.message ?? refusal)).to.contain("is monotonic")
+
+                // Give a removal that did get committed time to reach Alice.
+                await sleep(10000)
+                const aliceLinks = await alice.perspective.queryLinks(aliceP.uuid, query)
+                expect(aliceLinks.length, "Alice still holds her vote").to.be.equal(1)
+                const bobAfter = await bob.perspective.queryLinks(bobP.uuid, query)
+                expect(bobAfter.length, "and so does Bob's replica").to.be.equal(1)
+            })
+
             it('local link created by Alice NOT received by Bob', async () => {
                 const alice = testContext.alice
                 const bob = testContext.bob
@@ -157,7 +211,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                 console.log("neighbourhoodUrl", neighbourhoodUrl);
                 bobP1 = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
 
-                await testContext.makeAllNodesKnown()
+                await testContext.makeAllNodesKnown([alice, aliceP1.uuid], [bob, bobP1!.uuid])
 
                 await alice.perspective.addLink(aliceP1.uuid, {source: 'ad4m://root', target: 'test://test'}, 'local')
 
@@ -181,6 +235,57 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                 expect(bobLinks.length).to.be.equal(0)
             })
 
+            // #1146: Bob re-sends Alice's link with a signature that does not
+            // verify. His executor keeps the verified proof it stored, and
+            // Alice's executor drops the copy when it arrives by sync, so on
+            // both nodes the link still reads back with Alice's signature and
+            // `proof.valid`. A genuine link Bob adds afterwards shows the sync
+            // reached Alice.
+            it("Bob's copy of Alice's link with a bad signature does not flip it", async () => {
+                const alice = testContext.alice
+                const bob = testContext.bob
+
+                const aliceP = await alice.perspective.add("forged copy")
+                const socialContext = await publishLinkLanguage(alice, getLinkLang(), "Alice's neighbourhood with Bob test forged copy");
+                const neighbourhoodUrl = await alice.neighbourhood.publishFromPerspective(aliceP.uuid, socialContext.address, new Perspective())
+                const bobP = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
+
+                await testContext.makeAllNodesKnown()
+                await pollUntil(async () => {
+                    const p = await alice.perspective.byUUID(aliceP.uuid);
+                    const s = p?.state;
+                    return s !== PerspectiveState.Private
+                        && s !== PerspectiveState.NeighboudhoodCreationInitiated;
+                }, { timeoutMs: 30000, intervalMs: 500, label: "Alice link language wired (forged copy)" });
+
+                const query = new LinkQuery({source: 'ad4m://forged-copy-1146'})
+                const genuine = await alice.perspective.addLink(aliceP.uuid, {source: 'ad4m://forged-copy-1146', predicate: 'ad4m://pred', target: 'test://genuine'})
+                await pollUntil(async () => (await bob.perspective.queryLinks(bobP.uuid, query)).length === 1,
+                    { timeoutMs: 60000, intervalMs: 1000, label: "Bob received Alice's link" })
+
+                const badSignature = genuine.proof.signature.replace(/./g, (c: string) => c === '0' ? '1' : '0')
+                await bob.perspective.addLinkExpression(bobP.uuid, {
+                    author: genuine.author,
+                    timestamp: genuine.timestamp,
+                    data: genuine.data,
+                    proof: { key: genuine.proof.key, signature: badSignature },
+                } as LinkExpression)
+
+                const marker = new LinkQuery({source: 'ad4m://forged-copy-1146-marker'})
+                await bob.perspective.addLink(bobP.uuid, {source: 'ad4m://forged-copy-1146-marker', target: 'test://marker'})
+                await pollUntil(async () => (await alice.perspective.queryLinks(aliceP.uuid, marker)).length === 1,
+                    { timeoutMs: 60000, intervalMs: 1000, label: "Alice received Bob's later link" })
+
+                for (const [who, links] of [
+                    ["Alice", await alice.perspective.queryLinks(aliceP.uuid, query)],
+                    ["Bob", await bob.perspective.queryLinks(bobP.uuid, query)],
+                ] as const) {
+                    expect(links.length, `${who} holds the link once`).to.be.equal(1)
+                    expect(links[0].proof.signature, `${who} keeps Alice's signature`).to.be.equal(genuine.proof.signature)
+                    expect(links[0].proof.valid, `${who} still reads it verified`).to.be.true
+                }
+            })
+
             it('stress test - Bob receives 1500 links created rapidly by Alice', async () => {
                 const alice = testContext.alice
                 const bob = testContext.bob
@@ -191,7 +296,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                 console.log("neighbourhoodUrl", neighbourhoodUrl);
                 bobP1 = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
 
-                await testContext.makeAllNodesKnown()
+                await testContext.makeAllNodesKnown([alice, aliceP1.uuid], [bob, bobP1!.uuid])
 
                 // Wait for Alice's link language to be wired (see simple
                 // test comment for rationale).
@@ -374,7 +479,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                     const bobP1Handle = await bob.neighbourhood.joinFromUrl(neighbourhoodUrl);
                     const bobP1 = await bob.perspective.byUUID(bobP1Handle.uuid)
-                    await testContext.makeAllNodesKnown()
+                    await testContext.makeAllNodesKnown([alice, aliceP1.uuid], [bob, bobP1Handle.uuid])
 
                     aliceNH = aliceP1.getNeighbourhoodProxy()
                     bobNH = bobP1!.getNeighbourhoodProxy()
@@ -421,6 +526,9 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     const testPerspective = new Perspective([link])
                     await aliceNH!.setOnlineStatus(testPerspective)
                     await bobNH!.setOnlineStatus(testPerspective)
+                    // "sig" by "key" is no signature: the receiver judges the link
+                    // invalid and says why.
+                    link.verdict = { kind: "invalid", reason: "badSignature" };
 
                     // Both sides need to see the peer's status. Polling avoids
                     // racing propagation (fixed sleep here was Holochain-tuned).
@@ -462,6 +570,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     expect(bobOnline2[0].status.data.links[0].data.source).to.equal("test://source")
                     expect(bobOnline2[0].status.data.links[0].data.target).to.equal("test://target")
                     expect(bobOnline2[0].status.data.links[0].proof.valid).to.be.true
+                    expect(bobOnline2[0].status.data.links[0].verdict).to.deep.equal({ kind: "valid" })
                     // TODO: Signature check for the whole perspective is broken
                     // Got to fix that and add back this assertion
                     //expect(bobOnline2[0].status.proof.valid).to.be.true
@@ -476,7 +585,10 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         aliceData = payload;
                     };
-                    aliceNH!.addSignalHandler(aliceHandler)
+                    // A signal that arrives before the executor applied the
+                    // socket's `signal` watch is not delivered to the client,
+                    // nor sent again: listenForSignals returns once it did.
+                    await listenForSignals(aliceNH!, aliceHandler)
 
                     let bobCalls = 0;
                     let bobData = null;
@@ -485,7 +597,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         bobData = payload;
                     };
-                    bobNH!.addSignalHandler(bobHandler)
+                    await listenForSignals(bobNH!, bobHandler)
 
                     let link = new LinkExpression()
                     link.author = aliceDID!;
@@ -503,6 +615,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                     link.proof.invalid = true;
                     link.proof.valid = false;
+                    link.verdict = { kind: "invalid", reason: "badSignature" };
                     //@ts-ignore
                     expect(bobData.data.links).to.deep.equal(aliceSignal.links)
 
@@ -528,7 +641,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         aliceData = payload;
                     };
-                    aliceNH!.addSignalHandler(aliceHandler)
+                    await listenForSignals(aliceNH!, aliceHandler)
 
                     let bobCalls = 0;
                     let bobData = null;
@@ -537,17 +650,22 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         bobData = payload;
                     };
-                    bobNH!.addSignalHandler(bobHandler)
+                    await listenForSignals(bobNH!, bobHandler)
 
-                    // Test broadcast without loopback
+                    // Test broadcast without loopback. The executor routes a
+                    // broadcast to every agent it hosts in the neighbourhood,
+                    // the sender's own agent too (its other clients must hear
+                    // it), so Alice's client gets one copy of her broadcast.
                     let link = new Link({source: "alice", target: "broadcast", predicate: "test"});
                     const aliceSignal = new PerspectiveUnsignedInput([link])
                     await aliceNH!.sendBroadcastU(aliceSignal)
 
-                    await pollUntil(() => bobCalls >= 1, { label: "bob receives non-loopback broadcast" })
+                    await pollUntil(() => bobCalls >= 1 && aliceCalls >= 1, { label: "alice+bob receive non-loopback broadcast" })
 
                     expect(bobCalls).to.be.equal(1)
-                    expect(aliceCalls).to.be.equal(0) // Alice shouldn't receive her own broadcast
+                    expect(aliceCalls).to.be.equal(1) // her own agent's copy
+                    //@ts-ignore
+                    expect(aliceData.data.links[0].data).to.deep.equal(link)
                     //@ts-ignore
                     expect(bobData.data.links[0].data).to.deep.equal(link)
 
@@ -563,12 +681,13 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     // @ts-ignore - Ignoring the type error since we know the implementation supports loopback
                     await aliceNH!.sendBroadcastU(aliceSignal2, true)
 
-                    // Loopback: BOTH counters must reach 1 — polling on just one
-                    // would race the other's assertion.
-                    await pollUntil(() => bobCalls >= 1 && aliceCalls >= 1, { label: "alice+bob receive loopback broadcast" })
+                    // Loopback adds a second copy for the sender's executor:
+                    // Alice gets two, Bob one. Wait for both counters, polling
+                    // on just one would race the other's assertion.
+                    await pollUntil(() => bobCalls >= 1 && aliceCalls >= 2, { label: "alice+bob receive loopback broadcast" })
 
                     expect(bobCalls).to.be.equal(1)
-                    expect(aliceCalls).to.be.equal(1) // Alice should receive her own broadcast
+                    expect(aliceCalls).to.be.equal(2) // her agent's copy and the loopback copy
                     //@ts-ignore
                     expect(bobData.data.links[0].data).to.deep.equal(link2)
                     //@ts-ignore
@@ -580,15 +699,15 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     // @ts-ignore - Ignoring the type error since we know the implementation supports loopback
                     await bobNH!.sendBroadcastU(bobSignal, true)
 
-                    // Wait for BOTH counters. Bob's local loopback echo lands
+                    // Wait for BOTH counters. Bob's two local copies land
                     // on Bob's own pubsub within microseconds; Alice receives
                     // via the link-language broadcast which is much slower.
-                    // Polling on just `bobCalls >= 2` returns as soon as the
+                    // Polling on just `bobCalls >= 3` returns as soon as the
                     // fast half lands and races the aliceCalls assertion below.
-                    await pollUntil(() => bobCalls >= 2 && aliceCalls >= 2, { label: "bob+alice receive bob's loopback broadcast" })
+                    await pollUntil(() => bobCalls >= 3 && aliceCalls >= 3, { label: "bob+alice receive bob's loopback broadcast" })
 
-                    expect(bobCalls).to.be.equal(2) // Bob should receive his own broadcast
-                    expect(aliceCalls).to.be.equal(2) // Alice should receive Bob's broadcast
+                    expect(bobCalls).to.be.equal(3) // two copies of his own broadcast
+                    expect(aliceCalls).to.be.equal(3) // Alice should receive Bob's broadcast
                     //@ts-ignore
                     expect(bobData.data.links[0].data).to.deep.equal(link3)
                     //@ts-ignore

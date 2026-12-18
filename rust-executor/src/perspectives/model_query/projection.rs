@@ -42,7 +42,7 @@ fn typed_number_literal(n: f64) -> Option<String> {
     };
     Some(format!("\"{s}\"^^<{dt}>"))
 }
-use crate::perspectives::sparql_store::SparqlStore;
+use crate::perspectives::sparql_store::{timestamp_literal, EvalStop, SparqlStore};
 use crate::types::LinkStatus;
 
 /// Resolve all projections for a set of parent instances.
@@ -55,16 +55,18 @@ use crate::types::LinkStatus;
 /// hydrated model instances via a recursive `execute_model_query_inner` call
 /// (one batch per projection key, eliminating TS-side round-trips). That call
 /// inherits the parent query's `link_status` and `include_unverified`.
+#[allow(clippy::too_many_arguments)] // projection resolution carries the query context plus its own inputs
 pub(super) async fn resolve_projections(
+    stop: &EvalStop,
     store: &SparqlStore,
-    instances: &mut Vec<Value>,
+    instances: &mut [Value],
     projections: &HashMap<String, ProjectionInput>,
     shape: &ModelShape,
     resolver: &dyn ShapeResolver,
     depth: u8,
     link_status: Option<&LinkStatus>,
     include_unverified: Option<bool>,
-) -> Result<(), deno_core::anyhow::Error> {
+) -> Result<(), anyhow::Error> {
     if instances.is_empty() || projections.is_empty() {
         return Ok(());
     }
@@ -98,9 +100,13 @@ pub(super) async fn resolve_projections(
             }
             None => {
                 log::warn!(
-                    "IncludeProjection '{}': relation '{}' not found in shape — skipping",
+                    "IncludeProjection '{}': relation '{}' not found in shape class={} — skipping",
                     key,
-                    proj.from
+                    proj.from,
+                    crate::call_diag::field_value(&crate::call_diag::model::bounded(
+                        &crate::perspectives::shacl_parser::class_name_of(&shape.target_class),
+                        512
+                    ))
                 );
                 continue;
             }
@@ -126,7 +132,7 @@ pub(super) async fn resolve_projections(
             wc.values()
                 .any(|c| matches!(c, WhereCondition::Ops(o) if o.author.is_some()))
         }) {
-            return Err(deno_core::anyhow::anyhow!(
+            return Err(anyhow::anyhow!(
                 "IncludeProjection '{key}': a nested `author` is not supported in a projection's \
                  `where`; use its top-level `author` for the projected link's author"
             ));
@@ -165,6 +171,7 @@ pub(super) async fn resolve_projections(
         // guarded step at a time (#1120).
         let walked = if proj.transitive && !guard.is_open() {
             Some(walk_guarded(
+                stop,
                 store,
                 &parent_ids,
                 &safe_pred,
@@ -176,7 +183,7 @@ pub(super) async fn resolve_projections(
             None
         };
 
-        if let Some(ref pairs) = walked.as_ref().filter(|_| proj.count) {
+        if let Some(pairs) = walked.as_ref().filter(|_| proj.count) {
             for inst in instances.iter_mut() {
                 if let Some(obj) = inst.as_object_mut() {
                     let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -203,7 +210,7 @@ pub(super) async fn resolve_projections(
                 verified = verified,
             );
 
-            let result_json = store.query(&sparql)?;
+            let result_json = store.query(stop, &sparql)?;
             let rows: Vec<Value> = serde_json::from_str(&result_json)?;
 
             let mut count_map: HashMap<String, u64> = HashMap::new();
@@ -255,7 +262,7 @@ pub(super) async fn resolve_projections(
                     .into_iter()
                     .map(|(parent, t)| serde_json::json!({ "parent": parent, "t": t }))
                     .collect(),
-                None => serde_json::from_str(&store.query(&sparql)?)?,
+                None => serde_json::from_str(&store.query(stop, &sparql)?)?,
             };
 
             // Collapse duplicate targets per parent.
@@ -330,6 +337,7 @@ pub(super) async fn resolve_projections(
                             };
 
                             if let Ok(result) = Box::pin(super::query::execute_model_query_inner(
+                                stop,
                                 store,
                                 &target_shape,
                                 &sub_query,
@@ -420,7 +428,7 @@ fn with_where_target<'a>(
         .find(|r| r.name == proj.from && !r.target_class_name.is_empty())
     {
         Some(rel) => std::borrow::Cow::Owned(ProjectionInput {
-            target_class_name: Some(rel.target_class_name.clone()),
+            target_class_name: Some(rel.target().to_string()),
             ..proj.clone()
         }),
         None => std::borrow::Cow::Borrowed(proj),
@@ -449,7 +457,7 @@ pub(super) fn build_projection_where_patterns(
     // records whether each property carries `resolveLanguage: "literal"` —
     // only that resolver stores deterministic `literal:*:` targets that we
     // can probe directly. Other resolvers wrap values in author-signed
-    // expression IRIs, so we fall back to `fn/parse_literal` for those.
+    // expression IRIs, so we fall back to `fn/expression_data` for those.
     let (pred_lookup, resolution_failed) = if let Some(ref target_name) = proj.target_class_name {
         match resolver.get_shape(target_name) {
             Ok(target_shape) => {
@@ -567,7 +575,7 @@ pub(super) fn build_projection_where_patterns(
                     let escaped = escape_sparql_string(val);
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{escaped}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{escaped}\")\n",
                     ));
                 }
             }
@@ -578,7 +586,7 @@ pub(super) fn build_projection_where_patterns(
                     let bval = if *b { "true" } else { "false" };
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{bval}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{bval}\")\n",
                     ));
                 }
             }
@@ -592,7 +600,7 @@ pub(super) fn build_projection_where_patterns(
                 } else {
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{n}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{n}\")\n",
                     ));
                 }
             }
@@ -616,7 +624,7 @@ pub(super) fn build_projection_where_patterns(
                         .join(", ");
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) IN ({list}))\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
                 }
             }
@@ -640,7 +648,7 @@ pub(super) fn build_projection_where_patterns(
                         .join(", ");
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) IN ({list}))\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
                 }
             }
@@ -720,19 +728,26 @@ pub(super) fn projection_verified_pattern(
 /// projection's `where` is applied afterwards to the reached targets, with the
 /// same guarded patterns the non-transitive form uses.
 fn walk_guarded(
+    stop: &EvalStop,
     store: &SparqlStore,
     parent_ids: &[String],
     safe_pred: &str,
     where_patterns: &str,
     proj: &ProjectionInput,
     guard: LinkGuard,
-) -> Result<Vec<(String, String)>, deno_core::anyhow::Error> {
+) -> Result<Vec<(String, String)>, anyhow::Error> {
+    let edge = super::containment::ContainmentEdge {
+        predicate: safe_pred.to_string(),
+        holder: None,
+    };
     let mut pairs = super::query::guarded_reach(
+        stop,
         store,
         parent_ids,
-        safe_pred,
+        std::slice::from_ref(&edge),
         super::types::ScopeDirection::Out,
         guard,
+        None,
     )?;
 
     if !where_patterns.is_empty() && !pairs.is_empty() {
@@ -746,7 +761,7 @@ fn walk_guarded(
             "SELECT DISTINCT ?t WHERE {{\n    {}\n{where_patterns}}}",
             values_or_str_filter("t", &targets)
         );
-        let rows: Vec<Value> = serde_json::from_str(&store.query(&sparql)?)?;
+        let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &sparql)?)?;
         let passing: HashSet<&str> = rows.iter().filter_map(|r| r["t"].as_str()).collect();
         pairs.retain(|(_, t)| passing.contains(t.as_str()));
     }
@@ -800,9 +815,10 @@ pub(super) fn build_projection_reifier_patterns(proj: &ProjectionInput, safe_pre
     if let Some(cond) = timestamp_cond {
         patterns.push("    ?_prj_reif <ad4m://ontology/timestamp> ?_prj_timestamp .\n".to_string());
         if let WhereCondition::String(ts) = cond {
-            let escaped = escape_sparql_string(ts);
+            // By instant: the stored time is an `xsd:dateTime`.
             patterns.push(format!(
-                "    FILTER(STR(?_prj_timestamp) = \"{escaped}\")\n"
+                "    FILTER(?_prj_timestamp = {})\n",
+                timestamp_literal(ts)
             ));
         }
     }

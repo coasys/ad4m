@@ -11,20 +11,35 @@ import type {
     AclResponse,
     AuthChallengeResponse,
     AuthTokenResponse,
+    BatchCommit,
+    Entry,
     MissingKeysResponse,
+    MissingResponse,
     KeysResponse,
     PeersResponse,
     RenderResponse,
+    SealedBox,
     SyncResponse,
-    WirePerspectiveDiff,
 } from "./types.js";
 
 export class ApiError extends Error {
     status: number;
+    /** A 429's `retryAfterSec`: the seconds the server asks the caller to wait. */
+    retryAfterSec?: number;
     constructor(status: number, message: string) {
         super(message);
         this.name = "ApiError";
         this.status = status;
+    }
+}
+
+/** The `retryAfterSec` of a 429 body, or undefined when it has none. */
+function retryAfterOf(body: string): number | undefined {
+    try {
+        const { retryAfterSec } = JSON.parse(body) as { retryAfterSec?: unknown };
+        return typeof retryAfterSec === "number" && retryAfterSec >= 0 ? retryAfterSec : undefined;
+    } catch {
+        return undefined;
     }
 }
 
@@ -47,7 +62,9 @@ async function request<T>(
 ): Promise<T> {
     const res = await getTransport().fetch(url, method, headers, body ?? "");
     if (res.status < 200 || res.status >= 300) {
-        throw new ApiError(res.status, res.body || `HTTP ${res.status} from ${method} ${url}`);
+        const error = new ApiError(res.status, res.body || `HTTP ${res.status} from ${method} ${url}`);
+        if (res.status === 429) error.retryAfterSec = retryAfterOf(res.body);
+        throw error;
     }
     if (!res.body || res.body.length === 0) {
         return undefined as unknown as T;
@@ -78,30 +95,21 @@ export async function requestChallenge(config: RoomConfig, did: string): Promise
 }
 
 /**
- * Step 2: POST {did, challenge, signature} -> {token}
- *
- * `x25519PublicKeyHex` is an additive field (not in the base spec) this
- * language sends so the server can capture the agent's E2E public key at
- * the one point it already verifies DID ownership. A server that doesn't
- * care about E2E simply ignores it. See src/encryption.ts module doc.
+ * Step 2: POST {did, challenge, signature} -> {token}. The call that creates
+ * the room makes this agent its admin; every room refuses plaintext from
+ * creation.
  */
 export async function verifyChallenge(
     config: RoomConfig,
     did: string,
     challenge: string,
     signature: string,
-    x25519PublicKeyHex?: string,
-    x25519Signature?: string,
 ): Promise<string> {
-    const payload: Record<string, unknown> = { did, challenge, signature };
-    if (x25519PublicKeyHex) payload.x25519PublicKey = x25519PublicKeyHex;
-    if (x25519Signature) payload.x25519Signature = x25519Signature;
-
     const res = await request<AuthTokenResponse>(
         roomUrl(config, "/auth"),
         "POST",
         jsonHeaders(),
-        JSON.stringify(payload),
+        JSON.stringify({ did, challenge, signature }),
     );
     return res.token;
 }
@@ -110,28 +118,94 @@ export async function verifyChallenge(
 // Perspective sync / commit
 // ---------------------------------------------------------------------------
 
-export async function commitDiff(config: RoomConfig, token: string, diff: WirePerspectiveDiff): Promise<void> {
+/** Posts one commit. The answer (where the server put it) is not read: the pull reads the entry back from the log. */
+export async function commitDiff(config: RoomConfig, token: string, diff: BatchCommit): Promise<void> {
     await request<unknown>(roomUrl(config, "/commit"), "POST", jsonHeaders(token), JSON.stringify(diff));
 }
 
-export async function fetchSync(config: RoomConfig, token: string, since: number): Promise<SyncResponse> {
-    const url = roomUrl(config, `/sync?since=${encodeURIComponent(String(since))}`);
-    const res = await request<Partial<SyncResponse>>(url, "GET", jsonHeaders(token));
-    return {
-        diffs: res.diffs ?? [],
-        revision: res.revision ?? "",
-        sequence: typeof res.sequence === "number" ? res.sequence : since,
-    };
+/** Throws unless `ok`: an answer without the expected fields cannot be read. */
+function expectBody(ok: boolean, method: string, path: string): void {
+    if (!ok) throw new Error(`link server answered ${method} ${path} without the expected body`);
 }
 
-export async function fetchRender(config: RoomConfig, token: string): Promise<RenderResponse> {
-    const res = await request<Partial<RenderResponse>>(roomUrl(config, "/render"), "GET", jsonHeaders(token));
-    return {
-        links: res.links ?? [],
-        revision: res.revision ?? "",
-        sequence: typeof res.sequence === "number" ? res.sequence : 0,
-    };
+/** Whether `entry` is a log entry after `after`: a sequence and a revision. Its batch is checked when applied. */
+export function isEntry(entry: unknown, after = 0): entry is Entry {
+    const e = entry as Partial<Entry> | null;
+    return !!e && typeof e === "object" && Number.isSafeInteger(e.sequence) && e.sequence! > after &&
+        typeof e.revision === "string";
 }
+
+/** Whether `entries` are log entries after `after`, in sequence order. */
+function isEntryList(entries: unknown, after: number): entries is Entry[] {
+    if (!Array.isArray(entries)) return false;
+    let last = after;
+    for (const entry of entries) {
+        if (!isEntry(entry, last)) return false;
+        last = entry.sequence;
+    }
+    return true;
+}
+
+/** The `next` of a page: null, or a sequence past `after`. */
+function isNext(next: unknown, after: number): next is number | null {
+    return next === null || (Number.isSafeInteger(next) && (next as number) > after);
+}
+
+/** One page of the log after `since`. The server sizes the page. */
+export async function fetchSync(config: RoomConfig, token: string, since: number): Promise<SyncResponse> {
+    const path = `/sync?since=${since}`;
+    const res = await request<SyncResponse>(roomUrl(config, path), "GET", jsonHeaders(token));
+    expectBody(
+        isEntryList(res?.entries, since) && Number.isSafeInteger(res.sequence) && isNext(res.next, since),
+        "GET",
+        path,
+    );
+    return res;
+}
+
+/**
+ * One page of the room's snapshot: the live entries in `(after, upto]`. The
+ * first page (`upto` null) pins the snapshot at the room's head and names it
+ * in its `upto`; every later page sends it back. The server sizes the page.
+ */
+export async function fetchRender(
+    config: RoomConfig,
+    token: string,
+    after: number,
+    upto: number | null,
+): Promise<RenderResponse> {
+    const path = `/render?after=${after}` + (upto !== null ? `&upto=${upto}` : "");
+    const res = await request<RenderResponse>(roomUrl(config, path), "GET", jsonHeaders(token));
+    expectBody(
+        isEntryList(res?.entries, after) &&
+            Number.isSafeInteger(res.upto) &&
+            typeof res.revision === "string" &&
+            isNext(res.next, after),
+        "GET",
+        path,
+    );
+    return res;
+}
+
+/** The hashes of `hashes` the room does not hold, and the room's sequence the answer is of. At most `MAX_MISSING_HASHES` per call. */
+export async function fetchMissing(config: RoomConfig, token: string, hashes: string[]): Promise<MissingResponse> {
+    const res = await request<MissingResponse>(
+        roomUrl(config, "/missing"),
+        "POST",
+        jsonHeaders(token),
+        JSON.stringify({ hashes }),
+    );
+    expectBody(
+        Array.isArray(res?.missing) && res.missing.every((h) => typeof h === "string") &&
+            Number.isSafeInteger(res.sequence),
+        "POST",
+        "/missing",
+    );
+    return res;
+}
+
+/** The most hashes the link server takes in one `/missing` call. */
+export const MAX_MISSING_HASHES = 10_000;
 
 // ---------------------------------------------------------------------------
 // Peers / revision / ACL / keys
@@ -148,7 +222,7 @@ export async function fetchPeers(config: RoomConfig, token: string): Promise<str
 
 export interface RotateKeyEntry {
     did: string;
-    encryptedKey: { ephemeralPublicKey: string; nonce: string; ciphertext: string };
+    encryptedKey: SealedBox;
 }
 
 export interface RotateResponse {
@@ -157,53 +231,50 @@ export interface RotateResponse {
 }
 
 /**
- * Rotates the room's E2E key. The caller generates the room key locally,
- * seals it to each member's X25519 public key, and sends only the sealed
- * envelopes. The server never touches the plaintext key.
+ * Rotates the room's E2E key (room admin only). The caller generates the
+ * room key locally, seals it to each ACL member's DID, and sends only the
+ * sealed boxes and the key's commitment (`roomKeyCommitment`). The server
+ * never touches the plaintext key.
  */
 export async function rotateKeys(
     config: RoomConfig,
     token: string,
     keys: RotateKeyEntry[],
+    commitment: string,
 ): Promise<RotateResponse> {
     return request<RotateResponse>(
         roomUrl(config, "/keys/rotate"),
         "POST",
         jsonHeaders(token),
-        JSON.stringify({ keys }),
+        JSON.stringify({ keys, commitment }),
     );
 }
 
+/** Drops this agent's box for `version`, so a member holding the version grants it again. */
+export async function deleteRoomKey(config: RoomConfig, token: string, version: number): Promise<void> {
+    // No body, so no JSON content type: the server refuses an empty JSON body.
+    await request<unknown>(roomUrl(config, `/keys/${version}`), "DELETE", { Authorization: `Bearer ${token}` });
+}
+
 /**
- * Fetches the room's E2E keys for this agent.
- *
- * Returns null when the room has no E2E at all (server responds 404).
- * Returns `{ keys: [], e2e_enabled: true }` when the room HAS E2E but
- * this agent has no keys yet (freshly added member awaiting grant).
+ * Fetches the room key versions sealed to this agent. The server answers 200
+ * with an empty list when it holds none: the agent waits for one. Any error
+ * status, 404 included, throws.
  */
-export async function fetchRoomKeys(config: RoomConfig, token: string): Promise<KeysResponse | null> {
-    try {
-        const res = await request<Partial<KeysResponse>>(roomUrl(config, "/keys"), "GET", jsonHeaders(token));
-        if (!res) return null;
-        return {
-            keys: res.keys ?? [],
-            e2e_enabled: res.e2e_enabled ?? (!!res.keys && res.keys.length > 0),
-        };
-    } catch (err) {
-        if (err instanceof ApiError && (err.status === 404 || err.status === 204)) {
-            return null; // Room has no E2E — 404
-        }
-        throw err;
-    }
+export async function fetchRoomKeys(config: RoomConfig, token: string): Promise<KeysResponse> {
+    const res = await request<Partial<KeysResponse> | undefined>(roomUrl(config, "/keys"), "GET", jsonHeaders(token));
+    // A body without a list is a broken answer, not "no keys": throwing keeps a loaded ring (`afterFailedKeyRead`).
+    if (!Array.isArray(res?.keys)) throw new Error("server-link-language: /keys answered without a keys list");
+    return { keys: res.keys };
 }
 
 // ---------------------------------------------------------------------------
-// E2E key grant (admin re-seals historical versions for late members)
+// E2E key grant (any member re-seals versions it holds for a member lacking them)
 // ---------------------------------------------------------------------------
 
 export interface GrantKeyEntry {
     version: number;
-    encryptedKey: { ephemeralPublicKey: string; nonce: string; ciphertext: string };
+    encryptedKey: SealedBox;
 }
 
 export async function grantKeys(
@@ -222,10 +293,10 @@ export async function grantKeys(
 }
 
 // ---------------------------------------------------------------------------
-// E2E admin: missing keys + ACL query
+// E2E missing keys + ACL query
 // ---------------------------------------------------------------------------
 
-/** Admin only. Returns members missing historical key versions. */
+/** Any member. Returns the ACL members lacking key versions, by DID. */
 export async function fetchMissingKeys(config: RoomConfig, token: string): Promise<MissingKeysResponse> {
     const res = await request<Partial<MissingKeysResponse>>(
         roomUrl(config, "/keys/missing"), "GET", jsonHeaders(token),
@@ -233,7 +304,7 @@ export async function fetchMissingKeys(config: RoomConfig, token: string): Promi
     return { membersNeedingHistoricalKeys: res.membersNeedingHistoricalKeys ?? [] };
 }
 
-/** Returns the room's admin DID and full member list (with X25519 public keys). */
+/** Returns the room's admin DID and its ACL members' DIDs. */
 export async function fetchAclInfo(config: RoomConfig, token: string): Promise<AclResponse> {
     const res = await request<Partial<AclResponse>>(roomUrl(config, "/acl"), "GET", jsonHeaders(token));
     return { admin: res.admin ?? "", members: res.members ?? [] };

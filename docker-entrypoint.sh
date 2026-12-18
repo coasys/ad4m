@@ -46,37 +46,37 @@ if [ -d /opt/ad4m/bootstrap-languages ]; then
     [ "${seeded}" -gt 0 ] && echo "Pre-seeded ${seeded} bootstrap language bundle(s)."
 fi
 
-# Pre-populate the language-language's KV store so it can serve
-# bootstrap language bundles and metadata via storageGet().
-# Merges bootstrap entries into any existing KV file (preserving
-# runtime-published languages while ensuring bootstrap meta/bundle
-# entries exist for applyTemplateAndPublish).
-if [ -f /opt/ad4m/language-language-kv/address.txt ]; then
-    LL_ADDR=$(cat /opt/ad4m/language-language-kv/address.txt)
+# The language-language serves the bootstrap languages' bundles and metadata
+# from files: its shared mode (`storagePath`, see
+# bootstrap-languages/local/language-language.js), pointed at a directory in
+# its own storage directory. Every boot copies the bootstrap entries in again
+# (so applyTemplateAndPublish finds them) and keeps the languages published at
+# runtime, which live in the same directory. A `storagePath` the operator set
+# in settings.json stays, and gets the entries; other settings stay too.
+LL_SEED=/opt/ad4m/language-language-store
+if [ -f "${LL_SEED}/address.txt" ]; then
+    LL_ADDR=$(cat "${LL_SEED}/address.txt")
     LL_DIR="/data/ad4m/languages/${LL_ADDR}"
+    LL_SETTINGS="${LL_DIR}/settings.json"
+    LL_STORE="${LL_DIR}/store"
     mkdir -p "${LL_DIR}"
-    if [ ! -f "${LL_DIR}/ad4m-language-kv.json" ]; then
-        cp /opt/ad4m/language-language-kv/ad4m-language-kv.json "${LL_DIR}/ad4m-language-kv.json"
-        echo "Pre-seeded language-language KV store for ${LL_ADDR}"
+    if [ -f "${LL_SETTINGS}" ]; then
+        if ! configured=$(jq -r '.storagePath | strings | select(. != "")' "${LL_SETTINGS}"); then
+            echo "ERROR: ${LL_SETTINGS} is not a JSON object; fix or remove it" >&2
+            exit 1
+        fi
+        if [ -n "${configured}" ]; then
+            LL_STORE="${configured}"
+        else
+            jq --arg p "${LL_STORE}" '.storagePath = $p' "${LL_SETTINGS}" > "${LL_SETTINGS}.tmp"
+            mv "${LL_SETTINGS}.tmp" "${LL_SETTINGS}"
+        fi
     else
-        jq -s '.[0] * .[1]' "${LL_DIR}/ad4m-language-kv.json" /opt/ad4m/language-language-kv/ad4m-language-kv.json \
-            > "${LL_DIR}/ad4m-language-kv.json.tmp" \
-            && mv "${LL_DIR}/ad4m-language-kv.json.tmp" "${LL_DIR}/ad4m-language-kv.json"
-        echo "Merged bootstrap entries into language-language KV store."
+        jq -n --arg p "${LL_STORE}" '{storagePath: $p}' > "${LL_SETTINGS}"
     fi
-fi
-
-# ── Pre-populate Kalosm model cache ────────────────────────────────────────
-# If the Docker image includes pre-cached models (INCLUDE_MODELS=true at
-# build time), copy them into the kalosm cache directory so the executor
-# finds them on disk and skips network downloads.
-KALOSM_CACHE="${HOME}/.local/share/kalosm/cache"
-if [ -d /opt/ad4m/models ] && [ "$(ls -A /opt/ad4m/models 2>/dev/null)" ]; then
-    if [ ! -d "${KALOSM_CACHE}" ]; then
-        echo "Pre-populating Kalosm model cache..."
-        mkdir -p "${KALOSM_CACHE}"
-        cp -r /opt/ad4m/models/* "${KALOSM_CACHE}/"
-    fi
+    mkdir -p "${LL_STORE}"
+    cp "${LL_SEED}"/meta-*.json "${LL_SEED}"/bundle-*.js "${LL_STORE}/"
+    echo "Seeded the language-language store ${LL_STORE} for ${LL_ADDR}"
 fi
 
 # ── Build executor args ─────────────────────────────────────────────────────
@@ -217,7 +217,7 @@ maybe_setup_agent() {
 
     if [ -z "${AGENT_PASSPHRASE:-}" ]; then
         echo "WARNING: Agent is initialised but locked, and AGENT_PASSPHRASE is not set." >&2
-        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m agent unlock' manually." >&2
+        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m -a \"\$(cat <admin-credential-file>)\" agent unlock' manually." >&2
         return
     fi
 
@@ -243,23 +243,19 @@ maybe_setup_agent() {
     fi
 }
 
-# Rewrite bootstrap language-language KV meta so Expression.author (and
-# data.author) is the container agent's DID. generate-seed.mjs hashes local
-# bootstrap-language files (own deploy) and cannot know that DID at image
-# build time. Runtime already trusts the local DID via get_trusted_agents();
-# the install path still requires language_author == that DID (or a seed
-# trustedAgent). Empty author fails with AgentIsUntrusted.
+# Rewrite the bootstrap languages' meta files in the language-language store so
+# Expression.author (and data.author) is the container agent's DID.
+# generate-seed.mjs hashes local bootstrap-language files (own deploy) and
+# cannot know that DID at image build time. Runtime already trusts the local
+# DID via get_trusted_agents(); the install path still requires
+# language_author == that DID (or a seed trustedAgent). Empty author fails
+# with AgentIsUntrusted. The language reads the files on every request, so the
+# rewrite takes effect while the executor runs.
 stamp_bootstrap_language_authors() {
-    local kv_file did
-    if [ ! -f /opt/ad4m/language-language-kv/address.txt ]; then
+    local did
+    # LL_STORE: the store the seeding above chose (a configured storagePath, or the default).
+    if [ -z "${LL_STORE:-}" ]; then
         return 0
-    fi
-    local ll_addr
-    ll_addr=$(cat /opt/ad4m/language-language-kv/address.txt)
-    kv_file="/data/ad4m/languages/${ll_addr}/ad4m-language-kv.json"
-    if [ ! -f "${kv_file}" ]; then
-        echo "ERROR: language-language KV file not found: ${kv_file}" >&2
-        return 1
     fi
 
     local status_output
@@ -270,30 +266,24 @@ stamp_bootstrap_language_authors() {
         return 1
     fi
 
-    if ! jq --arg did "${did}" '
-        to_entries | map(
-            if (.key | test("::meta-")) then
-                .value |= (
-                    (try fromjson catch .) as $expr
-                    | if ($expr | type) == "object" then
-                        ($expr | .author = $did | .data.author = $did | tojson)
-                      else . end
-                )
-            else . end
-        ) | from_entries
-    ' "${kv_file}" > "${kv_file}.tmp"; then
-        echo "ERROR: jq failed to stamp bootstrap language authors with ${did}" >&2
-        rm -f "${kv_file}.tmp"
-        return 1
-    fi
-    mv "${kv_file}.tmp" "${kv_file}"
+    # Only the bootstrap languages' meta: a language published at runtime
+    # keeps the author that signed it.
+    local seed_meta target
+    for seed_meta in "${LL_SEED}"/meta-*.json; do
+        target="${LL_STORE}/$(basename "${seed_meta}")"
+        if ! jq -c --arg did "${did}" '.author = $did | .data.author = $did' \
+            "${seed_meta}" > "${target}.tmp"; then
+            echo "ERROR: jq failed to stamp ${target} with ${did}" >&2
+            rm -f "${target}.tmp"
+            return 1
+        fi
+        mv "${target}.tmp" "${target}"
+    done
     echo "Stamped bootstrap language meta authors as ${did}"
 }
 
-# ── AI model auto-registration ─────────────────────────────────────────────
-# When pre-cached models exist (INCLUDE_MODELS=true at build time), register
-# them with the executor via WebSocket RPC so Flux transcription and
-# summarisation work out of the box.
+# ── AI endpoints from the environment ─────────────────────────────────────────
+# setup_ai_models and the AD4M_AI_* variables it reads: docker/ai-env.sh.
 ws_rpc() {
     local msg_type="$1" params="$2" msg_id="${3:-1}"
     # Percent-encode the credential for the query string. Axum's Query
@@ -305,84 +295,8 @@ ws_rpc() {
         | websocat -n1 "ws://localhost:12000/api/v1/ws?token=${encoded_token}" 2>/dev/null
 }
 
-setup_ai_models() {
-    if [ -z "$(ls -A "${KALOSM_CACHE}" 2>/dev/null)" ]; then
-        return
-    fi
-    if ! command -v websocat >/dev/null 2>&1; then
-        echo "WARNING: websocat not found, skipping AI model registration." >&2
-        return
-    fi
-
-    echo "Registering AI models..."
-
-    local models_response
-    models_response=$(ws_rpc "ai.models" "{}" "list-models")
-    if [ -z "${models_response}" ]; then
-        echo "WARNING: could not query AI models." >&2
-        return
-    fi
-
-    # Register Whisper (transcription) if not already present
-    if ! echo "${models_response}" | jq -e '.result[] | select(.name == "Whisper")' >/dev/null 2>&1; then
-        local whisper_result whisper_id
-        whisper_result=$(ws_rpc "ai.addModel" \
-            '{"model":{"name":"Whisper","type":"TRANSCRIPTION","local":{"fileName":"whisper_small"}}}' \
-            "add-whisper")
-        whisper_id=$(echo "${whisper_result}" | jq -r '.result // empty')
-        if [ -n "${whisper_id}" ]; then
-            echo "  Registered transcription model: Whisper (${whisper_id})"
-        else
-            echo "  WARNING: failed to register Whisper model." >&2
-        fi
-    else
-        echo "  Whisper model already registered."
-    fi
-
-    # Register Whisper tiny quantized (fast preview transcription) if not already present
-    if ! echo "${models_response}" | jq -e '.result[] | select(.name == "Whisper tiny quantized")' >/dev/null 2>&1; then
-        local whisper_tiny_result whisper_tiny_id
-        whisper_tiny_result=$(ws_rpc "ai.addModel" \
-            '{"model":{"name":"Whisper tiny quantized","type":"TRANSCRIPTION","local":{"fileName":"whisper_tiny_quantized"}}}' \
-            "add-whisper-tiny")
-        whisper_tiny_id=$(echo "${whisper_tiny_result}" | jq -r '.result // empty')
-        if [ -n "${whisper_tiny_id}" ]; then
-            echo "  Registered transcription model: Whisper tiny quantized (${whisper_tiny_id})"
-        else
-            echo "  WARNING: failed to register Whisper tiny quantized model." >&2
-        fi
-    else
-        echo "  Whisper tiny quantized model already registered."
-    fi
-
-    # Register TinyLlama (LLM) if no LLM model exists
-    local llm_id=""
-    if echo "${models_response}" | jq -e '.result[] | select(.modelType == "LLM")' >/dev/null 2>&1; then
-        llm_id=$(echo "${models_response}" | jq -r '[.result[] | select(.modelType == "LLM")][0].id')
-        echo "  LLM model already registered (${llm_id})."
-    else
-        local llm_result
-        llm_result=$(ws_rpc "ai.addModel" \
-            '{"model":{"name":"TinyLlama","type":"LLM","local":{"fileName":"tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf","huggingfaceRepo":"TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF","tokenizerSource":{"repo":"hf-internal-testing/llama-tokenizer","revision":"main","fileName":"tokenizer.json"}}}}' \
-            "add-llm")
-        llm_id=$(echo "${llm_result}" | jq -r '.result // empty')
-        if [ -n "${llm_id}" ]; then
-            echo "  Registered LLM model: TinyLlama (${llm_id})"
-        else
-            echo "  WARNING: failed to register TinyLlama model." >&2
-        fi
-    fi
-
-    # Set default LLM if none configured
-    if [ -n "${llm_id}" ]; then
-        local default_response
-        default_response=$(ws_rpc "ai.getDefaultModel" '{"modelType":"LLM"}' "get-default")
-        if echo "${default_response}" | jq -e '.result == null' >/dev/null 2>&1; then
-            ws_rpc "ai.setDefaultModel" "{\"id\":\"${llm_id}\",\"modelType\":\"LLM\"}" "set-default" >/dev/null
-            echo "  Set TinyLlama as default LLM."
-        fi
-    fi
-}
+# shellcheck source=docker/ai-env.sh
+. /usr/local/lib/ad4m/ai-env.sh
 
 # ── Global discovery space (create on first boot, inject URL into WE) ───
 setup_global_space() {
@@ -404,7 +318,7 @@ setup_global_space() {
 
         # Extract link language hash from the Docker seed
         local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE 'Qm[A-Za-z0-9]+' | head -1 || true)
+        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE '(Qm|bafk)[A-Za-z0-9]+' | head -1 || true)
 
         if [ -z "${link_lang}" ]; then
             echo "WARNING: could not extract link language from docker_seed.json" >&2
@@ -524,6 +438,9 @@ CADDYEOF
     WE_PID=$!
     echo "WE frontend + API proxy serving at http://0.0.0.0:${we_port}/"
 }
+
+# ── Local AI shipped in the image (INCLUDE_MODELS=true) ──────────────────────
+seed_local_ai /opt/ad4m/local-ai-state /opt/ad4m/local-ai /data/local-ai
 
 # ── Start executor in background, auto-generate agent, then wait ────────────
 ad4m-executor run \

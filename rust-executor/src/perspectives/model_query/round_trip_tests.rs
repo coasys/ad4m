@@ -28,25 +28,10 @@ fn make_link_for_round_trip(signer: &TestSigner, link: Link) -> LinkExpression {
 fn round_trip(class_name: &str, shacl_json: &str) -> ModelShape {
     let store = SparqlStore::new(None).unwrap();
     let signer = TestSigner::generate();
+    // The links include the class index (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://shape`)
+    // `load_shape` starts from.
     let links = parse_shacl_to_links(shacl_json, class_name).expect("parse SHACL");
-    // The shape <ad4m://shape> URI link is normally emitted by add_sdna_inner;
-    // synthesize the SubjectClass-pointing-at-shape pair load_shape relies on.
-    let target_class_uri = format!("ns://{class_name}");
-    let shape_uri = format!("ns://{class_name}Shape");
-    let mut all_links = vec![
-        Link {
-            source: target_class_uri.clone(),
-            predicate: Some("rdf://type".to_string()),
-            target: "ad4m://SubjectClass".to_string(),
-        },
-        Link {
-            source: target_class_uri.clone(),
-            predicate: Some("ad4m://shape".to_string()),
-            target: shape_uri.clone(),
-        },
-    ];
-    all_links.extend(links);
-    for link in all_links {
+    for link in links {
         store
             .add_link(&make_link_for_round_trip(&signer, link))
             .unwrap();
@@ -59,7 +44,7 @@ fn round_trip_preserves_basic_property() {
     let shacl_json = r#"{
         "target_class": "ns://Recipe",
         "properties": [
-            { "path": "ns://name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }
+            { "path": "ns://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }
         ]
     }"#;
     let shape = round_trip("Recipe", shacl_json);
@@ -70,8 +55,45 @@ fn round_trip_preserves_basic_property() {
         .expect("name property");
     assert!(name.is_required, "name should be required");
     assert!(!name.is_collection, "name should be scalar");
-    assert_eq!(name.datatype.as_deref(), Some("xsd://string"));
+    assert_eq!(
+        name.datatype.as_deref(),
+        Some("http://www.w3.org/2001/XMLSchema#string")
+    );
     assert_eq!(name.resolve_language.as_deref(), Some("literal"));
+}
+
+/// A relation's declared `polymorphic` survives JSON -> `ad4m://polymorphic`
+/// link -> `load_shape`, and a relation that does not declare it emits no link.
+#[test]
+fn round_trip_preserves_declared_polymorphic() {
+    let shacl_json = r#"{
+        "target_class": "ns://Placement",
+        "properties": [
+            { "path": "ns://node", "name": "node", "node_kind": "IRI",
+              "relation_kind": "hasOne", "target_class_name": "", "polymorphic": true },
+            { "path": "ns://plain", "name": "plain", "node_kind": "IRI",
+              "relation_kind": "hasOne", "target_class_name": "" }
+        ]
+    }"#;
+    let links = parse_shacl_to_links(shacl_json, "Placement").expect("parse SHACL");
+    let poly: Vec<_> = links
+        .iter()
+        .filter(|l| l.predicate.as_deref() == Some("ad4m://polymorphic"))
+        .collect();
+    assert_eq!(poly.len(), 1, "only the declaring relation emits it");
+    assert!(poly[0].source.ends_with("Placement.node"));
+    assert_eq!(poly[0].target, "literal:true");
+
+    let shape = round_trip("Placement", shacl_json);
+    let rel = |name: &str| {
+        shape
+            .include_relations
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("relation {name}"))
+    };
+    assert!(rel("node").polymorphic);
+    assert!(!rel("plain").polymorphic);
 }
 
 #[test]
@@ -361,7 +383,7 @@ fn round_trip_preserves_transform_expression() {
             {
                 "path": "image://data",
                 "name": "image",
-                "datatype": "xsd://string",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string",
                 "resolve_language": "literal",
                 "transform": {
                     "type": "concat",
@@ -411,7 +433,7 @@ fn round_trip_preserves_empty_resolve_language() {
             {
                 "path": "image://data",
                 "name": "image",
-                "datatype": "xsd://string",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string",
                 "resolve_language": ""
             }
         ]
@@ -443,7 +465,7 @@ fn round_trip_surfaces_interpretation_hint_on_class_and_property() {
             {
                 "path": "ns://title",
                 "name": "title",
-                "datatype": "xsd://string",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string",
                 "min_count": 1,
                 "max_count": 1,
                 "interpretation_hint": "Imperative one-line summary of the work, e.g. 'Extract LLM processing from Flux'."
@@ -477,7 +499,7 @@ fn round_trip_absent_interpretation_hint_is_none() {
     let shacl_json = r#"{
         "target_class": "ns://Plain",
         "properties": [
-            { "path": "ns://name", "name": "name", "datatype": "xsd://string" }
+            { "path": "ns://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string" }
         ]
     }"#;
     let shape = round_trip("Plain", shacl_json);
@@ -554,7 +576,7 @@ fn round_trip_no_resolve_language_is_deterministic() {
     let shacl_json = r#"{
         "target_class": "ns://Channel",
         "properties": [
-            { "path": "flux://channel_name", "name": "name", "datatype": "xsd://string" }
+            { "path": "flux://channel_name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string" }
         ]
     }"#;
     let shape = round_trip("Channel", shacl_json);
@@ -596,13 +618,13 @@ async fn e2e_shacl_shape_with_where_ops() {
             {
                 "path": "test://title",
                 "name": "title",
-                "datatype": "xsd://string",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string",
                 "resolve_language": "literal"
             },
             {
                 "path": "test://view_count",
                 "name": "viewCount",
-                "datatype": "xsd://integer",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer",
                 "resolve_language": "literal"
             }
         ]
@@ -617,7 +639,7 @@ async fn e2e_shacl_shape_with_where_ops() {
     let mut all_links = vec![
         Link {
             source: target_class_uri.to_string(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "ad4m://SubjectClass".to_string(),
         },
         Link {
@@ -705,10 +727,10 @@ async fn e2e_shacl_shape_with_where_ops() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "viewCount".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(30.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = execute_model_query(
         &store,
@@ -733,10 +755,10 @@ async fn e2e_shacl_shape_with_where_ops() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "title".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::Value::String("Alpha".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = execute_model_query(
         &store,

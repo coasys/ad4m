@@ -1,7 +1,7 @@
 import { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { Ad4mClient } from "@coasys/ad4m";
-import { startExecutor, baseUrl, quitExecutor } from "../utils/utils.js";
+import { startExecutor, baseUrl, quitExecutor, seedHasLanguageLanguage } from "../utils/utils.js";
 import { getFreePorts, registerPorts, deregisterPorts } from "./ports.js";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -47,6 +47,9 @@ export type AgentHandle = {
   client: Ad4mClient;
   /** apiPort — useful if a second client needs to connect to the same executor */
   apiPort: number;
+  /** The executor's admin credential: a second client needs it, since a tokenless client is
+   *  anonymous once the executor has one. */
+  adminCredential: string;
   /** Kills the executor process; safe to call multiple times */
   stop(): Promise<void>;
 };
@@ -66,12 +69,18 @@ export async function startAgent(
   opts: {
     passphrase?: string;
     bootstrapSeedPath?: string;
-    /** When set, starts the executor in admin-credential mode and connects
-     *  the returned client using that credential as the bearer token. */
+    /** The executor's admin credential; the returned client connects with it.
+     *  Defaults to one derived from `agentName`: every agent turns multi-user
+     *  mode on, which an executor without an admin credential refuses. */
     adminCredential?: string;
     /** Start the Holochain conductor. Defaults to false when
      *  LOCAL_MODE=true, true otherwise. */
     runHolochain?: boolean;
+    /** Load only the language language. Defaults to true on a seed without a
+     *  language-language bundle (a suite run without prepare-test, on the
+     *  committed seed): it names no agent language this suite could install,
+     *  so the executor runs with none, and so with no key index. */
+    languageLanguageOnly?: boolean;
   } = {},
 ): Promise<AgentHandle> {
   const [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
@@ -87,6 +96,7 @@ export async function startAgent(
 
   const bootstrapSeedPath = opts.bootstrapSeedPath ?? BOOTSTRAP_SEED;
   const runHolochain = opts.runHolochain ?? (process.env.LOCAL_MODE !== 'true');
+  const adminCredential = opts.adminCredential ?? `${agentName}-test-admin`;
 
   const executorProcess = await startExecutor(
     appDataPath,
@@ -94,8 +104,8 @@ export async function startAgent(
     apiPort,
     hcAdminPort,
     hcAppPort,
-    false,
-    opts.adminCredential,
+    opts.languageLanguageOnly ?? !seedHasLanguageLanguage(bootstrapSeedPath),
+    adminCredential,
     undefined,   // proxyUrl
     undefined,   // bootstrapUrl
     undefined,   // relayUrl
@@ -106,7 +116,7 @@ export async function startAgent(
   );
   _activeExecutors.add(executorProcess);
 
-  const client = new Ad4mClient(baseUrl(apiPort), opts.adminCredential);
+  const client = new Ad4mClient(baseUrl(apiPort), adminCredential);
   await client.agent.generate(opts.passphrase ?? "test-passphrase");
   await client.runtime.setMultiUserEnabled(true);
 
@@ -128,7 +138,7 @@ export async function startAgent(
     // suites (prolog-and-literals, app, etc.) already use and falls back
     // to SIGTERM → SIGKILL on its own.
     try {
-      await quitExecutor(executorProcess, apiPort, opts.adminCredential);
+      await quitExecutor(executorProcess, apiPort, adminCredential);
     } catch {
       // quitExecutor already escalates internally; the only way to land here
       // is a programming error, in which case kill is still the right thing.
@@ -138,7 +148,7 @@ export async function startAgent(
     }
   }
 
-  return { client, apiPort, stop };
+  return { client, apiPort, adminCredential, stop };
 }
 
 /**

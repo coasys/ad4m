@@ -1,14 +1,11 @@
 /**
- * Multi-agent sync integration tests.
+ * Multi-agent sync tests.
  *
  * Each test boots a real link-server and exercises the full sync contract
  * with two (or more) agents: auth, commit, HTTP sync, WebSocket push,
- * bootstrap, catch-up after disconnect, and bidirectional OR-Set
- * convergence.
- *
- * These close the gap between "each endpoint works in isolation" (the
- * existing test files) and "two agents syncing through the server
- * actually converge."
+ * render for a late joiner, catch-up after disconnect, and OR-Set
+ * convergence. The server sees sealed batches and link hashes only; the
+ * hashes stand for the links here.
  */
 
 import { test } from "node:test";
@@ -20,16 +17,20 @@ import {
   startTestServer,
   createTestAgent,
   authenticateAgent,
-  createSignedLink,
   openAuthenticatedWs,
   collectMessages,
+  makeBatchCommit,
   postJson,
   getJson,
+  randomLinkHash,
+  revisionOf,
   waitFor,
+  type CommitReply,
+  type RenderReply,
+  type SyncReply,
   type TestServerHandle,
-  type TestAgent,
 } from "./helpers.js";
-import type { LinkExpression, PerspectiveDiff } from "../src/types.js";
+import type { BatchCommit, LogEntry } from "../src/types.js";
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -48,642 +49,230 @@ function closeAll(...sockets: WebSocket[]): void {
   for (const ws of sockets) ws.close();
 }
 
-/** Authenticate both agents against the same room (autoAdmit handles ACL). */
-async function authPair(
-  url: string,
-  roomId: string,
-  a: TestAgent,
-  b: TestAgent
-): Promise<[string, string]> {
-  const tokenA = await authenticateAgent(url, roomId, a);
-  const tokenB = await authenticateAgent(url, roomId, b);
-  return [tokenA, tokenB];
+/** An agent signed in to `roomId` (autoAdmit handles the ACL), with the calls a member makes. */
+async function member(server: TestServerHandle, roomId: string) {
+  const token = await authenticateAgent(server.url, roomId, await createTestAgent());
+  const base = `${server.url}/rooms/${roomId}`;
+  return {
+    token,
+    commit: async (body: BatchCommit) => {
+      const res = await postJson<CommitReply>(`${base}/commit`, body, token);
+      assert.equal(res.status, 200);
+      return res.body;
+    },
+    sync: async (since = 0) => (await getJson<SyncReply>(`${base}/sync?since=${since}`, token)).body,
+    render: async () => (await getJson<RenderReply>(`${base}/render`, token)).body,
+    revision: async () => (await getJson<{ revision: string; sequence: number }>(`${base}/revision`, token)).body,
+    ws: () => openAuthenticatedWs(server.wsUrl, roomId, token),
+  };
 }
 
-// ---------------------------------------------------------------------------
-// 1. Late-joiner bootstrap: A commits, then B joins and sees everything
+const liveHashes = (render: RenderReply) => render.entries.flatMap((e) => e.added).sort();
+const pushed = (msg: Record<string, unknown>) => (msg as { entry: LogEntry }).entry;
+
 // ---------------------------------------------------------------------------
 
-test("late joiner receives all prior links via /render bootstrap", async () => {
+test("late joiner receives all prior links via /render", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
+    const a = await member(server, roomId);
+    const hashes = [randomLinkHash(), randomLinkHash(), randomLinkHash()];
+    const commit = makeBatchCommit(hashes);
+    const reply = await a.commit(commit);
+    assert.equal(reply.sequence, 1);
 
-    // A authenticates and commits 3 links
-    const tokenA = await authenticateAgent(server.url, roomId, agentA);
-    const links: LinkExpression[] = [];
-    for (let i = 0; i < 3; i++) {
-      links.push(
-        await createSignedLink(agentA, {
-          source: `test://source-${i}`,
-          predicate: "test://p",
-          target: `test://target-${i}`,
-        })
-      );
-    }
-    const commitRes = await postJson<{ sequence: number; revision: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: links, removals: [] },
-      tokenA
-    );
-    assert.equal(commitRes.status, 200);
-    assert.equal(commitRes.body.sequence, 1);
-
-    // B authenticates later — no WebSocket, pure HTTP bootstrap
-    const tokenB = await authenticateAgent(server.url, roomId, agentB);
-
-    // B calls /render (the bootstrap path a real language uses)
-    const render = await getJson<{ links: LinkExpression[]; revision: string; sequence: number }>(
-      `${server.url}/rooms/${roomId}/render`,
-      tokenB
-    );
-    assert.equal(render.status, 200);
-    assert.equal(render.body.links.length, 3, "B must see all 3 of A's links");
-    assert.equal(render.body.revision, commitRes.body.revision);
-    assert.equal(render.body.sequence, commitRes.body.sequence);
-
-    // Verify the link data round-tripped correctly
-    const sources = render.body.links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(sources, ["test://source-0", "test://source-1", "test://source-2"]);
+    // B signs in later: no WebSocket, the render a fresh member's language makes.
+    const b = await member(server, roomId);
+    const render = await b.render();
+    assert.deepEqual(liveHashes(render), [...hashes].sort(), "B must see all 3 of A's links");
+    assert.deepEqual(render.entries[0].batch, commit.batch, "with the batch that opens them");
+    assert.equal(render.revision, reply.revision);
+    assert.equal(render.upto, reply.sequence);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 2. Real-time WebSocket push: A commits while B is connected via WS
-// ---------------------------------------------------------------------------
-
-test("real-time WS push: A commits, B receives the diff via WebSocket", async () => {
+test("real-time WS push: A commits, B receives the entry with its sequence and revision", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
-
-    // B connects via WebSocket
-    const wsB = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const wsB = await b.ws();
     const collector = collectMessages(wsB);
 
-    // A commits a link over HTTP
-    const link = await createSignedLink(agentA, {
-      source: "test://ws-push",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    const commitRes = await postJson<{ sequence: number; revision: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link], removals: [] },
-      tokenA
-    );
-    assert.equal(commitRes.status, 200);
+    const commit = makeBatchCommit([randomLinkHash()]);
+    const reply = await a.commit(commit);
 
-    // B receives the diff via WebSocket
-    const diffMsg = await collector.waitForType("diff", 3000);
-    assert.equal(diffMsg.type, "diff");
-    assert.equal(diffMsg.sequence, commitRes.body.sequence);
-    assert.equal(diffMsg.revision, commitRes.body.revision);
-    const payload = diffMsg.payload as PerspectiveDiff;
-    assert.equal(payload.additions.length, 1);
-    assert.equal((payload.additions[0].data as { source: string }).source, "test://ws-push");
-
+    const entry = pushed(await collector.waitForType("diff"));
+    assert.deepEqual(entry, { ...commit, sequence: reply.sequence, revision: reply.revision });
     closeAll(wsB);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 3. Bidirectional sync: A → B and B → A both work
-// ---------------------------------------------------------------------------
-
-test("bidirectional sync: both agents commit and receive each other's links", async () => {
+test("bidirectional sync: both agents commit and receive each other's batches", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const [wsA, wsB] = [await a.ws(), await b.ws()];
+    const [collectorA, collectorB] = [collectMessages(wsA), collectMessages(wsB)];
 
-    // Both connect via WebSocket
-    const wsA = await openAuthenticatedWs(server.wsUrl, roomId, tokenA);
-    const wsB = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
-    const collectorA = collectMessages(wsA);
-    const collectorB = collectMessages(wsB);
+    const fromA = randomLinkHash();
+    await a.commit(makeBatchCommit([fromA]));
+    assert.deepEqual(pushed(await collectorB.waitForType("diff")).added, [fromA]);
 
-    // A commits
-    const linkA = await createSignedLink(agentA, {
-      source: "test://from-a",
-      predicate: "test://p",
-      target: "test://to-a",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [linkA], removals: [] },
-      tokenA
-    );
+    const fromB = randomLinkHash();
+    await b.commit(makeBatchCommit([fromB]));
+    assert.deepEqual(pushed(await collectorA.waitForType("diff")).added, [fromB]);
 
-    // B should receive A's diff
-    const bGotA = await collectorB.waitForType("diff", 3000);
-    assert.equal(
-      ((bGotA.payload as PerspectiveDiff).additions[0].data as { source: string }).source,
-      "test://from-a"
-    );
-
-    // B commits
-    const linkB = await createSignedLink(agentB, {
-      source: "test://from-b",
-      predicate: "test://p",
-      target: "test://to-b",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [linkB], removals: [] },
-      tokenB
-    );
-
-    // A should receive B's diff
-    const aGotB = await collectorA.waitForType("diff", 3000);
-    assert.equal(
-      ((aGotB.payload as PerspectiveDiff).additions[0].data as { source: string }).source,
-      "test://from-b"
-    );
-
-    // Final render: both agents see both links
-    const render = await getJson<{ links: LinkExpression[] }>(
-      `${server.url}/rooms/${roomId}/render`,
-      tokenA
-    );
-    assert.equal(render.body.links.length, 2);
-    const sources = render.body.links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(sources, ["test://from-a", "test://from-b"]);
-
+    assert.deepEqual(liveHashes(await a.render()), [fromA, fromB].sort());
     closeAll(wsA, wsB);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 4. Offline catch-up: B disconnects, A commits, B reconnects + syncs
-// ---------------------------------------------------------------------------
-
 test("offline catch-up: B disconnects, A commits, B catches up via /sync?since=N", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const cursor = (await a.commit(makeBatchCommit([randomLinkHash()]))).sequence!;
 
-    // A commits link-1 while B is connected
-    const link1 = await createSignedLink(agentA, {
-      source: "test://before-disconnect",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    const commit1 = await postJson<{ sequence: number; revision: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link1], removals: [] },
-      tokenA
-    );
-    assert.equal(commit1.status, 200);
+    const wsB = await b.ws();
+    wsB.close();
+    await waitFor(() => wsB.readyState === wsB.CLOSED, 2000);
 
-    // B connects, receives the first link via WS, then disconnects
-    const wsB1 = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
-    const collector1 = collectMessages(wsB1);
-    // The existing link was committed before B connected, so B must HTTP-sync
-    // to see it. Just verify B can reach the server via WS:
-    await waitFor(() => wsB1.readyState === wsB1.OPEN, 2000);
+    const offline = [randomLinkHash(), randomLinkHash()];
+    for (const hash of offline) await a.commit(makeBatchCommit([hash]));
 
-    // B records its sequence cursor (like a real language would from /render)
-    const seq1 = commit1.body.sequence;
-    wsB1.close();
-    // Wait for the close to complete
-    await waitFor(() => wsB1.readyState === wsB1.CLOSED, 2000);
-
-    // A commits link-2 and link-3 while B is offline
-    const link2 = await createSignedLink(agentA, {
-      source: "test://while-offline-1",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    const link3 = await createSignedLink(agentA, {
-      source: "test://while-offline-2",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link2], removals: [] },
-      tokenA
-    );
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link3], removals: [] },
-      tokenA
-    );
-
-    // B reconnects and catches up via HTTP (the belt-and-braces path)
-    const syncRes = await getJson<{
-      diffs: Array<{ additions: LinkExpression[]; removals: LinkExpression[] }>;
-      revision: string;
-      sequence: number;
-    }>(`${server.url}/rooms/${roomId}/sync?since=${seq1}`, tokenB);
-
-    assert.equal(syncRes.status, 200);
-    assert.equal(syncRes.body.diffs.length, 2, "B must receive the 2 diffs committed while offline");
-    assert.equal(syncRes.body.sequence, seq1 + 2);
-
-    const catchUpSources = syncRes.body.diffs
-      .flatMap((d) => d.additions)
-      .map((l) => (l.data as { source: string }).source)
-      .sort();
-    assert.deepEqual(catchUpSources, ["test://while-offline-1", "test://while-offline-2"]);
+    const caughtUp = await b.sync(cursor);
+    assert.deepEqual(caughtUp.entries.map((e) => e.added[0]), offline, "B gets the 2 entries committed while offline");
+    assert.equal(caughtUp.sequence, cursor + 2);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 5. OR-Set convergence: interleaved adds and removes from both agents
-// ---------------------------------------------------------------------------
-
-test("OR-Set convergence: interleaved adds/removes from both agents yield same revision", async () => {
+test("OR-Set convergence: interleaved adds/removes from both agents yield the same revision", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const [x, y, z] = [randomLinkHash(), randomLinkHash(), randomLinkHash()];
 
-    // A adds link-X and link-Y
-    const linkX = await createSignedLink(agentA, {
-      source: "test://x",
-      predicate: "test://p",
-      target: "test://x-target",
-    });
-    const linkY = await createSignedLink(agentA, {
-      source: "test://y",
-      predicate: "test://p",
-      target: "test://y-target",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [linkX, linkY], removals: [] },
-      tokenA
-    );
+    await a.commit(makeBatchCommit([x, y]));
+    await b.commit(makeBatchCommit([z]));
+    // B removes a link A added: the server matches the hash, never the author.
+    await b.commit(makeBatchCommit([], [x]));
 
-    // B adds link-Z
-    const linkZ = await createSignedLink(agentB, {
-      source: "test://z",
-      predicate: "test://p",
-      target: "test://z-target",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [linkZ], removals: [] },
-      tokenB
-    );
-
-    // A removes link-X (its own link — must send the exact original)
-    const removeRes = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [], removals: [linkX] },
-      tokenA
-    );
-    assert.equal(removeRes.status, 200);
-
-    // Both query revision — must match
-    const revA = await getJson<{ revision: string; sequence: number }>(
-      `${server.url}/rooms/${roomId}/revision`,
-      tokenA
-    );
-    const revB = await getJson<{ revision: string; sequence: number }>(
-      `${server.url}/rooms/${roomId}/revision`,
-      tokenB
-    );
-    assert.equal(revA.body.revision, revB.body.revision, "revisions must converge");
-    assert.equal(revA.body.sequence, revB.body.sequence);
-
-    // Render: only Y and Z should remain
-    const render = await getJson<{ links: LinkExpression[] }>(
-      `${server.url}/rooms/${roomId}/render`,
-      tokenA
-    );
-    assert.equal(render.body.links.length, 2);
-    const sources = render.body.links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(sources, ["test://y", "test://z"]);
+    const [revA, revB] = [await a.revision(), await b.revision()];
+    assert.deepEqual(revA, revB, "revisions must converge");
+    assert.equal(revA.revision, revisionOf([y, z]));
+    assert.deepEqual(liveHashes(await a.render()), [y, z].sort());
   });
 });
 
-// ---------------------------------------------------------------------------
-// 6. WS push + HTTP sync consistency: same data from both paths
-// ---------------------------------------------------------------------------
-
-test("WS push and HTTP sync return identical data for the same diffs", async () => {
+test("WS push and HTTP sync return identical entries", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
-
-    // B connects via WS
-    const wsB = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const wsB = await b.ws();
     const collector = collectMessages(wsB);
 
-    // A commits
-    const link = await createSignedLink(agentA, {
-      source: "test://consistency",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    const commitRes = await postJson<{ sequence: number; revision: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link], removals: [] },
-      tokenA
-    );
-
-    // Wait for WS push
-    const wsMsg = await collector.waitForType("diff", 3000);
-
-    // Also fetch via HTTP sync
-    const syncRes = await getJson<{
-      diffs: Array<{ additions: LinkExpression[]; removals: LinkExpression[] }>;
-      revision: string;
-      sequence: number;
-    }>(`${server.url}/rooms/${roomId}/sync?since=0`, tokenB);
-
-    // Compare: WS diff payload must match the HTTP diff
-    const wsPayload = wsMsg.payload as PerspectiveDiff;
-    const httpDiff = syncRes.body.diffs[0];
-
-    assert.equal(wsPayload.additions.length, httpDiff.additions.length);
-    assert.equal(
-      (wsPayload.additions[0].data as { source: string }).source,
-      (httpDiff.additions[0].data as { source: string }).source
-    );
-    assert.equal(wsMsg.revision, syncRes.body.revision);
-    assert.equal(wsMsg.sequence, syncRes.body.sequence);
-
+    await a.commit(makeBatchCommit([randomLinkHash()], [], 500));
+    const entry = pushed(await collector.waitForType("diff"));
+    assert.deepEqual(entry, (await b.sync()).entries[0]);
     closeAll(wsB);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 7. Multiple rooms: agents in different rooms don't cross-contaminate
-// ---------------------------------------------------------------------------
-
 test("room isolation: commits in room-1 do not leak into room-2", async () => {
   await withServer(async (server) => {
-    const room1 = randomUUID();
-    const room2 = randomUUID();
-    const agentA = await createTestAgent();
+    const [roomA, roomB] = [randomUUID(), randomUUID()];
+    const a1 = await member(server, roomA);
+    const a2 = await member(server, roomB);
+    const [h1, h2] = [randomLinkHash(), randomLinkHash()];
+    await a1.commit(makeBatchCommit([h1]));
+    await a2.commit(makeBatchCommit([h2]));
 
-    // A authenticates in both rooms
-    const token1 = await authenticateAgent(server.url, room1, agentA);
-    const token2 = await authenticateAgent(server.url, room2, agentA);
-
-    // Commit to room-1
-    const link1 = await createSignedLink(agentA, {
-      source: "test://room1-only",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    await postJson(
-      `${server.url}/rooms/${room1}/commit`,
-      { additions: [link1], removals: [] },
-      token1
-    );
-
-    // Commit a different link to room-2
-    const link2 = await createSignedLink(agentA, {
-      source: "test://room2-only",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    await postJson(
-      `${server.url}/rooms/${room2}/commit`,
-      { additions: [link2], removals: [] },
-      token2
-    );
-
-    // Each room sees only its own link
-    const render1 = await getJson<{ links: LinkExpression[] }>(
-      `${server.url}/rooms/${room1}/render`,
-      token1
-    );
-    const render2 = await getJson<{ links: LinkExpression[] }>(
-      `${server.url}/rooms/${room2}/render`,
-      token2
-    );
-    assert.equal(render1.body.links.length, 1);
-    assert.equal((render1.body.links[0].data as { source: string }).source, "test://room1-only");
-    assert.equal(render2.body.links.length, 1);
-    assert.equal((render2.body.links[0].data as { source: string }).source, "test://room2-only");
+    assert.deepEqual(liveHashes(await a1.render()), [h1]);
+    assert.deepEqual(liveHashes(await a2.render()), [h2]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 8. WS push excludes the committer but reaches all other agents
-// ---------------------------------------------------------------------------
 
 test("WS push reaches all connected agents except the committer", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const agentC = await createTestAgent();
-    const tokenA = await authenticateAgent(server.url, roomId, agentA);
-    const tokenB = await authenticateAgent(server.url, roomId, agentB);
-    const tokenC = await authenticateAgent(server.url, roomId, agentC);
+    const [a, b, c] = [await member(server, roomId), await member(server, roomId), await member(server, roomId)];
+    const [wsA, wsB, wsC] = [await a.ws(), await b.ws(), await c.ws()];
+    const [cA, cB, cC] = [collectMessages(wsA), collectMessages(wsB), collectMessages(wsC)];
 
-    const wsA = await openAuthenticatedWs(server.wsUrl, roomId, tokenA);
-    const wsB = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
-    const wsC = await openAuthenticatedWs(server.wsUrl, roomId, tokenC);
-    const cA = collectMessages(wsA);
-    const cB = collectMessages(wsB);
-    const cC = collectMessages(wsC);
+    const fromB = await b.commit(makeBatchCommit([randomLinkHash()]));
+    await cA.waitForType("diff");
+    await cC.waitForType("diff");
 
-    // B commits
-    const link = await createSignedLink(agentB, {
-      source: "test://from-b",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link], removals: [] },
-      tokenB
+    // A sentinel from A on B's socket: pushes keep their order, so B would
+    // have had its own entry before this one.
+    const sentinel = await a.commit(makeBatchCommit([randomLinkHash()]));
+    await waitFor(() => cB.messages.some((m) => m.type === "diff"));
+    assert.deepEqual(
+      cB.messages.filter((m) => m.type === "diff").map((m) => pushed(m).sequence),
+      [sentinel.sequence],
+      `the committer gets no push of its own entry ${fromB.sequence}`
     );
-
-    // A and C should receive the diff
-    await cA.waitForType("diff", 3000);
-    await cC.waitForType("diff", 3000);
-
-    // B should NOT receive its own diff
-    // Give it a moment to ensure no late delivery
-    await new Promise((r) => setTimeout(r, 200));
-    assert.ok(
-      !cB.messages.some((m) => m.type === "diff"),
-      "committer must not receive its own diff"
-    );
-
     closeAll(wsA, wsB, wsC);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 9. Burst commit + sync: many links committed rapidly all arrive
-// ---------------------------------------------------------------------------
-
-test("burst commit: 50 links committed in rapid succession all sync correctly", async () => {
+test("burst commit: a batch of 50 links arrives whole via render", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
-
-    // A commits 50 links in a single batch
-    const links: LinkExpression[] = [];
-    for (let i = 0; i < 50; i++) {
-      links.push(
-        await createSignedLink(agentA, {
-          source: `test://burst-${i}`,
-          predicate: "test://p",
-          target: `test://target-${i}`,
-        })
-      );
-    }
-    const commitRes = await postJson<{ sequence: number }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: links, removals: [] },
-      tokenA
-    );
-    assert.equal(commitRes.status, 200);
-
-    // B syncs via HTTP
-    const render = await getJson<{ links: LinkExpression[] }>(
-      `${server.url}/rooms/${roomId}/render`,
-      tokenB
-    );
-    assert.equal(render.body.links.length, 50, "all 50 links must arrive via render");
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const hashes = Array.from({ length: 50 }, randomLinkHash);
+    await a.commit(makeBatchCommit(hashes));
+    assert.deepEqual(liveHashes(await b.render()), [...hashes].sort(), "all 50 links must arrive via render");
   });
 });
 
-// ---------------------------------------------------------------------------
-// 10. Sequence monotonicity across agents
-// ---------------------------------------------------------------------------
-
-test("sequence numbers increase monotonically across interleaved commits from both agents", async () => {
+test("sequence numbers are dense across interleaved commits from both agents", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
 
     const sequences: number[] = [];
-
     for (let i = 0; i < 6; i++) {
-      const agent = i % 2 === 0 ? agentA : agentB;
-      const token = i % 2 === 0 ? tokenA : tokenB;
-      const link = await createSignedLink(agent, {
-        source: `test://seq-${i}`,
-        predicate: "test://p",
-        target: "test://t",
-      });
-      const res = await postJson<{ sequence: number }>(
-        `${server.url}/rooms/${roomId}/commit`,
-        { additions: [link], removals: [] },
-        token
-      );
-      assert.equal(res.status, 200);
-      sequences.push(res.body.sequence);
+      sequences.push((await (i % 2 === 0 ? a : b).commit(makeBatchCommit([randomLinkHash()]))).sequence!);
     }
+    assert.deepEqual(sequences, [1, 2, 3, 4, 5, 6]);
 
-    // Sequences must be strictly increasing
-    for (let i = 1; i < sequences.length; i++) {
-      assert.ok(
-        sequences[i] > sequences[i - 1],
-        `sequence[${i}]=${sequences[i]} must exceed sequence[${i - 1}]=${sequences[i - 1]}`
-      );
-    }
-
-    // /sync?since=3 should return only diffs 4, 5, 6
-    const partialSync = await getJson<{
-      diffs: unknown[];
-      sequence: number;
-    }>(`${server.url}/rooms/${roomId}/sync?since=3`, tokenA);
-    assert.equal(partialSync.body.diffs.length, 3);
-    assert.equal(partialSync.body.sequence, 6);
+    const partial = await a.sync(3);
+    assert.deepEqual(partial.entries.map((e) => e.sequence), [4, 5, 6]);
+    assert.equal(partial.sequence, 6);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 11. WS reconnect after offline: new WS session receives diffs committed
-//     during the gap (simulates the language's onOpen catch-up)
-// ---------------------------------------------------------------------------
-
-test("WS reconnect: second WS session receives diffs committed during the gap", async () => {
+test("WS reconnect: catch-up returns the gap, and the new socket receives later entries live", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
-    const agentA = await createTestAgent();
-    const agentB = await createTestAgent();
-    const [tokenA, tokenB] = await authPair(server.url, roomId, agentA, agentB);
+    const a = await member(server, roomId);
+    const b = await member(server, roomId);
+    const cursor = (await a.commit(makeBatchCommit([randomLinkHash()]))).sequence!;
 
-    // A commits link-1
-    const link1 = await createSignedLink(agentA, {
-      source: "test://pre-ws",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    const c1 = await postJson<{ sequence: number }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link1], removals: [] },
-      tokenA
-    );
-
-    // B connects WS, then disconnects
-    const ws1 = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
+    const ws1 = await b.ws();
     ws1.close();
     await waitFor(() => ws1.readyState === ws1.CLOSED, 2000);
 
-    // A commits link-2 while B is offline
-    const link2 = await createSignedLink(agentA, {
-      source: "test://during-offline",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link2], removals: [] },
-      tokenA
-    );
+    const gap = randomLinkHash();
+    await a.commit(makeBatchCommit([gap]));
 
-    // B reconnects WS
-    const ws2 = await openAuthenticatedWs(server.wsUrl, roomId, tokenB);
-    const collector2 = collectMessages(ws2);
+    // B reconnects, then catches up over HTTP, as the language does on open.
+    const ws2 = await b.ws();
+    const collector = collectMessages(ws2);
+    const catchUp = await b.sync(cursor);
+    assert.deepEqual(catchUp.entries.map((e) => e.added), [[gap]], "catch-up returns the 1 missed entry");
 
-    // B does catch-up HTTP sync (simulating the language's onOpen handler)
-    const catchUp = await getJson<{
-      diffs: Array<{ additions: LinkExpression[] }>;
-      sequence: number;
-    }>(`${server.url}/rooms/${roomId}/sync?since=${c1.body.sequence}`, tokenB);
-
-    assert.equal(catchUp.body.diffs.length, 1, "catch-up must return the 1 missed diff");
-    assert.equal(
-      (catchUp.body.diffs[0].additions[0].data as { source: string }).source,
-      "test://during-offline"
-    );
-
-    // Now A commits link-3 — B's new WS should receive it live
-    const link3 = await createSignedLink(agentA, {
-      source: "test://after-reconnect",
-      predicate: "test://p",
-      target: "test://t",
-    });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link3], removals: [] },
-      tokenA
-    );
-
-    const liveMsg = await collector2.waitForType("diff", 3000);
-    assert.equal(
-      ((liveMsg.payload as PerspectiveDiff).additions[0].data as { source: string }).source,
-      "test://after-reconnect"
-    );
-
+    const live = randomLinkHash();
+    await a.commit(makeBatchCommit([live]));
+    assert.deepEqual(pushed(await collector.waitForType("diff")).added, [live]);
     closeAll(ws2);
   });
 });

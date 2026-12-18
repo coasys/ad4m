@@ -6,6 +6,7 @@
 //! [`ShapeProperty`], [`ShapeRelation`]) and the query execution plan
 //! ([`InstanceQueryPlan`]).
 
+use crate::types::prefixes;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 /// like `{"name": "Alice"}`) are rejected and fall through to `SubClause`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct WhereOps {
     #[serde(default)]
     pub not: Option<Value>,
@@ -64,24 +66,6 @@ pub struct WhereOps {
     pub author: Option<Box<WhereCondition>>,
 }
 
-impl Default for WhereOps {
-    fn default() -> Self {
-        WhereOps {
-            not: None,
-            between: None,
-            lt: None,
-            lte: None,
-            gt: None,
-            gte: None,
-            contains: None,
-            some: None,
-            none: None,
-            eq: None,
-            author: None,
-        }
-    }
-}
-
 /// A single where-clause condition.
 ///
 /// Deserialized from JSON with `#[serde(untagged)]` — the variant is inferred
@@ -117,7 +101,7 @@ pub enum WhereCondition {
     /// Operator-based condition (`gt`, `lt`, `contains`, `not`, etc.).
     /// `WhereOps` uses `deny_unknown_fields` so objects whose keys are not
     /// WhereOps fields are rejected here and fall through to `SubClause`.
-    Ops(WhereOps),
+    Ops(Box<WhereOps>),
     /// Single nested where clause used for the NOT combinator.
     SubClause(BTreeMap<String, WhereCondition>),
 }
@@ -281,7 +265,7 @@ where
 /// Reusable across contexts that need to identify "the subtree under node X
 /// linked via predicate P": query-time filtering (e.g. "all Messages belonging
 /// to Channel X" as a `parent` filter on `ModelQueryInput`) AND write-time
-/// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scope` fields — the
+/// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scopes` fields — the
 /// former constrains dedup lookups; the latter turns each new mint into a
 /// child link under the given node).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -294,6 +278,7 @@ pub enum Scope {
     },
     Raw {
         id: String,
+        #[serde(deserialize_with = "prefixes::deserialize_term")]
         predicate: String,
     },
     /// Bounded traversal from one or more anchors — see [`Traverse`](Scope::Traverse).
@@ -321,7 +306,14 @@ pub enum Scope {
         /// subscription) rather than one per parent.
         #[serde(deserialize_with = "deserialize_ids_flex")]
         ids: Vec<String>,
-        predicate: String,
+        /// The predicate to follow. `None` follows containment through
+        /// `Container` instead (see [`super::containment`]): every edge of the
+        /// edge set, each with its holder check, so `direction: "in"` from a
+        /// record reaches whatever holds it. A containment walk's
+        /// intermediate nodes are any container, not instances of the queried
+        /// class; only the rows are.
+        #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
+        predicate: Option<String>,
         /// Follow the predicate as far as it goes, rather than one step.
         ///
         /// Note the path reports only its endpoints: SPARQL property paths bind
@@ -372,7 +364,32 @@ pub enum Scope {
         /// wrong answer wearing the shape of a right one.
         #[serde(default)]
         levels: Option<Vec<usize>>,
+        /// With `transitive`, stop the walk after this many hops (`1` is the
+        /// direct neighbours). The walk is made in the executor one depth at
+        /// a time, so the bound holds over a union too. Refused without
+        /// `transitive` and beside `levels`.
+        #[serde(default, alias = "max_depth")]
+        max_depth: Option<usize>,
     },
+    /// `{ id }`: everything contained in `id`, through `Container` (see
+    /// [`super::containment`]): its `has_child` targets, and the targets of
+    /// the `children` predicate of each conforming class `id` is an
+    /// instance of. The caller never names `id`'s class.
+    ///
+    /// **Last**, and its struct refuses unknown fields: an untagged enum
+    /// takes the first variant that deserializes, and `{ id }` is a subset
+    /// of the variants above. Placed earlier it would read `{ id, predicate }`
+    /// as containment; without `deny_unknown_fields` a typo such as
+    /// `{ id, predicat }` would silently become a containment read instead of
+    /// an error.
+    Contained(ContainedScope),
+}
+
+/// The fields of [`Scope::Contained`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainedScope {
+    pub id: String,
 }
 
 /// Which way a traversal follows its predicate.
@@ -498,6 +515,11 @@ pub struct ModelQueryInput {
     pub offset: Option<usize>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Keyset cursor: `""` for the first page, then the previous reply's
+    /// `nextCursor`. Top-level queries in the timestamp order only; any other
+    /// query that sends it is refused. See [`super::cursor`].
+    #[serde(default)]
+    pub after: Option<String>,
     #[serde(default)]
     pub count: Option<bool>,
     /// When true, evaluate **property** getters (@Property with `getter`) during
@@ -555,7 +577,7 @@ pub struct ModelQueryInput {
     /// Hydrate from links whose signature did not verify as well.
     ///
     /// By default a row whose link does not carry a stored `proofValid` of
-    /// `"true"` is withheld (see
+    /// `true` is withheld (see
     /// [`proof_valid_filter`](super::sparql_builder::proof_valid_filter)). This
     /// is the opt-out for a caller that wants to *display* an unverified claim —
     /// a UI marking a value "unverified". Anything that acts on the data (a vote
@@ -567,7 +589,7 @@ pub struct ModelQueryInput {
     /// [`super::links`]. Reaches predicates the shape does not declare
     /// (annotation links such as revocation tombstones), and dates and
     /// attributes each link separately rather than the instance as a whole.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
     pub links: Option<Vec<String>>,
     /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
     /// over links the query's `linkStatus` / `includeUnverified` admit, one
@@ -576,6 +598,13 @@ pub struct ModelQueryInput {
     /// Never on the wire.
     #[serde(skip)]
     pub(super) walked: Option<Vec<(String, String)>>,
+    /// The containment edge set a containment scope reads (`{ id }`, or a
+    /// `Traverse` naming no predicate), resolved by the perspective from the
+    /// installed classes and set before the query runs, on this query and on
+    /// every `include` sub-query (see [`super::containment::set_containment`]).
+    /// Unset, a containment scope reads `has_child` alone. Never on the wire.
+    #[serde(skip)]
+    pub(crate) containment: Option<super::containment::ContainmentEdges>,
 }
 
 /// Result returned by the model query endpoint.
@@ -583,7 +612,14 @@ pub struct ModelQueryInput {
 #[serde(rename_all = "camelCase")]
 pub struct ModelQueryResult {
     pub instances: Vec<Value>,
-    pub total_count: usize,
+    /// Only when the query asked for it (`count: true`); computing it costs a
+    /// COUNT query on a paged read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
+    /// Only in cursor mode (`after` sent), and only while a full page came
+    /// back: pass it as the next query's `after`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// The `where: { producedByFlow: { flow, state? } }` filter, extracted from
@@ -774,6 +810,9 @@ pub(super) struct SparqlPagination {
     pub(super) direction: OrderDirection,
     pub(super) offset: Option<usize>,
     pub(super) limit: Option<usize>,
+    /// Cursor mode: order ties by `?source` too, and when set, keep only rows
+    /// after this position. Timestamp sort key only.
+    pub(super) keyset: Option<Option<super::cursor::KeysetCursor>>,
 }
 
 /// What to sort by when pagination is pushed to SPARQL.
@@ -882,13 +921,13 @@ pub struct ShapeProperty {
     /// Language address used to resolve property values, and the sole
     /// selector of storage mode:
     ///   - `None`              → deterministic typed literal (POS-index
-    ///                           fast path — the default for a plain
-    ///                           `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`   → signed-envelope on the built-in literal
-    ///                           language (`expression_create` produces a
-    ///                           `{author, timestamp, data, proof}` URI).
+    ///     language (`expression_create` produces a
+    ///     `{author, timestamp, data, proof}` URI).
     ///   - `Some(<addr>)`      → `expression_create` on that custom
-    ///                           language.
+    ///     language.
     pub(crate) resolve_language: Option<String>,
     pub(crate) datatype: Option<String>,
     pub(crate) direction: Option<String>, // "forward" or "reverse" for relation properties
@@ -920,6 +959,9 @@ pub struct ShapeProperty {
     /// property node.  `false` when the SDNA declared no identity — a class
     /// with no identity property is never deduplicated.
     pub(crate) identity: bool,
+    /// Allowed values from `sh:in`, in declared order. Entries are as
+    /// written: `{value, label?}` objects or bare values.
+    pub(crate) in_values: Option<Vec<serde_json::Value>>,
     /// Whether this property's links are written with `LinkStatus::Local`,
     /// read back from the `ad4m://local` link on the property node.  Local
     /// links stay in the executor's own store: they are never gossiped to the
@@ -940,7 +982,7 @@ impl ShapeProperty {
     ///   - `None`             → deterministic (default fast path)
     ///   - `Some("literal")`  → envelope (per-value provenance)
     ///   - `Some(<other>)`    → custom-language expression (never
-    ///                          deterministic)
+    ///     deterministic)
     pub(crate) fn is_deterministic_literal(&self) -> bool {
         self.resolve_language.is_none()
     }
@@ -956,12 +998,32 @@ pub struct ShapeRelation {
     pub(crate) direction: String, // "forward" or "reverse"
     pub(crate) kind: String,      // "hasMany", "hasOne", "belongsToOne", "belongsToMany"
     pub(crate) max_count: Option<usize>,
+    /// The target class's name, for people and prompts.
     pub(crate) target_class_name: String,
     /// Original `sh:class` URI as emitted by the SHACL writer.  Preserved
     /// alongside `target_class_name` so the MCP layer (which exposes the
     /// node-shape URI to clients) can return the full IRI rather than the
     /// bare class name.  Empty when no `sh:class` was set on the property.
     pub(crate) target_class_uri: String,
+    /// The target class IRI: the registered class holding the `sh:class`
+    /// shape. Empty when no registered class holds it.
+    pub(crate) target_class: String,
+    /// The relation's declared `polymorphic` (`ad4m://polymorphic` in SHACL):
+    /// the default for an include of it when the query does not say.
+    pub(crate) polymorphic: bool,
+}
+
+impl ShapeRelation {
+    /// The key the target's shape is read by: its class IRI when a
+    /// registered class holds the relation's shape, else its name. Two
+    /// classes may share a name; the IRI reads the one the relation names.
+    pub(crate) fn target(&self) -> &str {
+        if self.target_class.is_empty() {
+            &self.target_class_name
+        } else {
+            &self.target_class
+        }
+    }
 }
 
 /// Complete shape of a model class — the set of all properties, relations,
@@ -1016,10 +1078,12 @@ impl ModelShape {
 /// typically supply a static implementation pre-populated with `ModelShape`
 /// instances.
 pub trait ShapeResolver: Send + Sync {
-    fn get_shape(
-        &self,
-        class_name: &str,
-    ) -> Result<std::sync::Arc<ModelShape>, deno_core::anyhow::Error>;
+    /// Store-backed resolvers check that this shape has a usable membership rule.
+    fn has_type_rule(&self, _class: &str) -> bool {
+        true
+    }
+
+    fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 
 /// SPARQL execution plan for an instance query.
@@ -1046,15 +1110,17 @@ pub(super) enum InstanceQueryPlan {
 }
 
 impl InstanceQueryPlan {
-    /// Extract the SPARQL string for non-paginated queries (Single variant).
-    /// Panics for TwoPhase. Used only in unit tests.
+    /// The patterns of a non-paginated read as one string: the single query, or for a kind with
+    /// a membership check its ids query and the predicate filter its links are read under.
+    /// Used only in unit tests.
     #[cfg(test)]
     pub(super) fn into_single(self) -> String {
         match self {
             InstanceQueryPlan::Single(s) => s,
-            InstanceQueryPlan::TwoPhase { .. } => {
-                panic!("Expected Single query plan, got TwoPhase")
-            }
+            InstanceQueryPlan::TwoPhase {
+                pagination_subquery,
+                predicate_filter,
+            } => format!("{pagination_subquery}\n{predicate_filter}"),
         }
     }
 }

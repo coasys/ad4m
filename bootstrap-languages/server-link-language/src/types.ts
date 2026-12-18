@@ -7,9 +7,8 @@
  *     language. Kept local so pure/core modules can be imported and
  *     tested without pulling in the ad4m:host runtime.
  *   - Server-facing "wire" types describe the JSON shapes exchanged
- *     with link-server over HTTP and WebSocket. When a room has
- *     E2E encryption enabled, encrypted rooms carry an `EncryptedLinkData`
- *     shape (`{ciphertext, nonce}`) in the `data` field — see src/encryption.ts.
+ *     with link-server over HTTP and WebSocket. Every commit is one
+ *     encrypted batch (`BatchCommit`) — see src/encryption.ts.
  */
 
 // ---------------------------------------------------------------------------
@@ -39,23 +38,6 @@ export interface Link {
     predicate?: string;
 }
 
-/** Encrypted link payload — matches link-server's EncryptedLinkData shape. */
-export interface EncryptedLinkData {
-    ciphertext: string;
-    nonce: string;
-}
-
-export function isEncryptedLinkData(
-    data: Link | EncryptedLinkData | null | undefined
-): data is EncryptedLinkData {
-    return (
-        !!data &&
-        typeof data === "object" &&
-        typeof (data as EncryptedLinkData).ciphertext === "string" &&
-        typeof (data as EncryptedLinkData).nonce === "string"
-    );
-}
-
 export interface LinkExpression extends Expression<Link> {
     status?: string;
 }
@@ -63,26 +45,6 @@ export interface LinkExpression extends Expression<Link> {
 export interface PerspectiveDiff {
     additions: LinkExpression[];
     removals: LinkExpression[];
-}
-
-export interface Perspective {
-    links: LinkExpression[];
-}
-
-export interface QueryRequest {
-    kind: string;
-    payload: unknown;
-}
-
-export interface QueryResponse {
-    kind: string;
-    payload: unknown;
-}
-
-export interface LinkQuery {
-    source?: string;
-    target?: string;
-    predicate?: string;
 }
 
 /** Telepresence online-agent record, keyed by DID with an opaque status payload. */
@@ -96,28 +58,26 @@ export interface OnlineAgent {
 // ---------------------------------------------------------------------------
 
 /**
- * A LinkExpression as it travels over the wire. In a plaintext room this
- * is structurally identical to LinkExpression. In an E2E room, the `data`
- * field carries an `EncryptedLinkData` shape (`{ciphertext, nonce}`)
- * instead of a plaintext `Link` — there is no separate `encrypted` field.
- * See src/encryption.ts encryptLinkForWire / decryptLinkFromWire.
+ * A commit's diff on the wire: the JSON of `{additions, removals}`,
+ * brotli-compressed, then AES-256-GCM under room key `key_version`; both
+ * fields base64. See src/encryption.ts sealBatch / openBatch.
  */
-export interface WireLinkExpression {
-    author?: DID;
-    timestamp?: string;
-    proof?: ExpressionProof;
-    status?: string;
-    data?: Link | EncryptedLinkData;
-    /** Client-computed SHA-256 of the canonical plaintext, for OR-Set
-     * dedup/removal when author/timestamp are encrypted away. */
-    link_hash?: string;
-    /** Key version used to encrypt this link (absent → version 1). */
-    key_version?: number;
+export interface EncryptedBatch {
+    ciphertext: string;
+    nonce: string;
+    key_version: number;
 }
 
-export interface WirePerspectiveDiff {
-    additions: WireLinkExpression[];
-    removals: WireLinkExpression[];
+/**
+ * A commit as the server stores and relays it: the batch, and in the clear
+ * the hashes (`wireLinkHash`) of the links it adds and removes. On the way
+ * back the server lists only the hashes that changed its state, so a
+ * receiver applies only the batch's links these lists name.
+ */
+export interface BatchCommit {
+    batch: EncryptedBatch;
+    added: string[];
+    removed: string[];
 }
 
 export interface AuthChallengeResponse {
@@ -128,38 +88,40 @@ export interface AuthTokenResponse {
     token: string;
 }
 
-export interface CommitResponse {
-    revision?: string;
-    sequence?: number;
-}
-
 /**
- * One entry in the `/sync` response's `diffs[]` array. The exact shape
- * link-server uses for per-entry framing isn't nailed down by the
- * spec this language was built against, so both reasonable shapes are
- * accepted and normalized in src/sync.ts:
- *   - nested:  { diff: { additions, removals }, revision?, sequence? }
- *   - flat:    { additions, removals, revision?, sequence? }
- * Missing per-entry `revision`/`sequence` fall back to the response's
- * top-level values.
+ * A commit as the room's log holds it: its sequence (dense per room, from 1)
+ * and the room's revision just after it. `/sync` and the WebSocket push name
+ * in `added`/`removed` the hashes it changed; a `/render` entry names in
+ * `added` only those still live and nothing in `removed`.
  */
-export interface SyncDiffEntry {
-    diff?: WirePerspectiveDiff;
-    additions?: WireLinkExpression[];
-    removals?: WireLinkExpression[];
-    revision?: string;
-    sequence?: number;
-}
-
-export interface SyncResponse {
-    diffs: SyncDiffEntry[];
-    revision: string;
+export interface Entry extends BatchCommit {
     sequence: number;
+    revision: string;
 }
 
+/** One page of the log after `since`. */
+export interface SyncResponse {
+    entries: Entry[];
+    /** The room's last sequence. */
+    sequence: number;
+    /** The `since` of the next page; null on the last page. */
+    next: number | null;
+}
+
+/** One page of the room's snapshot: the entries in `(after, upto]` that still add a live link. */
 export interface RenderResponse {
-    links: WireLinkExpression[];
+    entries: Entry[];
+    /** The sequence the snapshot is pinned at: send it back with each page, then tail `/sync` from it. */
+    upto: number;
+    /** The room's revision at `upto`. */
     revision: string;
+    /** The `after` of the next page; null on the last page. */
+    next: number | null;
+}
+
+/** `POST /missing`: the asked hashes the room does not hold, at its sequence `sequence`. */
+export interface MissingResponse {
+    missing: string[];
     sequence: number;
 }
 
@@ -169,8 +131,6 @@ export interface PeersResponse {
 
 export interface AclMember {
     did: DID;
-    x25519PublicKey: string | null;
-    x25519Signature: string | null;
 }
 
 export interface AclResponse {
@@ -179,22 +139,19 @@ export interface AclResponse {
 }
 
 export interface KeysResponseEntry {
-    encryptedKey: SealedRoomKeyEnvelope;
+    encryptedKey: SealedBox;
     version: number;
+    /** The rotation's commitment to the version's key; absent for a version from before commitments. */
+    commitment?: string;
 }
 
 export interface KeysResponse {
     keys: KeysResponseEntry[];
-    /** True when the room has E2E enabled (even if this agent has no keys
-     *  yet). Absent on 404 responses (room has no E2E at all). */
-    e2e_enabled?: boolean;
 }
 
 export interface MemberMissingKeys {
     did: string;
     missingVersions: number[];
-    x25519PublicKey: string;
-    x25519Signature: string | null;
 }
 
 export interface MissingKeysResponse {
@@ -206,13 +163,15 @@ export interface MissingKeysResponse {
 // ---------------------------------------------------------------------------
 
 export type ServerWsMessage =
-    | { type: "diff"; payload: WirePerspectiveDiff; revision: string; sequence: number }
+    | { type: "diff"; entry: Entry }
     | { type: "telepresence-signal"; fromDid: DID; payload: unknown }
     | { type: "telepresence-broadcast"; fromDid: DID; payload: unknown }
     | { type: "online-agents"; agents: OnlineAgent[] }
     | { type: "peer-joined"; did: DID }
     | { type: "peer-left"; did: DID }
     | { type: "status-changed"; did: DID; status: unknown }
+    | { type: "keys-granted"; versions: number[] }
+    | { type: "key-needed"; did: DID }
     | { type: "auth-error"; error: string };
 
 export type ClientWsMessage =
@@ -226,11 +185,12 @@ export type ClientWsMessage =
 // ---------------------------------------------------------------------------
 
 /**
- * Sealed-box style envelope used to deliver the room's shared symmetric
- * key to a single recipient, addressed to their X25519 public key.
- * See src/encryption.ts for the full scheme.
+ * A room key version sealed to one member's DID by `sealToDid`
+ * (src/encryption.ts: X25519 form of the DID's Ed25519 key, ECDH +
+ * HKDF-SHA256 + AES-256-GCM; docs-src/host-contract.md "Sealed boxes").
+ * Only that member's executor opens it (`agentOpenSealed`).
  */
-export interface SealedRoomKeyEnvelope {
+export interface SealedBox {
     /** Hex-encoded ephemeral X25519 public key used for this seal. */
     ephemeralPublicKey: string;
     /** Hex-encoded 12-byte AES-GCM nonce. */

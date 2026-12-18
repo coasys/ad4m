@@ -1,75 +1,45 @@
-import { createHash } from "node:crypto";
-
 /**
  * Shared types for the link-server.
  *
- * These mirror AD4M's wire shapes so link-language clients can serialize
- * against this server without translation:
- *   Link            = { source, predicate, target }
- *   LinkExpression   = Link wrapped with author/timestamp/proof
- *   PerspectiveDiff  = additions/removals of LinkExpressions
- *
- * Removals carry the *exact* LinkExpression being removed (same author,
- * timestamp, data and proof as when it was added) so that `linkHash()`
- * of a removal entry matches the hash of the link it removes. This lets
- * the server implement OR-Set semantics ("remove by hash") without a
- * separate tombstone type.
+ * The server never sees a link. A commit is one encrypted batch and, in the
+ * clear, the hashes of the links it adds and removes: the server keeps the
+ * room's set of live hashes (an OR-Set, remove by hash) and its revision
+ * from those alone. Hashes travel as 64 lowercase hex characters, ciphertext
+ * and nonce as base64; the database stores the hashes as bytes and the
+ * ciphertext and nonce as the base64 the client sent.
  */
 
-/** Plaintext link payload, used when a room does not have E2E enabled. */
-export interface LinkData {
-  source: string;
-  predicate: string | null;
-  target: string;
+/**
+ * One commit's links in one ciphertext: AES-256-GCM, under room key version
+ * `key_version`, of the compressed JSON `{additions, removals}` of signed
+ * LinkExpressions. Base64. The server never opens it.
+ */
+export interface EncryptedBatch {
+  ciphertext: string;
+  nonce: string;
+  key_version: number;
 }
 
 /**
- * Opaque, encrypted link payload used when a room has E2E enabled.
- * `ciphertext`/`nonce` are hex-encoded AES-256-GCM output over the
- * plaintext LinkData (see encryption.ts). The server never sees the
- * plaintext source/predicate/target for these links.
+ * A commit: the batch, and the hash of every link it adds and removes, so the
+ * server keeps the OR-Set and the revision without opening the batch.
  */
-export interface EncryptedLinkData {
-  ciphertext: string;
-  nonce: string;
+export interface BatchCommit {
+  batch: EncryptedBatch;
+  added: string[];
+  removed: string[];
 }
 
-export function isEncryptedLinkData(
-  data: LinkData | EncryptedLinkData | null | undefined
-): data is EncryptedLinkData {
-  return (
-    !!data &&
-    typeof data === "object" &&
-    typeof (data as EncryptedLinkData).ciphertext === "string" &&
-    typeof (data as EncryptedLinkData).nonce === "string"
-  );
-}
-
-export interface ExpressionProof {
-  /** hex-encoded ed25519 signature */
-  signature: string;
-  /** DID key id that produced the signature, e.g. "did:key:z6Mk...#primary" */
-  key: string;
-}
-
-export interface LinkExpression {
-  /** DID of the signing agent — absent for fully-encrypted links. */
-  author?: string;
-  /** ISO-8601 timestamp — absent for fully-encrypted links. */
-  timestamp?: string;
-  data: LinkData | EncryptedLinkData;
-  /** Expression proof — absent for fully-encrypted links. */
-  proof?: ExpressionProof;
-  /** Client-computed SHA-256 of the canonical plaintext, for OR-Set
-   * dedup/removal when author/timestamp are encrypted away. */
-  link_hash?: string;
-  /** Key version used to encrypt this link (absent → version 1). */
-  key_version?: number;
-}
-
-export interface PerspectiveDiff {
-  additions: LinkExpression[];
-  removals: LinkExpression[];
+/**
+ * A commit as the log holds it and sends it on: its sequence (dense per room,
+ * from 1), the room's revision just after it, and in `added`/`removed` only
+ * the hashes it changed. A member takes from the batch only the links these
+ * name. A `/render` entry names in `added` only the hashes still live and has
+ * no `removed`.
+ */
+export interface LogEntry extends BatchCommit {
+  sequence: number;
+  revision: string;
 }
 
 export interface OnlineAgent {
@@ -79,13 +49,16 @@ export interface OnlineAgent {
 
 /** Server -> client WebSocket push messages. */
 export type ServerWsMessage =
-  | { type: "diff"; payload: PerspectiveDiff; revision: string; sequence: number }
+  | { type: "diff"; entry: LogEntry }
   | { type: "telepresence-signal"; fromDid: string; payload: unknown }
   | { type: "telepresence-broadcast"; fromDid: string; payload: unknown }
   | { type: "online-agents"; agents: OnlineAgent[] }
   | { type: "peer-joined"; did: string }
   | { type: "peer-left"; did: string }
   | { type: "status-changed"; did: string; status: unknown }
+  | { type: "keys-granted"; versions: number[] }
+  /** A member signed in without every version of the room's key: a member online that holds them grants them. Not presence. */
+  | { type: "key-needed"; did: string }
   | { type: "auth-error"; error: string };
 
 /** Client -> server WebSocket messages. */
@@ -95,67 +68,18 @@ export type ClientWsMessage =
   | { type: "telepresence-broadcast"; payload: unknown }
   | { type: "set-online-status"; status: unknown };
 
-/**
- * Canonical, order-stable JSON payload used for hashing a LinkExpression.
- * For fully-encrypted links (link_hash present): returns the client-supplied
- * hash directly — the server cannot compute the canonical form because all
- * fields are encrypted.
- * For plaintext links: {source,predicate,target,author,timestamp}.
- */
-export function canonicalLinkPayload(link: LinkExpression): string {
-  if (link.link_hash) {
-    return link.link_hash;
-  }
-  return JSON.stringify({
-    source: (link.data as LinkData).source,
-    predicate: (link.data as LinkData).predicate ?? null,
-    target: (link.data as LinkData).target,
-    author: link.author ?? "",
-    timestamp: link.timestamp ?? "",
-  });
-}
-
-export function sha256Hex(input: string): string {
-  return createHash("sha256").update(input, "utf8").digest("hex");
-}
-
-/**
- * Deterministic content hash of a LinkExpression (used for OR-Set membership).
- *
- * TRUST MODEL: For encrypted links the server cannot verify link_hash — it
- * cannot decrypt the ciphertext. The client-supplied link_hash field gets
- * trusted directly. A malicious authenticated client can submit a false
- * hash, causing OR-Set dedup to malfunction (duplicates from distinct
- * hashes for identical plaintext, or collisions from identical hashes for
- * distinct plaintext). This follows from the overall trust model:
- * authenticated clients behave correctly. An attacker needs a valid JWT
- * (obtained via DID challenge-response) to exploit this, which limits the
- * attack surface to compromised agents.
- */
-export function linkHash(link: LinkExpression): string {
-  if (link.link_hash) return link.link_hash;
-  return sha256Hex(canonicalLinkPayload(link));
-}
-
-/** Empty-room revision: 64 hex zeros (32 zero bytes). */
+/** Empty-room revision, as hex on the wire: 32 zero bytes. */
 export const EMPTY_REVISION = "0".repeat(64);
 
 /**
- * XOR a revision with a link hash. XOR is commutative, associative,
- * and self-inverse, so this gives O(1) incremental revision updates:
- *   add link:    revision = xorHex(revision, linkHash)
- *   remove link: revision = xorHex(revision, linkHash)  — XOR undoes itself
- * Two rooms with the same active links always converge to the same
- * revision regardless of the order links were added/removed in.
+ * XOR a revision with a link hash, in place. XOR is commutative,
+ * associative, and self-inverse, so this gives O(1) incremental revision
+ * updates: adding a link XORs its hash in, removing it XORs it back out.
+ * Two rooms with the same live links always have the same revision,
+ * whatever the order of the adds and removes.
  */
-export function xorHex(a: string, b: string): string {
-  const aBuf = Buffer.from(a, "hex");
-  const bBuf = Buffer.from(b, "hex");
-  const result = Buffer.alloc(32);
-  for (let i = 0; i < 32; i++) {
-    result[i] = aBuf[i] ^ bBuf[i];
-  }
-  return result.toString("hex");
+export function xorInto(revision: Buffer, hash: Buffer): void {
+  for (let i = 0; i < 32; i++) revision[i] ^= hash[i];
 }
 
 export interface RoomParams {
@@ -173,6 +97,8 @@ export interface AuthClaims {
 declare module "fastify" {
   interface FastifyRequest {
     authClaims?: AuthClaims;
+    /** The bytes of the body received so far (routes.ts, `countBody`). */
+    receivedBytes?: number;
   }
 }
 

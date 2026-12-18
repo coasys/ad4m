@@ -17,6 +17,8 @@ use tauri_plugin_positioner::{Position, WindowExt};
 
 #[tauri::command]
 pub fn close_application(app_handle: tauri::AppHandle) {
+    // As the tray's Quit: the in-process executor's local AI runtimes would outlive this exit.
+    rust_executor::ai_service::local::stop_children_blocking(std::time::Duration::from_secs(3));
     app_handle.exit(0);
     std::process::exit(0);
 }
@@ -270,15 +272,11 @@ pub fn set_tls_config(config: TlsConfig) -> Result<(), String> {
 
     // Get or create multi_user_config
     // IMPORTANT: Preserve existing SMTP config if migrating
-    let mut multi_user_config =
-        state
-            .multi_user_config
-            .clone()
-            .unwrap_or_else(|| MultiUserConfig {
-                enabled: true,
-                smtp_config: None,
-                tls_config: None,
-            });
+    let mut multi_user_config = state.multi_user_config.clone().unwrap_or(MultiUserConfig {
+        enabled: true,
+        smtp_config: None,
+        tls_config: None,
+    });
 
     // Update TLS config in multi_user_config (new location)
     multi_user_config.tls_config = Some(config.clone());

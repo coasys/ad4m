@@ -40,7 +40,9 @@ So, in order:
    properties and lifetime.
 4. **Is it structure rather than schema?** Grouping things under a parent is
    what `ad4m://has_child` and `add_child` are for; you do not need a class to
-   express "these belong together".
+   express "these belong together". A class whose instances hold others names
+   that relation `children` (or aliases it: `"alias": {"Container":
+   "children"}`), and then every containment read follows it.
 
 Add a class when the thing has its own identity, its own properties, and its
 own lifecycle — when you would want to query for *it*, not for something that
@@ -134,7 +136,7 @@ agents never see it, and it is not recoverable from the network:
   {
     "path": "flow://current_state",
     "name": "currentState",
-    "datatype": "xsd://string",
+    "datatype": "xsd:string",
     "max_count": 1,
     "writable": true,
     "local": true,
@@ -161,7 +163,7 @@ stored two different ways. Declare it once on the property shape instead.
 
 `describe_perspective` reports a local property with `"local": true` and a
 `local_note` explaining the reach, so a client can tell before writing that the
-value will not leave this node.
+value will not leave this executor.
 
 Use it for per-replica derived state — caches, local marks, anything each agent
 should recompute for itself rather than receive. Do not use it for privacy
@@ -178,10 +180,10 @@ add_model(perspective_id, class_name="User", shacl_json='{
   "target_class": "ns://User",
   "interpretation_hint": "A person or agent who writes posts.",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://User"}
+    {"action":"addLink","source":"this","predicate":"rdf:type","target":"ns://User"}
   ],
   "properties": [
-    {"path":"ns://user_name","name":"name","datatype":"xsd://string",
+    {"path":"ns://user_name","name":"name","datatype":"xsd:string",
      "min_count":1,"max_count":1,"identity":true,
      "interpretation_hint":"The name this person is known by.",
      "setter":[{"action":"setSingleTarget","source":"this",
@@ -195,21 +197,21 @@ add_model(perspective_id, class_name="Post", shacl_json='{
   "target_class": "ns://Post",
   "interpretation_hint": "One published article in this space.",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Post"}
+    {"action":"addLink","source":"this","predicate":"rdf:type","target":"ns://Post"}
   ],
   "properties": [
-    {"path":"ns://post_title","name":"title","datatype":"xsd://string",
+    {"path":"ns://post_title","name":"title","datatype":"xsd:string",
      "min_count":1,"max_count":1,"identity":true,
      "setter":[{"action":"setSingleTarget","source":"this",
                 "predicate":"ns://post_title","target":"value"}]},
-    {"path":"ns://post_body","name":"body","datatype":"xsd://string","max_count":1,
+    {"path":"ns://post_body","name":"body","datatype":"xsd:string","max_count":1,
      "setter":[{"action":"setSingleTarget","source":"this",
                 "predicate":"ns://post_body","target":"value"}]},
     {"path":"ns://post_author","name":"writer","node_kind":"IRI",
      "relation_kind":"hasOne","target_class_name":"User","max_count":1,
      "setter":[{"action":"setSingleTarget","source":"this",
                 "predicate":"ns://post_author","target":"value"}]},
-    {"path":"ns://post_tag","name":"tags","datatype":"xsd://string","collection":true,
+    {"path":"ns://post_tag","name":"tags","datatype":"xsd:string","collection":true,
      "adder":[{"action":"addLink","source":"this",
                "predicate":"ns://post_tag","target":"value"}],
      "remover":[{"action":"removeLink","source":"this",

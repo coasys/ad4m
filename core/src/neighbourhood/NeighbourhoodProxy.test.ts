@@ -4,6 +4,9 @@ import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 
 const signal = new PerspectiveExpression("did:test:alice", "2026-01-01T00:00:00Z", new Perspective(), { key: "key", signature: "sig" });
 
+// Signal handlers do not touch the client; sessions are tested in clientMirror.test.ts.
+const owners = {} as any;
+
 // Mock ApiClient's on() to avoid real WebSocket connections
 jest.mock('../apiClient', () => {
   return {
@@ -13,7 +16,6 @@ jest.mock('../apiClient', () => {
       put: jest.fn(),
       delete: jest.fn(),
       on: jest.fn().mockReturnValue(() => {}),
-      watchApplied: jest.fn().mockResolvedValue(undefined),
     }))
   };
 });
@@ -25,7 +27,8 @@ describe("NeighbourhoodProxy", () => {
     const neighbourhoodClient = new NeighbourhoodClient("http://localhost:0", "test-token");
     const neighbourhoodProxy = new NeighbourhoodProxy(
       neighbourhoodClient,
-      neighbourhoodURI
+      neighbourhoodURI,
+      owners
     );
 
     let callbacks = 0;
@@ -38,9 +41,8 @@ describe("NeighbourhoodProxy", () => {
     };
 
     // Add multiple signal handlers in parallel
-    const promise = neighbourhoodProxy.addSignalHandler(handler1);
+    neighbourhoodProxy.addSignalHandler(handler1);
     neighbourhoodProxy.addSignalHandler(handler2);
-    await promise;
 
     neighbourhoodClient.dispatchSignal(neighbourhoodURI, signal);
 
@@ -62,13 +64,13 @@ describe("NeighbourhoodProxy", () => {
         onCallCount++;
         return () => {};
       }),
-      watchApplied: jest.fn().mockResolvedValue(undefined),
     }));
 
     const neighbourhoodClient = new NeighbourhoodClient("http://localhost:0", "test-token");
     const neighbourhoodProxy = new NeighbourhoodProxy(
       neighbourhoodClient,
-      neighbourhoodURI
+      neighbourhoodURI,
+      owners
     );
 
     let callbacks1 = 0;
@@ -82,13 +84,13 @@ describe("NeighbourhoodProxy", () => {
     };
 
     // Add signal handler 1
-    await neighbourhoodProxy.addSignalHandler(handler1);
+    neighbourhoodProxy.addSignalHandler(handler1);
 
     // Remove signal handler 1
     neighbourhoodProxy.removeSignalHandler(handler1);
 
     // Add signal handler 2
-    await neighbourhoodProxy.addSignalHandler(handler2);
+    neighbourhoodProxy.addSignalHandler(handler2);
 
     // Check that subscription was re-created (handler1 removed = unsub, handler2 added = new sub)
     expect(onCallCount).toBe(2);

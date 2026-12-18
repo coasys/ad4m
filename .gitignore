@@ -3,10 +3,13 @@
 # Per-workspace Holochain CLI toolchain built by scripts/install-hc-toolchain.sh
 # Isolated per repo so it doesn't clobber ~/.cargo/bin/hc on shared CI runners.
 .hc-toolchain/
+# Per-job CI test artifacts (.circleci/config.yml test_artifacts_dir)
+/test-artifacts/
 *.js
 !executor/scripts/*.js
 !skills/ad4m/waker/*.js
 !bootstrap-languages/local/*.js
+!rust-executor/src/tool_bundles/*.js
 bootstrap-languages/local/dist/
 build/*
 node_modules
@@ -16,6 +19,7 @@ executor/scripts/note-ipfs-hash
 executor/scripts/perspective-diff-sync-hash
 tests/js/scripts/perspective-diff-sync-hash
 tests/js/scripts/server-link-language-hash
+tests/js/scripts/centralized-agent-language-hash
 executorsrc/tests/publishing-agent/ad4m/data/db.json
 .DS_Store
 tests/js/ad4m/users/*
@@ -51,6 +55,9 @@ yarn-error.log*
 cli/target
 rust-client/target
 target
+/release-units/
+/release-units.partial/
+/.ci-wasm-tools/
 
 tests/ad4m1
 tests/ad4m2
@@ -70,6 +77,10 @@ rust-executor/src/resources/alliance_*.dna
 
 .npmrc
 docs-src/out
+# The docs site is built and deployed by CI, never committed. Only the CLI TUI snapshots
+# (cli/src/tui/snapshots.rs) live in docs/.
+/docs/*
+!/docs/assets/
 docs-src/api.md
 docs-src/typedoc
 docs-src/_book
@@ -92,8 +103,16 @@ CUSTOM_DENO_SNAPSHOT.residual_esm.rs
 CUSTOM_DENO_SNAPSHOT.residual_js.rs
 rust-executor/CUSTOM_DENO_SNAPSHOT.residual_esm.rs
 rust-executor/CUSTOM_DENO_SNAPSHOT.residual_js.rs
+# Hash of the snapshot's inputs (rust-executor/scripts/build-deno-snapshot.sh).
+rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Overnight watchdog scratch — logs and repro scripts, not source
 .overnight-status/
 .codegraph/
 .graphcoder/
+
+# Multi-machine verification config (contains SSH hosts / network details)
+tests/js/helpers/sfu/multi-machine.config.json
+
+# A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
+/we/

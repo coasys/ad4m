@@ -1,7 +1,7 @@
 //! Internal API endpoints — authenticated via INTERNAL_API_TOKEN.
 //!
 //! These endpoints serve platform → executor communication only.
-//! They do not use the normal user auth (AuthContext / capabilities).
+//! They do not use the normal session auth (RequestContext / capabilities).
 
 use axum::{http::HeaderMap, response::Json};
 use serde_json::json;
@@ -19,9 +19,12 @@ fn verify_internal_token(headers: &HeaderMap) -> Result<(), ApiError> {
         .unwrap_or("");
 
     let config = crate::config::get_global_config();
-    let expected = config.internal_api_token.as_deref().unwrap_or("");
+    let matches = config
+        .internal_api_token
+        .as_ref()
+        .is_some_and(|expected| !expected.is_empty() && expected.expose_for_compare(token));
 
-    if token.is_empty() || expected.is_empty() || token != expected {
+    if token.is_empty() || !matches {
         return Err(ApiError::Unauthorized(
             "Invalid internal API token".to_string(),
         ));
@@ -61,6 +64,8 @@ pub async fn internal_shutdown(headers: HeaderMap) -> Result<Json<serde_json::Va
         // Give the HTTP response time to flush
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
+        // The local AI runtimes are this executor's children: they stop with it.
+        crate::ai_service::local::stop_on_exit().await;
         log::info!("Exiting process after graceful shutdown");
         std::process::exit(0);
     });

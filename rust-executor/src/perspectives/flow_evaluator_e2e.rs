@@ -19,6 +19,7 @@ use super::interpretation_test_support::{seed_instance, setup_perspective_no_llm
 use super::model_query::types::ModelShape;
 use super::perspective_instance::PerspectiveInstance;
 use super::shacl_parser::parse_flow_to_links;
+use super::sparql_store::EvalStop;
 use crate::agent::AgentContext;
 use crate::types::{Link, LinkQuery, LinkStatus};
 use std::collections::HashMap;
@@ -45,9 +46,7 @@ pub(super) fn literal(s: &str) -> String {
 /// with the returned context carry a DID that verifies — a stub DID string
 /// would be dropped by every authorship check the fold makes.
 pub(super) fn second_agent(user_email: &str) -> AgentContext {
-    crate::agent::AgentService::ensure_user_key_exists(user_email)
-        .unwrap_or_else(|e| panic!("ensure_user_key_exists({user_email}): {e:#}"));
-    AgentContext::for_user_email(user_email.to_string())
+    AgentContext::managed(crate::test_utils::create_test_user(user_email))
 }
 
 /// Two-state Delivery flow (`identified → scoped`) whose `scoped` state
@@ -239,7 +238,9 @@ impl Fixture {
 
     /// Everything the engine reads to decide this instance's state.
     pub(super) async fn read_set(&self) -> ReadSet {
-        let flows = load_shacl_flows(&self.perspective).await.expect("flows");
+        let flows = load_shacl_flows(&EvalStop::none(), &self.perspective)
+            .await
+            .expect("flows");
         let records = self.instances().await;
         FlowInstance::from_record(&records[0], &flows[&self.flow_uri])
             .read_set(&self.perspective)
@@ -249,7 +250,9 @@ impl Fixture {
 
     /// The DERIVED state of the fixture's instance — the fold, never the cache.
     pub(super) async fn derived(&self) -> DerivedState {
-        let flows = load_shacl_flows(&self.perspective).await.expect("flows");
+        let flows = load_shacl_flows(&EvalStop::none(), &self.perspective)
+            .await
+            .expect("flows");
         let records = self.instances().await;
         FlowInstance::from_record(&records[0], &flows[&self.flow_uri])
             .derive_state(&self.perspective)
@@ -257,10 +260,31 @@ impl Fixture {
             .expect("derive_state")
     }
 
-    /// The on-graph `currentState` CACHE — what the pass writes through, not
-    /// the authority.
+    /// This agent's RECORDED state (`FlowReplicaState`) — what the pass
+    /// writes, not the authority. Empty when there is none.
     pub(super) async fn cached_state(&self) -> String {
-        self.instances().await[0].current_state.clone()
+        let did = crate::agent::did_for_context(&self.ctx).expect("did_for_context");
+        crate::perspectives::flow_instance::replica_state::FlowReplicaState::current_state(
+            &self.perspective.uuid,
+            &did,
+            &self.instance_uri,
+        )
+        .expect("read the recorded state")
+        .unwrap_or_default()
+    }
+
+    /// The proposals of this instance this agent has marked fired.
+    pub(super) async fn marked(&self) -> std::collections::HashSet<String> {
+        let did = crate::agent::did_for_context(&self.ctx).expect("did_for_context");
+        crate::perspectives::flow_instance::replica_state::FlowReplicaState::fired_for_instances(
+            &self.perspective.uuid,
+            &did,
+            std::slice::from_ref(&self.instance_uri),
+        )
+        .expect("read the fired marks")
+        .into_iter()
+        .flat_map(|entry| entry.fired)
+        .collect()
     }
 
     /// One proposal pass that must mint exactly one proposal; its URI.
@@ -270,11 +294,19 @@ impl Fixture {
         minted.into_iter().next().unwrap()
     }
 
+    /// What `run_engine_proposal_pass` would evaluate: the instances at their
+    /// DERIVED state, as the pass reads them — a loaded row carries none.
     async fn satisfied(&self) -> Vec<SatisfiedTransition> {
         let records = self.instances().await;
-        let flows = load_shacl_flows(&self.perspective)
+        let flows = load_shacl_flows(&EvalStop::none(), &self.perspective)
             .await
             .expect("load_shacl_flows");
+        let records: Vec<FlowInstanceRecord> =
+            crate::perspectives::flow_instance::derive_states(&self.perspective, &records, &flows)
+                .await
+                .into_iter()
+                .map(|derived| derived.record)
+                .collect();
         evaluate_flow_transitions(&self.perspective, &records, &flows, "did:key:acting").await
     }
 
@@ -394,7 +426,9 @@ fn proposal(instance: &str, to_state: &str, reason: Option<&str>) -> LlmFlowProp
 async fn evaluate_flow_transitions_e2e() {
     let mut f = seed_fixture(Some(SCOPE_HINT)).await;
 
-    let flows = load_shacl_flows(&f.perspective).await.unwrap();
+    let flows = load_shacl_flows(&EvalStop::none(), &f.perspective)
+        .await
+        .unwrap();
     let scoped = flows[FLOW_URI]
         .states
         .iter()
@@ -543,7 +577,7 @@ async fn run_engine_proposal_pass_e2e() {
     assert_has_target(&by_pred, "ad4m://flow/from_state", &literal("identified"));
     assert_has_target(&by_pred, "ad4m://flow/to_state", &literal("scoped"));
 
-    // Idempotency: minting does not advance currentState, so a re-run sees
+    // Idempotency: minting does not advance the state, so a re-run sees
     // the same satisfied transition — it must skip, not mint a duplicate.
     let rerun = f.run_pass(&[], None).await;
     assert!(
@@ -749,7 +783,7 @@ async fn harness_propose_transition_tool_call_routes_rationale_to_graph_e2e() {
 
     let mut f = seed_satisfied_fixture(None).await;
     let active_flows =
-        gather_active_flow_contexts(&f.perspective, &[BASE_URI.to_string()], None).await;
+        gather_active_flow_contexts(&f.perspective, &f.ctx, &[BASE_URI.to_string()], None).await;
     assert_eq!(active_flows.len(), 1, "got {active_flows:?}");
     assert_eq!(active_flows[0].instance_uri, f.instance_uri);
 

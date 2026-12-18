@@ -6,6 +6,9 @@
 //! `this` / `value` substitution. Kept on the static surface because it is
 //! the only way over MCP to run an action the class declares but no
 //! `instance_*` tool models (custom actions, local-only links, …).
+//!
+//! It calls `PerspectiveInstance::execute_commands` directly, after the guard of the
+//! perspective RPC methods that write (`get_writable_perspective`).
 
 use super::{error_json, pretty, Ad4mMcpHandler};
 use crate::perspectives::perspective_instance::{Command, Parameter};
@@ -35,40 +38,39 @@ impl Ad4mMcpHandler {
     pub async fn execute_commands(&self, params: Parameters<ExecuteCommandsParams>) -> String {
         let p = &params.0;
 
-        match self.get_writable_perspective(&p.perspective_id).await {
-            Ok((mut perspective, agent_context)) => {
-                let commands: Vec<Command> = match serde_json::from_str(&p.commands) {
-                    Ok(cmds) => cmds,
-                    Err(e) => return error_json(format!("Error parsing commands JSON: {e}")),
-                };
+        let commands = match serde_json::from_str::<Vec<Command>>(&p.commands) {
+            Ok(commands) => commands,
+            Err(e) => return error_json(format!("Error parsing commands JSON: {e}")),
+        };
+        let parameters = match &p.parameters {
+            Some(parameters) => match serde_json::from_str::<Vec<Parameter>>(parameters) {
+                Ok(parameters) => parameters,
+                Err(e) => return error_json(format!("Error parsing parameters JSON: {e}")),
+            },
+            None => Vec::new(),
+        };
 
-                let parameters: Vec<Parameter> = match &p.parameters {
-                    Some(params_str) => match serde_json::from_str(params_str) {
-                        Ok(parsed) => parsed,
-                        Err(e) => return error_json(format!("Error parsing parameters JSON: {e}")),
-                    },
-                    None => Vec::new(),
-                };
-
-                match perspective
-                    .execute_commands(
-                        commands,
-                        p.expression_address.clone(),
-                        parameters,
-                        None,
-                        &agent_context,
-                    )
-                    .await
-                {
-                    Ok(_) => pretty(&json!({
-                        "executed": true,
-                        "perspective_id": p.perspective_id,
-                        "expression_address": p.expression_address
-                    })),
-                    Err(e) => error_json(format!("Error executing commands: {e}")),
-                }
-            }
-            Err(e) => e,
+        let (mut perspective, agent_context) =
+            match self.get_writable_perspective(&p.perspective_id).await {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        match perspective
+            .execute_commands(
+                commands,
+                p.expression_address.clone(),
+                parameters,
+                None,
+                &agent_context,
+            )
+            .await
+        {
+            Ok(()) => pretty(&json!({
+                "executed": true,
+                "perspective_id": p.perspective_id,
+                "expression_address": p.expression_address
+            })),
+            Err(e) => error_json(format!("Error executing commands: {e}")),
         }
     }
 }

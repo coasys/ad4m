@@ -1,10 +1,23 @@
 /**
- * Shared query helpers used by both the Prolog and SPARQL query pipelines.
+ * Shared query helpers for the model query builder.
  */
 
 import type { Scope, TraverseScope } from "./types";
-import { isTraverseScope } from "./types";
+import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./types";
 import { getRelationsMetadata } from "./decorators";
+
+/**
+ * The `totalCount` of a model query sent with `count: true`. The executor
+ * answers such a query with a count, so an answer without one is an error,
+ * not zero matches.
+ */
+export function requireTotalCount(answer: { totalCount?: number } | null | undefined): number {
+  const totalCount = answer?.totalCount;
+  if (typeof totalCount !== "number") {
+    throw new Error("model query asked for a count (count: true) but the answer has no totalCount");
+  }
+  return totalCount;
+}
 
 /**
  * Resolves the predicate for a parent query.
@@ -40,25 +53,46 @@ export function resolveParentPredicate(
   // Raw form — explicit predicate
   if ('predicate' in parent) return parent.predicate;
 
+  // Containment form — one predicate per containment edge, resolved by the
+  // executor from the installed classes. There is no single one to return.
+  if (isContainedScope(parent) || isContainmentTraversal(parent)) {
+    throw new Error(
+      'parent(): a containment scope { id } names no single predicate; the executor resolves ' +
+        'it. Use the model query path (findAll / query / subscribe) to read it.',
+    );
+  }
+
   // Model form — resolve from relation metadata
+  const name = resolveParentRelation(parent, childCtor);
+  return getRelationsMetadata(parent.model)[name].predicate;
+}
+
+/**
+ * The name of the relation of a model-form parent (`{ model, id, field? }`)
+ * that holds `childCtor`: `field` when given, else the one relation whose
+ * `target()` is `childCtor`.
+ */
+export function resolveParentRelation(
+  parent: { model: any; field?: string },
+  childCtor: Function,
+): string {
   const { model } = parent;
   const relMeta = getRelationsMetadata(model);
 
   // Direct lookup by field name when provided
   if (parent.field) {
-    const entry = relMeta[parent.field];
-    if (!entry) {
+    if (!relMeta[parent.field]) {
       throw new Error(
         `parent(): field "${parent.field}" is not a registered relation on ${model.name}`,
       );
     }
-    return entry.predicate;
+    return parent.field;
   }
 
   // Fallback: scan for a relation whose target matches the child class
-  for (const [, entry] of Object.entries(relMeta)) {
+  for (const [name, entry] of Object.entries(relMeta)) {
     if (entry.target && entry.target() === childCtor) {
-      return entry.predicate;
+      return name;
     }
   }
   throw new Error(

@@ -8,6 +8,8 @@ export class SentMessage {
 
 export class RuntimeInfo {
     ad4mExecutorVersion: string;
+    /** The commit the executor was built from, or null when the build could not tell. */
+    ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
 }
@@ -41,6 +43,11 @@ export class NotificationInput {
     webhookAuth: string;
 }
 
+// What `updateNotification` takes. Without `webhookAuth` the executor keeps the stored
+// credential, and refuses the update if `webhookUrl` changes too: the credential goes only
+// to the webhook it was set for. An empty `webhookAuth` clears it.
+export type NotificationUpdate = Omit<NotificationInput, 'webhookAuth'> & { webhookAuth?: string };
+
 export class Notification {
     id: string;    
     granted: boolean;
@@ -51,7 +58,9 @@ export class Notification {
     trigger: string;
     perspectiveIds: string[];
     webhookUrl: string;
-    webhookAuth: string;
+    // Whether a webhook credential is set. The executor never returns the credential.
+    hasWebhookAuth: boolean;
+    ownerDid: string;
 }
 
 export class TriggeredNotification {
@@ -74,6 +83,7 @@ export class ImportResult {
     expressions: ImportStats;
     perspectiveDiffs: ImportStats;
     notifications: ImportStats;
+    aiEndpoints: ImportStats;
     models: ImportStats;
     defaultModels: ImportStats;
     tasks: ImportStats;
@@ -100,12 +110,16 @@ export class VerificationRequestResult {
 }
 
 export class HostingUserInfo {
-    email: string;
+    /** The hosted account's DID: the key of its credits, wallet and free access. */
+    did: string;
+    /** The email the operator gave the account, when it has one. */
+    email?: string;
     remainingCredits: string;
     hotWalletAddress?: string;
     freeAccess: boolean;
 
-    constructor(email: string, remainingCredits: string, hotWalletAddress?: string, freeAccess: boolean = false) {
+    constructor(did: string, email: string | undefined, remainingCredits: string, hotWalletAddress?: string, freeAccess: boolean = false) {
+        this.did = did;
         this.email = email;
         this.remainingCredits = remainingCredits;
         this.hotWalletAddress = hotWalletAddress;
@@ -125,16 +139,18 @@ export class PaymentRequestResult {
 
 export class ComputeLogEntry {
     id: number;
-    userEmail: string;
+    agentDid: string;
+    email?: string;
     timestamp: string;
     operation: string;
     summary?: string;
     cost: number;
     creditsAfter: number;
 
-    constructor(id: number, userEmail: string, timestamp: string, operation: string, cost: number, creditsAfter: number, summary?: string) {
+    constructor(id: number, agentDid: string, email: string | undefined, timestamp: string, operation: string, cost: number, creditsAfter: number, summary?: string) {
         this.id = id;
-        this.userEmail = userEmail;
+        this.agentDid = agentDid;
+        this.email = email;
         this.timestamp = timestamp;
         this.operation = operation;
         this.cost = cost;
