@@ -2678,12 +2678,14 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     Err(e) => return answer(reply, Ok(failed(&e))),
                 };
                 let note = host_listed_note(&linked.record);
-                retry_quietly(executor, unlocking, did).await;
+                // The pending pushes run beside the wait for the host, not before it: the
+                // window's reply and its cancel do not wait on an unlock or an executor call.
                 return finish_cloud_add(
                     &cloud.target.rpc,
                     &handle,
                     host,
                     note,
+                    retry_quietly(executor, unlocking, did),
                     vault,
                     address,
                     rx,
@@ -2741,25 +2743,32 @@ async fn first_status<H: ExecutorRpc>(
 /// serves the person. A cancel during the wait is answered with the same `cloud-added` screen as the
 /// pending step, with its `note`: the add stands, only whether the host serves yet is left unknown
 /// (`active: false`), and a host that closes the window on the cancel's reply must not lose the note.
+/// `retry` (the retry of pushes that wait for the network) runs beside the wait, so neither the
+/// reply of the add nor a cancel waits for it; what the wait leaves of it runs on after the reply,
+/// as a push it delivered is off the retry list and its mark would never be written.
 #[allow(clippy::too_many_arguments)]
 async fn finish_cloud_add<H: ExecutorRpc>(
     rpc: &H,
     handle: &str,
     host: String,
     note: Option<String>,
+    retry: impl std::future::Future<Output = ()>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    let (followed, cancel) = tokio::select! {
-        followed = crate::cloud::until_active(
-            rpc,
-            handle,
-            JOIN_POLL,
-            crate::cloud::ACTIVATION_WAIT,
-        ) => (Some(followed), None),
-        cancel = next_cancel(vault, address, rx) => (None, cancel),
+    let follow = crate::cloud::until_active(rpc, handle, JOIN_POLL, crate::cloud::ACTIVATION_WAIT);
+    tokio::pin!(follow, retry);
+    // `retry` (the pushes on the retry list) is best effort: the reply and a cancel never wait
+    // for it, and it is never dropped half way (see the end).
+    let mut retrying = true;
+    let (followed, cancel) = loop {
+        tokio::select! {
+            followed = &mut follow => break (Some(followed), None),
+            cancel = next_cancel(vault, address, rx) => break (None, cancel),
+            () = &mut retry, if retrying => retrying = false,
+        }
     };
     let active = match followed {
         Some(Ok(active)) => active,
@@ -2791,6 +2800,11 @@ async fn finish_cloud_add<H: ExecutorRpc>(
         let _ = cancel.send(Some(screen.clone()));
     }
     answer(reply, Ok(screen));
+    // After the reply, so nothing waits for it, but not dropped: a push it delivered is off the
+    // retry list, and no later retry writes the mark that says so if this one stops before it.
+    if retrying {
+        retry.await;
+    }
 }
 
 /// The identity this computer speaks for and this computer's key id in its log, finishing a
@@ -13572,6 +13586,7 @@ mod tests {
             "h1",
             "Garden host".into(),
             Some(HOST_NOT_LISTED.into()),
+            std::future::ready(()),
             &vault,
             &address,
             &mut rx,
@@ -13637,6 +13652,7 @@ mod tests {
             "h1",
             "Garden host".into(),
             Some(HOST_NOT_LISTED.into()),
+            std::future::ready(()),
             &vault,
             &address,
             &mut rx,
@@ -13651,6 +13667,117 @@ mod tests {
         assert_eq!(first.await.unwrap().unwrap(), added);
         // The cancel gets the screen too: a host may close the window on its reply.
         assert_eq!(cancelled.await.unwrap(), Some(added));
+    }
+
+    /// Pending master-key pushes that wait for an unlock do not hold the add's reply: the host
+    /// serves the person, so the window gets `cloud-added` while the pushes are still waiting.
+    #[tokio::test(start_paused = true)]
+    async fn the_cloud_added_reply_does_not_wait_for_pending_pushes() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "active", "reason": null }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, _window, first) = opened();
+        let shared = SharedHost(host.clone());
+        let add = finish_cloud_add(
+            &shared,
+            "h1",
+            "Garden host".into(),
+            None,
+            std::future::pending::<()>(),
+            &vault,
+            &address,
+            &mut rx,
+            &mut reply,
+        );
+        let screen = tokio::select! {
+            () = add => panic!("the add ends only with its retry"),
+            screen = first => screen.unwrap().unwrap(),
+        };
+        assert_eq!(
+            screen,
+            Screen::CloudAdded {
+                host: "Garden host".into(),
+                active: true,
+                note: None,
+            }
+        );
+    }
+
+    /// The window's cancel is answered while the pending pushes still wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_is_answered_while_pending_pushes_wait() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "pending", "reason": null }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, window, first) = opened();
+        let (cancel, cancelled) = oneshot::channel();
+        window.tx.send(Request::Cancel(cancel)).unwrap();
+        let shared = SharedHost(host.clone());
+        let add = finish_cloud_add(
+            &shared,
+            "h1",
+            "Garden host".into(),
+            None,
+            std::future::pending::<()>(),
+            &vault,
+            &address,
+            &mut rx,
+            &mut reply,
+        );
+        let screen = tokio::select! {
+            () = add => panic!("the add ends only with its retry"),
+            screen = first => screen.unwrap().unwrap(),
+        };
+        let added = Screen::CloudAdded {
+            host: "Garden host".into(),
+            active: false,
+            note: None,
+        };
+        assert_eq!(screen, added);
+        assert_eq!(cancelled.await.unwrap(), Some(added));
+    }
+
+    /// A retry that delivered a key is not dropped before it marks the record, whether the host
+    /// finished first or the window cancelled: the pending entry is gone by then, so no later
+    /// retry would write the mark.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_in_flight_finishes_after_the_reply_of_the_add() {
+        for state in ["active", "pending"] {
+            let (_target, host) = host_with("anyone", false);
+            host.answer("host.joinStatus", json!({ "state": state, "reason": null }));
+            let vault = memory_vault(crate::store::StoreKind::Keychain);
+            let (address, mut rx, mut reply, window, first) = opened();
+            let (cancel, _cancelled) = oneshot::channel();
+            if state == "pending" {
+                window.tx.send(Request::Cancel(cancel)).unwrap();
+            }
+            let marked = std::cell::Cell::new(false);
+            let retry = async {
+                // The key was sent; the record write that marks it takes a few turns.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                marked.set(true);
+            };
+            finish_cloud_add(
+                &SharedHost(host.clone()),
+                "h1",
+                "Garden host".into(),
+                None,
+                retry,
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+            )
+            .await;
+            assert!(marked.get(), "the retry was dropped half way ({state})");
+            first.await.unwrap().unwrap();
+        }
     }
 
     #[test]
