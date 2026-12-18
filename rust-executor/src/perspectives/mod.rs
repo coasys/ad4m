@@ -30,6 +30,8 @@ pub mod interpretation;
 #[path = "../web/stubs/interpretation.rs"]
 pub mod interpretation;
 #[cfg(test)]
+mod interpretation_ab_e2e;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_e2e;
 #[cfg(test)]
