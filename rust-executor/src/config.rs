@@ -463,6 +463,24 @@ impl Ad4mConfig {
     /// Multi-user mode never starts without a credential, testing flag or not: a
     /// caller with no token on a loopback listener would be the operator, so any
     /// user on the host (or a user who drops their token) could act as every user.
+    /// The service URLs `runtime.info` publishes to every caller (`Guard::Open`) must not carry
+    /// credentials: a URL with a user name, a password, a query or a fragment is refused at
+    /// start, with the setting named. The descriptor strips the same parts again as a second
+    /// line (`runtime_service::public_url`).
+    pub fn check_public_service_urls(&self) -> Result<(), String> {
+        for (name, url) in [
+            ("hcBootstrapUrl", &self.hc_bootstrap_url),
+            ("hcRelayUrl", &self.hc_relay_url),
+            ("hcProxyUrl", &self.hc_proxy_url),
+            ("identity.storeUrl", &self.identity_store_url),
+        ] {
+            if let Some(url) = url {
+                crate::runtime_service::refuse_credential_url(name, url)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_admin_credential(&self) -> Result<(), String> {
         if self.admin_credential.is_some() {
             return Ok(());

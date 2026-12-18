@@ -479,7 +479,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     config.prepare();
 
-    if let Err(message) = config.check_admin_credential() {
+    if let Err(message) = config
+        .check_admin_credential()
+        .and_then(|()| config.check_public_service_urls())
+    {
         error!("{}", message);
         panic!("{}", message);
     }

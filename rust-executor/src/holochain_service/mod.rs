@@ -286,17 +286,14 @@ impl HolochainService {
         config.data_root_path = Some(data_root_path);
         config.admin_interfaces = None;
 
-        let mut network_config = NetworkConfig::default();
-
-        if local_config.use_bootstrap {
-            network_config.bootstrap_url = Url2::parse(local_config.bootstrap_url.as_str());
-        } else {
-            network_config.bootstrap_url = Url2::parse(
-                crate::runtime_service::active_seed()
-                    .holochain_bootstrap
-                    .as_str(),
-            );
-        }
+        let mut network_config = NetworkConfig {
+            bootstrap_url: Url2::parse(crate::runtime_service::effective_bootstrap_url(
+                local_config.use_bootstrap,
+                Some(local_config.bootstrap_url.as_str()),
+                &crate::runtime_service::active_seed(),
+            )),
+            ..NetworkConfig::default()
+        };
 
         // HC 0.7.0 dropped NetworkConfig.signal_url — the signal-server
         // concept was folded into bootstrap+relay. Old AD4M code set
