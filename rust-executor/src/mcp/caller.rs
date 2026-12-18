@@ -3,10 +3,10 @@
 //! A token reaches an MCP session two ways. A login tool (`login_email`, `verify_email_code`,
 //! `generate_jwt`) sets one, and a client that authenticates by `Authorization` header sends
 //! one with every request. Either token opens a [`Session`] once, through [`Session::open`],
-//! so the admin credential is the operator and a JWT acts as its grant's agent, exactly as on
-//! RPC. Every tool call checks the session again ([`Session::check`]): a token whose grant is
-//! revoked or removed (logout, `revokeToken`, `removeApp`), or that expires, stops working on
-//! the next call.
+//! so the admin credential is the operator and a JWT acts as its grant's agent (the JWT of
+//! an operator-role grant as the operator), exactly as on RPC. Every tool call checks the
+//! session again ([`Session::check`]): a token whose grant is revoked or removed (logout,
+//! `revokeToken`, `removeApp`), or has expired, stops working on the next call.
 
 use crate::agent::capabilities::ListenerReach;
 use crate::agent::session::{AuthError, Session};

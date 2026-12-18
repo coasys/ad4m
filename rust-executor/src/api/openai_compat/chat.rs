@@ -31,7 +31,6 @@ use axum::{
     response::{sse::Event, IntoResponse, Sse},
     Json,
 };
-use futures::Stream;
 use uuid::Uuid;
 
 use super::errors::{OpenAIError, OpenAIJson};
@@ -711,7 +710,7 @@ pub(super) fn flatten_message(m: &ChatMessage) -> (String, String) {
         ),
         // Assistant turn that called tools → re-render the calls so the model
         // sees its own prior invocations.
-        Role::Assistant if m.tool_calls.as_ref().map_or(false, |c| !c.is_empty()) => {
+        Role::Assistant if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) => {
             let mut text = base_text;
             if let Some(calls) = &m.tool_calls {
                 for call in calls {
@@ -747,7 +746,3 @@ pub(super) fn epoch_seconds() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
-
-// Re-export a Stream alias for documentation purposes.
-#[allow(dead_code)]
-type EventStream = dyn Stream<Item = Result<Event, Infallible>> + Send;

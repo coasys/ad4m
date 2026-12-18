@@ -3,8 +3,9 @@
  * flow runtime. Apps can import these to query the perspective graph for
  * pending flow-transition proposals without knowing the raw link predicates.
  *
- * Registration:
- *   await FlowTransitionProposal.register(perspective);
+ * Do not register them: the classes are hard-wired in the executor, which
+ * registers each before writing its first instance and reads one not
+ * registered yet as empty.
  *
  * Querying:
  *   const pending = await FlowTransitionProposal.findAll(perspective);
@@ -30,7 +31,7 @@ import { Model } from "../model/decorators";
  * `ACCEPTED_BY_GETTER` must.
  */
 export const PROPOSER_GETTER =
-  'SELECT ?target WHERE { ?source <ad4m://flow/proposer> ?target . FILTER EXISTS { ?_claim <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ad4m://flow/proposer> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
+  'SELECT ?target WHERE { ?source <ad4m://flow/proposer> ?target . FILTER EXISTS { ?_claim rdf:reifies <<( ?source <ad4m://flow/proposer> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
 
 /**
  * The engine's vote rule (`signed_by`: the link's author is the DID it names,
@@ -40,7 +41,7 @@ export const PROPOSER_GETTER =
  * shape.
  */
 export const ACCEPTED_BY_GETTER =
-  'SELECT ?target WHERE { ?source <ad4m://acceptedBy> ?target . FILTER EXISTS { ?_vote <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ad4m://acceptedBy> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
+  'SELECT ?target WHERE { ?source <ad4m://acceptedBy> ?target . FILTER EXISTS { ?_vote rdf:reifies <<( ?source <ad4m://acceptedBy> ?target )>> ; <ad4m://ontology/author> ?_author ; <ad4m://ontology/proofValid> ?_valid . FILTER(STR(?_author) = STR(?target) && STR(?_valid) = "true") } }';
 
 // ── FlowTransitionProposal ──────────────────────────────────────────────────
 // Mirrors the Rust hardwired `flow_transition_proposal.json` SDNA (once wired
@@ -173,8 +174,6 @@ export class FlowTransitionProposal extends Ad4mModel {
 // On-graph node minted by the engine when a flow is started on a specific
 // base expression. Its URI is the value that `FlowTransitionProposal.flowInstance`
 // references. Mirrors `rust-executor/src/perspectives/hardwired_sdna/flow_instance.json`.
-//
-// Design authority: `docs/flow-interpretation-hints-design.md` §4.3.
 //
 // This class is the raw on-graph record (@Model over the SDNA shape). The
 // object-oriented handle callers work with is `FlowInstance` in

@@ -24,7 +24,7 @@ impl PerspectiveInstance {
         told: Option<&[String]>,
     ) -> Option<Vec<String>> {
         let _registering = self.local_agents_mutex.lock().await;
-        let agents = match self.persisted.lock().await.owners.clone() {
+        let agents = match self.persisted.load().owners.clone() {
             Some(owners) if !owners.is_empty() => owners,
             _ => vec![crate::agent::did()],
         };
@@ -69,7 +69,7 @@ mod tests {
 
     impl SetLocal {
         fn of(request: LanguageRuntimeRequest) -> Self {
-            let LanguageOperation::Execute(script, _) = request.operation else {
+            let LanguageOperation::Execute(script, ..) = request.operation else {
                 panic!("not a script: {:?}", request.operation);
             };
             let agents = script
@@ -140,7 +140,7 @@ mod tests {
 
         let mut local = Vec::new();
         let first = SetLocal::of(requests.recv().await.unwrap());
-        assert_eq!(first.agents, [a.clone()]);
+        assert_eq!(first.agents, std::slice::from_ref(&a));
         // B joins now: no link language is exposed for its join to tell.
         update_perspective_with(&instance.uuid, |h| h.add_owner(&b))
             .await
@@ -187,7 +187,7 @@ mod tests {
         }
         assert!(requests.try_recv().is_err());
 
-        let owners = instance.persisted.lock().await.owners.clone().unwrap();
+        let owners = instance.persisted.load().owners.clone().unwrap();
         assert_eq!(owners, [a, b, c]);
         assert_eq!(
             local, owners,
@@ -244,7 +244,7 @@ mod tests {
             tokio::spawn(async move { attaching.attach_link_language(&nh, language).await });
 
         let first = SetLocal::of(requests.recv().await.unwrap());
-        assert_eq!(first.agents, [a.clone()]);
+        assert_eq!(first.agents, std::slice::from_ref(&a));
         first
             .reply
             .send(Err("peersSetLocal failed".to_string()))
@@ -256,7 +256,7 @@ mod tests {
             .expect("attach did not register the owners again")
             .unwrap();
         let retry = SetLocal::of(retry);
-        assert_eq!(retry.agents, [a.clone()]);
+        assert_eq!(retry.agents, std::slice::from_ref(&a));
         retry.apply(&mut local);
         attach.await.unwrap();
         assert!(requests.try_recv().is_err());

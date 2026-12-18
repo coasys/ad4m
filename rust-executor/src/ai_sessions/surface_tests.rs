@@ -707,7 +707,7 @@ fn note_shape() -> String {
         "target_class": "attack://Note",
         "constructor_actions": [{
             "action": "addLink", "source": "this",
-            "predicate": "rdf://type", "target": "attack://Note",
+            "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "attack://Note",
         }],
         "properties": [
             {
