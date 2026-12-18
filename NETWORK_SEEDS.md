@@ -26,7 +26,9 @@ reports the intended per-network values, not proof that these legacy bundles use
 continue to use `node scripts/network-seed.cjs staging|production`; the production seal still
 requires `PRODUCTION_IDENTITY_STORE_URL` and `PRODUCTION_IDENTITY_STORE_KEYS`, rejects the
 staging store and its keys, and fills the compiled production seed. `seeds/` is the one
-source of seeds. No CI job auto-commits seeds.
+source of seeds. The `bootstrap-publish` workflow commits regenerated seeds to dev
+(or updates its `bootstrap-seed/dev` PR when the push is refused); no other CI job
+auto-commits seeds.
 
 ```sh
 ad4m-executor init --network development

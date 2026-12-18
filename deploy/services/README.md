@@ -161,7 +161,9 @@ gh variable set PRODUCTION_IDENTITY_STORE_KEYS --repo coasys/ad4m --body 'z6Mkâ€
 ```
 
 The staging network's key is the one in the committed seed (`seeds/staging.json`,
-`identityStore.keys`): a new staging key is a change to that file.
+`identityStore.keys`): a new staging key is a change to `networks.json`'s staging
+`identityStore` entry, then `node scripts/build-network-seeds.mjs staging` regenerates the
+seed with it.
 Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
 Clients get the store's public head key from the executor's seed, `identityStore.keys`

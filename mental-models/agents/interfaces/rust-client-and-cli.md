@@ -16,7 +16,7 @@ Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime
 
 1. With `--admin-credential`, the CLI uses it as the token (operator).
 2. `--no-capability` sends no token.
-3. Otherwise the command sends the token stored for that URL. `agent lock`, `agent unlock` and `agent generate` send it when one is stored, and send none when it is not. Any other command on loopback sends none when nothing is stored. A remote command with nothing stored stops and tells the operator to run `ad4m login`.
+3. Otherwise the command sends the token stored for that URL under the seed the executor reports now: an anonymous `runtime.info` reads it before the stored key is looked up, so a URL that moved to another network sends none. `agent lock`, `agent unlock` and `agent generate` send it when one is stored, and send none when it is not. Any other command on loopback sends none when nothing is stored. A remote command with nothing stored stops and tells the operator to run `ad4m login`.
 
 `ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` and `reset` require `--admin-credential`; `reset` then deletes the host account and local session, and its flow is in [Billing and hosting](../executor/services/billing-and-hosting.md). `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
 
@@ -41,7 +41,7 @@ Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime
 - [rust-client/src/agent.rs](../../../rust-client/src/agent.rs): `request_capability`, `retrieve_capability` (RPC `agent.generateJwt`) and the agent calls.
 - [rust-client/src/connect.rs](../../../rust-client/src/connect.rs): `Ad4mConnect`, `TokenStore`, `refuse_insecure_remote`.
 - [cli/src/ad4m.rs](../../../cli/src/ad4m.rs): the `ad4m` binary.
-- [cli/src/login.rs](../../../cli/src/login.rs): `login`, `credential_transport`, `stored_token`.
+- [cli/src/login.rs](../../../cli/src/login.rs): `login`, `credential_transport`, `stored_token`, `verified_token`.
 - [cli/src/startup.rs](../../../cli/src/startup.rs): `data_path`, `clear_login_state`, `reset_executor_port` (the `ad4m` side of `init --reset`).
 - [cli/src/unyt.rs](../../../cli/src/unyt.rs): the Unyt host session (`session_path`, `AD4M_HOSTING_SESSION`) and its provision caches (`remove_saved_session`).
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs), [cli/src/run_config.rs](../../../cli/src/run_config.rs): the `ad4m-executor` binary.

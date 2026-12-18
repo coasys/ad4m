@@ -179,8 +179,10 @@ mainnet seed names its store and key (`https://store.coasys.id` in a production 
 makes, links and revokes identities with no configuration. Every seed field is required: an account
 set up before seeds carried `identityStore` keeps its old `mainnet_seed.seed` (both apps run `init`
 only when there is none), and an executor built for a release that still defaulted the missing
-fields reads it; a seed that does not parse as the current full shape is refused, so that account
-needs a current release to write its `mainnet_seed.seed` anew.
+fields reads it; a seed that does not parse as the current full shape is refused — `init`
+writes nothing over it. To recover, remove the old `mainnet_seed.seed` and run `init` on the
+folder again: it writes the build's seed (the rest of the folder predates the networks and
+belongs to staging, so a build of another network's should start on a fresh folder instead).
 
 A staging or dev build on another store passes it to the executor as two settings, named as the executor's own CLI
 names them: `AD4M_IDENTITY_STORE_URL` (where the store is) and `AD4M_IDENTITY_STORE_KEYS` (its
