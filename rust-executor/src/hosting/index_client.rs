@@ -79,7 +79,9 @@ pub struct LocalListing {
     pub listing_id: String,
     pub draft: ListingText,
     /// `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
-    /// `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
+    /// `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed); or
+    /// `publishing`: a first publish or a relist was sent and the index has not answered (never
+    /// renewed; the next renewal tick reads the index and adopts or drops it).
     pub state: String,
     pub reason: Option<String>,
     /// Unix seconds of the last publish.

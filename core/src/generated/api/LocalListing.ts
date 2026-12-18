@@ -25,7 +25,9 @@ indexUrl: string,
 listingId: string, draft: ListingText, 
 /**
  * `listed`, `unreachable`, `delisted` or `withdrawn`: the last state the index answered; or
- * `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed).
+ * `withdrawing`: a withdrawal began and the index has not confirmed it (never renewed); or
+ * `publishing`: a first publish or a relist was sent and the index has not answered (never
+ * renewed; the next renewal tick reads the index and adopts or drops it).
  */
 state: string, reason: string | null, 
 /**

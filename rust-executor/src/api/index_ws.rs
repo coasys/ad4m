@@ -473,12 +473,14 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
             old.index_url
         )));
     }
+    // Signed in first: a sign-in that fails sent nothing, so it leaves no record behind.
+    session(&client, false).await?;
     // Before every send the record names this index and the text about to be sent, so a publish
-    // the index takes but whose answer is lost is withdrawn here, read by `index.status` here,
-    // blocks a move to another index until this one has answered, and is never renewed with older
-    // text. The listing id stays only when this index confirmed a listing that is not withdrawn;
-    // else it is empty (unconfirmed) and the state `withdrawn`, which is not renewed until the
-    // index says otherwise.
+    // the index takes but whose answer is lost is withdrawn here, read by `index.status` and the
+    // next renewal tick here, blocks a move to another index until this one has answered, and is
+    // never renewed with older text. The listing id stays only when this index confirmed a
+    // listing that is not withdrawn; else it is empty (unconfirmed) and the state `publishing`,
+    // which is not renewed until the index says otherwise.
     let live = old
         .as_ref()
         .filter(|k| k.is_at(client.url()) && k.state != "withdrawn");
@@ -486,7 +488,7 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
         index_url: client.url().to_string(),
         listing_id: live.map(|k| k.listing_id.clone()).unwrap_or_default(),
         draft: text.clone(),
-        state: live.map_or_else(|| "withdrawn".into(), |k| k.state.clone()),
+        state: live.map_or_else(|| "publishing".into(), |k| k.state.clone()),
         reason: live.and_then(|k| k.reason.clone()),
         published_at: old.as_ref().map_or_else(now, |k| k.published_at),
         // A live listing keeps what it last sent until the send succeeds, so a failed one is
@@ -498,11 +500,23 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
         ai_models,
         rates,
     };
-    let listing = with_session(&client, |s| {
+    let sent = with_session(&client, |s| {
         let (client, draft) = (&client, &draft);
         async move { client.publish(&s, draft).await }
     })
-    .await?;
+    .await;
+    let listing = match sent {
+        Ok(listing) => listing,
+        // A 4xx is the index's definite refusal: it took nothing, so the record is what it was.
+        Err(e) if definite_refusal(&e) => {
+            match &old {
+                Some(old) => store_local(old)?,
+                None => drop_local()?,
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     store_local(&LocalListing {
         index_url: client.url().to_string(),
         listing_id: listing.listing_id.clone(),
@@ -514,6 +528,14 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     })?;
     emit_listing(&listing);
     Ok(listing)
+}
+
+/// Whether the index answered with a 4xx: it refused the request and took nothing.
+fn definite_refusal(e: &WsRpcError) -> bool {
+    e.data
+        .as_ref()
+        .and_then(|d| d["indexStatus"].as_u64())
+        .is_some_and(|status| (400..500).contains(&status))
 }
 
 /// The automatic publish: sends the stored text again, unless a withdrawal (or anything else
@@ -551,8 +573,19 @@ async fn refresh_listing(
     force: bool,
 ) -> Result<Option<OwnListing>, WsRpcError> {
     let me = with_session(client, |s| async move { client.me(&s).await }).await?;
-    if let Some(listing) = &me.listing {
-        observe(listing, force, client.url())?;
+    match &me.listing {
+        Some(listing) => {
+            observe(listing, force, client.url())?;
+        }
+        // The index holds none: a publish of this index it never answered for stands for
+        // nothing.
+        None => {
+            if load_local()?.is_some_and(|k| {
+                k.is_at(client.url()) && k.listing_id.is_empty() && k.state == "publishing"
+            }) {
+                drop_local()?;
+            }
+        }
     }
     Ok(me.listing)
 }
@@ -649,7 +682,10 @@ async fn republish_tick(state: &mut RepublishState, now: u64) {
                     state.refreshed_at = now;
                 }
             })
-    } else if local.state != "withdrawn" && now.saturating_sub(state.refreshed_at) >= REFRESH_S {
+    } else if local.state != "withdrawn"
+        // An unconfirmed publish is read on the next tick, not the next hour.
+        && (local.state == "publishing" || now.saturating_sub(state.refreshed_at) >= REFRESH_S)
+    {
         // The read and its observation are one step against a publish or a withdraw, and the
         // config and the record are read again under the lock: a configure or a withdrawal that
         // ran while this waited ends the read.
