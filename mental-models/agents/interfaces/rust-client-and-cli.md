@@ -10,7 +10,7 @@
 
 `ad4m login <url>` stores one token per executor URL for the app "AD4M cli", in `sessions.json` under the package version (`TokenStore` in [connect.rs](../../../rust-client/src/connect.rs)). A missing `sessions.json` is filled from `tokens.json` on the next write, and `tokens.json` stays as it was. `--email` and `--admin-credential` cannot be combined. `--admin-credential` checks the credential with `agent.status` and stores it; that dial waits at most 10 seconds. Otherwise `Ad4mConnect` runs the capability request or, on a multi-user executor, the email sign-in. An explicit email is not the anonymous operator session. At the email-code prompt, `resend` asks for a new code; a cooldown refusal leaves the current code in place and shows the executor's message.
 
-A plaintext executor that is not on loopback is refused before a credential is sent, unless `--allow-insecure-remote` is set. `ad4m log` reads `~/.ad4m/ad4m.log` and does not open a socket.
+A plaintext executor that is not on loopback is refused before a credential is sent, unless `--allow-insecure-remote` is set. `ad4m log` reads `ad4m.log` in the executor's data folder (`~/.ad4m`; `~/.ad4m-staging` or `~/.ad4m-dev` for a CLI of another network) and does not open a socket. The CLI's own folders (`~/.ad4m-cli`, `~/.ad4m-publish`, the token folder `ad4m-connect`) take the same `-staging` / `-dev` suffix.
 
 Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime`, `expression`) use the token in this order:
 
@@ -18,7 +18,7 @@ Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime
 2. `--no-capability` sends no token.
 3. Otherwise the command sends the token stored for that URL. `agent lock`, `agent unlock` and `agent generate` send it when one is stored, and send none when it is not. Any other command on loopback sends none when nothing is stored. A remote command with nothing stored stops and tells the operator to run `ad4m login`.
 
-`ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` requires `--admin-credential`. `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
+`ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` and `reset` require `--admin-credential`; `reset` then deletes the host account and local session, and its flow is in [Billing and hosting](../executor/services/billing-and-hosting.md). `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
 
 `ad4m-executor`:
 

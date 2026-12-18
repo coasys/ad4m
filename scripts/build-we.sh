@@ -14,10 +14,14 @@
 # built from this checkout's ad4m-phone-custody, and the desktop app carries the executor and
 # custody binaries built from it. No tracked file in `we/` is edited: the lockfiles a build
 # rewrites are put back on exit.
-# The Android app is built with the identity store of rust-executor/src/mainnet_seed.json, the seed
-# the executor of the same release compiles in (scripts/we-store-config.cjs). Both release channels
-# use that seed. The build fails when the store is empty, or when the built app does not
-# hold it.
+# A build belongs to one network, development, staging or production, which the seed the executor
+# of the same release compiles in names (`network` in rust-executor/src/mainnet_seed.json;
+# scripts/network-seed.cjs seals it for a staging or production release, and the committed seed is
+# development's). This script gives it to WE as WE_NETWORK, so the app's name,
+# application id and executor data folder are the network's, and the Android app is built with the
+# identity store of that seed (scripts/we-store-config.cjs). Nothing in the build reads the network
+# from anywhere else. The build fails when the built app, or the executor in it, does not hold the
+# network's store, name and id.
 # The files to release are copied to target/we/<target>/ (the web build stays in
 # we/apps/we-web/dist).
 #
@@ -34,7 +38,8 @@
 #   WE_DEV_FEATURES  web: "true" to build with WE's developer features
 #   AD4M_IDENTITY_STORE_URL, AD4M_IDENTITY_STORE_KEYS
 #                    android: another identity store than the seed's, for local work (keys
-#                    comma-separated). A URL needs its keys: the seed's keys never pair with it
+#                    comma-separated). A URL needs its keys: the seed's keys never pair with it.
+#                    Refused for a production seed.
 #
 # Signing. A build is unsigned unless these are set:
 #   electron-mac  CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
@@ -79,6 +84,7 @@ if [ ! -f "$we/package.json" ]; then
   git -C "$we" fetch --quiet --depth 1 https://github.com/coasys/we.git "$pin"
   git -C "$we" checkout --quiet FETCH_HEAD
 fi
+we="$(cd "$we" 2>/dev/null && pwd)" || fail "WE_DIR ${WE_DIR:-} is not a directory"
 we_head="$(git -C "$we" rev-parse HEAD 2>/dev/null || true)"
 if [ "$we_head" != "$pin" ]; then
   if [ "${CI:-}" = true ]; then
@@ -99,6 +105,12 @@ if [ -n "${WE_VERSION_NAME:-}" ] && [ -z "${WE_VERSION_CODE:-}" ]; then
   WE_VERSION_CODE="$(node "$root/scripts/we-version-code.cjs" "$WE_VERSION_NAME")"
   export WE_VERSION_CODE
 fi
+# The network of this build is the seed's. A WE_NETWORK from outside may only agree with it.
+seed_network="$(node "$root/scripts/we-store-config.cjs" --network)" || fail "the seed names no network"
+if [ -n "${WE_NETWORK:-}" ] && [ "$WE_NETWORK" != "$seed_network" ]; then
+  fail "WE_NETWORK is $WE_NETWORK, and the seed of this checkout is a $seed_network seed: a build has the network of its seed"
+fi
+export WE_NETWORK="$seed_network"
 case "$target" in
   android)
     store="$(node "$root/scripts/we-store-config.cjs")"
@@ -111,6 +123,8 @@ case "$target" in
     executor="${AD4M_EXECUTOR:-$cargo_target/release/ad4m-executor}"
     [ -f "$executor" ] || fail "no executor at $executor: build it with 'pnpm build-libs', or set AD4M_EXECUTOR"
     executor="$(cd "$(dirname "$executor")" && pwd)/$(basename "$executor")"
+    # The executor in the app compiles in the seed of this network, and no other.
+    node "$root/scripts/network-seed.cjs" check "$executor" "$WE_NETWORK" || fail "the executor $executor is not a $WE_NETWORK build"
     [ -z "$custody" ] || [ -f "$custody" ] || fail "AD4M_CUSTODY names $custody, and there is nothing there"
     ;;
   android)
@@ -165,6 +179,8 @@ cd "$we"
 mkdir -p "$out"
 # Every target is the Coasys app: built with its seed, never WE's default.
 export WE_SEED=seeds/coasys.seed.json
+# The Android application id of this network's phone app (scripts/seed.cjs of WE reads WE_NETWORK).
+mobile_app_id="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.mobileOf(s.readSeed()).appId' "$we")"
 
 build_we() {
   NODE_OPTIONS='--max-old-space-size=8192' pnpm "$@"
@@ -204,6 +220,23 @@ case "$target" in
     fi
     rm -rf apps/we-electron/dist-electron
     build_we --filter @we/app-electron electron:build "${builder_args[@]}"
+    # What was packaged is the network's: its name and id, and the executor inside it.
+    desktop_app_id="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).appId' "$we")"
+    desktop_name="$(node -p 'const s = require(process.argv[1] + "/scripts/seed.cjs"); s.desktopOf(s.readSeed()).productName' "$we")"
+    # The configuration electron-builder used, read as it reads it. electron-builder writes its
+    # builder-effective-config.yaml only outside CI on a terminal, so that file proves nothing here.
+    config="$(node --input-type=module -e 'const { pathToFileURL } = await import("node:url"); const c = (await import(pathToFileURL(process.argv[1]).href)).default; console.log(c.appId + "\n" + c.productName)' "$we/apps/we-electron/electron-builder.config.js")" ||
+      fail "apps/we-electron/electron-builder.config.js cannot be read"
+    [ "$config" = "$desktop_app_id.electron"$'\n'"$desktop_name" ] ||
+      fail "electron-builder.config.js is not the app $desktop_app_id.electron named $desktop_name of the $WE_NETWORK network"
+    # And the artifact carries that name: electron-builder names the AppImage and the .app after productName.
+    if [ "$target" = electron-linux ]; then
+      compgen -G "apps/we-electron/dist-electron/$desktop_name-*.AppImage" >/dev/null || fail "no AppImage named $desktop_name"
+    else
+      compgen -G "apps/we-electron/dist-electron/mac*/$desktop_name.app" >/dev/null || fail "no $desktop_name.app"
+    fi
+    packaged="$("$root/scripts/find-packaged-executor.sh" apps/we-electron/dist-electron)" || fail "no ad4m-executor in the packaged app"
+    node "$root/scripts/network-seed.cjs" check "$packaged" "$WE_NETWORK" || fail "the packaged executor is not a $WE_NETWORK build"
     if [ "$target" = electron-linux ]; then
       cp apps/we-electron/dist-electron/*.AppImage "$out/Coasys.AppImage"
     else
@@ -235,6 +268,10 @@ case "$target" in
     for field in "IDENTITY_STORE_URL = \"$AD4M_IDENTITY_STORE_URL\";" "IDENTITY_STORE_KEYS = \"$AD4M_IDENTITY_STORE_KEYS\";"; do
       grep -qF "String $field" "$build_config" || fail "$build_config does not hold $field"
     done
+    # The debug APK is its own app, <id>.debug; the release APK has the id of the network.
+    expected_id="$mobile_app_id"
+    [ "$variant" = release ] || expected_id="$mobile_app_id.debug"
+    grep -qF "APPLICATION_ID = \"$expected_id\";" "$build_config" || fail "$build_config is not the application $expected_id of the $WE_NETWORK network"
     cp "apps/we-mobile/android/app/build/outputs/apk/$variant/app-$variant.apk" "$out/Coasys.apk"
     ;;
 esac

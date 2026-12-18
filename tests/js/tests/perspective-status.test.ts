@@ -76,7 +76,7 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         const email = `${name}@example.com`;
         const created = await admin.agent.createUser(email, PASSWORD);
         expect(created.success, `createUser ${email}: ${created.error}`).to.equal(true);
-        await admin.runtime.setUserFreeAccess(email, true);
+        await admin.runtime.setUserFreeAccess(created.did, true);
         const token = await admin.agent.loginUser(email, PASSWORD);
         expect(token, `loginUser ${email}`).to.be.a("string").and.not.equal("");
         const client = new Ad4mClient(baseUrl(port), token);

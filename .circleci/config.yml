@@ -2288,6 +2288,37 @@ jobs:
           path: test-artifacts
           destination: agent-scale-logs
 
+  # Hosting billed in HoloFuel on a private Unyt network (tests/js/tests/unyt-billing.test.ts): a
+  # host and a payer executor, a kitsune2 bootstrap server, a stub of the joining service's
+  # `/now` and a signer of our own, the bundled alliance DNA. The progenitor sets the network up
+  # (global definition, HF unit), a hosted user is refused with no credits, the host proposes a
+  # payment, the payer commits, the host settles and credits once. No model and no GPU; a real
+  # DHT on loopback. Nightly only, in `nightly-llm-e2e`, in a serial group of its own. It builds
+  # its own binaries: that pipeline has no `build` job.
+  unyt-billing:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          build_binaries: true
+      - run:
+          name: Run the Unyt billing end-to-end test
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-unyt-billing 2>&1 | tee "$TEST_ARTIFACTS/unyt-billing.log"
+          no_output_timeout: 30m
+      - run:
+          name: Collect the executor logs
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            cp tests/js/tst-tmp/unyt-billing/*.log "$TEST_ARTIFACTS/" 2>/dev/null || true
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: unyt-billing-logs
+
   # How the server link language and the link server hold up as a room grows
   # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
   # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
@@ -2375,8 +2406,9 @@ jobs:
       - fail_fast
 
   deploy-scripts:
-    # Checks the shell scripts in deploy/staging and the release's checksum
-    # script on every pipeline (about 20 s, no build needed), in these steps:
+    # Checks the shell scripts in deploy/staging and deploy/services (for the latter,
+    # shellcheck and the forced-command test; its Docker test builds both service images) and the
+    # release's checksum script on every pipeline (about 20 s, no build needed), in these steps:
     #
     # 1. shellcheck, a static linter for shell scripts. It parses the script
     #    without running it and reports the classic shell bugs: unquoted
@@ -2425,7 +2457,10 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
-              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh
+              deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
+              deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
+              scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
+              scripts/find-packaged-executor.sh scripts/find-packaged-executor.test.sh
             # The image's AI endpoints from the environment (sourced by docker-entrypoint.sh).
             "$dir/shellcheck-v0.10.0/shellcheck" -x -s bash docker/ai-env.sh docker/ai-env.test.sh
             rm -rf "$dir"
@@ -2433,6 +2468,13 @@ jobs:
           name: update.sh test
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
+      - run:
+          # The deploy key's forced command allows only deploy, rollback and status. No Docker.
+          name: ssh-command.sh test
+          command: deploy/services/test/ssh-command.test.sh
+      - run:
+          name: http-ok.sh test
+          command: deploy/services/test/http-ok.test.sh
       - run:
           # The `.sha256` line the release workflows publish beside each executor binary
           # checks a download with `sha256sum -c` and refuses an altered one. No network.
@@ -2443,6 +2485,10 @@ jobs:
           # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
+      - run:
+          # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
+          name: find-packaged-executor.sh test
+          command: bash scripts/find-packaged-executor.test.sh
       - run:
           name: docker AI env test
           # docker/ai-env.sh against a fake executor: the AD4M_AI_* variables register
@@ -2517,9 +2563,9 @@ workflows:
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
   # a model. llm-e2e's embeddings stay on Ollama (:11434).
-  # feed-scale, agent-scale, link-scale and the timing tests need no model.
+  # feed-scale, agent-scale, link-scale, unyt-billing and the timing tests need no model.
   # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces,
-  # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
+  # feed-scale, agent-scale, link-scale, unyt-billing and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
   # Each job has its own serial group, so a second trigger waits instead of
@@ -2547,6 +2593,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
       - link-scale:
           serial-group: << pipeline.project.slug >>/nightly-link-scale
+      - unyt-billing:
+          serial-group: << pipeline.project.slug >>/nightly-unyt-billing
       # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
       # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
       - rust-tests-timing:

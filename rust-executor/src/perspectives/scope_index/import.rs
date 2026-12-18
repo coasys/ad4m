@@ -34,7 +34,9 @@
 use anyhow::Error;
 use oxigraph::model::{NamedNode, NamedNodeRef, Term, TermRef};
 use oxigraph::store::Store;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use super::build::{write_mark, BuildMark, BuildState};
@@ -112,12 +114,15 @@ pub(crate) fn link_candidates(
 /// Write the index entries of the file's links, then mark `ready` ready. Call
 /// it once the loader has committed, under the writer lock. A failure leaves
 /// the marks `Building`.
-pub(crate) fn index_import(
-    store: &Arc<Store>,
+pub(crate) fn index_import<S>(
+    store: &Arc<S>,
     index: &ScopeIndex,
     ready: &[ClassRule],
     candidates: &Candidates,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    S: Deref<Target = Store> + Borrow<Store> + Send + Sync + 'static,
+{
     let chunk = chunk_size();
     let mut transactions = 0usize;
     for rule in ready {
@@ -217,12 +222,15 @@ fn index_new_members(store: &Store, rule: &ClassRule, members: &[&str]) -> Resul
 
 /// One transaction: members that have entries already, checked as every
 /// write checks them.
-fn reconcile_members(
-    store: &Arc<Store>,
+fn reconcile_members<S>(
+    store: &Arc<S>,
     index: &ScopeIndex,
     rule: &ClassRule,
     members: &[&str],
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    S: Deref<Target = Store> + Borrow<Store> + Send + Sync + 'static,
+{
     let mut tx = store.start_transaction()?;
     let deltas = {
         let mut ctx = Apply::new(&mut tx, store);

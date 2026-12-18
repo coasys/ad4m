@@ -11,7 +11,13 @@ use std::process::{Command, Stdio};
 fn sidecar(custody_dir: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ad4m-custody"));
     command
-        .args(["--executor-port", "9", "--custody-dir"])
+        .args([
+            "--executor-port",
+            "9",
+            "--network",
+            "staging",
+            "--custody-dir",
+        ])
         .arg(custody_dir)
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         // The executor's settings, which custody never reads: it asks the executor.
