@@ -165,19 +165,34 @@ impl ReceiptVerdict {
     /// should have to name the verdict it is collapsing.
     ///
     /// **`!is_verified()` is not `is_rejected()`** — see [`VerdictKind`].
+    #[cfg(test)]
     pub fn is_verified(&self) -> bool {
         self.outcome() == VerdictKind::Verified
     }
 
     /// Was the receipt checked and found wanting? False for a receipt this
     /// replica could not check at all.
+    #[cfg(test)]
     pub fn is_rejected(&self) -> bool {
         self.outcome() == VerdictKind::Rejected
     }
 
-    /// Does this answer say more about the reader than about the receipt?
-    pub fn is_undecidable(&self) -> bool {
-        self.outcome() == VerdictKind::Undecidable
+    /// Was this verdict reached before the fold read a carried verdict —
+    /// decided by the receipt's bytes and the held definition alone, so the
+    /// same `(receipt URI, held definition)` key can never answer
+    /// differently. [`VerdictMemo`](super::memo::VerdictMemo) keeps a refusal
+    /// only when this holds: a verdict the fold produced can rest on a
+    /// carried link this replica judged `cantCheck`, which changes under the
+    /// same key once the signer's log lands. `Unfoldable` stays out: a fold
+    /// refusal can rest on that same judgement.
+    pub fn is_structural(&self) -> bool {
+        matches!(
+            self,
+            Self::FlowUnknown { .. }
+                | Self::DnaChanged { .. }
+                | Self::NoOutputs
+                | Self::SealMismatch { .. }
+        )
     }
 }
 

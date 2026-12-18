@@ -76,7 +76,7 @@ use super::sparql_builder::{
 };
 use super::types::{ModelQueryInput, ModelShape, ShapeResolver, WhereCondition, WhereOps};
 use super::utils::escape_sparql_string;
-use deno_core::anyhow::{anyhow, Error};
+use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -183,7 +183,7 @@ pub(super) fn split_leaf(
     let rest = WhereOps {
         eq: None,
         author: None,
-        ..ops.clone()
+        ..ops.as_ref().clone()
     };
     let rest_has_ops = rest.not.is_some()
         || rest.between.is_some()
@@ -208,7 +208,7 @@ pub(super) fn split_leaf(
             | WhereCondition::NumberArray(_)),
         ) => Some(Cow::Borrowed(eq)),
         Some(_) => return Err("`eq` takes a value or an array of values".to_string()),
-        None if rest_has_ops => Some(Cow::Owned(WhereCondition::Ops(rest))),
+        None if rest_has_ops => Some(Cow::Owned(WhereCondition::Ops(Box::new(rest)))),
         None => None,
     };
     Ok((value, author))
@@ -348,8 +348,8 @@ pub(super) fn link_author_join(
 /// restricted to `Local` links, each with an author and a timestamp, and only
 /// links the query's `guard` admits, as hydration reads them (#1120). Without
 /// that, a forged earlier link claiming A would make the instance's author A
-/// here while the row shows someone else. Timestamps compare as strings, as
-/// hydration compares them.
+/// here while the row shows someone else. Timestamps compare as instants (the
+/// `xsd:dateTime` of the reifier); the texts hydration compares sort the same way.
 ///
 /// When several links share the earliest timestamp hydration shows whichever
 /// it met first, which the store does not fix. This requires **every** one of
@@ -403,7 +403,7 @@ pub(super) fn instance_author_filter(
     };
     let failing = author_expr(&format!("?_ia{tag}a2"), cond)?;
     Some(format!(
-        "    FILTER EXISTS {{\n{first}\n        FILTER NOT EXISTS {{\n{earlier}\n            FILTER(STR(?_ia{tag}t1) < STR(?_ia{tag}t0))\n        }}\n        FILTER NOT EXISTS {{\n{tied}\n            FILTER(STR(?_ia{tag}t2) = STR(?_ia{tag}t0) && !({failing}))\n        }}\n    }}",
+        "    FILTER EXISTS {{\n{first}\n        FILTER NOT EXISTS {{\n{earlier}\n            FILTER(?_ia{tag}t1 < ?_ia{tag}t0)\n        }}\n        FILTER NOT EXISTS {{\n{tied}\n            FILTER(?_ia{tag}t2 = ?_ia{tag}t0 && !({failing}))\n        }}\n    }}",
         first = link("0", "        "),
         earlier = link("1", "            "),
         tied = link("2", "            "),
@@ -466,10 +466,10 @@ mod tests {
             "false"
         );
 
-        let not = WhereCondition::Ops(WhereOps {
+        let not = WhereCondition::Ops(Box::new(WhereOps {
             not: Some(json!(["did:a"])),
             ..Default::default()
-        });
+        }));
         assert_eq!(
             author_expr("?v", &not).unwrap(),
             r#"!(STR(?v) IN ("did:a"))"#
@@ -478,15 +478,15 @@ mod tests {
 
     #[test]
     fn author_expr_declines_what_it_cannot_express() {
-        let gt = WhereCondition::Ops(WhereOps {
+        let gt = WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(1.0),
             ..Default::default()
-        });
+        }));
         assert!(author_expr("?v", &gt).is_none());
-        let empty_not = WhereCondition::Ops(WhereOps {
+        let empty_not = WhereCondition::Ops(Box::new(WhereOps {
             not: Some(json!([])),
             ..Default::default()
-        });
+        }));
         assert!(author_expr("?v", &empty_not).is_none());
         assert!(author_expr("?v", &WhereCondition::Number(1.0)).is_none());
         assert!(author_expr("?v", &cond(json!({ "eq": "did:a" }))).is_none());

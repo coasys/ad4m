@@ -33,7 +33,7 @@ use super::types::{ModelQueryInput, ModelQueryResult, ModelShape};
 use super::utils::literal_percent_encode;
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
-use deno_core::anyhow::Error;
+use anyhow::Error;
 use serde_json::{json, Value};
 
 const ADMIN: &str = "did:key:zAdmin";
@@ -74,6 +74,7 @@ fn link(author: &str, source: &str, predicate: &str, target: &str, ts: &str) -> 
         proof: ExpressionProof {
             key: "key".to_string(),
             signature: "sig".to_string(),
+            anchor: None,
         },
         status: Some(LinkStatus::Shared),
     }
