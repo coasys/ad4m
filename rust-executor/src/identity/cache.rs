@@ -2204,8 +2204,8 @@ pub(crate) mod tests {
         /// How many times a page serves each of its events (1: once), as a store that pads its
         /// answers with copies.
         pub repeat: AtomicUsize,
-        /// A raw event a page ends with when it reaches its seq: one the format-1 reader cannot
-        /// fold (a later format), under the head of the events before it.
+        /// A raw event the last page ends with: one the format-1 reader cannot fold (a later
+        /// format), under the head of the events before it.
         pub raw_tail: StdMutex<Option<serde_json::Value>>,
     }
 
@@ -2293,10 +2293,12 @@ pub(crate) mod tests {
             }
             let chain = ad4m_identity_core::fold(&events).unwrap();
             let head = chain.head();
+            let limit = self.page_limit.lock().unwrap().unwrap_or(usize::MAX);
+            let last_page = events.iter().filter(|e| e.seq >= from).count() <= limit;
             let mut page: Vec<serde_json::Value> = events
                 .iter()
                 .filter(|e| e.seq >= from)
-                .take(self.page_limit.lock().unwrap().unwrap_or(usize::MAX))
+                .take(limit)
                 .flat_map(|e| {
                     std::iter::repeat_n(
                         serde_json::to_value(e).unwrap(),
@@ -2305,7 +2307,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             if let Some(tail) = self.raw_tail.lock().unwrap().clone() {
-                if tail["seq"].as_u64().is_some_and(|s| s >= from) {
+                if last_page && tail["seq"].as_u64().is_some_and(|s| s >= from) {
                     page.push(tail);
                 }
             }
@@ -3335,6 +3337,48 @@ pub(crate) mod tests {
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
         assert!(matches!(err, CacheError::Fold(_)));
         assert_eq!(err.later_format(), None);
+    }
+
+    /// The pages before the one that holds a later-format event were accepted already; that
+    /// page appends nothing, and the head does not move past what was read.
+    #[tokio::test]
+    async fn an_earlier_page_stays_accepted_when_a_later_page_holds_a_later_format() {
+        let mut log = TestLog::new(1);
+        let mut chain = log.chain();
+        // One event more than a page holds, so the later format sits on the second page.
+        for n in 0..PAGE as u32 {
+            let mut seed = [7u8; 32];
+            seed[..4].copy_from_slice(&n.to_be_bytes());
+            let event = add_device_from(&chain, &log.master, seed);
+            chain
+                .append(&ad4m_identity_core::KelPolicy, &event)
+                .unwrap();
+            log.events.push(event);
+        }
+        let accepted = log.events.len() as u64;
+        let store = FakeStore::new(log.events.clone());
+        *store.page_limit.lock().unwrap() = Some(PAGE as usize);
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": accepted, "kind": "unknown"}));
+        let cache = in_memory(vec![store.key.multikey()]);
+
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+
+        assert_eq!(
+            err.later_format(),
+            Some((accepted, "coasys/2".to_string())),
+            "{err:?}"
+        );
+        assert!(
+            store.log_calls.load(Ordering::SeqCst) >= 2,
+            "the later format was on a later page"
+        );
+        let head = cache.chain(&log.scid()).await.unwrap().unwrap().head();
+        assert!(
+            head.seq >= PAGE - 1 && head.seq < accepted,
+            "the pages before the later format stay accepted: head {}",
+            head.seq
+        );
     }
 
     #[tokio::test]

@@ -27846,6 +27846,9 @@ async fn a_later_format_ends_every_signing_flow_before_it_signs_and_an_outage_do
             )
             .await
             .err(),
+            rotate(&flaky, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+                .await
+                .err(),
         ];
         for result in results {
             match (result, later) {
