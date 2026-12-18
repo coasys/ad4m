@@ -295,7 +295,7 @@ export class PerspectiveClient {
      *
      * The executor runs the tool-calling harness with its default cap, and
      * falls back to single-shot when the harness ends without a usable
-     * answer (#1804). A raw `maxToolCalls: 0` param selects single-shot.
+     * answer. `maxToolCalls` overrides the cap; `0` selects single-shot.
      *
      * `existingScope` and `mintScope` match the AutoProcessor semantics:
      * `existingScope` constrains the dedup lookup to instances under a
@@ -312,11 +312,13 @@ export class PerspectiveClient {
         mintScope?: RawScope,
         observe?: RunInterpretationObserveOptions,
         options?: CallOptions,
+        maxToolCalls?: number,
     ): Promise<string[]> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.runInterpretation',
             {
                 uuid, transcript, basePrefix, classes, existingScope, mintScope,
+                maxToolCalls,
                 observationId: observe?.observationId,
                 emitDebugEvents: observe?.emitDebugEvents,
             },
@@ -332,8 +334,8 @@ export class PerspectiveClient {
      * single-shot path uses.
      *
      * `maxToolCalls` bounds the loop and MUST be > 0 — zero would collapse
-     * the harness to a no-op final-answer step; use {@link runInterpretation}
-     * for the classic single-shot path.
+     * the harness to a no-op final-answer step; for the classic single-shot
+     * path call {@link runInterpretation} with `maxToolCalls: 0`.
      *
      * Defaults to {@link LONG_TIMEOUT_MS}, like the single-shot path.
      */

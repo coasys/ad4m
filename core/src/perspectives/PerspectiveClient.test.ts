@@ -153,6 +153,20 @@ describe('PerspectiveClient RPC operations', () => {
         expect(release).toHaveBeenCalledTimes(1)
     })
 
+    it('runInterpretation forwards maxToolCalls, 0 included (single-shot)', async () => {
+        mockCall.mockResolvedValue([])
+
+        const client = new PerspectiveClient('http://localhost:12000', 'token')
+        await client.runInterpretation('uuid-i', [], 'base://', undefined, undefined, undefined, undefined, undefined, 0)
+        expect(mockCall.mock.calls[0][0]).toBe('perspective.runInterpretation')
+        expect(mockCall.mock.calls[0][1]).toMatchObject({ uuid: 'uuid-i', maxToolCalls: 0 })
+
+        mockCall.mockClear()
+        const proxy = new PerspectiveProxy(makeHandle('uuid-i', 'P'), client)
+        await proxy.runInterpretation([], 'base://', undefined, { maxToolCalls: 0 })
+        expect(mockCall.mock.calls[0][1]).toMatchObject({ uuid: 'uuid-i', maxToolCalls: 0 })
+    })
+
     it('addLink calls perspective.addLink with correct params', async () => {
         const linkExpr = { author: 'did:test', timestamp: '2026-01-01', data: { source: 'a', target: 'b', predicate: 'c' }, proof: {} }
         mockCall.mockResolvedValue(linkExpr)

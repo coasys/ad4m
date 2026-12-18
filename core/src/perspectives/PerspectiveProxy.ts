@@ -390,13 +390,15 @@ export class PerspectiveProxy {
             mintScope?: RawScope,
             /** Report progress while the pass runs — see {@link RunInterpretationObserveOptions}. */
             observe?: RunInterpretationObserveOptions,
+            /** The harness's tool-call cap; `0` selects single-shot. Omit for the executor's default. */
+            maxToolCalls?: number,
         },
     ): Promise<string[]> {
         // Grouped into an options bag rather than continuing the client's positional list.
         // The scopes were already unreachable from here for that reason, and a fourth, fifth and
         // sixth positional parameter would have made `undefined, undefined, { … }` the normal way
         // to ask for the only one of them most callers want.
-        const { existingScope, mintScope, observe, ...callOptions } = options ?? {}
+        const { existingScope, mintScope, observe, maxToolCalls, ...callOptions } = options ?? {}
         return await this.#client.runInterpretation(
             this.#handle.uuid,
             transcript,
@@ -406,6 +408,7 @@ export class PerspectiveProxy {
             mintScope,
             observe,
             callOptions,
+            maxToolCalls,
         )
     }
 
