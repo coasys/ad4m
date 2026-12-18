@@ -1,8 +1,8 @@
 //! Real-LLM end-to-end tests for the tool-calling harness dispatch of
 //! generic interpretation.
 //!
-//! Sister suite to `interpretation_e2e.rs`. Same fixtures, same Ollama
-//! endpoint (see that file's header for env-overrides + tunnel notes) — but
+//! Sister suite to `interpretation_e2e.rs`. Same fixtures, same llama-server
+//! endpoint (see that file's header for env-overrides) — but
 //! these drive the harness path (`run_interpretation_with_harness_and_model`)
 //! rather than the single-shot JSON-blob path.
 //!
@@ -23,7 +23,7 @@
 //!      contract Nico surfaced in the 2026-08-24 review
 //!
 //! Gated behind `#[ignore = "llm-e2e"]` — regular CI skips them; the nightly
-//! `llm-e2e` workflow on `dev` runs them all against Marvin's local Ollama.
+//! `llm-e2e` workflow runs them against the host's llama-server.
 //!
 //! Run this suite locally:
 //!   cargo test --release --lib perspectives::interpretation_harness_e2e \
@@ -34,6 +34,24 @@
 
 use super::interpretation_test_support::*;
 use crate::types::LinkQuery;
+
+/// The last retry attempt's (perspective, shapes, (label, links) groups), kept
+/// for the failure-path assertion after the retry loop.
+type LastAttempt = Option<(
+    crate::perspectives::perspective_instance::PerspectiveInstance,
+    Vec<crate::perspectives::model_query::types::ModelShape>,
+    Vec<(String, Vec<crate::types::Link>)>,
+)>;
+
+/// `LastAttempt` plus the targets the run actually linked — (relevant seen,
+/// distractor seen) — for the failure-path diagnostic.
+type LastAttemptSeen = Option<(
+    crate::perspectives::perspective_instance::PerspectiveInstance,
+    Vec<crate::perspectives::model_query::types::ModelShape>,
+    Vec<(String, Vec<crate::types::Link>)>,
+    Vec<String>,
+    Vec<String>,
+)>;
 
 // ---- Scenario A: read-only pass (no _propose_* invoked) -------------------
 
@@ -228,11 +246,7 @@ async fn harness_intention_links_to_seeded_beliefs() {
     ];
 
     const MAX_ATTEMPTS: u8 = 8;
-    let mut last: Option<(
-        crate::perspectives::perspective_instance::PerspectiveInstance,
-        Vec<crate::perspectives::model_query::types::ModelShape>,
-        Vec<(String, Vec<crate::types::Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
 
     let seeded_lower: Vec<String> = SEEDED_BELIEF_TITLES
         .iter()
@@ -286,11 +300,10 @@ async fn harness_intention_links_to_seeded_beliefs() {
                 })
                 .await
                 .expect("get_links basedOn");
-            if links.iter().any(|l| {
-                SEEDED_BELIEF_BASES
-                    .iter()
-                    .any(|seed| *seed == l.data.target.as_str())
-            }) {
+            if links
+                .iter()
+                .any(|l| SEEDED_BELIEF_BASES.contains(&l.data.target.as_str()))
+            {
                 linked_to_seeded = true;
                 break;
             }
@@ -374,7 +387,7 @@ async fn harness_intention_links_to_seeded_beliefs() {
         let seeded_targets: Vec<String> = links
             .iter()
             .map(|l| l.data.target.clone())
-            .filter(|t| SEEDED_BELIEF_BASES.iter().any(|seed| *seed == t.as_str()))
+            .filter(|t| SEEDED_BELIEF_BASES.contains(&t.as_str()))
             .collect();
         if !seeded_targets.is_empty() {
             evidence.push((base.clone(), seeded_targets));
@@ -494,16 +507,7 @@ async fn harness_intention_selects_only_relevant_beliefs() {
         RELEVANT_INDICES.iter().map(|&i| SEEDED_BASES[i]).collect();
 
     const MAX_ATTEMPTS: u8 = 8;
-    let mut last: Option<(
-        crate::perspectives::perspective_instance::PerspectiveInstance,
-        Vec<crate::perspectives::model_query::types::ModelShape>,
-        Vec<(String, Vec<crate::types::Link>)>,
-        // (relevant_targets_seen, distractor_targets_seen) — captured for the
-        // failure-path diagnostic so the assertion below prints what the LLM
-        // actually linked, not just "nothing satisfied the guard".
-        Vec<String>,
-        Vec<String>,
-    )> = None;
+    let mut last: LastAttemptSeen = None;
 
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) = setup_interpretation_e2e(&[
@@ -560,7 +564,7 @@ async fn harness_intention_selects_only_relevant_beliefs() {
                 .expect("get_links basedOn");
             for l in &links {
                 let tgt = l.data.target.clone();
-                if SEEDED_BASES.iter().any(|s| *s == tgt.as_str()) {
+                if SEEDED_BASES.contains(&tgt.as_str()) {
                     if relevant_set.contains(tgt.as_str()) {
                         relevant_targets.push(tgt);
                     } else {

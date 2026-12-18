@@ -70,7 +70,8 @@ const lang = defineLanguage({
         },
 
         async get(address: string): Promise<any> {
-            if (address.substring(0, 2) != "Qm") {
+            // Content addresses: legacy `Qm...` or CIDv1 `bafk...`
+            if (address.substring(0, 2) != "Qm" && address.substring(0, 4) != "bafk") {
                 console.error("LanguageLanguage.get(): The address is not a valid hash");
                 return null;
             }
@@ -103,7 +104,8 @@ const lang = defineLanguage({
 
     languageSource: {
         async getSource(address: string): Promise<string> {
-            if (address.substring(0, 2) != "Qm") {
+            // Content addresses: legacy `Qm...` or CIDv1 `bafk...`
+            if (address.substring(0, 2) != "Qm" && address.substring(0, 4) != "bafk") {
                 console.error("LanguageLanguage.getLanguageSource(): The address is not a valid hash");
                 return "";
             }

@@ -46,24 +46,37 @@ if [ -d /opt/ad4m/bootstrap-languages ]; then
     [ "${seeded}" -gt 0 ] && echo "Pre-seeded ${seeded} bootstrap language bundle(s)."
 fi
 
-# Pre-populate the language-language's KV store so it can serve
-# bootstrap language bundles and metadata via storageGet().
-# Merges bootstrap entries into any existing KV file (preserving
-# runtime-published languages while ensuring bootstrap meta/bundle
-# entries exist for applyTemplateAndPublish).
-if [ -f /opt/ad4m/language-language-kv/address.txt ]; then
-    LL_ADDR=$(cat /opt/ad4m/language-language-kv/address.txt)
+# The language-language serves the bootstrap languages' bundles and metadata
+# from files: its shared mode (`storagePath`, see
+# bootstrap-languages/local/language-language.js), pointed at a directory in
+# its own storage directory. Every boot copies the bootstrap entries in again
+# (so applyTemplateAndPublish finds them) and keeps the languages published at
+# runtime, which live in the same directory. A `storagePath` the operator set
+# in settings.json stays, and gets the entries; other settings stay too.
+LL_SEED=/opt/ad4m/language-language-store
+if [ -f "${LL_SEED}/address.txt" ]; then
+    LL_ADDR=$(cat "${LL_SEED}/address.txt")
     LL_DIR="/data/ad4m/languages/${LL_ADDR}"
+    LL_SETTINGS="${LL_DIR}/settings.json"
+    LL_STORE="${LL_DIR}/store"
     mkdir -p "${LL_DIR}"
-    if [ ! -f "${LL_DIR}/ad4m-language-kv.json" ]; then
-        cp /opt/ad4m/language-language-kv/ad4m-language-kv.json "${LL_DIR}/ad4m-language-kv.json"
-        echo "Pre-seeded language-language KV store for ${LL_ADDR}"
+    if [ -f "${LL_SETTINGS}" ]; then
+        if ! configured=$(jq -r '.storagePath | strings | select(. != "")' "${LL_SETTINGS}"); then
+            echo "ERROR: ${LL_SETTINGS} is not a JSON object; fix or remove it" >&2
+            exit 1
+        fi
+        if [ -n "${configured}" ]; then
+            LL_STORE="${configured}"
+        else
+            jq --arg p "${LL_STORE}" '.storagePath = $p' "${LL_SETTINGS}" > "${LL_SETTINGS}.tmp"
+            mv "${LL_SETTINGS}.tmp" "${LL_SETTINGS}"
+        fi
     else
-        jq -s '.[0] * .[1]' "${LL_DIR}/ad4m-language-kv.json" /opt/ad4m/language-language-kv/ad4m-language-kv.json \
-            > "${LL_DIR}/ad4m-language-kv.json.tmp" \
-            && mv "${LL_DIR}/ad4m-language-kv.json.tmp" "${LL_DIR}/ad4m-language-kv.json"
-        echo "Merged bootstrap entries into language-language KV store."
+        jq -n --arg p "${LL_STORE}" '{storagePath: $p}' > "${LL_SETTINGS}"
     fi
+    mkdir -p "${LL_STORE}"
+    cp "${LL_SEED}"/meta-*.json "${LL_SEED}"/bundle-*.js "${LL_STORE}/"
+    echo "Seeded the language-language store ${LL_STORE} for ${LL_ADDR}"
 fi
 
 # ── Build executor args ─────────────────────────────────────────────────────
@@ -204,7 +217,7 @@ maybe_setup_agent() {
 
     if [ -z "${AGENT_PASSPHRASE:-}" ]; then
         echo "WARNING: Agent is initialised but locked, and AGENT_PASSPHRASE is not set." >&2
-        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m agent unlock' manually." >&2
+        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m -a \"\$(cat <admin-credential-file>)\" agent unlock' manually." >&2
         return
     fi
 
@@ -230,23 +243,19 @@ maybe_setup_agent() {
     fi
 }
 
-# Rewrite bootstrap language-language KV meta so Expression.author (and
-# data.author) is the container agent's DID. generate-seed.mjs hashes local
-# bootstrap-language files (own deploy) and cannot know that DID at image
-# build time. Runtime already trusts the local DID via get_trusted_agents();
-# the install path still requires language_author == that DID (or a seed
-# trustedAgent). Empty author fails with AgentIsUntrusted.
+# Rewrite the bootstrap languages' meta files in the language-language store so
+# Expression.author (and data.author) is the container agent's DID.
+# generate-seed.mjs hashes local bootstrap-language files (own deploy) and
+# cannot know that DID at image build time. Runtime already trusts the local
+# DID via get_trusted_agents(); the install path still requires
+# language_author == that DID (or a seed trustedAgent). Empty author fails
+# with AgentIsUntrusted. The language reads the files on every request, so the
+# rewrite takes effect while the executor runs.
 stamp_bootstrap_language_authors() {
-    local kv_file did
-    if [ ! -f /opt/ad4m/language-language-kv/address.txt ]; then
+    local did
+    # LL_STORE: the store the seeding above chose (a configured storagePath, or the default).
+    if [ -z "${LL_STORE:-}" ]; then
         return 0
-    fi
-    local ll_addr
-    ll_addr=$(cat /opt/ad4m/language-language-kv/address.txt)
-    kv_file="/data/ad4m/languages/${ll_addr}/ad4m-language-kv.json"
-    if [ ! -f "${kv_file}" ]; then
-        echo "ERROR: language-language KV file not found: ${kv_file}" >&2
-        return 1
     fi
 
     local status_output
@@ -257,23 +266,19 @@ stamp_bootstrap_language_authors() {
         return 1
     fi
 
-    if ! jq --arg did "${did}" '
-        to_entries | map(
-            if (.key | test("::meta-")) then
-                .value |= (
-                    (try fromjson catch .) as $expr
-                    | if ($expr | type) == "object" then
-                        ($expr | .author = $did | .data.author = $did | tojson)
-                      else . end
-                )
-            else . end
-        ) | from_entries
-    ' "${kv_file}" > "${kv_file}.tmp"; then
-        echo "ERROR: jq failed to stamp bootstrap language authors with ${did}" >&2
-        rm -f "${kv_file}.tmp"
-        return 1
-    fi
-    mv "${kv_file}.tmp" "${kv_file}"
+    # Only the bootstrap languages' meta: a language published at runtime
+    # keeps the author that signed it.
+    local seed_meta target
+    for seed_meta in "${LL_SEED}"/meta-*.json; do
+        target="${LL_STORE}/$(basename "${seed_meta}")"
+        if ! jq -c --arg did "${did}" '.author = $did | .data.author = $did' \
+            "${seed_meta}" > "${target}.tmp"; then
+            echo "ERROR: jq failed to stamp ${target} with ${did}" >&2
+            rm -f "${target}.tmp"
+            return 1
+        fi
+        mv "${target}.tmp" "${target}"
+    done
     echo "Stamped bootstrap language meta authors as ${did}"
 }
 
@@ -313,7 +318,7 @@ setup_global_space() {
 
         # Extract link language hash from the Docker seed
         local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE 'Qm[A-Za-z0-9]+' | head -1 || true)
+        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE '(Qm|bafk)[A-Za-z0-9]+' | head -1 || true)
 
         if [ -z "${link_lang}" ]; then
             echo "WARNING: could not extract link language from docker_seed.json" >&2

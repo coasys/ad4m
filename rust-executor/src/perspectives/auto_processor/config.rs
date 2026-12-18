@@ -34,7 +34,7 @@ use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
 
 use super::scalar_string;
 use crate::perspectives::hardwired_class::{
-    ensure_subject_class, subject_class_registered_stopped,
+    ensure_subject_classes, subject_class_registered_stopped, HardwiredClass,
 };
 use crate::perspectives::sparql_store::EvalStop;
 
@@ -103,15 +103,13 @@ fn log_flow_selection_once(cfg: &AutoProcessorConfig) {
     }
 }
 
-/// Local subject-class name of a processor config.
-pub(crate) const AUTO_PROCESSOR_CLASS: &str = "AutoProcessor";
-/// Target-class URI of [`AUTO_PROCESSOR_CLASS`] — used to detect prior
-/// registration.
-const AUTO_PROCESSOR_TARGET_CLASS: &str = "ad4m://AutoProcessor";
+/// The subject class of a processor config, by its IRI: an app class named
+/// `AutoProcessor` is another class.
+pub(crate) const AUTO_PROCESSOR_CLASS: &str = "ad4m://AutoProcessor";
 
 /// Hard-wired SDNA for the [`AUTO_PROCESSOR_CLASS`] subject class.
 ///
-/// No dedicated `rdf://type` flag by design (Nico 2026-08-19: "type flags
+/// No dedicated `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` flag by design (Nico 2026-08-19: "type flags
 /// are an anti-pattern for subject classes; match over all the properties
 /// instead"). Conformance is entirely by the presence of the required
 /// scalars: a node with `processor_id` + `source_scope_query` +
@@ -124,7 +122,8 @@ const AUTO_PROCESSOR_TARGET_CLASS: &str = "ad4m://AutoProcessor";
 /// reader keys on for a multi-valued *literal* property — so its `addLink`
 /// setter accumulates class URIs instead of replacing them, and hydration
 /// returns them as an array. No `maxCount` is declared on it: the number of
-/// classes one processor materializes is open-ended.
+/// classes one processor materializes is open-ended. `flow` and
+/// `mint_scopes` (one JSON `Scope` per entry) are declared the same way.
 // Loaded from a JSON file so the TS parity test can read the SAME file and
 // build its expectations from IT — no hand-maintained parallel reference in
 // either language (2026-08-20 debug: hardcoded references in both tests
@@ -208,15 +207,16 @@ pub struct AutoProcessorConfig {
     /// subtree rooted at [`Scope::id`] linked via [`Scope::predicate`] — the
     /// SoA-tree pattern of "existing items live under THIS project node."
     pub existing_scope: Option<Scope>,
-    /// Optional parent-scope target for newly minted instances. When set, every
-    /// new base URI returned by an interpretation pass gets an additional
-    /// `Scope::id --predicate--> new-uri` link written into the perspective,
-    /// so the minted instance becomes a first-class child of the target scope
-    /// (not just a URI-prefix convention). `None` skips the child-link write
-    /// and preserves the pre-scope behaviour where mint sites are unlinked.
-    /// May differ from [`Self::existing_scope`] — a watcher can read from a
-    /// broader subtree than it writes into, or vice-versa.
-    pub mint_scope: Option<Scope>,
+    /// Parent-scope targets for newly minted instances. Every new base URI an
+    /// interpretation pass creates gets one `Scope::id --predicate--> new-uri`
+    /// link per scope, written in the same commit as the record, so the
+    /// minted instance becomes a first-class child of each target scope (not
+    /// just a URI-prefix convention). Empty skips the child-link write and
+    /// preserves the pre-scope behaviour where mint sites are unlinked. Each
+    /// scope must be [`Scope::Raw`]. May differ from [`Self::existing_scope`]
+    /// — a watcher can read from a broader subtree than it writes into, or
+    /// vice-versa.
+    pub mint_scopes: Vec<Scope>,
     /// Interpretation-pass tool-call budget. `None` or `Some(0)` = the
     /// original single-shot LLM path (no tools). `Some(N)` with `N > 0` =
     /// engage the tool-calling harness (see [`crate::ai_service::harness`])
@@ -245,21 +245,21 @@ pub fn processor_node(processor_id: &str) -> String {
 }
 
 /// Idempotently register the hard-wired [`AUTO_PROCESSOR_CLASS`] subject class.
-/// Refreshes the SHACL if an older registration predates the `flows` selection.
 pub async fn ensure_auto_processor_class(
     perspective: &mut PerspectiveInstance,
     context: &AgentContext,
 ) -> anyhow::Result<()> {
-    ensure_subject_class(
-        perspective,
-        AUTO_PROCESSOR_CLASS,
-        AUTO_PROCESSOR_TARGET_CLASS,
-        AUTO_PROCESSOR_SDNA,
-        Some("ad4m://flow"),
-        context,
-    )
-    .await
+    ensure_subject_classes(perspective, &[AUTO_PROCESSOR], context).await
 }
+
+/// The hard-wired `AutoProcessor` class. `mintScopes` is its newest property
+/// and replaced the single-valued `ad4m://mint_scope`: a stored shape without
+/// the one, or with the other, is older.
+pub(crate) const AUTO_PROCESSOR: HardwiredClass = HardwiredClass {
+    sdna: AUTO_PROCESSOR_SDNA,
+    newest_path: Some("ad4m://mint_scopes"),
+    removed_path: Some("ad4m://mint_scope"),
+};
 
 /// Register the class if needed, then mint the processor as a subject instance.
 /// Writing the same `processor_id` twice overwrites its scalars (the setters
@@ -321,11 +321,6 @@ pub async fn write_processor(
             .map_err(|e| anyhow::anyhow!("write_processor: serialize existing_scope: {e:#}"))?;
         values["existingScope"] = json.into();
     }
-    if let Some(mint_scope) = &cfg.mint_scope {
-        let json = serde_json::to_string(mint_scope)
-            .map_err(|e| anyhow::anyhow!("write_processor: serialize mint_scope: {e:#}"))?;
-        values["mintScope"] = json.into();
-    }
     if let Some(max_tool_calls) = cfg.max_tool_calls {
         values["maxToolCalls"] = max_tool_calls.to_string().into();
     }
@@ -347,7 +342,7 @@ pub async fn write_processor(
     let batch_id = perspective.create_batch().await;
     let write_result: anyhow::Result<()> = async {
         perspective
-            .create_subject(
+            .create_subject_raw(
                 class_option(),
                 node.clone(),
                 Some(values),
@@ -376,7 +371,13 @@ pub async fn write_processor(
            state, and a local-only class list would make one peer's view of what to extract differ
            from everyone else's.
         */
+        // Each class is stored by its target class IRI: a bare name reads the
+        // least IRI of that name, which a class registered later can change.
+        // A class not registered yet is stored as given.
         for class in cfg.interpretation_classes.iter() {
+            let class = perspective
+                .get_shape(class)
+                .map_or_else(|_| class.clone(), |s| s.target_class.clone());
             perspective
                 .add_link(
                     Link {
@@ -396,6 +397,27 @@ pub async fn write_processor(
         // Flow selection rides the same way as the class list: links in the
         // same batch, `Shared` status — a peer whose processor view lacked
         // the flow set would run flow-blind passes on the same batches.
+        // Mint scopes ride the same way: one literal link per scope, holding
+        // its JSON.
+        for scope in cfg.mint_scopes.iter() {
+            let json = serde_json::to_string(scope)
+                .map_err(|e| anyhow::anyhow!("write_processor: serialize mint_scope: {e:#}"))?;
+            perspective
+                .add_link(
+                    Link {
+                        source: node.clone(),
+                        predicate: Some("ad4m://mint_scopes".to_string()),
+                        target: ad4m_literal::Literal::from_string(json).to_url()?,
+                    },
+                    LinkStatus::Shared,
+                    Some(batch_id.clone()),
+                    context,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("write_processor: add_link(mint_scopes) failed: {e:#}")
+                })?;
+        }
         for flow in cfg.flows.iter() {
             perspective
                 .add_link(
@@ -532,7 +554,7 @@ pub(crate) async fn load_processors_stopped(
 ) -> anyhow::Result<Vec<AutoProcessorConfig>> {
     // The watcher polls this on every perspective, most of which never declare
     // a processor: no registered class ⇒ no shape to query ⇒ nothing to load.
-    if !subject_class_registered_stopped(perspective, AUTO_PROCESSOR_TARGET_CLASS, stop).await? {
+    if !subject_class_registered_stopped(perspective, AUTO_PROCESSOR_CLASS, stop).await? {
         return Ok(Vec::new());
     }
     // Property names MUST match the camelCase names in AUTO_PROCESSOR_SDNA
@@ -542,12 +564,14 @@ pub(crate) async fn load_processors_stopped(
             "processorId", "sourceScopeQuery", "basePrefix",
             "interpretationClasses", "flows", "debounceMs", "batchMin", "batchMax",
             "maxWaitMs", "claimTtlMs", "dedupStrategy", "sourceWindowMs",
-            "existingScope", "mintScope", "maxToolCalls", "emitDebugEvents",
+            "existingScope", "mintScopes", "maxToolCalls", "emitDebugEvents",
         ]
     })
     .to_string();
+    let classes =
+        crate::perspectives::model_query::QueryClasses::One(AUTO_PROCESSOR_CLASS.to_string());
     let result_json = perspective
-        .model_query_stopped(stop, AUTO_PROCESSOR_CLASS, &query)
+        .model_query_classes_stopped(stop, &classes, &query)
         .await
         .map_err(|e| anyhow::anyhow!("load_processors: model_query failed: {e:#}"))?;
     if let Some(err) = stop.stopped_err("load_processors") {
@@ -698,16 +722,28 @@ fn config_from_instance(instance: &serde_json::Value) -> Option<AutoProcessorCon
         },
         None => None,
     };
-    let mint_scope = match scalar("mintScope") {
-        Some(json) => match serde_json::from_str::<Scope>(&json) {
-            Ok(scope) => Some(scope),
+    // `mintScopes` is a collection: a present-but-unparseable entry bails the
+    // same way. Absent → empty. Sorted by JSON text for a stable order.
+    let mut mint_scope_json: Vec<String> = match instance.get("mintScopes") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+    };
+    mint_scope_json.sort();
+    mint_scope_json.dedup();
+    let mut mint_scopes = Vec::with_capacity(mint_scope_json.len());
+    for json in &mint_scope_json {
+        match serde_json::from_str::<Scope>(json) {
+            Ok(scope) => mint_scopes.push(scope),
             Err(e) => {
-                log::warn!("config_from_instance: mintScope parse failed: {e:#}");
+                log::warn!("config_from_instance: mintScopes parse failed: {e:#}");
                 return None;
             }
-        },
-        None => None,
-    };
+        }
+    }
 
     // `maxToolCalls`: absent → `None` (single-shot, no harness). Present but
     // unparseable → bail like the other required-shape fields; silently
@@ -744,7 +780,7 @@ fn config_from_instance(instance: &serde_json::Value) -> Option<AutoProcessorCon
         dedup_strategy_json: scalar("dedupStrategy"),
         source_window_ms,
         existing_scope,
-        mint_scope,
+        mint_scopes,
         max_tool_calls,
         emit_debug_events,
     })
@@ -909,10 +945,18 @@ mod tests {
             id: "soa://project/42".into(),
             predicate: "soa://contains".into(),
         });
-        raw.mint_scope = Some(Scope::Raw {
-            id: "soa://project/42/backlog".into(),
-            predicate: "ad4m://has_child".into(),
-        });
+        // Two mint scopes: one record needs a containment and a provenance edge.
+        // The loader sorts them by their JSON, so the order here is the sorted one.
+        raw.mint_scopes = vec![
+            Scope::Raw {
+                id: "soa://project/42/backlog".into(),
+                predicate: "ad4m://has_child".into(),
+            },
+            Scope::Raw {
+                id: "we://collection/7".into(),
+                predicate: "we://extracted".into(),
+            },
+        ];
         write_processor(&mut p, &raw, Some(false), &ctx)
             .await
             .expect("write");
@@ -926,7 +970,7 @@ mod tests {
             id: "soa://project/42".into(),
             field: Some("tasks".into()),
         });
-        model.mint_scope = None;
+        model.mint_scopes = Vec::new();
         write_processor(&mut p, &model, Some(false), &ctx)
             .await
             .expect("write");
@@ -939,7 +983,7 @@ mod tests {
         assert_eq!(loaded[2], raw);
     }
 
-    /// A `mint_scope` value that fails to parse as JSON is a config error, so
+    /// A `mint_scopes` entry that fails to parse as JSON is a config error, so
     /// the processor is skipped rather than silently loaded without scope
     /// wiring — otherwise a hand-edited scope with a typo would mint
     /// unlinked children as if it were correctly configured.
@@ -952,10 +996,13 @@ mod tests {
         write_processor(&mut p, &sample_config("garbled-scope"), Some(false), &ctx)
             .await
             .expect("write");
-        p.update_subject(
-            class_option(),
-            processor_node("garbled-scope"),
-            serde_json::json!({ "mintScope": "not-json {" }),
+        p.add_link(
+            Link {
+                source: processor_node("garbled-scope"),
+                predicate: Some("ad4m://mint_scopes".into()),
+                target: "literal:string:not-json {".into(),
+            },
+            LinkStatus::Shared,
             None,
             &ctx,
         )
@@ -981,8 +1028,8 @@ mod tests {
         p.add_links(
             vec![Link {
                 source: processor_node("partial"),
-                predicate: Some("rdf://type".into()),
-                target: AUTO_PROCESSOR_TARGET_CLASS.into(),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
+                target: AUTO_PROCESSOR_CLASS.into(),
             }],
             LinkStatus::Shared,
             None,
@@ -1008,7 +1055,7 @@ mod tests {
         write_processor(&mut p, &sample_config("garbled-2"), Some(false), &ctx)
             .await
             .expect("write");
-        p.update_subject(
+        p.update_subject_raw(
             class_option(),
             processor_node("garbled-2"),
             serde_json::json!({ "debounceMs": "not-a-number" }),
@@ -1038,7 +1085,7 @@ mod tests {
         write_processor(&mut p, &sample_config("zero-ttl"), Some(false), &ctx)
             .await
             .expect("write zero-ttl");
-        p.update_subject(
+        p.update_subject_raw(
             class_option(),
             processor_node("zero-ttl"),
             serde_json::json!({ "claimTtlMs": "0" }),
@@ -1065,7 +1112,7 @@ mod tests {
         write_processor(&mut p, &sample_config("neg-wait"), Some(false), &ctx)
             .await
             .expect("write neg-wait");
-        p.update_subject(
+        p.update_subject_raw(
             class_option(),
             processor_node("neg-wait"),
             serde_json::json!({ "maxWaitMs": "-1" }),
@@ -1186,6 +1233,38 @@ mod tests {
         assert_eq!(
             loaded[0].interpretation_classes,
             vec!["ns://Question".to_string(), "ns://Task".to_string()]
+        );
+    }
+
+    /// A class is stored by its target class IRI. A bare name reads only the
+    /// least IRI of its name, and which that is changes as classes of the
+    /// name register: the processor keeps the class it was configured with.
+    /// A class not registered yet is stored as given.
+    #[tokio::test]
+    async fn interpretation_classes_are_stored_by_iri() {
+        let task = |ns: &str| {
+            format!(
+                r#"{{"target_class":"{ns}://Task","constructor_actions":[{{"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"{ns}://Task"}}],"properties":[]}}"#
+            )
+        };
+        let (b, c) = (task("b"), task("c"));
+        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[("Task", &b), ("Task", &c)]).await;
+        let mut cfg = sample_config("by-iri");
+        cfg.interpretation_classes = vec!["Task".into(), "c://Task".into(), "ns://Later".into()];
+        write_processor(&mut p, &cfg, Some(false), &ctx)
+            .await
+            .expect("write");
+        p.register_shape_json(&task("a"), &ctx)
+            .await
+            .expect("a://Task");
+        let loaded = load_processors(&p).await.expect("load");
+        assert_eq!(
+            loaded[0].interpretation_classes,
+            vec![
+                "b://Task".to_string(),
+                "c://Task".to_string(),
+                "ns://Later".to_string()
+            ]
         );
     }
 

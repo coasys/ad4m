@@ -603,7 +603,7 @@ pub(crate) mod probe {
         if !query.contains(&needle) {
             return false;
         }
-        stop.cancel_for_test();
+        stop.cancel();
         true
     }
     /// Stages that have already taken their one hold. Reset by [`install`].

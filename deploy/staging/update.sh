@@ -435,7 +435,11 @@ if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   (cd core && pnpm install --no-frozen-lockfile)
   # The checkout persists between deploys: make the snapshot from source, never from a stamp.
   FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
+  # The committed seed is a development seed: seal it as staging, or the executor refuses the
+  # staging data folder. The forced checkout above restores both seed files on the next build.
+  node scripts/network-seed.cjs staging
   (cd cli && cargo build --release)
+  node scripts/network-seed.cjs check target/release/ad4m-executor staging
 ' build "$SRC" "$sha" >"$build_log" 2>&1; then
   set_status last_failed_sha "$sha"
   fail "build failed for $sha (logs/build-$sha.log in the state directory)"

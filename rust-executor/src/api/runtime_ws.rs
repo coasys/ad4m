@@ -1,7 +1,7 @@
 //! Runtime WS-native handlers.
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use ts_rs::TS;
@@ -63,6 +63,28 @@ async fn quit_runtime(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
 /// `runtime.restart`: stop, exit 75; the supervisor starts the executor again.
 async fn restart_runtime(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     stop_after_answer(crate::exit::ExitReason::RestartRequested)
+}
+
+/// `runtime.setLogFilter { filter, ttlSeconds? }`: log `filter` (`ws_rpc=debug,sfu=debug`)
+/// over the startup filter for `ttlSeconds` (default 1800, at most 14400), then revert by
+/// itself. An empty `filter` reverts at once.
+async fn set_log_filter(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: SetLogFilterParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let ttl = body
+        .ttl_seconds
+        .map(|secs| std::time::Duration::from_secs(u64::from(secs)))
+        .unwrap_or(crate::log_filter::DEFAULT_TTL);
+    let status = crate::log_filter::state()
+        .set_override(&body.filter, ttl)
+        .map_err(WsRpcError::bad_request)?;
+    Ok(serde_json::to_value(LogFilter::from(status))?)
+}
+
+/// `runtime.logFilter`: the filter in force, the startup filter and when an override reverts.
+async fn log_filter(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let status = crate::log_filter::state().status();
+    Ok(serde_json::to_value(LogFilter::from(status))?)
 }
 
 /// `runtime.logTail { lines }`: the newest lines of this run's log file (at most 2000).
@@ -165,6 +187,7 @@ async fn export_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
                     from_date: None,
                     until_date: None,
                     limit: None,
+                    include_unverified: None,
                 })
                 .await
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
@@ -185,7 +208,7 @@ async fn export_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     Ok(Value::Bool(true))
 }
 
-async fn import_data(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn import_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: ImportRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
@@ -202,11 +225,33 @@ async fn import_data(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
             Ok(serde_json::to_value(result).map_err(|e| WsRpcError::internal(e.to_string()))?)
         }
         "perspective" => {
-            let data = std::fs::read_to_string(&body.file_path)
-                .map_err(|e| WsRpcError::internal(e.to_string()))?;
-            let snapshot: serde_json::Value =
-                serde_json::from_str(&data).map_err(|e| WsRpcError::bad_request(e.to_string()))?;
-            Ok(serde_json::json!({"success": true, "snapshot": snapshot}))
+            let uuid = body.perspective_uuid.as_deref().ok_or_else(|| {
+                WsRpcError::bad_request("perspective_uuid required for perspective import")
+            })?;
+            // The guard admits only the operator, who may import into any
+            // perspective on the executor — including a managed user's —
+            // so `get_perspective_with_access` admits it unconditionally.
+            let perspective =
+                super::perspectives_ws::get_perspective_with_access(uuid, &ctx).await?;
+            let stats = perspective
+                .import_links_file(std::path::Path::new(&body.file_path))
+                .await
+                .map_err(|e| {
+                    // A file the store refuses is the caller's input: 400. A failure of
+                    // the load itself (disk, worker, parser) is the executor's: 500.
+                    if e.downcast_ref::<crate::perspectives::sparql_store::ImportRefused>()
+                        .is_some()
+                    {
+                        WsRpcError::bad_request(e.to_string())
+                    } else {
+                        WsRpcError::internal(e.to_string())
+                    }
+                })?;
+            Ok(serde_json::to_value(RuntimeImportPerspectiveResult {
+                imported: stats.imported,
+                covered: stats.covered,
+                skipped: stats.skipped,
+            })?)
         }
         other => Err(WsRpcError::bad_request(format!(
             "Unknown import type: {}. Use 'db' or 'perspective'.",
@@ -335,7 +380,7 @@ async fn check_notification_perspectives(
 ) -> Result<(), WsRpcError> {
     for uuid in perspective_ids {
         ctx.require(&perspective_query_capability(vec![uuid.clone()]))
-            .map_err(|e| WsRpcError::forbidden(e))?;
+            .map_err(WsRpcError::forbidden)?;
 
         let perspective = match get_perspective_or_404(uuid).await {
             Ok(perspective) => perspective,
@@ -345,7 +390,7 @@ async fn check_notification_perspectives(
             Err(e) if e.code == 404 && owner_did == dids.main_agent => continue,
             Err(e) => return Err(e),
         };
-        let handle = perspective.persisted.lock().await.clone();
+        let handle = perspective.persisted.snapshot();
         if !owner_may_read(owner_did, &dids.main_agent, &handle) {
             return Err(WsRpcError::forbidden(format!(
                 "Access denied: the notification owner cannot read perspective {}",
@@ -597,8 +642,8 @@ async fn get_tls_domain(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 }
 
 async fn get_compute_log(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let Some(agent_did) = compute_log_agent(params.opt_str("userEmail"), &ctx)? else {
-        // No such user: an empty log, as before agents were keyed by DID.
+    let Some(agent_did) = compute_log_agent(params.opt_str("userDid"), &ctx)? else {
+        // No agent named: an empty log.
         return Ok(serde_json::json!([]));
     };
     let since = params.opt_str("since");
@@ -611,13 +656,10 @@ async fn get_compute_log(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(logs).unwrap_or_default())
 }
 
-/// Whose compute log a `runtime.computeLog` call reads, by agent DID. `requested` names a
-/// user by email and resolves to that user's agent here. A user session reads only its own
-/// log, and an omitted `userEmail` means its own. The operator may read any user's log; an
-/// app on the main agent is not the operator and names no user. `None`: no user of this
-/// executor has that email. The email resolves in the local `users` table only, writing
-/// nothing: the compute log is this executor's, and a user it holds entries for has logged
-/// in here, which imported them; a user only in a shared database has none to read.
+/// Whose compute log a `runtime.computeLog` call reads, by agent DID. `requested` is the DID
+/// of the user whose log to read. A user session reads only its own log, and an omitted
+/// `userDid` means its own. The operator may read any user's log; an app on the main agent
+/// is not the operator and names no user. `None`: the operator named no user.
 fn compute_log_agent(
     requested: Option<String>,
     ctx: &RequestContext,
@@ -627,15 +669,12 @@ fn compute_log_agent(
             "Only the operator may read a user's compute log",
         ));
     }
-    let requested_did = requested
-        .as_deref()
-        .map(crate::agent::AgentService::local_did_for_email);
-    match (ctx.user_did().map(str::to_string), requested_did) {
-        (Some(own), Some(requested)) if requested.as_deref() != Some(own.as_str()) => Err(
-            WsRpcError::forbidden("A user session may read only its own compute log"),
-        ),
+    match (ctx.user_did().map(str::to_string), requested) {
+        (Some(own), Some(requested)) if requested != own => Err(WsRpcError::forbidden(
+            "A user session may read only its own compute log",
+        )),
         (Some(own), _) => Ok(Some(own)),
-        (None, requested) => Ok(requested.flatten()),
+        (None, requested) => Ok(requested),
     }
 }
 
@@ -694,8 +733,10 @@ async fn get_host_rates(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 /// `runtime.unytVersionInfo` reports the outcome.
 async fn set_unyt_membrane_proof(
     params: Value,
-    _ctx: Arc<RequestContext>,
+    ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
+    // A second install path next to `runtime.unytJoin`: the same guard (A1).
+    require_admin_credential(&ctx)?;
     let body: SetUnytMembraneProofRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     if body.proof.is_empty() {
@@ -730,12 +771,241 @@ async fn unyt_version_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<
     })?)
 }
 
-// ── Stubs for unyt endpoints ──
+// ── Unyt wallet and join ──
 
-async fn stub_not_impl(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    Err(WsRpcError::not_implemented(
-        "Not yet implemented on the server",
-    ))
+fn unyt_err(e: impl std::fmt::Display) -> WsRpcError {
+    let msg = e.to_string();
+    if msg.contains("Holochain is not running") || msg.contains("Holochain service not available") {
+        WsRpcError::conflict(msg)
+    } else {
+        WsRpcError::internal(msg)
+    }
+}
+
+/// The executor's Unyt agent key (created in lair on first call). The hosting index asks the
+/// joining service for a membrane proof for this key.
+async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let key = crate::unyt_service::get_or_create_agent_key()
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
+/// Destructive Unyt-only reset; never resets the AD4M agent.
+async fn unyt_reset(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let key = crate::unyt_service::reset().await.map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
+/// Takes the hosting index's provision (`request-membrane-proof` answer), authenticates it,
+/// stores config and proof as one value, and installs or re-installs the alliance DNA with it.
+async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: UnytJoinParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let result = crate::unyt_join::join(&body.provision, body.replace.unwrap_or(false))
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if e.downcast_ref::<crate::unyt_join::ReplaceNeeded>()
+                .is_some()
+                || msg.contains("Holochain")
+            {
+                WsRpcError::conflict(msg)
+            } else {
+                WsRpcError::bad_request(format!("provision refused: {msg}"))
+            }
+        })?;
+    Ok(serde_json::to_value(result)?)
+}
+
+/// Network seed, DNA hash, peers and own ledger of the Unyt alliance cell.
+async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let settings = crate::db_backend::db_backend();
+    let setting = |k: &str| settings.get_setting(k).ok().flatten();
+    let provision = crate::unyt_join::stored_provision();
+    let config = crate::unyt_service::joining_config();
+    let cell = crate::unyt_service::live_alliance_cell().await;
+    let dna_hash = cell
+        .as_ref()
+        .ok()
+        .map(|c| c.dna_hash().to_string())
+        .or_else(|| setting("unyt_dna_hash"));
+    let (installed, bundled) = crate::unyt_service::version_info();
+
+    let mut peers: Option<u32> = None;
+    if let (Some(hash), Some(hc)) = (
+        dna_hash.as_deref(),
+        crate::holochain_service::interface::maybe_get_holochain_service().await,
+    ) {
+        if let Ok(dna) = holochain::prelude::DnaHash::try_from(hash) {
+            let core = dna.get_raw_32();
+            let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(core);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(core);
+            if let Ok(infos) = hc.agent_infos().await {
+                let me = setting("unyt_agent_key");
+                let me_core = me
+                    .as_deref()
+                    .and_then(|k| holochain::prelude::AgentPubKey::try_from(k).ok())
+                    .map(|k| {
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(k.get_raw_32())
+                    });
+                let count = infos
+                    .iter()
+                    .filter(|i| i.contains(&b64url) || i.contains(&b64))
+                    .filter(|i| me_core.as_ref().is_none_or(|m| !i.contains(m.as_str())))
+                    .count();
+                peers = Some(count as u32);
+            }
+        }
+    }
+    let (ledger, ledger_error) = match cell {
+        Ok(cell) => match crate::unyt_service::get_ledger_for_cell(cell).await {
+            Ok(l) => (Some(l), None),
+            Err(e) => (None, Some(e.to_string())),
+        },
+        // A saved hash without a readable cell is not a healthy wallet: report why.
+        Err(e) if dna_hash.is_some() => (None, Some(e.to_string())),
+        Err(_) => (None, None),
+    };
+    Ok(serde_json::to_value(UnytStatus {
+        installed,
+        bundled,
+        install_error: crate::unyt_service::install_error(),
+        agent_key: setting("unyt_agent_key"),
+        network_seed: config.network_seed,
+        expected_dna_hash: provision.as_ref().map(|p| p.dna_hash.clone()),
+        dna_hash,
+        joined: provision.is_some(),
+        bootstrap_url: config.bootstrap_url,
+        peers,
+        ledger,
+        ledger_error,
+    })?)
+}
+
+async fn unyt_wallet_balance(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    crate::unyt_service::get_ledger().await.map_err(unyt_err)
+}
+
+async fn unyt_wallet_history(
+    params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let body: RuntimeUnytWalletHistoryParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    crate::unyt_service::get_history(
+        body.page.map(u64::from),
+        body.per_page.map(u64::from).unwrap_or(50),
+    )
+    .await
+    .map_err(unyt_err)
+}
+
+async fn unyt_hot_agent_pubkey(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let key = crate::unyt_service::whoami().await.map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
+/// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
+/// tokenless loopback operator (an executor without an admin credential, where any local
+/// process or web page is the operator) is refused too. Only the admin credential may.
+fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+    match ctx.session.operator_source() {
+        Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
+        _ => Err(WsRpcError::forbidden(
+            "this call moves funds or replaces the wallet: it needs the admin credential",
+        )),
+    }
+}
+
+async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: RuntimeUnytSendHotParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    if body.recipient.is_empty() || body.amount.is_empty() {
+        return Err(WsRpcError::bad_request(
+            "'recipient' and 'amount' must not be empty",
+        ));
+    }
+    if !crate::unyt_service::is_positive_decimal_amount(&body.amount) {
+        return Err(WsRpcError::bad_request(
+            "'amount' must be a positive decimal number, like 12 or 0.5",
+        ));
+    }
+    if holochain::prelude::AgentPubKey::try_from(body.recipient.as_str()).is_err() {
+        return Err(WsRpcError::bad_request(
+            "'recipient' is not a Holochain agent key (uhCAk…)",
+        ));
+    }
+    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::String(hash))
+}
+
+/// The proposals other agents made to this executor's Unyt cell that wait for a commitment:
+/// what a payer lists before `runtime.unytCommit`.
+async fn unyt_incoming_proposals(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let proposals = crate::unyt_service::incoming_proposals()
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::Array(proposals))
+}
+
+/// Commits this executor's Unyt cell to an incoming proposal: the payer's step of a payment
+/// (the host then accepts it and credits the user). It moves funds, so it needs the admin
+/// credential like `runtime.unytSendHot`.
+async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: RuntimeUnytCommitParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    if body.proposal.is_empty() {
+        return Err(WsRpcError::bad_request("'proposal' must not be empty"));
+    }
+    if holochain::prelude::ActionHash::try_from(body.proposal.as_str()).is_err() {
+        return Err(WsRpcError::bad_request(
+            "'proposal' is not an action hash (uhCkk…)",
+        ));
+    }
+    let hash = crate::unyt_service::commit_to_proposal(&body.proposal)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("waits for this wallet") {
+                WsRpcError::not_found(e.to_string())
+            } else {
+                unyt_err(e)
+            }
+        })?;
+    Ok(Value::String(hash))
+}
+
+/// Sets up a private test network as its progenitor: credit-limit rules, global definition
+/// and the HF unit. Only the executor whose Unyt key is the DNA's `progenitor_pubkey` may do it.
+async fn unyt_initialize_network(
+    _params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    crate::unyt_testnet::initialize_network()
+        .await
+        .map_err(unyt_err)
+}
+
+async fn unyt_reinstall_dna(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    crate::unyt_service::reinstall().await.map_err(unyt_err)?;
+    Ok(Value::Bool(true))
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
@@ -755,6 +1025,11 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<LogTailParams, LogTail>("runtime.logTail", log_tail)
         .read()
         .guard(Guard::Operator);
+    map.method::<SetLogFilterParams, LogFilter>("runtime.setLogFilter", set_log_filter)
+        .guard(Guard::Operator);
+    map.method::<NoParams, LogFilter>("runtime.logFilter", log_filter)
+        .read()
+        .guard(Guard::Operator);
     // Always errors: status updates have no implementation yet. The contract
     // is the SDK's call.
     map.method::<SetStatusRequest, bool>("runtime.setStatus", set_status)
@@ -763,13 +1038,18 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<OpenLinkRequest, bool>("runtime.openLink", open_link)
         .guard(Guard::Operator);
     // Read or write any path on the host and the whole executor database. A perspective export
-    // also checks the perspective's owner in the handler.
+    // also checks the perspective's owner in the handler. Neither is local only: an operator
+    // from a key login moves the data folder from anywhere.
     map.method::<ExportRequest, bool>("runtime.exportData", export_data)
         .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));
     // An import writes rows as they are in the file: notifications with their `granted` flag
-    // and `owner_did`, users with their password hashes. Only the operator imports, as only
-    // the operator grants notifications.
+    // and `owner_did`, users with their password hashes — or, for `type: "perspective"`,
+    // every link of a snapshot into any perspective on the executor. Only the operator
+    // imports, as only the operator grants notifications. A perspective import adds links
+    // new to the perspective in one commit, and refuses the whole file otherwise (see
+    // `SparqlStore::import_links_file`). Nothing is sent to the link language.
     map.method::<ImportRequest, RuntimeImportResult>("runtime.importData", import_data)
+        .long()
         .guard(Guard::Operator);
     map.method::<NoParams, bool>("runtime.restartHolochain", restart_holochain)
         .long()
@@ -782,7 +1062,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .guard(Guard::Open);
     // A user reads only its own log, and only the operator names another user's; the handler
-    // checks a named `userEmail`.
+    // checks a named `userDid`.
     map.method::<RuntimeComputeLogParams, Vec<ComputeLogEntry>>(
         "runtime.computeLog",
         get_compute_log,
@@ -897,32 +1177,102 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         "runtime.setUnytMembraneProof",
         set_unyt_membrane_proof,
     )
+    .local_only()
     .guard(Guard::Operator);
     map.method::<NoParams, UnytVersionInfo>("runtime.unytVersionInfo", unyt_version_info)
         .read()
         .guard(Guard::Cap(RUNTIME_HOSTING_READ_CAPABILITY.clone()));
-    // Always error: the remaining unyt endpoints have no implementation yet. The operator
-    // gets the 501, every other caller the guard's 403.
-    // Operator until implemented: set the real guard with the handler.
-    map.method::<NoParams, ()>("runtime.unytAgentKey", stub_not_impl)
+    map.method::<NoParams, String>("runtime.unytAgentKey", unyt_agent_key)
+        .guard(Guard::Operator);
+    // A1: moving funds and removing the wallet cell stay on this machine, and need the admin
+    // credential (the handlers refuse the tokenless operator).
+    map.method::<UnytJoinParams, crate::unyt_join::UnytJoinResult>("runtime.unytJoin", unyt_join)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, String>("runtime.unytReset", unyt_reset)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, UnytStatus>("runtime.unytStatus", unyt_status)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<RuntimeUnytSendHotParams, ()>("runtime.unytSendHot", stub_not_impl)
+    map.method::<RuntimeUnytSendHotParams, String>("runtime.unytSendHot", unyt_send_hot)
+        .long()
+        .local_only()
         .guard(Guard::Operator);
-    map.method::<NoParams, ()>("runtime.unytWalletBalance", stub_not_impl)
+    map.method::<NoParams, Vec<Value>>("runtime.unytIncomingProposals", unyt_incoming_proposals)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<RuntimeUnytWalletHistoryParams, ()>("runtime.unytWalletHistory", stub_not_impl)
+    map.method::<RuntimeUnytCommitParams, String>("runtime.unytCommit", unyt_commit)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, Value>("runtime.unytWalletBalance", unyt_wallet_balance)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<NoParams, ()>("runtime.unytHotAgentPubkey", stub_not_impl)
+    map.method::<RuntimeUnytWalletHistoryParams, Value>(
+        "runtime.unytWalletHistory",
+        unyt_wallet_history,
+    )
+    .read()
+    .long()
+    .guard(Guard::Operator);
+    map.method::<NoParams, String>("runtime.unytHotAgentPubkey", unyt_hot_agent_pubkey)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<NoParams, ()>("runtime.unytReinstallDna", stub_not_impl)
+    map.method::<NoParams, Value>("runtime.unytInitializeNetwork", unyt_initialize_network)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, bool>("runtime.unytReinstallDna", unyt_reinstall_dna)
+        .long()
+        .local_only()
         .guard(Guard::Operator);
 }
 
 // ── Contracts ──
+
+/// `runtime.unytJoin` params: the hosting index's `request-membrane-proof` answer as it came.
+#[derive(Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UnytJoinParams {
+    #[ts(type = "Record<string, unknown>")]
+    pub provision: Value,
+    /// Remove an installed alliance cell for another or an unknown DNA (its local source chain
+    /// is lost) and install the new one. Without it such a join is refused with 409.
+    #[serde(default)]
+    #[ts(optional)]
+    pub replace: Option<bool>,
+}
+
+/// `runtime.unytStatus` result.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnytStatus {
+    pub installed: Option<String>,
+    pub bundled: String,
+    pub install_error: Option<String>,
+    pub agent_key: Option<String>,
+    pub network_seed: String,
+    /// DNA hash of the installed alliance cell.
+    pub dna_hash: Option<String>,
+    /// DNA hash the stored provision's proof is for; equals `dna_hash` once installed.
+    pub expected_dna_hash: Option<String>,
+    /// A provision from the hosting index is stored.
+    pub joined: bool,
+    pub bootstrap_url: String,
+    /// Other agents of the alliance DNA this node knows of.
+    pub peers: Option<u32>,
+    #[ts(type = "unknown")]
+    pub ledger: Option<Value>,
+    pub ledger_error: Option<String>,
+}
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -932,6 +1282,15 @@ pub struct RuntimeUnytWalletHistoryParams {
     pub page: Option<u32>,
     #[ts(optional)]
     pub per_page: Option<u32>,
+}
+
+/// `runtime.unytCommit` params.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RuntimeUnytCommitParams {
+    /// The action hash of the incoming proposal, as `runtime.unytIncomingProposals` lists it.
+    pub proposal: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -950,6 +1309,44 @@ pub struct LogTailParams {
     pub lines: u32,
 }
 
+/// `runtime.setLogFilter` params.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SetLogFilterParams {
+    /// Directives like `ws_rpc=debug,sfu=debug`: a name matches whole module path segments
+    /// anywhere in a log target. Targets it does not name keep the startup filter. Empty:
+    /// back to the startup filter now.
+    pub filter: String,
+    /// How long the filter holds before the startup filter is back; default 1800, at most
+    /// 14400.
+    #[ts(optional)]
+    pub ttl_seconds: Option<u32>,
+}
+
+/// `runtime.logFilter` and `runtime.setLogFilter` result.
+#[derive(serde::Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LogFilter {
+    /// The filter the executor started with (`RUST_LOG`).
+    pub startup_filter: String,
+    /// The override in force over the startup filter, or `null`.
+    pub override_filter: Option<String>,
+    /// When the override reverts (RFC 3339, UTC), or `null`.
+    pub reverts_at: Option<String>,
+}
+
+impl From<crate::log_filter::FilterStatus> for LogFilter {
+    fn from(status: crate::log_filter::FilterStatus) -> Self {
+        LogFilter {
+            startup_filter: status.startup,
+            override_filter: status.current,
+            reverts_at: status.reverts_at.map(|t| t.to_rfc3339()),
+        }
+    }
+}
+
 /// `runtime.logTail` result: the newest lines of this run's log file, oldest first.
 #[derive(serde::Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -961,9 +1358,9 @@ pub struct LogTail {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeComputeLogParams {
-    /// Defaults to the caller's own email.
+    /// Defaults to the caller's own DID.
     #[ts(optional)]
-    pub user_email: Option<String>,
+    pub user_did: Option<String>,
     /// ISO 8601; only entries after this timestamp.
     #[ts(optional)]
     pub since: Option<String>,
@@ -1021,21 +1418,28 @@ pub struct RuntimeSetFreeHostingEnabledParams {
     pub enabled: bool,
 }
 
-/// `type: "db"` yields import stats; `type: "perspective"` echoes the file's snapshot.
+/// `type: "db"` yields import stats; `type: "perspective"` the counts the
+/// store's bulk load reports.
 #[derive(Deserialize, TS)]
 #[serde(untagged)]
 #[ts(export)]
 pub enum RuntimeImportResult {
-    Db(ImportResult),
+    Db(Box<ImportResult>),
     Perspective(RuntimeImportPerspectiveResult),
 }
 
-#[derive(Deserialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeImportPerspectiveResult {
-    pub success: bool,
-    // The file's raw contents: import does not validate the snapshot shape.
-    #[ts(type = "any")]
-    pub snapshot: Value,
+    /// Links the load wrote — the file's links that were new to the
+    /// perspective. The whole file commits in one transaction, or not at
+    /// all: a link the store already holds, a reifier repeated in the
+    /// file, or a valid tombstone ending a stored or in-file link
+    /// refuses the import.
+    pub imported: usize,
+    /// Links a tombstone the store already held ends: not written.
+    pub covered: usize,
+    /// Links refused: in the store's own metadata vocabulary.
+    pub skipped: usize,
 }
