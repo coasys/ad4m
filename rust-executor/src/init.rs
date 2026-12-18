@@ -471,6 +471,8 @@ fn check_seed_network(seed: &str, app_data_path: &Path) -> Result<(), Box<dyn Er
 pub fn check_seed_text(seed: &str) -> Result<(), Box<dyn Error>> {
     let new = serde_json::from_str::<BootstrapSeed>(seed)
         .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
+    // Before the network check: an empty languageLanguageBundle is named whatever the network.
+    crate::runtime_service::require_language_language_bundle(&new.language_language_bundle)?;
     check_seed(&new, "the bootstrap seed")?;
     Ok(())
 }
@@ -1180,6 +1182,106 @@ mod tests {
         assert!(
             !weird.join(DataFolderLock::FILE_NAME).exists(),
             "a refused folder keeps no trace"
+        );
+    }
+
+    use std::path::PathBuf;
+
+    /// A bootstrap seed whose `languageLanguageBundle` is `bundle`.
+    /// `network` is this build's: an omitted field deserializes as staging,
+    /// which `init` refuses on a development or production build.
+    fn write_seed(dir: &Path, bundle: &str) -> PathBuf {
+        let path = dir.join("seed.json");
+        let seed = serde_json::json!({
+            "trustedAgents": [],
+            "knownLinkLanguages": [],
+            "directMessageLanguage": "",
+            "agentLanguage": "",
+            "perspectiveLanguage": "",
+            "neighbourhoodLanguage": "",
+            "languageLanguageBundle": bundle,
+            "network": built_for().as_str(),
+        });
+        fs::write(&path, seed.to_string()).unwrap();
+        path
+    }
+
+    /// `init` with an empty or whitespace-only `languageLanguageBundle` fails
+    /// and names that seed field. It does not write `mainnet_seed.seed`.
+    #[test]
+    fn init_refuses_an_empty_language_language_bundle() {
+        for bundle in ["", " \n\t"] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let seed = write_seed(dir.path(), bundle);
+            let err = init(
+                Some(data.to_string_lossy().into_owned()),
+                Some(seed.to_string_lossy().into_owned()),
+            )
+            .expect_err("an empty languageLanguageBundle must fail init");
+            let message = err.to_string();
+            assert!(
+                message.contains("languageLanguageBundle"),
+                "the error must name the seed field, got: {message}"
+            );
+            assert!(
+                !data.join("mainnet_seed.seed").exists(),
+                "init must not write mainnet_seed.seed when languageLanguageBundle is empty"
+            );
+        }
+
+        // A folder that already has a seed keeps it: the refused seed is not written over it.
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            data.join("last-seen-version"),
+            crate::globals::AD4M_VERSION.as_str(),
+        )
+        .unwrap();
+        fs::write(data.join("mainnet_seed.seed"), "kept").unwrap();
+        let seed = write_seed(dir.path(), "");
+        let err = init(
+            Some(data.to_string_lossy().into_owned()),
+            Some(seed.to_string_lossy().into_owned()),
+        )
+        .expect_err("an empty languageLanguageBundle must fail init");
+        assert!(
+            err.to_string().contains("languageLanguageBundle"),
+            "the error must name the seed field, got: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(data.join("mainnet_seed.seed")).unwrap(),
+            "kept"
+        );
+    }
+
+    /// A seed whose `languageLanguageBundle` has source still initialises, and
+    /// so does `init` with no seed path (the built-in seed).
+    #[test]
+    fn init_writes_a_seed_whose_language_language_bundle_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let bundle = "export async function init() { return {}; }\n";
+        let seed = write_seed(dir.path(), bundle);
+        init(
+            Some(data.to_string_lossy().into_owned()),
+            Some(seed.to_string_lossy().into_owned()),
+        )
+        .expect("a languageLanguageBundle with source must init");
+        let written = fs::read_to_string(data.join("mainnet_seed.seed")).unwrap();
+        let parsed: crate::runtime_service::BootstrapSeed = serde_json::from_str(&written).unwrap();
+        assert_eq!(parsed.language_language_bundle, bundle);
+
+        let builtin = tempfile::tempdir().unwrap();
+        let builtin_data = builtin.path().join("data");
+        init(Some(builtin_data.to_string_lossy().into_owned()), None)
+            .expect("the built-in seed must init");
+        let written = fs::read_to_string(builtin_data.join("mainnet_seed.seed")).unwrap();
+        let parsed: crate::runtime_service::BootstrapSeed = serde_json::from_str(&written).unwrap();
+        assert!(
+            !parsed.language_language_bundle.trim().is_empty(),
+            "the built-in seed's languageLanguageBundle is present"
         );
     }
 }

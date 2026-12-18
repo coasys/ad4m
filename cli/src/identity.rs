@@ -874,7 +874,9 @@ mod tests {
         );
     }
 
-    /// A seed file of the network named `network`.
+    /// A seed file of the network named `network`. The bundle has source:
+    /// `check_seed_text` refuses whitespace there before it checks the network.
+    /// Same text as the executor's `init` fixture, which exports `init()`.
     fn seed_of(network: &str) -> String {
         let mut seed = serde_json::to_value(rust_executor::runtime_service::BootstrapSeed {
             trusted_agents: vec![],
@@ -883,7 +885,7 @@ mod tests {
             agent_language: String::new(),
             perspective_language: String::new(),
             neighbourhood_language: String::new(),
-            language_language_bundle: String::new(),
+            language_language_bundle: "export async function init() { return {}; }\n".into(),
             identity_store: None,
             network: Default::default(),
         })
