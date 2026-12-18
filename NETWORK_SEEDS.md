@@ -1,24 +1,36 @@
 # Network seeds
 
-This first PR separates the identity store, the hosting index and the Unyt signers per
-network, but all three seeds still share the Holochain bootstrap/relay and the same language
-hashes and language-language bundle — so dev and production can still find each other's
-neighbourhoods and share the link server and file gateway that live inside those bundles —
-until PR 2.
+Each network has its own identity store, hosting index, Unyt signers, link server,
+bootstrap-store gateway, language hashes and language-language bundle. The bootstrap languages
+take their backend URLs from `networks.json` when they are built: their `esbuild.ts` passes
+`bootstrap-languages/network-defines.mjs` to esbuild as `define`, for the network named in
+`AD4M_NETWORK` (default `development`). No bootstrap language source holds a backend URL.
+
+| Branch push | Network | Seed written |
+|---|---|---|
+| `dev` | development | `seeds/development.json` |
+| `staging` | staging | `seeds/staging.json` |
+| `main` | production | `seeds/production.json` |
+
+On every such push that touches `cli/seed_proto.json`, a language it references or
+`networks.json`, the `bootstrap-publish` workflow builds the languages for that branch's
+network, publishes them through that network's language-language (so to its bootstrap-store
+gateway), writes that network's seed and commits it to the same branch (or updates its
+`bootstrap-seed/<branch>` PR when the push is refused). The other seeds are not touched: release
+merges carry each network's seed along unchanged. Holochain bootstrap/relay is still shared.
 
 Every native executor and CLI contains the development, staging and production seeds in
-`seeds/`. `networks.json` is the public service manifest; regenerate a seed with:
+`seeds/`. `networks.json` is the public service manifest; regenerate a seed's profile (keeping its
+languages), or put newly published languages into one seed, with:
 
 ```sh
 node scripts/build-network-seeds.mjs development
+node scripts/build-network-seeds.mjs development --languages <seed written by generate-bootstrap>
 node scripts/build-network-seeds.mjs all --check
+AD4M_NETWORK=staging pnpm exec turbo run build --filter=./bootstrap-languages/language-language
 ```
 
-This never commits. PR 2 will connect per-network language builds to dev/staging/main merges.
-**For this first change, all three seeds deliberately have the same language hashes and
-language-language bundle.** Link-server and bootstrap-store URLs still hard-coded inside those
-bundles do not switch until those languages are built separately in PR 2. The seed descriptor
-reports the intended per-network values, not proof that these legacy bundles use them.
+This never commits.
 
 ## Build default and explicit selection
 
@@ -26,9 +38,9 @@ reports the intended per-network values, not proof that these legacy bundles use
 continue to use `node scripts/network-seed.cjs staging|production`; the production seal still
 requires `PRODUCTION_IDENTITY_STORE_URL` and `PRODUCTION_IDENTITY_STORE_KEYS`, rejects the
 staging store and its keys, and fills the compiled production seed. `seeds/` is the one
-source of seeds. The `bootstrap-publish` workflow commits regenerated seeds to dev
-(or updates its `bootstrap-seed/dev` PR when the push is refused); no other CI job
-auto-commits seeds.
+source of seeds. The `bootstrap-publish` workflow commits each network's seed to its own
+branch (see above); no other CI job auto-commits seeds. The production seal is unchanged:
+the committed production seed has no identity-store keys and the release fills them.
 
 ```sh
 ad4m-executor init --network development
@@ -81,3 +93,7 @@ intentional testing, with a warning.
 - Production store remains `https://store.coasys.id` as #2206 uses; `.app` versus `.id` is
   undecided. No production store key is committed; production sealing must supply it.
 - Production `coasys.app` endpoint names are target configuration, not deployment receipts.
+- Until a branch's first publish run, its seed still holds the languages it had before per-network
+  builds (all three the same). `bootstrap-dev.coasys.app` and `bootstrap.coasys.app` must serve
+  the bootstrap store before the dev and main runs can publish; the release check reads each
+  seed's own gateway, so a production release fails until production's languages are published there.
