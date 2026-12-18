@@ -6,8 +6,10 @@
  * `installCallHarness` is an init script: Playwright serialises it, so it
  * must not reach anything outside its own body. It records every peer
  * connection the page creates and exposes `window.__call` with `join`,
- * `report` and `leave`.
+ * `joined`, `report` and `leave`.
  */
+
+import type { SfuRoomTarget } from "@coasys/ad4m";
 
 /** What the page is told to join. */
 export interface JoinArgs {
@@ -16,6 +18,8 @@ export interface JoinArgs {
   neighbourhoodUrl: string;
   room: string;
   name: string;
+  /** The SFU room of the call's other tabs, as an app reads it from the call's pin. */
+  sfu?: SfuRoomTarget;
   /** The fake camera's size; 320x240 when not given. */
   video?: { width: number; height: number };
 }
@@ -184,6 +188,7 @@ export function installCallHarness(): void {
         neighbourhoodUrl: args.neighbourhoodUrl,
         topology: sfuConfig.mode === "mesh" ? "mesh" : "auto",
         sfuConfig,
+        ...(args.sfu ? { sfu: args.sfu } : {}),
       });
       session.on("topology-changed", (t: string) => { topology = t; });
       session.on("error", (error: any) => { sessionErrors.push(String(error?.message ?? error)); });
@@ -302,6 +307,12 @@ export function installCallHarness(): void {
     };
   }
 
+  /** The session's SFU room once its join is answered, or the join's error; null until then. */
+  function joined(): { room: SfuRoomTarget | null; error: string | null } | null {
+    const room = session?.sfuRoom ?? null;
+    return room || joinError ? { room, error: joinError } : null;
+  }
+
   async function leave(): Promise<void> {
     await session?.leave();
   }
@@ -313,7 +324,7 @@ export function installCallHarness(): void {
       .map((pc) => ({ local: pc.localDescription?.sdp ?? null, remote: pc.remoteDescription?.sdp ?? null }));
   }
 
-  w.__call = { join, report, leave, descriptions };
+  w.__call = { join, joined, report, leave, descriptions };
 }
 
 /** The page every user opens: it loads the SDK's ESM bundle and exposes it. */

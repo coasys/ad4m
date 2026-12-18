@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import type { Server } from "node:http";
 import {
-  BROWSER_KINDS, deviceIdOf, joinCall, launch, openTab, receiveProblems, report, servePage, short,
+  BROWSER_KINDS, deviceIdOf, joinCall, launch, openTab, receiveProblems, report, roomOf, servePage, short,
   type BrowserKind, type BrowserUser, type Launched, type Profile,
 } from "../helpers/sfu/browser/browsers.js";
 import type { PageReport } from "../helpers/sfu/browser/page.js";
@@ -21,7 +21,9 @@ import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
  *
  * One executor without Holochain (`pnpm run prepare-test-local`), managed
  * users, one neighbourhood per scenario; the space's creator sets its call
- * mode, and each tab joins through `createSession` as an app does. A
+ * mode, and each tab joins through `createSession` as an app does: on the
+ * SFU, a tab that joins a call with tabs in it passes their room, as an app
+ * reads it from the call's pin. A
  * browser that cannot start here makes its tests pending, with the reason;
  * with `SFU_BROWSERS_REQUIRED` set (CI) it fails the run instead.
  */
@@ -134,6 +136,8 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
     const { browser } = browsers.get(kind)!;
     const worldUser = world!.users[name];
     const user = await openTab(browser!, kind, name, worldUser.did, pageUrl, profile);
+    // `open` holds this test's tabs, all in this call: the first one's SFU room is the call's.
+    const sfu = topology === "sfu" && open.length > 0 ? await roomOf(open[0]) : undefined;
     open.push(user);
     await joinCall(user, {
       executorUrl: `http://127.0.0.1:${worldUser.port}`,
@@ -141,6 +145,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
       neighbourhoodUrl: world!.url(neighbourhoodName(topology, scenario)),
       room: `browsers-${topology}-${scenario}`,
       name,
+      sfu,
     });
     return user;
   }

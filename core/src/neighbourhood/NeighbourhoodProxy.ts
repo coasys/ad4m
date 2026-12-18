@@ -13,7 +13,6 @@ import { createTelepresenceChannel } from "./MeshManager";
 import { defaultDeviceId } from "./SfuManager";
 import type { ApiClient } from "../apiClient";
 import { agentDid as readAgentDid } from "../agent/statusEntry";
-import { sfuStatusEntry } from "../runtime/sfuStatus";
 
 export class NeighbourhoodProxy {
     #client: NeighbourhoodClient
@@ -115,17 +114,12 @@ export class NeighbourhoodProxy {
     /**
      * Create a WebRTC media session.  Call `session.join(localStream)` to connect.
      *
-     * Reads the caller's DID (`client.agent.status()`) and the local executor's SFU status
-     * (`client.runtime.sfuStatus()`) together; the client keeps both, so a later session
-     * reads them locally. With `topology: "auto"`, a session uses the SFU only when it
-     * is public and hosts every member of the neighbourhood.
+     * Reads the caller's DID (`client.agent.status()`); the client keeps it, so a later
+     * session reads it locally. With `topology: "auto"`, the `sfu` room target or the
+     * neighbourhood's call config decides the topology (see `SessionCreateOptions`).
      */
     async createSession(roomName: string, options?: SessionCreateOptions): Promise<Session> {
-        const [agentDid, sfuStatus] = await Promise.all([
-            readAgentDid(this.#apiClient),
-            // Non-fatal: a session works without the SFU status.
-            sfuStatusEntry(this.#apiClient).then(undefined, (): undefined => undefined),
-        ])
+        const agentDid = await readAgentDid(this.#apiClient)
         if (!agentDid) {
             throw new Error("Cannot create a call session: the executor reports no agent DID")
         }
@@ -139,8 +133,7 @@ export class NeighbourhoodProxy {
             topology: options?.topology ?? "auto",
             sfuConfig: options?.sfuConfig,
             deviceId,
-            localSfuStatus: sfuStatus,
-            sfuServesAllMembers: () => proxy.#client.sfuServesAllMembers(proxy.#pID),
+            sfu: options?.sfu,
             // Mesh needs a signalling channel and presence callbacks.
             // SFU ignores these — they remain unused when the resolved
             // topology selects the SFU path.

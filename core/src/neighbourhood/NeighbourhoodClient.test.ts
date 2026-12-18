@@ -92,6 +92,20 @@ describe("NeighbourhoodClient SFU calls", () => {
     ]);
   });
 
+  it("sends the room target on a join and a resume that name one", async () => {
+    const client = new NeighbourhoodClient("http://localhost:0", undefined, api);
+    const target = { url: "wss://sfu.example.org/sfu", executor: "did:exec:b", roomKey: "k" };
+    FakeWebSocket.sent = [];
+    await client.sfuCallJoin(url, "r", "{}", "laptop", "K1", target);
+    await client.sfuCallResume(url, "r", "P1", target);
+
+    const sfu = FakeWebSocket.sent.filter((m) => m.type.startsWith("sfu."));
+    expect(sfu).toEqual([
+      { type: "sfu.callJoin", params: { neighbourhoodUrl: url, roomName: "r", sdpOffer: "{}", deviceId: "laptop", sessionKey: "K1", target } },
+      { type: "sfu.callResume", params: { neighbourhoodUrl: url, roomName: "r", participantId: "P1", target } },
+    ]);
+  });
+
   it("delivers the executor's replaced notice and each offer with the participant it is for", async () => {
     const client = new NeighbourhoodClient("http://localhost:0", undefined, api);
     const replaced: unknown[] = [];

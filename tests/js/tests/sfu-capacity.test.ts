@@ -1,24 +1,29 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import {
-  joinCall, launch, openTab, receiveProblems, report, servePage,
+  joinCall, launch, openTab, receiveProblems, report, roomOf, servePage,
   type BrowserUser, type Launched,
 } from "../helpers/sfu/browser/browsers.js";
 import type { PageReport } from "../helpers/sfu/browser/page.js";
 import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
 import { InstrumentedClient } from "../helpers/sfu/client.js";
+import { sfuProcessEnv } from "../utils/utils.js";
 
 /**
  * SFU capacity: what the executor spends on calls of growing size, in real
- * Chromium tabs sending a fake camera and microphone through the SFU that runs
- * inside the executor.
+ * Chromium tabs sending a fake camera and microphone through the executor's SFU.
+ * The SFU runs inside the executor, or with `SFU_PROCESS=1` in its child
+ * process (`ad4m-executor sfu-worker`); the test fails when the mode it asked
+ * for is not the one that runs.
  *
  * Per call size, over a steady window after every tab receives every other:
  *
  * - the executor's CPU (its process's CPU time over the window, in percent of
- *   one core);
+ *   one core), with the SFU child's CPU added in process mode and also given
+ *   on its own;
  * - the UDP datagrams the SFU sends per second (RTP, RTCP and ICE), and the
  *   passes its media event loop makes per second (both read from `sfu.status`,
  *   twice, the time apart);
@@ -58,6 +63,7 @@ const MAX_USERS = Math.max(...SIZES);
 /** Per call size, and for the hooks: every join of the largest call, the convergence, the window and the slack. */
 const TEST_TIMEOUT_MS = MAX_USERS * JOIN_TIMEOUT_MS + CONVERGE_TIMEOUT_MS + STEADY_MS + TEST_SLACK_MS;
 const CLK_TCK = Number(execFileSync("getconf", ["CLK_TCK"]).toString().trim());
+const SFU_PROCESS = Object.keys(sfuProcessEnv()).length > 0;
 
 /** User time plus system time of a process, in clock ticks, from `/proc/<pid>/stat`. */
 function cpuTicks(pid: number): number {
@@ -67,23 +73,54 @@ function cpuTicks(pid: number): number {
   return Number(fields[11]) + Number(fields[12]);
 }
 
+/** The parent pid of a process, from `/proc/<pid>/stat`, or null when it is gone. */
+function parentPid(pid: string): number | null {
+  try {
+    const text = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return Number(text.slice(text.lastIndexOf(")") + 2).split(" ")[1]);
+  } catch {
+    return null;
+  }
+}
+
+/** The executor's SFU child (`ad4m-executor sfu-worker`), when it runs one. */
+function sfuWorkerPid(executor: number): number | null {
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry) || parentPid(entry) !== executor) continue;
+    try {
+      if (readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").includes("sfu-worker")) return Number(entry);
+    } catch {
+      // Gone between the listing and the read.
+    }
+  }
+  return null;
+}
+
 interface Measurement {
   participants: number;
   windowS: number;
+  /** The executor's CPU, with its SFU child's in process mode. */
   cpuPercent: number;
+  /** The SFU child's CPU alone, in process mode. */
+  sfuProcessCpuPercent?: number;
   datagramsPerS: number;
   loopIterationsPerS: number;
   cpuMsPerKDatagram: number;
 }
 
 interface PerfMetric {
-  metric: string; value: number; unit: string; better: "lower" | "higher"; params: { participants: number; video: string };
+  metric: string; value: number; unit: string; better: "lower" | "higher";
+  params: { participants: number; video: string; sfu?: "process" };
 }
 
-/** What the nightly history records for one measurement. A run with another camera size starts its own series. */
+/** What the nightly history records for one measurement. A run with another camera size, or with the SFU in its own process, starts its own series. */
 function perfMetrics(m: Measurement): PerfMetric[] {
-  const params = { participants: m.participants, video: `${VIDEO_W}x${VIDEO_H}` };
+  const params = { participants: m.participants, video: `${VIDEO_W}x${VIDEO_H}`, ...(SFU_PROCESS ? { sfu: "process" as const } : {}) };
+  const sfuProcess: PerfMetric[] = m.sfuProcessCpuPercent === undefined ? [] : [
+    { metric: "sfu_capacity.sfu_process_cpu_percent", value: m.sfuProcessCpuPercent, unit: "percent", better: "lower", params },
+  ];
   return [
+    ...sfuProcess,
     { metric: "sfu_capacity.cpu_percent", value: m.cpuPercent, unit: "percent", better: "lower", params },
     { metric: "sfu_capacity.datagrams_per_s", value: m.datagramsPerS, unit: "datagrams/s", better: "higher", params },
     { metric: "sfu_capacity.loop_iterations_per_s", value: m.loopIterationsPerS, unit: "iterations/s", better: "lower", params },
@@ -115,6 +152,8 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
   let server: Server | null = null;
   let pageUrl = "";
   let pid = 0;
+  /** The SFU child, in process mode. */
+  let sfuPid: number | null = null;
   const browsers: Launched[] = [];
   const measurements: Measurement[] = [];
   const userNames = Array.from({ length: MAX_USERS }, (_, i) => `u${i + 1}`);
@@ -128,6 +167,11 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
       neighbourhoods: [{ name: "sfu", owner: "u1", members: userNames, call: { mode: "designated", maxMeshParticipants: 6 } }],
     });
     pid = world.executorPid();
+    // The executor starts its SFU child before its RPC port listens.
+    sfuPid = sfuWorkerPid(pid);
+    if (SFU_PROCESS && sfuPid === null) throw new Error(`SFU_PROCESS=1, but executor ${pid} runs no sfu-worker child`);
+    if (!SFU_PROCESS && sfuPid !== null) throw new Error(`the SFU should run in executor ${pid}, but it has an sfu-worker child (${sfuPid})`);
+    console.log(sfuPid === null ? `    the SFU runs in executor ${pid}` : `    the SFU runs in its own process ${sfuPid}, a child of executor ${pid}`);
   });
 
   after(async function () {
@@ -171,12 +215,15 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
         }
         // Everyone joins one right after the other, as people do at a meeting's start.
         const room = `capacity-${size}-${Date.now()}`;
+        // The first tab opens the call's SFU room; the others join it, as from the call's pin.
+        let sfuRoom: SfuRoomTarget | undefined;
         for (const user of users) {
           const w = world!.users[user.name];
           await within(joinCall(user, {
             executorUrl: `http://127.0.0.1:${w.port}`, token: w.token, neighbourhoodUrl: world!.url("sfu"),
-            room, name: user.name, video: { width: VIDEO_W, height: VIDEO_H },
+            room, name: user.name, video: { width: VIDEO_W, height: VIDEO_H }, sfu: sfuRoom,
           }), JOIN_TIMEOUT_MS, `${user.name}'s join`);
+          sfuRoom ??= await roomOf(user, JOIN_TIMEOUT_MS);
         }
 
         // Until every tab receives every other, from fresh packets and frames.
@@ -203,11 +250,13 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
         if (offAtStart.length > 0) throw new Error(`not on the SFU before the window:\n  ${offAtStart.slice(0, 10).join("\n  ")}`);
         const countersStart = await readCounters();
         const ticksStart = cpuTicks(pid);
+        const sfuTicksStart = sfuPid === null ? 0 : cpuTicks(sfuPid);
         const t0 = performance.now();
         await new Promise((r) => setTimeout(r, STEADY_MS));
         const countersEnd = await readCounters();
         await sfu.disconnect();
         const ticksEnd = cpuTicks(pid);
+        const sfuTicksEnd = sfuPid === null ? 0 : cpuTicks(sfuPid);
         const windowS = (performance.now() - t0) / 1000;
         const reportsEnd = await reports(users);
 
@@ -217,7 +266,8 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
         const lost = problemsOf(users, reportsStart, reportsEnd);
         if (lost.length > 0) throw new Error(`a tab stopped receiving another in the window:\n  ${lost.slice(0, 10).join("\n  ")}`);
 
-        const cpuSeconds = (ticksEnd - ticksStart) / CLK_TCK;
+        const sfuCpuSeconds = (sfuTicksEnd - sfuTicksStart) / CLK_TCK;
+        const cpuSeconds = (ticksEnd - ticksStart) / CLK_TCK + sfuCpuSeconds;
         const datagrams = countersEnd.datagramsSent - countersStart.datagramsSent;
         const iterations = countersEnd.loopIterations - countersStart.loopIterations;
         if (datagrams <= 0 || iterations <= 0) throw new Error(`the SFU counters did not move: ${datagrams} datagrams, ${iterations} iterations`);
@@ -225,13 +275,16 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
           participants: size,
           windowS,
           cpuPercent: (cpuSeconds / windowS) * 100,
+          ...(sfuPid === null ? {} : { sfuProcessCpuPercent: (sfuCpuSeconds / windowS) * 100 }),
           datagramsPerS: datagrams / windowS,
           loopIterationsPerS: iterations / windowS,
           cpuMsPerKDatagram: (cpuSeconds * 1000) / (datagrams / 1000),
         };
         measurements.push(m);
         console.log(
-          `    ${size} participants: executor ${m.cpuPercent.toFixed(1)}% of a core, ${m.datagramsPerS.toFixed(0)} datagrams/s sent, ` +
+          `    ${size} participants: executor ${m.cpuPercent.toFixed(1)}% of a core` +
+            (m.sfuProcessCpuPercent === undefined ? "" : ` (SFU process ${m.sfuProcessCpuPercent.toFixed(1)}%)`) +
+            `, ${m.datagramsPerS.toFixed(0)} datagrams/s sent, ` +
             `${m.loopIterationsPerS.toFixed(0)} loop passes/s, ${m.cpuMsPerKDatagram.toFixed(2)} CPU ms per 1000 datagrams (window ${windowS.toFixed(1)} s)`,
         );
       } finally {

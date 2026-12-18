@@ -13,6 +13,7 @@
  * the renegotiation topic (the server already targets per-DID), applies
  * the offer to the peer's `RTCPeerConnection`, and pushes the answer.
  */
+import type { SfuRoomTarget } from "@coasys/ad4m";
 import type { WebRtcPeer } from "./peer.js";
 import type { InstrumentedClient } from "./client.js";
 import { EventsClient, EventFrame } from "./events.js";
@@ -122,8 +123,12 @@ export interface JoinNode {
 export interface JoinReply {
   sdpAnswer: string;
   participantId: string;
+  /** The room the session is in; its rosters, data and migrations name it. */
+  roomInstance: string;
   redirectTo?: string;
   streamMapping: string[];
+  /** Where the joined room is, with its key: another executor's join takes it as `target`. */
+  room?: SfuRoomTarget;
 }
 
 export interface WiredJoinConfig<N extends JoinNode> {
@@ -134,6 +139,8 @@ export interface WiredJoinConfig<N extends JoinNode> {
   roomName: string;
   /** The nodes a cascade redirect may name. Without them a redirect throws. */
   redirectTargets?: N[];
+  /** The room to join, as the `room` of another member's join gives it. */
+  room?: SfuRoomTarget;
 }
 
 export interface WiredJoin<N extends JoinNode> {
@@ -192,6 +199,7 @@ export async function joinWithRenegotiation<N extends JoinNode>(
         neighbourhoodUrl: cfg.neighbourhoodUrl,
         roomName: cfg.roomName,
         sdpOffer: JSON.stringify(offer),
+        ...(cfg.room ? { target: cfg.room } : {}),
       });
       joinMs += Date.now() - sent;
 

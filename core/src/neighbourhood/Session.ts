@@ -1,4 +1,4 @@
-import { defaultDeviceId, SfuManager, SfuNeighbourhoodApi, type CallEnded } from "./SfuManager"
+import { defaultDeviceId, readIceServers, SfuManager, SfuNeighbourhoodApi, type CallEnded } from "./SfuManager"
 import { agentOfMeshPeer, MeshManager, meshPeerId, type MeshParticipant, type SignallingChannel } from "./MeshManager"
 import type { OnlineAgent } from "../language/Language"
 import type {
@@ -6,7 +6,7 @@ import type {
     SfuDataMessage,
     SfuQualityPreference,
     SfuParticipantInfo,
-    SfuStatus,
+    SfuRoomTarget,
 } from "./SfuTypes"
 
 export type SessionTopology = "mesh" | "sfu" | "auto"
@@ -14,6 +14,12 @@ export type SessionTopology = "mesh" | "sfu" | "auto"
 export type SessionState = "idle" | "joining" | "active" | "leaving" | "closed"
 
 export type SessionEvent =
+    /**
+     * `("mesh")` when a mesh call starts, `("sfu", SfuRoomTarget | null)` when an SFU call
+     * joins a room, and again when a rebuild moves it to another room. The target is the
+     * room's `sfu` option for a member on another executor; `null` when the executor did
+     * not name one.
+     */
     | "topology-changed"
     | "participant-joined"
     | "participant-left"
@@ -31,8 +37,10 @@ export type SessionEvent =
      * `(CallEnded)` — the call ended without a `leave`, and does not come back by itself. The
      * session is idle; show the reason and offer to join again. `reason` is `replaced` when
      * this device joined the call again (another tab) and that join took it over,
-     * `gave-up` when the SFU call could not be rebuilt, and `refused` when the executor said
-     * this session is another agent's.
+     * `gave-up` when the SFU call could not be rebuilt, `refused` when the executor said
+     * this session is another agent's, and `sfu-lost` when the SFU service refused the
+     * call's room on a resume or a rebuild (the service lost the room, or the executor
+     * cannot reach it). After `sfu-lost`, join again from the newest room target.
      */
     | "ended"
     | "error"
@@ -48,6 +56,11 @@ export interface Session {
     join(localStream: MediaStream): Promise<void>
     /** Disconnect from the room. The session returns to idle and can rejoin. */
     leave(): Promise<void>
+    /**
+     * The room of the SFU call: the `sfu` option that a member on another executor passes
+     * to join the same room. `null` on a mesh call and before an SFU call joins.
+     */
+    readonly sfuRoom: SfuRoomTarget | null
     /** Current participants in the room (excluding this session; this agent's other devices included). */
     readonly participants: ReadonlyArray<SfuParticipantInfo>
     /** Subscribe to incoming remote media tracks. Returns an unsubscribe function. */
@@ -86,8 +99,8 @@ export interface SessionCreateOptions {
     topology?: SessionTopology
     neighbourhoodUrl?: string
     /** The neighbourhood's call config. With `topology: "auto"`, its mode decides: any SFU mode
-     *  runs through the SFU, `mesh` stays peer-to-peer. Passing one is the app's statement that
-     *  every member reaches the same SFU.
+     *  runs through the SFU, `mesh` stays peer-to-peer. Without one, "auto" reads the
+     *  executor's config (`sfu.getConfig`) at join.
      *
      *  Its `iceServers` (the executor's `sfu_ice_servers`, as `sfuConfig()` reads them) are a
      *  mesh call's ICE servers. An SFU call reads the executor's again for each new connection,
@@ -99,6 +112,18 @@ export interface SessionCreateOptions {
      * Unset, the browser profile's id (`localStorage`), or one per process outside a browser.
      */
     deviceId?: string
+    /**
+     * The SFU room to join: the target that another member's session reported
+     * (`topology-changed`, `session.sfuRoom`). The executor joins that room on its service,
+     * also when the service is not its own. With `topology: "auto"`, a target selects the SFU.
+     * Without one, the session opens a room of its own, on the service the call policy names,
+     * else on this executor's: pass the target to be in the same room as another member.
+     *
+     * A target whose room has closed opens it again with the same key, so everyone with the
+     * target still meets there. When the executor cannot reach the service
+     * (`sfu-unreachable`), `join()` rejects with an error whose code `sfuRefusal(err)` returns.
+     */
+    sfu?: SfuRoomTarget
 }
 
 interface SessionImplConfig {
@@ -111,6 +136,8 @@ interface SessionImplConfig {
     sfuConfig?: SfuConfig
     /** See `SessionCreateOptions.deviceId`. */
     deviceId?: string
+    /** See `SessionCreateOptions.sfu`. */
+    sfu?: SfuRoomTarget
     /** Signalling channel for mesh topology — required when topology resolves to mesh. It must
      *  speak as this session's peer, {@link meshPeerId} of `agentDid` and the device. */
     channel?: SignallingChannel
@@ -127,13 +154,6 @@ interface SessionImplConfig {
     /** Poll for agents currently online in the neighbourhood.  The
      *  session reconciles the result against its mesh connections. */
     onlineAgents?: () => Promise<OnlineAgent[]>
-    /** Local executor's SFU status. "auto" needs `isPublic`: clients
-     *  that are not on the executor's machine must reach its SFU. */
-    localSfuStatus?: SfuStatus
-    /** Whether every member of the neighbourhood is hosted on the local
-     *  executor, so all of them reach its SFU. "auto" picks the SFU only
-     *  when this resolves true. */
-    sfuServesAllMembers?: () => Promise<boolean>
 }
 
 /**
@@ -221,9 +241,8 @@ function sameDeviceChannel(agentDid: string, device: string, roomId: string): Br
 export function createSession(config: SessionImplConfig): Session {
     const {
         api, roomId, agentDid, neighbourhoodUrl,
-        topology, sfuConfig, deviceId,
+        topology, sfuConfig, deviceId, sfu,
         channel, setOnlineStatus, ownOnlineStatus, onlineAgents,
-        localSfuStatus, sfuServesAllMembers,
     } = config
     const device = deviceId || defaultDeviceId()
     const selfPeer = meshPeerId(agentDid, device)
@@ -265,26 +284,23 @@ export function createSession(config: SessionImplConfig): Session {
     /**
      * Resolve the effective topology.
      *
-     * Explicit "sfu" or "mesh" returns immediately; so does "auto" with an
-     * `sfuConfig`. Otherwise "auto" must not split the call: the SFU path
-     * joins this executor's SFU only, and the mesh path never reaches it.
-     * So it picks the SFU only when the executor says every member of the
-     * neighbourhood is hosted on it and its SFU is public. Anything else,
-     * including a failed check, is mesh.
+     * Explicit "sfu" or "mesh" returns immediately. "auto" with an `sfu`
+     * room target is the SFU: the room is open. Else the mode of the call
+     * config decides: the `sfuConfig` option, or the executor's config. Any
+     * SFU mode is the SFU, `mesh` is mesh. A failed read is mesh, and so is
+     * a config that says the executor's SFU service does not answer: this
+     * join has no room target, so it would go to that service.
      */
     async function resolveTopology(): Promise<"sfu" | "mesh"> {
         if (topology === "sfu") return "sfu"
         if (topology === "mesh") return "mesh"
+        if (sfu) return "sfu"
 
-        if (sfuConfig) {
-            return sfuConfig.mode === "mesh" ? "mesh" : "sfu"
-        }
-
-        if (!localSfuStatus?.isPublic || !sfuServesAllMembers) return "mesh"
         try {
-            return (await sfuServesAllMembers()) ? "sfu" : "mesh"
+            const config = sfuConfig ?? (await api.sfuGetConfig(neighbourhoodUrl))
+            return config.mode === "mesh" || config.serviceUnavailable ? "mesh" : "sfu"
         } catch (err) {
-            console.warn("session: SFU membership check failed, using mesh:", err)
+            console.warn("session: the call config read failed, using mesh:", err)
             return "mesh"
         }
     }
@@ -610,11 +626,18 @@ export function createSession(config: SessionImplConfig): Session {
                     )
                 }
 
+                // The executor's ICE servers, so a mesh call has its TURN
+                // relay too; public STUN when the read fails or is slow.
+                const iceServers = sfuConfig?.iceServers?.length
+                    ? sfuConfig.iceServers
+                    : await readIceServers(api, neighbourhoodUrl)
+                if (destroyed()) throw new Error("Session destroyed")
+
                 const mesh = new MeshManager({
                     channel,
                     callId: roomId,
                     selfId: selfPeer,
-                    iceServers: sfuConfig?.iceServers,
+                    iceServers,
                     onNetworkChange: (cb: () => void) => api.onNetworkChange(cb),
                 })
                 meshManager = mesh
@@ -653,8 +676,9 @@ export function createSession(config: SessionImplConfig): Session {
                 return
             }
 
-            // SFU path — this executor's SFU.
-            const manager = new SfuManager(api, roomId, agentDid, neighbourhoodUrl, sfuConfig, device)
+            // SFU path: the `sfu` target's room, else the room on this executor's service.
+            // The manager emits `topology-changed` with the room when the join lands.
+            const manager = new SfuManager(api, roomId, agentDid, neighbourhoodUrl, sfuConfig, device, sfu)
             sfuManager = manager
             wireSfuEvents(manager)
 
@@ -662,11 +686,23 @@ export function createSession(config: SessionImplConfig): Session {
                 for (const cb of dataListeners) cb(msg)
             })
 
-            await manager.join(localStream)
+            try {
+                await manager.join(localStream)
+            } catch (e) {
+                // The manager has undone its join; the session goes back to idle,
+                // unless the call ended (or the session was destroyed) meanwhile.
+                // Destroying the manager ends the listeners it set up to join.
+                if (!destroyed() && sfuManager === manager) {
+                    if (dataUnsubscribe) { dataUnsubscribe(); dataUnsubscribe = null }
+                    sfuManager = null
+                    setState("idle")
+                    await manager.destroy()
+                }
+                throw e
+            }
             if (destroyed()) throw new Error("Session destroyed")
             // Replaced while joining: the session is idle again.
             if (sfuManager !== manager) return
-            emit("topology-changed", "sfu")
             setState("active")
         },
 
@@ -680,6 +716,10 @@ export function createSession(config: SessionImplConfig): Session {
             if (meshManager) { await meshManager.leave(); meshManager = null }
             if (sfuManager) { await sfuManager.leave(); sfuManager = null }
             setState("idle")
+        },
+
+        get sfuRoom() {
+            return sfuManager?.sfuRoom ?? null
         },
 
         get participants() {

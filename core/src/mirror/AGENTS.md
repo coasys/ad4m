@@ -64,7 +64,7 @@ Each of these values has this one getter.
   - `sfu.status`: fixed for an executor process (`client.runtime.sfuStatus()`); a
     failure is not kept.
   - `agent.get`, `hosting.info` and `perspective.all`: below.
-  `NeighbourhoodProxy.createSession` reads `agent.status` and `sfu.status` together;
+  `NeighbourhoodProxy.createSession` reads `agent.status` only;
   `PerspectiveClient.getNeighbourhoodProxy(uuid)` returns one proxy per uuid, and
   a `perspective-removed` event or `remove()` drops that uuid's proxy.
 - `Entry.watch` keeps a value derived from an entry in step: it is called with the

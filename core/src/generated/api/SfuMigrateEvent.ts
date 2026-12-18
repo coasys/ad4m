@@ -15,6 +15,16 @@ export type SfuMigrateEvent = {
  */
 targetDid: string, neighbourhoodUrl: string, roomName: string, 
 /**
+ * The session the migration is about. Every session of `target_did`
+ * gets it; only this one moves.
+ */
+participantId: string, 
+/**
+ * The room that session is in, as its join reply names it
+ * ([`CallSessionInfo::room_instance`]).
+ */
+roomInstance: string, 
+/**
  * DID of the SFU node the participant should reconnect to.
  */
 migrateToDid: string, };

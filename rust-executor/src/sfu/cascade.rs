@@ -43,9 +43,8 @@ pub fn remote_session_id(participant_id: &str, node_did: &str) -> String {
 }
 
 /// Most sessions one node's announce lists for a room: the most any room
-/// holds on one node (four times the largest `maxMeshParticipants`). A
-/// longer list is cut to this length.
-pub const MAX_ANNOUNCED_SESSIONS: usize = super::service::MAX_MESH_PARTICIPANTS as usize * 4;
+/// holds on one node. A longer list is cut to this length.
+pub const MAX_ANNOUNCED_SESSIONS: usize = super::service::MAX_ROOM_CAPACITY;
 
 /// `"<type> from <sender>"` for a gossip frame that did not decode, read
 /// from whatever of it parses as JSON, for the log line that drops it.

@@ -28,6 +28,7 @@ import { ChildProcess, spawn, execSync } from "node:child_process";
 import { mkdirSync, existsSync, writeFileSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 
 import { InstrumentedClient } from "./client.js";
@@ -195,6 +196,7 @@ function launchClient(
   session: PeerSession,
   args: OrchestratorArgs,
   executorHost: string,
+  room: { executor: string; roomKey: string },
 ): ClientProcess {
   const clientScript = `${machine.adRepoPath}/tests/js/helpers/sfu/multi-machine-client.ts`;
   const remoteOutputDir = "/tmp/sfu-verify";
@@ -205,6 +207,8 @@ function launchClient(
     "--token", session.token,
     "--neighbourhood", NEIGHBOURHOOD_URL,
     "--room", ROOM_NAME,
+    "--executor-did", room.executor,
+    "--room-key", room.roomKey,
     "--duration", String(args.duration),
     "--output-dir", remoteOutputDir,
     "--label", machine.id,
@@ -397,10 +401,14 @@ async function main(): Promise<void> {
     deployClientScript(m);
   }
 
-  // Step 4: Launch clients (parallel)
+  // Step 4: Launch clients (parallel). They join at once, so each gets the
+  // room up front, as members get it from a call's pin: the key opens one
+  // room, which all of them meet in.
   log("Launching clients on all machines...");
+  const { did: executorDid } = await admin.call<{ did: string }>("agent.status");
+  const room = { executor: executorDid, roomKey: randomBytes(32).toString("hex") };
   const clients: ClientProcess[] = machines.map((m, i) =>
-    launchClient(m, sessions[i], args, executorHost),
+    launchClient(m, sessions[i], args, executorHost, room),
   );
 
   // Wait for all clients to finish

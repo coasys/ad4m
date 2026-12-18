@@ -2,13 +2,21 @@
 
 import { ChildProcess, fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type { SfuQualityPreference } from "@coasys/ad4m";
+import type { SfuQualityPreference, SfuRefusal, SfuRoomTarget } from "@coasys/ad4m";
 import type { Command, JoinOptions, Snapshot } from "./protocol.js";
 import type { WorldUser } from "./world.js";
 
 const CHILD = fileURLToPath(new URL("./participant-child.ts", import.meta.url));
 const COMMAND_TIMEOUT_MS = 60_000;
 const START_CRASH_RETRIES = 1;
+
+/** A command the participant process answered with an error. */
+export class CommandError extends Error {
+  /** The executor's refusal code of the session's room (`sfuRefusal`), or null for another error. */
+  constructor(message: string, readonly refusal: SfuRefusal | null) {
+    super(message);
+  }
+}
 
 export class Participant {
   /** How the process ended, when it has: a signal is a crash or a kill, never a clean exit. */
@@ -24,7 +32,7 @@ export class Participant {
       if (!waiter) return;
       this.pending.delete(message.id);
       if (message.ok) waiter.resolve(message.result);
-      else waiter.reject(new Error(`${name}: ${message.error}`));
+      else waiter.reject(new CommandError(`${name}: ${message.error}`, message.refusal ?? null));
     });
     proc.on("exit", (code, signal) => {
       this.exit = { code, signal };
@@ -93,7 +101,7 @@ export class Participant {
 
   join(options: JoinOptions): Promise<void> { return this.send({ kind: "join", options }); }
   open(options: JoinOptions): Promise<void> { return this.send({ kind: "open", options }); }
-  rejoin(): Promise<void> { return this.send({ kind: "rejoin" }); }
+  rejoin(sfu?: SfuRoomTarget): Promise<void> { return this.send({ kind: "rejoin", sfu }); }
   leave(): Promise<void> { return this.send({ kind: "leave" }); }
   mute(media: "audio" | "video"): Promise<void> { return this.send({ kind: "mute", media }); }
   unmute(media: "audio" | "video"): Promise<void> { return this.send({ kind: "unmute", media }); }

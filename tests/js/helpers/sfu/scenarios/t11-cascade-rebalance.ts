@@ -16,6 +16,7 @@
  *      - A migrate event arrived within 15s.
  *      - The event targets one of the participants on node 0.
  *      - The `migrateToDid` points to node 1's DID.
+ *      - `participantId` and `roomInstance` are those of the target's join.
  *
  * This tests the full server-side pipeline: suggest_rebalance →
  * SfuMigrateEvent → pubsub → events_ws → client delivery. The
@@ -33,7 +34,11 @@ import {
   registerClusterSfuMembers,
   clusterJoinNode,
 } from "../users.js";
-import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import {
+  joinWithRenegotiation,
+  JoinReply,
+  RenegotiationWire,
+} from "../renegotiation.js";
 import { EventsClient, EventFrame } from "../events.js";
 
 const ROOM_NAME = "t11-rebalance";
@@ -46,6 +51,8 @@ interface MigrateEvent {
   targetDid: string;
   neighbourhoodUrl: string;
   roomName: string;
+  participantId: string;
+  roomInstance: string;
   migrateToDid: string;
 }
 
@@ -105,6 +112,8 @@ export const t11CascadeRebalance: Scenario = {
 
       // Join ALL peers on node 0 — forces an imbalance.
       const node0 = cluster.nodes[0];
+      // The reply of each peer's join, by its DID.
+      const joined = new Map<string, JoinReply>();
       for (let i = 0; i < PEER_COUNT; i++) {
         const session = sessions[i];
         const peer = new WebRtcPeer(session.label, {
@@ -114,13 +123,14 @@ export const t11CascadeRebalance: Scenario = {
         peers.push(peer);
 
         // No redirect targets: all peers must stay on node 0.
-        const { wire } = await joinWithRenegotiation({
+        const { wire, session: reply } = await joinWithRenegotiation({
           peer,
           node: clusterJoinNode(session, node0, node0.id),
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
         wires.push(wire);
+        joined.set(session.byNode.get(node0.id)!.did, reply);
       }
 
       metrics["peersJoinedOnNode0"] = PEER_COUNT;
@@ -148,6 +158,8 @@ export const t11CascadeRebalance: Scenario = {
                 targetDid: frame.targetDid as string,
                 neighbourhoodUrl: frame.neighbourhoodUrl as string,
                 roomName: frame.roomName as string,
+                participantId: frame.participantId as string,
+                roomInstance: frame.roomInstance as string,
                 migrateToDid: frame.migrateToDid as string,
               };
               migrateReceived.push(evt);
@@ -190,12 +202,20 @@ export const t11CascadeRebalance: Scenario = {
       const correctNeighbourhood =
         migrateResult.neighbourhoodUrl === NEIGHBOURHOOD;
 
+      const target = joined.get(migrateResult.targetDid);
+      const correctSession =
+        target !== undefined &&
+        migrateResult.participantId === target.participantId &&
+        migrateResult.roomInstance === target.roomInstance;
+
       metrics["migrateEvent"] = migrateResult;
+      metrics["sessionCorrect"] = correctSession;
       metrics["targetNodeCorrect"] = correctTarget;
       metrics["roomCorrect"] = correctRoom;
       metrics["neighbourhoodCorrect"] = correctNeighbourhood;
 
-      const allCorrect = correctTarget && correctRoom && correctNeighbourhood;
+      const allCorrect =
+        correctTarget && correctRoom && correctNeighbourhood && correctSession;
 
       const endTime = Date.now();
       return {
@@ -210,7 +230,8 @@ export const t11CascadeRebalance: Scenario = {
             `target=${migrateResult.targetDid.slice(-8)}, ` +
             `migrateTo=${node1Did.slice(-8)}`
           : `T11: migrate event incorrect — ` +
-            `targetCorrect=${correctTarget}, roomCorrect=${correctRoom}`,
+            `targetCorrect=${correctTarget}, roomCorrect=${correctRoom}, ` +
+            `sessionCorrect=${correctSession}`,
         metrics,
         samples,
       };

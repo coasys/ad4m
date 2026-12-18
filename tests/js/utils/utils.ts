@@ -358,6 +358,13 @@ export async function startExecutor(dataPath: string,
     return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath });
 }
 
+/** The SFU mode switch of the suites: with `SFU_PROCESS=1`, every executor
+ *  they start runs its SFU service in a child process (`AD4M_SFU_PROCESS`).
+ *  Unset: in the executor's process. */
+export function sfuProcessEnv(): Record<string, string> {
+    return process.env.SFU_PROCESS === '1' ? { AD4M_SFU_PROCESS: 'true' } : {};
+}
+
 /** The `ad4m-executor` binary the suites run: `EXECUTOR_PATH` if set (as in
  *  the SFU wind tunnel's harness), else this checkout's release build. */
 export function executorBinary(): string {
@@ -401,7 +408,7 @@ export async function spawnExecutor(
             // SIGKILLed or cancelled job, or mocha --exit past a test that never stopped its
             // executor, otherwise leaves it running on the runner. An executor too old to know the
             // variable ignores it.
-            env: { ...process.env, AD4M_EXIT_WITH_PARENT: 'true', ...env },
+            env: { ...process.env, AD4M_EXIT_WITH_PARENT: 'true', ...sfuProcessEnv(), ...env },
         });
     } catch (err) {
         if (logFd !== undefined) {

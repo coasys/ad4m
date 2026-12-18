@@ -8,10 +8,13 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// A neighbourhood's call configuration. Only `mode` and
-/// `maxMeshParticipants` are stored in the neighbourhood (see
-/// `sfu::config_store`); `sfu.getConfig` fills the node fields and
-/// `iceServers` from the executor, and `sfu.setConfig` refuses them.
+/// A neighbourhood's call configuration. Only `mode`,
+/// `maxMeshParticipants` and `service` are stored in the neighbourhood (see
+/// `sfu::config_store`); `sfu.getConfig` fills the node fields,
+/// `executorService` and `iceServers` from the executor, and `sfu.setConfig`
+/// refuses them. The node fields describe the executor's own SFU service and
+/// are unset when `service` names another one, or when the own one does not
+/// answer (`serviceUnavailable`).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -20,8 +23,8 @@ pub struct SfuConfig {
     #[serde(default = "default_mode")]
     #[ts(type = r#""mesh" | "designated" | "gateway" | "cascaded""#)]
     pub mode: String,
-    /// Not stored, and `sfu.setConfig` refuses it: a client always joins
-    /// its own executor's SFU.
+    /// Not stored, and `sfu.setConfig` refuses it: `service` names where
+    /// the rooms live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub designated_peer: Option<String>,
@@ -32,6 +35,26 @@ pub struct SfuConfig {
     /// Maximum participants before mesh is degraded.
     #[serde(default = "default_max_mesh")]
     pub max_mesh_participants: u32,
+    /// The SFU service that the space's rooms live on, a `ws://` or
+    /// `wss://` URL: the public URL of an executor that serves its SFU, a
+    /// member's or not. A join without a room target goes there. Without it
+    /// such a join goes to the joiner's executor's service. Stored in the
+    /// neighbourhood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub service: Option<String>,
+    /// The URL of the SFU service this executor uses, when other executors
+    /// can reach it (`sfu_service_public_url`, or `sfu_service_url`), as
+    /// `sfu.getConfig` reports it. Not stored in the neighbourhood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub executor_service: Option<String>,
+    /// The call lives on the executor's own SFU service, and it did not
+    /// answer `sfu.getConfig`: the node fields are unset because they are
+    /// unknown. Never stored in the neighbourhood.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub service_unavailable: bool,
     /// This node's cascade peers (`--sfu-cascade-peers`), as
     /// `sfu.getConfig` reports them. Not stored in the neighbourhood.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -98,6 +121,9 @@ impl Default for SfuConfig {
             designated_peer: None,
             fallback: default_fallback(),
             max_mesh_participants: default_max_mesh(),
+            service: None,
+            executor_service: None,
+            service_unavailable: false,
             sfu_peers: Vec::new(),
             max_participants_per_node: None,
             preferred_sfu_did: None,
@@ -233,6 +259,12 @@ pub struct SfuMigrateEvent {
     pub target_did: String,
     pub neighbourhood_url: String,
     pub room_name: String,
+    /// The session the migration is about. Every session of `target_did`
+    /// gets it; only this one moves.
+    pub participant_id: String,
+    /// The room that session is in, as its join reply names it
+    /// ([`CallSessionInfo::room_instance`]).
+    pub room_instance: String,
     /// DID of the SFU node the participant should reconnect to.
     pub migrate_to_did: String,
 }
@@ -299,6 +331,10 @@ pub struct SfuResumeResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub roster: Option<SfuResumeRoster>,
+    /// [`CallSessionInfo::room_instance`] of the listed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub room_instance: Option<String>,
 }
 
 impl SfuResumeResult {
@@ -307,14 +343,20 @@ impl SfuResumeResult {
             listed: false,
             offer: None,
             roster: None,
+            room_instance: None,
         }
     }
 
-    pub fn listed(offer: Option<SfuCallRenegotiationOffer>, roster: SfuResumeRoster) -> Self {
+    pub fn listed(
+        offer: Option<SfuCallRenegotiationOffer>,
+        roster: SfuResumeRoster,
+        room_instance: String,
+    ) -> Self {
         Self {
             listed: true,
             offer,
             roster: Some(roster),
+            room_instance: Some(room_instance),
         }
     }
 }
@@ -341,6 +383,10 @@ pub struct SfuResumeRoster {
 pub struct SfuRoomRoster {
     pub neighbourhood_url: String,
     pub room_name: String,
+    /// Which instance of the room name this is
+    /// ([`CallSessionInfo::room_instance`]): a client in another one drops
+    /// the roster.
+    pub room_instance: String,
     /// One sequence for every roster this process publishes: 1 the first
     /// time, then one more on every publish, a resume included. A later
     /// room, and a room created again, continues it, so a roster from an
@@ -393,41 +439,14 @@ pub struct SfuDataMessage {
     pub sender_participant_id: String,
     pub neighbourhood_url: String,
     pub room_name: String,
+    /// [`SfuRoomRoster::room_instance`] of the sender's room.
+    pub room_instance: String,
     /// Label of the data channel.
     pub channel_label: String,
     /// True when the payload is binary (base64-encoded in `data`).
     pub binary: bool,
     /// The payload — UTF-8 text or base64-encoded binary.
     pub data: String,
-}
-
-impl SfuDataMessage {
-    /// Encode `data` as the wire form: base64 when `binary`, else UTF-8
-    /// text (lossy).
-    pub fn new(
-        sender_did: String,
-        sender_participant_id: String,
-        neighbourhood_url: String,
-        room_name: String,
-        channel_label: String,
-        binary: bool,
-        data: &[u8],
-    ) -> Self {
-        let data = if binary {
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data)
-        } else {
-            String::from_utf8_lossy(data).into_owned()
-        };
-        Self {
-            sender_did,
-            sender_participant_id,
-            neighbourhood_url,
-            room_name,
-            channel_label,
-            binary,
-            data,
-        }
-    }
 }
 
 /// Result of a `call_join` — SDP answer + optional cascade redirect +
@@ -439,6 +458,11 @@ pub struct CallSessionInfo {
     pub room_name: String,
     pub neighbourhood_url: String,
     pub participant_id: String,
+    /// Which room of this name the session is in. One name can hold several
+    /// rooms at once, opened by joins that named none, on one service or on
+    /// several; each roster and data message carries the same value. Not a
+    /// secret.
+    pub room_instance: String,
     pub sdp_answer: String,
     /// When set, the join was not served here: the caller should join this
     /// DID's SFU node instead (cascade load redirect). Only a `callJoin` with
@@ -451,4 +475,81 @@ pub struct CallSessionInfo {
     /// For track-to-DID attribution, use the `track_mapping` field on
     /// each renegotiation offer — the SDP mids are assigned there.
     pub stream_mapping: Vec<String>,
+    /// Where the joined room is, with its key: give it to the agents on
+    /// other executors, and they join the same room with it. The executor
+    /// sets it; the service does not. Absent for a redirect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub room: Option<SfuRoomTarget>,
+}
+
+/// The key of an open room. The SFU service makes a random key when a room
+/// opens, and every later join to the room must present it. It is a secret:
+/// its `Debug` form does not show it, so a log line never holds it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SfuRoomKey(String);
+
+impl SfuRoomKey {
+    /// A new random key: 32 random bytes as hex.
+    pub fn random() -> Self {
+        SfuRoomKey(hex::encode(rand::random::<[u8; 32]>()))
+    }
+
+    /// Whether `other` is this key. The time it takes does not depend on
+    /// where the two keys differ.
+    pub fn matches(&self, other: &SfuRoomKey) -> bool {
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+    }
+}
+
+impl From<String> for SfuRoomKey {
+    fn from(key: String) -> Self {
+        SfuRoomKey(key)
+    }
+}
+
+impl std::fmt::Debug for SfuRoomKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SfuRoomKey(..)")
+    }
+}
+
+/// Where a call room is: the SFU service that holds it and the room's key.
+/// A `sfu.callJoin` with a target joins that room. Every successful join
+/// returns the target of its room (`CallSessionInfo.room`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SfuRoomTarget {
+    /// The URL at which other executors reach the service. Absent when the
+    /// service is local only: then only the executor `executor` can join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    /// The DID of the executor whose agent opened the target: the executor
+    /// that runs the service when `url` is absent.
+    pub executor: String,
+    /// The room's key.
+    #[ts(type = "string")]
+    pub room_key: SfuRoomKey,
+}
+
+/// Why an executor refused a join or a resume to a room. The `code` of the
+/// RPC error's `data` ([`SfuRefusalData`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SfuRefusal {
+    /// The target's service is local only, and it is on another executor.
+    SfuUnreachable,
+}
+
+/// The `data` of an RPC error that refused a join or a resume.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SfuRefusalData {
+    pub code: SfuRefusal,
 }

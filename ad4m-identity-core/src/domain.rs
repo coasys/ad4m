@@ -137,6 +137,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         owner: "server link language",
         scheme: Scheme::DomainField,
     },
+    Domain {
+        name: "coasys:sfu-join:v1",
+        signs: "an agent's statement that lets one executor join or resume its call session on an SFU service",
+        owner: "SFU",
+        scheme: Scheme::DomainField,
+    },
 ];
 
 /// The labels: strings that enter a hash or a key derivation. No key signs

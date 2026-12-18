@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
 
+use super::local_members;
 use super::PerspectiveInstance;
 use crate::languages::capability::Capability;
 use crate::languages::language::Language;
@@ -95,8 +96,10 @@ impl PerspectiveInstance {
     /// Local delivery is already done when this runs. The send is skipped
     /// when the language has no broadcast adapter, and when the
     /// neighbourhood's members were all verified local
-    /// ([`crate::sfu::config_store::every_member_local`]): remote delivery
-    /// could then reach nobody local delivery did not.
+    /// ([`local_members::every_member_local`]): remote delivery could then
+    /// reach nobody local delivery did not. When the queue is empty and the
+    /// verdict is due, the drain task checks the members again
+    /// ([`local_members::check`]), behind the sends.
     ///
     /// Errors only when the queue is full — the send was refused rather
     /// than piled onto a blocked language.
@@ -110,7 +113,7 @@ impl PerspectiveInstance {
             return Ok(());
         }
         if let Some(url) = shared_url {
-            if crate::sfu::config_store::every_member_local(url) {
+            if local_members::every_member_local(url) {
                 return Ok(());
             }
         }
@@ -137,18 +140,38 @@ impl PerspectiveInstance {
         // Spawned under the queue's lock, so the handle is in place before
         // the task can look at the queue (and clear it when done).
         let this = self.clone();
+        let shared_url = shared_url.map(str::to_string);
         let drain = crate::rt::spawn(async move {
             let mut language = language;
+            let mut checked = false;
             loop {
                 let next = {
                     let mut queue = this.language_broadcasts.lock().unwrap();
+                    let teardown = this.is_teardown.load(Ordering::Acquire);
                     match queue.pending.pop_front() {
-                        Some(payload) if !this.is_teardown.load(Ordering::Acquire) => payload,
+                        Some(payload) if !teardown => Some(payload),
+                        None if !teardown
+                            && !checked
+                            && shared_url.as_deref().is_some_and(local_members::check_due) =>
+                        {
+                            None
+                        }
                         _ => {
                             queue.drain = None;
                             break;
                         }
                     }
+                };
+                let Some(next) = next else {
+                    // The queue is empty: check the members once, then
+                    // look at the queue again.
+                    checked = true;
+                    if let Some(url) = &shared_url {
+                        if let Err(e) = local_members::check(&this, url).await {
+                            log::debug!("The member check of {url} failed: {e}");
+                        }
+                    }
+                    continue;
                 };
                 // A slow language call holds this task, never the RPCs that
                 // queued behind it — they already answered.

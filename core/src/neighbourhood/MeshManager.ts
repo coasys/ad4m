@@ -1020,6 +1020,8 @@ export class MeshManager {
             senderParticipantId: from,
             neighbourhoodUrl: "",
             roomName: this.callId,
+            // A mesh call is one room: it has no instances.
+            roomInstance: "",
             channelLabel: message.label,
             binary: message.binary,
             data: message.data,

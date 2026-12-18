@@ -8,7 +8,7 @@ An **executor service** is a Rust module inside the executor that is not a langu
 
 ## Parts
 - [AI service](ai.md): models on endpoints, one-click local AI, AI tasks, AI sessions and the OpenAI-compatible `/v1` API.
-- [SFU](sfu.md): the WebRTC media server in the executor for neighbourhood calls, and cascades of SFUs.
+- [SFU](sfu.md): the WebRTC media server for neighbourhood calls, in the executor, its child process or another executor, and cascades of SFUs.
 - [Holochain service](holochain.md): the embedded conductor that Holochain languages and the Unyt DNA run on.
 - [Billing and hosting](billing-and-hosting.md): compute credits per managed agent, host rates, top-ups through the Unyt DNA.
 
@@ -19,7 +19,7 @@ Email and the **runtime service** (bootstrap seed, trust and friend lists, notif
 | Service | Global | RPC handlers | Reached by languages |
 |---|---|---|---|
 | AI | `AIService::global_instance()` | `api/ai_ws.rs` (`ai.*`), `api/openai_compat/` (`/v1`) | no |
-| SFU | `get_sfu_service()` | `api/sfu_ws.rs` (`sfu.*`) | no |
+| SFU | `get_sfu_client()` | `api/sfu_ws.rs` (`sfu.*`) | no |
 | Holochain | `get_holochain_service()` and two softer accessors | none of its own | yes, 15 ops |
 | Billing / Unyt | free functions in `billing.rs`, `unyt_service.rs` | `api/hosting_ws.rs` (`hosting.*`), `runtime.unyt*`, `runtime.setHostRates` | not directly; the Unyt app through the Holochain ops |
 | Email | `EmailService` | through user signup and login | no |
@@ -35,7 +35,7 @@ The order in which `run()` starts the services is on [Executor startup](../start
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): `run()`, `holochain_signal_receiver`, `build_sfu_gossip`.
+- [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): `run()`, `holochain_signal_receiver`.
 - [rust-executor/src/ai_service/](../../../../rust-executor/src/ai_service), [rust-executor/src/sfu/](../../../../rust-executor/src/sfu), [rust-executor/src/holochain_service/](../../../../rust-executor/src/holochain_service).
 - [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs), [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs), [rust-executor/src/email_service.rs](../../../../rust-executor/src/email_service.rs).
 - [rust-executor/src/runtime_service/mod.rs](../../../../rust-executor/src/runtime_service/mod.rs): `BootstrapSeed`, `RuntimeService`; [runtime_service_extension.rs](../../../../rust-executor/src/runtime_service/runtime_service_extension.rs): its ops; [api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): `runtime.*`.

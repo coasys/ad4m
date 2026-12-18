@@ -28,7 +28,11 @@
 //! cascade at all.  AD4M-side production will live in a higher layer
 //! that wraps neighbourhood signals.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use log::{info, warn};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::cascade::CascadeSignal;
@@ -99,5 +103,83 @@ impl CascadeGossip for NoopGossip {
     }
     fn max_participants_per_node(&self) -> u32 {
         self.max_participants_per_node
+    }
+}
+
+/// The cascade settings of an SFU node, from the executor's config. The
+/// service builds its gossip transport from them with [`Self::build`], in
+/// the process the service runs in.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SfuGossipConfig {
+    /// `--sfu-local-did`. Unset: the node is `self`, with no cascade.
+    pub local_did: Option<String>,
+    /// `--sfu-max-participants-per-node`.
+    pub max_participants_per_node: u32,
+    /// `--sfu-cascade-listen` (`host:port`). Unset: no cascade.
+    pub cascade_listen: Option<String>,
+    /// `--sfu-cascade-peers`, each `did=host:port`.
+    pub cascade_peers: Vec<String>,
+}
+
+impl SfuGossipConfig {
+    /// The transport these settings ask for: a [`tcp::TcpGossip`] when a
+    /// local DID and a listen address are set, else a [`NoopGossip`]. A
+    /// listen address that does not parse or bind gives a [`NoopGossip`]
+    /// and a warning.
+    pub async fn build(&self) -> Arc<dyn CascadeGossip> {
+        let max = self.max_participants_per_node;
+        let Some(local_did) = self.local_did.clone() else {
+            return Arc::new(NoopGossip::new("self".to_string(), max));
+        };
+        let Some(listen) = self.cascade_listen.as_ref() else {
+            return Arc::new(NoopGossip::new(local_did, max));
+        };
+        let bind_addr: std::net::SocketAddr = match listen.parse() {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!(
+                    "SFU cascade listen `{}` parse error: {} — running standalone",
+                    listen, e
+                );
+                return Arc::new(NoopGossip::new(local_did, max));
+            }
+        };
+        let peers: Vec<tcp::GossipPeer> = self
+            .cascade_peers
+            .iter()
+            .filter_map(|entry| {
+                let (did, addr) = entry.split_once('=')?;
+                let addr: std::net::SocketAddr = addr.parse().ok()?;
+                Some(tcp::GossipPeer {
+                    did: did.to_string(),
+                    addr,
+                })
+            })
+            .collect();
+        info!(
+            "SFU cascade: local_did={}, listen={}, {} peer(s)",
+            local_did,
+            bind_addr,
+            peers.len()
+        );
+        match tcp::TcpGossip::start(local_did.clone(), max, bind_addr, peers).await {
+            Ok(gossip) => gossip as Arc<dyn CascadeGossip>,
+            Err(e) => {
+                warn!(
+                    "SFU cascade gossip failed to start: {} — running standalone",
+                    e
+                );
+                Arc::new(NoopGossip::new(local_did, max))
+            }
+        }
+    }
+
+    /// The DIDs of the configured cascade peers.
+    pub fn peer_dids(&self) -> Vec<String> {
+        self.cascade_peers
+            .iter()
+            .filter_map(|entry| entry.split_once('=').map(|(did, _)| did.to_string()))
+            .collect()
     }
 }
