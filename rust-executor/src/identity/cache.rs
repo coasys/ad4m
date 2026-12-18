@@ -1787,8 +1787,7 @@ impl KelCache {
                 }
                 other => other?,
             };
-            let reached = match self.accept(scid, &page.head, &events).await
-            {
+            let reached = match self.accept(scid, &page.head, &events).await {
                 // The head disagrees with the cached log below this page: read the store's log
                 // from seq 0 up to the head's seq once, so a rival event of its that holds is
                 // recorded as a fork wherever it sits.
@@ -3367,7 +3366,10 @@ pub(crate) mod tests {
         let store = FakeStore::new(log.events.clone());
         let cache = in_memory(vec![store.key.multikey()]);
         cache.refresh(&store, &log.scid()).await.unwrap();
-        assert_eq!(cache.chain(&log.scid()).await.unwrap().unwrap().head().seq, 1);
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            1
+        );
         // Seq 1 is held as a valid coasys/1 event: no later format there.
         *store.raw_tail.lock().unwrap() =
             Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
@@ -3383,7 +3385,10 @@ pub(crate) mod tests {
         // Signed and above the head: the later format is named.
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
         assert_eq!(err.later_format(), Some((2, "coasys/2".to_string())));
-        assert_eq!(cache.chain(&log.scid()).await.unwrap().unwrap().head().seq, 1);
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            1
+        );
     }
 
     /// The pages before the one that holds a later-format event were accepted already; that
