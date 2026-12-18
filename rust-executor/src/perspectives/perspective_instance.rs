@@ -12730,15 +12730,9 @@ mod tests {
 
         let mut perspective = setup().await;
         perspective
-            .add_sdna(
-                "Task".to_string(),
-                String::new(),
-                SdnaType::SubjectClass,
-                Some(task_shape_shacl()),
-                &AgentContext::main_agent(),
-            )
+            .register_shape_json(&task_shape_shacl(), &AgentContext::main_agent())
             .await
-            .expect("add_sdna");
+            .expect("register Task");
         let gate = EvalGate::request(Duration::from_secs(30), None);
         let stop = gate.stop();
         let bound = BoundStop::bind(&stop);
