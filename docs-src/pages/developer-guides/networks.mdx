@@ -1,0 +1,116 @@
+# Networks and network seeds
+
+An AD4M **network** is one set of public services that executors, CLIs and apps talk to. There are three:
+
+| Network | Purpose | Default data folder |
+|---|---|---|
+| `development` | everyday development and testing | `~/.ad4m-dev` |
+| `staging` | release candidates | `~/.ad4m-staging` |
+| `production` | public releases | `~/.ad4m` |
+
+Agents on different networks do not share an identity store, a hosting index, Unyt signers or language bundles. The three networks can run side by side on one computer, because each has its own data folder.
+
+## `networks.json`: the public service manifest
+
+`networks.json` in the repository root lists the public endpoints of each network. Only public URLs and public keys belong in it. Each network has these fields:
+
+| Field | Meaning |
+|---|---|
+| `identityStore.url`, `identityStore.keys` | the identity store and the public keys it signs with |
+| `holochainBootstrap`, `holochainRelay` | Holochain bootstrap and relay servers |
+| `hostingIndex` | the hosting index the CLI and executor use by default |
+| `linkServer` | the link server |
+| `bootstrapStoreGateway` | the gateway that serves the bootstrap store (language bundles) |
+| `unytTrustedSigners` | the Unyt signers the executor trusts |
+| `webApp` | the web app of the network |
+
+A value that starts with `TODO` is not decided yet; the `todo` list in the file says why.
+
+## Compiled seeds
+
+`networks.json` is the input. The output is one **seed** per network in `seeds/`:
+
+- `seeds/development.json`, `seeds/staging.json`, `seeds/production.json`: each holds the network's services from `networks.json` plus the hashes of its bootstrap languages and its language-language bundle.
+- `seeds/default-network.txt`: the network a build uses when none is selected.
+- `seeds/test-vectors/`: the canonicalization test vectors (see below).
+
+Every native executor and CLI compiles in all three seeds. `default-network.txt` chooses the default; it does not choose which seeds are compiled. Every seed field is required: a seed file that lacks one does not parse, and the executor refuses it rather than fill it from a default.
+
+## Selecting a network
+
+```sh
+ad4m-executor init --network development
+ad4m-executor run --network development
+```
+
+- `--network` works on `init`, `run` and `config print`. `AD4M_NETWORK` is its fallback; the flag wins.
+- Without a selection, the build's default network is used. A production-default build stays production.
+- Explicit selection is allowed on a production-default build, with a warning.
+- A process cannot switch network after selection. Use the same selection for `init` and `run`.
+- An explicit data path cannot reuse a folder that another network has initialized.
+- Only `development` accepts Unyt trust and transport overrides from the environment (`AD4M_UNYT_TRUSTED_SIGNERS` and URL overrides), with a warning. `staging` and `production` refuse them.
+- Production identity-store settings stay pinned to the compiled production seed.
+- The CLI's default hosting index comes from the selected seed.
+
+## Sealing release builds
+
+Release jobs seal a build to one network with:
+
+```sh
+node scripts/network-seed.cjs staging      # or production
+```
+
+The production seal requires `PRODUCTION_IDENTITY_STORE_URL` and `PRODUCTION_IDENTITY_STORE_KEYS`. It refuses the staging store and its keys, and fills them into the compiled production seed. The committed production seed has no identity-store keys; only a sealed release has them.
+
+## Runtime descriptor and seed hash
+
+`runtime.info` includes a required `network` descriptor: the network name, `seedHash`, the Holochain bootstrap and relay URLs, the hosting index, the identity store, the link server, the bootstrap-store gateway and the trusted Unyt signers. Effective Holochain configuration overrides are shown in the descriptor. The hash identifies the seed, not the process configuration.
+
+`seedHash` uses canonicalization **v1**:
+
+- UTF-8 compact JSON, object keys sorted recursively by UTF-8 byte order, arrays in their original order, serde_json string escaping.
+- Booleans and null are kept. Numbers are refused (seeds have no numeric fields).
+- No final newline. This is a restricted contract, not general RFC 8785.
+- The result is `sha256:<lowercase hex>`. Example: `{}` hashes to `sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`.
+
+Whitespace and object-key order do not change the hash. Array order and exact bundle and string contents do.
+
+## How clients use the seed hash
+
+One URL can answer for different networks over time (an executor restart on the same port can put another network behind it). So clients key what they keep by seed hash:
+
+- The TypeScript client (`core/src/apiClient.ts`) reads `runtime.info.network.seedHash` on every socket. The persistent mirror cache (`core/src/mirror/Mirror.ts`) keys on it; when the seed changes, the held data is not used, and while no seed hash is known, the persistent cache is not read.
+- The Rust client (`rust-client/src/connect.rs`) stores session tokens per executor URL + seed hash + app. A token minted on one network is never presented to another. Older keys without a seed hash are ignored.
+
+## Per-network languages
+
+Each network has its own link server, bootstrap-store gateway, bootstrap-language hashes and language-language bundle. The bootstrap languages take their backend URLs from `networks.json` when they are built: their `esbuild.ts` passes `bootstrap-languages/network-defines.mjs` to esbuild as `define`, for the network named in `AD4M_NETWORK` (default `development`). No bootstrap language source holds a backend URL.
+
+| Branch push | Network | Seed written |
+|---|---|---|
+| `dev` | development | `seeds/development.json` |
+| `staging` | staging | `seeds/staging.json` |
+| `main` | production | `seeds/production.json` |
+
+On every such push that touches `cli/seed_proto.json`, a language it references or `networks.json`, the `bootstrap-publish` workflow builds the languages for that branch's network, publishes them through that network's language-language (so to its bootstrap-store gateway), writes that network's seed and commits it to the same branch (or updates its `bootstrap-seed/<branch>` PR when the push is refused). The other seeds are not touched: release merges carry each network's seed along unchanged. No other CI job commits seeds. `seeds/` is the one source of seeds.
+
+## Regenerating seeds
+
+```sh
+node scripts/build-network-seeds.mjs development   # rewrite one seed's profile from networks.json, keeping its languages
+node scripts/build-network-seeds.mjs development --languages <seed written by generate-bootstrap>   # put newly published languages into one seed
+node scripts/build-network-seeds.mjs all --check   # fail if any committed seed is stale
+AD4M_NETWORK=staging pnpm exec turbo run build --filter=./bootstrap-languages/language-language   # build a language for one network
+```
+
+The script never commits.
+
+## Current limits
+
+- All three networks share the Holochain bootstrap and relay.
+- Until a branch's first publish run, its seed holds the languages it had before per-network builds, the same in all three seeds. `bootstrap-dev.coasys.app` and `bootstrap.coasys.app` must serve the bootstrap store before the `dev` and `main` runs can publish. The release check reads each seed's own gateway, so a production release fails until production's languages are published there.
+- The development hosting index `https://hosting-dev.coasys.app` runs in test-signer mode (private Unyt network seed `coasys-dev-hf-1`). Its signed provision carries that payment network's modifiers; the AD4M seed is not a second source of Unyt DNA modifiers.
+- The development identity-store key is the head key that `store-dev.coasys.app` serves. If it is replaced, update `networks.json` and regenerate the development seed.
+- Staging uses the live `*.ad4m.dev` services and the current worker gateway; `*-staging.coasys.app` services are not live.
+- The production store is `https://store.coasys.id`; `.app` versus `.id` is not decided. No production store key is committed; the production seal supplies it.
+- Production `coasys.app` endpoint names are target configuration, not confirmed deployments.

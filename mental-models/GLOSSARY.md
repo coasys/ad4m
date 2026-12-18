@@ -206,6 +206,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Neighbourhood expression** (`NeighbourhoodExpression`, `DecoratedNeighbourhoodExpression`, `bootstrap-languages/neighbourhood-language/`): The signed `Neighbourhood { link_language, meta }` that the system language with the alias `neighbourhood` stores. Example: "Publishing stores the neighbourhood expression and gives its URL." [Neighbourhood and perspective languages](languages/other-kinds/neighbourhood-and-perspective-languages.md)
 
+**Network** (`networks.json`, `seeds/<network>.json`): One set of public services (`development`, `staging`, `production`) that an executor is selected for; its seed and seed hash identify it. Example: "The dev build runs on the development network." [Networks](agents/executor/networks.md)
+
 **Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 
 **Operator** (`Principal::Operator`): The administrator role of the executor, which the caller who presents the admin credential holds, and so does a key login of the operator record's identity. On an executor with no admin credential, a caller with no token on a loopback listener holds it. The operator is not an agent and acts as the main agent. Example: "Only the operator can start multi-user mode." [Operator and main agent](agents/access/operator-and-main-agent.md)
