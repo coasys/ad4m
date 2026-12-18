@@ -9,7 +9,7 @@ in memory; the library renews it through the frame.
 import { getAd4mConnect } from "@coasys/connect";
 
 const { core, client } = getAd4mConnect({
-  appId: "my-app", // the id the platform registry lists your origins under
+  appId: "my-app", // your app's id, kept with the grant
   endpoints: { authDomain: "https://coasys.id" },
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 });
@@ -22,7 +22,7 @@ Options:
 
 | Option | Meaning |
 | --- | --- |
-| `appId` | The app's id in the platform registry (`GET /v1/connect/apps/{appId}`). The executor accepts a login only from one of the app's registered origins. |
+| `appId` | The app's id (letters, digits, `-`, `_`, `.`; at most 64). The executor keeps it with the grant. A web login never gets the operator role. |
 | `endpoints.authDomain` | Where the Connect frame lives. Required. |
 | `capabilities` | What the app asks for. |
 | `appInfo` | Name, description and icon the frame shows. Default: the page's title. |

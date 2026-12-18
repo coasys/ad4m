@@ -22,7 +22,7 @@ export type AppEndpoints = {
 };
 
 export type Ad4mConnectOptions = {
-  /** The app's id in the platform registry, which lists the origins it may run on. */
+  /** The app's id, kept with the grant: letters, digits, `-`, `_` and `.`, at most 64. */
   appId: string;
   endpoints: AppEndpoints;
   capabilities: CapabilityInput[];

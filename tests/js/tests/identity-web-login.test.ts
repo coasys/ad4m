@@ -1,8 +1,8 @@
 /**
  * A web login end to end (Coasys Connect): a page signs in with the person's browser key, the
  * executor answers a one-time code, and the page redeems it with its PKCE verifier. One executor
- * with no Holochain, a real identity-store this suite starts, the centralized agent language, and
- * a fake app registry (`GET /v1/connect/apps/{appId}`) the executor is pointed at.
+ * with no Holochain, a real identity-store this suite starts, and the centralized agent language.
+ * No app registry is read: a web login never gets the operator role.
  *
  * The person's identity is made by the identity-client holder on the executor. The browser key
  * lives here, in JS, as in the Connect frame: it claims the holder's offer at the store with its
@@ -11,10 +11,10 @@
  *
  * Needs `pnpm run prepare-test-local` first (the centralized agent language).
  */
+import WS from "ws";
 import { expect } from "chai";
 import crypto from "crypto";
 import fs from "fs";
-import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { ChildProcess } from "child_process";
@@ -96,35 +96,6 @@ class BrowserKey {
     }
 }
 
-/** An app registry on loopback: the one app, its origins, and every path asked for. */
-class FakeRegistry {
-    readonly asked: string[] = [];
-    private readonly server = http.createServer((req, res) => {
-        this.asked.push(req.url!);
-        res.setHeader("content-type", "application/json");
-        if (req.url === `/v1/connect/apps/${APP_ID}`) {
-            res.end(JSON.stringify({ origins: [APP_ORIGIN], firstParty: false }));
-        } else {
-            res.statusCode = 404;
-            res.end(JSON.stringify({ error: "unknown app" }));
-        }
-    });
-
-    constructor(readonly port: number) {}
-
-    get url(): string {
-        return `http://127.0.0.1:${this.port}`;
-    }
-
-    start(): Promise<void> {
-        return new Promise((resolve) => this.server.listen(this.port, "127.0.0.1", resolve));
-    }
-
-    stop(): Promise<void> {
-        return new Promise((resolve) => this.server.close(() => resolve()));
-    }
-}
-
 /** The message of the refusal `call` ends in, or null when it succeeds. */
 async function refusal(call: () => Promise<unknown>): Promise<string | null> {
     return call().then(
@@ -142,7 +113,6 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
     this.timeout(600_000);
 
     let store: IdentityStore;
-    let registry: FakeRegistry;
     let holder: Holder;
     let node: { dataPath: string; ports: number[]; process: ChildProcess | null; client: Ad4mClient };
     let did = "";
@@ -188,11 +158,9 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         fs.writeFileSync(SEED_PATH, JSON.stringify(seed));
         buildIdentityTools();
 
-        const [storePort, registryPort] = await getFreePorts(2);
-        registerPorts([storePort, registryPort]);
+        const [storePort] = await getFreePorts(1);
+        registerPorts([storePort]);
         store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-web-login"), storePort);
-        registry = new FakeRegistry(registryPort);
-        await registry.start();
 
         const ports = await getFreePorts(3);
         registerPorts(ports);
@@ -203,7 +171,7 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
             false, undefined, undefined, undefined, undefined, false, undefined, undefined,
             false,          // runHolochain
             true,           // sharedStores
-            { ...store.executorEnv(), AD4M_IDENTITY_REGISTRY_URL: registry.url },
+            store.executorEnv(),
         );
         const client = new Ad4mClient(baseUrl(ports[0]));
         await client.agent.generate("passphrase");
@@ -218,9 +186,8 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         await holder?.stop();
         if (node?.process) await quitExecutor(node.process, node.ports[0]);
         if (node) deregisterPorts(node.ports);
-        await registry?.stop();
         await store?.stop();
-        if (store) deregisterPorts([store.port, registry.port]);
+        if (store) deregisterPorts([store.port]);
     });
 
     it("links a browser key held in JS: it claims the holder's offer, the holder lists it as a browser", async () => {
@@ -257,13 +224,12 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         expect(page.events).to.have.length(2);
     });
 
-    it("answers a code, not a token, to a web statement; the registry was asked for the app", async () => {
+    it("answers a code, not a token, to a web statement", async () => {
         const answer = await login();
         expect(answer.code).to.be.a("string").that.is.not.empty;
         expect(answer).to.not.have.property("token");
         const now = Math.floor(Date.now() / 1000);
         expect(answer.expiresAt).to.be.within(now, now + 61);
-        expect(registry.asked).to.include(`/v1/connect/apps/${APP_ID}`);
     });
 
     it("redeems the code with the verifier: a working session of the browser key, once", async () => {
@@ -290,9 +256,18 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         expect(await refusal(() => node.client.agent.redeemCode(code, verifier))).to.contain("code");
     });
 
-    it("refuses an origin the registry does not list for the app, and an app it does not know", async () => {
-        expect(await refusal(() => login(OTHER_ORIGIN))).to.contain("origin");
-        expect(await refusal(() => login(APP_ORIGIN, "no-such-app"))).to.contain("origin");
+    it("refuses to redeem a code from another origin, and the refusal spends the code", async () => {
+        const { code, verifier } = await login();
+        // A socket that opens with another page's `Origin` header, as a browser on that page would.
+        class FromOtherOrigin extends WS {
+            constructor(url: string) {
+                super(url, { headers: { origin: OTHER_ORIGIN } });
+            }
+        }
+        const other = new Ad4mClient(baseUrl(node.ports[0]), undefined, { webSocketImpl: FromOtherOrigin as any });
+        expect(await refusal(() => other.agent.redeemCode(code, verifier))).to.contain("code");
+        expect(await refusal(() => node.client.agent.redeemCode(code, verifier))).to.contain("code");
+        other.close();
     });
 
     it("renews the session for its own origin and refuses a renewal from another origin", async () => {
