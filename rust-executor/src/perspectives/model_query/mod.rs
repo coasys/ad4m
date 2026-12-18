@@ -122,6 +122,7 @@ mod round_trip_tests;
 mod selection_guard_tests;
 pub(crate) mod shape;
 mod sparql_builder;
+pub(crate) use sparql_builder::default_guard_on_reifier;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]

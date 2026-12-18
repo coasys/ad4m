@@ -531,6 +531,17 @@ pub(super) struct LinkGuard<'a> {
     pub(super) include_unverified: Option<bool>,
 }
 
+/// The default guard's checks on `reifier` (any status, verified links only): what a
+/// model query with no `linkStatus` and no `includeUnverified` requires. For reads outside
+/// model queries that must count the same links, such as the interpretation seed.
+pub(crate) fn default_guard_on_reifier(reifier: &str) -> String {
+    LinkGuard {
+        status: None,
+        include_unverified: None,
+    }
+    .on_reifier(reifier)
+}
+
 impl<'a> LinkGuard<'a> {
     /// The guard a query asks for.
     pub(super) fn of(query: &'a ModelQueryInput) -> Self {

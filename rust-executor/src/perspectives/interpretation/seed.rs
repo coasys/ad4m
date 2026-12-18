@@ -125,19 +125,33 @@ pub(crate) fn build_seed(
     graph: &SeedGraph,
     budget_tokens: usize,
 ) -> Seed {
-    let mut scope: Vec<&String> = graph.scope.iter().collect();
+    let scope: Vec<&String> = graph.scope.iter().collect();
+    // Focus entries go first, one at a time: there are at most `FOCUS_ROWS`.
     let mut focus = scope.len().min(FOCUS_ROWS);
     loop {
         let seed = render(existing, graph, &scope, focus);
         if seed.tokens <= budget_tokens || scope.is_empty() {
             return seed;
         }
-        if focus > 0 {
-            focus -= 1;
+        if focus == 0 {
+            break;
+        }
+        focus -= 1;
+    }
+    // Then the oldest scope rows: the longest newest-first prefix that fits. A seed only
+    // grows with its rows, so a binary search finds it in O(log n) renders instead of
+    // one render per dropped row. `fits` is the longest prefix known to fit (the empty
+    // one is always returned), `over` the shortest known not to.
+    let (mut fits, mut over) = (0, scope.len());
+    while over - fits > 1 {
+        let mid = fits + (over - fits) / 2;
+        if render(existing, graph, &scope[..mid], 0).tokens <= budget_tokens {
+            fits = mid;
         } else {
-            scope.pop();
+            over = mid;
         }
     }
+    render(existing, graph, &scope[..fits], 0)
 }
 
 /// The title and class of a row, from `existing` or the ancestors read apart.
@@ -342,12 +356,16 @@ pub(crate) fn activity_of(
         if values.is_empty() {
             continue;
         }
+        // Only the links the model query's activity order counts (its default guard),
+        // so the seed orders rows as `order: activity` does.
+        let out_guard = crate::perspectives::model_query::default_guard_on_reifier("?r");
+        let in_guard = crate::perspectives::model_query::default_guard_on_reifier("?r2");
         let query = format!(
             "SELECT ?s (MAX(?ts) AS ?a) WHERE {{ VALUES ?s {{ {values} }} \
              {{ ?s ?p ?o . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s ?p ?o )>> . \
-                ?r <ad4m://ontology/timestamp> ?ts . }} UNION \
+                ?r <ad4m://ontology/timestamp> ?ts .{out_guard} }} UNION \
              {{ ?x ?q ?s . ?r2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?x ?q ?s )>> . \
-                ?r2 <ad4m://ontology/timestamp> ?ts . }} }} GROUP BY ?s"
+                ?r2 <ad4m://ontology/timestamp> ?ts .{in_guard} }} }} GROUP BY ?s"
         );
         let rows: Vec<Value> = match perspective
             .sparql_query(query)
@@ -380,8 +398,12 @@ fn containment_parents(
         if values.is_empty() {
             continue;
         }
-        let query =
-            format!("SELECT ?p ?c WHERE {{ VALUES ?c {{ {values} }} ?p <{HAS_CHILD}> ?c . }}");
+        // A containment link counts only when verified, as in the default model reads.
+        let guard = crate::perspectives::model_query::default_guard_on_reifier("?r");
+        let query = format!(
+            "SELECT DISTINCT ?p ?c WHERE {{ VALUES ?c {{ {values} }} ?p <{HAS_CHILD}> ?c . \
+             ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?p <{HAS_CHILD}> ?c )>> .{guard} }}"
+        );
         let rows: Vec<Value> = match perspective
             .sparql_query(query)
             .map_err(|e| e.to_string())
@@ -731,6 +753,27 @@ pub(crate) mod tests {
         assert!(!outline.contains("(s://39)"), "the oldest row goes");
     }
 
+    /// The search keeps what dropping one oldest row at a time kept: for every budget,
+    /// the longest newest-first prefix that fits.
+    #[test]
+    fn a_seed_over_budget_keeps_the_longest_prefix_that_fits() {
+        let (existing, graph) = flat(60);
+        let scope: Vec<&String> = graph.scope.iter().collect();
+        let full = render(&existing, &graph, &scope, 0).tokens;
+        for budget in (0..=full).step_by((full / 40).max(1)) {
+            let seed = build_seed(&existing, &graph, budget);
+            let mut linear = scope.len();
+            while linear > 0 && render(&existing, &graph, &scope[..linear], 0).tokens > budget {
+                linear -= 1;
+            }
+            assert_eq!(
+                seed,
+                render(&existing, &graph, &scope[..linear], 0),
+                "budget {budget}"
+            );
+        }
+    }
+
     #[test]
     fn an_ancestor_from_an_earlier_source_stays_in_view() {
         let (existing, mut graph) = flat(2);
@@ -850,6 +893,54 @@ pub(crate) mod tests {
         assert_eq!(
             seed.json["outline"].as_str().unwrap(),
             "- [Topic] Topic A (run://a)\n  - [Note] A note (other://n1)"
+        );
+    }
+
+    // A link that does not verify counts for neither the activity order nor the
+    // containment outline, as in the default model reads: a forged `about` to the
+    // older topic does not make it newest, and a forged `has_child` gives no parent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unverified_link_moves_no_row_in_the_seed() {
+        let (mut p, shapes, ctx) =
+            setup_perspective_no_llm(&[("Topic", TOPIC_SDNA), ("Note", NOTE_SDNA)]).await;
+        let topic = &shapes[0];
+        seed_instance(&mut p, &ctx, topic, "run://a", "Topic A").await;
+        pause().await;
+        seed_instance(&mut p, &ctx, topic, "run://b", "Topic B").await;
+        pause().await;
+        let forged = |source: &str, predicate: &str, target: &str| crate::types::LinkExpression {
+            author: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            data: crate::types::Link {
+                source: source.to_string(),
+                predicate: Some(predicate.to_string()),
+                target: target.to_string(),
+            },
+            proof: crate::types::ExpressionProof {
+                key: "#key".to_string(),
+                signature: "00".to_string(),
+            },
+            status: Some(crate::types::LinkStatus::Shared),
+        };
+        p.sparql_store
+            .add_link(&forged("other://x", "ns://about", "run://a"))
+            .unwrap();
+        p.sparql_store
+            .add_link(&forged("run://a", HAS_CHILD, "run://b"))
+            .unwrap();
+
+        let existing = existing_instance_context(&p, &shapes, None).await.unwrap();
+        let links = existing_relation_links(&p, &shapes).await.unwrap();
+        let graph = read_seed_graph(&p, &shapes, &existing, &links, "run://", None).await;
+        assert_eq!(
+            graph.scope,
+            vec!["run://b", "run://a"],
+            "the forged link does not make A newest"
+        );
+        assert!(
+            !graph.parents.contains_key("run://b"),
+            "a forged has_child is no parent: {:?}",
+            graph.parents
         );
     }
 
