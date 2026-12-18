@@ -780,7 +780,7 @@ pub async fn login(
         }
     };
     let key = admitted_key(service, statement).await?;
-    let operator_allowed = web.as_ref().map_or(true, |(_, first_party)| *first_party);
+    let operator_allowed = web.as_ref().is_none_or(|(_, first_party)| *first_party);
     let role = role_for(service, &statement.scid, &key, operator_allowed).await?;
 
     let (what, session_role) = match role {
