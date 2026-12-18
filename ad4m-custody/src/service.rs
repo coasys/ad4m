@@ -2387,10 +2387,10 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
         Ok(holder) => holder,
         Err(screen) => return answer(reply, Ok(screen)),
     };
-    // A host is asked before the person unlocks anything: one that is closed, full or not a host
+    // A host is asked before the person unlocks anything: one that is closed or not a host
     // costs no passphrase.
     let cloud = match target {
-        Some(target) => match cloud_prelude(target, &did, vault, address, rx, reply).await {
+        Some(target) => match cloud_prelude(target, vault, address, rx, reply).await {
             Some(cloud) => Some(cloud),
             None => return,
         },
@@ -2473,18 +2473,17 @@ struct CloudJoin<H> {
 
 /// Reads what the host says of itself (`host.info`). `None` when the host refuses the join (a
 /// screen said why) or the window cancelled meanwhile (answered). The host's sign-up policy alone
-/// decides who joins: nothing here checks the person's email. `did` is asked with, so a join of
-/// the person's that is still pending does not make a full host refuse its retry.
+/// decides who joins: nothing here checks the person's email. Whether it is full is left to
+/// `host.join`, which admits the person's own pending join and refuses the rest.
 async fn cloud_prelude<H: ExecutorRpc>(
     target: CloudTarget<H>,
-    did: &str,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
 ) -> Option<CloudJoin<H>> {
     let asked = tokio::select! {
-        info = crate::cloud::info(&target.rpc, did) => Some(info),
+        info = crate::cloud::info(&target.rpc) => Some(info),
         () = wait_cancel(vault, address, rx) => None,
     };
     let Some(info) = asked else {
@@ -13211,10 +13210,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_that_is_full_is_refused_before_anything_is_opened() {
+    async fn a_full_host_is_asked_to_join_and_its_refusal_is_shown() {
         let (executor, vault) = holder_with_head();
-        let (target, _host) = host_with("anyone", true);
-        let (address, mut rx, mut reply, _window, first) = opened();
+        let (target, host) = host_with("anyone", true);
+        host.refuse("host.join", 403, "host-full: no room");
+        let (address, mut rx, mut reply, window, first) = opened();
         let ((), shown) = tokio::join!(
             link_with(
                 &executor,
@@ -13226,13 +13226,16 @@ mod tests {
                 &CLOCK,
                 OfferKind::Node
             ),
-            async { first.await.unwrap().unwrap() }
+            async {
+                first.await.unwrap().unwrap();
+                window.step(StepInput::WaitClaim).await
+            }
         );
         assert!(
             matches!(&shown, Screen::Failed { message } if message.contains("is full")),
             "{shown:?}"
         );
-        assert!(executor.rpc().rpc().called("identity.openOffer").is_empty());
+        assert_eq!(host.called("host.join").len(), 1);
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
     }
 
@@ -13434,12 +13437,10 @@ mod tests {
         let (address, mut rx, mut reply, window, first) = opened();
         let (cancel, cancelled) = oneshot::channel();
         window.tx.send(Request::Cancel(cancel)).unwrap();
-        let cloud =
-            cloud_prelude(target, "did:scid:x", &vault, &address, &mut rx, &mut reply).await;
+        let cloud = cloud_prelude(target, &vault, &address, &mut rx, &mut reply).await;
         assert!(cloud.is_none());
         assert_eq!(first.await.unwrap(), Err(CustodyError::NoStep));
         assert_eq!(cancelled.await.unwrap(), None);
-        assert_eq!(host.called("host.info")[0]["didScid"], "did:scid:x");
     }
 
     /// A host that holds `host.join` open: the window's cancel ends the step at once, not after

@@ -608,8 +608,9 @@ them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connecti
 `host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
 the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
 the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
-an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed, full
-or not a host is refused before the person unlocks anything.
+an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed or not
+a host is refused before the person unlocks anything. `host.info` takes no identity; a full host
+refuses at `host.join`.
 
 **Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
 `https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`
@@ -620,8 +621,8 @@ state, so the app holds no copy.
 **The tenant session is the app's, not the service's.** The app signs in to a host with its own
 executor's `agent.signSessionStatement` under `coasys:session`. The token stays in the page's memory
 and never reaches a store or storage. Usage, leaving, export and import all go through that one
-session. A host that holds a tenant answers every call except reading, exporting, usage and leaving
-with `not-admitted`, and the app then shows the held state. The host side is in
+session. A host that holds a tenant answers every call except reading, exporting, usage, leaving and
+`host.join` (which promotes a held tenant) with `not-admitted`, and the app then shows the held state. The host side is in
 `mental-models/agents/executor/tenants.md`.
 
 ## Known limits

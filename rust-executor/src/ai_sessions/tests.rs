@@ -1285,6 +1285,46 @@ async fn a_turn_inside_a_tool_call_leaves_no_running_step_when_its_sessions_move
     assert!(!running_for_test(&session.id));
 }
 
+/// A move dropped while it waits for the first of two turns has aborted both: no turn of the
+/// agent is left running with nothing to end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_dropped_mid_wait_has_aborted_every_turn_of_the_agent() {
+    setup();
+    let old = "did:key:alice-a40";
+    let alice = user(old, everything());
+    let sessions = [create(&alice), create(&alice)];
+    for session in &sessions {
+        send_go(
+            &alice,
+            session,
+            tooling(
+                Scripted::answering(vec![calls("wait", json!({}))]),
+                Arc::new(Stuck),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(first_step(old, &session.id).await.status, Some(Running));
+    }
+    let mut moving = Box::pin(service::cancel_turns_of(old));
+    let _ = futures::poll!(moving.as_mut());
+    drop(moving);
+    let store = ai_session_store();
+    for session in &sessions {
+        poll("a turn of the dropped move was not aborted", || {
+            store
+                .messages(Some(old), &session.id, 100, None)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.role == AiSessionMessageRole::Tool && m.status == Some(Interrupted))
+        })
+        .await;
+    }
+    // The next move finds nothing running.
+    drop(service::cancel_turns_of(old).await.unwrap());
+    assert!(sessions.iter().all(|s| !running_for_test(&s.id)));
+}
+
 /// A send paused after it created its reply and before its task registered, when its agent's
 /// sessions move: the move waits for the send, ends the turn it started, and refuses new sends
 /// meanwhile. The reply is not left `running` without a task, and the moved session takes
@@ -1499,95 +1539,6 @@ async fn a_move_waits_for_a_finished_turn_to_save_its_reply() {
     assert_eq!(row.status, Some(Done), "{row:?}");
 }
 
-/// A store whose last sweep fails.
-struct SweepFails;
-
-impl super::store::AiSessionStore for SweepFails {
-    fn create_session(
-        &self,
-        s: &super::types::AiSession,
-    ) -> Result<(), deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.create_session(s)
-    }
-    fn session(
-        &self,
-        o: Option<&str>,
-        id: &str,
-    ) -> Result<Option<super::types::AiSession>, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.session(o, id)
-    }
-    fn session_any(
-        &self,
-        id: &str,
-    ) -> Result<Option<super::types::AiSession>, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.session_any(id)
-    }
-    fn sessions(
-        &self,
-        o: Option<&str>,
-    ) -> Result<Vec<super::types::AiSession>, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.sessions(o)
-    }
-    fn update_session(
-        &self,
-        o: Option<&str>,
-        id: &str,
-        u: &super::types::AiSessionUpdate,
-    ) -> Result<bool, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.update_session(o, id, u)
-    }
-    fn delete_session(
-        &self,
-        o: Option<&str>,
-        id: &str,
-    ) -> Result<bool, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.delete_session(o, id)
-    }
-    fn append_message(
-        &self,
-        o: Option<&str>,
-        id: &str,
-        sid: &str,
-        role: AiSessionMessageRole,
-        content: &serde_json::Value,
-        status: Option<super::types::AiTurnStatus>,
-    ) -> Result<Option<super::types::AiSessionMessage>, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.append_message(o, id, sid, role, content, status)
-    }
-    fn message(
-        &self,
-        o: Option<&str>,
-        id: &str,
-    ) -> Result<Option<super::types::AiSessionMessage>, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.message(o, id)
-    }
-    fn finish_message(
-        &self,
-        o: Option<&str>,
-        id: &str,
-        status: super::types::AiTurnStatus,
-        error: Option<&str>,
-        patch: Option<&serde_json::Value>,
-    ) -> Result<bool, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.finish_message(o, id, status, error, patch)
-    }
-    fn messages(
-        &self,
-        o: Option<&str>,
-        sid: &str,
-        limit: u32,
-        before: Option<i64>,
-    ) -> Result<Vec<super::types::AiSessionMessage>, deno_core::error::AnyError> {
-        super::store::DbAiSessionStore.messages(o, sid, limit, before)
-    }
-    fn interrupt_running(
-        &self,
-        _session_id: Option<&str>,
-    ) -> Result<(u64, Vec<super::types::AiSessionMessage>), deno_core::error::AnyError> {
-        Err(anyhow::anyhow!("the store is busy"))
-    }
-}
-
 /// A final sweep that fails stops the move of that agent's rows: the sessions stay with the
 /// old owner and the move reports it, so a retry runs it again.
 #[tokio::test(flavor = "multi_thread")]
@@ -1597,7 +1548,7 @@ async fn a_failed_final_sweep_leaves_the_sessions_with_their_owner() {
     let (old, new) = ("did:key:alice-a37", "did:key:alice-a37-new");
     let alice = user(old, everything());
     let session = create(&alice);
-    super::store::set_ai_session_store(Some(Arc::new(SweepFails)));
+    super::store::FAILING_SWEEPS.store(1, Ordering::SeqCst);
 
     let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
     assert!(
@@ -1610,7 +1561,6 @@ async fn a_failed_final_sweep_leaves_the_sessions_with_their_owner() {
     // The refusal of sends ended with the failed move.
     assert!(service::MOVING.lock().unwrap().is_empty());
 
-    super::store::set_ai_session_store(Some(Arc::new(super::store::DbAiSessionStore)));
     let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
     assert!(failed.is_empty(), "{failed:?}");
     assert!(store.session(Some(new), &session.id).unwrap().is_some());

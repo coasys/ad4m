@@ -97,3 +97,40 @@ async fn a_closed_host_makes_no_account_by_email_and_password() {
     assert_eq!(made["success"], json!(true), "{made}");
     forget_the_choice();
 }
+
+/// New sign-ups per client address share the budget of `host.join`; the operator has none, and
+/// another address has its own.
+#[tokio::test]
+async fn email_sign_ups_have_a_budget_per_client_address() {
+    let executor = Executor::start().await;
+    choose(SignupPolicy::Anyone);
+    let from = |ip: &str| {
+        let mut ctx = RequestContext::for_session(
+            Session::for_test(Principal::Anonymous).with_caps(anonymous_capabilities_when(true)),
+        );
+        ctx.client_ip = Some(ip.to_string());
+        Arc::new(ctx)
+    };
+    let (busy, quiet) = (from("198.51.100.77"), from("198.51.100.78"));
+    for _ in 0..crate::hosting::tenants::JOINS_PER_HOUR {
+        let made = executor
+            .call("user.create", credentials(), &busy)
+            .await
+            .expect("inside the budget");
+        assert_eq!(made["success"], json!(true), "{made}");
+    }
+    let err = expect_code(
+        executor.call("user.create", credentials(), &busy).await,
+        429,
+        "user.create past the budget",
+    );
+    assert!(err.message.starts_with("rate-limited"), "{}", err.message);
+    for session in [&quiet, &executor.admin()] {
+        let made = executor
+            .call("user.create", credentials(), session)
+            .await
+            .expect("another address, and the operator");
+        assert_eq!(made["success"], json!(true), "{made}");
+    }
+    forget_the_choice();
+}

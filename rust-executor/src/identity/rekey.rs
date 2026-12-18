@@ -136,16 +136,32 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
 /// AI sessions, compute log and payment requests of every DID in `retired` to `new`. Returns the places that did not move; the others still move.
 pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     let mut failed: Vec<String> = Vec::new();
+    // A turn still running for `did` could not settle its rows once the session is `new`'s:
+    // each is ended (and its destructors have run) before anything of `did` moves, and no send
+    // for `did` is admitted until the move is done. A DID whose turns cannot be ended moves
+    // nothing at all and is reported undone, so the start-up pass (or the rejoin's retry) runs
+    // it again from the same place.
+    let mut movable: Vec<&String> = Vec::new();
+    let mut guards = Vec::new();
+    for did in retired {
+        match crate::ai_sessions::service::cancel_turns_of(did).await {
+            Ok(guard) => {
+                movable.push(did);
+                guards.push(guard);
+            }
+            Err(e) => failed.push(format!("the AI turns of {did} did not end: {e:#}")),
+        }
+    }
     for instance in crate::perspectives::all_perspectives() {
         let handle = instance.persisted.snapshot();
-        if !retired.iter().any(|did| handle.is_owned_by(did)) {
+        if !movable.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }
         let moved = crate::perspectives::update_perspective_with(&handle.uuid, |h| {
             if let Some(owners) = h.owners.as_mut() {
                 let mut moved: Vec<String> = Vec::with_capacity(owners.len());
                 for owner in owners.drain(..) {
-                    let owner = if retired.contains(&owner) {
+                    let owner = if movable.contains(&&owner) {
                         new.to_string()
                     } else {
                         owner
@@ -164,19 +180,7 @@ pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<Stri
     }
 
     let db = db_backend();
-    for did in retired {
-        // A turn still running for `did` could not settle its rows once the session is `new`'s:
-        // each is ended (and its destructors have run) before the move, and no send for `did` is
-        // admitted until the move is done.
-        // When a turn's rows cannot be settled the rows stay with `did` and this move is
-        // reported undone, so the start-up pass (or the rejoin's retry) runs it again.
-        let _no_new_turns = match crate::ai_sessions::service::cancel_turns_of(did).await {
-            Ok(guard) => guard,
-            Err(e) => {
-                failed.push(format!("the AI turns of {did} did not end: {e:#}"));
-                continue;
-            }
-        };
+    for did in movable {
         if let Err(e) = db.move_notification_owner(did, new) {
             failed.push(format!("the notifications of {did}: {e}"));
         }
@@ -189,6 +193,7 @@ pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<Stri
             ));
         }
     }
+    drop(guards);
     failed
 }
 
