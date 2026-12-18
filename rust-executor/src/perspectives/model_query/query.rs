@@ -223,6 +223,7 @@ pub(super) fn order_fully_pushable(
                 if name == "timestamp"
                     || name == "createdAt"
                     || name == "updatedAt"
+                    || name == ACTIVITY_ORDER_KEY
                     || shape
                         .properties
                         .iter()
@@ -433,6 +434,12 @@ fn total_from_short_page(
         offset => Some(offset + rows),
     }
 }
+
+/// The order key that sorts instances by last activity ([`SortKey::Activity`]):
+/// the newest link an instance is the source or the target of. A row that an
+/// earlier run wrote, a row changed since, and a node a new row attached to
+/// all count as recent.
+pub const ACTIVITY_ORDER_KEY: &str = "activity";
 
 /// Execute a model query against the Oxigraph store.
 ///
@@ -788,6 +795,14 @@ pub(super) async fn execute_model_query_inner(
     // taken one of its parent's places. That is the same trade `limit_per_anchor` has always made,
     // and the alternative — fetching a level whole to filter it — is what the limit exists to avoid.
     let scope_needs_phases = anchor_limit.is_some() || walk.is_some();
+    // Last activity is read in the store only (it counts the links that point
+    // to a row, which hydration does not read), so an `activity` order always
+    // takes the two-phase plan.
+    let order_by_activity = query_input
+        .order
+        .as_ref()
+        .and_then(|o| o.first())
+        .is_some_and(|(key, _)| key == ACTIVITY_ORDER_KEY);
 
     // Keyset cursor (`after`), top-level queries only: `Some(None)` = first
     // page in cursor mode, `Some(Some(c))` = continue after `c`. Only the
@@ -821,6 +836,7 @@ pub(super) async fn execute_model_query_inner(
     let sparql_pagination = if walk_order.is_some() {
         None
     } else if scope_needs_phases
+        || order_by_activity
         || keyset.is_some()
         || (can_push_pagination && (query_input.limit.is_some() || query_input.offset.is_some()))
     {
@@ -836,6 +852,8 @@ pub(super) async fn execute_model_query_inner(
                 let key = &order[0].0;
                 if key == "timestamp" || key == "createdAt" || key == "updatedAt" {
                     SortKey::Timestamp
+                } else if key == ACTIVITY_ORDER_KEY {
+                    SortKey::Activity
                 } else if let Some(prop) = shape
                     .properties
                     .iter()
