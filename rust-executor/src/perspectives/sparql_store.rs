@@ -2675,32 +2675,6 @@ impl SparqlStore {
         Ok(true)
     }
 
-    /// [`Self::write_link`] with the verdict a link row persisted
-    /// ([`crate::db::LinkRow::verdict`], the web executor's rebuild): trusted because the row
-    /// keeps only what this store itself last wrote, versioned with the judge that decided
-    /// it. Writes the verdict back instead of judging the proof again.
-    fn write_link_kept(&self, link: &LinkExpression, verdict: &LinkVerdict) -> Result<(), Error> {
-        let status = link.status.as_ref().ok_or_else(|| {
-            anyhow!(
-                "Refusing to store link without an explicit local/shared status: {} -[{}]-> {}",
-                link.data.source,
-                link.data.predicate.as_deref().unwrap_or(""),
-                link.data.target
-            )
-        })?;
-        refuse_link_metadata(link)?;
-        let _writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let mut tx = self.store.start_transaction()?;
-        let delta = added_delta(&tx, std::slice::from_ref(link))?;
-        write_link_quads_kept(&mut tx, link, status, verdict)?;
-        tx.commit()?;
-        self.note_write(delta);
-        Ok(())
-    }
-
     /// Insert triples for a link into the store, as this executor's own write:
     /// the proof was created during the call that writes it (`addLink`,
     /// `addLinks`, `linkMutations`, `updateLink`, a `commitBatch` — and every
@@ -4019,21 +3993,31 @@ impl SparqlStore {
         &self,
         links: Vec<(LinkExpression, bool, Option<LinkVerdict>)>,
     ) -> Result<(), Error> {
-        self.clear()?;
-        for (link, own, verdict) in &links {
-            if refuse_link_metadata(link).is_err() {
-                log::warn!(
-                    "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
-                    link.data.source,
-                    link.data.predicate.as_deref().unwrap_or(""),
-                    link.data.target
-                );
-                continue;
+        {
+            let _writer = self
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.start_transaction()?;
+            tx.clear_graph(GraphNameRef::DefaultGraph)?;
+            for (link, own, verdict) in &links {
+                if refuse_link_metadata(link).is_err() {
+                    log::warn!(
+                        "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    );
+                    continue;
+                }
+                let status = explicit_status(link)?;
+                match verdict {
+                    Some(verdict) => write_link_quads_kept(&mut tx, link, status, verdict)?,
+                    None => write_link_quads(&mut tx, link, status, *own)?,
+                }
             }
-            match verdict {
-                Some(verdict) => self.write_link_kept(link, verdict)?,
-                None => self.insert_link_triples(link, *own)?,
-            }
+            tx.commit()?;
+            self.note_write(WriteDelta::Other);
         }
         // wasm32 stores are in memory: there is no flush and nothing to flush.
         #[cfg(not(target_arch = "wasm32"))]
@@ -5380,6 +5364,37 @@ mod tests {
         let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
         no_status.status = None;
         assert!(svc.reload(vec![new, no_status]).is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
+    }
+
+    /// [`SparqlStore::reload_rows`] is one transaction too: a kept-verdict row and a
+    /// fresh-judged row written before a row without a status are rolled back with the
+    /// clear, and the old link stays.
+    #[test]
+    fn a_reload_of_rows_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let kept = make_link(&signer, "ad4m://kept", "ad4m://p", "ad4m://t");
+        let fresh = make_link(&signer, "ad4m://fresh", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc
+            .reload_rows(vec![
+                (kept, false, Some(LinkVerdict::Valid)),
+                (fresh, false, None),
+                (no_status, false, Some(LinkVerdict::Valid)),
+            ])
+            .is_err());
 
         let sources: Vec<String> = svc
             .get_all_links(&EvalStop::none())
