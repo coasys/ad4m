@@ -206,7 +206,7 @@ describe("Agent scale: one executor, many agents", function () {
           const email = `agent-scale-${agents}-${i}@example.com`;
           const created = await timed(() => admin.agent.createUser(email, PASSWORD));
           expect(created.value.success, `createUser ${email}: ${created.value.error}`).to.equal(true);
-          await admin.runtime.setUserFreeAccess(email, true);
+          await admin.runtime.setUserFreeAccess(created.value.did, true);
           const login = await timed(() => admin.agent.loginUser(email, PASSWORD));
           expect(login.value, `loginUser ${email}`).to.be.a("string").and.not.equal("");
           createMs.push(created.ms);

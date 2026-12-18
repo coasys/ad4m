@@ -1,8 +1,12 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
+import type { JsonValue } from "../generated/api/serde_json/JsonValue"
+import type { SfuStatus } from "../generated/api/SfuStatus"
+import type { Live } from "../mirror/Mirror"
+import { sfuStatusEntry } from "./sfuStatus"
 
 export class RuntimeClient {
     #apiClient: ApiClient
@@ -13,6 +17,16 @@ export class RuntimeClient {
 
     async info(): Promise<RuntimeInfo> {
         return this.#apiClient.call('runtime.info', {})
+    }
+
+    /**
+     * Whether this executor can relay media to remote participants: `public`, behind NAT
+     * (`nat`) or `unknown`. Fixed for an executor process, so one value is kept per client
+     * and read again after a reconnect; an answer sent before a reconnect is not kept, and
+     * the reader gets the value read after it. A failure (the SFU is not running yet) is not kept: the next read asks again.
+     */
+    sfuStatus(): Live<SfuStatus> {
+        return sfuStatusEntry(this.#apiClient)
     }
 
     async tlsDomain(): Promise<string | null> {
@@ -216,8 +230,8 @@ export class RuntimeClient {
         return this.#apiClient.call('user.list', {})
     }
 
-    async userWalletAddress(email: string): Promise<string | null> {
-        return this.#apiClient.call('user.wallet', { email })
+    async userWalletAddress(did: string): Promise<string | null> {
+        return this.#apiClient.call('user.wallet', { did })
     }
 
     async emailTestModeEnable(): Promise<boolean> {
@@ -241,7 +255,7 @@ export class RuntimeClient {
         return (await this.#apiClient.call('user.emailTest', { action: 'set-expiry', email, verificationType, expiresAt })) === true
     }
 
-    // ---- Unyt / mHOT methods ----
+    // ---- Unyt / HoloFuel (HF) methods ----
 
     async unytAgentKey(): Promise<string> {
         return this.#apiClient.call('runtime.unytAgentKey', {})
@@ -251,11 +265,11 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.unytHotAgentPubkey', {})
     }
 
-    async unytWalletBalance(): Promise<string> {
+    async unytWalletBalance(): Promise<JsonValue> {
         return this.#apiClient.call('runtime.unytWalletBalance', {})
     }
 
-    async unytWalletHistory(page?: number, perPage?: number): Promise<string> {
+    async unytWalletHistory(page?: number, perPage?: number): Promise<JsonValue> {
         return this.#apiClient.call('runtime.unytWalletHistory', { page, perPage })
     }
 
@@ -270,20 +284,53 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.setUnytMembraneProof', { proof })
     }
 
-    async unytReinstallDna(): Promise<{ success: boolean; message: string }> {
+    /** Hands the hosting index's `request-membrane-proof` answer to the executor. It checks the
+     *  proof (trusted signer, signature, our agent key, the DNA hash), stores config and proof as
+     *  one value and installs the Unyt DNA in the background. Poll {@link unytStatus}.
+     *  `replace: true` removes an installed cell of another or an unknown DNA (its local source
+     *  chain is lost); without it such a join is refused with 409. */
+    async unytJoin(provision: Record<string, unknown>, replace?: boolean): Promise<UnytJoinResult> {
+        return this.#apiClient.call('runtime.unytJoin', replace === undefined ? { provision } : { provision, replace })
+    }
+
+    /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. */
+    async unytStatus(): Promise<UnytStatus> {
+        return this.#apiClient.call('runtime.unytStatus', {})
+    }
+
+    async unytReinstallDna(): Promise<boolean> {
         return this.#apiClient.call('runtime.unytReinstallDna', {})
     }
 
-    async unytSendHot(recipient: string, amount: string): Promise<{ success: boolean; message: string }> {
+    /** Returns the proposal hash of the transfer. */
+    async unytSendHot(recipient: string, amount: string): Promise<string> {
         return this.#apiClient.call('runtime.unytSendHot', { recipient, amount })
     }
 
-    async setUserCredits(email: string, amount: number): Promise<boolean> {
-        return this.#apiClient.call('user.credits', { email, amount })
+    /** Sets up a private test network as its progenitor: the credit-limit rules, the global
+     *  definition and the HF unit. Only the executor whose Unyt key is the DNA's
+     *  `progenitor_pubkey` can do it. Answers `{ globalDefinition, units }`. */
+    async unytInitializeNetwork(): Promise<JsonValue> {
+        return this.#apiClient.call('runtime.unytInitializeNetwork', {})
     }
 
-    async setUserFreeAccess(email: string, enabled: boolean): Promise<boolean> {
-        return this.#apiClient.call('user.freeAccess', { email, enabled })
+    /** The proposals other agents made to this wallet that still wait for a commitment. */
+    async unytIncomingProposals(): Promise<JsonValue[]> {
+        return this.#apiClient.call('runtime.unytIncomingProposals', {})
+    }
+
+    /** Commits this wallet to an incoming proposal (it pays once the proposer accepts).
+     *  Moves funds: needs the admin credential. Returns the commitment hash. */
+    async unytCommit(proposal: string): Promise<string> {
+        return this.#apiClient.call('runtime.unytCommit', { proposal })
+    }
+
+    async setUserCredits(did: string, amount: number): Promise<boolean> {
+        return this.#apiClient.call('user.credits', { did, amount })
+    }
+
+    async setUserFreeAccess(did: string, enabled: boolean): Promise<boolean> {
+        return this.#apiClient.call('user.freeAccess', { did, enabled })
     }
 
     async setHostRates(rates: HostRate[]): Promise<boolean> {

@@ -18,6 +18,8 @@ jest.mock('../apiClient', () => {
         ApiClient: jest.fn().mockImplementation(() => ({
             call: mockCall,
             on: mockOn,
+            // The client's own mirror, as the real ApiClient has one.
+            mirror: new (jest.requireActual('../mirror/Mirror').Mirror)(() => '', () => {}, () => null),
         })),
         RpcError: class RpcError extends Error {
             readonly status: number
@@ -187,6 +189,21 @@ describe('PerspectiveClient RPC operations', () => {
         )
     })
 
+    it('queryLinks sends includeUnverified only when set', async () => {
+        mockCall.mockResolvedValue([])
+        const client = new PerspectiveClient('http://localhost:12000', 'token')
+
+        await client.queryLinks('uuid-q', new LinkQuery({ includeUnverified: true }))
+        expect(mockCall).toHaveBeenLastCalledWith(
+            'perspective.queryLinks',
+            { uuid: 'uuid-q', includeUnverified: true },
+            undefined,
+        )
+
+        await client.queryLinks('uuid-q', new LinkQuery({}))
+        expect(mockCall).toHaveBeenLastCalledWith('perspective.queryLinks', { uuid: 'uuid-q' }, undefined)
+    })
+
     // ── CallOptions forwarding (AbortSignal plumbing) ──────────────────
     //
     // These tests prove the new `options?` parameter on the long-running
@@ -227,6 +244,22 @@ describe('PerspectiveClient RPC operations', () => {
         )
     })
 
+    it('identical concurrent one-shot modelQuery and querySparql calls share one request', async () => {
+        mockCall.mockClear()
+        mockCall.mockImplementation(async (method: string) =>
+            method === 'perspective.modelQuery' ? JSON.stringify({ instances: [], totalCount: 0 }) : JSON.stringify([]))
+        const client = new PerspectiveClient('http://localhost:12000', 'token')
+        await Promise.all([
+            client.modelQuery('uuid-s', 'Recipe', '{}'),
+            client.modelQuery('uuid-s', 'Recipe', '{}'),
+            client.querySparql('uuid-s', 'SELECT 1'),
+            client.querySparql('uuid-s', 'SELECT 1'),
+        ])
+        const sent = (name: string) => mockCall.mock.calls.filter((c: any[]) => c[0] === name).length
+        expect(sent('perspective.modelQuery')).toBe(1)
+        expect(sent('perspective.querySparql')).toBe(1)
+    })
+
     it('queryLinks forwards options to apiClient.call', async () => {
         mockCall.mockResolvedValue([])
         const client = new PerspectiveClient('http://localhost:12000', 'token')
@@ -239,17 +272,6 @@ describe('PerspectiveClient RPC operations', () => {
         )
     })
 
-    it('queryProlog forwards options to apiClient.call', async () => {
-        mockCall.mockResolvedValue(JSON.stringify([]))
-        const client = new PerspectiveClient('http://localhost:12000', 'token')
-        const controller = new AbortController()
-        await client.queryProlog('uuid-q', 'foo(X).', { signal: controller.signal })
-        expect(mockCall).toHaveBeenCalledWith(
-            'perspective.queryProlog',
-            expect.objectContaining({ uuid: 'uuid-q', query: 'foo(X).' }),
-            { signal: controller.signal },
-        )
-    })
 })
 
 describe('PerspectiveProxy.querySparql shares in-flight calls', () => {
@@ -397,10 +419,6 @@ describe('PerspectiveProxy.querySparql shares in-flight calls', () => {
             () => client.addLinkExpression('u', stored),
             () => client.updateLink('u', stored, link),
             () => client.removeLink('u', stored),
-            () => client.executeCommands('u', '[]', 'expr', '[]'),
-            () => client.createSubject('u', 'C', 'expr'),
-            () => client.updateSubject('u', 'C', 'expr', '{}'),
-            () => client.removeSubject('u', 'C', 'expr'),
             () => client.commitBatch('u', 'b'),
             // Executor methods whose handlers write links themselves (shape
             // links, overlays, flow proposals, votes, fired marks, receipts,
@@ -417,12 +435,8 @@ describe('PerspectiveProxy.querySparql shares in-flight calls', () => {
             () => client.acceptFlowProposal('u', 'proposal://1'),
             () => client.rejectFlowProposal('u', 'proposal://1'),
             () => client.mintFlowReceipt('u', 'flow://1'),
-            // The validated instance writes.
-            () => client.instanceCreate('u', { className: 'C', properties: {} } as any),
-            () => client.instanceUpdate('u', { className: 'C', baseUri: 'expr', properties: {} } as any),
-            () => client.instanceRemove('u', { className: 'C', baseUri: 'expr' } as any),
-            () => client.instanceAddToCollection('u', { className: 'C', baseUri: 'expr', collection: 'c', itemUri: 'i' } as any),
-            () => client.instanceRemoveFromCollection('u', { className: 'C', baseUri: 'expr', collection: 'c', itemUri: 'i' } as any),
+            // The validated instance write.
+            () => client.mutate('u', [{ op: 'create', class: 'C' }]),
         ]
         for (const write of writes) {
             const executor = executorAnsweringAtSendTime()
@@ -613,5 +627,13 @@ describe('PerspectiveClient builds SDK classes from wire data', () => {
         expect(await client.interpretationOverlays('u')).toEqual([
             { base: 'b', kind: 'create', run: null, inferred: [['p', 1]] },
         ])
+    })
+
+    it('interpretationOverlays sends the scope on the wire', async () => {
+        mockCall.mockResolvedValue([])
+        const client = new PerspectiveClient('http://localhost:12000', 'token')
+        const scope = { id: 'soa://parent', predicate: 'ad4m://has_child' }
+        await client.interpretationOverlays('u', scope)
+        expect(mockCall).toHaveBeenCalledWith('perspective.interpretationOverlays', { uuid: 'u', scope })
     })
 })

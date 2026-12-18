@@ -122,7 +122,7 @@ pub(super) fn ls_seed(store: &SparqlStore) -> TestSigner {
 
 /// `true` when `key` did not hydrate: absent or null.
 pub(super) fn unset(instance: &Value, key: &str) -> bool {
-    instance.get(key).map_or(true, Value::is_null)
+    instance.get(key).is_none_or(Value::is_null)
 }
 
 /// #1116's "done when": an instance with one Local and one Shared property

@@ -14,7 +14,9 @@
  * It also guards two ways the binding crashes where a browser would throw:
  * an operation on a closed connection, and closing under a running
  * operation. ICE uses host candidates only: every agent here shares a
- * machine, and test hosts may have no route to a STUN server.
+ * machine, and test hosts may have no route to a STUN server. The exception
+ * is a process that asked for the relay only (`useRelayOnly`): it keeps the
+ * ICE servers the SDK passes and uses nothing but their relay.
  *
  * It fires `iceconnectionstatechange` for each ICE state it reports, as a
  * browser does. The binding fires the event when libwebrtc's legacy ICE
@@ -24,7 +26,7 @@
  */
 
 import { wrtc } from "./media.js";
-import type { SentMedia } from "./protocol.js";
+import type { LocalCandidate, SentMedia } from "./protocol.js";
 
 /** The peer connections this process holds open. */
 const open = new Set<RTCPeerConnection>();
@@ -45,23 +47,43 @@ export function failNextOffer(): void {
   offerFails = true;
 }
 
-/**
- * Where this process's media goes: for each open connection, the remote
- * address (`ip:port`) of its selected candidate pair, read from WebRTC's own
- * stats.
- */
-export async function selectedRemoteAddresses(): Promise<string[]> {
-  const addresses: string[] = [];
+/** The connections this process makes from now on use only the relay of their ICE servers. */
+let relayOnly = false;
+
+/** As for a caller whose UDP to the SFU is blocked: only relay candidates, from the configured ICE servers. */
+export function useRelayOnly(): void {
+  relayOnly = true;
+}
+
+/** Each open connection's selected candidate pair, read from WebRTC's own stats. */
+async function selectedPairs(): Promise<{ local: any; remote: any }[]> {
+  const pairs: { local: any; remote: any }[] = [];
   for (const pc of open) {
     const stats = (await pc.getStats().catch(() => new Map())) as Map<string, any>;
     const transport = [...stats.values()].find((s) => s.type === "transport");
     const pair =
       stats.get(transport?.selectedCandidatePairId) ??
       [...stats.values()].find((s) => s.type === "candidate-pair" && s.nominated && s.state === "succeeded");
-    const remote = pair && stats.get(pair.remoteCandidateId);
-    if (remote) addresses.push(`${remote.ip ?? remote.address}:${remote.port}`);
+    if (pair) pairs.push({ local: stats.get(pair.localCandidateId), remote: stats.get(pair.remoteCandidateId) });
   }
-  return addresses;
+  return pairs;
+}
+
+/**
+ * Where this process's media goes: for each open connection, the remote
+ * address (`ip:port`) of its selected candidate pair.
+ */
+export async function selectedRemoteAddresses(): Promise<string[]> {
+  return (await selectedPairs()).flatMap(({ remote }) => (remote ? [`${remote.ip ?? remote.address}:${remote.port}`] : []));
+}
+
+/**
+ * How this process's media leaves it: the local candidate of each open
+ * connection's selected pair.
+ */
+export async function selectedLocalCandidates(): Promise<LocalCandidate[]> {
+  return (await selectedPairs()).flatMap(({ local }) =>
+    local ? [{ candidateType: local.candidateType, relayProtocol: local.relayProtocol ?? null }] : []);
 }
 
 /**
@@ -91,7 +113,9 @@ export async function sentMedia(): Promise<SentMedia> {
 }
 
 export function specPeerConnection(configuration: RTCConfiguration = {}): RTCPeerConnection {
-  const pc = new wrtc.RTCPeerConnection({ ...configuration, iceServers: [] });
+  const pc = new wrtc.RTCPeerConnection(
+    relayOnly ? { ...configuration, iceTransportPolicy: "relay" } : { ...configuration, iceServers: [] },
+  );
   open.add(pc);
   const setLocal = pc.setLocalDescription.bind(pc);
   const setRemote = pc.setRemoteDescription.bind(pc);

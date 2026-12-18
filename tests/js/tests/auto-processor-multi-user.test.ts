@@ -122,8 +122,8 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
 
     // Two managed users, free-access so billing doesn't gate the LLM call.
     for (const email of ["alice@apmutest.local", "bob@apmutest.local"]) {
-      await admin.agent.createUser(email, "password");
-      await admin.runtime.setUserFreeAccess(email, true);
+      const created = await admin.agent.createUser(email, "password");
+      await admin.runtime.setUserFreeAccess(created.did, true);
     }
 
     // Log in both — one JWT per user, one client per user.

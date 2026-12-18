@@ -56,6 +56,7 @@ pub(crate) const LONG_METHODS: &[&str] = &[
     "perspective.runInterpretation",
     "perspective.runInterpretationWithHarness",
     "runtime.restartHolochain",
+    "runtime.unytReset",
 ];
 
 /// The delay before reconnect attempt `failures + 1`: between half and all of
@@ -108,7 +109,7 @@ pub struct RpcCallError {
     pub code: i32,
     pub message: String,
     /// The reply's `error.data`, when the executor attached some (e.g. the `InstanceError` of a
-    /// refused `perspective.instance*` write).
+    /// refused `perspective.mutate` write).
     pub data: Option<Value>,
 }
 
@@ -358,6 +359,10 @@ struct Shared {
     /// notify reaches only waiters already registered; `teardowns` is
     /// what excludes a writer that registers later (R4-1).
     send_abort: tokio::sync::Notify,
+    /// Where `[ws-rpc]` lines go. The default writes them to stderr, which
+    /// is what ordinary CLI commands use. A TUI replaces it for the session
+    /// so those lines do not land on the alternate screen.
+    diag: std::sync::RwLock<WsDiagSink>,
     /// Test hook: when set, socket writes park inside their critical
     /// section — held locks stay held — until aborted or released, like a
     /// peer that keeps TCP open but stops reading (R5).
@@ -413,6 +418,40 @@ fn merge_watches(watches: &WatchMap) -> Value {
             .map(|(k, v)| (k, v.map(Value::from).unwrap_or(Value::Null)))
             .collect(),
     )
+}
+
+type WsDiagSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn default_ws_diag(message: &str) {
+    eprintln!("{message}");
+}
+
+fn default_ws_diag_sink() -> WsDiagSink {
+    Arc::new(default_ws_diag)
+}
+
+fn publish_diag(slot: &std::sync::RwLock<WsDiagSink>, args: std::fmt::Arguments<'_>) {
+    let message = args.to_string();
+    // Clone drops the read guard before the call, so a panic cannot poison
+    // the lock. Catch it here: every caller (the reader on close or read
+    // error, the supervisor on watch-restore or reconnect failure) is
+    // covered, and a panic must not skip `handle_disconnect` or the
+    // supervisor loop.
+    let sink = slot
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(&message))).is_err() {
+        eprintln!("[ws-rpc] diagnostic sink panicked");
+    }
+}
+
+fn install_diag(slot: &std::sync::RwLock<WsDiagSink>, sink: WsDiagSink) {
+    *slot.write().unwrap_or_else(|error| error.into_inner()) = sink;
+}
+
+fn reset_diag(slot: &std::sync::RwLock<WsDiagSink>) {
+    install_diag(slot, default_ws_diag_sink());
 }
 
 pub struct WsRpcClient {
@@ -478,16 +517,24 @@ impl std::fmt::Debug for WsRpcClient {
 }
 
 fn to_ws_url(executor_url: &str, token: &str) -> String {
-    let ws_base = executor_url
-        .replace("http://", "ws://")
-        .replace("https://", "wss://")
-        .trim_end_matches('/')
-        .to_string();
-    if token.is_empty() {
-        format!("{}/api/v1/ws", ws_base)
+    // Canonicalize first, so a password, query, or fragment in the input
+    // is not dialed and is not printed when the dial fails. `/api/v1/ws`
+    // is then a path, not a suffix of the query or the fragment.
+    let base = crate::connect::normalize_base_url(executor_url);
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
     } else {
-        format!("{}/api/v1/ws?token={}", ws_base, urlencoding::encode(token))
+        base
+    };
+    let mut url = format!("{}/api/v1/ws", ws_base.trim_end_matches('/'));
+    if !token.is_empty() {
+        url.push('?');
+        url.push_str("token=");
+        url.push_str(&urlencoding::encode(token));
     }
+    url
 }
 
 fn ws_config() -> WebSocketConfig {
@@ -547,6 +594,7 @@ impl WsRpcClient {
             retired_readers: std::sync::Mutex::new(Vec::new()),
             supervisor: Mutex::new(None),
             send_abort: tokio::sync::Notify::new(),
+            diag: std::sync::RwLock::new(default_ws_diag_sink()),
             #[cfg(test)]
             send_block: Mutex::new(None),
             #[cfg(test)]
@@ -565,6 +613,17 @@ impl WsRpcClient {
             shared,
             _owner: owner,
         })
+    }
+
+    /// Send later `[ws-rpc]` lines to `sink` instead of stderr.
+    /// Ordinary CLI commands never call this, so their diagnostics stay on stderr.
+    pub fn set_diagnostic_sink(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
+        install_diag(&self.shared.diag, Arc::new(sink));
+    }
+
+    /// Put `[ws-rpc]` lines back on stderr.
+    pub fn reset_diagnostic_sink(&self) {
+        reset_diag(&self.shared.diag);
     }
 
     async fn open_socket(url: &str, executor_url_for_errors: &str) -> Result<(WsSink, WsSource)> {
@@ -611,7 +670,10 @@ impl WsRpcClient {
                         t
                     }
                     Ok(Message::Close(frame)) => {
-                        eprintln!("[ws-rpc] connection closed by server: {:?}", frame);
+                        publish_diag(
+                            &shared_reader.diag,
+                            format_args!("[ws-rpc] connection closed by server: {:?}", frame),
+                        );
                         auth_reason = frame.and_then(|f| {
                             (f.code
                                 == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy)
@@ -620,7 +682,10 @@ impl WsRpcClient {
                         break;
                     }
                     Err(e) => {
-                        eprintln!("[ws-rpc] read error: {:?}", e);
+                        publish_diag(
+                            &shared_reader.diag,
+                            format_args!("[ws-rpc] read error: {:?}", e),
+                        );
                         break;
                     }
                     _ => continue,
@@ -631,8 +696,14 @@ impl WsRpcClient {
                     Err(_) => continue,
                 };
 
-                // RPC responses have an "id" field; events do not.
-                if let Some(id) = parsed.get("id").and_then(|v| v.as_str()).map(str::to_owned) {
+                // Events carry a `type`, RPC responses never do. An event's payload may
+                // hold an `id` of its own (`inbox-message`).
+                let reply_id = parsed
+                    .get("id")
+                    .filter(|_| parsed.get("type").is_none())
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                if let Some(id) = reply_id {
                     let resp: RpcResponse = match serde_json::from_value(parsed) {
                         Ok(r) => r,
                         Err(_) => continue,
@@ -796,7 +867,10 @@ impl WsRpcClient {
                         let watches = match Self::restore_watches(&shared, &mut write).await {
                             Ok(watches) => watches,
                             Err(e) => {
-                                eprintln!("[ws-rpc] watch restore failed: {e}");
+                                publish_diag(
+                                    &shared.diag,
+                                    format_args!("[ws-rpc] watch restore failed: {e}"),
+                                );
                                 // No publish, no callbacks, no re-open on a
                                 // filter that is not there — drop the socket
                                 // (the guard aborts its reader) and dial
@@ -858,7 +932,10 @@ impl WsRpcClient {
                         }
                     }
                     Err(e) => {
-                        eprintln!("[ws-rpc] reconnect failed (attempt {failures}): {e}");
+                        publish_diag(
+                            &shared.diag,
+                            format_args!("[ws-rpc] reconnect failed (attempt {failures}): {e}"),
+                        );
                     }
                 }
             }
@@ -1615,8 +1692,9 @@ mod tests {
 
     #[test]
     fn to_ws_url_converts_https_to_wss() {
+        // 443 is the default for https and wss, so the canonical URL omits it.
         let url = to_ws_url("https://remote.host:443", "");
-        assert_eq!(url, "wss://remote.host:443/api/v1/ws");
+        assert_eq!(url, "wss://remote.host/api/v1/ws");
     }
 
     #[test]
@@ -1669,6 +1747,24 @@ mod tests {
         assert!(!url.contains("?token"));
     }
 
+    /// A password, query, or fragment already in the executor URL must not
+    /// be dialed or printed. The token is the only query this function adds.
+    #[test]
+    fn to_ws_url_drops_userinfo_query_and_fragment() {
+        let url = to_ws_url(
+            "http://alice:password@NODE.example/path?token=secret#frag",
+            "jwt",
+        );
+        assert!(!url.contains("password"), "{url}");
+        assert!(!url.contains("alice"), "{url}");
+        assert!(!url.contains("secret"), "{url}");
+        assert!(
+            url.starts_with("ws://node.example/path/api/v1/ws?token="),
+            "{url}"
+        );
+        assert!(url.contains("token=jwt"), "{url}");
+    }
+
     #[test]
     fn next_id_increments() {
         let id1 = next_id();
@@ -1676,6 +1772,109 @@ mod tests {
         let n1: u64 = id1.parse().unwrap();
         let n2: u64 = id2.parse().unwrap();
         assert_eq!(n2, n1 + 1);
+    }
+
+    #[test]
+    fn an_installed_diagnostic_sink_receives_the_line_and_reset_stops_it() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_sink = seen.clone();
+        let slot = std::sync::RwLock::new(default_ws_diag_sink());
+        install_diag(
+            &slot,
+            Arc::new(move |line| {
+                seen_sink
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(line.to_string());
+            }),
+        );
+        publish_diag(&slot, format_args!("[ws-rpc] read error: {:?}", "boom"));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["[ws-rpc] read error: \"boom\""]
+        );
+        reset_diag(&slot);
+        publish_diag(&slot, format_args!("[ws-rpc] read error: {:?}", "later"));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "reset puts later lines back on stderr"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_reports_through_the_diagnostic_sink() {
+        use crate::testkit::FakeExecutor;
+        let fake = FakeExecutor::start().await;
+        let client = WsRpcClient::connect(fake.url(), "").await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        client.set_diagnostic_sink(move |line| {
+            if let Some(tx) = tx.lock().unwrap_or_else(|error| error.into_inner()).take() {
+                let _ = tx.send(line.to_string());
+            }
+        });
+        fake.drop_connection();
+        let line = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("the close line stayed on stderr")
+            .expect("diagnostic sink dropped");
+        assert!(line.starts_with("[ws-rpc] "), "{line}");
+        client.close().await;
+    }
+
+    /// A sink that panics on the close line must not unwind the reader.
+    /// `handle_disconnect` still runs (`connected` goes false and the
+    /// in-flight call fails), and a call on the socket the supervisor
+    /// dials next still succeeds.
+    #[tokio::test]
+    async fn a_panicking_diagnostic_sink_still_disconnects_and_reconnects() {
+        use crate::testkit::FakeExecutor;
+        let fake = FakeExecutor::start().await;
+        let client = WsRpcClient::connect(fake.url(), "").await.unwrap();
+        client.set_diagnostic_sink(|_| panic!("diagnostic sink"));
+
+        let caller = client.handle();
+        let inflight =
+            tokio::spawn(async move { caller.call_value("x.y", serde_json::json!({})).await });
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "x.y");
+        fake.drop_connection();
+
+        // On the pre-fix reader this never arrives: the sink panic unwinds
+        // the task before `handle_disconnect` fails the call.
+        let failed = tokio::time::timeout(Duration::from_secs(5), inflight)
+            .await
+            .expect("handle_disconnect never failed the in-flight call")
+            .expect("in-flight call task panicked");
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !client.is_connected(),
+            "connected stayed true after the diagnostic sink panicked"
+        );
+
+        // The supervisor dials again only because `connected` went false.
+        // Ack the restored watch, then a call on that socket completes.
+        fake.connection(2).await;
+        let watch = fake.next_request().await;
+        assert_eq!(watch["type"], "events.watch");
+        fake.reply(&watch, Value::Bool(true)).await;
+
+        let caller = client.handle();
+        let again =
+            tokio::spawn(async move { caller.call_value("x.z", serde_json::json!({})).await });
+        let req = tokio::time::timeout(Duration::from_secs(5), fake.next_request())
+            .await
+            .expect("no call went out on the reconnected socket");
+        assert_eq!(req["type"], "x.z");
+        fake.reply(&req, Value::Bool(true)).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), again)
+            .await
+            .expect("the call after reconnect did not finish")
+            .expect("call task panicked")
+            .expect("the call after reconnect failed");
+        assert_eq!(result, Value::Bool(true));
+        client.close().await;
     }
 
     #[test]
@@ -2330,6 +2529,42 @@ mod tests {
             client.shared.pending.lock().await.is_empty(),
             "the watch's pending entry was left behind"
         );
+        client.close().await;
+    }
+
+    /// A reply is a frame without `type`. An event whose payload has a string `id`
+    /// (`inbox-message`) reaches the watcher, also while a call with that id waits.
+    #[tokio::test]
+    async fn an_event_with_an_id_is_an_event_and_not_a_reply() {
+        use crate::testkit::FakeExecutor;
+        let fake = FakeExecutor::start().await;
+        let client = WsRpcClient::connect(fake.url(), "").await.unwrap();
+
+        let caller = client.handle();
+        let watch = tokio::spawn(async move {
+            caller
+                .watch_events(serde_json::json!({"inbox-message": null}))
+                .await
+        });
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "events.watch");
+        fake.reply(&req, serde_json::json!({})).await;
+        let mut events = watch.await.unwrap().unwrap();
+
+        let caller = client.handle();
+        let call =
+            tokio::spawn(async move { caller.call_value("x.y", serde_json::json!({})).await });
+        let req = fake.next_request().await;
+        let event = serde_json::json!({ "type": "inbox-message", "id": req["id"] });
+        fake.send(event.clone()).await;
+        fake.reply(&req, serde_json::json!("answer")).await;
+
+        assert_eq!(call.await.unwrap().unwrap(), serde_json::json!("answer"));
+        let received = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the event never reached the watcher")
+            .unwrap();
+        assert_eq!(received, event);
         client.close().await;
     }
 

@@ -122,6 +122,7 @@ fn as_input(link: &LinkExpression) -> LinkExpressionInput {
             signature: Some(link.proof.signature.clone()),
             valid: None,
             invalid: None,
+            anchor: link.proof.anchor,
         },
         timestamp: link.timestamp.clone(),
         status: link.status.clone(),
@@ -510,6 +511,28 @@ async fn t3_the_authors_retraction_removes_her_link() {
     assert!(present(&p, &retraction), "the tombstone itself stays");
 }
 
+/// A link that two tombstones of one diff end leaves the store once, and counts as one removed
+/// link (`perspective.status`'s `store.linksRemoved`).
+#[tokio::test(flavor = "multi_thread")]
+async fn t3_a_link_ended_twice_counts_one_removal() {
+    let (p, _) = fixture().await;
+    let alice = TestSigner::generate();
+    let vote = signed(&alice, PROPOSAL, ACCEPTED_BY, &alice.did);
+    sync_in(&p, vec![vote.clone()], vec![]).await;
+    let removed = || {
+        p.metrics
+            .links_removed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = removed();
+
+    let retraction = retraction_of(&alice, &vote);
+    sync_in(&p, vec![retraction.clone(), retraction], vec![]).await;
+
+    assert!(!present(&p, &vote));
+    assert_eq!(removed(), before + 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn t3_a_retraction_by_anyone_else_or_unsigned_removes_nothing() {
     let (p, _) = fixture().await;
@@ -525,6 +548,7 @@ async fn t3_a_retraction_by_anyone_else_or_unsigned_removes_nothing() {
     forged.proof = ExpressionProof {
         key: forged.proof.key.clone(),
         signature: "00".repeat(64),
+        anchor: forged.proof.anchor,
     };
     sync_in(&p, vec![by_bob, forged], vec![]).await;
 
@@ -660,15 +684,18 @@ async fn t3_a_shared_tombstone_in_the_same_diff_does_not_cover_a_local_addition(
     let local = own_local(&alice, TO_STATE, "literal:string:draft");
     let shared = signed(&alice, PROPOSAL, TO_STATE, "literal:string:done");
 
-    p.persist_link_diff(&PerspectiveDiff {
-        additions: vec![
-            retraction_of(&alice, &local),
-            local.clone(),
-            retraction_of(&alice, &shared),
-            shared.clone(),
-        ],
-        removals: vec![],
-    })
+    p.persist_link_diff(
+        &PerspectiveDiff {
+            additions: vec![
+                retraction_of(&alice, &local),
+                local.clone(),
+                retraction_of(&alice, &shared),
+                shared.clone(),
+            ],
+            removals: vec![],
+        },
+        false,
+    )
     .await
     .expect("persist");
 

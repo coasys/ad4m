@@ -33,6 +33,7 @@ use super::sparql_store::EvalStop;
 use crate::agent::signatures::TestSigner;
 use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus, PerspectiveDiff};
 
+mod bot_votes;
 mod cache_and_marks;
 mod content_addressed_uri;
 mod grant_dating;
@@ -278,6 +279,7 @@ async fn sync_forged(f: &mut Fixture, author: &str, source: &str, predicate: &st
                 proof: crate::types::ExpressionProof {
                     key: format!("{author}#key"),
                     signature: "not-a-signature".to_string(),
+                    anchor: None,
                 },
                 status: Some(LinkStatus::Shared),
             },
@@ -398,7 +400,7 @@ async fn we_voted_on(f: &Fixture, proposal: &str) -> bool {
     f.links_by_predicate(proposal)
         .await
         .get(ACCEPTED_BY_PREDICATE)
-        .is_some_and(|targets| targets.iter().any(|t| *t == me))
+        .is_some_and(|targets| targets.contains(&me))
 }
 
 /// `id` as an output of the fixture's `ns://Task` class.

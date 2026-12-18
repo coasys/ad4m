@@ -17,7 +17,7 @@ An **expression** is data signed by an agent: `{author, timestamp, data, proof}`
 1. `LanguageController::parse_expr_url` splits the URL into language and expression address.
 2. `literal:` URLs decode in Rust. Other URLs go to the language: `expressionGet(address)` in its isolate. `get_expression` calls the language with `AgentContext::main_agent()`, so every read runs as the main agent.
 3. If the language says `isImmutableExpression(address)`, the executor reads the SQLite `expression` cache first, and writes to it after a fetch.
-4. `verify_expression_proof` sorts the keys of `data`, checks the signature with `agent::signatures::verify` (a `did:scid` author: `identity::verify_expression`, against the identity module's key-log cache), and sets `proof.valid` / `proof.invalid`.
+4. `verify_expression_proof` sorts the keys of `data`, checks the signature and the signer's key log ([Signing and verification](../../agents/identity/signing-and-verification.md)), and sets `proof.valid` / `proof.invalid`.
 
 `expression.create(content, language)`:
 

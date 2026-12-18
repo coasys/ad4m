@@ -31,6 +31,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+[ "$body" = @- ] && body="$(cat)"
 echo "$method $url $body" >> "$FAKE_LOG"
 echo $(( $(cat "$FAKE_CLOCK") + ${FAKE_CURL_SECS:-0} )) > "$FAKE_CLOCK"
 answer() { [ -n "${2:-}" ] && exit 22; printf '%s' "$1"; exit 0; }
@@ -113,12 +114,16 @@ pipes() {
   printf '{"items":[%s]}' "${items[*]}"
 }
 wf() { printf '{"items":[{"id":"wf-n","name":"nightly-llm-e2e","status":"success"},{"id":"%s","name":"build-and-test","status":"%s"}]}' "$1" "$2"; }
-# jobs <name>:<number|null>:<status> ...
+# jobs <name>:<number|null>:<status>[:<seconds>] ... — with <seconds>, the item
+# carries started_at/stopped_at that far apart, as a finished job does.
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 jobs() {
-  local j items=()
+  local j items=() times
   for j in "$@"; do
-    IFS=: read -r name n st <<<"$j"
-    items+=("{\"name\":\"$name\",\"job_number\":$n,\"status\":\"$st\"}")
+    IFS=: read -r name n st dur <<<"$j"
+    times=""
+    [ -n "${dur:-}" ] && times=",\"started_at\":\"$(iso 1765000000)\",\"stopped_at\":\"$(iso $(( 1765000000 + dur )))\""
+    items+=("{\"name\":\"$name\",\"job_number\":$n,\"status\":\"$st\"$times}")
   done
   local IFS=,
   printf '{"items":[%s]}' "${items[*]}"
@@ -128,6 +133,8 @@ GATE_STEP='{"name":"Stack gate (heavy suites only for non-draft PRs to dev)"}'
 step_ran() { printf '{"lifecycle":"%s","steps":[{"name":"Checkout code"},%s,{"name":"rust-executor tests"}]}' "${1:-running}" "$GATE_STEP"; }
 step_halted() { printf '{"lifecycle":"finished","steps":[{"name":"Checkout code"},%s]}' "$GATE_STEP"; }
 step_light() { printf '{"lifecycle":"%s","steps":[{"name":"Checkout code"},{"name":"cargo build"}]}' "${1:-finished}"; }
+# A job that passed Stack gate, then halted at the Path gate (every changed file on its skip list).
+step_pathskip() { printf '{"lifecycle":"finished","steps":[{"name":"Checkout code"},%s,{"name":"Path gate (on a PR, skip only when every changed file is on the skip list)"}]}' "$GATE_STEP"; }
 
 # A pipeline p1 for $SHA whose build finished; its rust-tests job (11) ran,
 # halted or is still in build.
@@ -228,9 +235,9 @@ not_logged circleci.com "a skipped PR called CircleCI"
 logged 'GET https://api.github.com/repos/coasys/ad4m/pulls\?state=open&per_page=100&head=coasys%3Afeat%2Fx ' \
   "asked GitHub for the branch's PRs"
 event synchronize false feat/base
-check "push to a stacked PR: pending" 0 'pending: Not run: PR #30 targets feat/base, not dev' \
+check "push to a stacked PR: success (not needed)" 0 'success: Not needed: PR #30 targets feat/base, not dev' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 
 # No CI on a draft: the draft's pipeline halted every job, `build` (light) included, at its
 # "Draft gate" step. A ready PR whose heavy suites are not due (stacked) still needs its
@@ -246,9 +253,9 @@ draft_pipeline() { # <build step json>
 fx_reset
 event ready_for_review false feat/base
 draft_pipeline "$(draft_halted)"
-check "ready stacked PR, light jobs halted on the draft: new pipeline, status stays pending" 0 'started CircleCI pipeline 4242' \
+check "ready stacked PR, light jobs halted on the draft: new pipeline, status success (not needed)" 0 'started CircleCI pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 logged "$RUN_URL" "did not start a pipeline for the halted light jobs"
 logged 'GET https://circleci.com/api/v1.1/project/circleci/VRkXSnZDyBKHhkHKBHTmLj/W84Q4MGGTeZwizersNwxB4/10 ' \
   "did not read build's steps"
@@ -277,7 +284,7 @@ event ready_for_review false feat/base
 draft_running_then "$(draft_halted)"
 check "ready stacked PR, build at the Draft gate then halted: waits, one new pipeline" 0 'started CircleCI pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
-statuses pending
+statuses success
 [ "$(posts)" = 1 ] || { echo "  FAIL: want exactly one pipeline POST, got $(posts)"; FAILED=1; }
 fx_reset
 draft_pipeline "$(draft_halted)"
@@ -483,6 +490,90 @@ check "a heavy job unreadable, then read as halted: new pipeline" 0 'success: .*
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "no new pipeline after the unread job turned out halted"
 
+# v1.1 gives this project's jobs no usable steps at times (seen: "Build not
+# found", and answers whose steps list is empty). An empty steps list is
+# unread, never a light job, and a finished job's v2 duration stands in:
+# seconds is a gate halt, minutes a run. Pipeline 13757 ran green end to end
+# with every steps list empty: the run polled, then posted "stopped before the
+# heavy suites". The durations say ran: success.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:394 fmt:14:success:16 clippy:13:success:444 \
+  integration-tests-js:12:success:221 rust-client-tests:15:success:51 rust-tests:11:success:454)"
+for n in 10 11 12 13 14 15; do fx job_$n '{"lifecycle":"finished","steps":[]}'; done
+check "green run, every steps list empty: the durations say ran" 0 'success: Heavy suites running in CircleCI pipeline 8' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses pending success
+not_logged "$RUN_URL" "started a pipeline over a fully run workflow"
+# rust-client-tests (51 s) guesses halted on duration alone; the longer jobs
+# prove the gate passed, and a guess never outranks a proven ran.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:394 fmt:14:success:16 rust-tests:11:success:454)"
+check "green run, v1.1 fails outright: the durations say ran" 0 '^success: .*pipeline 8' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses pending success
+# The reverse: the light jobs ran while every heavy job ended seconds in — a
+# gate halt reads the same without steps, and a new pipeline starts.
+fx_reset
+event ready_for_review false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:498 fmt:14:success:12 rust-tests:11:success:9 integration-tests-js:12:success:8)"
+new_pipeline "$NEW_RAN" running
+check "heavy jobs ended in seconds, steps unread: halted, new pipeline" 0 'success: .*pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+logged "$RUN_URL" "no pipeline for heavy jobs that ended seconds in"
+statuses pending pending success
+# CodeRabbit on #2114: a slow checkout before the gate can take two minutes.
+# A heavy job that halted after 200 s with its steps unread is still a halt.
+fx_reset
+event ready_for_review false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:498 rust-tests:11:success:200 integration-tests-js:12:success:190)"
+new_pipeline "$NEW_RAN" running
+check "heavy jobs halted after a slow checkout, steps unread: new pipeline" 0 'success: .*pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+logged "$RUN_URL" "no pipeline for heavy jobs that halted after a slow checkout"
+# An empty steps list is not a cached verdict either: a job still running reads
+# unread, and its real steps decide once they can be read.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 running)"
+fx jobs_wf1.1 "$(jobs build:10:running rust-tests:11:running)"
+fx jobs_wf1 "$(jobs build:10:success:394 rust-tests:11:success:454)"
+fx job_10.1 "$(step_light running)"; fx job_10 "$(step_light)"
+fx job_11.1 '{"lifecycle":"running","steps":[]}'; fx job_11 "$(step_ran finished)"
+check "empty steps while running, real steps once finished: success" 0 '^success: .*pipeline 8' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+# A green workflow with no started heavy job is not "stopped" — stopped is a
+# failed, errored or canceled workflow. This one waits out the poll.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success rust-tests:null:blocked)"; fx job_10 "$(step_light)"
+check "success, the heavy jobs never started: waits, never stopped" 0 'did not reach the heavy suites in 10 min' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses pending pending pending
+# The light question reads the same duration: build ended seconds in with its
+# steps unread halted at the Draft gate — a new pipeline starts; ran for
+# minutes, it ran and nothing starts.
+fx_reset
+event ready_for_review false feat/base
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:9 rust-tests:11:success:8)"
+check "ready stacked, build's steps unread, ended in seconds: new pipeline" 0 'started CircleCI pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
+logged "$RUN_URL" "unread build that ended in seconds started no pipeline"
+fx_reset
+event ready_for_review false feat/base
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:400 rust-tests:11:success:8)"
+check "ready stacked, build's steps unread, ran minutes: no pipeline" 0 'build ran' \
+  FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
+not_logged "$RUN_URL" "unread build that ran minutes started a pipeline"
+
 # Lal's review r2, 3: a cancel or the job's timeout can end the run after any
 # status. The first status comes before the CircleCI reads, and the one left
 # behind names the re-run.
@@ -522,7 +613,7 @@ recovery "$RERUN"
 
 fx_reset
 event ready_for_review false feat/base
-check "ready for review, stacked: pending, no pipeline" 0 'pending: Not run: PR #30 targets feat/base' \
+check "ready for review, stacked: success, no pipeline" 0 'success: Not needed: PR #30 targets feat/base' \
   FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stacked PR with no halted light jobs started a pipeline"
 event edited false dev '| .changes = {base: {ref: {from: "feat/base"}}}'
@@ -530,10 +621,71 @@ push_halted; new_pipeline "$NEW_RAN" running
 check "base changed to dev: new pipeline" 0 'success: .*pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "retarget to dev started no pipeline"
+echo "- mixed stack: the draft's event gets pending, not the ready PR's success"
+event synchronize true dev
+check "draft into dev, ready PR of the same branch into a stack base: pending" 0 'pending: Not run: PR #30 is a draft, PR #31 targets feat/base, not dev' \
+  FAKE_PULLS="[$(pr 30 true dev),$(pr 31 false feat/base)]" "${CCI[@]}"
+not_logged '"state":"success"' "the draft's event posted success from another PR's skip reason"
 event edited false feat/other '| .changes = {base: {ref: {from: "feat/base"}}}'
-check "base changed to another stack branch: pending" 0 '^pending:' \
+check "base changed to another stack branch: success" 0 '^success:' \
   FAKE_PULLS="[$(pr 30 false feat/other)]" "${CCI[@]}"
 not_logged "$RUN_URL" "a stack retarget with no halted light jobs started a pipeline"
+# A retarget keeps the head commit, so the stacked success above stays on it
+# until the run posts. The workflow's first step (before checkout, needing
+# nothing from it) posts pending at once; a run that fails to start posts error.
+WF="$DIR/../workflows/heavy-suites.yml"
+wf_block() { sed -n "/# begin: $1\$/,/# end: $1\$/p" "$WF" | sed 's/^          //'; }
+wf_step() { # <name> <state>: run the block against the fake curl, check the one status
+  : > "$TMP/curl.log"
+  # env -u BASH_ENV: CircleCI sets BASH_ENV to a file that resets PATH, which would
+  # put the real curl in front of the fake one (401 from api.github.com).
+  ( cd "$TMP" && env -u BASH_ENV PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/curl.log" FAKE_CLOCK="$TMP/clock" FAKE_DIR="$TMP/fx" \
+      GITHUB_TOKEN=t SHA="$SHA" RUN_URL=https://github.com/coasys/ad4m/actions/runs/77 \
+      API=https://api.github.com/repos/coasys/ad4m/statuses bash -e -c "$(wf_block "$1")" ) >/dev/null \
+    || { echo "  FAIL: workflow step $1 failed"; FAILED=1; }
+  logged "^POST https://api.github.com/repos/coasys/ad4m/statuses/$SHA " "$1 posted no status on the head commit"
+  statuses "$2"
+}
+echo "- retarget: pending at once, before checkout"
+[ -n "$(wf_block invalidate)" ] || { echo "  FAIL: no invalidate block in the workflow"; FAILED=1; }
+wf_step invalidate pending
+first_steps="$(sed -n '/^    steps:/,$p' "$WF" | grep -E '^      - (name|uses):' | head -2)"
+grep -q 'Invalidate the status on a retarget' <<<"$(head -1 <<<"$first_steps")" \
+  || { echo "  FAIL: the invalidate step is not the first step"; FAILED=1; }
+grep -A1 'name: Invalidate the status on a retarget' "$WF" | grep -q "if: github.event.action == 'edited'" \
+  || { echo "  FAIL: the invalidate step does not run on edited"; FAILED=1; }
+# The job's own if lets only base changes through as edited, so a title edit
+# never reaches the invalidate step.
+grep -q "github.event.action != 'edited' || github.event.changes.base" "$WF" \
+  || { echo "  FAIL: the job no longer filters edited to base changes"; FAILED=1; }
+echo "- retarget: the replacement evaluation is queued in the same run"
+grep -q 'run: bash .github/scripts/heavy-suites-pr.sh' "$WF" \
+  || { echo "  FAIL: the evaluation step is gone"; FAILED=1; }
+grep -E "^\s+(id: evaluate|- name: Status and CircleCI pipeline)" "$WF" | grep -q 'id: evaluate' \
+  || { echo "  FAIL: the evaluation step has no id evaluate"; FAILED=1; }
+echo "- failed start: error, not the old success"
+wf_step start-failed error
+grep -A1 'name: Status on a failed start' "$WF" | grep -q "if: failure() && steps.evaluate.outcome == 'skipped'" \
+  || { echo "  FAIL: the failed-start step does not run when the run fails before the script"; FAILED=1; }
+echo "- fork PR: neither direct status step runs"
+fork_guard="github.event.pull_request.head.repo.full_name == github.repository"
+for step in 'Invalidate the status on a retarget' 'Status on a failed start'; do
+  grep -A3 "name: $step" "$WF" | grep -E '^\s+if:' | grep -qF "$fork_guard" \
+    || { echo "  FAIL: step '$step' has no same-repository guard: a fork PR would try a status write"; FAILED=1; }
+done
+# Evaluate both if: expressions for a fork retarget whose start failed.
+fork_ctx='{"event":{"action":"edited","pull_request":{"head":{"repo":{"full_name":"someone/ad4m"}}}},"repository":"coasys/ad4m"}'
+for step in 'Invalidate the status on a retarget' 'Status on a failed start'; do
+  expr="$(grep -A3 "name: $step" "$WF" | grep -E '^\s+if:' | sed 's/^ *if: //')"
+  jexpr="$(sed -e "s/failure()/true/; s/steps.evaluate.outcome == 'skipped'/true/" \
+    -e "s/github\.event\.pull_request\.head\.repo\.full_name/.event.pull_request.head.repo.full_name/" \
+    -e "s/github\.event\.action/.event.action/; s/github\.repository/.repository/" \
+    -e "s/'/\"/g; s/&&/and/g" <<<"$expr")"
+  [ "$(jq -r "$jexpr" <<<"$fork_ctx")" = false ] \
+    || { echo "  FAIL: step '$step' runs for a fork PR ($expr)"; FAILED=1; }
+  [ "$(jq -r "$jexpr" <<<"${fork_ctx/someone/coasys}")" = true ] \
+    || { echo "  FAIL: step '$step' no longer runs for a same-repository PR ($expr)"; FAILED=1; }
+done
 event edited false dev '| .changes = {title: {from: "old"}}'
 check "title edit: nothing" 0 'not a base change' FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 [ -s "$TMP/curl.log" ] && { echo "  FAIL: a title edit made requests"; FAILED=1; }
@@ -554,6 +706,33 @@ not_logged circleci.com "an unlabel called CircleCI"
 event converted_to_draft true dev
 check "converted to draft: pending" 0 'pending: Not run: PR #30 is a draft' \
   FAKE_PULLS="[$(pr 30 true dev)]" "${CCI[@]}"
+
+# A docs-only PR: sfu-e2e passed Stack gate and halted at its Path gate. Without
+# the full-ci label that is a normal skip; with it, the job did not run the suite.
+path_skipped() {
+  fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+  fx jobs_wf1 "$(jobs build:10:success sfu-e2e:11:success)"
+  fx job_10 "$(step_light)"; fx job_11 "$(step_pathskip)"
+}
+fx_reset
+event synchronize false dev
+path_skipped
+check "path-skipped sfu-e2e, no label: success, no pipeline" 0 'success: ' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+not_logged "$RUN_URL" "a path skip without the label started a pipeline"
+event labeled false dev '| .label = {name: "full-ci"}'
+path_skipped; new_pipeline "$(jobs build:20:success sfu-e2e:21:running)" running
+check "full-ci label added after a path skip: new pipeline" 0 'success: .*pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false dev full-ci)]" "${CCI[@]}"
+logged "$RUN_URL" "the label after a path skip started no pipeline"
+# Only the gate's "force:" answer is the override, not a "full-ci" in its text:
+# here the failed lookup's URL holds the branch name.
+fx_reset
+event synchronize false dev '| .pull_request.head.ref = "docs/full-ci-notes"'
+path_skipped
+check "\"full-ci\" in the branch name, lookup fails, path skip: success, no pipeline" 0 '^success: ' \
+  FAKE_PULLS_FAIL=1 "${CCI[@]}"
+not_logged "$RUN_URL" "a branch name with full-ci counted as the override"
 
 # Without the CircleCI secret: no trigger, a log line, never green without a run.
 fx_reset

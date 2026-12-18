@@ -1,6 +1,5 @@
 import { capitalize } from "./util";
 import type { Where } from "./types";
-import { buildSDNA } from "./sdna";
 import { buildSHACL } from "./shacl-gen";
 import { escapeQueryString } from "../utils";
 import type { ConformanceCondition } from "../shacl/SHACLShape";
@@ -20,23 +19,23 @@ export interface PropertyMetadataEntry extends PropertyOptions {
 }
 
 /**
- * A write action that calls into a language instead of writing links —
+ * A write action that interacts with a language instead of writing links —
  * the form mount-capable classes use (`mount.classes` in `defineLanguage`)
  * for a setter, an adder/remover, a constructor or a destructor.
  *
- * Emitted into SHACL as the action object the executor's call-action
+ * Emitted into SHACL as the action object the executor's interaction-command
  * engine reads:
- * `{ action: "call", source, predicate: interaction, target }` — `target`
+ * `{ action: "interact", source, predicate: interaction, target }` — `target`
  * is `params` JSON-stringified, and the executor merges the caller's
  * values over these defaults.
  */
-export interface CallActionOptions {
+export interface InteractionCommandOptions {
     /** The language interaction to invoke (the action's `predicate`). */
     interaction: string;
     /**
-     * Expression URL to call, or `"this"` for the instance itself —
-     * the default everywhere but a constructor call (there is no
-     * instance yet, so a constructor call must name its `source`).
+     * Expression URL to invoke, or `"this"` for the instance itself —
+     * the default everywhere but a constructor interaction (there is no
+     * instance yet, so a constructor interaction must name its `source`).
      *
      * The literal text `{language}` anywhere in the URL is a placeholder
      * resolved to the mounting language's own address when the shape is
@@ -45,7 +44,7 @@ export interface CallActionOptions {
      */
     source?: string;
     /**
-     * Default call parameters — a JSON object the executor merges under
+     * Default interaction parameters — a JSON object the executor merges under
      * the caller's values. Defaults to `{}` (emitted as `"{}"`).
      */
     params?: Record<string, unknown>;
@@ -70,10 +69,10 @@ export interface RelationMetadataEntry {
     getter?: string;
     /** No writer for this relation; see `RelationOptions.readOnly`. */
     readOnly?: boolean;
-    /** Language-call adder — see `RelationOptions.adder`. */
-    adder?: CallActionOptions | CallActionOptions[];
-    /** Language-call remover — see `RelationOptions.remover`. */
-    remover?: CallActionOptions | CallActionOptions[];
+    /** Language-interaction adder — see `RelationOptions.adder`. */
+    adder?: InteractionCommandOptions | InteractionCommandOptions[];
+    /** Language-interaction remover — see `RelationOptions.remover`. */
+    remover?: InteractionCommandOptions | InteractionCommandOptions[];
     /**
      * Whether to auto-generate a conformance filter when `target` is set.
      * Defaults to `true` — set to `false` to opt out of DB-level type filtering
@@ -256,7 +255,6 @@ export interface Ad4mModelLike {
     className?: string;
     /** Set by `@Model({ abstract: true })`. */
     isAbstract?: boolean;
-    generateSDNA?: () => any;
     generateSHACL?: () => any;
 }
 
@@ -360,17 +358,7 @@ export interface PropertyOptions {
     resolveLanguage?: string;
 
     /**
-     * Custom Prolog getter to get the value of the property. If not provided, the default getter will be used.
-     */
-    prologGetter?: string;
-
-    /**
-     * Custom Prolog setter to set the value of the property. Only available if the property is writable.
-     */
-    prologSetter?: string;
-
-    /**
-     * Language-call setter: writes to this property invoke the given
+     * Language-interaction setter: writes to this property invoke the given
      * language interaction(s) instead of writing a link. Emitted as the
      * property's `ad4m://setter` action list in place of the generated
      * `setSingleTarget` link write. `source` defaults to `"this"`.
@@ -379,11 +367,11 @@ export interface PropertyOptions {
      * so a write must reach the language, not the link graph). Example:
      * `@Property({ through: "mounttest://title", setter: { interaction: "update" } })`.
      *
-     * Call writers run only through the executor's shape actions — the
-     * SDK's own save path refuses to write a call-setter property as a
-     * link (`save()` throws rather than bypass the language).
+     * `save()` sends the value through `perspective.mutate`, which runs the
+     * stored interaction command as the writer. It requires `expression:update` and
+     * refuses caller-owned batches.
      */
-    setter?: CallActionOptions | CallActionOptions[];
+    setter?: InteractionCommandOptions | InteractionCommandOptions[];
 
     /**
      * Multi-valued property: the property shape is emitted as an
@@ -463,7 +451,7 @@ export interface PropertyOptions {
      * for properties with a `getter` (see `shacl-gen.ts`) because such
      * getters typically return URIs; setting `datatype` explicitly declares
      * that this getter returns literal values of the given XSD type
-     * (e.g. `"xsd://string"`) and enables the hydration decode gate.
+     * (e.g. `"http://www.w3.org/2001/XMLSchema#string"`) and enables the hydration decode gate.
      */
     datatype?: string;
 
@@ -492,16 +480,12 @@ function applyPropertyMetadata(opts: PropertyOptions) {
             throw new Error("SubjectProperty requires an 'initial' option if 'required' is true");
         }
 
-        if (!opts.through && !opts.prologGetter && !opts.getter) {
-            throw new Error("SubjectProperty requires either 'through' or 'prologGetter' or 'getter' option")
+        if (!opts.through && !opts.getter) {
+            throw new Error("SubjectProperty requires either 'through' or 'getter' option")
         }
 
         if (opts.setter && opts.readOnly) {
-            throw new Error("SubjectProperty: `setter` call actions need a writable property — they cannot combine with `readOnly`")
-        }
-
-        if (opts.setter && opts.prologSetter) {
-            throw new Error("SubjectProperty: `setter` (language call) and `prologSetter` are mutually exclusive")
+            throw new Error("SubjectProperty: `setter` interaction commands need a writable property — they cannot combine with `readOnly`")
         }
 
         // Write to WeakMap registry (keyed by constructor)
@@ -696,7 +680,7 @@ export interface ModelConfig {
      *  - no `sh:datatype` inference (an explicit `datatype` still emits),
      *  - `ad4m://writable` only when the property is actually writable,
      *  - no link actions anywhere — constructor/destructor/setter/adder/
-     *    remover emit only their declared `call` actions.
+     *    remover emit only their declared `interact` commands.
      */
     mount?: boolean;
 
@@ -709,26 +693,26 @@ export interface ModelConfig {
     targetClass?: string;
 
     /**
-     * Language-call constructor actions: `createSubject`/`instance_create`
+     * Language-interaction constructor actions: a create (`perspective.mutate`, `instance_create`)
      * on this class invokes the interaction(s) instead of writing links —
-     * the mount form of construction (`{ action: "call", source,
+     * the mount form of construction (`{ action: "interact", source,
      * predicate: interaction, target }`). A constructor has no instance
      * for `"this"`, so each entry needs a `source` — the language's class
      * URL, e.g. `"{language}://class/MountThing"` (the `{language}`
      * placeholder resolves at `mountShapes()` time).
      *
-     * Declaring a call constructor replaces the per-property `addLink`
+     * Declaring an interaction constructor replaces the per-property `addLink`
      * actions `initial` values would otherwise emit: the executor refuses
-     * action lists that mix `call` and link writes.
+     * action lists that mix `interact` and link writes.
      */
-    constructorActions?: CallActionOptions | CallActionOptions[];
+    constructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 
     /**
-     * Language-call destructor actions (`source` defaults to `"this"`).
+     * Language-interaction destructor actions (`source` defaults to `"this"`).
      * Same replacement rule as `constructorActions` for the auto
      * `removeLink` actions.
      */
-    destructorActions?: CallActionOptions | CallActionOptions[];
+    destructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 }
 
 /**
@@ -830,15 +814,6 @@ export function Model(opts: ModelConfig) {
             checkImplements(opts.name, target, abstractClass);
         }
 
-        target.generateSDNA = function() {
-            return buildSDNA(
-                opts.name,
-                target.prototype,
-                getPropertiesMetadata(target),
-                getRelationsMetadata(target),
-            );
-        }
-
         target.generateSHACL = function() {
             return getMemoizedSHACL(target, (seed) => buildSHACL(
                 opts.name,
@@ -925,8 +900,6 @@ export function Model(opts: ModelConfig) {
  * @param {boolean} [opts.required=false] - Whether the property is required (adds query filters and sentinel initial value)
  * @param {string} [opts.initial] - Initial value (defaults to "literal:string:uninitialized" when required)
  * @param {string} [opts.resolveLanguage] - Value-resolution language: unset (deterministic typed literal, the perf default), "literal" (signed envelope), or a custom language address
- * @param {string} [opts.prologGetter] - Custom Prolog code for getting the property value
- * @param {string} [opts.prologSetter] - Custom Prolog code for setting the property value
  * @param {boolean} [opts.local] - Whether the property should only be stored locally
  */
 export function Property(opts: PropertyOptions) {
@@ -996,7 +969,6 @@ export function Property(opts: PropertyOptions) {
  * @param {string} opts.through - The predicate URI for the property
  * @param {string} [opts.initial] - Initial value (if property should have one)
  * @param {string} [opts.resolveLanguage] - Value-resolution language: unset (deterministic typed literal, the perf default), "literal" (signed envelope), or a custom language address
- * @param {string} [opts.prologGetter] - Custom Prolog code for getting the property value
  * @param {boolean} [opts.local] - Whether the property should only be stored locally
  */
 export function ReadOnly(opts: PropertyOptions) {
@@ -1062,28 +1034,27 @@ export interface RelationOptions {
      */
     readOnly?: boolean;
     /**
-     * Language-call adder: adding a member invokes the given language
+     * Language-interaction adder: adding a member invokes the given language
      * interaction(s) instead of writing a link — emitted as the relation's
      * `ad4m://adder` action list in place of the generated `addLink`.
-     * `source` defaults to `"this"`; the executor hands the call
+     * `source` defaults to `"this"`; the executor hands the interaction
      * `{ <relation>: [members] }` merged over `params`.
      * Mutually exclusive with `readOnly` and with `getter`.
      *
-     * Declaring either a call `adder` or a call `remover` drops BOTH
+     * Declaring either an interaction `adder` or an interaction `remover` drops BOTH
      * generated link lists — the relation has no link-write path at all,
-     * not just the side that was declared. Call writers run only through
-     * the executor's shape actions: the SDK's own save path refuses to
-     * write such a relation as links (`save()`/`add*`/`remove*`/`set*`
-     * throw rather than bypass the language).
+     * not just the side that was declared. The SDK sends writes through
+     * `perspective.mutate`; the executor runs the declared interaction command.
+     * A whole-list set needs a setter; an interaction adder does not imply one.
      */
-    adder?: CallActionOptions | CallActionOptions[];
+    adder?: InteractionCommandOptions | InteractionCommandOptions[];
     /**
-     * Language-call remover: removing a member invokes the given language
+     * Language-interaction remover: removing a member invokes the given language
      * interaction(s) — emitted as `ad4m://remover` in place of `removeLink`.
      * Mutually exclusive with `readOnly` and with `getter`. See
      * `RelationOptions.adder`: declaring either drops both link lists.
      */
-    remover?: CallActionOptions | CallActionOptions[];
+    remover?: InteractionCommandOptions | InteractionCommandOptions[];
     /** Whether the link is stored locally (not shared on the network) */
     local?: boolean;
     /**
@@ -1286,12 +1257,12 @@ function resolveRelationArgs(
         );
     }
 
-    // Call adders/removers write through a language interaction; they need
-    // the predicate the call is keyed on and a writable relation. A getter
+    // Interact adders/removers write through a language interaction; they need
+    // the predicate the interaction is keyed on and a writable relation. A getter
     // relation is read-only, and `readOnly` already means "no write".
     if ((opts.adder || opts.remover) && (opts.getter || opts.readOnly)) {
         throw new Error(
-            'Relation decorator: `adder`/`remover` call actions need a writable ' +
+            'Relation decorator: `adder`/`remover` interaction commands need a writable ' +
             'link predicate — they cannot combine with `getter` or `readOnly`.'
         );
     }

@@ -68,8 +68,20 @@ impl Ad4mMcpHandler {
             return error_json("parent and child must both be non-empty URIs");
         }
         let (parent, child) = (link_target(parent), link_target(child));
+        // The write runs through `Container`'s adder, which can invoke a
+        // language interaction.
+        let targets = [(CONTAINER_URI.to_string(), Some(parent.clone()))];
+        if let Err(e) = self.admit_interaction_write(&perspective, &targets).await {
+            return e;
+        }
         match perspective
-            .add_to_container(&parent, &child, None, &agent_context)
+            .add_to_container(
+                &parent,
+                &child,
+                &crate::perspectives::perspective_instance::Staged::none(),
+                None,
+                &agent_context,
+            )
             .await
         {
             Ok(()) => pretty(&json!({
