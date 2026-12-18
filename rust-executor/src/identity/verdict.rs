@@ -102,6 +102,14 @@ impl LinkVerdict {
         }
     }
 
+    /// The link may decide an authority question: which SDNA action a write runs, whether a
+    /// role grant or tombstone holds, whether a signed expression verifies. `Valid` only, on
+    /// every target: the wasm32 interim policy of [`Self::counts`] lets `cantCheck` hydrate
+    /// models, but a link no one verified must not grant, revoke or define anything.
+    pub fn authorizes(&self) -> bool {
+        matches!(self, LinkVerdict::Valid)
+    }
+
     /// Display reads show the link (all but `Invalid`).
     pub fn shown(&self) -> bool {
         !matches!(self, LinkVerdict::Invalid(_))
@@ -812,6 +820,37 @@ mod tests {
         }
         let invalid = LinkVerdict::Invalid(InvalidReason::Revoked);
         assert!(!invalid.counts() && !invalid.shown());
+    }
+
+    /// Authority reads take `valid` only, on every target — the wasm32 display policy of
+    /// `counts` must not let a `cantCheck` link grant, revoke or define an action.
+    #[test]
+    fn only_valid_authorizes() {
+        assert!(LinkVerdict::Valid.authorizes());
+        for v in [
+            LinkVerdict::CantCheck,
+            LinkVerdict::Flagged,
+            LinkVerdict::Invalid(InvalidReason::Revoked),
+        ] {
+            assert!(!v.authorizes(), "{v:?}");
+        }
+    }
+
+    /// A decorated row the wasm32 policy wrote with `proofValid` true and a `cantCheck`
+    /// verdict counts for display but authorises nothing; a native row without a verdict
+    /// field authorises when it counts.
+    #[test]
+    fn a_counted_cant_check_row_does_not_authorize() {
+        let mut row = crate::types::DecoratedLinkExpression::default();
+        row.proof.valid = Some(true);
+        row.verdict = Some(LinkVerdict::CantCheck);
+        assert!(row.counts() && !row.authorizes());
+        row.verdict = Some(LinkVerdict::Valid);
+        assert!(row.authorizes());
+        row.verdict = None;
+        assert!(row.authorizes());
+        row.proof.valid = Some(false);
+        assert!(!row.authorizes());
     }
 
     #[test]

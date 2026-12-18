@@ -36,7 +36,7 @@ pub fn verify<T: Serialize>(expr: &Expression<T>) -> Result<bool, AnyError> {
     // The envelope first: a malformed one is an error, not a verdict.
     hex::decode(&expr.proof.signature)?;
     parse_timestamp(&expr.timestamp)?;
-    Ok(crate::identity::check_signed(expr).verdict.counts())
+    Ok(crate::identity::check_signed(expr).verdict.authorizes())
 }
 
 /// Whether `expr`'s signature holds under its author's `did:key`, over the bytes its proof

@@ -225,7 +225,7 @@ impl LinkExpression {
     /// `LinkExpression` precisely so a verdict cannot travel with them; the receiving side
     /// calls this instead of believing anyone.
     pub fn compute_proof_valid(&self) -> bool {
-        self.check().verdict.counts()
+        self.check().verdict.authorizes()
     }
 
     /// Whether this link's signature holds under its author's `did:key`, over its normalized
@@ -366,6 +366,15 @@ impl DecoratedLinkExpression {
         self.proof.valid == Some(true)
     }
 
+    /// Whether this link may decide an authority question — which SDNA action a write runs,
+    /// which shape defines a class's actions: it counts and its stored verdict, when it has
+    /// one, is `valid` ([`LinkVerdict::authorizes`](crate::identity::verdict::LinkVerdict::authorizes)).
+    /// On native this is [`Self::counts`]; on wasm32 it leaves out the `cantCheck` and
+    /// `flagged` links the interim display policy counts.
+    pub fn authorizes(&self) -> bool {
+        self.counts() && self.verdict.as_ref().is_none_or(|v| v.authorizes())
+    }
+
     /// Derive the verdict for this link, without touching `self.proof.valid`: `true` only
     /// when it counts ([`DecoratedLinkExpression::check`]).
     ///
@@ -373,7 +382,7 @@ impl DecoratedLinkExpression {
     /// fact, so every place that needs the verdict recomputes it from here rather than
     /// trusting a value someone handed along.
     pub fn compute_proof_valid(&self) -> bool {
-        self.check().verdict.counts()
+        self.check().verdict.authorizes()
     }
 
     /// The verdict of this link and its person, from the signature and the executor's key map
