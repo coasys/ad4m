@@ -6,7 +6,7 @@
 //! arrive already signed (`perspective.addLinkExpression`, the path a
 //! neighbourhood sync takes) is `cantCheck` (the tab cannot fetch signer logs),
 //! and the model read sees it too under the interim counting policy
-//! (`LinkVerdict::counts`, #2132).
+//! (`LinkVerdict::counts`).
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
