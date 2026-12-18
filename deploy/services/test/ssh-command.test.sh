@@ -51,7 +51,10 @@ refused production "status other-service"
 refused production "sh -c id"
 refused production "status identity-store;id"
 refused "" "status identity-store"
-refused development "status identity-store"
+passes development "deploy identity-store $IMG" "args: identity-store development $IMG"
+passes development "status link-server" "args: status link-server development"
+refused development "deploy identity-store staging $IMG"
+refused dev "status identity-store"
 
 # A word with shell syntax reaches deploy.sh as one plain argument (which refuses it as an
 # image), never a shell.

@@ -1,27 +1,28 @@
 # deploy/services
 
 How the identity store and the link server are deployed: from a GitHub Actions run, by image
-digest, on every push to the `staging` branch (staging) and the `main` branch (production). A GitHub-hosted job connects to the host over SSH with
+digest, on every push to the `dev` branch (development), the `staging` branch (staging) and the
+`main` branch (production). A GitHub-hosted job connects to the host over SSH with
 the environment's deploy key. On the host, that key can run only [`ssh-command.sh`](ssh-command.sh),
 which allows `deploy`, `rollback` and `status` of the two services in that one environment and
 calls the host's own copy of [`deploy.sh`](deploy.sh). It reads the host's own env file.
 
-| | Staging | Production |
-|---|---|---|
-| Identity store | `https://store.ad4m.dev` | `https://store.coasys.id` |
-| Link server | `https://link.ad4m.dev` | repository variable `PRODUCTION_LINK_SERVER_URL` |
-| GitHub environment | `staging`, branch `staging` only | `production`, branch `main` only, required reviewers |
-| Deploy key | secret `DEPLOY_SSH_KEY` of `staging` | secret `DEPLOY_SSH_KEY` of `production` |
-| Started by | a push to the `staging` branch, at once | a push to the `main` branch, once a reviewer approves |
+| | Development | Staging | Production |
+|---|---|---|---|
+| Identity store | `https://store-dev.coasys.app` | `https://store.ad4m.dev` | `https://store.coasys.id` |
+| Link server | `https://link-dev.coasys.app` | `https://link.ad4m.dev` | repository variable `PRODUCTION_LINK_SERVER_URL` |
+| GitHub environment | `development`, branch `dev` only | `staging`, branch `staging` only | `production`, branch `main` only, required reviewers |
+| Deploy key | secret `DEPLOY_SSH_KEY` of `development` | secret `DEPLOY_SSH_KEY` of `staging` | secret `DEPLOY_SSH_KEY` of `production` |
+| Started by | a push to the `dev` branch, at once | a push to the `staging` branch, at once | a push to the `main` branch, once a reviewer approves |
 
 Who can deploy: GitHub gives an environment's secrets only to a job that names the environment,
-runs on a branch the environment allows (`staging` or `main`) and, for production, has a reviewer's approval. A
+runs on a branch the environment allows (`dev`, `staging` or `main`) and, for production, has a reviewer's approval. A
 pull request from a fork gets no secrets. With the key, the most a job can do is deploy, roll back
 or read the status of a `ghcr.io/coasys/<service>` image by digest in that environment. No GitHub
 code runs on the host: a change to `deploy.sh` or `ssh-command.sh` reaches a host only when its
 operator updates the host's checkout (step 2).
 
-The two networks share no database, head key, secret or host. A staging deploy never touches a
+The three networks share no database, head key or secret. A staging deploy never touches a
 production file: each environment has its own env file, state dir, container and data volume,
 named `coasys-<service>-<environment>`.
 
@@ -40,12 +41,12 @@ if present) into that volume before the first deploy.
 ## How a deploy runs
 
 ```
-push to the branch staging (or main) that touches a service's sources
+push to the branch dev, staging (or main) that touches a service's sources
   -> Services (.github/workflows/services.yml), one run per branch at a time
        plan        the environment of the branch
        <service>   both services: tests, then pushes ghcr.io/coasys/<service>:<commit sha>
-       deploy      environment staging (branch staging) or production (branch main; waits for
-                   its reviewers): ssh <host> deploy <service> <image>@<digest>, then the
+       deploy      environment development (branch dev), staging (branch staging) or
+                   production (branch main; waits for its reviewers): ssh <host> deploy <service> <image>@<digest>, then the
                    public health URL (a service whose build failed is not deployed)
 ```
 
@@ -66,7 +67,7 @@ that already runs and answers does nothing. It refuses an image that is not `ghc
 A deploy never takes a snapshot of the data: the stores have no migrations, and a rollback goes back
 to the previous image on the same volume. Back the volumes up yourself (step 8).
 
-By hand: Actions → Services → Run workflow. Choose the branch `staging` or `main`, the service and
+By hand: Actions → Services → Run workflow. Choose the branch `dev`, `staging` or `main`, the service and
 an image digest (`sha256:…`). The step summary of every deploy shows its digest; for any pushed
 commit, `docker buildx imagetools inspect ghcr.io/coasys/<service>:<commit sha>` shows it too. The run
 deploys that digest to the environment of the branch, and the production reviewer sees it in the
@@ -75,8 +76,8 @@ GitHub keeps one waiting run per group, so a newer request replaces an older one
 
 ## First-time setup of a host
 
-Run these on the host (staging: the staging host; production: the production host), as a user that
-may run Docker, for the services that host serves. `<env>` is `staging` or `production`. Below,
+Run these on the host (development: the dev services host; staging: the staging host; production: the production host), as a user that
+may run Docker, for the services that host serves. `<env>` is `development`, `staging` or `production`. Below,
 `deploy/services/deploy.sh` is `~coasys-deploy/ad4m-scripts/deploy/services/deploy.sh` (step 2).
 
 ### 1. Docker and tools
@@ -121,7 +122,7 @@ Identity store variables (the rest of the table: `identity-store/AGENTS.md`, "Co
 
 | Variable | Needed | What |
 |---|---|---|
-| `DEPLOY_PORT` | yes | host port, bound to `127.0.0.1` (staging 18080, production 18081 when both share a host) |
+| `DEPLOY_PORT` | yes | host port, bound to `127.0.0.1` (staging 18080, production 18081 when both share a host; development takes its own free port when it shares a host) |
 | `DEPLOY_BIND` | no | host address to bind, `127.0.0.1` by default |
 | `POW_BITS`, `CORS_ORIGINS`, `IDENTITY_BURST`, `IDENTITY_REFILL_S`, `HELD_LOG_BYTES`, `LOG_FOLD_BYTES` | no | the store's own settings; the defaults are right for a launch |
 | `FEED_TOKEN` | no | **secret**; the mirror token. Without it the feed answers `401` |
@@ -131,7 +132,7 @@ The script fixes `IDENTITY_STORE_LISTEN`, `IDENTITY_STORE_DB` and `IDENTITY_STOR
 file does not take effect. The store reads no `TRUSTED_PROXIES`: it does not use the client address.
 
 Link server variables (`link-server/src/index.ts`): `DEPLOY_PORT` (staging 13456, production 13457
-when they share a host), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`,
+when they share a host; development takes its own free port on a shared host), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`,
 `OPERATOR_LABEL`. The script fixes `PORT`, `HOST` and `DATA_DIR`. The operator console's port is not
 published by this deploy. A secret file goes into the dir named by `DEPLOY_SECRETS_DIR`, mounted
 read-only at `/secrets` for the container's user (uid 1000): `OPERATOR_TOKEN_FILE=/secrets/operator-token`.
@@ -272,18 +273,20 @@ two lines, one per key, each with its own `<env>`.
 
 ```bash
 custom_branches=(-F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true')
+gh api -X PUT repos/coasys/ad4m/environments/development "${custom_branches[@]}"
 gh api -X PUT repos/coasys/ad4m/environments/staging "${custom_branches[@]}"
 gh api -X PUT repos/coasys/ad4m/environments/production "${custom_branches[@]}" \
   -F 'reviewers[][type]=User' -F 'reviewers[][id]=<a reviewer'"'"'s user id>' -F prevent_self_review=false
+gh api -X POST repos/coasys/ad4m/environments/development/deployment-branch-policies -f name=dev -f type=branch
 gh api -X POST repos/coasys/ad4m/environments/staging/deployment-branch-policies -f name=staging -f type=branch
 gh api -X POST repos/coasys/ad4m/environments/production/deployment-branch-policies -f name=main -f type=branch
 ```
 
 Expect each environment's JSON; production's has `"type": "required_reviewers"`, and
 `gh api repos/coasys/ad4m/environments/<env>/deployment-branch-policies --jq '.branch_policies[].name'`
-prints `staging` for staging and `main` for production. A push run executes on the branch it
-was pushed to, and a manual run starts on the branch you choose, so staging allows only the branch
-`staging` and production only the branch `main`. Add the reviewers of the launch (`gh api users/<login> --jq .id`
+prints `dev` for development, `staging` for staging and `main` for production. A push run executes on the branch it
+was pushed to, and a manual run starts on the branch you choose, so development allows only the branch
+`dev`, staging only the branch `staging` and production only the branch `main`. Development has no reviewers. Add the reviewers of the launch (`gh api users/<login> --jq .id`
 gives the id).
 
 Then the environment's own secret and variables, from the files of step 6:
@@ -297,7 +300,8 @@ shred -u deploy-<env>
 
 Check the `DEPLOY_SSH_KNOWN_HOSTS` line against the host's own `/etc/ssh/ssh_host_ed25519_key.pub`
 before you set it. Repository variables (Settings → Variables), all optional but the last:
-`STAGING_IDENTITY_STORE_URL` (default `https://store.ad4m.dev`), `PRODUCTION_IDENTITY_STORE_URL`
+`DEVELOPMENT_IDENTITY_STORE_URL` (default `https://store-dev.coasys.app`), `DEVELOPMENT_LINK_SERVER_URL`
+(default `https://link-dev.coasys.app`), `STAGING_IDENTITY_STORE_URL` (default `https://store.ad4m.dev`), `PRODUCTION_IDENTITY_STORE_URL`
 (default `https://store.coasys.id`), `STAGING_LINK_SERVER_URL` (default `https://link.ad4m.dev`),
 `PRODUCTION_LINK_SERVER_URL` (no default; the production link-server deploy fails until it is set).
 
@@ -308,7 +312,7 @@ open-source code. A host that must pull private images needs its own `docker log
 
 ### 8. The first deploy, and a backup
 
-Push to the branch `staging`, or Actions → Services → Run workflow on the branch `staging` with
+Push to the branch of the environment (`dev`, `staging` or `main`), or Actions → Services → Run workflow on that branch with
 `identity-store` and the digest of a pushed image. Then on the host:
 
 ```bash

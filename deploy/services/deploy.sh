@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploys a service image, named by digest, to this host: the identity store or the link
-# server, in one environment (staging or production). The Services workflow reaches it
+# server, in one environment (development, staging or production). The Services workflow reaches it
 # over SSH through the deploy key's forced command (ssh-command.sh); setup, files and rollback
 # by hand:
 # deploy/services/README.md.
@@ -81,7 +81,7 @@ ENVIRONMENT=$2
 IMAGE_ARG=${3:-}
 
 [[ -v IMAGE_REPO[$SERVICE] ]] || die "unknown service '$SERVICE' (identity-store or link-server)"
-[[ $ENVIRONMENT =~ ^(staging|production)$ ]] || die "unknown environment '$ENVIRONMENT' (staging or production)"
+[[ $ENVIRONMENT =~ ^(development|staging|production)$ ]] || die "unknown environment '$ENVIRONMENT' (development, staging or production)"
 REPO=${COASYS_DEPLOY_IMAGE_REPO:-${IMAGE_REPO[$SERVICE]}}
 
 NAME=$PREFIX-$SERVICE-$ENVIRONMENT
