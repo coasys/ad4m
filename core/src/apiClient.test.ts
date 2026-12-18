@@ -26,6 +26,12 @@ class TestSocket {
 
     readyState = 0
     sent: AnyMsg[] = []
+    /** `runtime.info` requests the client sent on this socket. The reply is left
+     *  to the test (the housekeeping call is kept off `sent`, which the tests
+     *  read as the calls the app made); unanswered it sits pending like any
+     *  request and the probe covers it, while its `watch` flag lets the socket
+     *  close over it. */
+    infoRequests = 0
     onopen: (() => void) | null = null
     onmessage: ((ev: { data: string }) => void) | null = null
     onerror: ((ev: unknown) => void) | null = null
@@ -37,6 +43,10 @@ class TestSocket {
     }
     send(data: string) {
         const msg = JSON.parse(data)
+        if (msg.type === 'runtime.info') {
+            this.infoRequests++
+            return
+        }
         this.sent.push(msg)
         if (msg.type === 'ping' && TestSocket.answersPings) {
             queueMicrotask(() => { if (this.readyState === 1) this.reply({ type: 'pong' }) })

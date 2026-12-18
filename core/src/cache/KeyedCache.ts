@@ -112,6 +112,8 @@ export class KeyedCache<V> {
     #refused = false;
     /** Counts {@link markStale} calls (a reset or a refusal is one): a read that sees it change knows the cache was reset under it. */
     #marks = 0;
+    /** Counts {@link dropAll} calls: a stored read that sees it change knows its answer came from another network's keys. */
+    #dropped = 0;
 
     constructor(opts: KeyedCacheOptions<V>) {
         this.#opts = opts;
@@ -176,6 +178,33 @@ export class KeyedCache<V> {
             // A reset or refusal made meanwhile takes the reads back: asked before each read, as the
             // subscriber a read tells may make one.
             for (const key of again) if (current()) this.#read(key, this.#loader(key)).catch(() => {});
+        };
+        if (deferred) deferred.push(tell);
+        else tell(() => true);
+    }
+
+    /**
+     * The values held may be another network's (the seed `runtime.info` reported changed):
+     * every value, read in flight, error and miss is dropped — no view keeps an old value —
+     * a stored read still on its way is not served (its key space was the other network's),
+     * and every watched key reads again. Like {@link markStale}, dropping is at once while
+     * the telling and the reads wait for the caller to run `deferred`.
+     */
+    dropAll(deferred?: ((current: () => boolean) => void)[]): void {
+        this.#dropped++;
+        const keys = new Set([...this.#slots.keys(), ...this.#flights.keys(), ...this.#errors.keys(), ...this.#missing]);
+        const told: [string, Snapshot<V | null>][] = [];
+        for (const key of keys) {
+            this.#cancel(key);
+            this.#errors.delete(key);
+            this.#missing.delete(key);
+            this.#forget(key);
+            told.push([key, this.#snapshots.get(key) ?? (UNKNOWN as Snapshot<V | null>)]);
+        }
+        this.#storedUsed.clear();
+        const tell = (current: () => boolean) => {
+            for (const [key, seen] of told) this.#notify(key, seen);
+            for (const key of keys) if (current() && this.#listeners.get(key)?.size) this.#read(key, this.#loader(key)).catch(() => {});
         };
         if (deferred) deferred.push(tell);
         else tell(() => true);
@@ -455,9 +484,10 @@ export class KeyedCache<V> {
             if (this.#storedUsed.has(key)) return null;
             this.#storedUsed.add(key);
         }
+        const dropped = this.#dropped;
         const entry = await this.#opts.persistent?.get(key);
-        // A refusal while the tier was read: what it returned is not served.
-        if (this.#refused) return null;
+        // A refusal or a seed change while the tier was read: what it returned is not served.
+        if (this.#refused || dropped !== this.#dropped) return null;
         // An entry without `value` was written in an older format: a miss.
         if (entry?.value == null || !(Date.now() - (entry.ts ?? 0) < (this.#opts.persistentMaxAgeMs?.() ?? Infinity))) return null;
         return { value: entry.value, stored: true, ts: entry.ts };

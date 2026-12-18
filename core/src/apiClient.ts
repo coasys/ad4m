@@ -180,7 +180,7 @@ interface PendingCall {
     failedConnects: number
     /** True while a retryable read has its one retry left. */
     retry: boolean
-    /** An `events.watch`: it serves the subscribers, so it does not keep the socket open. */
+    /** An `events.watch` or the client's own housekeeping: it serves no caller that keeps the socket open. */
     watch: boolean
     /** Opens state on the executor bound to the socket it goes out on (a live
      *  query's subscription): a reply from a socket `setToken` replaced answers
@@ -228,7 +228,7 @@ export class ApiClient {
     readonly mirror = new Mirror(() => {
         // The path is part of the executor's address, as in the socket URL: two executors on one host differ by it.
         try { const url = new URL(this.baseUrl); return url.origin + url.pathname.replace(/\/+$/, '') } catch { return this.baseUrl.replace(/\/+$/, '') }
-    }, () => this._seedHash, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
+    }, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
 
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }
@@ -285,6 +285,7 @@ export class ApiClient {
         // mirror holds may be old.
         if (this._liveWs === ws) {
             this._liveWs = null
+            this.mirror.seedLost()
             this.mirror.markAllStale(false)
         }
     }
@@ -304,10 +305,6 @@ export class ApiClient {
     private _superseded = new Set<WebSocket>()
     /** The socket that opened and has not been lost since: the one that keeps the mirror fresh. */
     private _liveWs: WebSocket | null = null
-    /** The seed hash of the network the executor reports (`runtime.info.network.seedHash`),
-     *  `null` until a live socket's read answered: the persistent tier keys on it and is
-     *  unused while it is unknown. */
-    private _seedHash: string | null = null
     /** `on()` handlers by event type; a type with none has no entry. */
     private _handlers = new Map<string, Set<Registration>>()
     private _reconnectCallbacks = new Set<() => void>()
@@ -476,12 +473,16 @@ export class ApiClient {
         this._watching = '{}'
         this._watchRetries = 0
         this._flushWatch()
-        // The persistent tier keys on the network the executor runs on: read its seed hash
-        // now, behind the watch. An executor that cannot say (a fresh one answers
-        // runtime.info with an error) leaves it null, and the tier then keeps nothing.
-        this.call('runtime.info', {}).then(info => {
-            if (this._liveWs === ws) {
-                this._seedHash = info.network.seedHash
+        // The persistent tier keys on the network the executor runs on: every socket's
+        // `runtime.info` reports it again (a restart on the same port can put another
+        // network behind the URL), riding along with the watch and the queued calls — it
+        // is no extra round trip and nothing waits on it. A `runtime.info` that fails (an
+        // executor that cannot say) leaves the seed unrevealed: the tier then serves the
+        // seed it remembers, and `seedRevealed` on the next good answer compares it.
+        this._request('runtime.info', {}, { housekeeping: true }).then(info => {
+            // `undefined` when the socket was superseded before the reply (see setToken).
+            if (this._liveWs === ws && (info as any)?.network?.seedHash) {
+                this.mirror.seedRevealed((info as any).network.seedHash)
             }
         }).catch(() => {})
         this._flushCalls(ws)
@@ -654,6 +655,9 @@ export class ApiClient {
         // Events from now until the next socket are lost: what the mirror holds may be old.
         if (this._liveWs === ws) {
             this._liveWs = null
+            // The seed belonged to the socket that reported it: the next socket's
+            // `runtime.info` is compared again, and until then the tier serves remembered.
+            this.mirror.seedLost()
             // No socket to read from: the watched values reload when the next one opens.
             const resets = this.mirror.resets
             this.mirror.markAllStale(false)
@@ -666,7 +670,9 @@ export class ApiClient {
             pending.ws = undefined
             // A read gets its one retry only under the principal it went out as:
             // answered under a different token it would serve the new principal's data.
-            if (pending.sent && pending.retry && pending.token === this.token) {
+            // The client's own calls (events.watch, the runtime.info on open) die
+            // with the socket instead: the next `_onOpen` issues fresh ones.
+            if (pending.sent && pending.retry && !pending.watch && pending.token === this.token) {
                 pending.sent = false
                 pending.retry = false
             } else {
@@ -685,7 +691,7 @@ export class ApiClient {
             pending.ws = undefined
             // A read gets its one retry only under the principal it went out as:
             // answered under a different token it would serve the new principal's data.
-            if (pending.retry && pending.token === this.token) {
+            if (pending.retry && !pending.watch && pending.token === this.token) {
                 pending.sent = false
                 pending.retry = false
             } else {
@@ -942,7 +948,7 @@ export class ApiClient {
         return this._request(method, params, options) as Promise<RpcMethods[M]['result']>
     }
 
-    private _request(type: string, params?: unknown, options?: CallOptions): Promise<unknown> {
+    private _request(type: string, params?: unknown, options?: CallOptions & { housekeeping?: boolean }): Promise<unknown> {
         const signal = options?.signal
         if (signal?.aborted) {
             return Promise.reject(new DOMException('Aborted', 'AbortError'))
@@ -1000,7 +1006,7 @@ export class ApiClient {
                 sentAt: 0,
                 failedConnects: 0,
                 retry: (READ_METHODS as ReadonlySet<string>).has(type),
-                watch: type === 'events.watch',
+                watch: type === 'events.watch' || options?.housekeeping === true,
                 bound: SOCKET_BOUND_METHODS.has(type),
                 urgent: options?.urgent === true,
                 resolve: (value) => settle(() => resolve(value)),

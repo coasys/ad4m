@@ -74,6 +74,25 @@ export class SharedLive {
         return this.subscription.getSnapshot().status !== 'error'
     }
 
+    /**
+     * The connection the result came from turned out to be another network's: the result is
+     * dropped and the views hear `loading`, then the subscription opens again on the new
+     * network. One no view holds is ended instead, like the grace timer would.
+     */
+    drop(): void {
+        this.#barrier = undefined
+        this.#written = undefined
+        if (this.idle) {
+            clearTimeout(this.#timer)
+            this.#timer = undefined
+            this.#ended = true
+            this.subscription.dispose()
+            this.#end()
+        } else {
+            this.subscription.drop()
+        }
+    }
+
     /** A new handle on the subscription; it cancels a grace running. */
     view<T>(project: (raw: any) => T, keepAliveMs: number = DEFAULT_KEEP_ALIVE_MS): LiveQuery<T> {
         clearTimeout(this.#timer)

@@ -37,7 +37,19 @@ export class Mirror {
     /** Per perspective, how many writes of this client have settled (see {@link wrote}). */
     #writes = new Map<string, number>()
     #origin: () => string
-    #seedHash: () => string | null
+    /** The seed hash the live socket's `runtime.info` reported, `null` while none has. */
+    #seed: string | null = null
+    /**
+     * The seed hash of the network this mirror's contents may belong to: the last reported
+     * one, or the remembered one a persistent read served under while none was reported.
+     * It survives a socket's loss — a dead socket says nothing about the network — so the
+     * next socket's `runtime.info` can be compared against it.
+     */
+    #dataSeed: string | null = null
+    /** Counts the socket losses the reported seed went back to `null` on: the remembered meta read is taken again once per epoch. */
+    #epoch = 0
+    /** The stores {@link persistent} gave out, so {@link seedRevealed} can reconcile their meta record. */
+    #tiers = new Set<{ revealed(seed: string): void }>()
     #listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown
     #actingDid: () => string | null
     /** Every event handler an entry or cache registered, to register again after {@link reset}. */
@@ -45,23 +57,65 @@ export class Mirror {
 
     /**
      * `origin` names the executor: persisted values are keyed by it, the network's seed hash,
-     * the acting DID and the key. `seedHash` is the hash of the seed the executor runs on
-     * (`runtime.info.network.seedHash`), `null` while the client has not learnt it. `listen`
-     * registers an executor event handler (`ApiClient.on`), for the `on` of an entry or cache
-     * spec. `actingDid` is the DID this client acts as, as far as the client already knows it
-     * (it never sends a request for it): `null` while unknown. While the seed hash or the DID
-     * is unknown, nothing is read from or written to the persistent tier.
+     * the acting DID and the key. `listen` registers an executor event handler
+     * (`ApiClient.on`), for the `on` of an entry or cache spec. `actingDid` is the DID this
+     * client acts as, as far as the client already knows it (it never sends a request for
+     * it): `null` while unknown. The network's seed hash comes in through
+     * {@link seedRevealed} / {@link seedLost}: while it and the DID are unknown a persistent
+     * store serves under the seed it last reconciled (the remembered one), and while no DID
+     * is known nothing is read or written at all (Node has none).
      */
     constructor(
         origin: () => string,
-        seedHash: () => string | null,
         listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown,
         actingDid: () => string | null,
     ) {
         this.#origin = origin
-        this.#seedHash = seedHash
         this.#listen = listen
         this.#actingDid = actingDid
+    }
+
+    /** The seed hash the live socket reported (`runtime.info.network.seedHash`), `null` while none has. */
+    get seedHash(): string | null {
+        return this.#seed
+    }
+
+    /**
+     * The live socket's `runtime.info` answered: `seed` is the network this client now talks
+     * to. Every socket's answer is compared again — an executor restart on the same port can
+     * put another network behind the URL. When it differs from the seed the held data may
+     * belong to — the previously reported one, or the remembered one persistent reads served
+     * under — every value is dropped, every subscriber is told of the `unknown`, the stores
+     * clear the origin's old-seed entries, and what is watched reads again. Two phases, as
+     * {@link markAllStale}: every value is dropped before any subscriber is told.
+     */
+    seedRevealed(seed: string): void {
+        const changed = this.#dataSeed !== null && this.#dataSeed !== seed
+        this.#seed = seed
+        this.#dataSeed = seed
+        for (const tier of this.#tiers) tier.revealed(seed)
+        if (!changed) return
+        this.#resets++
+        const tell: ((current: () => boolean) => void)[] = []
+        for (const entry of this.#entries.values()) entry.drop(tell)
+        for (const { cache } of this.#caches.values()) cache.dropAll(tell)
+        for (const open of [...this.#lives.values()]) for (const shared of [...open]) shared.drop()
+        this.#drain(tell)
+    }
+
+    /**
+     * The socket that had reported the seed is gone: the persistent tier serves under the
+     * seed it reconciled last (the remembered read) until the next socket's `runtime.info`
+     * answers, which {@link seedRevealed} then compares.
+     */
+    seedLost(): void {
+        this.#seed = null
+        this.#epoch++
+    }
+
+    /** A persistent read served under `seed`: the values this mirror holds may be that network's. */
+    #served(seed: string): void {
+        if (this.#dataSeed === null) this.#dataSeed = seed
     }
 
     /**
@@ -97,11 +151,17 @@ export class Mirror {
      * network's seed hash, the acting DID and the key (`origin|seed|DID|key`): a second user
      * of one browser profile reads none of the first's values, an executor that switched
      * networks serves none of the other network's, and `clear()` removes only this client's
-     * own. Without an IndexedDB, or while the seed hash or the DID is unknown, it keeps
-     * nothing and reads nothing.
+     * own. Without an IndexedDB, or while the DID is unknown, it keeps nothing and reads
+     * nothing.
      *
-     * The seed this client last persisted under is kept at `{origin}|meta`. A first access
-     * that finds a different seed there — the origin now serves another network — drops every
+     * While no socket has reported the seed this session, reads and writes go under the
+     * remembered seed: the one `{origin}|meta` was last reconciled with — so a restart reads
+     * its own network's entries before `runtime.info` answers. With no meta record nothing
+     * is read. A read under the remembered seed makes it the seed the mirror's contents may
+     * belong to: a `runtime.info` that names another drops them all (see {@link seedRevealed}).
+     *
+     * `{origin}|meta` is reconciled to the reported seed on the first access that follows a
+     * report: a different seed there — the origin now serves another network — drops every
      * value persisted under the origin, entries keyed by the older `origin|DID|key` form
      * included, before the access runs.
      */
@@ -109,19 +169,36 @@ export class Mirror {
         const inner = createPersistentCache<T>(dbName, storeName)
         if (inner instanceof NullCache) return inner
         const raw = inner as PersistentCache<unknown>
+        const metaKey = `${this.#origin()}|meta`
         /** The seed the meta record was last reconciled with. */
         let ensured: string | null = null
+        /** The meta record's seed, read once per epoch — a socket loss re-reads it, since a reveal may have rewritten it. */
+        let remembered: { epoch: number; seed: string | null } | null = null
         /** One reconciliation at a time: concurrent first accesses share it. */
         let reconciling: Promise<string | null> | null = null
         const scope = async (): Promise<string | null> => {
-            const seed = this.#seedHash(), did = this.#actingDid()
-            if (!seed || !did) return null
+            const did = this.#actingDid()
+            if (!did) return null
+            let seed = this.#seed
+            if (!seed) {
+                // No live socket has said which network this origin serves.
+                if (remembered?.epoch !== this.#epoch) {
+                    const seed = await raw.get(metaKey)
+                    remembered = { epoch: this.#epoch, seed: typeof seed === 'string' ? seed : null }
+                }
+                seed = remembered.seed
+                // The meta may lag a reveal that renamed the network: those entries are being
+                // dropped — they are not this client's network to serve.
+                if (!seed || (this.#dataSeed !== null && seed !== this.#dataSeed)) return null
+                this.#served(seed)
+                return `${this.#origin()}|${seed}|${did}|`
+            }
             if (ensured !== seed) {
                 ensured = await (reconciling ??= (async () => {
-                    const now = this.#seedHash()
-                    if (now && await raw.get(`${this.#origin()}|meta`) !== now) {
+                    const now = this.#seed
+                    if (now && await raw.get(metaKey) !== now) {
                         await raw.clear(`${this.#origin()}|`)
-                        await raw.put(`${this.#origin()}|meta`, now)
+                        await raw.put(metaKey, now)
                     }
                     return now
                 })().finally(() => { reconciling = null }))
@@ -130,6 +207,15 @@ export class Mirror {
             }
             return `${this.#origin()}|${seed}|${did}|`
         }
+        this.#tiers.add({
+            // The unverified path then serves the reported seed, and the meta record is
+            // reconciled at once: a socket lost before the next access could otherwise serve
+            // the old network's entries from under it.
+            revealed: (seed: string) => {
+                remembered = { epoch: this.#epoch, seed }
+                if (ensured !== seed) void scope().catch(() => {})
+            },
+        })
         return {
             get: async (key) => { const p = await scope(); return p ? inner.get(p + key) : undefined },
             put: async (key, value) => { const p = await scope(); if (p) await inner.put(p + key, value) },
@@ -280,6 +366,9 @@ export class Mirror {
      * it that resets again stops the reads the drain queued.
      */
     reset(): void {
+        // No socket reported a seed on the client that is reset.
+        this.#seed = null
+        this.#epoch++
         for (const open of this.#lives.values()) for (const shared of open) shared.close()
         this.#lives.clear()
         // The calls in flight are about to be rejected: a one-shot made now sends its own request.

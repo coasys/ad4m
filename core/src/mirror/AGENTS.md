@@ -69,6 +69,7 @@ Each of these values has this one getter.
   a `perspective-removed` event or `remove()` drops that uuid's proxy.
 - `Entry.watch` keeps a value derived from an entry in step: it is called with the
   value held, then after each answer or push the entry takes, before subscribers.
+  Its `dropped` runs when the value is dropped, so the derivation forgets it too.
   It loads nothing.
 - A mounted view (a `Live` with a subscriber, a hook) reloads on an executor
   event that changes the value, on a reconnect or `lagged` marker, on a
@@ -134,14 +135,20 @@ Each of these values has this one getter.
   evict a key a view is subscribed to (its view would go blank): while views hold them,
   watched keys may take a cache past its limits.
   `mirror.persistent(db, store)` is the IndexedDB tier, keyed `origin|seed hash|acting DID|key`,
-  where the origin includes the executor's path (two executors on one host share nothing) and
-  the seed hash is the one `runtime.info.network.seedHash` reported when the socket opened
-  (`ApiClient._onOpen`): an executor that switched networks reads nothing the other network
-  left. The DID is the one the client already knows (the status entry, never a request), so
-  a cold read waits on nothing, and while the DID or the seed hash is unknown nothing is
-  stored or read (Node has none). The seed last persisted under is kept at `origin|meta`:
-  a first access that finds a different seed there drops every value under the origin —
-  entries keyed by the older `origin|DID|` form included — before it runs.
+  where the origin includes the executor's path (two executors on one host share nothing). The
+  DID is the one the client already knows (the status entry, never a request), so a cold read
+  waits on nothing, and while the DID is unknown nothing is stored or read (Node has none).
+  Every socket that opens reads `runtime.info` (`ApiClient._onOpen`), riding along with the
+  watch — a restart on the same port can put another network behind the URL, so each open
+  compares again (`mirror.seedRevealed`). Until one answers, the tier serves under the
+  remembered seed: the one `{origin}|meta` was last reconciled with, so a restart reads its
+  own network's entries before `runtime.info` answers; with no record nothing is read. A read
+  under the remembered seed makes it the seed the mirror's contents may belong to: a report
+  of a different seed drops every value at once — entries, keyed values and live results go
+  to `unknown`/`loading`, every subscriber is told, no view keeps an old value — the stores
+  clear the origin's old-seed entries (the older `origin|DID|` key form included), and what
+  is watched reads again. The loss of the socket that reported it (`mirror.seedLost`) and
+  `closeAll` put the tier back on the remembered seed until the next report.
   `clear()` removes only the `origin|seed|DID|` prefix of this client. A profile loaded from the
   tier is shown `stale` and read again once per session (`persistentStale`); an expression
   is used as fresh while younger than `persistentMaxAgeMs`. `markAllStale()` skips caches
