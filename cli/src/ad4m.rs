@@ -189,12 +189,14 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
     login::credential_transport(&executor_url, args.allow_insecure_remote)?;
 
     // `log` and `login` must not read the store: `stored_token` adopts and writes.
+    // A credential a command presents is looked up under the executor's live
+    // seed, read anonymously first — the URL may serve another network now.
     let stored = if args.admin_credential.is_some() || args.no_capability {
         None
     } else {
         match domain {
             Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => None,
-            _ => login::stored_token(&executor_url)?,
+            _ => login::verified_token(&executor_url).await?,
         }
     };
     let cap_token = command_token(
@@ -296,7 +298,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
                 "admin credential (--admin-credential)".to_string()
             } else if args.no_capability {
                 "none (--no-capability)".to_string()
-            } else if login::stored_token(&executor_url)?.is_some() {
+            } else if login::verified_token(&executor_url).await?.is_some() {
                 "stored token (ad4m login)".to_string()
             } else {
                 "none (loopback without a stored token)".to_string()

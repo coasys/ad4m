@@ -394,8 +394,7 @@ fn token_for(token_dir: &Path, url: &str) -> String {
     panic!("no token for {url}|{APP_NAME} in {text}");
 }
 
-/// `runtime.info` answers 404 until an agent exists. This is executor setup.
-/// It does not write a CLI token.
+/// Executor setup: an agent exists. It does not write a CLI token.
 async fn generate_agent(url: &str, credential: &str) {
     let admin = admin_ws(url, credential).await;
     admin
@@ -537,6 +536,48 @@ async fn admin_login_stores_one_token_per_executor_and_commands_use_it() {
     main_commands(token_dir.path(), &second.url);
 }
 
+/// `runtime.info` answers before any agent exists — a client keys its tokens
+/// and caches on the seed hash before `agent.generate`, so a login on a fresh
+/// executor stores its token under the seed the executor reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_on_a_fresh_executor_stores_the_token_by_the_live_seed() {
+    let _serial = SERIAL.lock().await;
+    let token_dir = tempfile::tempdir().unwrap();
+    let executor = Executor::start("cli-1779-fresh");
+
+    // No `agent.generate` ran: the call answers `isInitialized: false` and the
+    // network anyway.
+    let admin = admin_ws(&executor.url, "cli-1779-fresh").await;
+    let info = admin
+        .call::<Value>("runtime.info", json!({}))
+        .await
+        .unwrap_or_else(|e| panic!("runtime.info before an agent: {e}"));
+    admin.close().await;
+    assert_eq!(info["isInitialized"], false, "runtime.info: {info}");
+    let seed = info["network"]["seedHash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("runtime.info reports no network: {info}"))
+        .to_string();
+    assert!(seed.starts_with("sha256:"), "runtime.info network: {info}");
+
+    let login = run_cli(
+        token_dir.path(),
+        &[
+            "--admin-credential",
+            "cli-1779-fresh",
+            "login",
+            &executor.url,
+        ],
+    );
+    assert_ok(&login, "login on a fresh executor");
+    let store = ad4m_client::connect::TokenStore::new(token_dir.path());
+    assert_eq!(
+        store.token(&executor.url, &seed, APP_NAME).unwrap(),
+        Some("cli-1779-fresh".to_string()),
+        "the login was not stored under the seed the executor reports"
+    );
+}
+
 /// Fresh init must clear the old local per-URL login, without logging out
 /// a remote executor. Capture the old non-default port before the wipe.
 #[tokio::test(flavor = "multi_thread")]
@@ -544,6 +585,18 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     let _serial = SERIAL.lock().await;
     let token_dir = tempfile::tempdir().unwrap();
     let mut executor = Executor::start("cli-1779-admin-reset");
+    generate_agent(&executor.url, "cli-1779-admin-reset").await;
+    // The real seed this executor reports — the token the login stores is
+    // keyed under it.
+    let admin = admin_ws(&executor.url, "cli-1779-admin-reset").await;
+    let seed = admin
+        .call::<Value>("runtime.info", json!({}))
+        .await
+        .unwrap_or_else(|e| panic!("runtime.info: {e}"))["network"]["seedHash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    admin.close().await;
     let login = run_cli(
         token_dir.path(),
         &[
@@ -555,6 +608,13 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     );
     assert_ok(&login, "login before reset");
     let store = ad4m_client::connect::TokenStore::new(token_dir.path());
+    assert!(
+        store
+            .token(&executor.url, &seed, APP_NAME)
+            .unwrap()
+            .is_some(),
+        "the login was not stored under the executor's seed"
+    );
     store
         .set_token("https://remote.example", SEED, APP_NAME, "remote-session")
         .unwrap();
@@ -595,7 +655,7 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
         "reset failed: {}",
         String::from_utf8_lossy(&reset.stderr)
     );
-    assert_eq!(store.token(&executor.url, SEED, APP_NAME).unwrap(), None);
+    assert_eq!(store.token(&executor.url, &seed, APP_NAME).unwrap(), None);
     assert_eq!(
         store
             .token("https://remote.example", SEED, APP_NAME)

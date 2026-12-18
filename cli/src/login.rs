@@ -51,6 +51,33 @@ pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
     store.token(&url, &seed, APP_NAME)
 }
 
+/// `stored_token` for a command that will present what it returns: the lookup's
+/// seed is the executor's live one, read over an anonymous socket first —
+/// the URL may serve another network than the one the token was stored for,
+/// and a credential presented to it would travel there. An executor that will
+/// not report its seed gets no stored credential. With nothing stored no
+/// socket is opened at all.
+pub async fn verified_token(executor_url: &str) -> Result<Option<String>> {
+    let url = normalize_base_url(executor_url);
+    if stored_token(&url)?.is_none() {
+        return Ok(None);
+    }
+    let client = Ad4mClient::connect(url.clone(), String::new())
+        .await
+        .with_context(|| format!("cannot connect to {url}"))?;
+    let seed = client
+        .runtime
+        .info()
+        .await
+        .ok()
+        .map(|info| info.network.seed_hash);
+    client.ws().close().await;
+    let Some(seed) = seed else {
+        return Ok(None);
+    };
+    TokenStore::new(token_dir()).token(&url, &seed, APP_NAME)
+}
+
 /// Refuse a plaintext executor that is not on loopback, unless
 /// `allow_insecure_remote` is set.
 ///
@@ -156,18 +183,18 @@ async fn login_with_admin(url: &str, credential: &str) -> Result<()> {
         .await
         .with_context(|| format!("the admin credential was refused by {url}"))?;
     // The token store keys on the seed hash of the network the executor runs
-    // on; a fresh executor that cannot report it yet stores nothing.
+    // on: one that cannot report it records no login — a "Logged in" whose
+    // token nothing can find is a lie.
     let seed = client
         .runtime
         .info()
         .await
-        .ok()
-        .map(|info| info.network.seed_hash);
+        .with_context(|| format!("{url} did not report its network"))?
+        .network
+        .seed_hash;
     let store = TokenStore::new(token_dir());
-    if let Some(seed) = &seed {
-        store.set_token(url, seed, APP_NAME, credential)?;
-    }
-    store.set_last_url(APP_NAME, url, true, seed.as_deref())?;
+    store.set_token(url, &seed, APP_NAME, credential)?;
+    store.set_last_url(APP_NAME, url, true, Some(&seed))?;
     println!("Logged in to {url}");
     println!(
         "Token file: {}",

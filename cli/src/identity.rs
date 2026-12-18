@@ -874,15 +874,12 @@ mod tests {
         );
     }
 
-    /// A seed file of the network named `network`: the embedded development seed's fields
-    /// with another `network` stamped on.
+    /// A seed file of the network named `network`: that network's own embedded
+    /// seed, so a refused one fails on its network, not on dev-build fields a
+    /// production build never had.
     fn seed_of(network: &str) -> String {
-        let mut seed: serde_json::Value = serde_json::from_str(
-            rust_executor::runtime_service::embedded_seed(ad4m_ldk::network::Network::Development),
-        )
-        .unwrap();
-        seed["network"] = network.into();
-        seed.to_string()
+        let parsed: ad4m_ldk::network::Network = network.parse().unwrap();
+        rust_executor::runtime_service::embedded_seed(parsed).to_string()
     }
 
     fn own_network() -> &'static str {
