@@ -66,10 +66,16 @@ The stored `proofValid` is `true` for a counted `cantCheck` link (a client-autho
 return it. Display reads (`get_links_shown`) already showed `cantCheck`; the policy changes
 only the counting cut. Native is unchanged: `counts()` is `valid` only.
 
-A link a previous web executor stored `cantCheck` heals on the next start: the store is
-rebuilt from the SQLite link rows on every boot (`link_rows::restore`), which keeps no
-verdict and judges every proof again — the periodic re-check that would revisit it natively
-runs inside the identity service, which never starts on wasm32.
+**Authority reads keep `valid` only (`LinkVerdict::authorizes`):** the SDNA action a write
+runs (`first_target`, the SHACL action links), role grants and tombstones
+(`compute_proof_valid`) and `signatures::verify` ignore the interim policy, so a peer's
+`cantCheck` link is shown and hydrates models but cannot grant, revoke or define anything.
+
+The link rows persist each link's verdict with the judge's version (`VERIFIER_VERSION`):
+a boot rebuild (`link_rows::restore`) writes a row's verdict back and judges a proof again
+only when the row has no verdict or another version's. A stored `cantCheck` therefore stays
+`cantCheck` across restarts — the periodic re-check that would revisit it natively runs
+inside the identity service, which never starts on wasm32.
 
 **Merge condition for the language work:** revocation is not enforced in the tab. An
 unanchored `did:key` link counts with no revocation check (as native judges it while the
