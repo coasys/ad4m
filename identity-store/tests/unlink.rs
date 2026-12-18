@@ -17,8 +17,8 @@ async fn alice_with_two_devices(t: &TestStore) -> (Person, Device, Device) {
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
     let tablet = Device::new("alice tablet");
-    t.link(&mut alice, &phone, OfferKind::Device, None).await;
-    t.link(&mut alice, &tablet, OfferKind::Device, None).await;
+    t.link(&mut alice, &phone, OfferKind::Device).await;
+    t.link(&mut alice, &tablet, OfferKind::Device).await;
     (alice, phone, tablet)
 }
 

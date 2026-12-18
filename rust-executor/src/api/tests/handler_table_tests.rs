@@ -434,3 +434,68 @@ async fn dispatch_rejects_params_outside_the_contract() {
         err.message
     );
 }
+
+/// `perspective.interpretationOverlays` takes only a raw `{ id, predicate }`
+/// scope: another shape, or a predicate that is not an IRI, is a 400 and
+/// nothing is listed. A raw scope lists only the overlays on its targets.
+#[tokio::test]
+async fn interpretation_overlays_scope_is_raw_only_and_filters() {
+    use serde_json::json;
+    let p = crate::api::tests::support::registered_perspective(&[]).await;
+    let call = |params: serde_json::Value| {
+        let handlers = build_handler_map();
+        async move {
+            handlers
+                .dispatch(
+                    "perspective.interpretationOverlays",
+                    params,
+                    crate::api::tests::support::admin_ctx(),
+                )
+                .await
+        }
+    };
+    let add = |source: &'static str, predicate: &'static str, target: &'static str| {
+        let handlers = build_handler_map();
+        let uuid = p.0.clone();
+        async move {
+            handlers
+                .dispatch(
+                    "perspective.addLink",
+                    json!({ "uuid": uuid, "link": { "source": source, "predicate": predicate, "target": target } }),
+                    crate::api::tests::support::admin_ctx(),
+                )
+                .await
+                .expect("addLink")
+        }
+    };
+    for base in ["soa://in", "soa://out"] {
+        add(base, "ad4m://interp/kind", "literal:string:create").await;
+    }
+    add("soa://parent", "ad4m://has_child", "soa://in").await;
+
+    let all = call(json!({ "uuid": p.0 })).await.expect("unscoped");
+    assert_eq!(all.as_array().unwrap().len(), 2);
+
+    let scoped = call(json!({
+        "uuid": p.0, "scope": { "id": "soa://parent", "predicate": "ad4m://has_child" }
+    }))
+    .await
+    .expect("raw scope");
+    let bases: Vec<&str> = scoped
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["base"].as_str().unwrap())
+        .collect();
+    assert_eq!(bases, vec!["soa://in"]);
+
+    for scope in [
+        json!({ "model": "Task", "id": "soa://parent", "field": null }),
+        json!({ "id": "soa://parent", "predicate": "not an iri" }),
+    ] {
+        let err = call(json!({ "uuid": p.0, "scope": scope }))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code, 400, "{scope}: {}", err.message);
+    }
+}

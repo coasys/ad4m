@@ -9,7 +9,7 @@ use ad4m_hash_chain::{encode_proof_value, Hash, Multikey, Proof};
 use serde::Serialize;
 
 use crate::domain::{signing_bytes, DomainError};
-use crate::event::{BotScope, DeviceKey, Event, KeyLife, Kind, Op};
+use crate::event::{DeviceKey, Event, KeyLife, Kind, Op};
 use crate::link::{ClaimView, Offer, OfferKind};
 use crate::policy::FormatError;
 use crate::{
@@ -49,8 +49,6 @@ pub enum BuildError {
     NextMismatch,
     #[error("the event already carries a proof by {0}")]
     AlreadySigned(KeyId),
-    #[error("a bot offer adds a bot key with its scope; no other offer carries a scope")]
-    OfferShape,
 }
 
 /// `seq`, `prev` and `scid` of the event after the chain's head.
@@ -140,30 +138,15 @@ pub fn unlink_unsigned(chain: &KelChain, key: &KeyId) -> Result<Event, BuildErro
     )
 }
 
-/// A `scope` that replaces a bot key's actions and expiry after the head.
-pub fn scope_unsigned(
-    chain: &KelChain,
-    key: &KeyId,
-    scope: &BotScope,
-) -> Result<Event, BuildError> {
-    later(
-        chain,
-        Op::Scope {
-            key: key.clone(),
-            can: scope.can.clone(),
-            expires: scope.expires,
-        },
-    )
-}
-
 /// A `rotate` that reveals `master` with its `salt`, commits to `next` (`None` ends the
-/// identity) and may revoke device keys.
+/// identity) and may unlink device keys (they stop signing; links they made earlier stay
+/// valid. To distrust a key, `revoke` it).
 pub fn rotate_unsigned(
     chain: &KelChain,
     master: &Multikey,
     salt: &str,
     next: Option<Hash>,
-    revoke: &[KeyId],
+    unlink: &[KeyId],
 ) -> Result<Event, BuildError> {
     later(
         chain,
@@ -171,7 +154,7 @@ pub fn rotate_unsigned(
             master: master.clone(),
             salt: salt.to_string(),
             next,
-            revoke: revoke.to_vec(),
+            unlink: unlink.to_vec(),
         },
     )
 }
@@ -246,19 +229,17 @@ fn signed_by_master(
 }
 
 /// The `add` that spends `claim` on `offer`, signed by the current master key.
-/// The key takes the next device id. A bot offer copies `offer.bot` into the key's bot mark;
-/// a device or node offer gives a standing key. A bot offer without a scope, or a device or
-/// node offer with one, is refused.
+/// The key takes the next device id. A bot offer adds a key with the bot flag; a device or
+/// node offer gives a standing key.
 pub fn add_claimed(
     chain: &KelChain,
     master: &dyn Signer,
     offer: &Offer,
     claim: &ClaimView,
 ) -> Result<Event, BuildError> {
-    let life = match (offer.kind, &offer.bot) {
-        (OfferKind::Bot, Some(scope)) => KeyLife::Bot(scope.clone()),
-        (OfferKind::Bot, None) | (_, Some(_)) => return Err(BuildError::OfferShape),
-        (_, None) => KeyLife::Standing,
+    let life = match offer.kind {
+        OfferKind::Bot => KeyLife::Bot,
+        OfferKind::Device | OfferKind::Node => KeyLife::Standing,
     };
     let device = DeviceKey {
         id: chain.state().next_device_id(),
@@ -305,24 +286,13 @@ pub fn unlink_self(
     Ok(event)
 }
 
-/// A `scope` signed by the current master key.
-pub fn scope(
-    chain: &KelChain,
-    master: &dyn Signer,
-    key: &KeyId,
-    scope: &BotScope,
-) -> Result<Event, BuildError> {
-    let event = scope_unsigned(chain, key, scope)?;
-    signed_by_master(chain, master, event)
-}
-
 /// A `rotate` signed by the revealed key, which takes the id `m<n+1>`.
 pub fn rotate(
     chain: &KelChain,
     revealed: &dyn Signer,
     salt: &str,
     next: Option<Hash>,
-    revoke: &[KeyId],
+    unlink: &[KeyId],
 ) -> Result<Event, BuildError> {
     let key = revealed.key();
     if chain.state().next.as_deref() != Some(commitment(&key, salt).as_str()) {
@@ -332,7 +302,7 @@ pub fn rotate(
             BuildError::NextMismatch
         });
     }
-    let mut event = rotate_unsigned(chain, &key, salt, next, revoke)?;
+    let mut event = rotate_unsigned(chain, &key, salt, next, unlink)?;
     let id = chain.state().next_master_id();
     cosign(&mut event, &id, revealed)?;
     Ok(event)

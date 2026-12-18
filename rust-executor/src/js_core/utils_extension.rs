@@ -1,23 +1,12 @@
-use cid::Cid;
 use deno_core::op2;
 use log::{log, Level};
-use multibase::Base;
-use multihash_codetable::{Code, MultihashDigest};
 
-use crate::js_core::error::AnyhowWrapperError;
+use crate::{content_hash::content_hash, js_core::error::AnyhowWrapperError};
+
 #[op2]
 #[string]
 fn hash(#[string] data: String) -> Result<String, AnyhowWrapperError> {
-    // Compute the SHA-256 multihash
-    let multihash = Code::Sha2_256.digest(data.as_bytes());
-
-    // Create a CID with default settings (version 1, DAG-Protobuf)
-    let cid = Cid::new_v1(0, multihash);
-
-    // Encode the CID in base58btc (IPFS default)
-    let encoded_cid = multibase::encode(Base::Base58Btc, cid.to_bytes());
-
-    Ok(format!("Qm{}", encoded_cid))
+    Ok(content_hash(&data))
 }
 
 /// Test-only record of every console line with its level: a test cannot rely on
@@ -33,6 +22,8 @@ fn console_line(level: Level, data: &str) {
         .unwrap()
         .push((level, data.to_string()));
     log!(level, "[JSCORE]: {}", data);
+    // On a language's thread, the line also goes to that language's ring.
+    crate::languages::language_log::push_on_thread(level, data);
 }
 
 #[op2]

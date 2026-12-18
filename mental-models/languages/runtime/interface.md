@@ -13,12 +13,14 @@ A language bundle is an ES module. It exports `init`, `teardown`, `name` and a f
 | `ExpressionGet`, `ExpressionCreate` | `expressionGet`; `expressionCreate`, `expressionAddressOf` or `addressOf` |
 | `PerspectiveCommit` | `perspectiveCommit` |
 | `PerspectiveSync`, `PerspectiveRender`, `PerspectiveCurrentRevision` | `perspectiveSyncSync`, `perspectiveSyncRender`, `perspectiveSyncCurrentRevision` |
+| `PerspectiveMissing` | `perspectiveSyncMissing` |
+| `PerspectiveStatus` | `perspectiveSyncStatus`: the language's own sync figures for [Neighbourhood status](../../perspectives/neighbourhoods/status.md) |
 | `PerspectiveQuery` | `perspectiveQueryRun` |
 | `PeersLocal`, `PeersRemote` | `peersSetLocal`, `peersRemote` |
 | `Telepresence*` (4) | `telepresenceSetOnlineStatus`, `…GetOnlineAgents`, `…SendSignal`, `…SendBroadcast` |
 | `LanguageGetSource` | `languageGetSource` |
 | `HolochainSignal` | `handleHolochainSignal` |
-| `Identity*` (12), agent language only | `identityLog`, `identityHead`, `identityAppend`, `identityKeyOwner`, `identityPowParams`, `identityAttachNote`, `identityPutAgent`, `identityOpenOffer`, `identityListOffers`, `identityCancelOffer`, `identityClaimOffer`, `identityOfferState` |
+| `Identity*` (20), agent language only | `identityLog`, `identityHead`, `identityAppend`, `identityKeyOwner`, `identityPowParams`, `identityAttachNote`, `identityPutAgent`, `identityOpenOffer`, `identityListOffers`, `identityCancelOffer`, `identityClaimOffer`, `identityOfferState`, `identityInboxPut`, `identityInboxList`, `identityInboxAck`, `identityGetRecord`, `identityPutRecord`, `identityPostRequest`, `identityListRequests`, `identityDeleteRequest` |
 | `Token*` (4), agent language only | `tokenAssets`, `tokenBalance`, `tokenSend`, `tokenReceived` |
 
 There is no direct-message language capability: direct messages are not implemented.

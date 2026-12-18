@@ -62,14 +62,20 @@ impl TestStore {
         Settings {
             pow_bits: 8,
             feed_token: Some("mirror-token".into()),
-            cors_origins: Vec::new(),
-            held_log_bytes: identity_store::DEFAULT_HELD_LOG_BYTES,
-            log_fold_bytes: identity_store::DEFAULT_LOG_FOLD_BYTES,
+            ..Settings::default()
         }
     }
 
     pub fn with_settings(settings: Settings) -> TestStore {
         Self::with_key_and_settings(agent::TEST_STORE_SECRET, settings)
+    }
+
+    /// A store whose identity bucket holds `burst` writes, for tests of another limit.
+    pub fn with_identity_burst(burst: u32) -> TestStore {
+        Self::with_settings(Settings {
+            identity_burst: burst,
+            ..Self::settings()
+        })
     }
 
     /// A second store under its own key (the key a person's requests name is the default
@@ -244,9 +250,8 @@ impl TestStore {
         person: &mut Person,
         device: &Device,
         kind: OfferKind,
-        bot: Option<ad4m_identity_core::BotScope>,
     ) -> (SignedOffer, ClaimView) {
-        let (offer, s) = person.offer(kind, None, bot, self.now() + 300);
+        let (offer, s) = person.offer(kind, None, self.now() + 300);
         let reply = self.open_offer(&offer).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         let claim = device.claim(&person.scid(), &offer.offer.offer_id, s, true);
@@ -258,15 +263,9 @@ impl TestStore {
 
     /// Links `device` to `person` through an offer, a claim and the `add` that spends it.
     /// Answers the new key id.
-    pub async fn link(
-        &self,
-        person: &mut Person,
-        device: &Device,
-        kind: OfferKind,
-        bot: Option<ad4m_identity_core::BotScope>,
-    ) -> String {
+    pub async fn link(&self, person: &mut Person, device: &Device, kind: OfferKind) -> String {
         let id = person.chain.state().next_device_id();
-        let (offer, view) = self.claimed_offer(person, device, kind, bot).await;
+        let (offer, view) = self.claimed_offer(person, device, kind).await;
         let add = person.add_claimed(&offer.offer, &view);
         let reply = self.append_push(person, add).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);

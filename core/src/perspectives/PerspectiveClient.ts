@@ -11,7 +11,7 @@ import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
 import { LinkQuery } from "./LinkQuery";
 import { Perspective } from "./Perspective";
 import { PerspectiveHandle } from "./PerspectiveHandle";
-import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
+import { forgetPerspective, heldPerspective, keepNewPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
 import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
@@ -22,6 +22,9 @@ import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
+import type { PerspectiveStatus } from "../generated/api/PerspectiveStatus";
+import type { LanguageLog } from "../generated/api/LanguageLog";
+import type { LanguageLogLevel } from "../generated/api/LanguageLogLevel";
 import type {
     MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
@@ -128,6 +131,27 @@ export class PerspectiveClient {
     async snapshotByUUID(uuid: string): Promise<Perspective|null> {
         const snapshot = await this.#apiClient.call('perspective.snapshot', { uuid })
         return snapshot ? new Perspective(snapshot.links.map(LinkExpression.fromWire)) : null
+    }
+
+    /**
+     * The state of the perspective and what its neighbourhood costs: sync, outbound queue,
+     * the last inbound diff, the store (its links, and the links added and removed since the
+     * executor started), link language. For the perspective's owners and the operator;
+     * another agent gets a 404. Reads what the executor holds: no network wait.
+     */
+    async status(uuid: string): Promise<PerspectiveStatus> {
+        return this.#apiClient.call('perspective.status', { uuid })
+    }
+
+    /**
+     * The newest log lines of the perspective's link language, oldest first. `after` is the
+     * last `seq` the caller has (pass the previous result's `next` to follow); `minLevel`
+     * keeps that level and the more severe ones. `dropped` is true when lines after `after`
+     * left the ring (at most 2,000 lines or 512 KB) or the runtime restarted. Same access as
+     * `status`.
+     */
+    async languageLog(uuid: string, options: { after?: number, minLevel?: LanguageLogLevel } = {}): Promise<LanguageLog> {
+        return this.#apiClient.call('perspective.languageLog', { uuid, ...options })
     }
 
     async queryLinks(uuid: string, query: LinkQuery, options?: CallOptions): Promise<LinkExpression[]> {
@@ -299,7 +323,7 @@ export class PerspectiveClient {
 
     async add(name: string): Promise<PerspectiveProxy> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.create', { name }))
-        keepPerspective(this.#apiClient, handle)
+        keepNewPerspective(this.#apiClient, handle)
         return this.#proxy(handle)
     }
 
@@ -355,11 +379,12 @@ export class PerspectiveClient {
      * retries on parse failure), so it can legitimately take minutes on slower
      * or CPU-only models, so it defaults to {@link LONG_TIMEOUT_MS}.
      *
-     * `existingScope` and `mintScope` match the AutoProcessor semantics:
+     * `existingScope` and `mintScopes` match the AutoProcessor semantics:
      * `existingScope` constrains the dedup lookup to instances under a
-     * subtree; `mintScope` links every FRESHLY-created base as a child of
-     * `mintScope.id` via its predicate (upserts of pre-existing instances
-     * are NOT re-parented — same rule as the watcher).
+     * subtree; `mintScopes` links every FRESHLY-created base from each
+     * scope's `id` via its predicate, in the same commit as the record
+     * (upserts of pre-existing instances are NOT re-parented — same rule
+     * as the watcher).
      */
     async runInterpretation(
         uuid: string,
@@ -367,14 +392,14 @@ export class PerspectiveClient {
         basePrefix: string,
         classes?: string[],
         existingScope?: RawScope,
-        mintScope?: RawScope,
+        mintScopes?: RawScope[],
         observe?: RunInterpretationObserveOptions,
         options?: CallOptions,
     ): Promise<string[]> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.runInterpretation',
             {
-                uuid, transcript, basePrefix, classes, existingScope, mintScope,
+                uuid, transcript, basePrefix, classes, existingScope, mintScopes,
                 observationId: observe?.observationId,
                 emitDebugEvents: observe?.emitDebugEvents,
             },
@@ -481,10 +506,12 @@ export class PerspectiveClient {
         ))
     }
 
-    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject). */
-    async interpretationOverlays(uuid: string): Promise<InterpretationOverlayInfo[]> {
+    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject).
+     *  With a `scope`, only the overlays on the records the links `<scope.id> <scope.predicate> ?`
+     *  point to; the executor filters, so the other overlays are never sent. */
+    async interpretationOverlays(uuid: string, scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
         const overlays = await this.#apiClient.call(
-            'perspective.interpretationOverlays', { uuid },
+            'perspective.interpretationOverlays', { uuid, scope },
         )
         return overlays.map(({ base, kind, run, inferred }) => ({
             base, run, inferred, kind: kind === 'create' ? 'create' : 'update',
@@ -623,13 +650,15 @@ export class PerspectiveClient {
     /**
      * Validated writes (`perspective.mutate`): an ordered list of create, update and delete
      * ops. The executor checks each against the class's SHACL shape (each property's type,
-     * which are required, which take a single value, `sh:in`) and applies all of them or
+     * which are required, which take a single value, `sh:in`) and applies all graph writes or
      * none. A later op sees what an earlier op of the same call wrote. A refused call rejects
      * with an `RpcError` whose `data` is an `InstanceError` plus the `opIndex` of the failing
      * op, and stages nothing; a shape violation is status 422 with `data.kind === 'validation'`.
      *
      * With `batch` the ops are staged into that open batch and land on its commit; a refused
      * call leaves the batch as it was.
+     * Interaction commands run as the writer and also require `expression:update`. Their language
+     * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      */
     async mutate(
         uuid: string,

@@ -52,6 +52,8 @@ try {
 const CALL_ID = "t20-mesh-manager-lossy";
 const AGENTS = ["did:test:t20-alice", "did:test:t20-bob", "did:test:t20-carol"];
 const CONNECT_TIMEOUT_MS = 90_000;
+/** How long the audio frames of each pair are counted for the nightly history. */
+const FRAME_WINDOW_MS = 3_000;
 
 /**
  * A `@roamhq/wrtc` peer connection with the spec behaviours the binding lacks
@@ -383,9 +385,13 @@ export async function runLossyMesh(branch: string): Promise<ScenarioResult> {
     } catch (error) {
       failures.push(error instanceof Error ? error.message : String(error));
     }
+    // A rate, over a window the same length every run. The count at the moment the
+    // last pair is first heard is the poll's, not the mesh's: it reads about ten frames.
+    for (const agent of agents) agent.frames.clear();
+    await new Promise((resolve) => setTimeout(resolve, FRAME_WINDOW_MS));
     for (const agent of agents) {
       for (const other of agents) {
-        if (other !== agent) metrics[`frames_${short(agent.id)}_from_${short(other.id)}`] = agent.frames.get(other.id) ?? 0;
+        if (other !== agent) metrics[`window_frames_${short(agent.id)}_from_${short(other.id)}`] = agent.frames.get(other.id) ?? 0;
       }
     }
 

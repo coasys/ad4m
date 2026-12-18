@@ -1018,7 +1018,7 @@ async fn speech_goes_to_the_speech_endpoint_with_its_key_only() {
 fn user_without_credits() {
     Ad4mDb::with_global_instance(|db| {
         db.set_free_hosting_enabled(false)?;
-        db.add_user("broke@example.org", USER, "password")
+        db.add_user(USER, Some("broke@example.org"), Some("password"))
     })
     .unwrap();
 }
@@ -2358,8 +2358,8 @@ async fn realtime_maps_a_full_utterance_queue_to_rate_limit_and_keeps_the_audio(
 fn paying_user(credits: f64) {
     Ad4mDb::with_global_instance(|db| {
         db.set_free_hosting_enabled(false)?;
-        db.add_user("payer@example.com", USER, "password")?;
-        db.set_user_credits("payer@example.com", credits)
+        db.add_user(USER, Some("payer@example.com"), Some("password"))?;
+        db.set_agent_credits(USER, credits)
     })
     .unwrap();
 }
@@ -2623,8 +2623,7 @@ async fn an_embedding_answer_the_executor_cannot_read_names_no_url() {
     let request = serde_json::from_value(json!({ "model": "nomic", "input": ["a"] })).unwrap();
     let error = embeddings::embeddings(user(), OpenAIJson(request))
         .await
-        .err()
-        .expect("an unreadable answer fails");
+        .expect_err("an unreadable answer fails");
     mock.assert_async().await;
     let shown = serde_json::to_string(&error.error).unwrap();
     let address = server.host_with_port();

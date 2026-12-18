@@ -79,7 +79,8 @@ ad4m-executor run \
   --run-dapp-server true
 # --port: API port (default: 12000)
 # AD4M_ADMIN_CREDENTIAL (or --admin-credential): required, see above
-# --app-data-path: Custom data directory (default: ~/.ad4m)
+# --app-data-path: Custom data directory (default: ~/.ad4m; ~/.ad4m-staging for a staging build,
+#   ~/.ad4m-dev for a development build, such as one built from source)
 # --run-dapp-server: Run the DApp server (default: false)
 
 # Holochain-related configuration
@@ -131,7 +132,36 @@ ad4m --executor-url http://localhost:14000 agent me
 ```bash
 ad4m-executor init
 ```
-This creates the necessary directory structure and configuration in `~/.ad4m`.
+This creates the necessary directory structure and configuration in `~/.ad4m`
+(`~/.ad4m-staging` or `~/.ad4m-dev` for a staging or development build; the `ad4m` CLI of the
+same build keeps its own folders under the same suffix, `~/.ad4m-cli-dev` for one).
+On a folder that already holds state, `init` keeps it. To start over —
+agent, database, perspectives and conductor data deleted — use
+`ad4m-executor init --reset`. The folder's lock is held from the wipe
+through the `init` and operator record after it, so it refuses while an
+executor runs on the folder; it also refuses a folder that shows no
+executor state of its own (merely containing an `ad4m` folder does not
+qualify), a canonical target it must never empty (the filesystem root, the
+home or config/data directories), a canonical target that is not valid
+UTF-8, a target that does not exist yet spelled with a `..` component, a
+marker held by a symlink, an `AD4M_HOSTING_SESSION` override resolving
+inside the folder (the cleanup after the wipe must never remove the lock it
+holds — whatever name resolves to that file is skipped instead), or an
+`AD4M_HOSTING_SESSION` that names no file (a trailing separator or a `.`/`..`
+final component is refused, never normalized).
+`--operator` is checked and the seed is read before the wipe — unusable
+inputs leave the old state untouched — and a supplied
+`--network-bootstrap-seed` is staged at the wiped folder's
+`mainnet_seed.seed`, so `init` uses the captured bytes even when the
+seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
+state goes with the wipe — the tokens stored for the port recorded in that
+folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
+file, and the saved Unyt host session and provision caches (an
+`AD4M_HOSTING_SESSION` override included). A folder with no `executor-port`
+file does not clear a port's tokens. Cleanup runs once the wipe completes,
+whether or not the `init` after it succeeds. The next `run` starts from
+nothing, so `agent generate` makes a new DID — unless a shared wallet
+backend answers with the existing key, which keeps the DID.
 
 2. Start the executor with an admin credential:
 ```bash
@@ -155,15 +185,18 @@ The `ad4m` client tool provides a complete interface to interact with a running 
 
 2. For a fresh installation, generate a new agent:
 ```bash
-ad4m agent generate
+ad4m -a "$(cat <admin-credential-file>)" agent generate
 ```
 This will prompt you for a password to encrypt your agent's keys. On an agent
 that is already initialised the command is refused (409) — it never replaces the
 existing keys and DID; use `agent unlock` instead.
 
+`agent generate`, `agent unlock` and `agent lock` send no stored capability
+token, so on an executor with an admin credential they need `-a` as above.
+
 3. On subsequent starts, unlock your agent:
 ```bash
-ad4m agent unlock
+ad4m -a "$(cat <admin-credential-file>)" agent unlock
 ```
 
 4. View your agent's information:
@@ -178,10 +211,10 @@ Perspectives are semantic spaces where you can store and query linked data.
 
 1. Create a new perspective:
 ```bash
-ad4m perspectives create
+ad4m perspectives add <name>
 ```
 
-2. List all perspectives:
+2. Pick a perspective interactively:
 ```bash
 ad4m perspectives
 ```
@@ -313,6 +346,38 @@ ad4m expression get <url>
 ad4m expression get-raw <url>
 ```
 
+### Hosting payments in HoloFuel (`ad4m unyt`)
+
+A host that charges for hosting is paid in HoloFuel (HF) through the Unyt DNA. `ad4m unyt` joins
+the network (`host-signup`, `verify-email`, `join`) and shows its state (`status`, `agent-key`).
+Two more commands are the payer's side of a payment. A host asks a hosted user for a payment
+(`hosting.requestPayment`); the proposal then waits in the payer's wallet:
+
+```bash
+# Proposals made to this executor's wallet that wait for a commitment
+ad4m unyt proposals
+
+# Commit to one (it pays once the host accepts). It moves funds, so it needs the admin
+# credential and an executor on this machine.
+ad4m unyt commit <proposal-action-hash>
+```
+
+For a private test network (your own seed, progenitor and joining signer; no Unyt service
+needed) two commands need no executor:
+
+```bash
+# Create the joining signer's key file if missing and print its agent key. Set it as
+# AD4M_UNYT_TRUSTED_SIGNERS on the executors that join.
+ad4m unyt testnet-signer --key-file signer.key
+
+# Sign a provision for the Unyt agent key of one executor, then `ad4m unyt join --provision-file`
+ad4m unyt testnet-provision --key-file signer.key --seed my-network \
+  --progenitor <progenitor-agent-key> --agent-key <agent-key> --out provision.json
+```
+
+The progenitor then calls `runtime.unytInitializeNetwork` once. It writes the network's credit
+limit and fee agreements and its global definition, which creates the HF unit.
+
 ## Advanced Features
 
 For development and testing:
@@ -331,3 +396,59 @@ ad4m --help
 ad4m <command> --help
 ```
 
+
+
+## Unyt / HoloFuel registration
+
+Register and verify a hosting account, then join on the executor machine:
+
+```bash
+ad4m unyt host-signup --email you@example.org
+ad4m unyt verify-email --code 123456
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt join
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt status
+```
+
+### Reset only Unyt
+
+To re-register without creating a new AD4M identity:
+
+```bash
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt reset
+# Non-interactive: append --yes
+```
+
+This requires a local executor and its admin credential. Confirm at the `y/N`
+prompt (or pass `--yes`). **It deletes the hosting-index account and the local
+Unyt wallet cell/source chain. Wallet history and access to its funds are lost.**
+It deletes the saved host session and automatically named provision caches,
+clears executor proof/auth caches, and generates a new Unyt signing key in lair.
+AD4M agent keys/DID, perspectives, the operator record, other Holochain apps and
+application database records are kept; only Unyt settings in the DB change.
+Files exported manually with `request-proof --out` are not tracked or deleted;
+discard those old provisions yourself (they cannot authenticate the new key).
+
+Run `host-signup` with the same email, verify the email again, and `join`.
+No `--replace` is needed: reset already removed the old wallet. The executor
+reset runs first: a refusal or failure there stops the command before the host
+account is touched. Only then is the account deleted at the index (an
+already-deleted account, 404, and a missing local session are tolerated) and
+the session removed. Index or session failures keep the login for a retry;
+for an expired token, log in again and retry. If the session was already
+missing, reset cannot discover or delete a remote account: log in before
+resetting if that account still exists.
+
+The Unyt key is independent of the AD4M agent: it is created by Holochain's
+`new_sign_keypair_random` and selected through the `unyt_agent_key` setting.
+The index supports multiple keys per host (subject to its limit), and deleting
+the host frees its unique email for a new signup. The index's joining-service
+client submits the new key, verified email and new host ID. This is verified in
+source, not by deleting a live account: upstream joining-service eligibility,
+funding and rate limits still apply. Reset does not revoke the previous Unyt key
+on the network or erase historical network transactions or old lair key material.
+Do not use `ad4m-executor init --reset` for this: that replaces the entire AD4M agent.
+## Remembered login target
+
+After `ad4m login https://staging.example --email you@example.org`, subsequent commands use that executor and its stored token, not the local executor. Admin-credential login remembers the target too. Resolution order: `-e` / `--executor-url`, then `AD4M_EXECUTOR_URL`, then the last successful login for the CLI app, then the local executor's recorded port (default 12000). A remembered remote target is printed once on stderr; `-e` overrides it.
+
+`ad4m login` without a URL or credentials prints the current target without connecting. `ad4m logout [url]` forgets that target's token and remembered URL in this and older same-minor versions; it does not revoke the token on the server. Other executors and apps remain logged in.

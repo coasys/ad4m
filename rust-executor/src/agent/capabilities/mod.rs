@@ -212,7 +212,7 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
     // Cache miss or stale - need to check database
     // Use spawn_blocking to avoid blocking the async runtime
     let agent_did_clone = agent_did.clone();
-    let should_update = tokio::task::spawn_blocking(move || {
+    let should_update = crate::rt::spawn_blocking(move || {
         let user = crate::db_backend::db_backend().get_user_by_did(&agent_did_clone);
         if let Ok(Some(user)) = user {
             if let Some(last_seen) = user.last_seen {
@@ -272,7 +272,7 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
 
         // Perform the update in spawn_blocking
         let agent_did_for_update = agent_did.clone();
-        let update_result = tokio::task::spawn_blocking(move || {
+        let update_result = crate::rt::spawn_blocking(move || {
             crate::db_backend::db_backend().update_agent_last_seen(&agent_did_for_update)
         })
         .await;
@@ -702,7 +702,8 @@ mod tests {
                         "did": did,
                         "password_hash": "x",
                         "last_seen": t0,
-                    }]
+                    }],
+                    "unyt_settlements": [],
                 }),
                 None,
             )
@@ -1311,7 +1312,10 @@ mod app_token_tests {
         let alice = AgentContext::managed("did:key:z6MkAlice".into());
         let user = get_user_default_capabilities();
         assert_eq!(
-            caps_text(&grant_caps_for(&alice, &[ALL_CAPABILITY.clone()])),
+            caps_text(&grant_caps_for(
+                &alice,
+                std::slice::from_ref(&*ALL_CAPABILITY)
+            )),
             caps_text(&user)
         );
         assert!(!capability_matches(&user, &AGENT_LOCK_CAPABILITY));
@@ -1320,17 +1324,17 @@ mod app_token_tests {
                 &alice,
                 &[AGENT_LOCK_CAPABILITY.clone(), AGENT_READ_CAPABILITY.clone()]
             )),
-            caps_text(&[AGENT_READ_CAPABILITY.clone()])
+            caps_text(std::slice::from_ref(&*AGENT_READ_CAPABILITY))
         );
-        assert!(grant_caps_for(&alice, &[AGENT_LOCK_CAPABILITY.clone()]).is_empty());
+        assert!(grant_caps_for(&alice, std::slice::from_ref(&*AGENT_LOCK_CAPABILITY)).is_empty());
 
         // The main agent holds every capability.
         assert_eq!(
             caps_text(&grant_caps_for(
                 &AgentContext::main_agent(),
-                &[ALL_CAPABILITY.clone()]
+                std::slice::from_ref(&*ALL_CAPABILITY)
             )),
-            caps_text(&[ALL_CAPABILITY.clone()])
+            caps_text(std::slice::from_ref(&*ALL_CAPABILITY))
         );
     }
 
@@ -1351,7 +1355,7 @@ mod app_token_tests {
     fn an_approval_of_several_actions_keeps_those_the_agent_holds() {
         let alice = AgentContext::managed("did:key:x".into());
         let read_update = perspective_cap(&["p1"], &[READ, UPDATE]);
-        let caps = grant_caps_for(&alice, &[read_update.clone()]);
+        let caps = grant_caps_for(&alice, std::slice::from_ref(&read_update));
         assert!(!caps.is_empty());
         for action in [READ, UPDATE] {
             assert!(capability_matches(
@@ -1393,8 +1397,8 @@ mod app_token_tests {
             &perspective_cap(&["p1"], &[UPDATE])
         ));
         assert!(caps_within(&reader, &[perspective_cap(&["p1"], &[UPDATE])]).is_empty());
-        assert!(caps_within(&reader, &[AGENT_READ_CAPABILITY.clone()]).is_empty());
-        let caps = caps_within(&reader, &[ALL_CAPABILITY.clone()]);
+        assert!(caps_within(&reader, std::slice::from_ref(&*AGENT_READ_CAPABILITY)).is_empty());
+        let caps = caps_within(&reader, std::slice::from_ref(&*ALL_CAPABILITY));
         assert_eq!(caps_text(&caps), caps_text(&reader));
     }
 
@@ -1415,7 +1419,7 @@ mod app_token_tests {
             &expected()
         ));
         assert!(!capability_matches_any_pointer(
-            &[AGENT_READ_CAPABILITY.clone()],
+            std::slice::from_ref(&*AGENT_READ_CAPABILITY),
             &expected()
         ));
         // `*` in pointers, in the domain or in `can` admits as `capability_matches` does.
@@ -1424,7 +1428,7 @@ mod app_token_tests {
             &expected()
         ));
         assert!(capability_matches_any_pointer(
-            &[ALL_CAPABILITY.clone()],
+            std::slice::from_ref(&*ALL_CAPABILITY),
             &expected()
         ));
         // Every action the expected capability names must be held.
@@ -1453,11 +1457,15 @@ mod app_token_tests {
             None
         );
         assert_eq!(
-            pointers_covered(&[ALL_CAPABILITY.clone()], PERSPECTIVE, READ),
+            pointers_covered(std::slice::from_ref(&*ALL_CAPABILITY), PERSPECTIVE, READ),
             None
         );
         assert_eq!(
-            pointers_covered(&[AGENT_READ_CAPABILITY.clone()], PERSPECTIVE, READ),
+            pointers_covered(
+                std::slice::from_ref(&*AGENT_READ_CAPABILITY),
+                PERSPECTIVE,
+                READ
+            ),
             Some(std::collections::BTreeSet::new())
         );
     }

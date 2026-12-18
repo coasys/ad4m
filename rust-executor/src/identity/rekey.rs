@@ -300,9 +300,11 @@ mod tests {
                 true,
             )?;
             db.add_join(&JoinRow {
+                agent: None,
                 offer_id: "rekey-offer".into(),
                 scid: "rekey-scid".into(),
                 claimed_at: 1,
+                accept: crate::db::JoinAccept::NotNeeded,
             })?;
             // Its flow bookkeeping on the perspective.
             db.record_flow_replica_pass(&owned.uuid, &old, "flow", Some("open"), &[], "t")
@@ -408,8 +410,8 @@ mod tests {
 
     async fn owners_of(uuid: &str) -> Option<Vec<String>> {
         let instance = crate::perspectives::get_perspective(uuid).unwrap();
-        let owners = instance.persisted.load().owners.clone();
-        owners
+
+        instance.persisted.load().owners.clone()
     }
 
     /// A second re-key waits until the first has moved every place, so the owners end on the

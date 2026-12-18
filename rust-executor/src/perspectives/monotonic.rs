@@ -74,8 +74,8 @@ use crate::types::{
     DecoratedLinkExpression, DecoratedPerspectiveDiff, Link, LinkExpression, LinkStatus,
     PerspectiveDiff,
 };
-use ad4m_client::literal::Literal;
-use deno_core::error::AnyError;
+use ad4m_literal::Literal;
+use anyhow::Error as AnyError;
 
 // ---------------------------------------------------------------------------
 // Vocabulary. Defined here, not in the code that writes it, so this module
@@ -120,6 +120,9 @@ pub enum Ending {
     /// Only by a dedicated revocation link under the given predicate, which
     /// keeps the history the link was part of. The link itself stays; the
     /// reader of that predicate decides what the revocation means.
+    // A caller-supplied table may carry a Revocation entry (the unit test does);
+    // the built-in MONOTONIC_PREDICATES has none yet.
+    #[allow(dead_code)]
     Revocation(&'static str),
     /// Never: tombstones and declarations, whose ending would undo them.
     Never,

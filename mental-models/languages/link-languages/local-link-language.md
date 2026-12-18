@@ -15,8 +15,9 @@ The **local link language** (`local-link-language`) is a link language with no n
 5. Shared-directory mode is for the sibling languages, not this one:
    - The language language, neighbourhood language and agent language in `bootstrap-languages/local/` accept a `storagePath` setting.
    - With it, they read and write files in that directory (the optional File I/O extension).
-   - The directory must lie inside the executor's working directory: only there may a system language write (`JsCore::new_for_language` in [js_core/mod.rs](../../../rust-executor/src/js_core/mod.rs)).
+   - The directory must lie inside the language's own storage directory or the executor's working directory: only there may a system language write (`JsCore::new_for_language` in [js_core/mod.rs](../../../rust-executor/src/js_core/mod.rs)).
    - Several executors that point at one directory see each other's languages, neighbourhoods and profiles.
+   - The Docker image runs its language language in this mode, on a `store/` directory in that language's storage directory, and seeds the bootstrap languages' `meta-<address>.json` and `bundle-<address>.js` files there at each start.
    - The link language has no such mode.
 
 Run with `ad4m-executor run --run-holochain false` and a seed from `node generate-seed.mjs . dist`.
@@ -27,7 +28,7 @@ Run with `ad4m-executor run --run-holochain false` and a seed from `node generat
 
 - [bootstrap-languages/local/link-language.js](../../../bootstrap-languages/local/link-language.js): the link language.
 - [bootstrap-languages/local/README.md](../../../bootstrap-languages/local/README.md): shared-directory mode and seed generation.
-- [bootstrap-languages/local/generate-seed.mjs](../../../bootstrap-languages/local/generate-seed.mjs): writes `docker_seed.json` and the bundles.
+- [bootstrap-languages/local/generate-seed.mjs](../../../bootstrap-languages/local/generate-seed.mjs): writes `docker_seed.json`, the bundles and the language language's seeded store.
 - [docker/generate-seed.mjs](../../../docker/generate-seed.mjs), [docker-entrypoint.sh](../../../docker-entrypoint.sh): Docker use.
 - [tests/js/utils/sharedStores.ts](../../../tests/js/utils/sharedStores.ts), [tests/js/tests/integration-local.test.ts](../../../tests/js/tests/integration-local.test.ts): tests on the local languages.
 

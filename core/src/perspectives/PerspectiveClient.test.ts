@@ -628,4 +628,12 @@ describe('PerspectiveClient builds SDK classes from wire data', () => {
             { base: 'b', kind: 'create', run: null, inferred: [['p', 1]] },
         ])
     })
+
+    it('interpretationOverlays sends the scope on the wire', async () => {
+        mockCall.mockResolvedValue([])
+        const client = new PerspectiveClient('http://localhost:12000', 'token')
+        const scope = { id: 'soa://parent', predicate: 'ad4m://has_child' }
+        await client.interpretationOverlays('u', scope)
+        expect(mockCall).toHaveBeenCalledWith('perspective.interpretationOverlays', { uuid: 'u', scope })
+    })
 })

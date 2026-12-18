@@ -8,7 +8,7 @@
 
 use crate::agent::capabilities::types::{Capability, Resource};
 use crate::agent::capabilities::{self as caps};
-use crate::agent::{did_for_context, AgentContext, AgentService};
+use crate::agent::{did_for_context, AgentContext};
 use crate::types::{Agent, AgentStatus, Apps, ExceptionInfo, ExceptionType, HostingUserInfo};
 use serde::Serialize;
 use serde_json::Value;
@@ -47,11 +47,13 @@ pub enum Topic {
     FlowStateChanged,
     IdentityFork,
     ConfigChanged,
+    LinkTicket,
+    InboxMessage,
 }
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 30] = [
+    pub const ALL: [Topic; 32] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -82,6 +84,8 @@ impl Topic {
         Topic::FlowStateChanged,
         Topic::IdentityFork,
         Topic::ConfigChanged,
+        Topic::LinkTicket,
+        Topic::InboxMessage,
     ];
 
     /// The event type on the wire: the `type` field of the socket message and the key
@@ -118,6 +122,8 @@ impl Topic {
             Topic::FlowStateChanged => "flow-state-changed",
             Topic::IdentityFork => "identity-fork",
             Topic::ConfigChanged => "config-changed",
+            Topic::LinkTicket => "link-ticket",
+            Topic::InboxMessage => "inbox-message",
         }
     }
 
@@ -136,11 +142,15 @@ impl Topic {
         match self {
             // `agent.status`, `agent.get`; a fork shows in `identity.status`. `runtime.config`
             // has the operator guard and checks no capability: the operator audience of
-            // `config-changed` keeps it from every other session.
+            // `config-changed` keeps it from every other session. `identity.prepareDevice` and
+            // `identity.inbox` are the operator's on this machine: the local operator audience
+            // of `link-ticket` and `inbox-message` keeps them from every other session.
             Topic::AgentStatusChanged
             | Topic::AgentUpdated
             | Topic::IdentityFork
-            | Topic::ConfigChanged => caps::AGENT_READ_CAPABILITY.clone(),
+            | Topic::ConfigChanged
+            | Topic::LinkTicket
+            | Topic::InboxMessage => caps::AGENT_READ_CAPABILITY.clone(),
             // An app approval: the sessions that approve apps for the agent (`agent.permitCapability`).
             Topic::AppsChanged => caps::AGENT_PERMIT_CAPABILITY.clone(),
             // `hosting.info`; the main agent's copy needs RUNTIME_USER_MANAGEMENT_READ instead
@@ -221,6 +231,9 @@ pub enum Audience {
     /// The operator's sessions only: for what only the operator may read, such as the main
     /// agent's state on a perspective the main agent does not own.
     Operator,
+    /// The operator's sessions on this machine only (`Session::is_operator_on_this_machine`):
+    /// for what only a `.local_only()` method reads.
+    LocalOperator,
     /// The sessions that act as one of these DIDs, and the operator's sessions. For the
     /// perspective list events (`perspective-added`, `-updated`, `-removed`): `perspective.all`
     /// lists every perspective to the operator, so a client that mirrors that list must hear
@@ -316,13 +329,9 @@ impl Event {
     /// account only). The main agent's copy goes to its sessions that may list the users
     /// (`user.list`, `user.wallet`: RUNTIME_USER_MANAGEMENT_READ), not to every app that
     /// reads hosting: the info names the user's email, credits and wallet. The info names its
-    /// user by email; the DID comes from this executor's users table, which a publish never
-    /// imports into.
+    /// user by DID.
     pub fn hosting_user_info(info: &HostingUserInfo) -> [Event; 2] {
-        let user = AgentService::local_did_for_email(&info.email);
-        if user.is_none() {
-            log::warn!("hosting-user-info-changed: no local user has an agent for the email");
-        }
+        let user = Some(info.did.clone());
         let main = did_for_context(&AgentContext::main_agent()).ok();
         let topic = Topic::HostingUserInfoChanged;
         [

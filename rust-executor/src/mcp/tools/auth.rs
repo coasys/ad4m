@@ -487,6 +487,7 @@ fn auth_status_json(
             // a managed agent.
             let principal = match &session.principal {
                 Principal::Operator => "operator",
+                Principal::Custody => "custody",
                 Principal::Agent(agent) if agent.is_main_agent() => "app",
                 Principal::Agent(_) => "user",
                 Principal::Anonymous => unreachable!("an authenticated session"),
@@ -560,7 +561,7 @@ mod auth_status_tests {
     fn user() -> Session {
         crate::test_utils::ensure_test_db();
         crate::db::Ad4mDb::with_global_instance(|db| {
-            db.add_user_prehashed("agent@example.org", "did:key:agent", "")
+            db.add_user_prehashed("did:key:agent", Some("agent@example.org"), None)
         })
         .expect("the agent's account");
         Session::for_test(Principal::Agent(AgentContext::managed(

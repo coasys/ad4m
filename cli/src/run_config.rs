@@ -259,9 +259,12 @@ pub struct RunArgs {
     )]
     pub watch_stdin: Option<bool>,
     /// Serve the custody channel: the desktop app's custody service, which keeps the master key,
-    /// reads the main agent's device keys and takes a master key sent to this computer (opened
-    /// from the executor's inbox and passed on, never stored), with the admin credential on a
-    /// loopback listener. Refused together with multi-user mode (exit 78).
+    /// reads the main agent's device keys and the joined inbox's messages, still sealed to the
+    /// custody service's own key (it opens them itself; the executor never holds a master key).
+    /// The service presents a custody credential of its own, which the executor reads from the
+    /// first line of stdin at start, on a loopback listener; the admin credential does not open
+    /// the channel. Managed-user custody is refused. Refused without the credential and with
+    /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,
         num_args = 0..=1,
@@ -344,10 +347,12 @@ pub struct RunArgs {
     )]
     pub sfu_stun_server: Option<String>,
     /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, as a JSON
-    /// array: `[{"urls":["turn:host:3478"],"username":"u","credential":"c"}]`.
-    /// A flag is visible to other users of this machine: give a TURN credential
-    /// in the variable or the config file. Unset: none, and the SDK uses public
-    /// STUN.
+    /// array: `[{"urls":["turns:host:443?transport=tcp"],"secret":"s"}]`. With
+    /// `secret` (the relay's shared secret), each member gets their own
+    /// short-lived credential; a relay with a fixed one takes `username` and
+    /// `credential` instead. A flag is visible to other users of this machine:
+    /// give a secret or credential in the variable or the config file. Unset:
+    /// none, and the SDK uses public STUN.
     #[arg(
         long,
         env = "AD4M_SFU_ICE_SERVERS",
@@ -377,7 +382,7 @@ pub struct RunArgs {
     pub sfu_preferred_node: Option<String>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
     /// Default: the store the network's seed names (`identityStore` in the seed `init`
-    /// wrote; this build's seed names `https://store.ad4m.dev`); without one, no store.
+    /// wrote); without one, no store. Refused by a production build, which uses its seed's.
     #[arg(
         long,
         env = "AD4M_IDENTITY_STORE_URL",
@@ -621,11 +626,9 @@ impl RunArgs {
         config.exit_with_parent = self.exit_with_parent;
         config.config_file = self.config.clone();
         config.pinned_config_keys = pinned;
-        rust_executor::config::refuse_custody_channel_with_multi_user(
-            config.custody_channel == Some(true),
-            config.enable_multi_user == Some(true),
-        )
-        .map_err(anyhow::Error::msg)?;
+        // The custody credential is not resolved here: `run` reads it from stdin
+        // (`read_custody_credential`), and `ExecutorSecrets::from_env` refused it in the
+        // environment.
         config.insecure_no_admin_credential = Some(self.insecure_no_admin_credential);
         config.sfu_local_did = self.sfu_local_did;
         config.sfu_max_participants_per_node = self.sfu_max_participants_per_node;
@@ -654,9 +657,10 @@ impl ResolvedRun {
     }
 }
 
-/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes.
+/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes; a custody credential variable of
+/// a non-Unicode value still reads as set ([`rust_executor::config_file::process_env`]).
 pub fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    rust_executor::config_file::process_env(name)
 }
 
 #[cfg(test)]
@@ -759,6 +763,8 @@ pub(crate) mod tests {
         .config;
         assert_eq!(resolved.watch_stdin, Some(true));
         assert_eq!(resolved.custody_channel, Some(true));
+        // The custody credential is read from stdin after the resolve, by `run` only.
+        assert!(resolved.custody_credential.is_none());
         assert_eq!(resolved.log_dir.as_deref(), Some("/data/adam/logs"));
         assert_eq!(resolved.config_file.as_deref(), Some(Path::new(&config)));
         let mut pinned = resolved.pinned_config_keys.clone();
@@ -772,34 +778,55 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The custody channel never runs with multi-user mode: `run` refuses the pair, from flags
-    /// or from the config file.
+    /// The custody channel runs with multi-user mode (it serves the owner's main agent only),
+    /// from flags or from the config file.
     #[test]
-    fn the_custody_channel_with_multi_user_mode_is_refused() {
+    fn the_custody_channel_with_multi_user_mode_resolves() {
         let _env = lock_env();
         let flags = resolve(
             &["--custody-channel", "--enable-multi-user", "true"],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")],
         )
-        .err()
-        .expect("refused");
-        assert_eq!(
-            flags.to_string(),
-            rust_executor::config::CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
+        .expect("resolves");
+        assert_eq!(flags.config.custody_channel, Some(true));
         let dir = scratch_dir("custody-multi-user");
         let config = write_config(&dir, r#"{"multi_user_config": {"enabled": true}}"#);
         assert!(resolve(
             &["--config", &config, "--custody-channel"],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")]
         )
-        .is_err());
+        .is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The custody credential never comes from the environment: `run` refuses
+    /// `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE`, with or without the channel,
+    /// naming the variable. Without them the channel resolves; `run` then reads the credential
+    /// from stdin.
+    #[test]
+    fn the_custody_credential_in_the_environment_is_refused() {
+        let _env = lock_env();
+        for variable in rust_executor::config::CUSTODY_CREDENTIAL_VARIABLES {
+            for argv in [&["--custody-channel"][..], &[]] {
+                let refused = resolve(
+                    argv,
+                    &[("AD4M_ADMIN_CREDENTIAL", "secret"), (variable, "custody")],
+                )
+                .err()
+                .expect("refused");
+                let message = format!("{refused:#}");
+                let expected =
+                    rust_executor::config::custody_credential_in_environment_error(variable);
+                assert!(message.contains(&expected), "{message}");
+                assert!(!message.contains("\"custody\""), "{message}");
+            }
+        }
         assert!(resolve(
-            &["--config", &config],
+            &["--custody-channel"],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")]
         )
         .is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(resolve(&[], &[("AD4M_ADMIN_CREDENTIAL", "secret")]).is_ok());
     }
 
     #[cfg(unix)]
@@ -1057,10 +1084,9 @@ pub(crate) mod tests {
             sfu_udp_port: Some(40000),
             sfu_public_addr: Some("203.0.113.10".into()),
             sfu_stun_server: Some("stun.a.example:3478".into()),
-            sfu_ice_servers: Some(vec![rust_executor::sfu::IceServer {
+            sfu_ice_servers: Some(vec![rust_executor::sfu::IceServerSetting {
                 urls: vec!["stun:stun.a.example:3478".into()],
-                username: None,
-                credential: None,
+                ..Default::default()
             }]),
             identity: Some(rust_executor::config_file::IdentityFileSettings {
                 store_url: Some("http://127.0.0.1:8080".into()),
@@ -1226,6 +1252,46 @@ pub(crate) mod tests {
         let error = format!("{error:#}");
         assert!(error.contains("sfu_ice_servers"), "{error}");
         assert!(!error.contains("turn-secret"), "{error}");
+    }
+
+    /// A relay's shared secret given to `--sfu-ice-servers` reaches the config
+    /// whole, through the override that pins it too, and is printed and logged
+    /// by neither; beside a credential it stops the start.
+    #[test]
+    fn the_ice_servers_secret_reaches_the_config_and_is_never_shown() {
+        let _env = lock_env();
+        let json = r#"[{"urls":["turns:turn.example.org:443"],"secret":"shared-relay-secret"}]"#;
+        let resolved = resolve(&["--sfu-ice-servers", json], &[]).unwrap();
+        let servers = resolved.config.sfu_ice_servers.as_ref().expect("set");
+        assert_eq!(
+            servers[0].secret.as_ref().expect("set").expose(),
+            "shared-relay-secret"
+        );
+        assert_eq!(
+            resolved.config.config_overrides["sfu_ice_servers"][0]["secret"],
+            "shared-relay-secret"
+        );
+        let printed = resolved.redacted_json();
+        assert_eq!(printed["sfuIceServers"][0]["secret"], REDACTED);
+        assert_eq!(
+            printed["configOverrides"]["sfu_ice_servers"][0]["secret"],
+            REDACTED
+        );
+        assert!(
+            !printed.to_string().contains("shared-relay-secret"),
+            "{printed}"
+        );
+        let logged = format!("{:?}", resolved.config);
+        assert!(!logged.contains("shared-relay-secret"), "{logged}");
+
+        let both = json.replace(r#""secret""#, r#""credential":"turn-password","secret""#);
+        let error = resolve(&["--sfu-ice-servers", &both], &[])
+            .err()
+            .expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("shared-relay-secret"), "{error}");
+        assert!(!error.contains("turn-password"), "{error}");
     }
 
     /// `--public-origin` (repeated or comma separated) / `AD4M_PUBLIC_ORIGINS` replace the

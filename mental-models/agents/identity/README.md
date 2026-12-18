@@ -10,7 +10,7 @@ An agent's identity is a `did:key` DID that contains its Ed25519 public key. The
 - [Wallet and keys](wallet-and-keys.md): the store of every agent's key, its file on disk, and how it is locked and unlocked.
 - [Signing and verification](signing-and-verification.md): how the executor signs expressions and messages as an agent and checks them; entanglement proofs.
 - [Agent profiles](profiles.md): the `Agent` record, where it is stored, how it is published and looked up.
-- [Person identity](person-identity.md): the `did:scid` key log a device key speaks for, how the executor checks it, joins an identity and replaces its main key.
+- [Person identity](person-identity/README.md): the `did:scid` key log a device key speaks for, how the executor checks it, joins an identity and replaces its main key.
 - [Key login](key-login.md): the session that a device key opens on an executor, its renewal and its end.
 
 <details><summary>How it works</summary>
@@ -40,7 +40,7 @@ agent language ◄── publish_agent_to_language(ctx) ── Agent { did, pers
 - [rust-executor/src/agent/mod.rs](../../../rust-executor/src/agent/mod.rs): `AgentContext`, `AgentService`, `did_for_context`, `sign_for_context`, `create_signed_expression`.
 - [rust-executor/src/agent/signatures.rs](../../../rust-executor/src/agent/signatures.rs): verification.
 - [rust-executor/src/wallet.rs](../../../rust-executor/src/wallet.rs): `WalletBackend`, `LocalWallet`, `SharedWallet`.
-- [rust-executor/src/identity/](../../../rust-executor/src/identity): the person identity ([Person identity](person-identity.md)).
+- [rust-executor/src/identity/](../../../rust-executor/src/identity): the person identity ([Person identity](person-identity/README.md)).
 - [rust-executor/src/js_core/agent_extension.rs](../../../rust-executor/src/js_core/agent_extension.rs): the agent ops that language code calls.
 - [bootstrap-languages/agent-language/](../../../bootstrap-languages/agent-language): the default agent language (see [Languages](../../languages/README.md)).
 - [docs-src/pages/agents.mdx](../../../docs-src/pages/agents.mdx): user-facing description.

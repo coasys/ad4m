@@ -41,7 +41,8 @@ use super::ws_handler::{HandlerMap, WsRpcError};
 /// `{"id": "<some-cancel-id>", "type": "request.cancel",
 ///   "params": {"targetId": "<original-request-id>"}}`.
 /// The dispatcher cancels the matching tokens: `.0` drops the call's
-/// future, `.1` is its `ctx.cancel_token`, which stops its eval.
+/// future unless a mutation has attempted a language interaction; `.1` is
+/// its `ctx.cancel_token`, which stops its eval.
 type InflightRegistry = Arc<Mutex<HashMap<String, (CancellationToken, CancellationToken)>>>;
 
 // ── Auth query param ────────────────────────────────────────────────────────
@@ -128,18 +129,15 @@ fn forwarding_ip(headers: &axum::http::HeaderMap) -> Option<std::net::IpAddr> {
     if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         return last_ip(value);
     }
+    // One address. A list or any other extra text is not that address.
     headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(first_ip)
+        .and_then(parse_ip)
 }
 
 fn last_ip(value: &str) -> Option<std::net::IpAddr> {
     value.split(',').next_back().and_then(parse_ip)
-}
-
-fn first_ip(value: &str) -> Option<std::net::IpAddr> {
-    value.split(',').next().and_then(parse_ip)
 }
 
 fn parse_ip(value: &str) -> Option<std::net::IpAddr> {
@@ -588,9 +586,17 @@ async fn write_to<S>(
                         _ = &mut grace => None,
                     };
                     let Some(msg) = msg else { break };
+                    // Count a reply that leaves during shutdown the same way as
+                    // one that left before it. A failed send is not counted.
+                    let len = msg.len();
+                    let pong = msg == PONG;
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
+                    if pong {
+                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
+                    }
+                    diag.stats.sent(len);
                 }
                 let _ = sink.send(Message::Close(Some(token_ended_frame()))).await;
                 return;
@@ -837,10 +843,12 @@ impl Connection {
         // Allocate the request's CancellationTokens and stash them in
         // the registry under the request id.  If the client sends
         // `request.cancel`, the drop token's race fires immediately and we
-        // reply with an `AbortError` (code 499).
+        // reply with an `AbortError` (code 499), unless language effects require
+        // the mutation to finish and report its result.
         let opens_live_query = self.handler_map.opens(&msg_type);
         // Two tokens, two jobs:
-        // - `drop_token` drops the call's future in the select below, on
+        // - `drop_token` drops the call's future unless language effects have
+        //   started, on
         //   `request.cancel` or the session ending — and, for a call that
         //   opens a live query, on the connection closing too (#1595: its
         //   first result has nobody left to receive it). So is a key login: its
@@ -912,7 +920,9 @@ impl Connection {
             let handler_started = std::sync::OnceLock::new();
 
             // Race the handler against a `request.cancel` or the session
-            // ending.  On cancel, we drop the handler future — its eval
+            // ending. After a mutation attempts a language interaction it finishes
+            // to return its minted ids or partial-effects error. Otherwise we
+            // drop the handler future on cancel — its eval
             // gate's drop stops the work it was doing (e.g. a
             // `spawn_blocking` SPARQL eval inside Oxigraph) — the network
             // reply is skipped and the first select arm fires first.
@@ -920,18 +930,7 @@ impl Connection {
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
             let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
-                tokio::select! {
-                biased;
-                _ = drop_token.cancelled() => {
-                    if session_over.is_cancelled() {
-                        json!({"id": id, "error": {"code": 401, "message": token_ended_frame().reason.as_str()}})
-                    } else {
-                        // 499 mirrors nginx's "Client Closed Request" status —
-                        // the OpenAPI SDKs and most HTTP clients recognise it.
-                        json!({"id": id, "error": {"code": 499, "message": "Request cancelled by client"}})
-                    }
-                }
-                result = async {
+                let result = crate::perspectives::perspective_instance::complete_started_interaction_commands(async {
                     // Waits for a turn, cancellably: `request.cancel` drops the
                     // wait with the call's future; the connection closing ends
                     // it on `ctx_token` — a queued live query has nobody left
@@ -962,12 +961,19 @@ impl Connection {
                             .and(Err(e)),
                         None => handler_map.dispatch(&msg_type, params, req_ctx).await,
                     }
-                } => {
-                    match result {
-                        Ok(val) => json!({"id": id, "result": val}),
-                        Err(e) => json!({"id": id, "error": e.to_wire()}),
+                }, drop_token.cancelled()).await;
+                match result {
+                    Some(Ok(val)) => json!({"id": id, "result": val}),
+                    Some(Err(e)) => json!({"id": id, "error": e.to_wire()}),
+                    None => {
+                        if session_over.is_cancelled() {
+                            json!({"id": id, "error": {"code": 401, "message": token_ended_frame().reason.as_str()}})
+                        } else {
+                            // 499 mirrors nginx's "Client Closed Request" status —
+                            // the OpenAPI SDKs and most HTTP clients recognise it.
+                            json!({"id": id, "error": {"code": 499, "message": "Request cancelled by client"}})
+                        }
                     }
-                }
                 }
             })).await;
             // Clean up the registry entry BEFORE sending the response —
@@ -2190,6 +2196,57 @@ mod liveness_tests {
         stats.pong_left(Some(&ctx), 0);
         assert_eq!(capture::lines("ws.pong-late", &[conn]).len(), before);
     }
+
+    /// A reply already queued when the session ends still leaves, and that send
+    /// is counted. The close frame is not a reply. A send that fails adds nothing.
+    #[tokio::test]
+    async fn a_reply_sent_after_the_session_ends_is_counted() {
+        let reply = r#"{"id":"1","error":{"code":401,"message":"ended"}}"#;
+
+        let stats = Arc::new(ConnStats::default());
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        tx.send(reply.to_string()).unwrap();
+        drop(tx);
+        let session_over = CancellationToken::new();
+        session_over.cancel();
+        let sink = futures::sink::unfold((), |(), _msg: Message| async {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        write_to(
+            Box::pin(sink),
+            rx,
+            session_over,
+            fresh(),
+            WriterDiag {
+                stats: stats.clone(),
+                ctx: None,
+            },
+        )
+        .await;
+        assert_eq!(stats.frames_sent(), 1);
+        assert_eq!(stats.bytes_sent(), reply.len() as u64);
+
+        let stats = Arc::new(ConnStats::default());
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        tx.send(reply.to_string()).unwrap();
+        drop(tx);
+        let session_over = CancellationToken::new();
+        session_over.cancel();
+        let sink = futures::sink::unfold((), |(), _msg: Message| async { Err::<(), ()>(()) });
+        write_to(
+            Box::pin(sink),
+            rx,
+            session_over,
+            fresh(),
+            WriterDiag {
+                stats: stats.clone(),
+                ctx: None,
+            },
+        )
+        .await;
+        assert_eq!(stats.frames_sent(), 0);
+        assert_eq!(stats.bytes_sent(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -2257,6 +2314,18 @@ mod client_ip_tests {
         let headers = headers(&[("x-forwarded-for", "198.51.100.7")]);
         assert_eq!(client_ip(peer, &headers, &trusted), "198.51.100.7");
         assert_eq!(client_ip(peer, &headers, &[]), "192.0.2.10");
+    }
+
+    /// `X-Real-IP` is one address. A trusted peer that sends anything else, including
+    /// `198.51.100.7, garbage`, is treated as if the header were missing.
+    #[test]
+    fn a_trusted_peer_x_real_ip_with_extra_text_keeps_the_socket_peer() {
+        let peer = peer("192.0.2.10:443");
+        let trusted = parse_trusted_proxies("192.0.2.10");
+        let malformed = headers(&[("x-real-ip", "198.51.100.7, garbage")]);
+        assert_eq!(client_ip(peer, &malformed, &trusted), "192.0.2.10");
+        let one = headers(&[("x-real-ip", "198.51.100.7")]);
+        assert_eq!(client_ip(peer, &one, &trusted), "198.51.100.7");
     }
 }
 

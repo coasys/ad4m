@@ -87,14 +87,14 @@ export type Order = { [propertyName: string]: "ASC" | "DESC" };
  * Reusable across contexts that need to identify "the subtree under node X
  * linked via predicate P": query-time filtering as a `parent` filter on a
  * `ModelQuery` (the "all Messages belonging to Channel X" case) AND
- * AutoProcessor's `existingScope` / `mintScope` fields — the former
+ * AutoProcessor's `existingScope` / `mintScopes` fields — the former
  * constrains dedup lookups; the latter turns each new mint into a child
- * link under the given node.
+ * link under each given node.
  *
  * **Model form** (preferred for parent-filter queries) — predicate
  * auto-resolved from the parent model's relation metadata. Use `field` to
  * disambiguate when the parent has multiple relations targeting the same
- * child class. AutoProcessor `mintScope` requires the **Raw form** because
+ * child class. AutoProcessor `mintScopes` entries require the **Raw form** because
  * only Raw carries an explicit linking predicate; `Model` scopes have no
  * predicate to write.
  *
@@ -449,10 +449,11 @@ export type Query = {
    * and `includeUnverified: true`).
    *
    * Scope: this restricts the links that hydrate an instance and the links
-   * that *select* it (`where`, the class's flags, `count`/`totalCount`, `$`
-   * projections, `parent` scopes and the order behind `limit`/`offset`). So an
-   * instance is returned under `'local'` only when it is flagged in a Local
-   * link, and under `'shared'` only when it is flagged in a Shared one.
+   * that select it by value (`where`, `count`/`totalCount`, `$` projections,
+   * `parent` scopes and the order behind `limit`/`offset`). Class membership
+   * is read from the executor's type index, not from links of the read: under
+   * `'shared'` an instance must be a member through Shared links only; under
+   * `'local'` and with no status it is a member through Shared or Local links.
    */
   linkStatus?: LinkStatus;
   /**
@@ -470,11 +471,12 @@ export type Query = {
    *
    * Included relations inherit the setting unless their sub-query sets its own.
    *
-   * The same applies to the rows under `__links` and to what *selects* an
-   * instance: `where` (including a per-link `author`), the class's flags,
+   * The same applies to the rows under `__links` and to what selects an
+   * instance by value: `where` (including a per-link `author`),
    * `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes
-   * and `$` projections, `transitive` ones included. With `true`, selection
-   * reads unverified links too.
+   * and `$` projections, `transitive` ones included. With `true`, these read
+   * unverified links too. It does not change class membership: an instance is
+   * a member of a class only through links with a valid signature.
    */
   includeUnverified?: boolean;
   /**
