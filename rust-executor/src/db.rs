@@ -28,6 +28,8 @@ mod commit_batches;
 mod endpoints;
 pub(crate) mod grants;
 mod identity;
+#[cfg(test)]
+mod link_row_tests;
 mod model_migration;
 mod rekey;
 mod tasks;
@@ -4772,33 +4774,6 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             status: Some(status),
         }
-    }
-
-    /// A link row keeps the verdict it was written with — `<stored>@<verifier version>` —
-    /// so the web executor's rebuild can tell a verdict this judge wrote from a missing or
-    /// stale one and judge only those again.
-    ///
-    /// Turns red on: `insert_link_row` not writing `verdict` (reads back `None`) or
-    /// `get_link_rows` not selecting it.
-    #[test]
-    fn a_link_row_reads_back_the_verdict_it_was_written_with() {
-        let db = Ad4mDb::new(":memory:").unwrap();
-        let link = construct_dummy_link_expression(LinkStatus::Shared);
-        let write = |verdict: Option<&str>| LinkRow {
-            link: link.clone(),
-            target_key: link.data.target.clone(),
-            own: true,
-            verdict: verdict.map(str::to_string),
-        };
-        db.apply_link_rows("p1", &[], &[write(Some("valid@1"))])
-            .unwrap();
-        assert_eq!(
-            db.get_link_rows("p1").unwrap()[0].verdict.as_deref(),
-            Some("valid@1")
-        );
-        // A row rewritten without a verdict keeps none (not the stale one).
-        db.apply_link_rows("p1", &[], &[write(None)]).unwrap();
-        assert_eq!(db.get_link_rows("p1").unwrap()[0].verdict, None);
     }
 
     #[test]
