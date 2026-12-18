@@ -342,7 +342,7 @@ pub fn scope_subject(scope: &Scope) -> &str {
 /// Discover every `SHACLFlow` definition present in a flat bag of links
 /// and return them keyed by [`SHACLFlow::name`].
 ///
-/// Flow discovery is anchored on `?flow_uri rdf://type ad4m://Flow`. For
+/// Flow discovery is anchored on `?flow_uri http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://Flow`. For
 /// each such source, the loader gathers:
 ///
 /// - all links whose `source == flow_uri` (the flow-level metadata), and
@@ -363,7 +363,10 @@ pub fn parse_flows_from_bag(links: &[Link]) -> HashMap<String, SHACLFlow> {
 
     let flow_uris: Vec<String> = links
         .iter()
-        .filter(|l| l.predicate.as_deref() == Some("rdf://type") && l.target == "ad4m://Flow")
+        .filter(|l| {
+            l.predicate.as_deref() == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+                && l.target == "ad4m://Flow"
+        })
         .map(|l| l.source.clone())
         .filter(|s| !s.is_empty())
         .collect();
@@ -415,7 +418,7 @@ pub fn parse_flows_from_bag(links: &[Link]) -> HashMap<String, SHACLFlow> {
 ///
 /// Query plan:
 ///
-/// 1. `(predicate = rdf://type, target = ad4m://Flow)` — enumerate every
+/// 1. `(predicate = http://www.w3.org/1999/02/22-rdf-syntax-ns#type, target = ad4m://Flow)` — enumerate every
 ///    live `flow_uri` on the perspective.
 /// 2. Per `flow_uri`: `(source = flow_uri)` — pull the flow-level
 ///    metadata + `hasState`/`hasTransition` edges.
@@ -442,16 +445,21 @@ pub async fn load_shacl_flows(
 ) -> anyhow::Result<HashMap<String, SHACLFlow>> {
     let type_query = LinkQuery {
         source: None,
-        predicate: Some("rdf://type".to_string()),
+        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
         target: Some("ad4m://Flow".to_string()),
         from_date: None,
         until_date: None,
         limit: None,
+        include_unverified: None,
     };
-    let type_links = perspective
+    let mut type_links = perspective
         .get_links_stopped(stop, &type_query)
         .await
         .map_err(|e| anyhow::anyhow!("load_shacl_flows: get_links(type) failed: {e:#}"))?;
+    // Only a link that counts defines a flow — the same `proof.valid` cut
+    // model queries make. A `cantCheck`, `flagged` or `invalid` link must
+    // not enumerate a flow, name its children, or enter the bag.
+    type_links.retain(|link| link.proof.valid == Some(true));
 
     let mut bag: Vec<Link> = Vec::with_capacity(type_links.len());
     for tl in &type_links {
@@ -476,8 +484,9 @@ pub async fn load_shacl_flows(
             from_date: None,
             until_date: None,
             limit: None,
+            include_unverified: None,
         };
-        let flow_links = match perspective.get_links_stopped(stop, &flow_query).await {
+        let mut flow_links = match perspective.get_links_stopped(stop, &flow_query).await {
             Ok(l) => l,
             Err(e) => {
                 log::warn!(
@@ -486,6 +495,7 @@ pub async fn load_shacl_flows(
                 continue;
             }
         };
+        flow_links.retain(|link| link.proof.valid == Some(true));
         let child_uris: Vec<String> = flow_links
             .iter()
             .filter(|d| {
@@ -506,9 +516,15 @@ pub async fn load_shacl_flows(
                 from_date: None,
                 until_date: None,
                 limit: None,
+                include_unverified: None,
             };
             match perspective.get_links_stopped(stop, &child_query).await {
-                Ok(child_links) => bag.extend(child_links.into_iter().map(|d| d.data)),
+                Ok(child_links) => bag.extend(
+                    child_links
+                        .into_iter()
+                        .filter(|link| link.proof.valid == Some(true))
+                        .map(|d| d.data),
+                ),
                 Err(e) => log::warn!(
                     "load_shacl_flows: get_links(child of {flow_uri}) failed, skipping child: {e:#}"
                 ),
@@ -1007,9 +1023,13 @@ mod tests {
 
     #[test]
     fn parse_flows_from_bag_no_flow_type_links_returns_empty() {
-        // Bag with random unrelated links but no `rdf://type → ad4m://Flow`.
+        // Bag with random unrelated links but no `http://www.w3.org/1999/02/22-rdf-syntax-ns#type → ad4m://Flow`.
         let bag = vec![
-            mk_link("ad4m://task/foo", "rdf://type", "ad4m://Task"),
+            mk_link(
+                "ad4m://task/foo",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Task",
+            ),
             mk_link(
                 "ad4m://task/foo",
                 "ad4m://title",
@@ -1058,13 +1078,21 @@ mod tests {
         // being discovered.
         let mut bag = ready_done_flow_links("TODO", "todo://");
         bag.extend(vec![
-            mk_link("ad4m://task/foo", "rdf://type", "ad4m://Task"),
+            mk_link(
+                "ad4m://task/foo",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Task",
+            ),
             mk_link(
                 "ad4m://task/foo",
                 "ad4m://title",
                 "literal:string:Something",
             ),
-            mk_link("ad4m://proposal/bar", "rdf://type", "ad4m://Proposal"),
+            mk_link(
+                "ad4m://proposal/bar",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Proposal",
+            ),
         ]);
         let flows = parse_flows_from_bag(&bag);
         assert_eq!(flows.len(), 1);
@@ -1077,7 +1105,11 @@ mod tests {
         // "Flow" — parse_flow_from_links returns Err, loader must skip
         // it rather than propagate.
         let mut bag = ready_done_flow_links("TODO", "todo://");
-        bag.push(mk_link("malformed://Broken", "rdf://type", "ad4m://Flow"));
+        bag.push(mk_link(
+            "malformed://Broken",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        ));
         let flows = parse_flows_from_bag(&bag);
         assert_eq!(flows.len(), 1, "well-formed flow still discovered");
         assert!(flows.contains_key("todo://TODOFlow"));
@@ -1085,10 +1117,14 @@ mod tests {
 
     #[test]
     fn parse_flows_from_bag_ignores_type_link_with_empty_source() {
-        // A `rdf://type → ad4m://Flow` link with an empty source has no
+        // A `http://www.w3.org/1999/02/22-rdf-syntax-ns#type → ad4m://Flow` link with an empty source has no
         // flow URI to hang gathering off — must not be enumerated.
         let mut bag = ready_done_flow_links("TODO", "todo://");
-        bag.push(mk_link("", "rdf://type", "ad4m://Flow"));
+        bag.push(mk_link(
+            "",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        ));
         let flows = parse_flows_from_bag(&bag);
         assert_eq!(flows.len(), 1);
         assert!(flows.contains_key("todo://TODOFlow"));

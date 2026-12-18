@@ -475,7 +475,7 @@ impl FilteredPrologPool {
                 if let Some(first_match) = matches.first() {
                     if let Some(triples_term) = first_match.bindings.get("Triples") {
                         match triples_term {
-                            Term::List(list) => Ok(list.iter().count()),
+                            Term::List(list) => Ok(list.len()),
                             _ => Ok(0), // Not a list, return 0
                         }
                     } else {
@@ -797,8 +797,12 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
+                by_bot: None,
             },
             DecoratedLinkExpression {
                 author: "user2".to_string(),
@@ -813,8 +817,12 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
+                by_bot: None,
             },
             DecoratedLinkExpression {
                 author: "user1".to_string(),
@@ -829,8 +837,12 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
+                by_bot: None,
             },
         ]
     }
@@ -853,8 +865,12 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
+                by_bot: None,
             });
         }
         links

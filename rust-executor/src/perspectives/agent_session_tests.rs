@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 const NOTE_SDNA: &str = r#"{
   "target_class": "ns://Note",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
   ],
   "properties": [
     {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -105,7 +105,7 @@ async fn fixture() -> Fixture {
     let mut uuids = Vec::new();
     for _ in 0..2 {
         let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[("Note", NOTE_SDNA)]).await;
-        let uuid = perspective.persisted.lock().await.uuid.clone();
+        let uuid = perspective.persisted.load().uuid.clone();
         register_perspective(uuid.clone(), perspective);
         uuids.push(uuid);
     }

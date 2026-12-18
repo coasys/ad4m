@@ -60,14 +60,14 @@ pub const FLOW_PASS_DEBOUNCE: Duration = Duration::from_millis(10);
 
 /// The parts of a `SHACLFlow` definition the fold reads: states and the
 /// value that picks the genesis, transitions, and consensus rules (on the
-/// flow or on a state). `rdf://type`, `ad4m://context` and the
+/// flow or on a state). `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://context` and the
 /// interpretation fields are left out — the first two are written by every
 /// class, and none of them changes what an instance derives.
 ///
 /// A `fromRole` gate is inside the rule literal, so changing the gate is
 /// covered. Not covered: an edit to the role class's own shape, which the
 /// gate's model query reads to resolve grants. That is rare, and triggering
-/// on `sh://path` would sweep on every class registration in the perspective;
+/// on `http://www.w3.org/ns/shacl#path` would sweep on every class registration in the perspective;
 /// such an edit is picked up on the next flow-relevant diff instead.
 pub const FLOW_DEFINITION_PREDICATES: [&str; 7] = [
     "ad4m://consensusRule",
@@ -194,6 +194,7 @@ impl FlowPassQueue {
     }
 
     /// Nothing queued and nothing running.
+    #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         !self.scheduled && self.running == 0
     }
@@ -227,7 +228,7 @@ impl PerspectiveInstance {
     /// in, and wrong for one the agent itself just started: its first settle
     /// would never be reported. `mint_flow_instance` seeds the row itself; a
     /// client mint (`FlowInstance.start` in the TS SDK writes the row's links
-    /// through `createSubject`) only reaches the executor as this diff, so
+    /// through `perspective.mutate`) only reaches the executor as this diff, so
     /// it is seeded here. Before #1424 the client wrote a `Local` cache link
     /// in the same call, which did the same job.
     ///
@@ -307,7 +308,7 @@ impl PerspectiveInstance {
             if has_did {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            crate::rt::time::sleep(Duration::from_secs(1)).await;
         }
         self.enqueue_flow_pass(FlowTouch {
             every_instance: true,
@@ -330,8 +331,8 @@ impl PerspectiveInstance {
             return;
         }
         let mut this = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(FLOW_PASS_DEBOUNCE).await;
+        crate::rt::spawn(async move {
+            crate::rt::time::sleep(FLOW_PASS_DEBOUNCE).await;
             let touch = this
                 .flow_pass_queue
                 .lock()
@@ -353,7 +354,7 @@ impl PerspectiveInstance {
     /// recorded what it expected to record. Panics after ten seconds.
     #[cfg(test)]
     pub(crate) async fn settle_flow_passes(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = crate::rt::time::Instant::now() + Duration::from_secs(10);
         loop {
             if self
                 .flow_pass_queue
@@ -364,10 +365,10 @@ impl PerspectiveInstance {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                crate::rt::time::Instant::now() < deadline,
                 "a flow pass was still queued or running after 10 s"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            crate::rt::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -451,7 +452,7 @@ impl PerspectiveInstance {
     /// `ensure_user_key`: a missing key must never be answered by minting a
     /// fresh DID underneath an existing user.
     pub(crate) async fn flow_pass_contexts(&self) -> Vec<AgentContext> {
-        let owners = self.persisted.lock().await.get_owners();
+        let owners = self.persisted.load().get_owners();
         if owners.is_empty() {
             return flow_pass_agents(&[], None, &[]);
         }
@@ -596,8 +597,12 @@ mod tests {
                 signature: String::new(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: Some(LinkStatus::Shared),
+            verdict: None,
+            person: None,
+            by_bot: None,
         }
     }
 
@@ -611,7 +616,11 @@ mod tests {
     fn application_data_is_not_a_touch() {
         let diff = DecoratedPerspectiveDiff::from_additions(vec![
             link("flux://message/1", "flux://body", "literal:string:hi"),
-            link("ns://task/1", "rdf://type", "ns://Task"),
+            link(
+                "ns://task/1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ns://Task",
+            ),
             // A legacy cache or mark link: nothing reads it any more.
             link(
                 "ad4m://flow/instance/i",
@@ -697,12 +706,16 @@ mod tests {
         }
     }
 
-    /// `rdf://type` and `ad4m://context` are written by every class, so they
+    /// `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` and `ad4m://context` are written by every class, so they
     /// are not a definition change.
     #[test]
     fn generic_class_links_are_not_a_definition_change() {
         let diff = DecoratedPerspectiveDiff::from_additions(vec![
-            link("ns://Flow", "rdf://type", "ad4m://Flow"),
+            link(
+                "ns://Flow",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             link("ns://Flow", "ad4m://context", "literal:string:x"),
         ]);
         assert!(FlowTouch::of_diff(&diff).is_empty());

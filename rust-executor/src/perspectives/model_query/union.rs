@@ -17,7 +17,7 @@
 //!                      │      execute_model_query_inner and reads its rows
 //!                      ▼
 //!              2. count; a record one class returned is read as it, one several
-//!                      │      returned goes to subject_class_iris_of ──▶ choose()
+//!                      │      returned goes to indexed_class_iris_of ──▶ choose()
 //!                      │      among those classes; each record is kept once
 //!                      ▼
 //!              3. sort once (nulls last, then id), limit/offset once
@@ -31,7 +31,7 @@
 //! step 1 reads is the value the record's hydrated row carries, whichever way
 //! its class answers, so the order is the one hydrating every row would give.
 //! Creation time (`timestamp`, `createdAt`, and the default order) is the
-//! earliest link hydration reads ([`SortKey::CreatedAt`]), not the conformance
+//! earliest link hydration reads (`sparql_builder::created_at_query`), not the conformance
 //! link a paged single-class read sorts on.
 //!
 //! Membership comes from step 1, as on a paged single-class read: under an
@@ -61,10 +61,12 @@ use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk}
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
 use super::types::{
     ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, ProjectionInput, Scope,
-    ShapeResolver, SortKey, WhereCondition,
+    ShapeResolver, WhereCondition,
 };
 use crate::perspectives::shacl_parser::class_name_of;
+use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::subject_classes_of::indexed_class_iris_of;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -176,10 +178,10 @@ fn subject_classes_value(classified: Option<&Vec<String>>, chosen: &str) -> Valu
 /// Where a class's value for one order key comes from when the class's id
 /// phase answers it, so the record is not hydrated to be sorted.
 enum KeySource {
-    /// Creation time: `?_first_ts` of [`SortKey::CreatedAt`], the earliest
+    /// Creation time: `?_first_ts` of `sparql_builder::created_at_query`, the earliest
     /// link hydration reads, so the `timestamp` the class's rows carry.
     CreatedAt,
-    /// A scalar property, as `?_sort_str`: the lexical value `parse_literal`
+    /// A scalar property, as `?_sort_str`: the lexical value `expression_data`
     /// reads, which [`compare_values`] orders as it orders the hydrated one.
     Property(String),
     /// The record's id.
@@ -249,17 +251,17 @@ async fn members_from_ids(
         KeySource::Property(p) => Some(p),
         _ => None,
     });
-    let sort_key = match predicates.next() {
+    let property = match predicates.next() {
         Some(p) if predicates.all(|q| q == p) => {
             if sources.iter().any(|s| matches!(s, KeySource::CreatedAt)) {
                 return Ok(None);
             }
-            SortKey::Property(p.clone())
+            Some(p.as_str())
         }
         Some(_) => return Ok(None),
-        None => SortKey::CreatedAt,
+        None => None,
     };
-    let Some(rows) = select_ids(stop, store, shape, select, resolver, sort_key).await? else {
+    let Some(rows) = select_ids(stop, store, shape, select, resolver, property).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -435,6 +437,18 @@ pub async fn execute_union_query_with_views(
         }
     }
 
+    // The id phase reads the index before any class goes through the read pipeline.
+    #[cfg(test)]
+    {
+        let shapes = requested
+            .iter()
+            .map(|class| shape_of(class))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let roots: Vec<&ModelShape> = shapes.iter().map(Arc::as_ref).collect();
+        let include_unverified = query.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &roots, resolver, include_unverified);
+    }
+
     let order = effective_order(query);
     // Projections an order key names are needed to sort; everything else the
     // caller asked to attach waits for the page.
@@ -543,9 +557,7 @@ pub async fn execute_union_query_with_views(
     let mut classified: HashMap<String, Vec<String>> = if shared.is_empty() {
         HashMap::new()
     } else {
-        crate::perspectives::subject_classes_of::subject_class_iris_of(
-            stop, store, resolver, &shared,
-        )?
+        indexed_class_iris_of(store, ALL_GRAPH, resolver, &shared)
     };
     let preferred = query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut union: Vec<Member> = Vec::with_capacity(all_ids.len());
@@ -567,9 +579,9 @@ pub async fn execute_union_query_with_views(
                     }
                 }
             }
-            // Classification is structural and skips a class with no required
-            // triples; the store's conformance query still answers for it. Such
-            // a record falls back to the first requested class that returned it.
+            // The type index has no entry for a class with no flag value and no
+            // required property; the id query still answers for it. Such a
+            // record falls back to the first requested class that returned it.
             choose(&conforms, preferred)
                 .cloned()
                 .unwrap_or_else(|| (*first).clone())
@@ -615,14 +627,12 @@ pub async fn execute_union_query_with_views(
         .map(|m| m.id.clone())
         .collect();
     if !unclassified.is_empty() {
-        classified.extend(
-            crate::perspectives::subject_classes_of::subject_class_iris_of(
-                stop,
-                store,
-                resolver,
-                &unclassified,
-            )?,
-        );
+        classified.extend(indexed_class_iris_of(
+            store,
+            ALL_GRAPH,
+            resolver,
+            &unclassified,
+        ));
     }
 
     // 4. Hydrate the page as the caller asked, one query per chosen class.

@@ -1,8 +1,8 @@
 /**
  * Every room is end-to-end encrypted from creation.
  *
- * The commit route refuses plaintext links in every room, before any key
- * exists: no member can commit a plaintext link while the admin has not
+ * The commit route takes only sealed batches, in every room, before any key
+ * exists: no member can commit a link in the clear while the admin has not
  * rotated in the first key yet. `GET /keys` answers a member without a key
  * with an empty list, never a "no E2E" 404.
  */
@@ -18,16 +18,18 @@ import { LinkServerDB } from "../src/db.js";
 import {
   authenticateAgent,
   clientSideRotate,
-  createSignedLink,
   createTestAgent,
   getJson,
-  openLink,
+  makeBatchCommit,
   postJson,
+  randomLinkHash,
   startTestServer,
+  type CommitReply,
+  type RenderReply,
+  type SyncReply,
   type TestAgent,
   type TestServerHandle,
 } from "./helpers.js";
-import type { LinkExpression } from "../src/types.js";
 
 async function withServer(fn: (server: TestServerHandle) => Promise<void>): Promise<void> {
   const server = await startTestServer();
@@ -38,21 +40,12 @@ async function withServer(fn: (server: TestServerHandle) => Promise<void>): Prom
   }
 }
 
-/** A plaintext link, as no current client sends one: author, timestamp and data in the clear. */
-function plaintextLink(agent: TestAgent, source: string): LinkExpression {
+/** A link in the clear, in the per-link body no current client sends: author, timestamp and data readable. */
+function plaintextCommit(agent: TestAgent, source: string) {
   return {
-    author: agent.did,
-    timestamp: new Date().toISOString(),
-    data: { source, predicate: "test://p", target: "test://t" },
+    additions: [{ author: agent.did, timestamp: new Date().toISOString(), data: { source, predicate: "test://p", target: "test://t" } }],
+    removals: [],
   };
-}
-
-async function plaintextCommit(server: TestServerHandle, roomId: string, agent: TestAgent, token: string, source: string) {
-  return postJson<{ error?: string; sequence?: number }>(
-    `${server.url}/rooms/${roomId}/commit`,
-    { additions: [plaintextLink(agent, source)], removals: [] },
-    token
-  );
 }
 
 /** Admin creates the room, admits `member`, and both sign in. */
@@ -67,60 +60,53 @@ async function roomWithMember(server: TestServerHandle) {
   return { roomId, admin, member, adminToken, memberToken };
 }
 
-test("a room refuses plaintext from its first commit, before any key exists", async () => {
+/** Asserts the room stored nothing: no live entry, no log entry. */
+async function assertEmpty(server: TestServerHandle, roomId: string, token: string) {
+  const render = await getJson<RenderReply>(`${server.url}/rooms/${roomId}/render`, token);
+  assert.deepEqual(render.body.entries, [], "nothing was stored");
+  const sync = await getJson<SyncReply>(`${server.url}/rooms/${roomId}/sync?since=0`, token);
+  assert.deepEqual(sync.body.entries, []);
+}
+
+test("a room refuses links in the clear from its first commit, before any key exists", async () => {
   await withServer(async (server) => {
     const { roomId, admin, member, adminToken, memberToken } = await roomWithMember(server);
 
     // No rotation yet: no key exists in the room.
-    const fromMember = await plaintextCommit(server, roomId, member, memberToken, "test://member-first");
-    assert.equal(fromMember.status, 400, "a member's plaintext commit before the admin's rotation is refused");
-    assert.match(fromMember.body.error ?? "", /end-to-end encryption/);
-    const fromAdmin = await plaintextCommit(server, roomId, admin, adminToken, "test://admin-first");
-    assert.equal(fromAdmin.status, 400, "the admin's plaintext commit is refused too");
-
-    const render = await getJson<{ links: unknown[] }>(`${server.url}/rooms/${roomId}/render`, memberToken);
-    assert.deepEqual(render.body.links, [], "nothing plaintext was stored");
-    const sync = await getJson<{ diffs: unknown[] }>(`${server.url}/rooms/${roomId}/sync?since=0`, memberToken);
-    assert.deepEqual(sync.body.diffs, []);
+    for (const [agent, token] of [[member, memberToken], [admin, adminToken]] as const) {
+      const res = await postJson<CommitReply>(`${server.url}/rooms/${roomId}/commit`, plaintextCommit(agent, "test://first"), token);
+      assert.equal(res.status, 400, "a commit in the clear is refused");
+      assert.match(res.body.error ?? "", /batch/);
+    }
+    await assertEmpty(server, roomId, memberToken);
   });
 });
 
-test("a room still refuses plaintext after its admin rotates", async () => {
+test("a room still refuses links in the clear after its admin rotates", async () => {
   await withServer(async (server) => {
     const { roomId, member, adminToken, memberToken } = await roomWithMember(server);
     await clientSideRotate(server.url, roomId, adminToken);
-    assert.equal((await plaintextCommit(server, roomId, member, memberToken, "test://after")).status, 400);
-  });
-});
-
-test("a commit mixing an encrypted and a plaintext link is refused whole", async () => {
-  await withServer(async (server) => {
-    const { roomId, member, adminToken, memberToken } = await roomWithMember(server);
-    const { roomKey } = await clientSideRotate(server.url, roomId, adminToken);
-    const encrypted = await createSignedLink(member, { source: "test://ok", predicate: "p", target: "t" }, undefined, roomKey);
-    const res = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [encrypted, plaintextLink(member, "test://plain")], removals: [] },
-      memberToken
-    );
+    const res = await postJson(`${server.url}/rooms/${roomId}/commit`, plaintextCommit(member, "test://after"), memberToken);
     assert.equal(res.status, 400);
-    const render = await getJson<{ links: unknown[] }>(`${server.url}/rooms/${roomId}/render`, memberToken);
-    assert.deepEqual(render.body.links, [], "neither link was stored");
+    await assertEmpty(server, roomId, memberToken);
   });
 });
 
-test("an encrypted link carrying a plaintext key beside its ciphertext, or a bad key_version, is refused", async () => {
+test("a batch with links in the clear beside it, or a bad key_version, is refused", async () => {
   await withServer(async (server) => {
     const { roomId, member, adminToken, memberToken } = await roomWithMember(server);
-    const { roomKey } = await clientSideRotate(server.url, roomId, adminToken);
-    const link = await createSignedLink(member, { source: "test://ok", predicate: "p", target: "t" }, undefined, roomKey);
-    const mixed = { ...link, data: { ...link.data, source: "test://leaked" } };
-    for (const bad of [mixed, { ...link, key_version: 0 }, { ...link, key_version: "never" }]) {
-      const res = await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [bad], removals: [] }, memberToken);
-      assert.equal(res.status, 400);
+    await clientSideRotate(server.url, roomId, adminToken);
+    const commit = makeBatchCommit([randomLinkHash()]);
+    for (const bad of [
+      { ...commit, ...plaintextCommit(member, "test://leaked") },
+      { ...commit, batch: { ...commit.batch, source: "test://leaked" } },
+      { ...commit, batch: { ...commit.batch, key_version: 0 } },
+      { ...commit, batch: { ...commit.batch, key_version: "never" } },
+    ]) {
+      const res = await postJson(`${server.url}/rooms/${roomId}/commit`, bad, memberToken);
+      assert.equal(res.status, 400, JSON.stringify(Object.keys(bad)));
     }
-    const render = await getJson<{ links: unknown[] }>(`${server.url}/rooms/${roomId}/render`, memberToken);
-    assert.deepEqual(render.body.links, [], "none of them was stored");
+    await assertEmpty(server, roomId, memberToken);
   });
 });
 
@@ -136,26 +122,23 @@ test("GET /keys answers a member without a key with 200 and an empty list", asyn
   });
 });
 
-test("after the admin's first rotation the room accepts an encrypted commit", async () => {
+test("after the admin's first rotation the room takes a sealed batch, and holds no author in the clear", async () => {
   await withServer(async (server) => {
     const { roomId, member, adminToken, memberToken } = await roomWithMember(server);
 
-    const { version, roomKey } = await clientSideRotate(server.url, roomId, adminToken);
+    const { version } = await clientSideRotate(server.url, roomId, adminToken);
     assert.equal(version, 1, "the admin's first rotation is key version 1");
 
-    const link = await createSignedLink(member, { source: "test://enc", predicate: "p", target: "t" }, undefined, roomKey);
-    const commit = await postJson<{ sequence: number }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link], removals: [] },
-      memberToken
-    );
+    const sealed = makeBatchCommit([randomLinkHash()]);
+    const commit = await postJson<CommitReply>(`${server.url}/rooms/${roomId}/commit`, sealed, memberToken);
     assert.equal(commit.status, 200);
     assert.equal(commit.body.sequence, 1);
 
-    const render = await getJson<{ links: LinkExpression[] }>(`${server.url}/rooms/${roomId}/render`, adminToken);
-    assert.equal(render.body.links.length, 1);
-    assert.equal(render.body.links[0].author, undefined, "the server holds no cleartext author");
-    assert.equal(openLink(render.body.links[0], roomKey).data.source, "test://enc");
+    const render = await getJson<RenderReply>(`${server.url}/rooms/${roomId}/render`, adminToken);
+    assert.equal(render.body.entries.length, 1);
+    assert.deepEqual(render.body.entries[0].batch, sealed.batch, "the sealed batch, unchanged");
+    const row = server.built.db.raw.prepare("SELECT author_did FROM diffs WHERE room_id = ?").get(roomId) as { author_did: string };
+    assert.equal(row.author_did, member.did, "the server knows only who committed, for the ACL");
   });
 });
 

@@ -7,7 +7,6 @@
 use super::side_effects::generated_verb_writes;
 use super::Ad4mMcpHandler;
 use crate::mcp::shacl::{self, ShaclProperty};
-use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::perspectives::{all_perspectives, get_perspective};
 use crate::types::Link;
 use crate::types::{LinkQuery, LinkStatus};
@@ -25,7 +24,7 @@ impl Ad4mMcpHandler {
             None => {
                 let mut uuids = Vec::new();
                 for p in all_perspectives() {
-                    uuids.push(p.persisted.lock().await.uuid.clone());
+                    uuids.push(p.persisted.load().uuid.clone());
                 }
                 uuids
             }
@@ -419,6 +418,17 @@ impl Ad4mMcpHandler {
                     "Error: {refusal}"
                 ))]));
             }
+            // A create is the one generated write that runs the class's
+            // actions — every other generated write puts raw links — so only
+            // it can invoke a language interaction.
+            if operation == "create" {
+                if let Err(e) = self
+                    .admit_interaction_write(&perspective, &[(name.clone(), None)])
+                    .await
+                {
+                    return Ok(CallToolResult::error(vec![Content::text(e)]));
+                }
+            }
             name
         };
 
@@ -522,30 +532,31 @@ impl Ad4mMcpHandler {
             }
         };
 
-        let subject_class: SubjectClassOption = match serde_json::from_value(json!({
-            "className": class_name
-        })) {
-            Ok(sc) => sc,
-            Err(e) => return format!("Error: {}", e),
-        };
-
         let (mut perspective, agent_context) =
             match self.get_writable_perspective(perspective_id).await {
                 Ok(p) => p,
                 Err(e) => return e,
             };
 
-        match perspective
-            .create_subject(
-                subject_class,
-                expression_address.clone(),
-                initial_values,
-                None,
-                &agent_context,
-            )
-            .await
+        let properties = match initial_values {
+            Some(serde_json::Value::Object(values)) => Some(values),
+            _ => None,
+        };
+        match crate::perspectives::instances::create(
+            &mut perspective,
+            &agent_context,
+            crate::perspectives::instances::InstanceCreate {
+                class_name: class_name.to_string(),
+                properties,
+                base_uri: Some(expression_address.clone()),
+                parent: None,
+                batch_id: None,
+            },
+        )
+        .await
         {
-            Ok(_) => {
+            Ok(created) => {
+                let expression_address = created.base_uri;
                 // If parent is provided, add as child
                 if let Some(parent_addr) = parent {
                     let parent_encoded = Self::wrap_bare_as_literal(&parent_addr);
@@ -592,7 +603,7 @@ impl Ad4mMcpHandler {
                     .unwrap_or_else(|e| format!("Error: {}", e))
                 }
             }
-            Err(e) => format!("Error creating subject: {}", e),
+            Err(e) => format!("Error creating subject: {:#}", e.into_anyhow()),
         }
     }
 
@@ -659,7 +670,7 @@ impl Ad4mMcpHandler {
             }
         }
 
-        // Strategy 2: rdf://type matching on the resolved class's IRI (for
+        // Strategy 2: http://www.w3.org/1999/02/22-rdf-syntax-ns#type matching on the resolved class's IRI (for
         // classes that use standard RDF typing). The class was resolved from
         // the shape registry already; its shape names the IRI instances type
         // against.
@@ -670,7 +681,7 @@ impl Ad4mMcpHandler {
 
         let instance_links = match perspective
             .get_links(&LinkQuery {
-                predicate: Some("rdf://type".to_string()),
+                predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
                 target: Some(target_class),
                 ..Default::default()
             })
@@ -825,7 +836,7 @@ impl Ad4mMcpHandler {
         let prop_links = match perspective
             .get_links(&LinkQuery {
                 source: Some(shape_uri.clone()),
-                predicate: Some("sh://property".to_string()),
+                predicate: Some("http://www.w3.org/ns/shacl#property".to_string()),
                 ..Default::default()
             })
             .await
@@ -845,7 +856,7 @@ impl Ad4mMcpHandler {
             let path_links = match perspective
                 .get_links(&LinkQuery {
                     source: Some(prop_uri.clone()),
-                    predicate: Some("sh://path".to_string()),
+                    predicate: Some("http://www.w3.org/ns/shacl#path".to_string()),
                     ..Default::default()
                 })
                 .await
@@ -860,7 +871,9 @@ impl Ad4mMcpHandler {
                 let is_collection = match perspective
                     .get_links(&LinkQuery {
                         source: Some(prop_uri.clone()),
-                        predicate: Some("rdf://type".to_string()),
+                        predicate: Some(
+                            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                        ),
                         target: Some("ad4m://CollectionShape".to_string()),
                         ..Default::default()
                     })
@@ -1446,7 +1459,7 @@ mod tests {
                 name: format!("property{i}"),
                 is_collection: false,
                 predicate: Some(format!("repro://class/property{i}")),
-                datatype: Some("xsd://string".into()),
+                datatype: Some("http://www.w3.org/2001/XMLSchema#string".into()),
                 min_count: None,
                 max_count: Some(1),
                 node_kind: None,
@@ -1464,7 +1477,7 @@ mod tests {
             datatype: None,
             min_count: None,
             max_count: None,
-            node_kind: Some("sh://IRI".into()),
+            node_kind: Some("http://www.w3.org/ns/shacl#IRI".into()),
             getter: None,
             class: None,
             resolve_language: None,

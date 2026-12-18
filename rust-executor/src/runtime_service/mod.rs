@@ -32,6 +32,44 @@ pub struct BootstrapSeed {
         skip_serializing_if = "Option::is_none"
     )]
     pub identity_store: Option<IdentityStoreSeed>,
+    /// The network this seed belongs to. Absent means staging: every seed written before the
+    /// field existed. The committed seed names `development`, a staging release seals it as
+    /// `staging`, and a production release writes `production` (and the production store) into
+    /// the seed it compiles in. The executor refuses any other network's seed, and a production
+    /// build any identity store setting ([`Network`]).
+    #[serde(default, skip_serializing_if = "is_staging")]
+    pub network: Network,
+}
+
+/// The network a build belongs to, fixed when it is built: the `network` of the seed compiled
+/// in. There is no setting that changes it. A development or staging artifact never talks to the
+/// production identity store, and a production artifact never to staging's, because the store
+/// comes from the seed and a production build refuses any other source of one. Each network has
+/// its own default data folder ([`Network::folder_suffix`]).
+use ad4m_ldk::network::Network;
+
+fn is_staging(network: &Network) -> bool {
+    *network == Network::Staging
+}
+
+/// The network this executor was built for.
+pub fn built_for() -> Network {
+    *BUILT_FOR
+}
+
+/// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
+/// folder that another network's build wrote is such a seed.
+pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
+    let built_for = built_for();
+    if seed.network == built_for {
+        return Ok(());
+    }
+    Err(format!(
+        "{source} is a {} network seed, and this executor is a {} build: a build belongs to \
+         one network and cannot run another's. Use the {} build for this data folder, or a \
+         data folder of this network.",
+        seed.network, built_for, seed.network,
+    ))
 }
 
 /// What `init` and the language-language load say when `languageLanguageBundle`
@@ -76,6 +114,20 @@ pub struct IdentityStoreSeed {
     pub keys: Vec<String>,
 }
 
+/// The store a build of `network` uses: production's is the compiled-in one, never the loaded
+/// seed's (a seed labelled production may still name another store); development and staging
+/// builds take the loaded seed's, so a test seed can name a test store.
+fn store_for(
+    network: Network,
+    seed: Option<&IdentityStoreSeed>,
+    embedded: Option<&IdentityStoreSeed>,
+) -> Option<IdentityStoreSeed> {
+    match network {
+        Network::Production => embedded.cloned(),
+        Network::Staging | Network::Development => seed.or(embedded).cloned(),
+    }
+}
+
 use serde::{Deserialize, Serialize};
 
 use crate::events::Event;
@@ -85,6 +137,12 @@ use crate::{agent::did, types::SentMessage};
 
 lazy_static! {
     static ref RUNTIME_INSTANCE: Arc<Mutex<Option<RuntimeService>>> = Arc::new(Mutex::new(None));
+    /// The network of the seed compiled in (`mainnet_seed.json`): the network this executor was
+    /// built for. Parsed once; the seed is tested to parse.
+    static ref BUILT_FOR: Network =
+        serde_json::from_str::<BootstrapSeed>(crate::globals::MAINNET_JSON)
+            .expect("the compiled-in mainnet_seed.json parses")
+            .network;
     /// The identity store of the seed compiled in (`mainnet_seed.json`): the network this
     /// executor was built for. Parsed once; the seed is tested to parse.
     static ref EMBEDDED_IDENTITY_STORE: Option<IdentityStoreSeed> =
@@ -141,13 +199,14 @@ impl RuntimeService {
 
     /// The seed's identity store. A seed without `identityStore` (a seed file written before the
     /// field existed, which an upgrade without `init` keeps) means the store of the network this
-    /// executor was built for: the compiled-in seed's. A seed for another network names its own
-    /// store. `None` only when neither names one.
+    /// executor was built for: the compiled-in seed's. A production build always uses the
+    /// compiled-in store, whatever the loaded seed names. `None` only when neither names one.
     pub fn identity_store(&self) -> Option<IdentityStoreSeed> {
-        self.seed
-            .identity_store
-            .clone()
-            .or_else(|| EMBEDDED_IDENTITY_STORE.clone())
+        store_for(
+            built_for(),
+            self.seed.identity_store.as_ref(),
+            EMBEDDED_IDENTITY_STORE.as_ref(),
+        )
     }
 
     /// The loaded seed's identity store ([`RuntimeService::identity_store`]); `None` when no
@@ -305,6 +364,86 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A seed without `network` is staging's; every network survives a round trip, and the
+    /// committed seed is development's.
+    #[test]
+    fn the_network_of_a_seed_defaults_to_staging_and_round_trips() {
+        let committed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
+        assert_eq!(committed.network, Network::Development);
+        let mut value: serde_json::Value = serde_json::to_value(&committed).unwrap();
+        assert_eq!(value["network"], "development");
+        for network in [Network::Development, Network::Production] {
+            value["network"] = network.as_str().into();
+            let seed: BootstrapSeed = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(seed.network, network);
+            assert_eq!(
+                serde_json::to_value(&seed).unwrap()["network"],
+                network.as_str()
+            );
+        }
+        value.as_object_mut().unwrap().remove("network");
+        let old: BootstrapSeed = serde_json::from_value(value).unwrap();
+        assert_eq!(old.network, Network::Staging);
+        assert!(
+            serde_json::to_value(&old).unwrap().get("network").is_none(),
+            "staging is the absent field"
+        );
+    }
+
+    #[test]
+    fn a_seed_of_another_network_than_the_build_is_refused() {
+        let built_for = built_for();
+        let mut seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
+        assert_eq!(check_seed(&seed, "seed"), Ok(()));
+        for other in [Network::Development, Network::Staging, Network::Production] {
+            if other == built_for {
+                continue;
+            }
+            seed.network = other;
+            let err = check_seed(&seed, "seed").unwrap_err();
+            assert!(
+                err.contains(other.as_str()) && err.contains(built_for.as_str()),
+                "{err}"
+            );
+        }
+    }
+
+    /// A seed labelled production that names another store does not move a production build off
+    /// its compiled-in store; a development or staging build takes the seed's, for test stores.
+    #[test]
+    fn a_production_build_uses_the_compiled_in_store_whatever_the_seed_names() {
+        let store = |url: &str| IdentityStoreSeed {
+            url: url.into(),
+            keys: vec!["z6MkKey".into()],
+        };
+        let embedded = store("https://store.coasys.id");
+        let other = store("https://elsewhere.example");
+        assert_eq!(
+            store_for(Network::Production, Some(&other), Some(&embedded)),
+            Some(embedded.clone())
+        );
+        assert_eq!(
+            store_for(Network::Production, None, Some(&embedded)),
+            Some(embedded.clone())
+        );
+        assert_eq!(
+            store_for(Network::Staging, Some(&other), Some(&embedded)),
+            Some(other.clone())
+        );
+        assert_eq!(
+            store_for(Network::Staging, None, Some(&embedded)),
+            Some(embedded.clone())
+        );
+        assert_eq!(
+            store_for(Network::Development, Some(&other), Some(&embedded)),
+            Some(other)
+        );
+        assert_eq!(
+            store_for(Network::Development, None, Some(&embedded)),
+            Some(embedded)
+        );
+    }
 
     /// The seed this build writes at `init` names its network's identity store
     /// (`https://store.ad4m.dev`) with a key the executor can match against a signed head.

@@ -3,7 +3,7 @@ use super::existing_budget::{existing_for_prompt, Compact};
 use super::{
     apply_with_overlay, build_interpretation_input_showing, build_speaker_name_map, class_label,
     ensure_interpretation_task_for_model, existing_instance_context, existing_relation_links,
-    identity_property, normalize_identity, parse_interpretation_output,
+    identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
     plan_interpretation_ops_resolved, resolve_already_present_with_strategy, DedupStrategy,
     ExistingInstances, ExistingLinks, InterpretationOp, InterpretationOutput,
     InterpretationRunCursor, TranscriptTurn,
@@ -31,6 +31,11 @@ pub const INTERPRETATION_MAX_ATTEMPTS: u8 = 5;
 
 /// How much of an unparseable model response the debug log shows.
 const RAW_LOG_CHARS: usize = 500;
+
+/// One line on the single extra ask after a non-empty transcript parsed to
+/// nothing and thinking is already off. It makes that call a different
+/// request from the thinking-off retry that just returned no ops.
+const ZERO_BASE_NUDGE: &str = "The transcript contains items to classify.";
 
 /// Run `prompt_fn` up to [`INTERPRETATION_MAX_ATTEMPTS`] times, parsing each
 /// response as an [`InterpretationOutput`] (instances plus flow proposals). Returns the first successful parse;
@@ -89,8 +94,8 @@ where
 
 /// One interpretation prompt: the request and response events, then the model
 /// call. `allow_size_retry` is true in the parse loop, where a size problem
-/// may add the thinking-off call, and false for the empty-answer retry, which
-/// must not nest that call.
+/// may add the thinking-off call, and false for the empty-answer retry and
+/// the zero-base retry, which must not nest that call.
 async fn prompt_interpretation_text(
     service: &crate::ai_service::AIService,
     task_id: String,
@@ -417,7 +422,7 @@ pub async fn apply_interpretation_ops(
                 class,
                 values,
             } => perspective
-                .create_subject(
+                .create_subject_raw(
                     SubjectClassOption {
                         class_name: Some(class.clone()),
                         query: None,
@@ -439,7 +444,7 @@ pub async fn apply_interpretation_ops(
                 class,
                 values,
             } => perspective
-                .update_subject(
+                .update_subject_raw(
                     SubjectClassOption {
                         class_name: Some(class.clone()),
                         query: None,
@@ -573,6 +578,10 @@ pub async fn run_interpretation(
 /// It stayed silent — so a caller blocked on `runInterpretation` observed no
 /// progress at all, while the same work under a standing watch produced a full
 /// step stream.
+///
+/// `mint_scopes` are written in the commit that writes each created base; see
+/// [`run_interpretation_with_strategy_and_model_linked`].
+#[allow(clippy::too_many_arguments)]
 pub async fn run_interpretation_observed(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -581,32 +590,7 @@ pub async fn run_interpretation_observed(
     context: &AgentContext,
     scope: Option<&Scope>,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
-) -> anyhow::Result<Vec<String>> {
-    run_interpretation_observed_linked(
-        perspective,
-        shapes,
-        transcript,
-        base_prefix,
-        context,
-        scope,
-        emit_ctx,
-        None,
-    )
-    .await
-}
-
-/// [`run_interpretation_observed`] that links each committed slice under
-/// `slice_link` before the next slice reads existing records.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interpretation_observed_linked(
-    perspective: &mut PerspectiveInstance,
-    shapes: &[ModelShape],
-    transcript: &[TranscriptTurn],
-    base_prefix: &str,
-    context: &AgentContext,
-    scope: Option<&Scope>,
-    emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
-    slice_link: Option<&super::SliceScopeLink<'_>>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<Vec<String>> {
     run_interpretation_with_strategy_and_model_linked(
         perspective,
@@ -621,7 +605,7 @@ pub(crate) async fn run_interpretation_observed_linked(
         false,
         emit_ctx,
         None,
-        slice_link,
+        mint_scopes,
     )
     .await
     .map(|out| out.bases)
@@ -700,6 +684,7 @@ pub struct InterpretationOutcome {
 ///
 /// A batch whose prompt does not fit the model window is split in half and
 /// each half is run on its own. See [`super::overflow`].
+#[allow(clippy::too_many_arguments)] // interpretation run wires every pipeline knob from the caller
 pub async fn run_interpretation_with_strategy_and_model(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -727,16 +712,16 @@ pub async fn run_interpretation_with_strategy_and_model(
         emit_debug_events,
         emit_ctx,
         flow_filter,
-        None,
+        &[],
     )
     .await
 }
 
-/// [`run_interpretation_with_strategy_and_model`] that links each committed
-/// slice before the next slice loads existing records. The link type stays
-/// crate-private, so this entry point does too.
+/// [`run_interpretation_with_strategy_and_model`] that also writes each
+/// created base's mint-scope links in the commit that writes the base. Every
+/// entry of `mint_scopes` must be [`Scope::Raw`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
+pub async fn run_interpretation_with_strategy_and_model_linked(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
     transcript: &[TranscriptTurn],
@@ -749,7 +734,7 @@ pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
-    slice_link: Option<&super::SliceScopeLink<'_>>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
     super::overflow::split_overflowing_batch(
         perspective,
@@ -764,7 +749,7 @@ pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
         emit_debug_events,
         emit_ctx,
         flow_filter,
-        slice_link,
+        mint_scopes,
     )
     .await
 }
@@ -783,7 +768,10 @@ pub(super) async fn run_interpretation_once(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
+    // Refuse a scope that cannot be linked before the model call, not after it.
+    mint_scope_parents(mint_scopes)?;
     // The task row `prompt` reads (see `ensure_interpretation_task_for_model`).
     let task = ensure_interpretation_task_for_model(model_override)?;
     let interpretation_started = std::time::Instant::now();
@@ -887,10 +875,9 @@ pub(super) async fn run_interpretation_once(
         // leaves the first answer.
         let debug_response_capture: std::sync::Arc<std::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        // One no-reasoning retry per pass. Once a pass falls back, later parse
-        // retries stay there instead of spending another reasoning attempt.
-        // The empty-answer retry does not run after that fallback: the size
-        // retry already spent the pass's one extra model call.
+        // One no-reasoning retry per pass inside the parse loop. Once a pass
+        // falls back, later parse retries stay there. A parsed empty answer
+        // after that fallback is asked once more here, with thinking left off.
         let stick_no_thinking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut parsed = retry_interpretation_parse(|_attempt| {
             let service = service.clone();
@@ -915,8 +902,21 @@ pub(super) async fn run_interpretation_once(
         .await?;
         // A parsed answer with nothing in it, on a pass that had transcript
         // items, is asked once more. This is not the parse loop (that one
-        // retries bad JSON up to five times) and it does not nest the
-        // thinking-off retry. One extra model call for emptiness, total.
+        // retries bad JSON up to five times). When thinking is still on, the
+        // extra call leaves it on. When thinking is already off, the same
+        // call adds one line so the request is not the one that just
+        // returned nothing. One extra call either way, then the pass plans
+        // whatever came back.
+        //
+        // This branch is only an empty parse: no instances and no flow
+        // proposals. That plans no ops, so the pass would write 0 bases.
+        // An answer that named instances and then lost them in
+        // `resolve_already_present` or `strip_noop_updates` is not empty.
+        // Those answers are "nothing to add" and are not asked again.
+        // The debug prompt is the text the kept answer was sampled from.
+        // A retry that parses replaces it. A retry that does not parse, or
+        // that does not fit, leaves the original.
+        let mut debug_prompt = emit_debug_events.then(|| prompt.clone());
         if parsed.instances.is_empty()
             && parsed.flow_proposals.is_empty()
             && !transcript.is_empty()
@@ -928,9 +928,15 @@ pub(super) async fn run_interpretation_once(
             let perspective_uuid = emit_ctx
                 .map(|ctx| ctx.perspective_uuid.as_str())
                 .unwrap_or(perspective.uuid.as_str());
-            if stick_no_thinking.load(std::sync::atomic::Ordering::Relaxed) {
-                log::debug!(
-                    "interpretation: empty answer after the thinking-off retry; not prompting again processor={processor} perspective={perspective_uuid} transcript_items={}",
+            let nudged = stick_no_thinking.load(std::sync::atomic::Ordering::Relaxed);
+            let ask = if nudged {
+                format!("{prompt}\n{ZERO_BASE_NUDGE}")
+            } else {
+                prompt.clone()
+            };
+            if nudged {
+                log::warn!(
+                    "interpretation: retrying once more: non-empty transcript, 0 bases processor={processor} perspective={perspective_uuid} transcript_items={}",
                     transcript.len()
                 );
             } else {
@@ -938,46 +944,60 @@ pub(super) async fn run_interpretation_once(
                     "interpretation: empty answer with transcript items; retrying once processor={processor} perspective={perspective_uuid} transcript_items={}",
                     transcript.len()
                 );
-                let previous_debug = emit_debug_events
-                    .then(|| {
-                        debug_response_capture
-                            .lock()
-                            .ok()
-                            .and_then(|slot| slot.clone())
-                    })
-                    .flatten();
-                match prompt_interpretation_text(
-                    &service,
-                    task.task_id.clone(),
-                    &prompt,
-                    &stick_no_thinking,
-                    false,
-                    emit_ctx,
-                    emit_debug_events.then_some(debug_response_capture.as_ref()),
-                )
-                .await
-                {
-                    Ok(text) => match parse_interpretation_output(&text) {
-                        Ok(retry) => {
-                            log::warn!(
-                                "interpretation: empty-answer retry found instances={} flow_proposals={}",
-                                retry.instances.len(),
-                                retry.flow_proposals.len()
-                            );
-                            parsed = retry;
+            }
+            let previous_debug = emit_debug_events
+                .then(|| {
+                    debug_response_capture
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone())
+                })
+                .flatten();
+            match prompt_interpretation_text(
+                &service,
+                task.task_id.clone(),
+                &ask,
+                &stick_no_thinking,
+                false,
+                emit_ctx,
+                emit_debug_events.then_some(debug_response_capture.as_ref()),
+            )
+            .await
+            {
+                Ok(text) => match parse_interpretation_output(&text) {
+                    Ok(retry) => {
+                        log::warn!(
+                            "interpretation: empty-answer retry found instances={} flow_proposals={}",
+                            retry.instances.len(),
+                            retry.flow_proposals.len()
+                        );
+                        if let Some(stored) = debug_prompt.as_mut() {
+                            *stored = ask.clone();
                         }
-                        Err(error) => {
-                            if emit_debug_events {
-                                if let Ok(mut slot) = debug_response_capture.lock() {
-                                    *slot = previous_debug;
-                                }
-                            }
-                            log::warn!(
-                                "interpretation: empty-answer retry found instances=0 flow_proposals=0 error={error}"
-                            );
-                        }
-                    },
+                        parsed = retry;
+                    }
                     Err(error) => {
+                        if emit_debug_events {
+                            if let Ok(mut slot) = debug_response_capture.lock() {
+                                *slot = previous_debug;
+                            }
+                        }
+                        log::warn!(
+                            "interpretation: empty-answer retry found instances=0 flow_proposals=0 error={error}"
+                        );
+                    }
+                },
+                Err(error) => {
+                    // The nudge is a few tokens. A prompt that just fit can
+                    // miss the output floor once that line is added. The
+                    // source still fits: the thinking-off reply came back.
+                    // Keep the empty answer. Returning this error would
+                    // retire a single item as oversized.
+                    if nudged && crate::ai_service::prompt_does_not_fit(&error) {
+                        log::warn!(
+                            "interpretation: zero-base retry does not fit the window; keeping the empty answer processor={processor} perspective={perspective_uuid}"
+                        );
+                    } else {
                         log::warn!(
                             "interpretation: empty-answer retry found instances=0 flow_proposals=0 error={error}"
                         );
@@ -1036,7 +1056,7 @@ pub(super) async fn run_interpretation_once(
                 .and_then(|slot| slot.clone())
                 .unwrap_or_default();
             Some(InterpretationDebug {
-                prompt: prompt.clone(),
+                prompt: debug_prompt.unwrap_or_else(|| prompt.clone()),
                 response,
             })
         } else {
@@ -1055,6 +1075,7 @@ pub(super) async fn run_interpretation_once(
             &llm_proposals,
             &flow_subjects,
             flow_filter,
+            mint_scopes,
         )
         .await?;
 
@@ -1159,6 +1180,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     llm_proposals: &[crate::perspectives::interpretation::LlmFlowProposal],
     flow_subjects: &[String],
     flow_filter: Option<&[String]>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     // Captured before `ops` moves into the apply: the spawn pass below is
     // scoped to *created* instances (design §10 v1), and the returned
@@ -1174,6 +1196,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
         context,
         cursor,
         debug,
+        mint_scopes,
     )
     .await?;
 
@@ -1326,7 +1349,10 @@ pub async fn run_interpretation_with_harness_and_model(
     dedup_on_drain: bool,
     credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
     flow_filter: Option<&[String]>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
+    // Refuse a scope that cannot be linked before the tool loop, not after it.
+    mint_scope_parents(mint_scopes)?;
     // Same task-row selection as the single-shot path so the model + system
     // prompt + few-shots + billing meta come from the same row the operator
     // configured — the harness pass is just a different loop, not a
@@ -1553,6 +1579,7 @@ pub async fn run_interpretation_with_harness_and_model(
         &flow_buffer.drain(),
         &flow_subjects,
         flow_filter,
+        mint_scopes,
     )
     .await?;
 
@@ -1640,7 +1667,7 @@ async fn pass_owner_session(
     context: &AgentContext,
 ) -> crate::agent::session::Session {
     use crate::agent::session::Session;
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
     let main_did = crate::agent::AgentService::global_instance()
         .lock()
         .ok()
@@ -1683,7 +1710,7 @@ mod pass_session_tests {
     const NOTE_SDNA: &str = r#"{
       "target_class": "pass://Note",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Note"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Note"}
       ],
       "properties": [
         {"path":"pass://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1694,7 +1721,7 @@ mod pass_session_tests {
     const DIARY_SDNA: &str = r#"{
       "target_class": "pass://Diary",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Diary"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Diary"}
       ],
       "properties": [
         {"path":"pass://diary_entry","name":"entry","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1705,7 +1732,7 @@ mod pass_session_tests {
     const LEDGER_SDNA: &str = r#"{
       "target_class": "pass://Ledger",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"pass://Ledger"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"pass://Ledger"}
       ],
       "properties": [
         {"path":"pass://ledger_sum","name":"sum","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -1731,11 +1758,13 @@ mod pass_session_tests {
 
     async fn fixture(class: &str, sdna: &str, owner: Option<&str>) -> Fixture {
         let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&[(class, sdna)]).await;
-        let uuid = {
-            let mut handle = perspective.persisted.lock().await;
-            handle.owners = owner.map(|did| vec![did.to_string()]);
-            handle.uuid.clone()
-        };
+        let uuid = perspective
+            .persisted
+            .update(|handle| {
+                handle.owners = owner.map(|did| vec![did.to_string()]);
+                handle.uuid.clone()
+            })
+            .await;
         register_perspective(uuid.clone(), perspective.clone());
         Fixture { perspective, uuid }
     }
@@ -1743,11 +1772,11 @@ mod pass_session_tests {
     /// A managed user: a row in the users table, which makes the owner DID a managed agent.
     fn managed_user(email: &str, did: &str) {
         crate::perspectives::interpretation_test_support::ensure_db_init();
-        let known = crate::db::Ad4mDb::with_global_instance(|db| db.get_username_by_did(did))
+        let known = crate::db::Ad4mDb::with_global_instance(|db| db.get_user_by_did(did))
             .ok()
             .flatten();
         if known.is_none() {
-            crate::db::Ad4mDb::with_global_instance(|db| db.add_user(email, did, "pw"))
+            crate::db::Ad4mDb::with_global_instance(|db| db.add_user(did, Some(email), Some("pw")))
                 .expect("a managed user");
         }
     }
@@ -2712,6 +2741,7 @@ mod tests {
             &[],
             &[],
             flow_filter,
+            &[],
         )
         .await
         .expect("apply_ops_and_run_flow_passes failed")
@@ -2977,7 +3007,7 @@ mod empty_answer_retry_tests {
     use crate::perspectives::interpretation::InterpretationRunCursor;
     use crate::perspectives::interpretation::TranscriptTurn;
     use crate::perspectives::interpretation_test_support::{
-        graph_titles_lower, setup_perspective_no_llm, TASK_SDNA,
+        graph_titles_lower, seed_instance, setup_perspective_no_llm, TASK_SDNA,
     };
     use crate::types::{Endpoint, EndpointKind, ModelInput, ModelType};
 
@@ -3004,6 +3034,28 @@ mod empty_answer_retry_tests {
 
     fn thinking_off(request: &mockito::Request) -> bool {
         body(request)["chat_template_kwargs"]["enable_thinking"] == false
+    }
+
+    fn has_zero_base_nudge(request: &mockito::Request) -> bool {
+        body(request)
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(|content| content.as_str())
+                        .is_some_and(|text| text.contains(super::ZERO_BASE_NUDGE))
+                })
+            })
+    }
+
+    fn thinking_off_plain(request: &mockito::Request) -> bool {
+        thinking_off(request) && !has_zero_base_nudge(request)
+    }
+
+    fn thinking_off_nudged(request: &mockito::Request) -> bool {
+        thinking_off(request) && has_zero_base_nudge(request)
     }
 
     async fn install_llama(base_url: &str) {
@@ -3202,8 +3254,8 @@ mod empty_answer_retry_tests {
     }
 
     /// The empty-answer retry is one call with thinking still on. A cut or
-    /// empty reply on that call does not add the thinking-off retry: a pass
-    /// makes at most one extra model call for emptiness.
+    /// empty reply on that call does not add the thinking-off retry, and the
+    /// zero-base ask does not run while thinking is still on.
     #[tokio::test]
     async fn empty_answer_retry_does_not_add_a_thinking_off_call() {
         let mut upstream = mockito::Server::new_async().await;
@@ -3241,47 +3293,160 @@ mod empty_answer_retry_tests {
         thinking_off_call.assert_async().await;
     }
 
-    /// A size failure already spent the pass's one extra call (thinking off).
-    /// When that retry parses as `[]`, the empty-answer retry does not add
-    /// a third call, and the record that a third call would have returned
-    /// is not stored.
+    /// An empty first reply spends the thinking-off retry, and that retry
+    /// parses as no ops. A non-empty transcript that would write no bases is
+    /// asked once more. The third reply is a Task and the base is stored.
+    /// The third call is the nudged thinking-off one.
     #[tokio::test]
-    async fn empty_answer_after_thinking_off_does_not_call_the_model_again() {
+    async fn empty_then_no_ops_on_a_non_empty_transcript_is_asked_once_more() {
         let mut upstream = mockito::Server::new_async().await;
-        // Oldest mock that still needs hits is served first. The record is
-        // a catch-all with expect(0), so it is only a fallback after the
-        // two scripted replies have been consumed.
         let first = upstream
             .mock("POST", "/v1/chat/completions")
             .match_request(thinking_on)
-            .with_body(reply("", "length"))
+            .with_body(reply("", "stop"))
             .expect(1)
             .create_async()
             .await;
         let second = upstream
             .mock("POST", "/v1/chat/completions")
-            .match_request(thinking_off)
+            .match_request(thinking_off_plain)
             .with_body(reply("[]", "stop"))
             .expect(1)
             .create_async()
             .await;
         let third = upstream
             .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
             .with_body(reply(RECORD, "stop"))
-            .expect(0)
+            .expect(1)
             .create_async()
             .await;
 
         let (outcome, titles) =
             interpret(&upstream.url(), &said("Please write the spec by Friday")).await;
-        assert!(outcome.is_ok(), "{outcome:?}");
+        let outcome = outcome.expect("the nudged reply is applied");
         assert!(
-            titles.is_empty(),
-            "the thinking-off answer was empty; a third call must not store the record, got {titles:?}"
+            !outcome.bases.is_empty(),
+            "the third answer must write a base, got {outcome:?}"
+        );
+        assert!(
+            titles.iter().any(|title| title == "write the spec"),
+            "the record from the nudged answer must be stored, got {titles:?}"
         );
         first.assert_async().await;
         second.assert_async().await;
         third.assert_async().await;
+    }
+
+    /// The same empty-then-`[]` shape, and the extra attempt is empty too.
+    /// Exactly one extra attempt: no fourth call, and nothing is stored.
+    #[tokio::test]
+    async fn a_second_empty_answer_ends_after_exactly_one_extra_attempt() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_on)
+            .with_body(reply("", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_plain)
+            .with_body(reply("[]", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let third = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
+            .with_body(reply("[]", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        // A fourth call has no mock left. mockito would answer 501 and the
+        // pass would fail; the expects above are the bound.
+        let (outcome, titles) =
+            interpret(&upstream.url(), &said("Please write the spec by Friday")).await;
+        let outcome = outcome.expect("a second empty answer still finishes the pass");
+        assert!(
+            outcome.bases.is_empty(),
+            "the extra attempt proposed nothing, got {outcome:?}"
+        );
+        assert!(titles.is_empty(), "{titles:?}");
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
+    }
+
+    /// Ops that `resolve_already_present` drops are a real answer. An empty
+    /// first reply still takes the thinking-off retry, and that reply names
+    /// a Task the graph already holds. bases stay 0, and the nudged call
+    /// does not run.
+    #[tokio::test]
+    async fn already_present_answer_does_not_trigger_the_extra_retry() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_on)
+            .with_body(reply("", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let already = r#"[{"class":"Task","title":"Write the spec"}]"#;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_plain)
+            .with_body(reply(already, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let nudged = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        seed_instance(
+            &mut perspective,
+            &ctx,
+            &shapes[0],
+            "soa://zero-base/existing",
+            "Write the spec",
+        )
+        .await;
+        install_llama(&upstream.url()).await;
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Please write the spec by Friday"),
+            "ad4m://empty-retry/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let outcome = outcome.expect("an already-present answer finishes the pass");
+        assert!(
+            outcome.bases.is_empty(),
+            "a duplicate create writes no base, got {outcome:?}"
+        );
+        let titles = graph_titles_lower(&perspective, &shapes).await;
+        assert_eq!(
+            titles,
+            vec!["write the spec".to_string()],
+            "the seeded task stays the only one, got {titles:?}"
+        );
+        first.assert_async().await;
+        second.assert_async().await;
+        nudged.assert_async().await;
     }
 
     /// The retry's request fails. The pass returns that error and does not
@@ -3477,5 +3642,110 @@ mod empty_answer_retry_tests {
         first.assert_async().await;
         second.assert_async().await;
         thinking_off_call.assert_async().await;
+    }
+
+    /// The nudged reply parses. The stored prompt is that ask, including
+    /// the line that the transcript contains items to classify, and the
+    /// stored response is the reply that parsed.
+    #[tokio::test]
+    async fn a_parsed_nudged_reply_is_stored_as_the_debug_prompt() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_on)
+            .with_body(reply("", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_plain)
+            .with_body(reply("[]", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let third = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
+            .with_body(reply(RECORD, "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        install_llama(&upstream.url()).await;
+        let outcome = run_interpretation_with_strategy_and_model(
+            &mut perspective,
+            &shapes,
+            &said("Please write the spec by Friday"),
+            "ad4m://empty-retry/",
+            &ctx,
+            &DedupStrategy::default(),
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .await;
+        let outcome = outcome.expect("the nudged reply is applied");
+        assert!(!outcome.bases.is_empty(), "{outcome:?}");
+        let debug = outcome.debug.expect("emit_debug_events keeps the capture");
+        assert!(
+            debug.prompt.contains(super::ZERO_BASE_NUDGE),
+            "the stored prompt is the nudged ask, got {}",
+            debug.prompt
+        );
+        assert!(
+            debug.response.contains("Write the spec"),
+            "the stored response is the reply that parsed, got {}",
+            debug.response
+        );
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
+    }
+
+    /// The nudged call does not fit the window. The pass keeps the empty
+    /// answer instead of failing, so a single item is not retired as
+    /// oversized. A transport error would still fail the pass.
+    #[tokio::test]
+    async fn a_nudged_call_that_does_not_fit_keeps_the_empty_answer() {
+        let mut upstream = mockito::Server::new_async().await;
+        let first = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_on)
+            .with_body(reply("", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let second = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_plain)
+            .with_body(reply("[]", "stop"))
+            .expect(1)
+            .create_async()
+            .await;
+        let third = upstream
+            .mock("POST", "/v1/chat/completions")
+            .match_request(thinking_off_nudged)
+            .with_status(400)
+            .with_body("context window exceeded")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (outcome, titles) =
+            interpret(&upstream.url(), &said("Please write the spec by Friday")).await;
+        let outcome = outcome.expect("a nudge that does not fit keeps the empty answer");
+        assert!(
+            outcome.bases.is_empty(),
+            "nothing new was parsed, got {outcome:?}"
+        );
+        assert!(titles.is_empty(), "{titles:?}");
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
     }
 }

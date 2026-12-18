@@ -6,25 +6,13 @@ use super::*;
 use crate::perspectives::model_query::shape::parse_shape_from_json;
 use crate::perspectives::model_query::test_helpers::StaticShapeResolver;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
+use crate::types::{LinkExpression, LinkStatus};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// Signed for real: the classifier counts only verified links.
 fn make_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    LinkExpression {
-        author: "did:key:test123".to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-        },
-        status: Some(LinkStatus::Shared),
-    }
+    crate::perspectives::model_query::test_helpers::signed_link(source, predicate, target, ts)
 }
 
 /// Fixture links carry no verifiable proof, so reads opt in to unverified rows.
@@ -101,7 +89,12 @@ fn world(extracted: bool) -> SparqlStore {
         "we://models/EdgeRoute",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
     for (s, p, t) in [
@@ -307,7 +300,7 @@ fn status_world() -> SparqlStore {
         .map(|c| {
             shared(
                 &format!("we://models/{c}"),
-                "rdf://type",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 "ad4m://SubjectClass",
             )
         })
@@ -426,17 +419,21 @@ async fn polymorphic_target_admitted_by_the_read_keeps_its_specific_class() {
     let expected = pairs(&[
         ("we://t/1", "Special"),
         ("we://t/2", "Special"),
-        ("we://t/3", "Special"),
+        // t/3's `Special` link does not verify. The type index counts only
+        // verified links whatever `includeUnverified` says (it decides what a
+        // node *is*), so t/3 stays `Base` here. The links are really signed,
+        // so the read needs no `includeUnverified`.
+        ("we://t/3", "Base"),
     ]);
 
     let top = q(json!({ "include": { "items": true } }));
-    let result = fixture_query(&store, holder.as_ref(), &top, &resolver)
+    let result = super::query::execute_model_query(&store, holder.as_ref(), &top, &resolver)
         .await
         .unwrap();
     assert_eq!(item_classes(&result.instances[0]["items"]), expected);
 
     let nested = q(json!({ "include": { "holder": { "include": { "items": true } } } }));
-    let result = fixture_query(&store, shelf.as_ref(), &nested, &resolver)
+    let result = super::query::execute_model_query(&store, shelf.as_ref(), &nested, &resolver)
         .await
         .unwrap();
     assert_eq!(

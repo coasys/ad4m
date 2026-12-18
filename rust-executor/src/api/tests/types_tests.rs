@@ -326,9 +326,9 @@ fn parse_set_multi_user_request() {
 
 #[test]
 fn parse_set_user_free_access_request() {
-    let json = json!({"email": "user@example.com", "enabled": true});
+    let json = json!({"did": "did:key:user", "enabled": true});
     let req: SetUserFreeAccessRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.email, "user@example.com");
+    assert_eq!(req.did, "did:key:user");
     assert!(req.enabled);
 }
 
@@ -388,25 +388,6 @@ fn parse_notification_input_no_icon() {
     });
     let req: NotificationInput = serde_json::from_value(json).unwrap();
     assert!(req.app_icon_path.is_none());
-}
-
-// ── Commands ──
-
-#[test]
-fn parse_execute_commands_request() {
-    let json = json!({
-        "commands": "[{\"type\":\"add\",\"data\":{}}]",
-        "expression": "{\"subject\":\"test\"}",
-        "parameters": "[{\"name\":\"value\",\"value\":\"literal:string:abc\"}]",
-        "batchId": "batch-123"
-    });
-    let req: ExecuteCommandsRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.commands, "[{\"type\":\"add\",\"data\":{}}]");
-    assert_eq!(
-        req.parameters,
-        Some("[{\"name\":\"value\",\"value\":\"literal:string:abc\"}]".into())
-    );
-    assert_eq!(req.batch_id, Some("batch-123".into()));
 }
 
 // ── Hosting response types ──
