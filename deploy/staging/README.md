@@ -68,7 +68,10 @@ the build that ran before is started again. A commit that failed to build or
 failed that check is not tried again until `staging` moves on.
 
 The build is the CircleCI build job: `cargo build --release` in `cli`, no
-features. The executor runs no models in-process. Its AI goes to model servers
+features. Before it, `node scripts/network-seed.cjs staging` seals the committed
+seed (a development seed) as staging; after it, `network-seed.cjs check` confirms
+the binary compiles in the staging seed. An unsealed build is a development build
+and refuses the staging data folder. The executor runs no models in-process. Its AI goes to model servers
 that run as their own services on the host (Ollama for chat and embeddings, an
 OpenAI-shaped transcription server such as speaches); the `ai_endpoints`,
 `ai_models` and `ai_defaults` keys of `executor-config.json` point at them.

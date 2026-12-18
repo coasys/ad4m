@@ -18,7 +18,7 @@
 //!
 //! Listing never deletes; an acknowledgement does. Messages go, in the transaction that ends
 //! them, when their offer leaves `open`, when the receiving key is revoked, and when a
-//! `rotate` replaces the master key that wrote them.
+//! `rotate` rotates out the master key that wrote them.
 
 use ad4m_identity_core::inbox::{
     check_sealed, verify_pre_auth, InboxAddress, PreInboxAuth, JOINED_TTL_S, MAX_JOINED_MESSAGES,

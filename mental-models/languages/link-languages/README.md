@@ -20,6 +20,8 @@ A link language exports `perspectiveCommit`, and usually `perspectiveSyncSync`, 
 |---|---|
 | `commit(diff)` → revision | `perspectiveCommit` |
 | `sync()`, `render()`, `current_revision()` | `perspectiveSyncSync`, `perspectiveSyncRender`, `perspectiveSyncCurrentRevision` |
+| `missing(links)` (the fallback loop) | `perspectiveSyncMissing` |
+| `sync_status()` ([Neighbourhood status](../../perspectives/neighbourhoods/status.md)) | `perspectiveSyncStatus` |
 | `set_local_agents(dids)`, `others()` | `peersSetLocal`, `peersRemote` |
 | telepresence calls ([Presence and signals](../../perspectives/neighbourhoods/presence-and-signals.md)) | `telepresence*` |
 

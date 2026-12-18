@@ -28,7 +28,17 @@ exclude = [
     # lockfiles). identity-store uses it as a path dependency for the shared identity wire
     # types; excluding it lets cargo load it as a dependency rather than a second root.
     "ad4m-ldk/rust",
+    # A local WE checkout (git-ignored; scripts/build-we.sh fills it). Its phone crate
+    # (apps/we-mobile/rust) has its own lockfile, and cargo would otherwise take it for a member
+    # of this workspace.
+    "we",
 ]
+
+# Deny rustc warnings in workspace members only. Dependencies stay
+# cap-linted by cargo. Do not move this to RUSTFLAGS: that also fails
+# the build on warnings inside dependencies. Clippy is a separate gate.
+[workspace.lints.rust]
+warnings = "deny"
 
 [patch.crates-io]
 # coasys/lair 0.9.0-coasys-rusqlite-0.40 fork: upstream lair 0.9.0 with
@@ -39,7 +49,8 @@ exclude = [
 # up aligns the whole chain.
 #
 # The identical [patch] lives in coasys/holochain 0.7.2-space-override-coasys
-# so HC itself resolves; but cargo [patch.crates-io] does NOT propagate through
+# and in feat/relay-auth-per-space (the executor pin; it descends from that
+# branch). cargo [patch.crates-io] does NOT propagate through
 # git deps into the consuming workspace, so AD4M must redeclare it here.
 lair_keystore = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }
 lair_keystore_api = { git = "https://github.com/coasys/lair.git", branch = "0.9.0-coasys-rusqlite-0.40" }

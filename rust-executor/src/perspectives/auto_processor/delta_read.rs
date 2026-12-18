@@ -23,10 +23,11 @@
 
 use crate::perspectives::sparql_store::is_link_metadata;
 use crate::perspectives::write_log::AddedLink;
+use crate::types::prefixes;
 use oxigraph::model::{NamedNode, Term};
 use spargebra::algebra::{Expression, GraphPattern};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
-use spargebra::{Query, SparqlParser};
+use spargebra::Query;
 
 /// How to bring a kept transcript up to date with the links added since.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +51,10 @@ pub(crate) enum TranscriptOrder {
     /// `ORDER BY ?timestamp` (or `DESC(?timestamp)`): turns are kept sorted
     /// by timestamp, then by turn id, a total order. A fresh read and a merge
     /// both sort the same turns by it, so they agree turn for turn. It is
-    /// the query's own order wherever the query's is defined: timestamps are
-    /// stored as plain literals, which SPARQL orders by code point, as Rust
-    /// orders `str`; ties, which SPARQL leaves in no order, go by turn id.
+    /// the query's own order wherever the query's is defined: SPARQL orders
+    /// the `xsd:dateTime` timestamps by instant, and Rust orders the text
+    /// they read back in (UTC, milliseconds, `Z`) the same way; ties, which
+    /// SPARQL leaves in no order, go by turn id.
     Timestamp { descending: bool },
 }
 
@@ -61,7 +63,8 @@ pub(crate) enum TranscriptOrder {
 /// turn kept without its text has no `?text` or `?speaker` to sort by); such
 /// a query is always read whole ([`delta_query`] answers [`DeltaRead::Full`]).
 pub(crate) fn transcript_order(scope_query: &str) -> Option<TranscriptOrder> {
-    let Ok(Query::Select { pattern, .. }) = SparqlParser::new().parse_query(scope_query) else {
+    let Ok(Query::Select { pattern, .. }) = prefixes::sparql_parser().parse_query(scope_query)
+    else {
         return Some(TranscriptOrder::Unordered);
     };
     order_of(&pattern)
@@ -100,7 +103,7 @@ pub(crate) fn delta_query(scope_query: &str, added: &[AddedLink]) -> DeltaRead {
         dataset: None,
         pattern,
         base_iri,
-    }) = SparqlParser::new().parse_query(scope_query)
+    }) = prefixes::sparql_parser().parse_query(scope_query)
     else {
         return DeltaRead::Full;
     };

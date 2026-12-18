@@ -18,7 +18,8 @@
 //! The functions here return typed results and a typed [`InstanceError`]; the callers write the
 //! text (MCP its tool strings, the RPC its error message and data).
 //!
-//! - [`write`]: create, update, remove, add to and remove from a collection
+//! - [`single`]: single-write adapters through mutate
+//! - [`write`]: validated staging primitives used by mutate
 //! - [`mutate`]: an ordered list of those writes as one all-or-nothing call
 //! - [`validate`]: SHACL-derived property validation
 //! - [`error`]: [`InstanceError`] and the step a store failure happened in
@@ -30,7 +31,9 @@
 #![allow(clippy::result_large_err)]
 
 pub mod error;
+mod language_interactions;
 pub mod mutate;
+mod single;
 pub mod validate;
 pub mod write;
 
@@ -38,18 +41,18 @@ pub mod write;
 mod tests;
 
 pub use error::{CascadeStep, InstanceError, WriteStep};
-pub(crate) use mutate::mutate;
+pub(crate) use mutate::{interaction_targets, mutate};
 pub use mutate::{MutateError, MutateOp, ParentRef, PerspectiveMutateResult, Returns};
+pub use single::{add_to_collection, create, remove, remove_from_collection, update};
 pub(crate) use validate::coerce_scalar;
 pub use validate::{
     validate_properties, Cardinality, ReadOnlyReason, ValidatedWrite, ValidationError,
     ValidationProblem, WriteMode,
 };
 pub use write::{
-    add_to_collection, create, remove, remove_from_collection, update, CollectionItemAdded,
-    CollectionItemRemoved, CollectionItems, InstanceAddToCollection, InstanceCreate,
-    InstanceCreated, InstanceRemove, InstanceRemoveFromCollection, InstanceRemoved, InstanceUpdate,
-    InstanceUpdated,
+    CollectionItemAdded, CollectionItemRemoved, CollectionItems, InstanceAddToCollection,
+    InstanceCreate, InstanceCreated, InstanceRemove, InstanceRemoveFromCollection, InstanceRemoved,
+    InstanceUpdate, InstanceUpdated,
 };
 
 use crate::agent::AgentContext;
@@ -218,7 +221,7 @@ impl<'a> PropView<'a> {
     }
 }
 
-/// Map an xsd datatype IRI (`xsd://string`, `xsd:dateTime`, …) to the friendly type vocabulary
+/// Map an xsd datatype IRI (`http://www.w3.org/2001/XMLSchema#string`, `xsd:dateTime`, …) to the friendly type vocabulary
 /// used in `describe_perspective` output and validation errors. Unknown datatypes pass through
 /// as their local name.
 pub(crate) fn friendly_type(datatype: Option<&str>) -> String {
@@ -300,12 +303,15 @@ pub(crate) fn generate_instance_uri() -> String {
 /// on a neighbourhood), then the names case-insensitively — held to the same
 /// rule, a match onto a shared name is ambiguous too — else
 /// [`InstanceError::UnknownClass`] with the class keys. A class that exists
-/// only as an `rdf://type ad4m://SubjectClass` link has no shape, so it is not
+/// only as an `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass` link has no shape, so it is not
 /// in the registry and resolves to nothing.
 pub(crate) async fn resolve_class(
     perspective: &PerspectiveInstance,
     class_name: &str,
 ) -> Result<(String, Arc<ModelShape>), InstanceError> {
+    if let Some(builtin) = super::model_query::builtin_classes::builtin(class_name) {
+        return Ok((class_name.to_string(), builtin.shape.clone()));
+    }
     if let Some(error) = ambiguous_class(perspective, class_name) {
         return Err(error);
     }

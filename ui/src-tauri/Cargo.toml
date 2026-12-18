@@ -1,6 +1,6 @@
 [package]
 name = "ad4m-launcher"
-version = "0.13.1-staging.27"
+version = "0.13.1-staging.30"
 description = "Administration of ad4m services"
 authors = ["Kaichao Sun"]
 license = ""
@@ -81,3 +81,5 @@ crate-type = ["staticlib", "rlib"]
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 
+[lints]
+workspace = true

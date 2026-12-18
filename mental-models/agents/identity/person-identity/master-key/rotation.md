@@ -2,7 +2,7 @@
 
 A **rotation** replaces the current master key with the next one, which the same 12 words derive. It is a `rotate` event in the key log, and the same event can **unlink** device keys.
 
-**Why:** The person replaces a master key and keeps the identity. The new key is in the vault before the log names it, so a run that stops halfway can still keep it.
+**Why:** The person rotates a master key and keeps the identity. The new key is in the vault before the log names it, so a run that stops halfway can still keep it.
 
 **Parent:** [Master key](README.md)
 
