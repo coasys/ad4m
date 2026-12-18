@@ -1,4 +1,4 @@
-//! The `ad4m-connect` flow from a terminal: find the executor, run the
+//! The connect flow from a terminal (`ad4m_client::connect`): find the executor, run the
 //! capability handshake — or the email sign-in on a multi-user executor —
 //! and keep the token. A second run connects without asking again.
 //!

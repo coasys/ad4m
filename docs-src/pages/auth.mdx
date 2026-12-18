@@ -73,7 +73,15 @@ A web grant is a normal app grant limited to the capabilities the app asked for.
 the registry marks `firstParty`, on an identity that is the executor's operator, can hold the
 operator role.
 
-Old versions of `@coasys/ad4m-connect` kept the token in `localStorage`. `@coasys/connect`
+The executor checks the app's origin against an app registry served by a platform. That
+platform is `https://api.coasys.app` unless you change it, so every executor, a self-hosted
+one too, needs Coasys's platform for web logins, and a web login fails (`registry-unavailable`)
+while it is unreachable. To use your own platform, set `identity.registryUrl` in the config
+file, pass `--identity-registry-url`, or set `AD4M_IDENTITY_REGISTRY_URL`; see
+[Executor configuration](/developer-guides/executor-config). Logins with the admin credential
+and the capability flow above do not use the registry.
+
+Old versions of the previous Connect package kept the token in `localStorage`. `@coasys/connect`
 removes those keys when it starts.
 
 ### Hosted multi-user nodes

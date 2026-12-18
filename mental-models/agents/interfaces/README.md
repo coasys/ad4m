@@ -36,6 +36,6 @@ Both servers open a `Session` with `Session::open`: the RPC API one per socket, 
 - [connect-lib/](../../../connect-lib): `@coasys/connect`.
 - [rust-client/](../../../rust-client) and [cli/](../../../cli).
 - [ad4m-hooks/](../../../ad4m-hooks): React and Vue hooks over the SDK.
-- [dapp/](../../../dapp): the bundled dapp; it builds against the published `@coasys/ad4m` package, not against `core/`.
+- [dapp/](../../../dapp): the bundled dapp; it uses the workspace `@coasys/ad4m` (`core/`) and the executor's capability request, not `@coasys/connect`.
 
 </details>

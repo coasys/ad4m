@@ -26,7 +26,7 @@ before you work there.
 | `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
 | `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
 | `ui/` | Launcher UI (Tauri) |
-| `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
+| `dapp/` | Web dapp bundled into the executor and served on its dapp port; a plain `@coasys/ad4m` client of the workspace `core/` (capability request, no Connect library) |
 | `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
 | `test-runner/` | Language test harness |
 | `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |

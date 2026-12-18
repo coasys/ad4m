@@ -89,7 +89,7 @@
     },
 
     "build-dapp": {
-      "dependsOn": ["@coasys/ad4m#build", "@coasys/connect#build", "@coasys/dapp#build"],
+      "dependsOn": ["@coasys/ad4m#build", "@coasys/dapp#build"],
       "outputs": ["dist/**", "lib/**", "build/**"]
     },
 
