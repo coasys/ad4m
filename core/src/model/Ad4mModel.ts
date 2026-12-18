@@ -1,10 +1,11 @@
 import { PerspectiveProxy } from "../perspectives/PerspectiveProxy";
 import { CallOptions } from "../apiClient";
+import { Literal } from "../Literal";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
 import type { PropertyOptions, RelationMetadataEntry } from "./decorators";
 import { requireSingleParent, requireTotalCount, resolveParentPredicate, resolveParentRelation } from "./query-common";
-import { isArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
+import { isArrayType, isObjectArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
 import type { SHACLShape } from "../shacl/SHACLShape";
 import type { RegisterResult } from "../generated/api/RegisterResult";
 import type { MutateOp, ParentRef, PerspectiveMutateResult } from "../generated/api";
@@ -12,7 +13,9 @@ import type { JSONSchemaProperty, JSONSchema, JSONSchemaToModelOptions } from ".
 
 import type { LiveOptions, LiveQuery } from "../perspectives/LiveQuery";
 import {
+  isPropertyOnly,
   normalizeValue,
+  snapshotOf,
   sameValue,
 } from "./hydration";
 import type {
@@ -763,7 +766,7 @@ export class Ad4mModel {
       
       if (schema.properties) {
         for (const [propertyName, propertySchema] of Object.entries(schema.properties)) {
-          const isArray = isArrayType(propertySchema as JSONSchemaProperty);
+          const isArray = isArrayType(propertySchema as JSONSchemaProperty) && !isObjectArrayType(propertySchema as JSONSchemaProperty, schema as JSONSchema);
           const predicate = determinePredicate(
             schema, 
             propertyName, 
@@ -882,10 +885,7 @@ export class Ad4mModel {
 
     // Always snapshot properties
     for (const propName of Object.keys(metadata.properties)) {
-      const val = (this as any)[propName];
-      snap[propName] = normalizeValue(
-        Array.isArray(val) ? [...val] : val,
-      );
+      snap[propName] = snapshotOf((this as any)[propName], isPropertyOnly(metadata, propName));
     }
 
     // Snapshot relations only when appropriate:
@@ -974,7 +974,7 @@ export class Ad4mModel {
       // relation write on save().
       if (!(field in this._snapshot)) continue;
 
-      const current = normalizeValue((this as any)[field]);
+      const current = snapshotOf((this as any)[field], isPropertyOnly(metadata, field));
       const original = this._snapshot[field];
 
       if (Array.isArray(current) || Array.isArray(original)) {
@@ -1864,6 +1864,15 @@ export class Ad4mModel {
     return (Array.isArray(members) ? members : [members]).map((v) => this.resolveRelationId(v));
   }
 
+  /**
+   * A property array as the executor stores it. A raw array on a string scalar
+   * is refused (`ArrayForScalar`); a `literal:json:` IRI is a safe IRI, so it
+   * is stored unchanged and the read path parses it back into the array.
+   */
+  private jsonPropertyValue(value: unknown): string {
+    return Literal.from(value).toUrl();
+  }
+
   /** The create op of this instance: every property with a value and every relation with members. */
   private createOp(parent?: ParentRef): MutateOp {
     const ctor = this.constructor as typeof Ad4mModel;
@@ -1892,19 +1901,16 @@ export class Ad4mModel {
       // property or a flag (the executor writes the flags itself).
       const propMeta = metadata.properties[key];
       if (!propMeta || propMeta.readOnly || propMeta.flag) continue;
-      if (Array.isArray(value)) {
-        console.warn(`Property "${key}" holds an array and is not a relation, skipping`);
-        continue;
-      }
-      values[key] = value;
+      values[key] = Array.isArray(value) ? this.jsonPropertyValue(value) : value;
     }
     return { op: "create", class: this.mutateClass(), id: this._baseExpression, values, ...(parent && { parent }) };
   }
 
   /**
    * The update op of the fields changed since the snapshot, or `undefined`
-   * when none is. A property set to `null` or `""` is cleared; an array sets
-   * a relation's members; a `{ action, value }` envelope adds, removes or sets.
+   * when none is. A property set to `null` or `""` is cleared; a property
+   * array is one `literal:json:` value; an array sets a relation's members;
+   * a `{ action, value }` envelope adds, removes or sets.
    */
   private updateOp(): MutateOp | undefined {
     const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
@@ -1932,11 +1938,7 @@ export class Ad4mModel {
       const propMeta = metadata.properties[key];
       // Flags are immutable after creation.
       if (!propMeta || propMeta.flag) continue;
-      if (Array.isArray(value)) {
-        console.warn(`Property "${key}" holds an array and is not a relation, skipping`);
-        continue;
-      }
-      set[key] = value === "" ? null : value;
+      set[key] = Array.isArray(value) ? this.jsonPropertyValue(value) : value === "" ? null : value;
     }
     const changes = Object.fromEntries(
       Object.entries({ set, add, remove }).filter(([, change]) => Object.keys(change).length > 0),
@@ -2039,8 +2041,7 @@ export class Ad4mModel {
       const modelInstance = instance as Ad4mModel;
       if (modelInstance._snapshot) {
         for (const propName of evaluatedPropertyNames) {
-          const val = (instance as any)[propName];
-          modelInstance._snapshot[propName] = normalizeValue(Array.isArray(val) ? [...val] : val);
+          modelInstance._snapshot[propName] = snapshotOf((instance as any)[propName], isPropertyOnly(metadata, propName));
         }
       }
     }
