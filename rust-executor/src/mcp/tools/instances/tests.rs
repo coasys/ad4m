@@ -5338,6 +5338,67 @@ async fn get_children_via_relations_walks_declared_parent_links() {
     );
 }
 
+/// `via: relations` orders and limits by the relation link that points a row at the
+/// parent, not by the row's own creation: an item created first but attached last is
+/// the newest child, and `limit: 1` returns it.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_children_via_relations_uses_the_relation_links_time() {
+    let (handler, uuid, _guard) = setup_with(
+        &[("Topic", WALK_TOPIC_SDNA), ("Item", WALK_ITEM_SDNA)],
+        false,
+    )
+    .await;
+    let topic = create(&handler, &uuid, "Topic", &[("title", json!("Budget"))]).await;
+    let late = create(
+        &handler,
+        &uuid,
+        "Item",
+        &[("title", json!("Attached late"))],
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let early = create(
+        &handler,
+        &uuid,
+        "Item",
+        &[
+            ("title", json!("Attached early")),
+            ("about", json!(topic.clone())),
+        ],
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let upd = parse(
+        &handler
+            .instance_update(Parameters(InstanceUpdateParams {
+                perspective_id: uuid.clone(),
+                class_name: "Item".into(),
+                base_uri: late.clone(),
+                properties: props(&[("about", json!(topic.clone()))]),
+            }))
+            .await,
+    );
+    assert_eq!(upd["success"], true, "{upd}");
+
+    let newest = parse(
+        &handler
+            .get_children(Parameters(GetChildrenParams {
+                perspective_id: uuid.clone(),
+                parent: topic.clone(),
+                limit: Some(1),
+                via: Some("relations".into()),
+            }))
+            .await,
+    );
+    assert_eq!(newest["total_count"], 2, "{newest}");
+    assert_eq!(
+        walk_ids(&newest, "children"),
+        vec![late.clone()],
+        "{newest}"
+    );
+    let _ = early;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_query_orders_by_activity_and_returns_outline_rows() {
     let (handler, uuid, _guard) = setup_with(

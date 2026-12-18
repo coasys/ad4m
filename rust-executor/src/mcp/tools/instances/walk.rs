@@ -198,22 +198,37 @@ pub(crate) async fn rows_pointing_to(
             let mut properties: Vec<String> = title.map(str::to_string).into_iter().collect();
             // The row metadata (`timestamp`, `author`) is read only when asked for.
             properties.extend(["createdAt", "timestamp", "author"].map(String::from));
+            // The relation's links too: a row's timestamp and author are those of
+            // the link that points it at `node`, not of the instance.
             let query = json!({
                 "where": { relation: node },
                 "properties": properties,
+                "links": [relation],
             });
             let (rows, _) = run_model_query(perspective, class_name, &query).await?;
             for row in rows {
                 let Some(id) = row["id"].as_str() else {
                     continue;
                 };
+                // The earliest link of the relation that names `node`; the instance's
+                // own metadata only when the read returned none.
+                let link = row["__links"][relation]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|l| l["data"]["target"].as_str() == Some(node))
+                    .min_by_key(|l| millis(&l["timestamp"]));
                 out.push(Neighbour {
                     id: id.to_string(),
                     class: Some(class_name.clone()),
                     title: title.and_then(|t| row.get(t)).cloned(),
                     relation: Some(relation.to_string()),
-                    timestamp: row["timestamp"].clone(),
-                    author: row["author"].clone(),
+                    timestamp: link
+                        .map(|l| l["timestamp"].clone())
+                        .unwrap_or_else(|| row["timestamp"].clone()),
+                    author: link
+                        .map(|l| l["author"].clone())
+                        .unwrap_or_else(|| row["author"].clone()),
                 });
             }
         }
