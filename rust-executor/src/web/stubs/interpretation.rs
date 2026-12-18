@@ -74,6 +74,16 @@ pub async fn gather_transcript_sparql(
     Err(unavailable())
 }
 
+/// The stopped transcript read. Same stub as [`gather_transcript_sparql`]:
+/// the web executor does not read a transcript, so the stop is not consulted.
+pub(crate) async fn gather_transcript_sparql_stopped(
+    _perspective: &PerspectiveInstance,
+    _sparql: &str,
+    _stop: &crate::perspectives::sparql_store::EvalStop,
+) -> anyhow::Result<Vec<TranscriptTurn>> {
+    Err(unavailable())
+}
+
 pub async fn existing_instance_context(
     _perspective: &PerspectiveInstance,
     _shapes: &[ModelShape],

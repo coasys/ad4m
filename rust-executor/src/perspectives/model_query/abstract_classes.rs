@@ -133,9 +133,9 @@ impl AbstractIndex {
         for (row_i, row) in rows.iter().enumerate() {
             if row_i % 32 == 0 && crate::perspectives::sparql_store::read_stopped() {
                 let stop = crate::perspectives::sparql_store::bound_or_none();
-                return Err(stop.stopped_err("abstract class index").unwrap_or_else(|| {
-                    deno_core::anyhow::anyhow!("abstract class index stopped")
-                }));
+                return Err(stop
+                    .stopped_err("abstract class index")
+                    .unwrap_or_else(|| anyhow::anyhow!("abstract class index stopped")));
             }
             let (Some(class_uri), Some(prop_uri), Some(raw)) = (
                 row["targetClass"].as_str(),
