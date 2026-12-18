@@ -2,7 +2,7 @@
  * Ad4mModel — query API integration tests
  *
  * Covers: findAll() with where / order / limit / offset, findOne(), count(),
- * paginate(), findAllAndCount(), fluent ModelQueryBuilder, IncludeMap eager
+ * paginate(), findAllAndCount(), IncludeMap eager
  * loading, properties field projection, Query<T> composability, and
  * instance.get().
  *
@@ -18,7 +18,7 @@
  *   9.  findAllAndCount
  *   10. paginate
  *   11. instance.get()
- *   12. fluent QueryBuilder
+ *   12. Query objects
  *   13. IncludeMap — @HasMany / @HasOne / @BelongsToOne / @BelongsToMany
  *   14. IncludeMap — sub-queries (where / order / limit / properties)
  *   15. IncludeMap — nested (multi-level)
@@ -664,35 +664,7 @@ describe("Ad4mModel — Query API", function () {
     expect((bare.comments[0] as TestComment).body).to.equal("get-include");
   });
 
-  // ── 12. fluent QueryBuilder ────────────────────────────────────────────────
-
-  it("fluent .query().where().get() matches findAll()", async () => {
-    const json = await TestPost.findAll(perspective, { where: { id: p3.id } });
-    const fluent = await TestPost.query(perspective).where({ id: p3.id }).get();
-    expect(json.length).to.equal(fluent.length);
-    expect(json.every((j, i) => j.id === fluent[i].id)).to.be.true;
-  });
-
-  it("fluent .query().where().include().first() matches findOne() with include", async () => {
-    const comment = await TestComment.create(perspective, { body: "fluent" });
-    await p1.addComments(comment.id);
-
-    const json = await TestPost.findOne(perspective, {
-      where: { id: p1.id },
-      include: { comments: true },
-    });
-    const fluent = await TestPost.query(perspective)
-      .where({ id: p1.id })
-      .include({ comments: true })
-      .first();
-
-    expect(json).to.not.be.null;
-    expect(fluent).to.not.be.null;
-    expect(json!.id).to.equal(fluent!.id);
-    expect(json!.comments.length).to.equal(fluent!.comments.length);
-    expect(json!.comments[0]).to.be.instanceOf(TestComment);
-    expect(fluent!.comments[0]).to.be.instanceOf(TestComment);
-  });
+  // ── 12. Query objects ──────────────────────────────────────────────────────
 
   it("Query<T> objects are composable with spread", async () => {
     const base = { order: { title: "ASC" as const } };
@@ -938,6 +910,71 @@ describe("Ad4mModel — Query API", function () {
       "tag.posts to be non-empty",
     );
     expect(found!.posts).to.have.length(1);
+  });
+
+  it("include sub-query: { limit } pages each parent's comments, not the page's", async () => {
+    const posts: TestPost[] = [];
+    for (const name of ["left", "right"]) {
+      const post = await TestPost.create(perspective, {
+        title: `per-parent ${name}`,
+        body: "",
+      });
+      for (const n of [1, 2, 3]) {
+        const c = await TestComment.create(perspective, {
+          body: `${name}-${n}`,
+        });
+        await post.addComments(c.id);
+      }
+      posts.push(post);
+    }
+
+    const found = await TestPost.findAll(perspective, {
+      where: { id: posts.map((p) => p.id) },
+      include: { comments: { order: { body: "DESC" }, limit: 2 } },
+    });
+    expect(found).to.have.length(2);
+    const bodies = (post: TestPost) =>
+      (found.find((p) => p.id === post.id)!.comments as TestComment[]).map(
+        (c) => c.body,
+      );
+    expect(bodies(posts[0])).to.deep.equal(["left-3", "left-2"]);
+    expect(bodies(posts[1])).to.deep.equal(["right-3", "right-2"]);
+  });
+
+  it("@BelongsToMany — include: { posts: { limit: 1 } } pages each tag's posts", async () => {
+    const tags: TestTag[] = [];
+    for (const name of ["first", "second"]) {
+      const tag = await TestTag.create(perspective, {
+        label: `per-parent-${name}`,
+      });
+      for (const title of ["B", "A"]) {
+        const post = await TestPost.create(perspective, {
+          title: `${name}-${title}`,
+          body: "",
+        });
+        await post.addTags(tag.id);
+      }
+      tags.push(tag);
+    }
+
+    let found: TestTag[] = [];
+    await waitUntil(
+      async () => {
+        found = await TestTag.findAll(perspective, {
+          where: { id: tags.map((t) => t.id) },
+          include: { posts: { order: { title: "ASC" }, limit: 1 } },
+        });
+        return found.length === 2 && found.every((t) => t.posts.length > 0);
+      },
+      5000,
+      "each tag to have its first post hydrated",
+    );
+    const titles = (tag: TestTag) =>
+      (found.find((t) => t.id === tag.id)!.posts as TestPost[]).map(
+        (p) => p.title,
+      );
+    expect(titles(tags[0])).to.deep.equal(["first-A"]);
+    expect(titles(tags[1])).to.deep.equal(["second-A"]);
   });
 
   // ── 15. IncludeMap — nested (multi-level) ─────────────────────────────────

@@ -45,9 +45,12 @@ impl Ad4mDb {
     }
 
     /// Forgets every claim this executor made for its main agent: the old key made them, and
-    /// an app that confirms one now would add a key this executor no longer uses.
+    /// an app that confirms one now would add a key this executor no longer uses. A managed
+    /// agent's claims stay: a rekey does not touch its key.
     pub fn clear_joins(&self) -> Ad4mDbResult<usize> {
-        Ok(self.conn.execute("DELETE FROM identity_joins", [])?)
+        Ok(self
+            .conn
+            .execute("DELETE FROM identity_joins WHERE agent_did IS NULL", [])?)
     }
 }
 
@@ -72,12 +75,15 @@ mod tests {
         };
         db.add_notification(input(), "did:key:old", true).unwrap();
         db.add_notification(input(), "did:key:user", true).unwrap();
-        db.add_join(&JoinRow {
-            offer_id: "offer".into(),
+        let join = |offer: &str, agent: Option<&str>| JoinRow {
+            offer_id: offer.into(),
             scid: "scid".into(),
             claimed_at: 1,
-        })
-        .unwrap();
+            accept: crate::db::JoinAccept::NotNeeded,
+            agent: agent.map(String::from),
+        };
+        db.add_join(&join("offer", None)).unwrap();
+        db.add_join(&join("users", Some("did:key:user"))).unwrap();
 
         assert_eq!(
             db.move_notification_owner("did:key:old", "did:key:new")
@@ -96,6 +102,10 @@ mod tests {
 
         assert_eq!(db.clear_joins().unwrap(), 1);
         assert_eq!(db.join("offer").unwrap(), None);
+        assert_eq!(
+            db.join("users").unwrap(),
+            Some(join("users", Some("did:key:user")))
+        );
     }
 
     /// An update that read the notification before a re-key does not write the retired owner
@@ -144,9 +154,9 @@ mod tests {
         let state = db.get_flow_replica_state("p", "did:key:new", "i").unwrap();
         assert_eq!(state.unwrap().current_state.as_deref(), Some("open"));
         assert_eq!(
-            db.get_flow_fired_for_instance("p", "did:key:new", "i")
+            db.get_flow_fired_for_instances("p", "did:key:new", &["i".to_string()])
                 .unwrap(),
-            vec!["x".to_string()]
+            vec![vec!["x".to_string()]]
         );
         assert!(db
             .get_flow_replica_state("p", "did:key:old", "i")
@@ -174,9 +184,9 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(
-            db.get_flow_fired_for_instance("p", "did:key:new", "i")
+            db.get_flow_fired_for_instances("p", "did:key:new", &["i".to_string()])
                 .unwrap(),
-            vec!["a".to_string()]
+            vec![vec!["a".to_string()]]
         );
         // The next re-key: every retired DID moves to the newer one, the old one first.
         db.move_flow_rows("did:key:old", "did:key:newer").unwrap();

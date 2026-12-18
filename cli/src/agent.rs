@@ -63,7 +63,7 @@ pub async fn run(ad4m_client: Ad4mClient, command: AgentFunctions) -> Result<()>
     match command {
         AgentFunctions::Me => {
             let agent = ad4m_client.agent.me().await?;
-            print_agent(agent.into());
+            print_agent(agent);
         }
         AgentFunctions::Status => {
             let status = ad4m_client.agent.status().await?;
@@ -116,7 +116,7 @@ pub async fn run(ad4m_client: Ad4mClient, command: AgentFunctions) -> Result<()>
         }
         AgentFunctions::ByDID { did } => {
             if let Some(agent) = ad4m_client.agent.by_did(did).await? {
-                print_agent(agent.into());
+                print_agent(agent);
             } else {
                 println!("Agent not found");
             }

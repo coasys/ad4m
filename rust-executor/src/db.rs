@@ -1,3 +1,4 @@
+use crate::rt::time::{SystemTime, UNIX_EPOCH};
 use crate::secret::Secret;
 use crate::types::{
     AIPromptExamples, AITask, AiCapability, DateTime, Expression, ExpressionProof, Link,
@@ -9,33 +10,38 @@ use crate::types::{
     PerspectiveExpression, PerspectiveHandle, PerspectiveState, SentMessage,
 };
 use crate::utils::constant_time_eq;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 mod ai_sessions;
+mod commit_batches;
 mod endpoints;
-mod grants;
+pub(crate) mod grants;
 mod identity;
 mod model_migration;
+mod payment_intents;
 mod rekey;
 mod tasks;
+mod unyt_settlements;
+pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
-pub use grants::GrantRow;
-#[cfg(test)]
-pub(crate) use identity::operator_record_in;
+pub use grants::{GrantKeyRow, GrantRow};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use identity::set_operator_record_if_empty_in;
-pub use identity::{JoinRow, OperatorRecordRow, OperatorSetBy};
+#[cfg(test)]
+pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
+pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
+pub use unyt_settlements::UnytSettlement;
 
 #[derive(Serialize, Deserialize)]
 struct LinkSchema {
@@ -116,12 +122,26 @@ pub struct PaymentRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ComputeLogEntry {
     pub id: i64,
-    pub user_email: String,
+    /// The agent the entry bills: the DID of a managed agent.
+    pub agent_did: String,
+    /// The email of the account that owns the agent, when it has one.
+    pub email: Option<String>,
     pub timestamp: String,
     pub operation: String,
     pub summary: Option<String>,
     pub cost: f64,
     pub credits_after: f64,
+}
+
+/// The `perspective_diff` rows of one perspective, counted without parsing a row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingDiffCounts {
+    /// Rows the commit loop still sends.
+    pub queued: u64,
+    /// The stored length of the queued rows' additions and removals.
+    pub queued_bytes: u64,
+    /// Rows taken out of the queue after a refusal, never sent again.
+    pub parked: u64,
 }
 
 /// One `flow_replica_state` row. `current_state` is `None` for a row seeded
@@ -415,10 +435,13 @@ impl Ad4mDb {
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                did TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                last_seen INTEGER
+                did TEXT PRIMARY KEY,
+                email TEXT UNIQUE,
+                password_hash TEXT,
+                last_seen INTEGER,
+                remaining_credits REAL DEFAULT 0,
+                hot_wallet_address TEXT,
+                free_access BOOLEAN DEFAULT 0
              )",
             [],
         )?;
@@ -513,9 +536,15 @@ impl Ad4mDb {
         // fresh table.
         alter_add_column("ALTER TABLE tasks ADD COLUMN agent_did TEXT")?;
 
-        // Add hosting columns to users table
-        alter_add_column("ALTER TABLE users ADD COLUMN remaining_credits REAL DEFAULT 0")?;
-        alter_add_column("ALTER TABLE users ADD COLUMN hot_wallet_address TEXT")?;
+        // A `users` table from before accounts were keyed by DID has `username` as its key.
+        // Its hosting columns are added first so the rebuild reads them from every version.
+        let legacy_users = Self::users_table_is_keyed_by_username(&conn)?;
+        if legacy_users {
+            alter_add_column("ALTER TABLE users ADD COLUMN remaining_credits REAL DEFAULT 0")?;
+            alter_add_column("ALTER TABLE users ADD COLUMN hot_wallet_address TEXT")?;
+            alter_add_column("ALTER TABLE users ADD COLUMN free_access BOOLEAN DEFAULT 0")?;
+            Self::rebuild_users_keyed_by_did(&conn)?;
+        }
         // Clear duplicate hot_wallet_address bindings (keep account row intact)
         conn.execute_batch(
             "UPDATE users SET hot_wallet_address = NULL WHERE rowid NOT IN (SELECT MIN(rowid) FROM users WHERE hot_wallet_address IS NOT NULL GROUP BY hot_wallet_address) AND hot_wallet_address IS NOT NULL",
@@ -523,7 +552,6 @@ impl Ad4mDb {
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_hot_wallet_address ON users(hot_wallet_address) WHERE hot_wallet_address IS NOT NULL",
         )?;
-        alter_add_column("ALTER TABLE users ADD COLUMN free_access BOOLEAN DEFAULT 0")?;
 
         endpoints::create_table(&conn)?;
 
@@ -535,27 +563,25 @@ impl Ad4mDb {
             )",
         )?;
 
-        // Payment requests table for tracking mHOT payment proposals
+        // Payment requests table for tracking HoloFuel (HF) payment proposals
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS payment_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 agent_did TEXT NOT NULL,
                 amount_hot TEXT NOT NULL,
-                proposal_action_hash TEXT UNIQUE,
+                proposal_action_hash TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 completed_at TEXT
             )",
         )?;
-        // Dedup before creating unique index to handle legacy duplicate rows
+        // The cell a hosting intent was dispatched on; no row means unbound
         conn.execute_batch(
-            "DELETE FROM payment_requests WHERE id NOT IN (SELECT MIN(id) FROM payment_requests WHERE proposal_action_hash IS NOT NULL GROUP BY proposal_action_hash) AND proposal_action_hash IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS payment_intent_cells (
+                intent TEXT PRIMARY KEY,
+                cell TEXT NOT NULL
+            )",
         )?;
-        // Add unique index for existing databases that already created the table without UNIQUE
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_requests_proposal_hash ON payment_requests(proposal_action_hash) WHERE proposal_action_hash IS NOT NULL",
-        )?;
-
         // Pending outgoing sends (proposals we created to send funds)
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pending_sends (
@@ -577,6 +603,11 @@ impl Ad4mDb {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_sends_proposal_hash ON pending_sends(proposal_action_hash)",
         )?;
 
+        // Unyt settlements (db/unyt_settlements.rs): every HoloFuel (HF) payment this executor
+        // settles, pending until credited — the durable queue and dedup guard for the
+        // one-shot Accept/Receipt signals.
+        unyt_settlements::create_table(&conn)?;
+
         // Compute activity log — one row per billing event
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS compute_log (
@@ -590,11 +621,8 @@ impl Ad4mDb {
             )",
         )?;
 
-        // `users.did` is the key of a managed agent: one user per DID. Users without an agent
-        // (an empty DID) stay out of the index.
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_compute_log_agent_time ON compute_log(agent_did, timestamp);
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_did ON users(did) WHERE did != '';",
+            "CREATE INDEX IF NOT EXISTS idx_compute_log_agent_time ON compute_log(agent_did, timestamp)",
         )?;
 
         // The flow engine's per-replica bookkeeping (#1424): what each agent's
@@ -638,6 +666,42 @@ impl Ad4mDb {
         let db = Self { conn };
         db.migrate_models_to_endpoints()?;
         Ok(db)
+    }
+
+    /// Whether `users` is the table of an executor from before accounts were keyed by DID:
+    /// it has a `username` column.
+    fn users_table_is_keyed_by_username(conn: &Connection) -> Ad4mDbResult<bool> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'username'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Rebuilds the `users` table keyed by `did`, with the old `username` as the optional
+    /// `email`. A row without a DID has no agent and no account to address: it is dropped.
+    fn rebuild_users_keyed_by_did(conn: &Connection) -> Ad4mDbResult<()> {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE users RENAME TO users_by_username;
+             CREATE TABLE users (
+                did TEXT PRIMARY KEY,
+                email TEXT UNIQUE,
+                password_hash TEXT,
+                last_seen INTEGER,
+                remaining_credits REAL DEFAULT 0,
+                hot_wallet_address TEXT,
+                free_access BOOLEAN DEFAULT 0
+             );
+             INSERT OR IGNORE INTO users
+                (did, email, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access)
+                SELECT did, NULLIF(username, ''), NULLIF(password_hash, ''), last_seen,
+                       COALESCE(remaining_credits, 0), hot_wallet_address, COALESCE(free_access, 0)
+                FROM users_by_username WHERE did != '' ORDER BY rowid;
+             DROP TABLE users_by_username;
+             COMMIT;",
+        )?;
+        Ok(())
     }
 
     /// Refuses a database that a `dev` build wrote before agents were keyed by DID (D16):
@@ -797,9 +861,7 @@ impl Ad4mDb {
                 let mut escaped = false;
                 let mut string_char: u8 = 0;
 
-                for i in 0..absolute_pos {
-                    let byte = query_bytes[i];
-
+                for &byte in &query_bytes[..absolute_pos] {
                     match byte {
                         b'\\' if in_string => {
                             escaped = !escaped;
@@ -1015,7 +1077,7 @@ impl Ad4mDb {
         let tx = self.conn.unchecked_transaction()?;
         if has_user_email {
             tx.execute(
-                "UPDATE notifications SET owner_did = (SELECT NULLIF(did, '') FROM users WHERE username = user_email)
+                "UPDATE notifications SET owner_did = (SELECT NULLIF(did, '') FROM users WHERE email = user_email)
                  WHERE owner_did IS NULL AND user_email IS NOT NULL",
                 [],
             )?;
@@ -1644,21 +1706,26 @@ impl Ad4mDb {
         Ok(fired)
     }
 
-    /// Every proposal of `instance` that `agent_did` has marked fired, sorted.
-    pub fn get_flow_fired_for_instance(
+    /// For each of `instances`, in order, every proposal `agent_did` has
+    /// marked fired, sorted.
+    pub fn get_flow_fired_for_instances(
         &self,
         perspective: &str,
         agent_did: &str,
-        instance: &str,
-    ) -> Ad4mDbResult<Vec<String>> {
+        instances: &[String],
+    ) -> Ad4mDbResult<Vec<Vec<String>>> {
         let mut stmt = self.conn.prepare(
             "SELECT proposal FROM flow_fired_mark
              WHERE perspective = ?1 AND agent_did = ?2 AND instance = ?3 ORDER BY proposal",
         )?;
-        let proposals = stmt
-            .query_map(params![perspective, agent_did, instance], |row| row.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(proposals)
+        instances
+            .iter()
+            .map(|instance| {
+                stmt.query_map(params![perspective, agent_did, instance], |row| row.get(0))?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(Into::into)
+            })
+            .collect()
     }
 
     /// Helper function to normalize predicate values from the database.
@@ -1804,6 +1871,7 @@ impl Ad4mDb {
                         proof: ExpressionProof {
                             signature: row.get(6)?,
                             key: row.get(7)?,
+                            anchor: None,
                         },
                         author: row.get(4)?,
                         timestamp: row.get(5)?,
@@ -1842,6 +1910,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1879,6 +1948,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1916,6 +1986,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -1954,6 +2025,7 @@ impl Ad4mDb {
                 proof: ExpressionProof {
                     signature: row.get(6)?,
                     key: row.get(7)?,
+                    anchor: None,
                 },
                 author: row.get(4)?,
                 timestamp: row.get(5)?,
@@ -2045,6 +2117,23 @@ impl Ad4mDb {
         Ok((merge_pending_diffs(diffs), ids))
     }
 
+    /// The ids of the oldest `max_count` queued rows, oldest first; no row is parsed.
+    pub fn pending_diff_ids(
+        &self,
+        perspective_uuid: &str,
+        max_count: usize,
+    ) -> Ad4mDbResult<Vec<u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id LIMIT ?3",
+        )?;
+        let ids = stmt
+            .query_map(params![perspective_uuid, true, max_count as i64], |row| {
+                row.get::<_, u64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// The queued rows among `ids`, merged oldest first as in `get_pending_diffs`.
     pub fn get_pending_diffs_among(
         &self,
@@ -2103,24 +2192,42 @@ impl Ad4mDb {
         ))
     }
 
+    /// The oldest queued rows (at most `initial_count`, 100 by default) whose merged diff
+    /// serializes to at most `max_bytes`, merged as in `get_pending_diffs`; the oldest row
+    /// alone when it does not fit. The rows are chosen by their stored length, so only the
+    /// chosen rows are parsed: a long queue of large rows is not read on every commit.
     pub fn get_pending_diffs_by_size(
         &self,
         perspective_uuid: &str,
         max_bytes: usize,
         initial_count: Option<usize>,
     ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)> {
-        let mut count = initial_count.unwrap_or(100); // Start with provided count or default to 100
-        loop {
-            let (diffs, ids) = self.get_pending_diffs(perspective_uuid, Some(count))?;
-
-            // Check serialized size
-            let serialized = serde_json::to_string(&diffs)?;
-            if serialized.len() <= max_bytes || count == 1 {
-                return Ok((diffs, ids));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, length(CAST(additions AS BLOB)) + length(CAST(removals AS BLOB)) FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![perspective_uuid, true, initial_count.unwrap_or(100) as i64],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, usize>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = Vec::new();
+        let mut bytes = 0;
+        for (id, length) in rows {
+            bytes += length;
+            if bytes > max_bytes && !ids.is_empty() {
+                break;
             }
-
-            // Reduce count and try again
-            count /= 2;
+            ids.push(id);
+        }
+        // The stored lengths only estimate the merged diff's: drop the newest row
+        // until it fits.
+        loop {
+            let diff = self.get_pending_diffs_among(perspective_uuid, &ids)?;
+            if ids.len() <= 1 || serde_json::to_string(&diff)?.len() <= max_bytes {
+                return Ok((diff, ids));
+            }
+            ids.pop();
         }
     }
 
@@ -2139,6 +2246,29 @@ impl Ad4mDb {
             params![perspective_uuid],
         )?;
         Ok(())
+    }
+
+    /// How many rows of the perspective are queued, their stored bytes, and how many are
+    /// parked. One aggregate over the perspective's rows; none is parsed.
+    pub fn pending_diff_counts(&self, perspective_uuid: &str) -> Ad4mDbResult<PendingDiffCounts> {
+        let counts = self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(is_pending = 1), 0),
+                COALESCE(SUM(CASE WHEN is_pending = 1
+                    THEN length(CAST(additions AS BLOB)) + length(CAST(removals AS BLOB))
+                    ELSE 0 END), 0),
+                COALESCE(SUM(is_pending = 0), 0)
+             FROM perspective_diff WHERE perspective = ?1",
+            params![perspective_uuid],
+            |row| {
+                Ok(PendingDiffCounts {
+                    queued: row.get(0)?,
+                    queued_bytes: row.get(1)?,
+                    parked: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(counts)
     }
 
     /// Take diffs out of the pending queue without deleting them: the commit
@@ -2542,12 +2672,12 @@ impl Ad4mDb {
         // Export users
         let users: Vec<serde_json::Value> = self
             .conn
-            .prepare("SELECT username, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access FROM users")?
+            .prepare("SELECT email, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access FROM users")?
             .query_map([], |row| {
                 Ok(serde_json::json!({
-                    "username": row.get::<_, String>(0)?,
+                    "email": row.get::<_, Option<String>>(0)?,
                     "did": row.get::<_, String>(1)?,
-                    "password_hash": row.get::<_, String>(2)?,
+                    "password_hash": row.get::<_, Option<String>>(2)?,
                     "last_seen": row.get::<_, Option<i64>>(3)?,
                     "remaining_credits": row.get::<_, Option<f64>>(4)?,
                     "hot_wallet_address": row.get::<_, Option<String>>(5)?,
@@ -2605,7 +2735,7 @@ impl Ad4mDb {
                     "id": row.get::<_, i64>(0)?,
                     "agent_did": row.get::<_, String>(1)?,
                     "amount_hot": row.get::<_, String>(2)?,
-                    "proposal_action_hash": row.get::<_, Option<String>>(3)?,
+                    "proposal_action_hash": row.get::<_, String>(3)?,
                     "status": row.get::<_, String>(4)?,
                     "created_at": row.get::<_, String>(5)?,
                     "completed_at": row.get::<_, Option<String>>(6)?
@@ -2638,7 +2768,179 @@ impl Ad4mDb {
             serde_json::to_value(pending_sends)?,
         );
 
+        // Export unyt_settlements
+        export_data.insert(
+            "unyt_settlements".to_string(),
+            serde_json::to_value(self.export_unyt_settlements()?)?,
+        );
+
         Ok(serde_json::Value::Object(export_data))
+    }
+
+    /// The billing half of [`Ad4mDb::import_from_json`]: users (with balances), the
+    /// settlement ledger and the tracked payment requests. The caller runs it inside one
+    /// transaction; every error returns, so the caller drops the transaction and nothing
+    /// of the three is changed.
+    fn import_billing(
+        &self,
+        data: &serde_json::Map<String, serde_json::Value>,
+        result: &mut ImportResult,
+    ) -> Ad4mDbResult<()> {
+        // A missing ledger is not an empty one. An export from before the table existed
+        // carries balances and no dedup rows: replacing the ledger with nothing would let a
+        // redelivered signal credit a payment the restored balance already contains. Only
+        // an explicit array replaces payment history, and an empty one is an empty ledger.
+        let settlements = data
+            .get("unyt_settlements")
+            .filter(|rows| rows.is_array())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Import without an unyt_settlements ledger: the balances and the \
+                     settlement records must come from the same snapshot"
+                )
+            })?;
+        let users = match data.get("users") {
+            None => None,
+            Some(users) => Some(
+                serde_json::from_value::<Vec<serde_json::Value>>(users.clone())
+                    .map_err(|e| anyhow::anyhow!("Failed to parse users: {}", e))?,
+            ),
+        };
+        self.refuse_target_only_billing_users(users.as_deref())?;
+        if let Some(users) = users {
+            result.users.total = users.len() as i32;
+            log::debug!("Importing {} users", users.len());
+            for user in users {
+                let did = user["did"]
+                    .as_str()
+                    .filter(|did| !did.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("User without a did in import"))?;
+                // Exports from before accounts were keyed by DID name the email `username`.
+                let email = user["email"]
+                    .as_str()
+                    .or_else(|| user["username"].as_str())
+                    .filter(|email| !email.is_empty());
+                // A balance is a number or null (no balance yet); anything else is a
+                // corrupt snapshot and fails the whole import, never a silent NULL.
+                let remaining_credits = match &user["remaining_credits"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Number(n) => Some(n.as_f64().ok_or_else(|| {
+                        anyhow::anyhow!("User {} has an invalid remaining_credits", did)
+                    })?),
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "User {} has a non-numeric remaining_credits {} in import",
+                            did,
+                            other
+                        ))
+                    }
+                };
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO users (email, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access)
+                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            email,
+                            did,
+                            user["password_hash"].as_str().filter(|hash| !hash.is_empty()),
+                            user["last_seen"].as_i64(),
+                            remaining_credits,
+                            user["hot_wallet_address"].as_str(),
+                            user["free_access"].as_bool()
+                        ],
+                    )
+                    .map_err(|e| anyhow::anyhow!("Failed to import user {}: {}", did, e))?;
+                result.users.imported += 1;
+            }
+        }
+        self.replace_unyt_settlements(settlements)?;
+        self.replace_payment_requests(data.get("payment_requests"))?;
+        Ok(())
+    }
+
+    /// Fails closed, before any billing write: the restore replaces the whole settlement
+    /// ledger and request history, so a target user that is not in the snapshot would keep
+    /// state that depended on the replaced history. Settlement rows do not name their user
+    /// (ad-hoc settlements and their dedup history are global), so per-user detection of
+    /// "has history" is impossible: a zero-balance user with no tracked request can still
+    /// own a pending ad-hoc settlement or a spent ad-hoc dedup row. Therefore ANY target
+    /// user not named in the snapshot's `users` refuses the import, whatever their
+    /// balance. A missing or empty `users` section names nobody, so it is refused whenever
+    /// the target has users. The executor's main agent is not a `users` row, so it never
+    /// blocks a restore.
+    fn refuse_target_only_billing_users(
+        &self,
+        snapshot_users: Option<&[serde_json::Value]>,
+    ) -> Ad4mDbResult<()> {
+        let named: std::collections::HashSet<&str> = snapshot_users
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|u| u.get("did").and_then(|n| n.as_str()))
+            .collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT COALESCE(email, did), did FROM users ORDER BY did")?;
+        let missing: Vec<String> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(_, did)| !named.contains(did.as_str()))
+            .map(|(name, _)| name)
+            .collect();
+        if !missing.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Import refused: the snapshot replaces the whole billing history but does not \
+                 contain these users of this executor: {}. Settlement history is not per \
+                 user, so every user must be in the snapshot. Restore a snapshot that \
+                 includes them; nothing was changed",
+                missing.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replaces every tracked payment request with the snapshot's rows (`None`: none).
+    /// Part of the billing restore, so a request's status always matches the balance and
+    /// the settlement ledger it was exported with. A row that cannot be stored fails the
+    /// restore.
+    fn replace_payment_requests(&self, rows: Option<&serde_json::Value>) -> Ad4mDbResult<()> {
+        let rows: Vec<serde_json::Value> = match rows {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(rows) => serde_json::from_value(rows.clone())
+                .map_err(|e| anyhow::anyhow!("Invalid payment_requests in import: {}", e))?,
+        };
+        self.conn.execute("DELETE FROM payment_requests", [])?;
+        self.conn.execute("DELETE FROM payment_intent_cells", [])?;
+        log::debug!("Importing {} payment_requests", rows.len());
+        for req in rows {
+            let field = |name: &str| {
+                req[name]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("payment_request without {} in import", name))
+            };
+            let status = field("status")?;
+            if !matches!(status, "pending" | "completed" | "rejected") {
+                return Err(anyhow::anyhow!(
+                    "payment_request has unknown status {:?} in import",
+                    status
+                ));
+            }
+            self.conn.execute(
+                "INSERT INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    field("agent_did")?,
+                    field("amount_hot")?,
+                    field("proposal_action_hash")?,
+                    status,
+                    field("created_at")?,
+                    req["completed_at"].as_str()
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn import_from_json(
@@ -2652,6 +2954,26 @@ impl Ad4mDb {
             .ok_or_else(|| anyhow::anyhow!("Invalid JSON data"))?;
 
         let mut result = ImportResult::new();
+
+        // Billing restore policy (first, before any other section writes, so a failed
+        // billing restore leaves the whole database untouched): the users' balances, the `unyt_settlements` dedup
+        // ledger and the tracked `payment_requests` come from the same snapshot, in one
+        // transaction. A snapshot that carries any of them replaces all three: the
+        // existing settlement and request rows are deleted and the snapshot's rows are
+        // inserted. Mixing a restored balance with the target's own rows loses or doubles
+        // credits: a local `settled` row or a local `completed` request over an older
+        // balance blocks the missing credit, and a local `pending` row under a balance
+        // that already includes the payment credits it twice. Any failure in this block (a
+        // snapshot without a settlement ledger, a user row that cannot be parsed or stored,
+        // a bad settlement or request row) fails the import and rolls all three back.
+        let restores_billing = data.contains_key("users")
+            || data.contains_key("unyt_settlements")
+            || data.contains_key("payment_requests");
+        if restores_billing {
+            let tx = self.conn.unchecked_transaction()?;
+            self.import_billing(data, &mut result)?;
+            tx.commit()?;
+        }
 
         // Import perspectives first since other items may depend on them
         if let Some(perspectives) = data.get("perspectives") {
@@ -3047,50 +3369,6 @@ impl Ad4mDb {
         //     }
         // }
 
-        // Import users
-        if let Some(users) = data.get("users") {
-            match serde_json::from_value::<Vec<serde_json::Value>>(users.clone()) {
-                Ok(users) => {
-                    result.users.total = users.len() as i32;
-                    log::debug!("Importing {} users", users.len());
-                    for user in users {
-                        let username = user["username"].as_str().unwrap_or("<unknown>");
-                        match self.conn.execute(
-                            "INSERT OR REPLACE INTO users (username, did, password_hash, last_seen, remaining_credits, hot_wallet_address, free_access) 
-                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            params![
-                                user["username"].as_str().unwrap_or(""),
-                                user["did"].as_str().unwrap_or(""),
-                                user["password_hash"].as_str().unwrap_or(""),
-                                user["last_seen"].as_i64(),
-                                user["remaining_credits"].as_f64(),
-                                user["hot_wallet_address"].as_str(),
-                                user["free_access"].as_bool()
-                            ],
-                        ) {
-                            Ok(_) => result.users.imported += 1,
-                            Err(e) => {
-                                result.users.failed += 1;
-                                result.users.errors.push(format!(
-                                    "Failed to import user {}: {}",
-                                    username, e
-                                ));
-                                log::warn!("Failed to import user {}: {}", username, e)
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    result.users.failed = 1;
-                    result
-                        .users
-                        .errors
-                        .push(format!("Failed to parse users: {}", e));
-                    log::warn!("Failed to parse users: {}", e)
-                }
-            }
-        }
-
         // Import notifications (after users: older exports name their owner by email)
         if let Some(notifications) = data.get("notifications") {
             match serde_json::from_value::<Vec<serde_json::Value>>(notifications.clone()) {
@@ -3284,38 +3562,6 @@ impl Ad4mDb {
             }
         }
 
-        // Import payment_requests
-        if let Some(payment_requests) = data.get("payment_requests") {
-            if let Ok(requests) =
-                serde_json::from_value::<Vec<serde_json::Value>>(payment_requests.clone())
-            {
-                log::debug!("Importing {} payment_requests", requests.len());
-                for req in requests {
-                    if let Err(e) = self.conn.execute(
-                        // Exports from before agents were keyed by DID name the user by
-                        // email; `users` was imported above, so it resolves to the agent.
-                        "INSERT OR IGNORE INTO payment_requests (agent_did, amount_hot, proposal_action_hash, status, created_at, completed_at)
-                         SELECT did, ?2, ?3, ?4, ?5, ?6 FROM (
-                             SELECT ?1 AS did WHERE ?1 IS NOT NULL
-                             UNION ALL
-                             SELECT NULLIF(did, '') FROM users WHERE ?1 IS NULL AND username = ?7
-                         ) WHERE did IS NOT NULL",
-                        params![
-                            req["agent_did"].as_str(),
-                            req["amount_hot"].as_str().unwrap_or("0"),
-                            req["proposal_action_hash"].as_str(),
-                            req["status"].as_str().unwrap_or("pending"),
-                            req["created_at"].as_str().unwrap_or(""),
-                            req["completed_at"].as_str(),
-                            req["user_email"].as_str()
-                        ],
-                    ) {
-                        log::warn!("Failed to import payment_request: {}", e);
-                    }
-                }
-            }
-        }
-
         // Import pending_sends
         if let Some(pending_sends) = data.get("pending_sends") {
             if let Ok(sends) =
@@ -3363,38 +3609,46 @@ impl Ad4mDb {
             .is_ok())
     }
 
-    // User management functions
-    pub fn add_user(&self, username: &str, did: &str, password: &str) -> Ad4mDbResult<()> {
-        let password_hash = Self::hash_password(password)?;
+    /// Adds the account of the managed agent `did`. `email` and `password` are optional: an
+    /// account made by a key has neither.
+    pub fn add_user(
+        &self,
+        did: &str,
+        email: Option<&str>,
+        password: Option<&str>,
+    ) -> Ad4mDbResult<()> {
+        let password_hash = password.map(Self::hash_password).transpose()?;
         self.conn.execute(
-            "INSERT INTO users (username, did, password_hash) VALUES (?1, ?2, ?3)",
-            params![username, did, password_hash],
+            "INSERT INTO users (did, email, password_hash) VALUES (?1, ?2, ?3)",
+            params![did, email, password_hash],
         )?;
         Ok(())
     }
 
-    /// Add a user with a pre-computed password hash (for shared DB sync).
+    /// Add a user with a pre-computed password hash (for shared DB sync). An account that
+    /// exists already, by DID or by email, stays as it is.
     pub fn add_user_prehashed(
         &self,
-        username: &str,
         did: &str,
-        password_hash: &str,
+        email: Option<&str>,
+        password_hash: Option<&str>,
     ) -> Ad4mDbResult<()> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO users (username, did, password_hash) VALUES (?1, ?2, ?3)",
-            params![username, did, password_hash],
+            "INSERT OR IGNORE INTO users (did, email, password_hash) VALUES (?1, ?2, ?3)",
+            params![did, email, password_hash],
         )?;
         Ok(())
     }
 
-    // Internal function to get user with password_hash - only for internal use
-    fn get_user_internal(&self, username: &str) -> Ad4mDbResult<User> {
-        let mut stmt = self.conn.prepare(
-            "SELECT username, did, password_hash, last_seen FROM users WHERE username = ?1",
-        )?;
-        let user = stmt.query_row([username], |row| {
+    // Internal function to get the password hash of the user with `email`: only for internal
+    // use. A user without a password has none.
+    fn get_user_internal(&self, email: &str) -> Ad4mDbResult<User> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT email, did, password_hash, last_seen FROM users WHERE email = ?1")?;
+        let user = stmt.query_row([email], |row| {
             Ok(User {
-                username: row.get(0)?,
+                email: row.get(0)?,
                 did: row.get(1)?,
                 password_hash: row.get(2)?,
                 last_seen: row.get(3).ok(),
@@ -3403,14 +3657,14 @@ impl Ad4mDb {
         Ok(user)
     }
 
-    // Public function to get user without password_hash
-    pub fn get_user(&self, username: &str) -> Ad4mDbResult<UserInfo> {
+    /// The account with `email`, without its password hash: the login name's lookup.
+    pub fn get_user(&self, email: &str) -> Ad4mDbResult<UserInfo> {
         let mut stmt = self
             .conn
-            .prepare("SELECT username, did, last_seen FROM users WHERE username = ?1")?;
-        let user = stmt.query_row([username], |row| {
+            .prepare("SELECT email, did, last_seen FROM users WHERE email = ?1")?;
+        let user = stmt.query_row([email], |row| {
             Ok(UserInfo {
-                username: row.get(0)?,
+                email: row.get(0)?,
                 did: row.get(1)?,
                 last_seen: row.get(2).ok(),
             })
@@ -3418,23 +3672,24 @@ impl Ad4mDb {
         Ok(user)
     }
 
-    pub fn get_username_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>> {
-        let mut stmt = self
+    /// The email of the account that owns the managed agent `did`: `None` when no account
+    /// owns it or the account has no email.
+    pub fn get_email_by_did(&self, did: &str) -> Ad4mDbResult<Option<String>> {
+        Ok(self
             .conn
-            .prepare("SELECT username FROM users WHERE did = ?1 AND did != ''")?;
-        match stmt.query_row([did], |row| row.get::<_, String>(0)) {
-            Ok(username) => Ok(Some(username)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+            .query_row("SELECT email FROM users WHERE did = ?1", [did], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten())
     }
 
-    /// Points the user `username` at the agent `did` (tests build stale or mismatched rows).
+    /// Gives the user with `email` the agent `did` (tests build stale or mismatched rows).
     #[cfg(test)]
-    pub fn set_user_did(&self, username: &str, did: &str) -> Ad4mDbResult<()> {
+    pub fn set_user_did(&self, email: &str, did: &str) -> Ad4mDbResult<()> {
         self.conn.execute(
-            "UPDATE users SET did = ?2 WHERE username = ?1",
-            params![username, did],
+            "UPDATE users SET did = ?2 WHERE email = ?1",
+            params![email, did],
         )?;
         Ok(())
     }
@@ -3442,7 +3697,7 @@ impl Ad4mDb {
     pub fn update_user_last_seen(&self, email: &str) -> Ad4mDbResult<()> {
         let timestamp = chrono::Utc::now().timestamp();
         self.conn.execute(
-            "UPDATE users SET last_seen = ?1 WHERE username = ?2",
+            "UPDATE users SET last_seen = ?1 WHERE email = ?2",
             params![timestamp, email],
         )?;
         Ok(())
@@ -3459,7 +3714,7 @@ impl Ad4mDb {
     /// A direct write, including one that moves `last_seen` backward on purpose.
     pub fn update_agent_last_seen_at(&self, agent_did: &str, timestamp: i64) -> Ad4mDbResult<()> {
         self.conn.execute(
-            "UPDATE users SET last_seen = ?1 WHERE did = ?2 AND did != ''",
+            "UPDATE users SET last_seen = ?1 WHERE did = ?2",
             params![timestamp, agent_did],
         )?;
         Ok(())
@@ -3490,11 +3745,11 @@ impl Ad4mDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT username, did, last_seen FROM users WHERE did = ?1 AND did != ''",
+                "SELECT email, did, last_seen FROM users WHERE did = ?1",
                 [agent_did],
                 |row| {
                     Ok(UserInfo {
-                        username: row.get(0)?,
+                        email: row.get(0)?,
                         did: row.get(1)?,
                         last_seen: row.get(2).ok(),
                     })
@@ -3505,13 +3760,13 @@ impl Ad4mDb {
 
     pub fn list_users(&self) -> Ad4mDbResult<Vec<UserInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT username, did, last_seen FROM users ORDER BY last_seen DESC NULLS LAST",
+            "SELECT email, did, last_seen FROM users ORDER BY last_seen DESC NULLS LAST",
         )?;
 
         let users = stmt
             .query_map([], |row| {
                 Ok(UserInfo {
-                    username: row.get(0)?,
+                    email: row.get(0)?,
                     did: row.get(1)?,
                     last_seen: row.get(2).ok(),
                 })
@@ -3526,14 +3781,14 @@ impl Ad4mDb {
 
         let perspectives = self.get_all_perspectives()?;
         let mut stmt = self.conn.prepare(
-            "SELECT username, did, last_seen, remaining_credits, hot_wallet_address, free_access
+            "SELECT email, did, last_seen, remaining_credits, hot_wallet_address, free_access
              FROM users
              ORDER BY last_seen DESC NULLS LAST",
         )?;
 
         let users = stmt
             .query_map([], |row| {
-                let email: String = row.get(0)?;
+                let email: Option<String> = row.get(0)?;
                 let did: String = row.get(1)?;
                 let last_seen_ts: Option<i64> = row.get(2)?;
                 let remaining_credits: Option<f64> = row.get(3)?;
@@ -3570,21 +3825,16 @@ impl Ad4mDb {
 
     // Verify user password against stored hash
     // Uses internal function to access password_hash
-    pub fn verify_user_password(&self, username: &str, password: &str) -> Ad4mDbResult<bool> {
-        let user = self.get_user_internal(username)?;
-        Self::verify_password(password, &user.password_hash)
+    pub fn verify_user_password(&self, email: &str, password: &str) -> Ad4mDbResult<bool> {
+        let user = self.get_user_internal(email)?;
+        match user.password_hash {
+            Some(hash) => Self::verify_password(password, &hash),
+            // A key account has no password: nothing a password can match.
+            None => Ok(false),
+        }
     }
 
     // Hosting credit & access functions
-
-    pub fn get_user_credits(&self, email: &str) -> Ad4mDbResult<f64> {
-        let credits: f64 = self.conn.query_row(
-            "SELECT COALESCE(remaining_credits, 0) FROM users WHERE username = ?1",
-            [email],
-            |row| row.get(0),
-        )?;
-        Ok(credits)
-    }
 
     /// Validate that a credit amount is finite and non-negative.
     fn validate_credit_amount(amount: f64) -> Ad4mDbResult<()> {
@@ -3598,117 +3848,90 @@ impl Ad4mDb {
     }
 
     /// Require that an UPDATE affected at least one row, otherwise the user was not found.
-    fn require_user_row(rows: usize, email: &str) -> Ad4mDbResult<()> {
+    fn require_user_row(rows: usize, agent_did: &str) -> Ad4mDbResult<()> {
         if rows == 0 {
-            return Err(anyhow!("User not found: {}", email));
+            return Err(anyhow!("User not found: {}", agent_did));
         }
         Ok(())
     }
 
-    pub fn set_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
+    pub fn set_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<()> {
         Self::validate_credit_amount(amount)?;
         let rows = self.conn.execute(
-            "UPDATE users SET remaining_credits = ?1 WHERE username = ?2",
-            params![amount, email],
-        )?;
-        Self::require_user_row(rows, email)
-    }
-
-    pub fn add_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
-        Self::validate_credit_amount(amount)?;
-        let rows = self.conn.execute(
-            "UPDATE users SET remaining_credits = COALESCE(remaining_credits, 0) + ?1 WHERE username = ?2",
-            params![amount, email],
-        )?;
-        Self::require_user_row(rows, email)
-    }
-
-    /// Adds credits to the account that owns the agent `agent_did`; returns the account's email.
-    pub fn add_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<String> {
-        Self::validate_credit_amount(amount)?;
-        let rows = self.conn.execute(
-            "UPDATE users SET remaining_credits = COALESCE(remaining_credits, 0) + ?1 WHERE did = ?2 AND did != ''",
+            "UPDATE users SET remaining_credits = ?1 WHERE did = ?2",
             params![amount, agent_did],
         )?;
-        Self::require_user_row(rows, agent_did)?;
-        Ok(self.conn.query_row(
-            "SELECT username FROM users WHERE did = ?1",
-            [agent_did],
-            |row| row.get(0),
-        )?)
+        Self::require_user_row(rows, agent_did)
     }
 
-    pub fn deduct_user_credits(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
-        Self::validate_credit_amount(amount)?;
-        let rows = self.conn.execute(
-            "UPDATE users SET remaining_credits = MAX(0, COALESCE(remaining_credits, 0) - ?1) WHERE username = ?2",
-            params![amount, email],
+    /// Adds credits to the account of the agent `agent_did` on `conn`, for
+    /// [`Ad4mDb::settle_incoming_payment`]'s transaction (which validates the amount).
+    fn add_agent_credits_on(conn: &Connection, agent_did: &str, amount: f64) -> Ad4mDbResult<()> {
+        let rows = conn.execute(
+            "UPDATE users SET remaining_credits = COALESCE(remaining_credits, 0) + ?1 WHERE did = ?2",
+            params![amount, agent_did],
         )?;
-        Self::require_user_row(rows, email)
+        Self::require_user_row(rows, agent_did)
     }
 
-    /// Atomically check that the user has sufficient credits and deduct them.
-    /// Returns Ok(()) if free_access is enabled or credits were successfully reserved.
-    /// Returns Err if credits are insufficient or the user is not found.
-    pub fn deduct_user_credits_if_available(&self, email: &str, amount: f64) -> Ad4mDbResult<()> {
+    pub fn deduct_agent_credits(&self, agent_did: &str, amount: f64) -> Ad4mDbResult<()> {
         Self::validate_credit_amount(amount)?;
         let rows = self.conn.execute(
-            "UPDATE users SET remaining_credits = remaining_credits - ?1 WHERE username = ?2 AND COALESCE(remaining_credits, 0) >= ?1",
-            params![amount, email],
+            "UPDATE users SET remaining_credits = MAX(0, COALESCE(remaining_credits, 0) - ?1) WHERE did = ?2",
+            params![amount, agent_did],
+        )?;
+        Self::require_user_row(rows, agent_did)
+    }
+
+    /// Atomically check that the account of the agent `agent_did` has sufficient credits and
+    /// deduct them. Returns Err if credits are insufficient or no account owns the agent.
+    pub fn deduct_agent_credits_if_available(
+        &self,
+        agent_did: &str,
+        amount: f64,
+    ) -> Ad4mDbResult<()> {
+        Self::validate_credit_amount(amount)?;
+        let rows = self.conn.execute(
+            "UPDATE users SET remaining_credits = remaining_credits - ?1 WHERE did = ?2 AND COALESCE(remaining_credits, 0) >= ?1",
+            params![amount, agent_did],
         )?;
         if rows == 0 {
             // Distinguish user-not-found from insufficient credits
             let exists: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
-                [email],
+                "SELECT EXISTS(SELECT 1 FROM users WHERE did = ?1)",
+                [agent_did],
                 |row| row.get(0),
             )?;
             if !exists {
-                return Err(anyhow!("User not found: {}", email));
+                return Err(anyhow!("User not found: {}", agent_did));
             }
             return Err(anyhow!("Insufficient compute credits"));
         }
         Ok(())
     }
 
-    /// [`Ad4mDb::deduct_user_credits_if_available`] for the account that owns the agent
-    /// `agent_did`; returns the account's email.
-    pub fn deduct_agent_credits_if_available(
-        &self,
-        agent_did: &str,
-        amount: f64,
-    ) -> Ad4mDbResult<String> {
-        let email = self
-            .get_username_by_did(agent_did)?
-            .filter(|_| !agent_did.is_empty())
-            .ok_or_else(|| anyhow!("User not found: {}", agent_did))?;
-        self.deduct_user_credits_if_available(&email, amount)?;
-        Ok(email)
-    }
-
     /// Atomically deduct credits from the account that owns the agent `agent_did` AND insert a
     /// compute log entry for the agent, in a single transaction.
-    /// Returns the log row id, the credits left, and the account's email (whose hosting info
-    /// changed).
+    /// Returns the log row id and the credits left.
     pub fn deduct_credits_and_log(
         &self,
         agent_did: &str,
         amount: f64,
         operation: &str,
         summary: Option<&str>,
-    ) -> Ad4mDbResult<(i64, f64, String)> {
+    ) -> Ad4mDbResult<(i64, f64)> {
         Self::validate_credit_amount(amount)?;
         let tx = self.conn.unchecked_transaction()?;
 
         // Deduct credits, clamped to 0 (never negative).
         // Any user with credits > 0 is charged; the balance floors at 0.
         let rows = tx.execute(
-            "UPDATE users SET remaining_credits = MAX(remaining_credits - ?1, 0) WHERE did = ?2 AND did != '' AND COALESCE(remaining_credits, 0) > 0",
+            "UPDATE users SET remaining_credits = MAX(remaining_credits - ?1, 0) WHERE did = ?2 AND COALESCE(remaining_credits, 0) > 0",
             params![amount, agent_did],
         )?;
         if rows == 0 {
             let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE did = ?1 AND did != '')",
+                "SELECT EXISTS(SELECT 1 FROM users WHERE did = ?1)",
                 [agent_did],
                 |row| row.get(0),
             )?;
@@ -3720,10 +3943,10 @@ impl Ad4mDb {
         }
 
         // Read the resulting balance within the same transaction
-        let (credits_after, email): (f64, String) = tx.query_row(
-            "SELECT COALESCE(remaining_credits, 0), username FROM users WHERE did = ?1",
+        let credits_after: f64 = tx.query_row(
+            "SELECT COALESCE(remaining_credits, 0) FROM users WHERE did = ?1",
             [agent_did],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
 
         // Insert the audit log entry
@@ -3734,13 +3957,13 @@ impl Ad4mDb {
         let row_id = tx.last_insert_rowid();
 
         tx.commit()?;
-        Ok((row_id, credits_after, email))
+        Ok((row_id, credits_after))
     }
 
     /// The credits of the account that owns the agent `agent_did`.
     pub fn get_agent_credits(&self, agent_did: &str) -> Ad4mDbResult<f64> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(remaining_credits, 0) FROM users WHERE did = ?1 AND did != ''",
+            "SELECT COALESCE(remaining_credits, 0) FROM users WHERE did = ?1",
             [agent_did],
             |row| row.get(0),
         )?)
@@ -3749,7 +3972,7 @@ impl Ad4mDb {
     /// Whether the account that owns the agent `agent_did` computes for free.
     pub fn get_agent_free_access(&self, agent_did: &str) -> Ad4mDbResult<bool> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(free_access, 0) FROM users WHERE did = ?1 AND did != ''",
+            "SELECT COALESCE(free_access, 0) FROM users WHERE did = ?1",
             [agent_did],
             |row| row.get(0),
         )?)
@@ -3773,19 +3996,20 @@ impl Ad4mDb {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// The columns of a `ComputeLogEntry`. `userEmail` names the account that owns the agent,
-    /// for display; the row itself names the agent by DID.
-    const COMPUTE_LOG_SELECT: &'static str = "SELECT c.id, COALESCE(u.username, c.agent_did), c.timestamp, c.operation, c.summary, c.cost, c.credits_after FROM compute_log c LEFT JOIN users u ON u.did = c.agent_did";
+    /// The columns of a `ComputeLogEntry`. `email` is the account's, for display, and `None`
+    /// when the account has none; the row itself names the agent by DID.
+    const COMPUTE_LOG_SELECT: &'static str = "SELECT c.id, c.agent_did, u.email, c.timestamp, c.operation, c.summary, c.cost, c.credits_after FROM compute_log c LEFT JOIN users u ON u.did = c.agent_did";
 
     fn compute_log_entry(row: &rusqlite::Row) -> rusqlite::Result<ComputeLogEntry> {
         Ok(ComputeLogEntry {
             id: row.get(0)?,
-            user_email: row.get(1)?,
-            timestamp: row.get(2)?,
-            operation: row.get(3)?,
-            summary: row.get(4)?,
-            cost: row.get(5)?,
-            credits_after: row.get(6)?,
+            agent_did: row.get(1)?,
+            email: row.get(2)?,
+            timestamp: row.get(3)?,
+            operation: row.get(4)?,
+            summary: row.get(5)?,
+            cost: row.get(6)?,
+            credits_after: row.get(7)?,
         })
     }
 
@@ -3832,21 +4056,25 @@ impl Ad4mDb {
         Ok(rows)
     }
 
-    pub fn get_user_hot_wallet(&self, email: &str) -> Ad4mDbResult<Option<String>> {
-        let result: Option<String> = self.conn.query_row(
-            "SELECT hot_wallet_address FROM users WHERE username = ?1",
-            [email],
-            |row| row.get(0),
-        )?;
-        Ok(result)
+    /// The HoloFuel wallet address of the account that owns the agent `agent_did`.
+    pub fn get_agent_hot_wallet(&self, agent_did: &str) -> Ad4mDbResult<Option<String>> {
+        let result: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT hot_wallet_address FROM users WHERE did = ?1",
+                [agent_did],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(result.flatten())
     }
 
-    pub fn set_user_hot_wallet(&self, email: &str, address: &str) -> Ad4mDbResult<()> {
+    pub fn set_agent_hot_wallet(&self, agent_did: &str, address: &str) -> Ad4mDbResult<()> {
         match self.conn.execute(
-            "UPDATE users SET hot_wallet_address = ?1 WHERE username = ?2",
-            params![address, email],
+            "UPDATE users SET hot_wallet_address = ?1 WHERE did = ?2",
+            params![address, agent_did],
         ) {
-            Ok(rows) => Self::require_user_row(rows, email),
+            Ok(rows) => Self::require_user_row(rows, agent_did),
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -3859,21 +4087,12 @@ impl Ad4mDb {
         }
     }
 
-    pub fn get_user_free_access(&self, email: &str) -> Ad4mDbResult<bool> {
-        let free_access: bool = self.conn.query_row(
-            "SELECT COALESCE(free_access, 0) FROM users WHERE username = ?1",
-            [email],
-            |row| row.get(0),
-        )?;
-        Ok(free_access)
-    }
-
-    pub fn set_user_free_access(&self, email: &str, enabled: bool) -> Ad4mDbResult<()> {
+    pub fn set_agent_free_access(&self, agent_did: &str, enabled: bool) -> Ad4mDbResult<()> {
         let rows = self.conn.execute(
-            "UPDATE users SET free_access = ?1 WHERE username = ?2",
-            params![enabled, email],
+            "UPDATE users SET free_access = ?1 WHERE did = ?2",
+            params![enabled, agent_did],
         )?;
-        Self::require_user_row(rows, email)
+        Self::require_user_row(rows, agent_did)
     }
 
     // Host rates management functions
@@ -3939,7 +4158,13 @@ impl Ad4mDb {
     }
 
     pub fn complete_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
+        Self::complete_payment_request_on(&self.conn, action_hash)
+    }
+
+    /// Completes a payment request on `conn` — the same write for
+    /// [`Ad4mDb::settle_incoming_payment`]'s transaction.
+    fn complete_payment_request_on(conn: &Connection, action_hash: &str) -> Ad4mDbResult<()> {
+        conn.execute(
             "UPDATE payment_requests SET status = 'completed', completed_at = datetime('now') WHERE proposal_action_hash = ?1 AND status = 'pending'",
             params![action_hash],
         )?;
@@ -3949,6 +4174,10 @@ impl Ad4mDb {
     pub fn reject_payment_request(&self, action_hash: &str) -> Ad4mDbResult<()> {
         self.conn.execute(
             "UPDATE payment_requests SET status = 'rejected', completed_at = datetime('now') WHERE proposal_action_hash = ?1 AND status = 'pending'",
+            params![action_hash],
+        )?;
+        self.conn.execute(
+            "DELETE FROM payment_intent_cells WHERE intent = ?1",
             params![action_hash],
         )?;
         Ok(())
@@ -4088,20 +4317,16 @@ impl Ad4mDb {
         Ok(requests)
     }
 
-    /// The account whose mHOT wallet is `address`: its email and its agent's DID.
-    pub fn get_user_by_hot_wallet_address(
-        &self,
-        address: &str,
-    ) -> Ad4mDbResult<Option<(String, String)>> {
-        let result = self
+    /// The DID of the agent whose account has the HoloFuel wallet `address`.
+    pub fn get_agent_by_hot_wallet_address(&self, address: &str) -> Ad4mDbResult<Option<String>> {
+        Ok(self
             .conn
             .query_row(
-                "SELECT username, did FROM users WHERE hot_wallet_address = ?1",
+                "SELECT did FROM users WHERE hot_wallet_address = ?1",
                 [address],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
-            .optional()?;
-        Ok(result)
+            .optional()?)
     }
 
     // Settings management functions
@@ -4116,11 +4341,38 @@ impl Ad4mDb {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
+        Self::set_setting_on(&self.conn, key, value)
+    }
+
+    fn set_setting_on(conn: &Connection, key: &str, value: &str) -> Ad4mDbResult<()> {
+        conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Ad4mDbResult<()> {
+        Self::delete_setting_on(&self.conn, key)
+    }
+
+    fn delete_setting_on(conn: &Connection, key: &str) -> Ad4mDbResult<()> {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Delete `remove` and upsert `write` in one transaction: a failure part-way
+    /// leaves no half-written settings.
+    pub fn replace_settings(&self, remove: &[&str], write: &[(&str, &str)]) -> Ad4mDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for key in remove {
+            Self::delete_setting_on(&tx, key)?;
+        }
+        for (key, value) in write {
+            Self::set_setting_on(&tx, key, value)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -4456,7 +4708,7 @@ mod tests {
     use fake::{Fake, Faker};
     use uuid::Uuid;
 
-    fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
+    pub(super) fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
         LinkExpression {
             data: Link {
                 source: Faker.fake::<String>(),
@@ -4466,6 +4718,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "signature".to_string(),
                 key: "key".to_string(),
+                anchor: None,
             },
             author: "did:test:key".to_string(),
             timestamp: Utc::now().to_rfc3339(),
@@ -4511,6 +4764,7 @@ mod tests {
                 key: "test-key".to_string(),
                 valid: None,
                 invalid: None,
+                anchor: None,
             },
         };
 
@@ -5162,8 +5416,7 @@ mod tests {
                     trigger TEXT NOT NULL, perspective_ids TEXT NOT NULL,
                     webhookUrl TEXT NOT NULL, webhookAuth TEXT NOT NULL, user_email TEXT,
                     owner_did TEXT);
-                 INSERT INTO users (username, did, password_hash) VALUES ('alice@test', 'did:key:alice', 'x');
-                 INSERT INTO users (username, did, password_hash) VALUES ('nodid@test', '', 'x');
+                 INSERT INTO users (email, did, password_hash) VALUES ('alice@test', 'did:key:alice', 'x');
                  INSERT INTO notifications VALUES ('main', 1, '', '', '', '', '', '[]', '', '', NULL, NULL);
                  INSERT INTO notifications VALUES ('alice', 1, '', '', '', '', '', '[]', '', '', 'alice@test', NULL);
                  INSERT INTO notifications VALUES ('gone', 1, '', '', '', '', '', '[]', '', '', 'gone@test', NULL);
@@ -5231,11 +5484,74 @@ mod tests {
     #[test]
     fn one_did_names_one_user() {
         let db = Ad4mDb::new(":memory:").unwrap();
-        db.add_user("a@test", "did:key:same", "pw").unwrap();
-        assert!(db.add_user("b@test", "did:key:same", "pw").is_err());
-        // Users without an agent are not indexed.
-        db.add_user("c@test", "", "pw").unwrap();
-        db.add_user("d@test", "", "pw").unwrap();
+        db.add_user("did:key:same", Some("a@test"), Some("pw"))
+            .unwrap();
+        assert!(db
+            .add_user("did:key:same", Some("b@test"), Some("pw"))
+            .is_err());
+    }
+
+    #[test]
+    fn one_email_names_one_user_and_accounts_without_an_email_do_not_collide() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.add_user("did:key:a", Some("a@test"), Some("pw"))
+            .unwrap();
+        assert!(db
+            .add_user("did:key:b", Some("a@test"), Some("pw"))
+            .is_err());
+        // An account made with a device key has no email and no password.
+        db.add_user("did:key:c", None, None).unwrap();
+        db.add_user("did:key:d", None, None).unwrap();
+        assert_eq!(db.get_email_by_did("did:key:c").unwrap(), None);
+        assert_eq!(
+            db.get_email_by_did("did:key:a").unwrap().as_deref(),
+            Some("a@test")
+        );
+        let keyed = db.get_user_by_did("did:key:d").unwrap().unwrap();
+        assert_eq!(keyed.did, "did:key:d");
+        assert_eq!(keyed.email, None);
+        assert_eq!(db.list_users().unwrap().len(), 3);
+    }
+
+    /// A data folder whose `users` table is keyed by `username` opens, keeps each account
+    /// under its DID with the old username as its email, and drops a row with no DID.
+    #[test]
+    fn a_users_table_keyed_by_username_moves_to_the_did_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ad4m.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE users (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    did TEXT NOT NULL DEFAULT '',
+                    last_seen INTEGER,
+                    remaining_credits REAL DEFAULT 0,
+                    hot_wallet_address TEXT,
+                    free_access BOOLEAN DEFAULT 0
+                 );
+                 INSERT INTO users VALUES ('old@test', 'hash', 'did:key:old', 7, 12.5, '0xwallet', 1);
+                 INSERT INTO users VALUES ('nodid@test', 'hash', '', NULL, 3.0, NULL, 0);",
+            )
+            .unwrap();
+
+        let db = Ad4mDb::new(path.to_str().unwrap()).unwrap();
+        let users = db.list_users().unwrap();
+        assert_eq!(users.len(), 1, "the row with no DID is dropped");
+        let old = db.get_user_by_did("did:key:old").unwrap().unwrap();
+        assert_eq!(old.email.as_deref(), Some("old@test"));
+        assert_eq!(db.get_agent_credits("did:key:old").unwrap(), 12.5);
+        assert!(db.get_agent_free_access("did:key:old").unwrap());
+        assert_eq!(
+            db.get_agent_hot_wallet("did:key:old").unwrap().as_deref(),
+            Some("0xwallet")
+        );
+        // The moved table takes an account with no email, and a second open changes nothing.
+        db.add_user("did:key:keyed", None, None).unwrap();
+        drop(db);
+        let reopened = Ad4mDb::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(reopened.list_users().unwrap().len(), 2);
     }
 
     #[test]
@@ -5278,7 +5594,12 @@ mod tests {
             n
         };
         let data = serde_json::json!({
-            "users": [{ "username": "alice@test", "did": "did:key:alice", "password_hash": "x" }],
+            // A billing restore must name every target user. An export from before accounts
+            // were keyed by DID names the email `username`.
+            "users": [
+                { "username": "alice@test", "did": "did:key:alice", "password_hash": "x" },
+            ],
+            "unyt_settlements": [],
             "notifications": [
                 notification("current", serde_json::json!({ "owner_did": "did:key:bob" })),
                 notification("alice", serde_json::json!({ "user_email": "alice@test" })),
@@ -5671,6 +5992,39 @@ mod tests {
         assert_eq!(full_diffs.removals.len(), 50); // 10 diffs * 5 removals
     }
 
+    /// The size pick takes the longest run of oldest rows that fits, and it and the id
+    /// read parse only the rows they return: a row past them that does not parse (a
+    /// panic in the row reader) is never read.
+    #[test]
+    fn the_size_pick_and_the_id_read_parse_only_the_rows_they_return() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        for _ in 0..10 {
+            let diff = PerspectiveDiff {
+                additions: vec![construct_dummy_link_expression(LinkStatus::Shared)],
+                removals: vec![],
+            };
+            db.add_pending_diff(&p_uuid, &diff).unwrap();
+        }
+        let ids = db.pending_diff_ids(&p_uuid, 10).unwrap();
+        assert_eq!(ids.len(), 10);
+        let three = serde_json::to_string(&db.get_pending_diffs_among(&p_uuid, &ids[..3]).unwrap())
+            .unwrap()
+            .len();
+        db.conn
+            .execute(
+                "INSERT INTO perspective_diff (perspective, additions, removals, is_pending) VALUES (?1, ?2, ?3, ?4)",
+                params![p_uuid, "{\"not\": \"a list of links\"}", "[]", true],
+            )
+            .unwrap();
+
+        let (diff, picked) = db.get_pending_diffs_by_size(&p_uuid, three, None).unwrap();
+        assert_eq!(picked, ids[..3].to_vec());
+        assert_eq!(diff.additions.len(), 3);
+        assert_eq!(db.pending_diff_ids(&p_uuid, 100).unwrap().len(), 11);
+        assert_eq!(db.pending_diff_ids(&p_uuid, 2).unwrap(), ids[..2].to_vec());
+    }
+
     #[test]
     fn test_user_management() {
         // Initialize test database
@@ -5682,7 +6036,7 @@ mod tests {
         let test_password = "testpassword123";
 
         // Add user should succeed
-        let add_result = db.add_user(test_username, test_did, test_password);
+        let add_result = db.add_user(test_did, Some(test_username), Some(test_password));
         assert!(
             add_result.is_ok(),
             "Failed to add user: {:?}",
@@ -5691,7 +6045,7 @@ mod tests {
 
         // Get user should return the same user (without password_hash)
         let retrieved_user = db.get_user(test_username).unwrap();
-        assert_eq!(retrieved_user.username, test_username);
+        assert_eq!(retrieved_user.email.as_deref(), Some(test_username));
         assert_eq!(retrieved_user.did, test_did);
         // Password verification should work (tests that password is properly hashed)
 
@@ -5704,7 +6058,7 @@ mod tests {
             .unwrap());
 
         // Test duplicate user creation should fail
-        let duplicate_result = db.add_user(test_username, test_did, test_password);
+        let duplicate_result = db.add_user(test_did, Some(test_username), Some(test_password));
         assert!(
             duplicate_result.is_err(),
             "Duplicate user creation should fail"
@@ -5735,23 +6089,23 @@ mod tests {
         let user2_password = "password2";
 
         // Add both users
-        db.add_user(user1_username, user1_did, user1_password)
+        db.add_user(user1_did, Some(user1_username), Some(user1_password))
             .unwrap();
-        db.add_user(user2_username, user2_did, user2_password)
+        db.add_user(user2_did, Some(user2_username), Some(user2_password))
             .unwrap();
 
         // Verify both users can be retrieved independently
         let retrieved_user1 = db.get_user(user1_username).unwrap();
         let retrieved_user2 = db.get_user(user2_username).unwrap();
 
-        assert_eq!(retrieved_user1.username, user1_username);
+        assert_eq!(retrieved_user1.email.as_deref(), Some(user1_username));
         assert_eq!(retrieved_user1.did, user1_did);
         // Verify password hashing works
         assert!(db
             .verify_user_password(user1_username, user1_password)
             .unwrap());
 
-        assert_eq!(retrieved_user2.username, user2_username);
+        assert_eq!(retrieved_user2.email.as_deref(), Some(user2_username));
         assert_eq!(retrieved_user2.did, user2_did);
         // Verify password hashing works
         assert!(db
@@ -5822,7 +6176,7 @@ mod tests {
 
         // Add all users
         for (username, did, password) in &users {
-            let result = db.add_user(username, did, password);
+            let result = db.add_user(did, Some(username), Some(password));
             assert!(
                 result.is_ok(),
                 "Failed to add user {}: {:?}",
@@ -5836,8 +6190,9 @@ mod tests {
             let retrieved = db.get_user(username).unwrap();
             // Verify user info is correct
             assert_eq!(
-                retrieved.username, *username,
-                "Username should match for {}",
+                retrieved.email.as_deref(),
+                Some(*username),
+                "Email should match for {}",
                 username
             );
 
@@ -5915,8 +6270,12 @@ mod tests {
         let db = Ad4mDb::new(":memory:").unwrap();
 
         // Create test user
-        db.add_user("test@example.com", "did:key:test123", "testpassword")
-            .unwrap();
+        db.add_user(
+            "did:key:test123",
+            Some("test@example.com"),
+            Some("testpassword"),
+        )
+        .unwrap();
 
         // Verify initial last_seen is None
         let user = db.get_user("test@example.com").unwrap();
@@ -5958,11 +6317,11 @@ mod tests {
         let db = Ad4mDb::new(":memory:").unwrap();
 
         // Create users with different last_seen times
-        db.add_user("user1@example.com", "did:key:user1", "pass1")
+        db.add_user("did:key:user1", Some("user1@example.com"), Some("pass1"))
             .unwrap();
-        db.add_user("user2@example.com", "did:key:user2", "pass2")
+        db.add_user("did:key:user2", Some("user2@example.com"), Some("pass2"))
             .unwrap();
-        db.add_user("user3@example.com", "did:key:user3", "pass3")
+        db.add_user("did:key:user3", Some("user3@example.com"), Some("pass3"))
             .unwrap();
 
         // Update last_seen for users in specific order
@@ -5975,12 +6334,18 @@ mod tests {
         let users = db.list_users().unwrap();
         assert_eq!(users.len(), 3);
         assert_eq!(
-            users[0].username, "user3@example.com",
+            users[0].email.as_deref(),
+            Some("user3@example.com"),
             "Most recent should be first"
         );
-        assert_eq!(users[1].username, "user2@example.com", "Second most recent");
         assert_eq!(
-            users[2].username, "user1@example.com",
+            users[1].email.as_deref(),
+            Some("user2@example.com"),
+            "Second most recent"
+        );
+        assert_eq!(
+            users[2].email.as_deref(),
+            Some("user1@example.com"),
             "Null last_seen should be last"
         );
 
@@ -5991,12 +6356,12 @@ mod tests {
     fn test_list_user_statistics_includes_counts_and_free_access() {
         let db = Ad4mDb::new(":memory:").unwrap();
 
-        db.add_user("stats1@example.com", "did:key:stats1", "pass1")
+        db.add_user("did:key:stats1", Some("stats1@example.com"), Some("pass1"))
             .unwrap();
-        db.add_user("stats2@example.com", "did:key:stats2", "pass2")
-            .unwrap();
+        // An account without an email is listed too, by its DID.
+        db.add_user("did:key:stats2", None, None).unwrap();
         db.update_user_last_seen("stats1@example.com").unwrap();
-        db.set_user_free_access("stats1@example.com", true).unwrap();
+        db.set_agent_free_access("did:key:stats1", true).unwrap();
 
         db.add_perspective(&PerspectiveHandle {
             name: Some("User 1 Perspective".into()),
@@ -6010,12 +6375,14 @@ mod tests {
 
         let users = db.list_user_statistics().unwrap();
         assert_eq!(users.len(), 2);
-        assert_eq!(users[0].email, "stats1@example.com");
+        assert_eq!(users[0].did, "did:key:stats1");
+        assert_eq!(users[0].email.as_deref(), Some("stats1@example.com"));
         assert!(users[0].last_seen.is_some());
         assert_eq!(users[0].perspective_count, 1);
         assert_eq!(users[0].remaining_credits, "0");
         assert!(users[0].free_access);
-        assert_eq!(users[1].email, "stats2@example.com");
+        assert_eq!(users[1].did, "did:key:stats2");
+        assert_eq!(users[1].email, None);
         assert_eq!(users[1].perspective_count, 0);
         assert!(!users[1].free_access);
 
@@ -6027,7 +6394,7 @@ mod tests {
         let db = Ad4mDb::new(":memory:").unwrap();
 
         // Create a user first
-        db.add_user("alice@example.com", "did:test:alice", "hash123")
+        db.add_user("did:test:alice", Some("alice@example.com"), Some("hash123"))
             .unwrap();
 
         // Create payment request
@@ -6061,35 +6428,31 @@ mod tests {
     }
 
     #[test]
-    fn test_get_user_by_hot_wallet_address() {
+    fn test_get_agent_by_hot_wallet_address() {
         let db = Ad4mDb::new(":memory:").unwrap();
 
-        // Create users
-        db.add_user("alice@example.com", "did:test:alice", "hash1")
+        // Alice has an email, bob has none: both are found by their DID.
+        db.add_user("did:test:alice", Some("alice@example.com"), Some("hash1"))
             .unwrap();
-        db.add_user("bob@example.com", "did:test:bob", "hash2")
-            .unwrap();
+        db.add_user("did:test:bob", None, None).unwrap();
 
         // No wallet set yet
-        let result = db.get_user_by_hot_wallet_address("uhCAkXYZ").unwrap();
+        let result = db.get_agent_by_hot_wallet_address("uhCAkXYZ").unwrap();
         assert!(result.is_none());
 
         // Set wallet
-        db.set_user_hot_wallet("alice@example.com", "uhCAkXYZ")
+        db.set_agent_hot_wallet("did:test:alice", "uhCAkXYZ")
             .unwrap();
+        db.set_agent_hot_wallet("did:test:bob", "uhCAkBob").unwrap();
 
-        // Should find alice
-        let result = db.get_user_by_hot_wallet_address("uhCAkXYZ").unwrap();
-        assert_eq!(
-            result,
-            Some((
-                "alice@example.com".to_string(),
-                "did:test:alice".to_string()
-            ))
-        );
+        // Should find alice, and bob who has no email
+        let result = db.get_agent_by_hot_wallet_address("uhCAkXYZ").unwrap();
+        assert_eq!(result.as_deref(), Some("did:test:alice"));
+        let result = db.get_agent_by_hot_wallet_address("uhCAkBob").unwrap();
+        assert_eq!(result.as_deref(), Some("did:test:bob"));
 
-        // Bob's wallet not set
-        let result = db.get_user_by_hot_wallet_address("uhCAkOther").unwrap();
+        // No account has this wallet
+        let result = db.get_agent_by_hot_wallet_address("uhCAkOther").unwrap();
         assert!(result.is_none());
 
         println!("✅ Reverse wallet lookup tests passed");
@@ -6099,7 +6462,7 @@ mod tests {
     fn test_multiple_payment_requests() {
         let db = Ad4mDb::new(":memory:").unwrap();
 
-        db.add_user("alice@example.com", "did:test:alice", "hash1")
+        db.add_user("did:test:alice", Some("alice@example.com"), Some("hash1"))
             .unwrap();
 
         // Create multiple requests

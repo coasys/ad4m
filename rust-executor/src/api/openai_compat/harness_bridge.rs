@@ -9,10 +9,9 @@
 //! `ai_service → openai_compat` cycle: `openai_compat` already depends on
 //! `ai_service`, so ownership flows one way only.
 //!
-//! Design: [[planning/llm-harness-design-2026-08-21-v3.md]] §6 — "reuse the
-//! `/v1` tool-calling wire code (system-prompt injection + grammar-
-//! constrained decoding + text-side extraction) so local AND remote models
-//! see tools through one uniform path."
+//! It reuses the `/v1` tool-calling wire code (system-prompt injection +
+//! grammar-constrained decoding + text-side extraction), so local AND remote
+//! models see tools through one uniform path.
 
 use super::tool_grammar;
 use super::types::{FunctionDef, ToolDef};
@@ -754,7 +753,7 @@ fn flatten_json_message(m: &Value) -> Result<(String, String)> {
         // invocations on this turn's prompt.
         "assistant" => {
             let calls = m.get("tool_calls").and_then(|v| v.as_array());
-            let has_calls = calls.map_or(false, |a| !a.is_empty());
+            let has_calls = calls.is_some_and(|a| !a.is_empty());
             if !has_calls {
                 return Ok(("assistant".to_string(), content));
             }

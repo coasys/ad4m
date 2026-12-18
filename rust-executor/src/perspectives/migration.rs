@@ -33,9 +33,8 @@ pub struct MigrationResult {
 /// - `ad4m://self` → `ad4m://self` (unchanged)
 /// - `did:key:z6Mk...` → `did:key:z6Mk...` (unchanged)
 pub fn convert_literal_uri(uri: &str) -> (String, bool) {
-    if uri.starts_with("literal://") {
-        // "literal://" is 10 chars; replace with "literal:" (8 chars)
-        (format!("literal:{}", &uri[10..]), true)
+    if let Some(rest) = uri.strip_prefix("literal://") {
+        (format!("literal:{rest}"), true)
     } else {
         (uri.to_string(), false)
     }
@@ -154,7 +153,7 @@ pub fn migrate_links_from_rusqlite_to_sparql(
             continue;
         }
 
-        match sparql_store.add_link(&link_expr) {
+        match sparql_store.add_link_supplied(&link_expr) {
             Ok(_) => {
                 migrated_count += 1;
             }
@@ -315,6 +314,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "key".to_string(),
                 signature: "sig".to_string(),
+                anchor: None,
             },
             status: None,
         };
@@ -339,6 +339,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "k".to_string(),
                 signature: "s".to_string(),
+                anchor: None,
             },
             status: None,
         };
@@ -363,6 +364,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "k".to_string(),
                 signature: "s".to_string(),
+                anchor: None,
             },
             status: None,
         };
@@ -387,6 +389,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "k".to_string(),
                 signature: "s".to_string(),
+                anchor: None,
             },
             status: None,
         };
@@ -444,6 +447,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "sig1".to_string(),
                 key: "key1".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Local),
         };
@@ -459,6 +463,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "sig2".to_string(),
                 key: "key2".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Local),
         };
@@ -532,6 +537,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "sig".to_string(),
                 key: "key".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Shared),
         };
@@ -547,6 +553,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "sig2".to_string(),
                 key: "key2".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Shared),
         };
@@ -622,6 +629,7 @@ mod tests {
             proof: ExpressionProof {
                 signature: "sig".to_string(),
                 key: "key".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Local),
         };
@@ -651,7 +659,7 @@ mod tests {
             .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
             .expect("Failed to get SPARQL links");
         assert!(
-            sparql_links.len() >= 1,
+            !sparql_links.is_empty(),
             "Should have at least 1 link in SPARQL"
         );
         assert!(

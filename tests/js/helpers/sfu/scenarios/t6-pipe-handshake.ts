@@ -24,8 +24,13 @@
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster } from "../cascade.js";
-import { provisionClusterPeers, disconnectClusterPeers, registerClusterSfuMembers } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import {
+  provisionClusterPeers,
+  disconnectClusterPeers,
+  registerClusterSfuMembers,
+  clusterJoinNode,
+} from "../users.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 
 const ROOM_NAME = "t6-pipe-handshake";
 const NEIGHBOURHOOD = `windtunnel://t6`;
@@ -95,39 +100,16 @@ export const t6PipeHandshake: Scenario = {
       for (let i = 0; i < cluster.nodes.length; i++) {
         const node = cluster.nodes[i];
         const session = sessions[i];
-        const entry = session.byNode.get(node.id);
-        if (!entry) {
-          throw new Error(`T6: missing cluster auth for node ${node.id}`);
-        }
         const peer = new WebRtcPeer(session.label, { audioToneHz: 440 + i * 80 });
         await peer.attachSyntheticStream();
         peers.push(peer);
-        const wire = await wireRenegotiation({
-          client: entry.client,
+        const { wire } = await joinWithRenegotiation({
           peer,
-          token: entry.token,
-          port: node.port,
+          node: clusterJoinNode(session, node, node.id),
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
         wires.push(wire);
-        const offer = await peer.createOffer();
-        const joinResp = await entry.client.call<{
-          sdpAnswer: string;
-          participantId: string;
-          redirectTo?: string;
-          streamMapping: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(offer),
-        });
-        if (joinResp.redirectTo) {
-          throw new Error(
-            `T6 unexpected cascade redirect to ${joinResp.redirectTo} on join ${i}`,
-          );
-        }
-        await peer.acceptAnswer(JSON.parse(joinResp.sdpAnswer));
       }
 
       // Poll cascadeStatus on each node — the gossip-driven handshake
@@ -181,12 +163,32 @@ export const t6PipeHandshake: Scenario = {
       });
       metrics["linksValid"] = linksValid;
 
-      // Phase F: now that the pipe is up and each peer is subscribed
-      // to the renegotiation channel, let media flow for a window and
-      // measure cross-node bandwidth.  Each peer should see bytes from
-      // the OTHER peer arrive via the SFU→pipe→SFU path.
-      await sleep(2000);
+      // Phase F: wait for media to cross the pipe. A signalled pipe is
+      // not enough: the transport may be up with no tracks on it yet
+      // (the renegotiation offer that adds them travels over gossip).
+      // Poll each peer's bytesReceived until every peer has received
+      // media from the other node, and record that wait as the sample.
+      const mediaWaitStart = Date.now();
+      const MEDIA_TIMEOUT_MS = 20_000;
       peers.forEach((p) => p.startStats());
+      let mediaWaitMs = MEDIA_TIMEOUT_MS;
+      while (Date.now() - mediaWaitStart < MEDIA_TIMEOUT_MS) {
+        const rx = peers.map((p) => p.getLastStats()?.bytesReceived ?? 0);
+        if (rx.every((b) => b > 0)) {
+          mediaWaitMs = Date.now() - mediaWaitStart;
+          break;
+        }
+        await sleep(250);
+      }
+      samples.push({
+        name: "pipe_media_wait_ms",
+        durationMs: mediaWaitMs,
+        timestamp: Date.now(),
+      });
+      metrics["mediaWaitMs"] = mediaWaitMs;
+      // The byte counts below are totals since each peer connected, and the
+      // performance history compares them run to run. Keep the 12 s window
+      // they have always had, so a change in the counts means a change in flow.
       await sleep(12_000);
       peers.forEach((p) => p.stopStats());
       const uploads = peers.map((p) => p.getLastStats()?.bytesSent ?? 0);
@@ -225,6 +227,10 @@ export const t6PipeHandshake: Scenario = {
       }
       await disconnectClusterPeers(sessions);
 
+      console.log(
+        `[t6] pipes=${JSON.stringify(perNodePipeCounts)} handshake ${pipeWaitMs} ms, ` +
+          `media on every peer after ${mediaWaitMs} ms, downloads=${JSON.stringify(downloads)}`,
+      );
       const endTime = Date.now();
       return {
         scenario: "t6-pipe-handshake",
@@ -239,7 +245,7 @@ export const t6PipeHandshake: Scenario = {
           `T6: cascade — pipes=${JSON.stringify(perNodePipeCounts)} ` +
           `linksValid=${linksValid} uploadMean=${metrics["uploadMean"]}B ` +
           `downloadMean=${metrics["downloadMean"]}B mediaAcrossPipe=${mediaAcrossPipeOk} ` +
-          `waitMs=${pipeWaitMs}`,
+          `waitMs=${pipeWaitMs} mediaWaitMs=${mediaWaitMs}`,
       };
     } finally {
       try {

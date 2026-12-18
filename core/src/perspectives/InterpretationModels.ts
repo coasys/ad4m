@@ -4,10 +4,10 @@
  * graph for interpretation history and pending overlay proposals without
  * knowing the raw link predicates.
  *
- * Registration:
- *   await InterpretationOverlay.register(perspective);
- *   await InterpretationRun.register(perspective);
- *   await AutoProcessorConfig.register(perspective);
+ * Do not register them: the classes are hard-wired in the executor, which
+ * registers each before writing its first instance and reads one not
+ * registered yet as empty. An app registering its copy would compete with
+ * the executor's revision.
  *
  * Querying:
  *   const pending = await InterpretationOverlay.findAll(perspective);
@@ -100,14 +100,15 @@ export class AutoProcessorConfig extends Ad4mModel {
   existingScope?: string;
 
   /**
-   * Serialised `Scope` JSON (absent = mint sites are unlinked). When set,
-   * every freshly created base URI gets an additional `Scope.id
-   * --Scope.predicate--> new-uri` link written into the perspective, so
-   * mints become first-class children of the target scope. Must be the
-   * `Raw` form of `Scope`; `Model` scopes carry no linking predicate.
+   * Serialised `Scope` JSON values (empty = mint sites are unlinked). Each
+   * entry adds a `Scope.id --Scope.predicate--> new-uri` link for every
+   * freshly created base URI, written in the same commit as the record, so
+   * mints become first-class children of each target scope. Every entry
+   * must be the `Raw` form of `Scope`; `Model` scopes carry no linking
+   * predicate.
    */
-  @Optional({ through: "ad4m://mint_scope" })
-  mintScope?: string;
+  @HasMany({ through: "ad4m://mint_scopes", datatype: "xsd:string" })
+  mintScopes: string[] = [];
 
   /**
    * Tool-call budget for the interpretation-pass harness. Absent (or `"0"`)

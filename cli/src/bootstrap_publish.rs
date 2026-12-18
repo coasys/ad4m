@@ -55,10 +55,13 @@ pub fn check_seed_outputs(outputs: &[String]) -> Result<(), String> {
 }
 
 /// The text of the seed a publish writes: the `published` languages and trusted agents, with
-/// the proto's `identityStore`.
+/// the proto's `identityStore` and the network of this build (a seed with no `network` reads as
+/// staging, so a development build's publish would otherwise turn the committed seed into
+/// staging's).
 pub fn seed_text(proto: &SeedProto, published: &BootstrapSeed) -> String {
     let seed = BootstrapSeed {
         identity_store: proto.identity_store.clone(),
+        network: rust_executor::runtime_service::built_for(),
         ..published.clone()
     };
     serde_json::to_string_pretty(&seed).expect("a seed serialises")
@@ -154,6 +157,7 @@ pub async fn start_publishing(
         perspective_language: String::from(""),
         neighbourhood_language: String::from(""),
         identity_store: None,
+        network: Default::default(),
     };
 
     //Publish the core bootstrap languages
@@ -312,8 +316,10 @@ mod tests {
     #[test]
     fn the_committed_seed_is_what_the_proto_writes() {
         let committed = include_str!("../../rust-executor/src/mainnet_seed.json");
+        // `start_publishing` builds its seed with the default network (staging) and no store.
         let published = BootstrapSeed {
             identity_store: None,
+            network: Default::default(),
             ..serde_json::from_str::<BootstrapSeed>(committed).unwrap()
         };
         assert_eq!(seed_text(&repo_proto(), &published), committed);
