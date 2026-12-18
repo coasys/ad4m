@@ -16,7 +16,7 @@
 //! failure `InterpretationRun` to stop queueing that source; it does not
 //! have to know that the batch was divided.
 
-use super::run::run_interpretation_once;
+use super::run::{run_interpretation_once, RUN_MODE_SINGLE_SHOT};
 use super::{
     ensure_interpretation_task_for_model, mint_and_commit_interpretation_run, DedupStrategy,
     InterpretationOutcome, InterpretationRunCursor, InterpretationRunMeta, TranscriptTurn,
@@ -26,6 +26,26 @@ use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
+
+/// How each slice runs single-shot: the `mode` its run record gets and the completion
+/// source it talks to (`None`: the AI service). A plain single-shot pass uses
+/// [`SingleShot::plain`]; a harness pass that falls back uses `fallback` with its own
+/// source, so a fallback that does not fit the window is split as a plain pass is.
+#[derive(Clone)]
+pub(crate) struct SingleShot {
+    pub mode: &'static str,
+    pub completions: Option<Arc<dyn crate::ai_service::harness::CompletionSource>>,
+}
+
+impl SingleShot {
+    pub(crate) fn plain() -> Self {
+        Self {
+            mode: RUN_MODE_SINGLE_SHOT,
+            completions: None,
+        }
+    }
+}
 
 /// Where to attach the bases a slice has just committed, before the next
 /// slice loads existing records.
@@ -57,6 +77,7 @@ pub(super) async fn split_overflowing_batch(
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
     slice_link: Option<&SliceScopeLink<'_>>,
+    single_shot: &SingleShot,
 ) -> anyhow::Result<InterpretationOutcome> {
     if transcript.is_empty()
         || cursor.is_some_and(|cursor| cursor.sources.len() != transcript.len())
@@ -81,6 +102,7 @@ pub(super) async fn split_overflowing_batch(
             emit_debug_events,
             emit_ctx,
             flow_filter,
+            single_shot,
         )
         .await;
     }
@@ -121,6 +143,7 @@ pub(super) async fn split_overflowing_batch(
             emit_debug_events,
             emit_for_slice,
             flow_filter,
+            single_shot,
         )
         .await;
         match result {
@@ -191,10 +214,8 @@ fn merge_outcomes(outcomes: Vec<InterpretationOutcome>) -> InterpretationOutcome
     let mut bases = Vec::new();
     let mut flow_proposals = Vec::new();
     let mut debug = None;
-    // Every slice runs single-shot (`run_interpretation_once`).
-    let mode = outcomes
-        .first()
-        .map_or(super::run::RUN_MODE_SINGLE_SHOT, |o| o.mode);
+    // Every slice runs single-shot (`run_interpretation_once`), in the caller's mode.
+    let mode = outcomes.first().map_or(RUN_MODE_SINGLE_SHOT, |o| o.mode);
     for outcome in outcomes {
         bases.extend(outcome.bases);
         flow_proposals.extend(outcome.flow_proposals);

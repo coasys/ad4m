@@ -214,12 +214,16 @@ pub(crate) fn dedup_ops_against_existing(
         }
     }
 
-    // Intra-batch: (class, normalized identity) → index of the first Create
+    // Intra-batch: (class, normalized identity) → base of the first Create
     // we kept, so a later same-key Create is dropped.
-    let mut seen_in_batch: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut seen_in_batch: HashMap<String, HashMap<String, String>> = HashMap::new();
+    // A discarded Create's base → the base that survives it (the existing
+    // instance, or the first Create of the batch). Links of the drain that name
+    // a discarded base are rewritten to the survivor below.
+    let mut survivor: HashMap<String, String> = HashMap::new();
 
     let mut out = Vec::with_capacity(ops.len());
-    for (idx, op) in ops.into_iter().enumerate() {
+    for op in ops {
         match op {
             InterpretationOp::Create {
                 base,
@@ -256,6 +260,7 @@ pub(crate) fn dedup_ops_against_existing(
                         "harness dedup: Create({class}, {:?}) → Update on existing {existing_base}",
                         id_value,
                     );
+                    survivor.insert(base, existing_base.clone());
                     out.push(InterpretationOp::Update {
                         base: existing_base,
                         class,
@@ -266,30 +271,44 @@ pub(crate) fn dedup_ops_against_existing(
 
                 // Intra-batch dedup: drop if we already kept a Create with the
                 // same (class, normalized identity) earlier in this drain.
-                if seen_in_batch
-                    .get(&class)
-                    .and_then(|m| m.get(&normalized))
-                    .is_some()
-                {
+                if let Some(kept) = seen_in_batch.get(&class).and_then(|m| m.get(&normalized)) {
                     log::debug!(
                         "harness dedup: dropping intra-batch duplicate Create({class}, {:?})",
                         id_value,
                     );
+                    survivor.insert(base, kept.clone());
                     continue;
                 }
                 seen_in_batch
                     .entry(class.clone())
                     .or_default()
-                    .insert(normalized, idx);
+                    .insert(normalized, base.clone());
                 out.push(InterpretationOp::Create {
                     base,
                     class,
                     values,
                 });
             }
+            // Kept as they are until every discarded base is known (a link can
+            // come before the Create it names); rewritten and filtered below.
+            op @ InterpretationOp::AddLinks { .. } => out.push(op),
+            // Update ops pass through — their base already exists.
+            op @ InterpretationOp::Update { .. } => out.push(op),
+        }
+    }
+    let rename = |uri: String| survivor.get(&uri).cloned().unwrap_or(uri);
+    let mut kept = Vec::with_capacity(out.len());
+    for op in out {
+        match op {
             InterpretationOp::AddLinks { source, links } => {
+                let source = rename(source);
                 let novel: Vec<_> = links
                     .into_iter()
+                    .map(|mut link| {
+                        link.source = rename(link.source);
+                        link.target = rename(link.target);
+                        link
+                    })
                     .filter(|link| {
                         let predicate = link.predicate.clone().unwrap_or_default();
                         !existing_links.contains(&(
@@ -305,16 +324,15 @@ pub(crate) fn dedup_ops_against_existing(
                     );
                     continue;
                 }
-                out.push(InterpretationOp::AddLinks {
+                kept.push(InterpretationOp::AddLinks {
                     source,
                     links: novel,
                 });
             }
-            // Update ops pass through — their base already exists.
-            op @ InterpretationOp::Update { .. } => out.push(op),
+            op => kept.push(op),
         }
     }
-    out
+    kept
 }
 
 /// Persist a planned set of [`InterpretationOp`]s into the perspective, inside a
@@ -690,7 +708,7 @@ pub(crate) fn keep_content_outside_scope(
                     .filter(|(k, _)| relations.contains(k.as_str()))
                     .collect();
                 if !dropped.is_empty() {
-                    log::info!(
+                    log::debug!(
                         "interpretation: {base} is outside the pass scope; its content stays \
                          (dropped: {})",
                         dropped.join(", ")
@@ -800,6 +818,7 @@ pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
         emit_ctx,
         flow_filter,
         slice_link,
+        &super::overflow::SingleShot::plain(),
     )
     .await
 }
@@ -818,6 +837,7 @@ pub(super) async fn run_interpretation_once(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
+    single_shot: &super::overflow::SingleShot,
 ) -> anyhow::Result<InterpretationOutcome> {
     run_single_shot(
         perspective,
@@ -832,8 +852,8 @@ pub(super) async fn run_interpretation_once(
         emit_debug_events,
         emit_ctx,
         flow_filter,
-        RUN_MODE_SINGLE_SHOT,
-        None,
+        single_shot.mode,
+        single_shot.completions.clone(),
     )
     .await
 }
@@ -1455,8 +1475,12 @@ pub(crate) fn fallback_reason(
         Ok(o) if o.end == HarnessEnd::Finished && o.tool_calls == 0 => {
             Some("the model made no tool call".to_string())
         }
-        Ok(_) if accepted == 0 && rejected > 0 => Some(format!(
-            "each of the {rejected} proposals of the pass was refused"
+        // A refusal before dispatch (a declined content-channel call) never reaches the
+        // proposal provider, so it counts here too; a pass that only read and answered
+        // has neither.
+        Ok(o) if accepted == 0 && rejected + o.declined_calls > 0 => Some(format!(
+            "each of the {} proposals of the pass was refused",
+            rejected + o.declined_calls
         )),
         Ok(_) => None,
     }
@@ -1698,13 +1722,28 @@ pub(crate) async fn run_harness_pass(
         // pass writes each row one time.
         let dropped = buffer.drain().len();
         let _ = flow_buffer.drain();
-        log::warn!(
+        // A model that answered without a tool call is an expected branch; a failed,
+        // degraded, capped or all-refused pass is an anomaly.
+        let level = match &harness {
+            Ok(o)
+                if o.end == crate::ai_service::harness::HarnessEnd::Finished
+                    && o.tool_calls == 0 =>
+            {
+                log::Level::Debug
+            }
+            _ => log::Level::Warn,
+        };
+        log::log!(
+            level,
             "harness: falling back to single-shot: {reason}; dropped_proposals={dropped} \
              model={} harness_ms={}",
             task.model_id,
             pass_started.elapsed().as_millis(),
         );
-        return run_single_shot(
+        // Through the overflow split, as a plain single-shot pass: a whole-batch
+        // prompt that does not fit the window runs in halves, each with its own
+        // cursor. A fallback that fits runs once.
+        return super::overflow::split_overflowing_batch(
             perspective,
             shapes,
             transcript,
@@ -1717,8 +1756,11 @@ pub(crate) async fn run_harness_pass(
             emit_debug_events,
             emit_ctx,
             flow_filter,
-            RUN_MODE_FALLBACK,
-            completions_for_fallback,
+            None,
+            &super::overflow::SingleShot {
+                mode: RUN_MODE_FALLBACK,
+                completions: completions_for_fallback,
+            },
         )
         .await;
     }
@@ -2668,6 +2710,73 @@ mod tests {
                 );
             }
             other => panic!("expected Create, got {other:?}"),
+        }
+    }
+
+    /// Links of the drain that name a discarded Create's base are rewritten to the base
+    /// that survives it: the existing instance for a Create that became an Update, the
+    /// first Create for an intra-batch duplicate. A link that names no discarded base is
+    /// unchanged, and a link before its Create is rewritten too.
+    #[tokio::test]
+    async fn dedup_ops_rewrites_links_that_name_a_discarded_create() {
+        let (_perspective, shapes, _ctx) =
+            setup_perspective_no_llm(&[("Intention", INTENTION_SDNA)]).await;
+        let existing = existing_map(vec![InstanceContext {
+            id: "soa://existing/1".to_string(),
+            title: "Ship the MVP".to_string(),
+            class: "Intention".to_string(),
+            properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
+        }]);
+        let create = |base: &str, title: &str| InterpretationOp::Create {
+            base: base.to_string(),
+            class: "Intention".to_string(),
+            values: serde_json::Map::from_iter([("title".to_string(), serde_json::json!(title))]),
+        };
+        let link = |s: &str, t: &str| crate::types::Link {
+            source: s.to_string(),
+            predicate: Some("ns://rel".to_string()),
+            target: t.to_string(),
+        };
+        let ops = vec![
+            // Before the Create it names.
+            InterpretationOp::AddLinks {
+                source: "soa://new/1".to_string(),
+                links: vec![link("soa://new/1", "soa://other")],
+            },
+            create("soa://new/1", "ship the mvp"),
+            create("soa://new/2", "Write the docs"),
+            create("soa://new/3", "write the DOCS"),
+            InterpretationOp::AddLinks {
+                source: "soa://other".to_string(),
+                links: vec![
+                    link("soa://other", "soa://new/3"),
+                    link("soa://other", "soa://untouched"),
+                ],
+            },
+        ];
+        let deduped = dedup_ops_against_existing(ops, &existing, &shapes, &ExistingLinks::new());
+        let links: Vec<(String, String)> = deduped
+            .iter()
+            .filter_map(|op| match op {
+                InterpretationOp::AddLinks { links, .. } => Some(links),
+                _ => None,
+            })
+            .flatten()
+            .map(|l| (l.source.clone(), l.target.clone()))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("soa://existing/1".to_string(), "soa://other".to_string()),
+                ("soa://other".to_string(), "soa://new/2".to_string()),
+                ("soa://other".to_string(), "soa://untouched".to_string()),
+            ],
+            "{deduped:#?}"
+        );
+        match &deduped[0] {
+            InterpretationOp::AddLinks { source, .. } => assert_eq!(source, "soa://existing/1"),
+            other => panic!("expected AddLinks, got {other:?}"),
         }
     }
 

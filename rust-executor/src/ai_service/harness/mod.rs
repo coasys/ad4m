@@ -601,6 +601,11 @@ pub struct HarnessOutcome {
     pub text: String,
     pub end: HarnessEnd,
     pub tool_calls: usize,
+    /// Tool calls the loop refused before dispatch: a content-channel call that one of
+    /// the content rules declined (prose around it, several blocks, an unknown tool,
+    /// argument keys that fail the schema). The provider never saw them, so a caller
+    /// counting refused writes must add these.
+    pub declined_calls: usize,
 }
 
 impl HarnessOutcome {
@@ -609,7 +614,13 @@ impl HarnessOutcome {
             text,
             end,
             tool_calls,
+            declined_calls: 0,
         }
+    }
+
+    fn declined(mut self) -> Self {
+        self.declined_calls += 1;
+        self
     }
 }
 
@@ -845,7 +856,8 @@ pub async fn run_with_tools_outcome(
                         completion.content,
                         HarnessEnd::Finished,
                         calls_used,
-                    ));
+                    )
+                    .declined());
                 }
                 ContentToolCallDecision::DeclinedPlural => {
                     // COVERAGE: tool_calls[] was empty; content contained
@@ -860,7 +872,8 @@ pub async fn run_with_tools_outcome(
                         completion.content,
                         HarnessEnd::Finished,
                         calls_used,
-                    ));
+                    )
+                    .declined());
                 }
                 ContentToolCallDecision::DeclinedUnknownTool => {
                     // SECURITY: a fenced block named a tool outside the offered
@@ -879,7 +892,8 @@ pub async fn run_with_tools_outcome(
                         completion.content,
                         HarnessEnd::Finished,
                         calls_used,
-                    ));
+                    )
+                    .declined());
                 }
                 ContentToolCallDecision::DeclinedSchemaValidation(reason) => {
                     // COVERAGE: a recognised tool, but the argument keys did
@@ -900,7 +914,8 @@ pub async fn run_with_tools_outcome(
                         completion.content,
                         HarnessEnd::Finished,
                         calls_used,
-                    ));
+                    )
+                    .declined());
                 }
                 // Quiet on purpose: no fenced block, or one that was not a
                 // tool call at all. This is the ordinary final-answer path and

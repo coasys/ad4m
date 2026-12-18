@@ -35,6 +35,8 @@ enum Step {
     Say(&'static str),
     /// An HTTP error from the model server.
     Fail(u16),
+    /// The model server's answer to a prompt that does not fit its window.
+    Overflow,
 }
 
 /// A model that answers from a script, and records what it was sent.
@@ -108,6 +110,14 @@ impl CompletionSource for Scripted {
                     url: "http://127.0.0.1:8080/v1/chat/completions".into(),
                     status: reqwest::StatusCode::from_u16(code).unwrap(),
                     body: "scripted failure".into(),
+                    retry_after: None,
+                }
+            )),
+            Some(Step::Overflow) => Err(anyhow::anyhow!(
+                crate::ai_service::providers::http::UpstreamStatus {
+                    url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    body: "the request exceeds the available context size".into(),
                     retry_after: None,
                 }
             )),
@@ -510,6 +520,73 @@ async fn a_pass_whose_proposals_were_all_refused_falls_back() {
         Step::Say(FALLBACK_ANSWER),
     ])
     .await;
+}
+
+// A read, then a create the harness declines before dispatch (a content-channel call
+// whose argument keys fail the schema): the proposal provider never saw it, so only the
+// harness's declined count says a write was attempted. Nothing was written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_whose_create_was_declined_before_dispatch_falls_back() {
+    assert_sources_go_with_the_fallback(vec![
+        Step::Call("instance_query", json!({"class_name": "Note"})),
+        Step::Say(
+            "```json\n{\"name\": \"note_create\", \"arguments\": \
+             {\"title\": \"From harness\", \"not_a_field\": \"x\"}}\n```",
+        ),
+        Step::Say(FALLBACK_ANSWER),
+    ])
+    .await;
+}
+
+// A fallback whose whole-batch prompt does not fit the window is split as a plain
+// single-shot pass is: each half runs with its own cursor and records its own
+// `fallback` run, so both sources are consumed by the halves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_that_does_not_fit_the_window_runs_in_halves() {
+    let (mut p, shapes, ctx) = graph_with_topic().await;
+    let model = Scripted::new(vec![
+        Step::Say("No tools today."),
+        Step::Overflow,
+        Step::Say(FALLBACK_ANSWER),
+        Step::Say(r#"{"instances":[{"class":"Note","title":"Second half"}]}"#),
+    ]);
+    let cursor = batch_cursor();
+    let _registered = register(&p).await;
+    let outcome = run_harness_pass(
+        &mut p,
+        &shapes,
+        &[
+            TranscriptTurn::from_speaker_text("Nico", "A first quote came in."),
+            TranscriptTurn::from_speaker_text("Nico", "A second quote came in."),
+        ],
+        "run://pass/",
+        &ctx,
+        None,
+        None,
+        Some(&cursor),
+        10,
+        None,
+        None,
+        true,
+        None,
+        None,
+        &DedupStrategy::default(),
+        false,
+        Some(model.clone()),
+    )
+    .await
+    .expect("the pass");
+    assert_eq!(outcome.mode, RUN_MODE_FALLBACK);
+    assert_eq!(model.left(), 0, "the whole script ran");
+    let runs = model_instances(&p, INTERP_RUN_CLASS, &["mode"]).await;
+    assert_eq!(runs.len(), 2, "one run record per half: {runs:?}");
+    assert!(
+        runs.iter().all(|r| r["mode"] == RUN_MODE_FALLBACK),
+        "{runs:?}"
+    );
+    let titles = graph_titles_lower(&p, &shapes).await;
+    assert_eq!(count(&titles, "from fallback"), 1, "{titles:?}");
+    assert_eq!(count(&titles, "second half"), 1, "{titles:?}");
 }
 
 /// Allows the first `allowed` completions, then refuses.
