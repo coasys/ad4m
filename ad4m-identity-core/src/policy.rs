@@ -102,8 +102,9 @@ pub enum FoldError {
 
 impl FormatError {
     /// `Some((seq, format))` when this is a later format of this identity: `coasys/<n>` with
-    /// n > 1 at seq > 0. A different format at seq 0, or a malformed format string, is a
-    /// plain invalid event.
+    /// n > 1 (at most 4 digits) at seq > 0. A different format at seq 0, or a malformed or
+    /// longer format string, is a plain invalid event: the format string goes into the text a
+    /// person reads and into a 409, so it stays short.
     pub fn later_format(&self) -> Option<(u64, String)> {
         let FormatError::Version {
             format,
@@ -113,8 +114,9 @@ impl FormatError {
             return None;
         };
         let n = format.strip_prefix("coasys/")?;
-        let canonical =
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0');
+        let canonical = (1..=4).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && !n.starts_with('0');
         (canonical && n != "1" && *seq > 0).then(|| (*seq, format.clone()))
     }
 
