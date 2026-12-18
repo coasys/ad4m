@@ -5,7 +5,8 @@
 //! `user.loginWithKey`. The executor checks, in order: the challenge (consumed whatever
 //! follows), the audience (its own DID, an `audience` origin it answers at ([`Audiences`]),
 //! `issuedAt` within [`CLOCK_SKEW`] of its clock), the signature, the key (a device key of the
-//! named log, valid at the log's trusted seq, without the bot mark, read at most [`LOGIN_MAX_AGE`] ago), then the role:
+//! named log, valid at the log's trusted seq, without the bot mark, read at most [`LOGIN_MAX_AGE`] ago,
+//! or read again when that read does not list it), then the role:
 //!
 //! - the identity is the operator record's: the operator role ([`KeyGrant::Operator`]);
 //! - a local agent speaks for the identity (`identity_agents`, its own device key valid in the
@@ -630,19 +631,31 @@ pub fn signature_holds(proof: &SignedKeyStatement) -> bool {
     ad4m_identity_core::verify_signed(SESSION_DOMAIN, &proof.statement, &proof.statement.key, &sig)
 }
 
-/// The verdict of the statement's key in the statement's log, at most [`LOGIN_MAX_AGE`] old.
+/// The verdict of the statement's key in the statement's log, at most [`LOGIN_MAX_AGE`] old, or
+/// read now when that log does not list the key.
 async fn admitted_key(
     service: &IdentityService,
     statement: &KeyStatement,
 ) -> Result<SessionKey, KeyLoginError> {
-    let found = service
-        .resolver
-        .session_key(&statement.scid, &statement.key, LOGIN_MAX_AGE)
-        .await
-        .map_err(|e| match e {
-            SessionKeyError::NotListed => KeyLoginError::Key,
-            SessionKeyError::StoreUnavailable => KeyLoginError::StoreUnavailable,
-        })?;
+    let read = |max_age| {
+        service
+            .resolver
+            .session_key(&statement.scid, &statement.key, max_age)
+    };
+    let found = match read(LOGIN_MAX_AGE).await {
+        // The cached log may be older than the key: a device logs in right after its link.
+        // Before the key is refused, one fresh read of the store may admit it; a store that
+        // does not answer leaves the refusal as it was.
+        Err(SessionKeyError::NotListed) => match read(0).await {
+            Err(SessionKeyError::StoreUnavailable) => Err(SessionKeyError::NotListed),
+            other => other,
+        },
+        other => other,
+    }
+    .map_err(|e| match e {
+        SessionKeyError::NotListed => KeyLoginError::Key,
+        SessionKeyError::StoreUnavailable => KeyLoginError::StoreUnavailable,
+    })?;
     if !found.admits() {
         return Err(KeyLoginError::Key);
     }
@@ -2908,6 +2921,27 @@ mod tests {
             KeyLoginError::Key
         );
         assert_eq!(grants_of(&laptop), 0);
+        no_operator();
+    }
+
+    // A device that logs in right after its link: the cached log, read moments before, does
+    // not list its key yet. Before the login refuses the key, one fresh read of the store
+    // decides.
+    #[tokio::test]
+    async fn a_key_added_since_a_fresh_read_is_admitted_by_a_new_read() {
+        let mut world = world(185).await;
+        world.operate();
+        world.service.cache.note_read(&world.log.scid(), now());
+        let browser = signing_key(188);
+        add_key(
+            &mut world.log,
+            browser.key(),
+            crate::identity::device::enc_key_of(&browser.key()).unwrap(),
+            KeyLife::Standing,
+        );
+        *world.store.events.lock().unwrap() = world.log.events.clone();
+        world.login_as(&browser).await.unwrap();
+        assert_eq!(grants_of(&browser), 1);
         no_operator();
     }
 
