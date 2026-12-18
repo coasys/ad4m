@@ -138,13 +138,17 @@ copy_data() {
   mv -T "$ROLLBACK.new" "$ROLLBACK"
 }
 
-# restore_data: the rollback copy becomes the data directory. What was there is
-# kept as data.set-aside until the next restore, never deleted at once.
+# restore_data: a copy of the rollback copy becomes the data directory. What was there is
+# kept as data.set-aside until the next restore, never deleted at once. The rollback copy
+# itself stays until the restored release passes its gate (switch_back), so a start that
+# fails can be tried again.
 restore_data() {
   [[ -d $ROLLBACK ]] || return 1
+  rm -rf "$DATA.restoring"
+  cp -a "$ROLLBACK" "$DATA.restoring" || { rm -rf "$DATA.restoring"; return 1; }
   rm -rf "$DATA.set-aside"
   [[ -d $DATA ]] && mv -T "$DATA" "$DATA.set-aside"
-  mv -T "$ROLLBACK" "$DATA"
+  mv -T "$DATA.restoring" "$DATA"
 }
 
 # --- Commands ---------------------------------------------------------------
@@ -162,6 +166,8 @@ switch_back() {
   point "$CURRENT" "$back"
   systemctl start "$UNIT"
   if gate "$GATE_SECONDS"; then
+    # The copy is spent once the release it belongs to runs on it.
+    rm -rf "$ROLLBACK"
     log "$back runs again"
     return 0
   fi

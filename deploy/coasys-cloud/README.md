@@ -47,8 +47,10 @@ sudo coasys-cloud status          # deployed and previous tag, health, rollback 
 The gate waits up to 300 s for `/health` and the agent unlocked. On a failed
 gate the script stops the new release, restores the data from the rollback copy
 (the failed run's data stays in `data.set-aside` until the next restore), and
-starts the previous release. The next successful deploy replaces the rollback
-copy.
+starts the previous release. The restore works on a copy of the rollback copy,
+which stays until the restored release passes its gate: a restore whose start
+fails can be run again with `rollback`. The next successful deploy replaces the
+rollback copy.
 
 Not done by the script: `index.publish` after the gate (the hosting index is
 outside this slice).

@@ -30,6 +30,15 @@ pub struct HostInfo {
     pub full: bool,
 }
 
+/// `host.info`'s params.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct HostInfoParams {
+    /// The person asking: a pending join of theirs does not make the host full for them.
+    pub did_scid: Option<String>,
+}
+
 /// `host.joinStatus`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -155,7 +164,8 @@ fn session_tenant(ctx: &RequestContext) -> Result<Tenant, HostRefusal> {
     tenants::live_tenant_of_device(did)?.ok_or(HostRefusal::NotATenant)
 }
 
-async fn info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn info(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: HostInfoParams = params(raw)?;
     let env = LiveEnv;
     let policy = policy::current()?;
     value(HostInfo {
@@ -163,16 +173,23 @@ async fn info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
         signup: policy.signup,
         name: policy.display.name,
         run_by_coasys: policy.display.run_by_coasys,
-        full: tenants::is_full()?,
+        full: tenants::is_full(p.did_scid.as_deref())?,
     })
+}
+
+/// The address `host.join` budgets by: the client the trusted-proxy rule resolved for the
+/// connection (behind the reverse proxy, the forwarded address, not the proxy's), else the
+/// socket peer.
+fn join_source(ctx: &RequestContext) -> String {
+    ctx.client_ip
+        .clone()
+        .or_else(|| ctx.peer.map(|p| p.to_string()))
+        .unwrap_or_else(|| "local".into())
 }
 
 async fn join(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let request: JoinRequest = params(raw)?;
-    let peer = ctx
-        .peer
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| "local".into());
+    let peer = join_source(&ctx);
     let result: JoinResult =
         tenants::join(&LiveEnv, tenants::join_limiter(), &peer, request).await?;
     value(result)
@@ -260,7 +277,7 @@ async fn remove_tenant(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, W
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    map.method::<NoParams, HostInfo>("host.info", info)
+    map.method::<HostInfoParams, HostInfo>("host.info", info)
         .read()
         .guard(Guard::Open);
     map.method::<JoinRequest, JoinResult>("host.join", join)
@@ -292,4 +309,32 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<RemoveTenantParams, RemoveTenantResult>("host.removeTenant", remove_tenant)
         .long()
         .guard(Guard::Operator);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_budgets_by_the_resolved_client_not_the_proxy() {
+        let mut ctx = RequestContext::operator_for_test();
+        assert_eq!(join_source(&ctx), "local");
+        ctx.peer = Some("10.0.0.2".parse().unwrap());
+        assert_eq!(join_source(&ctx), "10.0.0.2");
+        ctx.client_ip = Some("198.51.100.7".into());
+        assert_eq!(join_source(&ctx), "198.51.100.7");
+    }
+
+    #[test]
+    fn host_info_takes_no_params_or_the_asking_identity() {
+        use serde_json::json;
+        for (raw, expected) in [
+            (json!({}), None),
+            (json!({ "didScid": null }), None),
+            (json!({ "didScid": "did:scid:x" }), Some("did:scid:x")),
+        ] {
+            let p: HostInfoParams = params(raw).unwrap();
+            assert_eq!(p.did_scid.as_deref(), expected);
+        }
+    }
 }

@@ -91,6 +91,7 @@ import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
 import type { HolderFact } from "./HolderFact";
 import type { HostInfo } from "./HostInfo";
+import type { HostInfoParams } from "./HostInfoParams";
 import type { HostJoinStatus } from "./HostJoinStatus";
 import type { HostJoinStatusParams } from "./HostJoinStatusParams";
 import type { HostLeaveParams } from "./HostLeaveParams";
@@ -385,7 +386,7 @@ export interface RpcMethods {
   "expression.interact": { params: ExpressionInteractRequest; result: string };
   "expression.interactions": { params: ExpressionUrlRequest; result: Array<InteractionMeta> };
   "host.createInvite": { params: CreateInviteParams; result: CreateInviteResult };
-  "host.info": { params: Record<string, never>; result: HostInfo };
+  "host.info": { params: HostInfoParams; result: HostInfo };
   "host.join": { params: JoinRequest; result: JoinResult };
   "host.joinStatus": { params: HostJoinStatusParams; result: HostJoinStatus };
   "host.leave": { params: HostLeaveParams; result: LeaveResult };

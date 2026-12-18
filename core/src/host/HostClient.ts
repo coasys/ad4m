@@ -26,9 +26,12 @@ export class HostClient {
         this.#apiClient = sharedApiClient || new ApiClient(baseUrl, token);
     }
 
-    /** What anyone may know of the host: who may sign up, its name, whether it is full. */
-    async info(): Promise<HostInfo> {
-        return this.#apiClient.call("host.info", {});
+    /**
+     * What anyone may know of the host: who may sign up, its name, whether it is full. With
+     * `didScid`, a join of that person still pending does not make the host full for them.
+     */
+    async info(didScid?: string): Promise<HostInfo> {
+        return this.#apiClient.call("host.info", { didScid: didScid ?? null });
     }
 
     /**

@@ -108,6 +108,30 @@ fn an_export_expires_fifteen_minutes_after_its_last_chunk() {
 }
 
 #[test]
+fn imports_of_many_people_share_one_host_wide_cap() {
+    let mut t = Transfers::default();
+    let each = MAX_IMPORT_BYTES;
+    let people = (MAX_HOST_IMPORT_BYTES / each) as usize;
+    let ids: Vec<String> = (0..people)
+        .map(|n| {
+            t.begin_import(&format!("cap-{n}"), each, "00", MAX_IMPORT_BYTES, T0)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        t.begin_import("cap-extra", 1, "00", MAX_IMPORT_BYTES, T0),
+        Err(TransferError::Busy),
+        "the host's open imports are at the cap"
+    );
+    assert!(
+        t.begin_import("cap-extra", 1, "00", MAX_IMPORT_BYTES, T0 + 2 * EXPIRY_SECS)
+            .is_ok(),
+        "expired imports free their share"
+    );
+    assert_eq!(ids.len(), people);
+}
+
+#[test]
 fn an_import_over_the_limit_is_refused_at_begin() {
     let mut t = Transfers::default();
     assert_eq!(

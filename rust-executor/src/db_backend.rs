@@ -487,6 +487,7 @@ macro_rules! ad4m_db_methods {
             fn compute_charged(&self, agent_did: &str) -> Ad4mDbResult<f64>;
             fn delete_ai_runs(&self, tenant_id: &str) -> Ad4mDbResult<usize>;
             fn delete_user(&self, did: &str) -> Ad4mDbResult<bool>;
+            fn delete_agent_rows(&self, did: &str) -> Ad4mDbResult<usize>;
             fn unbind_agent_identity(&self, agent_did: &str) -> Ad4mDbResult<bool>;
             // AI sessions (`ai_sessions/`): a run's state lives in these tables,
             // never only in memory. Every method scopes by `owner_did` (`None` = the main
