@@ -37,7 +37,7 @@ mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
-pub use hosting::{InviteRow, TenantInsert, TenantRow};
+pub use hosting::{InviteRow, Promotion, TenantInsert, TenantRow};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
@@ -55,6 +55,44 @@ struct LinkSchema {
     author: String,
     timestamp: String,
     status: String,
+}
+
+/// What [`Ad4mDb::leave_perspective_owner`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerLeave {
+    /// The perspective is gone or the agent does not own it: nothing changed.
+    NotOwner,
+    /// The agent was taken out of the owners; others remain.
+    Left,
+    /// The agent is the only owner: the owners are unchanged, and the caller deletes the
+    /// perspective.
+    Last,
+}
+
+/// The flow-bookkeeping rows of `perspective` on `conn`.
+fn delete_flow_rows(conn: &Connection, perspective: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM flow_replica_state WHERE perspective = ?1",
+        [perspective],
+    )?;
+    conn.execute(
+        "DELETE FROM flow_fired_mark WHERE perspective = ?1",
+        [perspective],
+    )?;
+    Ok(())
+}
+
+/// Every row of perspective `uuid`: the links, the pending diffs, the flow bookkeeping and,
+/// last, the handle.
+fn delete_perspective_rows(conn: &Connection, uuid: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM link WHERE perspective = ?1", [uuid])?;
+    conn.execute(
+        "DELETE FROM perspective_diff WHERE perspective = ?1",
+        [uuid],
+    )?;
+    delete_flow_rows(conn, uuid)?;
+    conn.execute("DELETE FROM perspective_handle WHERE uuid = ?1", [uuid])?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1542,38 +1580,52 @@ impl Ad4mDb {
         Ok(owners)
     }
 
+    /// Deletes the perspective `uuid` with its links, pending diffs and flow bookkeeping, all or
+    /// nothing: a failed delete leaves the handle row too, so a caller that looks for the handle
+    /// finds the perspective is not gone.
     pub fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()> {
-        // Delete the perspective handle itself
-        self.conn
-            .execute("DELETE FROM perspective_handle WHERE uuid = ?1", [uuid])?;
-
-        // Delete all links associated with this perspective
-        self.conn
-            .execute("DELETE FROM link WHERE perspective = ?1", [uuid])?;
-
-        // Delete all pending diffs associated with this perspective
-        self.conn.execute(
-            "DELETE FROM perspective_diff WHERE perspective = ?1",
-            [uuid],
-        )?;
-
-        self.remove_flow_replica_rows(uuid)?;
-
+        let tx = self.conn.unchecked_transaction()?;
+        delete_perspective_rows(&tx, uuid)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Takes `did` out of the owners of perspective `uuid`, deciding and writing in one
+    /// transaction on the owners as they are now. The last owner is not taken out: the caller
+    /// deletes the perspective, and a delete that fails leaves the owner for the retry to find.
+    pub fn leave_perspective_owner(&self, uuid: &str, did: &str) -> Ad4mDbResult<OwnerLeave> {
+        let tx = self.conn.unchecked_transaction()?;
+        let owners_json: Option<String> = tx
+            .query_row(
+                "SELECT owners FROM perspective_handle WHERE uuid = ?1",
+                [uuid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owners_json) = owners_json else {
+            return Ok(OwnerLeave::NotOwner);
+        };
+        let mut owners: Vec<String> = serde_json::from_str(&owners_json).unwrap_or_default();
+        if !owners.iter().any(|o| o == did) {
+            return Ok(OwnerLeave::NotOwner);
+        }
+        if owners.iter().all(|o| o == did) {
+            return Ok(OwnerLeave::Last);
+        }
+        owners.retain(|o| o != did);
+        tx.execute(
+            "UPDATE perspective_handle SET owners = ?2 WHERE uuid = ?1",
+            params![uuid, serde_json::to_string(&owners)?],
+        )?;
+        tx.commit()?;
+        Ok(OwnerLeave::Left)
     }
 
     /// Every flow-bookkeeping row of `perspective`, for every agent. Part of
     /// [`remove_perspective`](Self::remove_perspective); exposed for the flow
     /// service's own `remove_perspective`.
     pub fn remove_flow_replica_rows(&self, perspective: &str) -> Ad4mDbResult<()> {
-        self.conn.execute(
-            "DELETE FROM flow_replica_state WHERE perspective = ?1",
-            [perspective],
-        )?;
-        self.conn.execute(
-            "DELETE FROM flow_fired_mark WHERE perspective = ?1",
-            [perspective],
-        )?;
+        delete_flow_rows(&self.conn, perspective)?;
         Ok(())
     }
 

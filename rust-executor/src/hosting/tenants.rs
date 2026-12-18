@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
-use crate::db::{InviteRow, TenantInsert, TenantRow};
+use crate::db::{InviteRow, Promotion, TenantInsert, TenantRow};
 use crate::db_backend::db_backend;
 
 use super::policy::{self, SignupPolicy};
@@ -505,6 +505,7 @@ fn pending_row(
         activated_at: None,
         detached_at: None,
         pending_expires_at: Some(now + PENDING_SECS),
+        moving_to: None,
         ..row.clone()
     }
 }
@@ -521,6 +522,22 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
     if rejoin {
         if let Some((did, key)) = device {
             env.end_device(did, key).map_err(HostRefusal::internal)?;
+        }
+        // A move of the kept data that was started (the record says so) goes back to the key
+        // the tenant had, the part that moved included. A move back that fails leaves the
+        // record `Pending` with its marker, and the next pass tries again.
+        if let (
+            Some(to),
+            JoinRoute::Rejoin {
+                previous_device_did,
+            },
+        ) = (&row.moving_to, &route)
+        {
+            if !previous_device_did.is_empty() {
+                env.move_kept_account(to, previous_device_did)
+                    .await
+                    .map_err(HostRefusal::internal)?;
+            }
         }
         // The record keeps the DID that owns the kept account and data: the new key's once
         // `move_kept_account` moved them to it, else the key the tenant had.
@@ -539,6 +556,7 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
             },
             state: TenantState::Detached.as_str().into(),
             pending_expires_at: None,
+            moving_to: None,
             detached_at: Some(env.now()),
             ..row.clone()
         };
@@ -559,58 +577,52 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
     Ok(())
 }
 
-fn activate_row(env: &dyn HostEnv, row: &TenantRow, from: &[&str]) -> Result<bool, HostRefusal> {
-    let active = TenantRow {
-        state: TenantState::Active.as_str().into(),
-        activated_at: Some(env.now()),
-        pending_expires_at: None,
-        detached_at: None,
-        ..row.clone()
-    };
-    db_backend()
-        .transition_tenant(&row.id, from, &active)
-        .map_err(db_err)
-}
-
-fn bind_and_announce(
-    env: &dyn HostEnv,
-    row: &TenantRow,
-    route: &JoinRoute,
-) -> Result<(), HostRefusal> {
-    if let Some(device) = &row.device_did {
-        env.bind_device(device, &row.did_scid, env.now())
-            .map_err(HostRefusal::internal)?;
-    }
-    env.emit(HostEvent::TenantJoined {
-        tenant_id: row.id.clone(),
-        did_scid: row.did_scid.clone(),
-        route: route.name().into(),
-    });
-    Ok(())
-}
-
-/// Turns the row `Active` and binds its device to the person. A bind that fails puts the row
-/// back as it was (`row`, in the state it was read in), so no `Active` tenant is left whose
-/// device calls fail, and the next pass or join retries. `false`: the row was not in `from`.
+/// Binds the row's device to the person, then turns the row `Active` with one conditional
+/// write: it must still be the attempt `row` was read as (a retry that replaced it since is not
+/// activated), no move of kept data may be outstanding, and with `spend` the invite is spent in
+/// the same transaction. The bind comes first, while the row is still `from`: a write that fails
+/// or loses undoes the bind of a `Pending` row (a `Held` row was bound when it was claimed), and
+/// a bind that fails changes no row. No `Active` tenant is left whose device cannot call, and
+/// the next pass or join retries.
 fn activate_and_bind(
     env: &dyn HostEnv,
     row: &TenantRow,
     from: &[&str],
     route: &JoinRoute,
-) -> Result<bool, HostRefusal> {
-    if !activate_row(env, row, from)? {
-        return Ok(false);
+    spend: Option<&str>,
+) -> Result<Promotion, HostRefusal> {
+    if let Some(device) = &row.device_did {
+        env.bind_device(device, &row.did_scid, env.now())
+            .map_err(HostRefusal::internal)?;
     }
-    let active = tenant(&row.id)?
-        .map(|t| t.row)
-        .unwrap_or_else(|| row.clone());
-    if let Err(e) = bind_and_announce(env, &active, route) {
-        db_backend()
-            .transition_tenant(&row.id, &[TenantState::Active.as_str()], row)
-            .map_err(db_err)?;
-        return Err(e);
+    let now = env.now();
+    let active = TenantRow {
+        state: TenantState::Active.as_str().into(),
+        activated_at: Some(now),
+        pending_expires_at: None,
+        detached_at: None,
+        moving_to: None,
+        ..row.clone()
+    };
+    let promoted = db_backend()
+        .promote_tenant(&row.id, from, row, &active, spend.map(|id| (id, now)))
+        .map_err(db_err);
+    if !matches!(promoted, Ok(Promotion::Done)) && from.contains(&"pending") {
+        if let Some(device) = &row.device_did {
+            if let Err(e) = env.unbind_device(device) {
+                log::error!("the binding of {device} for a join that did not activate stayed: {e}");
+            }
+        }
     }
-    Ok(true)
+    let promoted = promoted?;
+    if promoted == Promotion::Done {
+        env.emit(HostEvent::TenantJoined {
+            tenant_id: row.id.clone(),
+            did_scid: row.did_scid.clone(),
+            route: route.name().into(),
+        });
+    }
+    Ok(promoted)
 }
 
 /// `host.join` (AR-05 4.5.3): the gate in order, then the record, the key, the person and the
@@ -690,28 +702,21 @@ pub async fn join(
             KeyStanding::Unknown => return Err(HostRefusal::StoreUnreachable),
             KeyStanding::Gone => detach(env, &held.row, "revoked").await?,
             KeyStanding::Valid => {
-                if let Some(invite) = &invite {
-                    if !db_backend()
-                        .spend_invite(&invite.id, &held.row.id, env.now())
-                        .map_err(db_err)?
-                    {
-                        return Err(HostRefusal::InviteInvalid);
-                    }
-                }
-                let bound = take_slot(policy.max_tenants, || {
-                    activate_and_bind(env, &held.row, &["held"], &route)
-                });
-                if !matches!(bound, Ok(true)) {
-                    // The join did not happen: this invite is not spent (the invite of a
-                    // concurrent join of the same record stays so).
-                    if let Some(invite) = &invite {
-                        db_backend()
-                            .release_invite(&invite.id, &held.row.id)
-                            .map_err(db_err)?;
-                    }
-                }
-                if !bound? {
-                    return Err(HostRefusal::AlreadyATenant);
+                // The invite is spent in the write that activates the record, so a join that
+                // does not happen leaves it unspent.
+                let promoted = take_slot(policy.max_tenants, || {
+                    activate_and_bind(
+                        env,
+                        &held.row,
+                        &["held"],
+                        &route,
+                        invite.as_ref().map(|i| i.id.as_str()),
+                    )
+                })?;
+                match promoted {
+                    Promotion::Done => {}
+                    Promotion::InviteUnavailable => return Err(HostRefusal::InviteInvalid),
+                    Promotion::RowChanged => return Err(HostRefusal::AlreadyATenant),
                 }
                 let device_did = held.row.device_did.clone().unwrap_or_default();
                 return Ok(JoinResult {
@@ -763,6 +768,7 @@ pub async fn join(
                 activated_at: None,
                 detached_at: None,
                 pending_expires_at: Some(now + PENDING_SECS),
+                moving_to: None,
             };
             let inserted = take_slot(policy.max_tenants, || {
                 db_backend().insert_tenant(&next).map_err(db_err)
@@ -836,9 +842,31 @@ pub async fn join(
     }
     // The offer proved the person: only now does the kept account move to the new key.
     if let Some(previous) = &previous_did {
-        if let Err(e) = env.move_kept_account(previous, &key.1).await {
+        // The target is written to the record before anything moves: until the move is done
+        // the record cannot turn `Active`, and an abandon or the sweep of an interrupted move
+        // moves the data back.
+        let marked = TenantRow {
+            moving_to: Some(key.1.clone()),
+            ..keyed.clone()
+        };
+        if !db_backend()
+            .transition_tenant_if(&row.id, &["pending"], &keyed, &marked)
+            .map_err(db_err)?
+        {
             abandon(env, &keyed).await?;
+            return Err(HostRefusal::AlreadyATenant);
+        }
+        if let Err(e) = env.move_kept_account(previous, &key.1).await {
+            abandon(env, &marked).await?;
             return Err(HostRefusal::internal(e));
+        }
+        if !db_backend()
+            .transition_tenant_if(&row.id, &["pending"], &marked, &keyed)
+            .map_err(db_err)?
+        {
+            // The record changed under this attempt: its data goes back with it.
+            abandon(env, &marked).await?;
+            return Err(HostRefusal::AlreadyATenant);
         }
     }
     Ok(JoinResult {
@@ -939,9 +967,11 @@ async fn sweep_row(
             if !same {
                 return Ok(());
             }
-            if standing == KeyStanding::Valid {
+            // A record whose kept data is still moving is not activated: the move ends, or
+            // the abandon at its expiry puts the data back.
+            if standing == KeyStanding::Valid && t.row.moving_to.is_none() {
                 let route = JoinRoute::of(&t.row)?;
-                if activate_and_bind(env, &t.row, &["pending"], &route)? {
+                if activate_and_bind(env, &t.row, &["pending"], &route, None)? == Promotion::Done {
                     report.activated.push(t.row.id.clone());
                 }
             } else if t.row.pending_expires_at.is_some_and(|at| at <= now) {
@@ -1178,8 +1208,9 @@ pub fn admit_email_signup() -> Result<(), HostRefusal> {
 }
 
 /// The `Active` record of the email sign-up `agent_did`, so it counts against the cap and
-/// `admit_call` sees it as every other tenant. Its identity is the agent's own DID.
-pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<(), HostRefusal> {
+/// `admit_call` sees it as every other tenant. Its identity is the agent's own DID. Answers the
+/// record's id.
+pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<String, HostRefusal> {
     let now = env.now();
     // The wallet key of the account, so a leave ends its sessions and destroys it.
     let (key_name, _) = env.guest_device(agent_did).map_err(HostRefusal::internal)?;
@@ -1194,22 +1225,26 @@ pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<(), Hos
         activated_at: Some(now),
         detached_at: None,
         pending_expires_at: None,
+        moving_to: None,
     };
     match db_backend().insert_tenant(&row).map_err(db_err)? {
         TenantInsert::LiveExists => Err(HostRefusal::AlreadyATenant),
-        _ => Ok(()),
+        _ => Ok(row.id),
     }
 }
 
 /// The email sign-up as one step: the setting and the cap (unless `operator` adds the account),
 /// `create` (the account, which answers its DID and what `publish` needs) and the tenant
 /// record, all under the lock `host.join` takes its slot with, so concurrent sign-ups cannot
-/// pass the cap together. A record that cannot be written takes the account and its key back
-/// out, and `publish` (the account's shared records) runs only when both writes are done.
+/// pass the cap together. `create` makes the account's key, calls `record` with its DID, and only
+/// then writes the login (the password row): a sign-up whose record fails leaves no account
+/// anyone can sign in to, even when taking its key back out fails too. A login row that fails
+/// after the record takes the record out. `publish` (the account's shared records) runs only
+/// when every write is done.
 pub async fn sign_up_email_tenant<T>(
     env: &dyn HostEnv,
     operator: bool,
-    create: impl FnOnce() -> Result<(String, T), String>,
+    create: impl FnOnce(&mut dyn FnMut(&str) -> Result<(), String>) -> Result<(String, T), String>,
     publish: impl FnOnce(&str, T),
 ) -> Result<String, HostRefusal> {
     // The lock is held in this synchronous step only: nothing is awaited under it.
@@ -1218,9 +1253,35 @@ pub async fn sign_up_email_tenant<T>(
         if !operator {
             admit_email_signup().map_err(|e| (None, e))?;
         }
-        let (did, made) = create().map_err(|e| (None, HostRefusal::internal(e)))?;
-        record_email_tenant(env, &did).map_err(|e| (Some(did.clone()), e))?;
-        Ok((did, made))
+        // What `record` saw: the account's DID, the record it wrote, or why it refused.
+        let mut account = None;
+        let mut recorded = None;
+        let mut refused = None;
+        let made = create(&mut |did| {
+            account = Some(did.to_string());
+            match record_email_tenant(env, did) {
+                Ok(id) => {
+                    recorded = Some(id);
+                    Ok(())
+                }
+                Err(e) => {
+                    let message = e.to_string();
+                    refused = Some(e);
+                    Err(message)
+                }
+            }
+        });
+        match made {
+            Ok(made) => Ok(made),
+            Err(e) => {
+                if let Some(id) = recorded {
+                    if let Err(e) = db_backend().remove_tenant_row(&id) {
+                        log::error!("the record {id} of a failed sign-up was not removed: {e}");
+                    }
+                }
+                Err((account, refused.unwrap_or_else(|| HostRefusal::internal(e))))
+            }
+        }
     };
     match admitted() {
         Ok((did, made)) => {
@@ -1294,6 +1355,7 @@ pub async fn admit_claimed_guest(
             activated_at: (state == TenantState::Active).then_some(now),
             detached_at: None,
             pending_expires_at: None,
+            moving_to: None,
         };
         match db_backend().insert_tenant(&row) {
             Ok(TenantInsert::Inserted) => {}

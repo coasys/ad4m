@@ -20,6 +20,21 @@ pub struct TenantRow {
     pub activated_at: Option<u64>,
     pub detached_at: Option<u64>,
     pub pending_expires_at: Option<u64>,
+    /// The DID the kept data of a rejoin is moving to (the new device key), from the join's
+    /// key until the move has finished: a record with a move outstanding is never `active`,
+    /// and the abandon of the record moves the data back first.
+    pub moving_to: Option<String>,
+}
+
+/// What [`Ad4mDb::promote_tenant`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promotion {
+    /// The invite (when one was given) is spent and the record is in its new state.
+    Done,
+    /// The invite was used, revoked, expired or unknown: nothing changed.
+    InviteUnavailable,
+    /// The record is not the attempt the caller read: nothing changed, the invite is not spent.
+    RowChanged,
 }
 
 /// What [`Ad4mDb::insert_tenant`] did.
@@ -56,7 +71,8 @@ pub(crate) fn create_hosting_tables(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL,
             activated_at INTEGER,
             detached_at INTEGER,
-            pending_expires_at INTEGER
+            pending_expires_at INTEGER,
+            moving_to TEXT
          );
          CREATE UNIQUE INDEX IF NOT EXISTS tenants_live_did
             ON tenants(did_scid) WHERE state <> 'deleted';
@@ -80,7 +96,7 @@ pub(crate) fn create_hosting_tables(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 const TENANT_COLUMNS: &str = "id, did_scid, device_key_name, device_did, state, joined_via, \
-     created_at, activated_at, detached_at, pending_expires_at";
+     created_at, activated_at, detached_at, pending_expires_at, moving_to";
 
 fn tenant_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantRow> {
     Ok(TenantRow {
@@ -94,7 +110,56 @@ fn tenant_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantRow> {
         activated_at: row.get(7)?,
         detached_at: row.get(8)?,
         pending_expires_at: row.get(9)?,
+        moving_to: row.get(10)?,
     })
+}
+
+/// The one statement behind the transitions: record `id` in a state of `from` gets the columns of
+/// `to`. With `attempt` it must also hold that attempt's device key and expiry, and a record
+/// never turns `active` while a move of kept data is outstanding.
+fn update_tenant(
+    conn: &Connection,
+    id: &str,
+    from: &[&str],
+    attempt: Option<&TenantRow>,
+    to: &TenantRow,
+) -> rusqlite::Result<bool> {
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(to.device_key_name.clone()),
+        Box::new(to.device_did.clone()),
+        Box::new(to.state.clone()),
+        Box::new(to.joined_via.clone()),
+        Box::new(to.activated_at),
+        Box::new(to.detached_at),
+        Box::new(to.pending_expires_at),
+        Box::new(to.moving_to.clone()),
+        Box::new(id.to_string()),
+    ];
+    let mut guard = String::new();
+    for state in from {
+        args.push(Box::new(state.to_string()));
+        guard.push_str(if guard.is_empty() { "?" } else { ",?" });
+    }
+    let mut conditions = format!("id = ?9 AND state IN ({guard})");
+    if let Some(attempt) = attempt {
+        args.push(Box::new(attempt.device_did.clone()));
+        conditions.push_str(&format!(" AND device_did IS ?{}", args.len()));
+        args.push(Box::new(attempt.pending_expires_at));
+        conditions.push_str(&format!(" AND pending_expires_at IS ?{}", args.len()));
+    }
+    if to.state == "active" {
+        conditions.push_str(" AND moving_to IS NULL");
+    }
+    let changed = conn.execute(
+        &format!(
+            "UPDATE tenants SET device_key_name = ?1, device_did = ?2, state = ?3,
+                joined_via = ?4, activated_at = ?5, detached_at = ?6, pending_expires_at = ?7,
+                moving_to = ?8
+             WHERE {conditions}"
+        ),
+        rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+    )?;
+    Ok(changed == 1)
 }
 
 const INVITE_COLUMNS: &str = "id, secret_hash, created_by, created_at, expires_at, used_by, \
@@ -130,7 +195,7 @@ impl Ad4mDb {
         }
         self.conn.execute(
             &format!(
-                "INSERT INTO tenants ({TENANT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+                "INSERT INTO tenants ({TENANT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
             ),
             params![
                 tenant.id,
@@ -143,6 +208,7 @@ impl Ad4mDb {
                 tenant.activated_at,
                 tenant.detached_at,
                 tenant.pending_expires_at,
+                tenant.moving_to,
             ],
         )?;
         Ok(TenantInsert::Inserted)
@@ -219,29 +285,50 @@ impl Ad4mDb {
     /// Moves record `id` to `to` when it is in one of the states `from`, writing the other
     /// columns as given, in one statement. `false` when the record is in no state of `from`.
     pub fn transition_tenant(&self, id: &str, from: &[&str], to: &TenantRow) -> Ad4mDbResult<bool> {
-        let marks = vec!["?"; from.len()].join(",");
-        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
-            Box::new(to.device_key_name.clone()),
-            Box::new(to.device_did.clone()),
-            Box::new(to.state.clone()),
-            Box::new(to.joined_via.clone()),
-            Box::new(to.activated_at),
-            Box::new(to.detached_at),
-            Box::new(to.pending_expires_at),
-            Box::new(id.to_string()),
-        ];
-        for state in from {
-            args.push(Box::new(state.to_string()));
+        Ok(update_tenant(&self.conn, id, from, None, to)?)
+    }
+
+    /// [`transition_tenant`](Self::transition_tenant) for the attempt `attempt` only: the record
+    /// must still hold the device key and the expiry `attempt` has, so a retry that replaced the
+    /// record since the caller read it is not moved.
+    pub fn transition_tenant_if(
+        &self,
+        id: &str,
+        from: &[&str],
+        attempt: &TenantRow,
+        to: &TenantRow,
+    ) -> Ad4mDbResult<bool> {
+        Ok(update_tenant(&self.conn, id, from, Some(attempt), to)?)
+    }
+
+    /// [`transition_tenant_if`](Self::transition_tenant_if) and, with it in one transaction,
+    /// spending invite `spend` (its id and the time) for the record, when given: either both
+    /// happen or neither. A record that cannot move leaves the invite unspent, and an invite that
+    /// cannot be spent leaves the record as it was.
+    pub fn promote_tenant(
+        &self,
+        id: &str,
+        from: &[&str],
+        attempt: &TenantRow,
+        to: &TenantRow,
+        spend: Option<(&str, u64)>,
+    ) -> Ad4mDbResult<Promotion> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some((invite_id, now)) = spend {
+            let spent = tx.execute(
+                "UPDATE host_invites SET used_by = ?2
+                 WHERE id = ?1 AND used_by IS NULL AND revoked = 0 AND expires_at > ?3",
+                params![invite_id, id, now],
+            )?;
+            if spent != 1 {
+                return Ok(Promotion::InviteUnavailable);
+            }
         }
-        let changed = self.conn.execute(
-            &format!(
-                "UPDATE tenants SET device_key_name = ?1, device_did = ?2, state = ?3,
-                    joined_via = ?4, activated_at = ?5, detached_at = ?6, pending_expires_at = ?7
-                 WHERE id = ?8 AND state IN ({marks})"
-            ),
-            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
-        )?;
-        Ok(changed == 1)
+        if !update_tenant(&tx, id, from, Some(attempt), to)? {
+            return Ok(Promotion::RowChanged);
+        }
+        tx.commit()?;
+        Ok(Promotion::Done)
     }
 
     /// Removes a record that never became a tenant (a `Pending` one).
@@ -341,15 +428,6 @@ impl Ad4mDb {
             "UPDATE host_invites SET used_by = NULL WHERE used_by = ?1",
             [tenant_id],
         )? > 0)
-    }
-
-    /// Makes the invite `id` that `tenant_id` spent usable again, and no other invite of the
-    /// tenant. `false` when `tenant_id` did not spend it.
-    pub fn release_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool> {
-        Ok(self.conn.execute(
-            "UPDATE host_invites SET used_by = NULL WHERE id = ?1 AND used_by = ?2",
-            params![id, tenant_id],
-        )? == 1)
     }
 
     /// Revokes an invite that nobody used. `false` for an unknown or used one.
@@ -459,6 +537,14 @@ impl Ad4mDb {
         Ok(())
     }
 
+    /// Tests: runs `sql`, to make a later statement fail (a trigger that aborts it) or to read
+    /// what the API does not show.
+    #[cfg(test)]
+    pub(crate) fn exec_for_test(&self, sql: &str) -> Ad4mDbResult<()> {
+        self.conn.execute_batch(sql)?;
+        Ok(())
+    }
+
     /// Tests: empties the link rows and the compute log, which the usage meter reads.
     #[cfg(test)]
     pub fn clear_usage_for_test(&self) -> Ad4mDbResult<()> {
@@ -492,6 +578,7 @@ mod tests {
             activated_at: None,
             detached_at: None,
             pending_expires_at: Some(610),
+            moving_to: None,
         }
     }
 
@@ -594,6 +681,130 @@ mod tests {
         assert_eq!(db.tenant("t-1").unwrap().unwrap().activated_at, Some(30));
     }
 
+    fn invite_row(id: &str) -> InviteRow {
+        InviteRow {
+            id: id.into(),
+            secret_hash: vec![1; 32],
+            created_by: "op".into(),
+            created_at: 1,
+            expires_at: 100,
+            used_by: None,
+            revoked: false,
+            note: None,
+        }
+    }
+
+    fn active_of(held: &TenantRow) -> TenantRow {
+        TenantRow {
+            state: "active".into(),
+            activated_at: Some(30),
+            pending_expires_at: None,
+            ..held.clone()
+        }
+    }
+
+    #[test]
+    fn promoting_a_record_spends_its_invite_in_the_same_step() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let held = row("t-1", "did:scid:coasys:1:a", "held");
+        db.insert_tenant(&held).unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        assert_eq!(
+            db.promote_tenant("t-1", &["held"], &held, &active_of(&held), Some(("i1", 50)))
+                .unwrap(),
+            Promotion::Done
+        );
+        assert_eq!(db.tenant("t-1").unwrap().unwrap().state, "active");
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
+            Some("t-1")
+        );
+    }
+
+    #[test]
+    fn a_promotion_that_loses_the_record_leaves_the_invite_unspent() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let held = row("t-1", "did:scid:coasys:1:a", "held");
+        db.insert_tenant(&held).unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        // A retry replaced the attempt this promotion was decided on.
+        let mut retried = held.clone();
+        retried.device_did = Some("did:key:other".into());
+        assert!(db.transition_tenant("t-1", &["held"], &retried).unwrap());
+        assert_eq!(
+            db.promote_tenant("t-1", &["held"], &held, &active_of(&held), Some(("i1", 50)))
+                .unwrap(),
+            Promotion::RowChanged
+        );
+        assert_eq!(db.tenant("t-1").unwrap().unwrap().state, "held");
+        assert_eq!(db.invite("i1").unwrap().unwrap().used_by, None);
+    }
+
+    #[test]
+    fn a_promotion_whose_invite_is_gone_leaves_the_record_as_it_was() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let held = row("t-1", "did:scid:coasys:1:a", "held");
+        db.insert_tenant(&held).unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        assert!(db.spend_invite("i1", "t-other", 50).unwrap());
+        assert_eq!(
+            db.promote_tenant("t-1", &["held"], &held, &active_of(&held), Some(("i1", 60)))
+                .unwrap(),
+            Promotion::InviteUnavailable
+        );
+        assert_eq!(db.tenant("t-1").unwrap().unwrap().state, "held");
+    }
+
+    #[test]
+    fn a_promotion_whose_write_fails_takes_the_spent_invite_back() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let held = row("t-1", "did:scid:coasys:1:a", "held");
+        db.insert_tenant(&held).unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        db.exec_for_test(
+            "CREATE TRIGGER no_active BEFORE UPDATE ON tenants WHEN NEW.state = 'active'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        assert!(db
+            .promote_tenant("t-1", &["held"], &held, &active_of(&held), Some(("i1", 50)))
+            .is_err());
+        assert_eq!(db.tenant("t-1").unwrap().unwrap().state, "held");
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by,
+            None,
+            "the invite is spent only with the promotion"
+        );
+    }
+
+    #[test]
+    fn a_record_with_a_move_outstanding_does_not_turn_active() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let mut pending = row("t-1", "did:scid:coasys:1:a", "pending");
+        pending.moving_to = Some("did:key:new".into());
+        db.insert_tenant(&pending).unwrap();
+        let active = active_of(&TenantRow {
+            moving_to: None,
+            ..pending.clone()
+        });
+        assert!(!db.transition_tenant("t-1", &["pending"], &active).unwrap());
+        assert_eq!(
+            db.promote_tenant("t-1", &["pending"], &pending, &active, None)
+                .unwrap(),
+            Promotion::RowChanged
+        );
+        assert_eq!(db.tenant("t-1").unwrap().unwrap().state, "pending");
+        // The move ends: the marker clears, and the record may turn active.
+        let moved = TenantRow {
+            moving_to: None,
+            ..pending.clone()
+        };
+        assert!(db
+            .transition_tenant_if("t-1", &["pending"], &pending, &moved)
+            .unwrap());
+        assert!(db.transition_tenant("t-1", &["pending"], &active).unwrap());
+    }
+
     #[test]
     fn an_invite_is_spent_once_and_comes_back() {
         let db = Ad4mDb::new(":memory:").unwrap();
@@ -617,32 +828,6 @@ mod tests {
             !db.revoke_invite("i1").unwrap(),
             "a used invite is not revoked"
         );
-    }
-
-    #[test]
-    fn releasing_an_invite_leaves_the_other_invites_a_tenant_spent() {
-        let db = Ad4mDb::new(":memory:").unwrap();
-        for id in ["i1", "i2"] {
-            db.insert_invite(&InviteRow {
-                id: id.into(),
-                secret_hash: vec![id.as_bytes()[1]; 32],
-                created_by: "op".into(),
-                created_at: 1,
-                expires_at: 100,
-                used_by: None,
-                revoked: false,
-                note: None,
-            })
-            .unwrap();
-            assert!(db.spend_invite(id, "t-1", 50).unwrap());
-        }
-        assert!(!db.release_invite("i2", "t-9").unwrap(), "not its spender");
-        assert!(db.release_invite("i2", "t-1").unwrap());
-        assert_eq!(
-            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
-            Some("t-1")
-        );
-        assert_eq!(db.invite("i2").unwrap().unwrap().used_by, None);
     }
 
     #[test]

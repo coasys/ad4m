@@ -848,6 +848,7 @@ async fn embeddings_refuse_a_held_tenant_before_any_ai_work() {
         activated_at: Some(11),
         detached_at: None,
         pending_expires_at: None,
+        moving_to: None,
     };
     db.insert_tenant(&held).unwrap();
     let embed = || {

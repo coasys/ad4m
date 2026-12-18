@@ -48,21 +48,32 @@ async fn delete_tenant_data(did: Option<&str>) -> Result<LeaveResult, String> {
     let Some(did) = did.map(str::to_string) else {
         return Ok(left);
     };
-    for handle in db.get_all_perspectives().map_err(db_error)? {
-        let owners = handle.owners.clone().unwrap_or_default();
-        if !owners.contains(&did) {
-            continue;
-        }
-        let others: Vec<String> = owners.into_iter().filter(|o| *o != did).collect();
-        if others.is_empty() {
-            remove_gone(db, &handle.uuid).await?;
-            left.removed_perspectives += 1;
-        } else if leave_shared(&handle, &did).await? {
-            // The other owners left meanwhile: the last one out deletes the perspective.
-            remove_gone(db, &handle.uuid).await?;
-            left.removed_perspectives += 1;
-        } else {
-            left.left_shared_perspectives += 1;
+    let owned: Vec<String> = db
+        .get_all_perspectives()
+        .map_err(db_error)?
+        .into_iter()
+        .filter(|h| h.owners.as_ref().is_some_and(|o| o.contains(&did)))
+        .map(|h| h.uuid)
+        .collect();
+    // A perspective the start-up could not open has no instance to guard its owners, and its
+    // files are not ours to judge: the leave fails and a later one retries once it opens.
+    if let Some(uuid) = owned
+        .iter()
+        .find(|uuid| crate::perspectives::failed_to_open(uuid))
+    {
+        return Err(format!(
+            "perspective {uuid} did not open: its owners cannot be changed"
+        ));
+    }
+    for uuid in owned {
+        // The owners are read again where the write happens: no decision rests on the list above.
+        match leave_owner(&uuid, &did).await? {
+            crate::db::OwnerLeave::NotOwner => {}
+            crate::db::OwnerLeave::Left => left.left_shared_perspectives += 1,
+            crate::db::OwnerLeave::Last => {
+                remove_gone(db, &uuid).await?;
+                left.removed_perspectives += 1;
+            }
         }
     }
     Ok(left)
@@ -83,31 +94,33 @@ async fn remove_gone(db: &dyn crate::db_backend::DbBackend, uuid: &str) -> Resul
     Ok(())
 }
 
-/// Takes the tenant out of the owners of a perspective that keeps other owners. The owners are
-/// read again where the write happens, so an owner added meanwhile stays. Answers whether no
-/// owner is left after it (the others left meanwhile), which the caller deletes.
-async fn leave_shared(handle: &crate::types::PerspectiveHandle, did: &str) -> Result<bool, String> {
-    let without = |h: &mut crate::types::PerspectiveHandle| {
-        if let Some(owners) = h.owners.as_mut() {
-            owners.retain(|o| o != did);
-        }
-    };
-    if crate::perspectives::get_perspective(&handle.uuid).is_some() {
-        crate::perspectives::update_perspective_with(&handle.uuid, without)
-            .await
-            .map(|h| h.is_unowned())
-    } else {
-        let db = crate::db_backend::db_backend();
-        let mut current = db
-            .get_all_perspectives()
-            .map_err(db_error)?
-            .into_iter()
-            .find(|h| h.uuid == handle.uuid)
-            .unwrap_or_else(|| handle.clone());
-        without(&mut current);
-        db.update_perspective(&current).map_err(db_error)?;
-        Ok(current.is_unowned())
+/// Takes `did` out of the owners of perspective `uuid` in one step, deciding on the owners as they
+/// are where the write happens: `Left` when others remain, `Last` when `did` is the only owner
+/// (nothing is written, the caller deletes the perspective), `NotOwner` when it is not an owner.
+/// A loaded perspective is changed under its instance lock; one with no instance, in one DB
+/// transaction.
+async fn leave_owner(uuid: &str, did: &str) -> Result<crate::db::OwnerLeave, String> {
+    use crate::db::OwnerLeave;
+    if crate::perspectives::get_perspective(uuid).is_none() {
+        return crate::db_backend::db_backend()
+            .leave_perspective_owner(uuid, did)
+            .map_err(db_error);
     }
+    let mut verdict = OwnerLeave::NotOwner;
+    crate::perspectives::update_perspective_with(uuid, |h| {
+        let owners = h.owners.get_or_insert_with(Vec::new);
+        if !owners.iter().any(|o| o == did) {
+            return;
+        }
+        if owners.iter().all(|o| o == did) {
+            verdict = OwnerLeave::Last;
+        } else {
+            owners.retain(|o| o != did);
+            verdict = OwnerLeave::Left;
+        }
+    })
+    .await?;
+    Ok(verdict)
 }
 
 fn db_error(e: impl std::fmt::Display) -> String {
@@ -174,28 +187,26 @@ impl HostEnv for LiveEnv {
         Ok((name, did))
     }
 
-    async fn move_kept_account(&self, previous_did: &str, did: &str) -> Result<(), String> {
+    async fn move_kept_account(&self, from: &str, to: &str) -> Result<(), String> {
         let db = crate::db_backend::db_backend();
-        // The kept data is owned by the key the tenant had. The account takes the new key, and
-        // the new key takes its perspectives, notifications, flow bookkeeping, tasks, AI
-        // sessions and billing rows over, as a re-key does. A rejoin with no kept account is
-        // made as a first join is.
-        let previous = Some(previous_did).filter(|old| !old.is_empty() && *old != did);
-        let rekeyed = match previous {
-            Some(old) => db.rekey_user(old, did).map_err(db_error)?,
-            None => false,
-        };
-        if !rekeyed {
-            db.add_user(did, None, None).map_err(db_error)?;
+        // The data is owned by `from`; the account takes `to`, and `to` takes its perspectives,
+        // notifications, flow bookkeeping, tasks, AI sessions and billing rows over, as a re-key
+        // does. Every step skips what is done, so a run after a failure or a stop moves the rest;
+        // that is also how a move is undone (the roles swapped). With no kept account (`from`
+        // empty), the account is made as a first join's is.
+        let from = Some(from).filter(|old| !old.is_empty() && *old != to);
+        let mut has = db.get_user_by_did(to).map_err(db_error)?.is_some();
+        if let Some(old) = from {
+            if db.rekey_user(old, to).map_err(db_error)? {
+                has = true;
+            }
         }
-        if let Some(old) = previous.filter(|_| rekeyed) {
-            let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], did).await;
+        if !has {
+            db.add_user(to, None, None).map_err(db_error)?;
+        }
+        if let Some(old) = from {
+            let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], to).await;
             if !failed.is_empty() {
-                // The kept data stays with the old key and so does its account, where a retry
-                // of the join looks for both.
-                if let Err(e) = db.rekey_user(did, old) {
-                    log::error!("the account of {old} did not return from {did}: {e}");
-                }
                 return Err(format!(
                     "the kept data did not move to the new key: {}",
                     failed.join("; ")
@@ -263,6 +274,13 @@ impl HostEnv for LiveEnv {
         crate::db_backend::db_backend()
             // The binding is keyed by the bare scid, as key logins and `agents_of_identity` read it.
             .set_agent_identity(device_did, scid_from(did_scid), now)
+            .map_err(db_error)
+    }
+
+    fn unbind_device(&self, device_did: &str) -> Result<(), String> {
+        crate::db_backend::db_backend()
+            .unbind_agent_identity(device_did)
+            .map(|_| ())
             .map_err(db_error)
     }
 
@@ -374,7 +392,10 @@ mod tests {
         crate::db_backend::db_backend()
             .update_perspective(&now)
             .unwrap();
-        assert!(!leave_shared(&read, "did:key:leaver-l1").await.unwrap());
+        assert_eq!(
+            leave_owner(&read.uuid, "did:key:leaver-l1").await.unwrap(),
+            crate::db::OwnerLeave::Left
+        );
         assert_eq!(
             owners_of(&read.uuid),
             Some(vec![
@@ -384,19 +405,104 @@ mod tests {
         );
     }
 
-    /// Two tenants that leave one perspective at once both read both owners: the one that writes
-    /// second finds no owner left and answers so, for the caller to delete the perspective.
+    /// A sole owner whose list entry was read when others still owned the perspective: the others
+    /// have left since. The leave decides on the owners as they are now, so it is the last owner
+    /// out and nothing is written (the owners are never empty); the caller deletes.
+    #[tokio::test]
+    async fn a_leave_decides_on_the_owners_at_the_write_not_on_an_earlier_list() {
+        ensure_db_init();
+        let read = owned_by("shared-stale", &["did:key:me-l3", "did:key:gone-l3"]);
+        let mut now = read.clone();
+        now.owners = Some(vec!["did:key:me-l3".into()]);
+        crate::db_backend::db_backend()
+            .update_perspective(&now)
+            .unwrap();
+        assert_eq!(
+            leave_owner(&read.uuid, "did:key:me-l3").await.unwrap(),
+            crate::db::OwnerLeave::Last
+        );
+        assert_eq!(owners_of(&read.uuid), Some(vec!["did:key:me-l3".into()]));
+        assert_eq!(
+            leave_owner(&read.uuid, "did:key:stranger-l3")
+                .await
+                .unwrap(),
+            crate::db::OwnerLeave::NotOwner
+        );
+    }
+
+    /// Two tenants that leave one perspective at once: exactly one is the last owner out, and the
+    /// owners are never empty in between.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_owners_leaving_at_once_exactly_one_is_the_last() {
+        ensure_db_init();
+        let read = owned_by("shared-race", &["did:key:first-l4", "did:key:second-l4"]);
+        let (uuid_a, uuid_b) = (read.uuid.clone(), read.uuid.clone());
+        let a = tokio::spawn(async move { leave_owner(&uuid_a, "did:key:first-l4").await });
+        let b = tokio::spawn(async move { leave_owner(&uuid_b, "did:key:second-l4").await });
+        let (a, b) = (a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+        let lasts = [a, b]
+            .iter()
+            .filter(|v| **v == crate::db::OwnerLeave::Last)
+            .count();
+        assert_eq!(lasts, 1, "{a:?} {b:?}");
+        assert_eq!(owners_of(&read.uuid).unwrap().len(), 1);
+    }
+
+    /// A perspective with a loaded instance decides under the instance's lock: the owners go one
+    /// at a time, and of two that leave at once exactly one is the last, with the owners never
+    /// emptied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_loaded_perspective_decides_the_owner_leave_under_its_lock() {
+        use crate::db::OwnerLeave;
+        ensure_db_init();
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let mut handle = PerspectiveHandle::new_from_name("loaded-leave".into());
+        handle.owners = Some(vec!["did:key:one-l5".into(), "did:key:two-l5".into()]);
+        crate::perspectives::add_perspective(handle.clone(), None)
+            .await
+            .unwrap();
+        assert!(crate::perspectives::get_perspective(&handle.uuid).is_some());
+        assert_eq!(
+            leave_owner(&handle.uuid, "did:key:stranger-l5")
+                .await
+                .unwrap(),
+            OwnerLeave::NotOwner
+        );
+        let (uuid_a, uuid_b) = (handle.uuid.clone(), handle.uuid.clone());
+        let a = tokio::spawn(async move { leave_owner(&uuid_a, "did:key:one-l5").await });
+        let b = tokio::spawn(async move { leave_owner(&uuid_b, "did:key:two-l5").await });
+        let verdicts = [a.await.unwrap().unwrap(), b.await.unwrap().unwrap()];
+        assert_eq!(
+            verdicts.iter().filter(|v| **v == OwnerLeave::Last).count(),
+            1,
+            "{verdicts:?}"
+        );
+        assert_eq!(owners_of(&handle.uuid).unwrap().len(), 1);
+        crate::perspectives::remove_perspective(&handle.uuid).await;
+    }
+
+    /// The owners go one at a time; the last one out finds itself the only owner.
     #[tokio::test]
     async fn the_last_owner_to_leave_a_shared_perspective_is_told_none_is_left() {
         ensure_db_init();
         let read = owned_by("shared-last", &["did:key:first-l2", "did:key:second-l2"]);
-        assert!(!leave_shared(&read, "did:key:first-l2").await.unwrap());
+        assert_eq!(
+            leave_owner(&read.uuid, "did:key:first-l2").await.unwrap(),
+            crate::db::OwnerLeave::Left
+        );
         assert_eq!(
             owners_of(&read.uuid),
             Some(vec!["did:key:second-l2".into()])
         );
-        assert!(leave_shared(&read, "did:key:second-l2").await.unwrap());
-        assert_eq!(owners_of(&read.uuid), Some(vec![]));
+        assert_eq!(
+            leave_owner(&read.uuid, "did:key:second-l2").await.unwrap(),
+            crate::db::OwnerLeave::Last
+        );
+        assert_eq!(
+            owners_of(&read.uuid),
+            Some(vec!["did:key:second-l2".into()])
+        );
     }
 
     /// A tenant's record `tenant` with the device `did`, its `users` account, and three
@@ -420,6 +526,7 @@ mod tests {
             activated_at: Some(1),
             detached_at: Some(2),
             pending_expires_at: None,
+            moving_to: None,
         })
         .unwrap();
         (
@@ -664,6 +771,9 @@ mod tests {
         fn bind_device(&self, _device_did: &str, _did_scid: &str, _now: u64) -> Result<(), String> {
             Ok(())
         }
+        fn unbind_device(&self, _device_did: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String> {
             LiveEnv.end_device(device_did, key_name)
         }
@@ -732,6 +842,7 @@ mod tests {
             activated_at: Some(1),
             detached_at: Some(2),
             pending_expires_at: None,
+            moving_to: None,
         })
         .unwrap();
         let request = || JoinRequest {
@@ -786,6 +897,152 @@ mod tests {
             .unwrap()
             .expect("the account exists");
         assert_eq!(user.email, None);
+    }
+
+    fn stop_updates_of(table: &str, trigger: &str) {
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.exec_for_test(&format!(
+                "CREATE TRIGGER {trigger} BEFORE UPDATE ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))
+            .unwrap()
+        });
+    }
+
+    fn drop_trigger(trigger: &str) {
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.exec_for_test(&format!("DROP TRIGGER {trigger};"))
+                .unwrap()
+        });
+    }
+
+    /// A move that stops after the notifications moved to the new key (the tasks do not) leaves
+    /// the data in two places; running the move again, in either direction, finishes it or
+    /// puts it back, and the account follows.
+    #[tokio::test]
+    async fn a_move_that_stops_after_one_ownership_moved_is_finished_or_reversed_by_running_it_again(
+    ) {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let db = crate::db_backend::db_backend();
+        let (old, new) = ("did:key:partial-old", "did:key:partial-new");
+        db.add_user(old, None, None).unwrap();
+        db.set_agent_credits(old, 3.0).unwrap();
+        db.add_notification(
+            crate::types::domain::NotificationInput {
+                description: "kept".into(),
+                app_name: "app".into(),
+                app_url: "https://app.test".into(),
+                app_icon_path: String::new(),
+                trigger: "SELECT ?source ?target WHERE { ?source <test://notify> ?target }".into(),
+                perspective_ids: vec![],
+                webhook_url: "https://webhook.test".into(),
+                webhook_auth: "x".into(),
+            },
+            old,
+            true,
+        )
+        .unwrap();
+        let task = db
+            .add_task("t".into(), "m".into(), "p".into(), vec![], None, Some(old))
+            .unwrap();
+
+        stop_updates_of("tasks", "stop_task_move");
+        let err = LiveEnv.move_kept_account(old, new).await.unwrap_err();
+        assert!(err.contains("did not move"), "{err}");
+        assert_eq!(db.get_notifications_for_owner(new).unwrap().len(), 1);
+        assert_eq!(db.get_task_owner(&task).unwrap(), Some(Some(old.into())));
+
+        // The move back puts the part that moved back.
+        LiveEnv.move_kept_account(new, old).await.unwrap();
+        assert_eq!(db.get_notifications_for_owner(old).unwrap().len(), 1);
+        assert!(db.get_notifications_for_owner(new).unwrap().is_empty());
+        assert!(db.get_user_by_did(new).unwrap().is_none());
+        assert_eq!(db.get_agent_credits(old).unwrap(), 3.0);
+
+        // The move forward, once what stopped it is gone, runs to the end.
+        drop_trigger("stop_task_move");
+        LiveEnv.move_kept_account(old, new).await.unwrap();
+        assert_eq!(db.get_task_owner(&task).unwrap(), Some(Some(new.into())));
+        assert_eq!(db.get_notifications_for_owner(new).unwrap().len(), 1);
+        assert_eq!(db.get_agent_credits(new).unwrap(), 3.0);
+        assert!(db.get_user_by_did(old).unwrap().is_none());
+        // And running it once more moves nothing and fails nothing.
+        LiveEnv.move_kept_account(old, new).await.unwrap();
+    }
+
+    /// A perspective the start-up did not open has no instance to guard its owners: a delete
+    /// that reaches it fails, with the account and the perspective untouched, and the retry
+    /// after it opened deletes.
+    #[tokio::test]
+    async fn a_leave_fails_for_a_perspective_that_did_not_open_and_the_retry_deletes() {
+        let (sole, _, _) = tenant_with_data(
+            "leave-unopened",
+            "did:key:leave-unopened",
+            "did:key:leave-unopened-other",
+        );
+        crate::perspectives::note_open(&sole.uuid, false);
+        let failed = LiveEnv.leave_person("leave-unopened", false).await;
+        assert!(failed.is_err(), "the perspective is not counted as handled");
+        assert_eq!(
+            owners_of(&sole.uuid),
+            Some(vec!["did:key:leave-unopened".to_string()])
+        );
+        assert!(crate::db_backend::db_backend()
+            .get_user_by_did("did:key:leave-unopened")
+            .unwrap()
+            .is_some());
+
+        crate::perspectives::note_open(&sole.uuid, true);
+        let left = LiveEnv.leave_person("leave-unopened", false).await.unwrap();
+        assert_eq!(left.removed_perspectives, 1);
+        assert_eq!(owners_of(&sole.uuid), None);
+    }
+
+    /// A delete whose last step fails removes nothing of the perspective and keeps the owner on
+    /// it, so the leave that comes again (the sweep of a `leaving_delete` record) finds it and
+    /// deletes it.
+    #[tokio::test]
+    async fn a_perspective_delete_that_fails_keeps_its_rows_and_owner_for_the_retry() {
+        let (sole, _, _) = tenant_with_data(
+            "leave-retry",
+            "did:key:leave-retry",
+            "did:key:leave-retry-other",
+        );
+        let db = crate::db_backend::db_backend();
+        crate::db::Ad4mDb::with_global_instance(|d| {
+            d.exec_for_test(&format!(
+                "INSERT INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status)
+                 VALUES ('{}', 's', 'p', 't', 'a', 'ts', 'sig', 'k', 'shared')",
+                sole.uuid
+            ))
+            .unwrap()
+        });
+        crate::db::Ad4mDb::with_global_instance(|d| {
+            d.exec_for_test(
+                "CREATE TRIGGER stop_handle_delete BEFORE DELETE ON perspective_handle
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap()
+        });
+        assert!(LiveEnv.leave_person("leave-retry", false).await.is_err());
+        assert!(
+            db.link_bytes(&sole.uuid).unwrap() > 0,
+            "the links stay with the handle that was not deleted"
+        );
+        assert_eq!(
+            owners_of(&sole.uuid),
+            Some(vec!["did:key:leave-retry".to_string()]),
+            "the owner stays, so the retry knows whose it is"
+        );
+
+        crate::db::Ad4mDb::with_global_instance(|d| {
+            d.exec_for_test("DROP TRIGGER stop_handle_delete;").unwrap()
+        });
+        let left = LiveEnv.leave_person("leave-retry", false).await.unwrap();
+        assert_eq!(left.removed_perspectives, 1);
+        assert_eq!(owners_of(&sole.uuid), None);
+        assert_eq!(db.link_bytes(&sole.uuid).unwrap(), 0);
     }
 
     /// A key that an earlier run of the teardown already destroyed counts as ended, so a
