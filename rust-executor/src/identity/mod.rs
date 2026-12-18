@@ -23,6 +23,7 @@ pub mod rekey;
 pub mod resolver;
 pub mod service;
 pub mod src_fetch;
+pub mod store_protocol;
 pub mod types;
 pub mod unlink;
 pub mod verdict;
@@ -117,6 +118,9 @@ pub struct IdentitySettings {
     pub store_url_source: StoreSource,
     /// Where `store_keys` came from (`Config` when they are unset).
     pub store_keys_source: StoreSource,
+    /// Whether the config set `identity.storeKeys`, even to an empty list. A production build
+    /// refuses it ([`IdentitySettings::check_for`]): an empty list would replace the seed's keys.
+    pub store_keys_set: bool,
     /// `identity.allowPrivateSrc`: let a DID URL's `src` reach loopback and private addresses.
     /// Off by default; for tests and local development only.
     pub allow_private_src: bool,
@@ -170,6 +174,7 @@ impl IdentitySettings {
             store_keys,
             store_url_source,
             store_keys_source,
+            store_keys_set: config.identity_store_keys.is_some(),
             allow_private_src: config.identity_allow_private_src.unwrap_or(false),
             public_origins: config.public_origins.clone().unwrap_or_default(),
             api_port: config.port,
@@ -180,6 +185,31 @@ impl IdentitySettings {
     /// The store keys and URL as the executor can use them ([`check_store_keys`],
     /// [`check_store_url`]), the error naming where each came from. Checked at start.
     pub fn check(&self) -> Result<(), String> {
+        self.check_for(crate::runtime_service::built_for())
+    }
+
+    /// [`IdentitySettings::check`] for a build of `network`. A production build takes its store
+    /// from its seed only: a store URL or keys from the config, the command line or the
+    /// environment would point it at another network's store, so it refuses to start with one.
+    /// A staging build keeps them for tests and local stores.
+    pub fn check_for(&self, network: ad4m_ldk::network::Network) -> Result<(), String> {
+        if network == ad4m_ldk::network::Network::Production {
+            let set = [
+                (self.store_url.is_some() && self.store_url_source == StoreSource::Config)
+                    .then_some("storeUrl (AD4M_IDENTITY_STORE_URL)"),
+                (self.store_keys_set
+                    || (!self.store_keys.is_empty()
+                        && self.store_keys_source == StoreSource::Config))
+                    .then_some("storeKeys (AD4M_IDENTITY_STORE_KEYS)"),
+            ];
+            if let Some(setting) = set.into_iter().flatten().next() {
+                return Err(format!(
+                    "identity.{setting} is set, and this is a production build: it speaks only to \
+                     the production identity store its seed names, and no setting changes that. \
+                     Remove the setting."
+                ));
+            }
+        }
         check_store_keys(&self.store_keys, self.store_keys_source)?;
         check_store_url(self.store_url.as_deref(), self.store_url_source)?;
         self.audiences().map(|_| ())
@@ -527,7 +557,7 @@ pub fn check_signed_import<T: serde::Serialize>(
 /// through them). A link one of this executor's own agents signed ([`is_local_agent`]) needs
 /// no head the store confirmed within the window, since no revocation this executor has not
 /// seen can be at stake for a link it signs now. A link a caller hands in already signed
-/// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild) is checked as one
+/// (`perspective.addLinkExpression`, `import_perspective`, a migration) is checked as one
 /// from a peer, whichever key signed it — the exemption is the write's, not the key's: the
 /// same key, copied and revoked, may have signed it elsewhere.
 pub fn check_signed_own<T: serde::Serialize>(
@@ -554,7 +584,7 @@ pub(crate) fn is_local_agent(did: &str) -> bool {
         .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
     main.as_deref() == Some(did)
         || crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_user_by_did(did)
             .ok()
             .flatten()
             .is_some()
@@ -1194,6 +1224,49 @@ mod tests {
         assert_eq!(overridden.check(), Ok(()));
     }
 
+    /// A production build takes its store from its seed only; a staging build keeps the settings.
+    #[test]
+    fn a_production_build_refuses_a_configured_store_and_a_staging_build_keeps_it() {
+        use ad4m_ldk::network::Network;
+        let seed = crate::runtime_service::IdentityStoreSeed {
+            url: "https://seed.store".into(),
+            keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
+        };
+        let seeded = IdentitySettings::from_config(&config(None, None), Some(&seed));
+        assert_eq!(seeded.check_for(Network::Production), Ok(()));
+        assert_eq!(seeded.check_for(Network::Staging), Ok(()));
+
+        let url =
+            IdentitySettings::from_config(&config(Some("https://other.store"), None), Some(&seed));
+        let err = url.check_for(Network::Production).unwrap_err();
+        assert!(
+            err.contains("storeUrl") && err.contains("production build"),
+            "{err}"
+        );
+        assert_eq!(url.check_for(Network::Staging), Ok(()));
+
+        let keys = IdentitySettings::from_config(
+            &config(
+                None,
+                Some(&["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]),
+            ),
+            Some(&seed),
+        );
+        let err = keys.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+
+        // An explicit empty list would replace the seed's keys with none: refused too, while a
+        // staging build keeps it.
+        let empty = IdentitySettings::from_config(&config(None, Some(&[])), Some(&seed));
+        assert!(empty.store_keys.is_empty() && empty.store_keys_set);
+        let err = empty.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+        assert_eq!(empty.check_for(Network::Staging), Ok(()));
+        // Absent, the seed's keys stay.
+        assert!(!seeded.store_keys_set);
+        assert_eq!(seeded.store_keys, seed.keys);
+    }
+
     fn config(url: Option<&str>, keys: Option<&[&str]>) -> crate::config::Ad4mConfig {
         let mut config = crate::config::Ad4mConfig::unprepared();
         config.identity_store_url = url.map(String::from);
@@ -1424,7 +1497,7 @@ mod tests {
         let key = crate::identity::head::test_store_key::TestStoreKey::new(1).multikey();
         for source in [StoreSource::Config, StoreSource::Seed] {
             assert_eq!(check_store_keys(&[], source), Ok(()));
-            assert_eq!(check_store_keys(&[key.clone()], source), Ok(()));
+            assert_eq!(check_store_keys(std::slice::from_ref(&key), source), Ok(()));
             for bad in [
                 format!(" {key}"),
                 format!("did:key:{key}"),

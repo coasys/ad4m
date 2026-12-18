@@ -284,6 +284,26 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
         )
     })?;
 
+    // `config.port` may be 0. The file records the port the listener actually
+    // bound, which is what `ad4m-executor init --reset` reads before it wipes
+    // the folder. No data directory: nothing to record (unit tests).
+    let bound = listener
+        .local_addr()
+        .map_err(|e| deno_core::anyhow::anyhow!("the API listener has no local address: {e}"))?;
+    if let Some(dir) = config
+        .app_data_path
+        .as_deref()
+        .filter(|dir| !dir.is_empty())
+    {
+        let path = std::path::Path::new(dir).join("executor-port");
+        std::fs::write(&path, bound.port().to_string()).map_err(|e| {
+            deno_core::anyhow::anyhow!(
+                "cannot record the bound API port in {}: {e}",
+                path.display()
+            )
+        })?;
+    }
+
     // The listeners are bound before these lines. Test harnesses (tests/js startExecutor) take
     // the cleartext "API server starting on" line as the server being ready, so it is logged
     // with and without TLS.
@@ -316,10 +336,7 @@ pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
                 });
         });
     }
-    log::info!(
-        "API server starting on http://{}/api/v1",
-        listener.local_addr()?
-    );
+    log::info!("API server starting on http://{bound}/api/v1");
 
     // The peer address reaches `ws_rpc`: `user.sessionChallenge` budgets by it.
     axum::serve(

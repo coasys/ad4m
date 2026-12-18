@@ -418,6 +418,12 @@ pub struct HandlerMap {
     specs: Vec<MethodSpec>,
 }
 
+impl Default for HandlerMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandlerMap {
     pub fn new() -> Self {
         Self {
@@ -527,6 +533,9 @@ impl HandlerMap {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
+            // An interaction command in it runs a language interaction, so a handler that
+            // can run one (`perspective.mutate`) requires `expression:update` of the session
+            // itself before writing, as `expression.interact` does.
             Ok(()) => {
                 let did = ctx.session.acts_as_did();
                 crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await
@@ -597,6 +606,11 @@ impl HandlerMap {
     /// Number of registered handlers (useful for logging at startup).
     pub fn len(&self) -> usize {
         self.handlers.len()
+    }
+
+    /// Whether no handler is registered.
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
     }
 
     /// Panics, naming them, if any dispatched method has no guard. The API thread builds the

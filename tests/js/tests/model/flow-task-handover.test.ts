@@ -297,8 +297,8 @@ describe("flow task handover — WE-facing API with roles", function () {
     admin = agent.client;
     await admin.runtime.setMultiUserEnabled(true);
 
-    await admin.agent.createUser("alice@handover.local", "pass");
-    await admin.runtime.setUserFreeAccess("alice@handover.local", true);
+    const aliceCreated = await admin.agent.createUser("alice@handover.local", "pass");
+    await admin.runtime.setUserFreeAccess(aliceCreated.did, true);
     const aliceToken = await admin.agent.loginUser("alice@handover.local", "pass");
     alice = new Ad4mClient(baseUrl(agent.apiPort), aliceToken);
     aliceDid = (await alice.agent.me()).did;
