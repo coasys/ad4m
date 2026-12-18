@@ -750,6 +750,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // that never completes expires, and a key the log revoked ends its tenant (AR-05 4.6, 4.8).
     tokio::spawn(async {
         let env = crate::hosting::live::LiveEnv;
+        // A leave that finishes here deletes perspectives, so they must be open first.
+        crate::perspectives::opened().await;
         let mut polls = 0u32;
         loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;

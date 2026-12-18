@@ -480,6 +480,7 @@ macro_rules! ad4m_db_methods {
             fn count_open_invites(&self, now: u64) -> Ad4mDbResult<u32>;
             fn spend_invite(&self, id: &str, tenant_id: &str, now: u64) -> Ad4mDbResult<bool>;
             fn unspend_invite(&self, tenant_id: &str) -> Ad4mDbResult<bool>;
+            fn release_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool>;
             fn revoke_invite(&self, id: &str) -> Ad4mDbResult<bool>;
             fn count_ai_run(&self, tenant_id: &str, day: &str) -> Ad4mDbResult<()>;
             fn ai_runs(&self, tenant_id: &str, day: &str) -> Ad4mDbResult<u64>;

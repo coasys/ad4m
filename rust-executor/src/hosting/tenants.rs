@@ -402,6 +402,20 @@ fn capacity_gate(max_tenants: Option<u32>, freed: u32) -> Result<(), HostRefusal
     Ok(())
 }
 
+/// Held while the capacity is checked and the write that takes the slot is made: two joins that
+/// both passed check 7 earlier cannot both take the last slot.
+static ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Check 7 again and `write` (the insert or the transition that makes a record serve) as one step.
+fn take_slot<R>(
+    max_tenants: Option<u32>,
+    write: impl FnOnce() -> Result<R, HostRefusal>,
+) -> Result<R, HostRefusal> {
+    let _one_at_a_time = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    capacity_gate(max_tenants, 0)?;
+    write()
+}
+
 /// Checks 1 and 3: multi-user mode, and a key log at the store for `did_scid`.
 async fn identity_gate(env: &dyn HostEnv, did_scid: &str) -> Result<(), HostRefusal> {
     if !env.multi_user() {
@@ -413,15 +427,10 @@ async fn identity_gate(env: &dyn HostEnv, did_scid: &str) -> Result<(), HostRefu
     env.log_known(did_scid).await
 }
 
-/// Whether the host takes no more tenants (`HostInfo.full`). A person with a pending join
-/// (`did_scid`) is counted as `host.join` counts them: that join is theirs to retry, so the
-/// host is not full for them.
-pub fn is_full(did_scid: Option<&str>) -> Result<bool, HostRefusal> {
-    let pending = match did_scid {
-        Some(did) => live_tenant_of(did)?.is_some_and(|t| t.state == TenantState::Pending),
-        None => false,
-    };
-    Ok(capacity_gate(policy::current()?.max_tenants, u32::from(pending)).is_err())
+/// Whether the host takes no more tenants (`HostInfo.full`). The answer does not depend on
+/// who asks: `host.join` alone admits a person's own pending join at the cap.
+pub fn is_full() -> Result<bool, HostRefusal> {
+    Ok(capacity_gate(policy::current()?.max_tenants, 0).is_err())
 }
 
 // ---- Join -------------------------------------------------------------------------------
@@ -564,6 +573,30 @@ fn bind_and_announce(
     Ok(())
 }
 
+/// Turns the row `Active` and binds its device to the person. A bind that fails puts the row
+/// back as it was (`row`, in the state it was read in), so no `Active` tenant is left whose
+/// device calls fail, and the next pass or join retries. `false`: the row was not in `from`.
+fn activate_and_bind(
+    env: &dyn HostEnv,
+    row: &TenantRow,
+    from: &[&str],
+    route: &JoinRoute,
+) -> Result<bool, HostRefusal> {
+    if !activate_row(env, row, from)? {
+        return Ok(false);
+    }
+    let active = tenant(&row.id)?
+        .map(|t| t.row)
+        .unwrap_or_else(|| row.clone());
+    if let Err(e) = bind_and_announce(env, &active, route) {
+        db_backend()
+            .transition_tenant(&row.id, &[TenantState::Active.as_str()], row)
+            .map_err(db_err)?;
+        return Err(e);
+    }
+    Ok(true)
+}
+
 /// `host.join` (AR-05 4.5.3): the gate in order, then the record, the key, the person and the
 /// claim. `peer` is the caller's network address.
 pub async fn join(
@@ -643,20 +676,28 @@ pub async fn join(
             KeyStanding::Valid => {
                 if let Some(invite) = &invite {
                     if !db_backend()
-                        .spend_invite(&invite.id, &held.row.id, now)
+                        .spend_invite(&invite.id, &held.row.id, env.now())
                         .map_err(db_err)?
                     {
                         return Err(HostRefusal::InviteInvalid);
                     }
                 }
-                if !activate_row(env, &held.row, &["held"])? {
+                let bound = take_slot(policy.max_tenants, || {
+                    activate_and_bind(env, &held.row, &["held"], &route)
+                });
+                if !matches!(bound, Ok(true)) {
+                    // The join did not happen: this invite is not spent (the invite of a
+                    // concurrent join of the same record stays so).
+                    if let Some(invite) = &invite {
+                        db_backend()
+                            .release_invite(&invite.id, &held.row.id)
+                            .map_err(db_err)?;
+                    }
+                }
+                if !bound? {
                     return Err(HostRefusal::AlreadyATenant);
                 }
                 let device_did = held.row.device_did.clone().unwrap_or_default();
-                let active = tenant(&held.row.id)?
-                    .map(|t| t.row)
-                    .unwrap_or_else(|| held.row.clone());
-                bind_and_announce(env, &active, &route)?;
                 return Ok(JoinResult {
                     join_handle: new_handle(&held.row.id),
                     tenant_id: held.row.id.clone(),
@@ -683,10 +724,11 @@ pub async fn join(
                 previous_device_did: detached.row.device_did.clone().unwrap_or_default(),
             };
             let next = pending_row(&detached.row, None, &route, now);
-            if !db_backend()
-                .transition_tenant(&detached.row.id, &["detached"], &next)
-                .map_err(db_err)?
-            {
+            if !take_slot(policy.max_tenants, || {
+                db_backend()
+                    .transition_tenant(&detached.row.id, &["detached"], &next)
+                    .map_err(db_err)
+            })? {
                 return Err(HostRefusal::AlreadyATenant);
             }
             (next, true)
@@ -706,7 +748,10 @@ pub async fn join(
                 detached_at: None,
                 pending_expires_at: Some(now + PENDING_SECS),
             };
-            if db_backend().insert_tenant(&next).map_err(db_err)? == TenantInsert::LiveExists {
+            let inserted = take_slot(policy.max_tenants, || {
+                db_backend().insert_tenant(&next).map_err(db_err)
+            })?;
+            if inserted == TenantInsert::LiveExists {
                 return Err(HostRefusal::AlreadyATenant);
             }
             (next, false)
@@ -714,7 +759,7 @@ pub async fn join(
     };
     if let Some(invite) = &invite {
         if !db_backend()
-            .spend_invite(&invite.id, &row.id, now)
+            .spend_invite(&invite.id, &row.id, env.now())
             .map_err(db_err)?
         {
             abandon(env, &row).await?;
@@ -745,9 +790,16 @@ pub async fn join(
         Ok(true) => {}
         Ok(false) => {
             // The record changed under this attempt (expired, removed): the key is the only
-            // thing this attempt made that is still its own, and no offer is claimed.
-            env.end_device(&key.1, &key.0)
-                .map_err(HostRefusal::internal)?;
+            // thing this attempt made that is still its own (with the person, for a first
+            // join), and no offer is claimed.
+            if rejoin {
+                env.end_device(&key.1, &key.0)
+                    .map_err(HostRefusal::internal)?;
+            } else {
+                env.undo_first_join(&row.id, Some((&key.1, &key.0)))
+                    .await
+                    .map_err(HostRefusal::internal)?;
+            }
             return Err(HostRefusal::AlreadyATenant);
         }
         Err(e) => {
@@ -854,10 +906,19 @@ async fn sweep_row(
                 Some(device) => env.key_standing(&t.row.did_scid, device).await,
                 None => KeyStanding::Unknown,
             };
+            // The store call took time: the verdict is for the key this row had then, and
+            // counts only while the row is still that attempt.
+            let same = tenant(&t.row.id)?.is_some_and(|f| {
+                f.state == TenantState::Pending
+                    && f.row.device_did == t.row.device_did
+                    && f.row.pending_expires_at == t.row.pending_expires_at
+            });
+            if !same {
+                return Ok(());
+            }
             if standing == KeyStanding::Valid {
-                if activate_row(env, &t.row, &["pending"])? {
-                    let route = JoinRoute::of(&t.row)?;
-                    bind_and_announce(env, &t.row, &route)?;
+                let route = JoinRoute::of(&t.row)?;
+                if activate_and_bind(env, &t.row, &["pending"], &route)? {
                     report.activated.push(t.row.id.clone());
                 }
             } else if t.row.pending_expires_at.is_some_and(|at| at <= now) {
@@ -1120,41 +1181,46 @@ pub async fn admit_claimed_guest(
         Ok(device) => device,
         Err(e) => return ClaimAdmission::Refused(HostRefusal::internal(e)),
     };
-    let held_reason = match policy::current() {
+    let policy = match policy::current() {
+        Ok(policy) => policy,
         Err(e) => return ClaimAdmission::Refused(e),
-        Ok(policy) => {
-            if policy.signup != SignupPolicy::Anyone {
-                Some(HostRefusal::SignupsClosed)
-            } else {
-                capacity_gate(policy.max_tenants, 0).err()
-            }
-        }
     };
     let now = env.now();
-    let state = if held_reason.is_some() {
-        TenantState::Held
-    } else {
-        TenantState::Active
-    };
-    let row = TenantRow {
-        id: guest_did.to_string(),
-        did_scid: did_scid.to_string(),
-        device_key_name: Some(key_name),
-        device_did: Some(device_did),
-        state: state.as_str().into(),
-        joined_via: JoinRoute::GuestClaim.json(),
-        created_at: now,
-        activated_at: (state == TenantState::Active).then_some(now),
-        detached_at: None,
-        pending_expires_at: None,
-    };
-    match db_backend().insert_tenant(&row) {
-        Ok(TenantInsert::Inserted) => {}
-        Ok(TenantInsert::LiveExists) => {
-            return ClaimAdmission::Refused(HostRefusal::AlreadyATenant)
+    // The capacity is checked and the record inserted as one step: a guest that finds the host
+    // full is held, and no two guests take the last slot.
+    let (row, held_reason) = {
+        let _one_at_a_time = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let held_reason = if policy.signup != SignupPolicy::Anyone {
+            Some(HostRefusal::SignupsClosed)
+        } else {
+            capacity_gate(policy.max_tenants, 0).err()
+        };
+        let state = if held_reason.is_some() {
+            TenantState::Held
+        } else {
+            TenantState::Active
+        };
+        let row = TenantRow {
+            id: guest_did.to_string(),
+            did_scid: did_scid.to_string(),
+            device_key_name: Some(key_name),
+            device_did: Some(device_did),
+            state: state.as_str().into(),
+            joined_via: JoinRoute::GuestClaim.json(),
+            created_at: now,
+            activated_at: (state == TenantState::Active).then_some(now),
+            detached_at: None,
+            pending_expires_at: None,
+        };
+        match db_backend().insert_tenant(&row) {
+            Ok(TenantInsert::Inserted) => {}
+            Ok(TenantInsert::LiveExists) => {
+                return ClaimAdmission::Refused(HostRefusal::AlreadyATenant)
+            }
+            Err(e) => return ClaimAdmission::Refused(db_err(e)),
         }
-        Err(e) => return ClaimAdmission::Refused(db_err(e)),
-    }
+        (row, held_reason)
+    };
     if let Some(device) = &row.device_did {
         if let Err(e) = env.bind_device(device, did_scid, now) {
             return ClaimAdmission::Refused(HostRefusal::internal(e));

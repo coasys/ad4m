@@ -112,7 +112,6 @@ pub struct HostInfo {
     pub signup: Signup,
     pub name: String,
     pub run_by_coasys: bool,
-    pub full: bool,
 }
 
 impl HostInfo {
@@ -121,9 +120,6 @@ impl HostInfo {
         if !self.multi_user {
             return Some(format!("{} does not take other people.", self.name));
         }
-        if self.full {
-            return Some(format!("{} is full. Try another host.", self.name));
-        }
         if self.signup == Signup::NoOne {
             return Some(format!("{} is not taking new people.", self.name));
         }
@@ -131,10 +127,11 @@ impl HostInfo {
     }
 }
 
-/// `host.info` of the host behind `rpc`, asked as the person `did_scid`.
-pub async fn info<H: ExecutorRpc>(rpc: &H, did_scid: &str) -> Result<HostInfo, String> {
+/// `host.info` of the host behind `rpc`. Whether the host is full is not read: `host.join`
+/// admits the person's own pending join and answers `host-full` to anyone else.
+pub async fn info<H: ExecutorRpc>(rpc: &H) -> Result<HostInfo, String> {
     let answer = rpc
-        .call("host.info", json!({ "didScid": did_scid }))
+        .call("host.info", json!({}))
         .await
         .map_err(|e| unreachable_host(&e))?;
     serde_json::from_value(answer).map_err(|e| {
@@ -463,24 +460,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_that_is_closed_full_or_not_a_host_says_why() {
-        let info = |multi_user, signup, full| HostInfo {
+        let info = |multi_user, signup| HostInfo {
             multi_user,
             signup,
             name: "Garden host".into(),
             run_by_coasys: false,
-            full,
         };
-        assert_eq!(info(true, Signup::Anyone, false).refuses(), None);
-        assert_eq!(info(true, Signup::ByInvite, false).refuses(), None);
-        assert!(info(true, Signup::NoOne, false)
+        assert_eq!(info(true, Signup::Anyone).refuses(), None);
+        assert_eq!(info(true, Signup::ByInvite).refuses(), None);
+        assert!(info(true, Signup::NoOne)
             .refuses()
             .unwrap()
             .contains("not taking new people"));
-        assert!(info(true, Signup::Anyone, true)
-            .refuses()
-            .unwrap()
-            .contains("is full"));
-        assert!(info(false, Signup::Anyone, false)
+        assert!(info(false, Signup::Anyone)
             .refuses()
             .unwrap()
             .contains("does not take other people"));
@@ -497,22 +489,19 @@ mod tests {
         assert!(read.run_by_coasys);
         assert_eq!(
             host.asked.borrow()[0],
-            ("host.info".to_string(), json!({ "didScid": "did:scid:x" })),
-            "the host is asked as the person, so their pending join is not counted against the cap"
+            ("host.info".to_string(), json!({})),
+            "host.info is asked as no one: its answer does not depend on who asks"
         );
     }
 
     async fn info_of(host: &FakeHost) -> HostInfo {
-        info(host, "did:scid:x").await.unwrap()
+        info(host).await.unwrap()
     }
 
     #[tokio::test]
     async fn an_answer_that_is_not_host_info_is_not_a_host() {
         let host = FakeHost::new(vec![("host.info", Ok(json!({ "hello": 1 })))]);
-        assert!(info(&host, "did:scid:x")
-            .await
-            .unwrap_err()
-            .contains("not a host"));
+        assert!(info(&host).await.unwrap_err().contains("not a host"));
         let down = FakeHost::new(vec![(
             "host.info",
             Err(RpcError {
@@ -520,10 +509,7 @@ mod tests {
                 message: "down".into(),
             }),
         )]);
-        assert!(info(&down, "did:scid:x")
-            .await
-            .unwrap_err()
-            .contains("Can't reach"));
+        assert!(info(&down).await.unwrap_err().contains("Can't reach"));
     }
 
     #[test]

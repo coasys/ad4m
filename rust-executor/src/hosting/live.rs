@@ -55,33 +55,58 @@ async fn delete_tenant_data(did: Option<&str>) -> Result<LeaveResult, String> {
         }
         let others: Vec<String> = owners.into_iter().filter(|o| *o != did).collect();
         if others.is_empty() {
-            crate::perspectives::remove_perspective(&handle.uuid).await;
+            remove_gone(db, &handle.uuid).await?;
+            left.removed_perspectives += 1;
+        } else if leave_shared(&handle, &did).await? {
+            // The other owners left meanwhile: the last one out deletes the perspective.
+            remove_gone(db, &handle.uuid).await?;
             left.removed_perspectives += 1;
         } else {
-            leave_shared(&handle, others).await?;
             left.left_shared_perspectives += 1;
         }
     }
     Ok(left)
 }
 
-/// Takes the tenant out of the owners of a perspective that keeps `others`.
-async fn leave_shared(
-    handle: &crate::types::PerspectiveHandle,
-    others: Vec<String>,
-) -> Result<(), String> {
+/// Removes the perspective `uuid`. `remove_perspective` logs a failed row delete and goes on; a
+/// row that is still there is not removed, and the leave ends in an error to retry.
+async fn remove_gone(db: &dyn crate::db_backend::DbBackend, uuid: &str) -> Result<(), String> {
+    crate::perspectives::remove_perspective(uuid).await;
+    if db
+        .get_all_perspectives()
+        .map_err(db_error)?
+        .iter()
+        .any(|h| h.uuid == uuid)
+    {
+        return Err(format!("perspective {uuid} was not deleted"));
+    }
+    Ok(())
+}
+
+/// Takes the tenant out of the owners of a perspective that keeps other owners. The owners are
+/// read again where the write happens, so an owner added meanwhile stays. Answers whether no
+/// owner is left after it (the others left meanwhile), which the caller deletes.
+async fn leave_shared(handle: &crate::types::PerspectiveHandle, did: &str) -> Result<bool, String> {
+    let without = |h: &mut crate::types::PerspectiveHandle| {
+        if let Some(owners) = h.owners.as_mut() {
+            owners.retain(|o| o != did);
+        }
+    };
     if crate::perspectives::get_perspective(&handle.uuid).is_some() {
-        crate::perspectives::update_perspective_with(&handle.uuid, |h| {
-            h.owners = Some(others);
-        })
-        .await
-        .map(|_| ())
+        crate::perspectives::update_perspective_with(&handle.uuid, without)
+            .await
+            .map(|h| h.is_unowned())
     } else {
-        let mut handle = handle.clone();
-        handle.owners = Some(others);
-        crate::db_backend::db_backend()
-            .update_perspective(&handle)
-            .map_err(db_error)
+        let db = crate::db_backend::db_backend();
+        let mut current = db
+            .get_all_perspectives()
+            .map_err(db_error)?
+            .into_iter()
+            .find(|h| h.uuid == handle.uuid)
+            .unwrap_or_else(|| handle.clone());
+        without(&mut current);
+        db.update_perspective(&current).map_err(db_error)?;
+        Ok(current.is_unowned())
     }
 }
 
@@ -141,21 +166,38 @@ impl HostEnv for LiveEnv {
         // tasks, AI sessions and billing rows over, as a re-key does. A rejoin with no kept
         // account is made as a first join is.
         let previous = previous_did.filter(|old| !old.is_empty() && *old != did);
-        let rekeyed = match previous {
-            Some(old) => db.rekey_user(old, &did).map_err(db_error)?,
-            None => false,
-        };
-        if !rekeyed {
-            db.add_user(&did, None, None).map_err(db_error)?;
-        }
-        if let Some(old) = previous.filter(|_| rekeyed) {
-            let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], &did).await;
-            if !failed.is_empty() {
-                return Err(format!(
-                    "the kept data did not move to the new key: {}",
-                    failed.join("; ")
-                ));
+        let made = async {
+            let rekeyed = match previous {
+                Some(old) => db.rekey_user(old, &did).map_err(db_error)?,
+                None => false,
+            };
+            if !rekeyed {
+                db.add_user(&did, None, None).map_err(db_error)?;
             }
+            if let Some(old) = previous.filter(|_| rekeyed) {
+                let failed =
+                    crate::identity::rekey::move_from_retired(&[old.to_string()], &did).await;
+                if !failed.is_empty() {
+                    // The kept data stays with the old key and so does its account, where a
+                    // retry of the join looks for both.
+                    if let Err(e) = db.rekey_user(&did, old) {
+                        log::error!("the account of {old} did not return from {did}: {e}");
+                    }
+                    return Err(format!(
+                        "the kept data did not move to the new key: {}",
+                        failed.join("; ")
+                    ));
+                }
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        // The key belongs to no record yet: a failed make leaves none behind.
+        if let Err(e) = made {
+            if let Err(end) = self.end_device(&did, &name) {
+                log::warn!("the key {did} of a failed join did not end: {end}");
+            }
+            return Err(e);
         }
         Ok((name, did))
     }
@@ -306,6 +348,45 @@ mod tests {
             .into_iter()
             .find(|h| h.uuid == uuid)
             .map(|h| h.owners.unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn leaving_a_shared_perspective_keeps_an_owner_added_since_the_list_was_read() {
+        ensure_db_init();
+        let read = owned_by("shared-late", &["did:key:leaver-l1", "did:key:other-l1"]);
+        // An owner joins after `read` was taken.
+        let mut now = read.clone();
+        now.owners = Some(vec![
+            "did:key:leaver-l1".into(),
+            "did:key:other-l1".into(),
+            "did:key:late-l1".into(),
+        ]);
+        crate::db_backend::db_backend()
+            .update_perspective(&now)
+            .unwrap();
+        assert!(!leave_shared(&read, "did:key:leaver-l1").await.unwrap());
+        assert_eq!(
+            owners_of(&read.uuid),
+            Some(vec![
+                "did:key:other-l1".to_string(),
+                "did:key:late-l1".to_string()
+            ])
+        );
+    }
+
+    /// Two tenants that leave one perspective at once both read both owners: the one that writes
+    /// second finds no owner left and answers so, for the caller to delete the perspective.
+    #[tokio::test]
+    async fn the_last_owner_to_leave_a_shared_perspective_is_told_none_is_left() {
+        ensure_db_init();
+        let read = owned_by("shared-last", &["did:key:first-l2", "did:key:second-l2"]);
+        assert!(!leave_shared(&read, "did:key:first-l2").await.unwrap());
+        assert_eq!(
+            owners_of(&read.uuid),
+            Some(vec!["did:key:second-l2".into()])
+        );
+        assert!(leave_shared(&read, "did:key:second-l2").await.unwrap());
+        assert_eq!(owners_of(&read.uuid), Some(vec![]));
     }
 
     /// A tenant's record `tenant` with the device `did`, its `users` account, and three
@@ -527,6 +608,151 @@ mod tests {
         assert!(db.get_user_by_did(old).unwrap().is_none());
         assert!(db.get_user_by_did(&new).unwrap().is_some());
         assert_eq!(db.get_agent_credits(&new).unwrap(), 7.5);
+    }
+
+    /// The host a rejoin runs against: the real keys and accounts (`LiveEnv`), a store that knows
+    /// every identity and a claim that always succeeds.
+    struct RejoinEnv;
+
+    #[async_trait]
+    impl HostEnv for RejoinEnv {
+        fn now(&self) -> u64 {
+            1_000
+        }
+        fn multi_user(&self) -> bool {
+            true
+        }
+        async fn log_known(&self, _did_scid: &str) -> Result<(), HostRefusal> {
+            Ok(())
+        }
+        async fn make_device(
+            &self,
+            tenant_id: &str,
+            previous_did: Option<&str>,
+        ) -> Result<(String, String), String> {
+            LiveEnv.make_device(tenant_id, previous_did).await
+        }
+        async fn claim(&self, _device_did: &str, _offer: &str) -> Result<ClaimFacts, HostRefusal> {
+            Ok(ClaimFacts {
+                is_node: true,
+                expires: 1_300,
+            })
+        }
+        async fn key_standing(&self, _did_scid: &str, _device_did: &str) -> KeyStanding {
+            KeyStanding::Unknown
+        }
+        fn bind_device(&self, _device_did: &str, _did_scid: &str, _now: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String> {
+            LiveEnv.end_device(device_did, key_name)
+        }
+        async fn undo_first_join(
+            &self,
+            tenant_id: &str,
+            device: Option<(&str, &str)>,
+        ) -> Result<(), String> {
+            LiveEnv.undo_first_join(tenant_id, device).await
+        }
+        fn guest_device(&self, guest_did: &str) -> Result<(String, String), String> {
+            LiveEnv.guest_device(guest_did)
+        }
+        async fn leave_person(
+            &self,
+            tenant_id: &str,
+            keep_data: bool,
+        ) -> Result<LeaveResult, String> {
+            LiveEnv.leave_person(tenant_id, keep_data).await
+        }
+        fn emit(&self, _event: HostEvent) {}
+    }
+
+    /// A rejoin with kept data whose final AI sweep fails answers an error and leaves the
+    /// account and the sessions with the key the record names; the retried join then finds the
+    /// account (its credits) and moves it and the sessions to the new key.
+    #[tokio::test]
+    async fn a_rejoin_whose_final_sweep_fails_keeps_the_account_for_the_retry() {
+        use crate::hosting::policy::{self, HostPolicyPatch, SignupPolicy};
+        use crate::hosting::tenants::{join, JoinRequest, RateLimiter};
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let db = crate::db_backend::db_backend();
+        crate::db::Ad4mDb::with_global_instance(|db| db.clear_hosting_for_test().unwrap());
+        policy::set(HostPolicyPatch {
+            signup: Some(SignupPolicy::Anyone),
+            max_tenants: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let scid = ad4m_hash_chain::hash_bytes(b"rejoin-flow");
+        let old = "did:key:rejoin-flow-old";
+        db.add_user(old, None, None).unwrap();
+        db.set_agent_credits(old, 7.5).unwrap();
+        db.create_ai_session(&crate::ai_sessions::types::AiSession {
+            id: "rejoin-flow-session".into(),
+            owner_did: Some(old.into()),
+            title: "kept".into(),
+            model: None,
+            default_perspective: None,
+            library_perspective: None,
+            capabilities: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        db.insert_tenant(&crate::db::TenantRow {
+            id: "t-rejoin-flow".into(),
+            did_scid: ad4m_identity_core::did_of(&scid),
+            device_key_name: None,
+            device_did: Some(old.into()),
+            state: "detached".into(),
+            joined_via: "{\"kind\":\"anyone\"}".into(),
+            created_at: 1,
+            activated_at: Some(1),
+            detached_at: Some(2),
+            pending_expires_at: None,
+        })
+        .unwrap();
+        let request = || JoinRequest {
+            did_scid: ad4m_identity_core::did_of(&scid),
+            offer: ad4m_identity_core::link::OfferString {
+                store: "https://store.test".into(),
+                scid: scid.clone(),
+                offer_id: bs58::encode([5u8; 16]).into_string(),
+                s: bs58::encode([7u8; 32]).into_string(),
+            }
+            .encode(),
+            invite_secret: None,
+            join_handle: None,
+        };
+        let limiter = RateLimiter::new(1000, 3600);
+
+        crate::ai_sessions::store::FAILING_SWEEPS.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(join(&RejoinEnv, &limiter, "10.0.0.1", request(), None)
+            .await
+            .is_err());
+        assert_eq!(db.get_agent_credits(old).unwrap(), 7.5, "the account stays");
+        assert!(db
+            .get_ai_session(Some(old), "rejoin-flow-session")
+            .unwrap()
+            .is_some());
+
+        let joined = join(&RejoinEnv, &limiter, "10.0.0.1", request(), None)
+            .await
+            .unwrap();
+        let new = joined.device_did;
+        assert_ne!(new, old);
+        assert!(db.get_user_by_did(old).unwrap().is_none());
+        assert_eq!(db.get_agent_credits(&new).unwrap(), 7.5);
+        assert!(db
+            .get_ai_session(Some(&new), "rejoin-flow-session")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_ai_session(Some(old), "rejoin-flow-session")
+            .unwrap()
+            .is_none());
     }
 
     /// A first join makes the account of the new key, with no email and no password.

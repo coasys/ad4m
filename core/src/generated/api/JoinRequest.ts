@@ -17,4 +17,4 @@ inviteSecret: string | null,
  * attempt that got the handle may replace a pending record before it expires, so an
  * offer replayed by someone else cannot cancel a join in progress.
  */
-joinHandle?: string | null, };
+joinHandle?: string, };

@@ -608,8 +608,9 @@ them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connecti
 `host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
 the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
 the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
-an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed, full
-or not a host is refused before the person unlocks anything.
+an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed or not
+a host is refused before the person unlocks anything. `host.info` takes no identity; a full host
+refuses at `host.join`.
 
 **Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
 `https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`

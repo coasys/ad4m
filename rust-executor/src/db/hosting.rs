@@ -342,6 +342,15 @@ impl Ad4mDb {
         )? > 0)
     }
 
+    /// Makes the invite `id` that `tenant_id` spent usable again, and no other invite of the
+    /// tenant. `false` when `tenant_id` did not spend it.
+    pub fn release_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool> {
+        Ok(self.conn.execute(
+            "UPDATE host_invites SET used_by = NULL WHERE id = ?1 AND used_by = ?2",
+            params![id, tenant_id],
+        )? == 1)
+    }
+
     /// Revokes an invite that nobody used. `false` for an unknown or used one.
     pub fn revoke_invite(&self, id: &str) -> Ad4mDbResult<bool> {
         Ok(self.conn.execute(
@@ -601,6 +610,32 @@ mod tests {
             !db.revoke_invite("i1").unwrap(),
             "a used invite is not revoked"
         );
+    }
+
+    #[test]
+    fn releasing_an_invite_leaves_the_other_invites_a_tenant_spent() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        for id in ["i1", "i2"] {
+            db.insert_invite(&InviteRow {
+                id: id.into(),
+                secret_hash: vec![id.as_bytes()[1]; 32],
+                created_by: "op".into(),
+                created_at: 1,
+                expires_at: 100,
+                used_by: None,
+                revoked: false,
+                note: None,
+            })
+            .unwrap();
+            assert!(db.spend_invite(id, "t-1", 50).unwrap());
+        }
+        assert!(!db.release_invite("i2", "t-9").unwrap(), "not its spender");
+        assert!(db.release_invite("i2", "t-1").unwrap());
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
+            Some("t-1")
+        );
+        assert_eq!(db.invite("i2").unwrap().unwrap().used_by, None);
     }
 
     #[test]
