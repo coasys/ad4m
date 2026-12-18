@@ -5,7 +5,7 @@
 //!
 //! A [`ShaclFlow`] is the flow definition — states, transitions, consensus
 //! rules — stored on the perspective as links and registered with
-//! [`FlowApi::add_flow`] (`perspective.addSdna`, `sdnaType: "flow"`). A
+//! [`FlowApi::add_flow`] (a `perspective.linkMutations` diff). A
 //! [`FlowInstance`] wraps a `FlowInstance` graph record plus its parsed
 //! definition: `start` mints or reuses the record, `find_all` reads them,
 //! and `propose_transition` / `accept_proposal` / `reject_proposal` are the
@@ -84,8 +84,8 @@ pub struct FlowState {
     pub consensus_rule: Option<ConsensusRule>,
 }
 
-/// A state edge — TS `FlowTransition`. The executor's serde keeps the
-/// snake_case field names; that is the shape `addSdna` parses.
+/// A state edge — TS `FlowTransition`. The executor's `SHACLFlow` serde
+/// keeps the snake_case field names; that is its flow JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowTransition {
     pub action_name: String,
@@ -96,7 +96,7 @@ pub struct FlowTransition {
 }
 
 /// A flow definition — TS `SHACLFlow`, executor `SHACLFlow`. Serializes to
-/// the JSON `perspective.addSdna` parses for `sdnaType: "flow"`.
+/// the executor's `SHACLFlow` JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShaclFlow {
     pub name: String,
@@ -316,7 +316,11 @@ impl ShaclFlow {
             format!("literal:string:{}", urlencoding::encode(&v.to_string()))
         };
 
-        push(&flow_uri, "rdf://type", "ad4m://Flow".to_string());
+        push(
+            &flow_uri,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow".to_string(),
+        );
         push(&flow_uri, "ad4m://flowName", lit(&self.name)?);
         if let Some(h) = self
             .interpretation_hint
@@ -356,7 +360,11 @@ impl ShaclFlow {
         for state in &self.states {
             let state_uri = self.state_uri(&state.name);
             push(&flow_uri, "ad4m://hasState", state_uri.clone());
-            push(&state_uri, "rdf://type", "ad4m://FlowState".to_string());
+            push(
+                &state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState".to_string(),
+            );
             push(&state_uri, "ad4m://stateName", lit(&state.name)?);
             push(
                 &state_uri,
@@ -397,7 +405,7 @@ impl ShaclFlow {
             push(&flow_uri, "ad4m://hasTransition", transition_uri.clone());
             push(
                 &transition_uri,
-                "rdf://type",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 "ad4m://FlowTransition".to_string(),
             );
             push(
@@ -459,7 +467,7 @@ fn js_number_string(v: f64) -> String {
 /// definition does not own (a receipt index, for one), so replacing a
 /// definition removes only these from it.
 const FLOW_LEVEL_PREDICATES: &[&str] = &[
-    "rdf://type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "ad4m://flowName",
     "ad4m://interpretationHint",
     "ad4m://inputTypes",
@@ -476,7 +484,7 @@ const FLOW_LEVEL_PREDICATES: &[&str] = &[
 /// plus the retired `ad4m://stateCheck`, so a re-add still clears it from
 /// an older definition.
 const STATE_AND_TRANSITION_PREDICATES: &[&str] = &[
-    "rdf://type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "ad4m://stateName",
     "ad4m://stateValue",
     "ad4m://interpretationHint",
@@ -490,17 +498,19 @@ const STATE_AND_TRANSITION_PREDICATES: &[&str] = &[
     "ad4m://transitionActions",
 ];
 
-/// The `rdf://type` targets [`ShaclFlow::to_links`] writes. Other types on
+/// The `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` targets [`ShaclFlow::to_links`] writes. Other types on
 /// the same URIs belong to the application.
 const DEFINITION_TYPES: &[&str] = &["ad4m://Flow", "ad4m://FlowState", "ad4m://FlowTransition"];
 
 /// Whether a stored link is part of a flow definition: its predicate is
-/// one of `predicates` and, for `rdf://type`, its target is a definition
+/// one of `predicates` and, for `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, its target is a definition
 /// type — so a re-add never removes an application's own classification
-/// (`rdf://type app://Auditable`) of the flow, a state or a transition.
+/// (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type app://Auditable`) of the flow, a state or a transition.
 fn is_definition_link(link: &LinkExpression, predicates: &[&str]) -> bool {
     match link.data.predicate.as_deref() {
-        Some("rdf://type") => DEFINITION_TYPES.contains(&link.data.target.as_str()),
+        Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            DEFINITION_TYPES.contains(&link.data.target.as_str())
+        }
         Some(p) => predicates.contains(&p),
         None => false,
     }
@@ -668,17 +678,6 @@ pub struct FlowApi {
     uuid: String,
 }
 
-/// The hardwired `FlowInstance` class shape — identical bytes to the
-/// executor's `hardwired_sdna/flow_instance.json`, so registering it writes
-/// the shape the engine itself would (the TS/Rust parity tests lock these).
-/// Bundled inside the crate: a published `ad4m-client` cannot reach the
-/// executor's file, and `sdna_matches_the_executor`s test keeps the copies
-/// in step where the repo is present.
-const FLOW_INSTANCE_SDNA: &str = include_str!("sdna/flow_instance.json");
-/// The hardwired `FlowTransitionProposal` class shape — bundled like
-/// [`FLOW_INSTANCE_SDNA`].
-const FLOW_TRANSITION_PROPOSAL_SDNA: &str = include_str!("sdna/flow_transition_proposal.json");
-
 impl FlowApi {
     pub fn new(ws: &Arc<WsRpcClient>, uuid: impl Into<String>) -> Self {
         Self {
@@ -725,8 +724,8 @@ impl FlowApi {
     /// `perspective.linkMutations`. An unchanged re-add writes nothing.
     ///
     /// The runtime classes (`FlowInstance`, `FlowTransitionProposal`) are
-    /// not registered here — TS leaves that to `FlowInstance.start`'s
-    /// `registerAll`, which [`ensure_flow_classes`] mirrors.
+    /// not registered here or anywhere in the client: the executor
+    /// hard-wires them and registers each before its first instance write.
     pub async fn add_flow(&self, name: &str, flow: &ShaclFlow) -> Result<()> {
         let name_literal = Literal::from_string(name.to_string()).to_url()?;
         let flow_uri = flow.flow_uri();
@@ -926,33 +925,6 @@ impl FlowApi {
         Ok(out)
     }
 
-    /// Register the hardwired `FlowInstance` + `FlowTransitionProposal`
-    /// classes — `FlowInstance.start`'s write path (`registerAll`), a single
-    /// batched `perspective.addSdna` the executor no-ops when present.
-    async fn ensure_flow_classes(&self) -> Result<()> {
-        self.ws
-            .call::<Value>(
-                "perspective.addSdna",
-                json!({
-                    "uuid": self.uuid,
-                    "entries": [
-                        {
-                            "name": "FlowInstance",
-                            "sdnaType": "subject_class",
-                            "shaclJson": FLOW_INSTANCE_SDNA,
-                        },
-                        {
-                            "name": "FlowTransitionProposal",
-                            "sdnaType": "subject_class",
-                            "shaclJson": FLOW_TRANSITION_PROPOSAL_SDNA,
-                        },
-                    ],
-                }),
-            )
-            .await?;
-        Ok(())
-    }
-
     /// `perspective.flowStates` — this agent's derived state per instance.
     /// `None` asks for every instance the agent has derived.
     pub async fn flow_states(&self, instances: Option<&[String]>) -> Result<Vec<FlowStateEntry>> {
@@ -978,6 +950,12 @@ impl FlowApi {
     /// `perspective.proposeFlowTransition` — propose (or co-sign an
     /// equivalent open proposal of) an edge out of the instance's derived
     /// state.
+    ///
+    /// The executor refuses a move it forbids with code 409. The call then
+    /// fails with an [`RpcCallError`](crate::ws_rpc::RpcCallError) whose `data`
+    /// has a `kind` (`not-reachable`, `guard-unmet`, `contested`, ...) and the
+    /// facts behind it. Read it with `err.downcast_ref::<RpcCallError>()`. A
+    /// failure that is no refusal has code 500 and no `data`.
     pub async fn propose_flow_transition(
         &self,
         instance_uri: &str,
@@ -1000,7 +978,8 @@ impl FlowApi {
     }
 
     /// `perspective.acceptFlowProposal` — count this agent's DID toward a
-    /// proposal's quorum; fires the transition at it.
+    /// proposal's quorum; fires the transition at it. A refusal fails like
+    /// [`propose_flow_transition`](Self::propose_flow_transition).
     pub async fn accept_flow_proposal(&self, proposal_uri: &str) -> Result<Vec<FlowFireOutcome>> {
         self.ws
             .call(
@@ -1011,7 +990,8 @@ impl FlowApi {
     }
 
     /// `perspective.rejectFlowProposal` — withdraw this agent's links from a
-    /// proposal; resolves to how many were retracted.
+    /// proposal; resolves to how many were retracted. A refusal fails like
+    /// [`propose_flow_transition`](Self::propose_flow_transition).
     pub async fn reject_flow_proposal(&self, proposal_uri: &str) -> Result<u64> {
         let result: Value = self
             .ws
@@ -1107,8 +1087,8 @@ impl FlowInstance {
 
     /// `FlowInstance.start` — mint a new run of `flow_name` on `subject`,
     /// or return the one already running (earliest record, `createdAt` then
-    /// `id`). Registers the hardwired runtime classes on first call; refuses
-    /// an unknown flow or one with zero states, as TS does.
+    /// `id`). Refuses an unknown flow or one with zero states, as TS does.
+    /// The executor registers the runtime classes before the first write.
     pub async fn start(api: &FlowApi, flow_name: &str, subject: &str) -> Result<Self> {
         let flow = api
             .get_flow(flow_name)
@@ -1119,7 +1099,6 @@ impl FlowInstance {
                 "Flow \"{flow_name}\" has no states — FlowInstance.start is for stateful flows only; zero-state flows fire via the atomic-action path"
             ));
         }
-        api.ensure_flow_classes().await?;
 
         let model = Self::model(api);
         let mut existing = model
@@ -1151,21 +1130,18 @@ impl FlowInstance {
         let mut props = Map::new();
         props.insert("flowUri".into(), Value::from(flow.flow_uri()));
         props.insert("subject".into(), Value::from(subject));
-        let created = model
+        let id = model
             .create(props, crate::model::CreateOptions::default())
             .await?;
         // The hydrated record: the create reply carries the URI; fetch the
         // instance for its synthesized fields (`createdAt`).
-        let record = model
-            .get(&created.base_uri, None)
-            .await?
-            .unwrap_or_else(|| {
-                json!({
-                    "id": created.base_uri,
-                    "flowUri": flow.flow_uri(),
-                    "subject": subject,
-                })
-            });
+        let record = model.get(&id, None).await?.unwrap_or_else(|| {
+            json!({
+                "id": id,
+                "flowUri": flow.flow_uri(),
+                "subject": subject,
+            })
+        });
         Ok(Self {
             api: api.clone(),
             state_name: Some(flow.states[0].name.clone()),
@@ -1556,8 +1532,8 @@ mod tests {
     /// are not in the new definition go — through one
     /// `perspective.linkMutations` — including a stale `flow_uri` mapping
     /// left by an earlier namespace and a retired `stateCheck`, while
-    /// non-definition links on the same URIs (an app's label, the
-    /// addSdna-era `ad4m://sdna` link) stay.
+    /// non-definition links on the same URIs (an app's label, a legacy
+    /// `ad4m://sdna` link) stay.
     #[tokio::test]
     async fn re_adding_a_flow_replaces_the_stored_definition() {
         use crate::testkit::{FakeExecutor, LinkStore};
@@ -1570,10 +1546,18 @@ mod tests {
         let mut store = LinkStore::default();
         store.seed("ad4m://self", "ad4m://has_flow", &name_lit);
         store.seed(&name_lit, "ad4m://flow_uri", "old://FFlow");
-        store.seed("old://FFlow", "rdf://type", "ad4m://Flow");
+        store.seed(
+            "old://FFlow",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        );
         store.seed(&name_lit, "ad4m://sdna", "literal:string:");
         store.seed("new://FFlow", "ad4m://hasState", "new://F.S1");
-        store.seed("new://F.S1", "rdf://type", "ad4m://FlowState");
+        store.seed(
+            "new://F.S1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://FlowState",
+        );
         store.seed("new://F.S1", "ad4m://stateName", &enc_str("S1"));
         store.seed("new://F.S1", "ad4m://stateValue", "literal:number:1");
         store.seed("new://F.S1", "ad4m://consensusRule", &enc_str("{\"n\":2}"));
@@ -1609,13 +1593,13 @@ mod tests {
             async move { api.add_flow("F", &flow).await }
         });
         let mut saw_mutations = 0;
-        let mut saw_add_sdna = false;
+        let mut saw_register_shapes = false;
         loop {
             tokio::select! {
                 req = server.next_request() => {
                     match req["type"].as_str() {
                         Some("perspective.linkMutations") => saw_mutations += 1,
-                        Some("perspective.addSdna") => saw_add_sdna = true,
+                        Some("perspective.registerShapes") => saw_register_shapes = true,
                         _ => {}
                     }
                     match store.handle(&req) {
@@ -1632,8 +1616,8 @@ mod tests {
             "re-registering must write the diff through perspective.linkMutations"
         );
         assert!(
-            !saw_add_sdna,
-            "TS addFlow writes links itself; addSdna is the subject-class path"
+            !saw_register_shapes,
+            "TS addFlow writes links itself; registerShapes is the class-registration path"
         );
 
         let triples: BTreeSet<(String, String, String)> = store.triples().into_iter().collect();
@@ -1661,7 +1645,7 @@ mod tests {
         )));
         assert!(triples.contains(&(
             "old://FFlow".into(),
-            "rdf://type".into(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
             "ad4m://Flow".into()
         )));
         // Non-definition links on the same URIs stay.
@@ -1745,7 +1729,7 @@ mod tests {
         assert_eq!(round(&api, &server, &mut store, &flow).await, 0);
     }
 
-    /// Re-adding a flow keeps the application's own `rdf://type` links on
+    /// Re-adding a flow keeps the application's own `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` links on
     /// the flow and state URIs: only the definition types are the
     /// definition's to replace, so an unchanged re-add writes nothing.
     #[tokio::test]
@@ -1790,8 +1774,16 @@ mod tests {
         }
 
         assert_eq!(add(&api, &server, &mut store, &flow).await, 1);
-        store.seed(&flow.flow_uri(), "rdf://type", "app://Auditable");
-        store.seed(&flow.state_uri("S1"), "rdf://type", "app://Milestone");
+        store.seed(
+            &flow.flow_uri(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Auditable",
+        );
+        store.seed(
+            &flow.state_uri("S1"),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Milestone",
+        );
         assert_eq!(
             add(&api, &server, &mut store, &flow).await,
             0,
@@ -1800,12 +1792,12 @@ mod tests {
         let triples = store.triples();
         assert!(triples.contains(&(
             "new://FFlow".into(),
-            "rdf://type".into(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
             "app://Auditable".into()
         )));
         assert!(triples.contains(&(
             "new://F.S1".into(),
-            "rdf://type".into(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
             "app://Milestone".into()
         )));
     }
@@ -1978,33 +1970,5 @@ mod tests {
             assert!(is_missing_shape_error(msg), "{msg}");
         }
         assert!(!is_missing_shape_error("connection reset"));
-    }
-
-    /// The bundled hardwired class JSONs must stay byte-identical with the
-    /// executor's — both sides register the same shape, so any drift in
-    /// either direction changes what a perspective holds. Repo-only: in the
-    /// packaged crate the executor's tree is absent and the check is out of
-    /// place (the `include_str!`s above are what a publish compiles).
-    #[test]
-    fn bundled_sdna_matches_the_executors() {
-        let executor_sdna = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../rust-executor/src/perspectives/hardwired_sdna");
-        if !executor_sdna.is_dir() {
-            eprintln!("SKIP: executor tree not present (packaged crate)");
-            return;
-        }
-        for (bundled, executor_file) in [
-            (FLOW_INSTANCE_SDNA, "flow_instance.json"),
-            (
-                FLOW_TRANSITION_PROPOSAL_SDNA,
-                "flow_transition_proposal.json",
-            ),
-        ] {
-            let theirs = std::fs::read_to_string(executor_sdna.join(executor_file)).unwrap();
-            assert_eq!(
-                bundled, theirs,
-                "{executor_file}: bundled copy drifted from the executor's"
-            );
-        }
     }
 }

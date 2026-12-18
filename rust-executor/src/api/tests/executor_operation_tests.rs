@@ -281,26 +281,31 @@ async fn a_user_reads_only_their_own_compute_log() {
     Ad4mDb::init_global_instance(":memory:").unwrap();
     let (alice, bob) = ("alice.log@example.org", "bob.log@example.org");
     let (alice_did, bob_did) = ("did:key:z6MkAliceLog", "did:key:z6MkBobLog");
+    let carol_did = "did:key:z6MkCarolLog";
     Ad4mDb::with_global_instance(|db| {
-        db.add_user(alice, alice_did, "pw").unwrap();
-        db.add_user(bob, bob_did, "pw").unwrap();
+        db.add_user(alice_did, Some(alice), Some("pw")).unwrap();
+        db.add_user(bob_did, Some(bob), Some("pw")).unwrap();
+        // An account made with a device key has no email.
+        db.add_user(carol_did, None, None).unwrap();
+        db.insert_compute_log(carol_did, "prompt", Some("carol's prompt"), 3.0, 7.0)
+            .unwrap();
         db.insert_compute_log(alice_did, "prompt", Some("alice's prompt"), 1.0, 9.0)
             .unwrap();
         db.insert_compute_log(bob_did, "prompt", Some("bob's prompt"), 2.0, 8.0)
             .unwrap();
     });
-    // The log names each entry's account by email, as before agents were keyed by DID.
+    // The log names each entry's agent by DID, and its account's email when it has one.
     let owners = |log: Value| -> Vec<String> {
         log.as_array()
             .unwrap()
             .iter()
-            .map(|entry| entry["userEmail"].as_str().unwrap().to_string())
+            .map(|entry| entry["agentDid"].as_str().unwrap().to_string())
             .collect()
     };
 
     match call(
         "runtime.computeLog",
-        json!({ "userEmail": bob }),
+        json!({ "userDid": bob_did }),
         user_session(alice_did),
     )
     .await
@@ -310,48 +315,65 @@ async fn a_user_reads_only_their_own_compute_log() {
     }
     match call(
         "runtime.computeLog",
-        json!({ "userEmail": "nobody@example.org" }),
+        json!({ "userDid": "did:key:nobody" }),
         user_session(alice_did),
     )
     .await
     {
         Err((403, _)) => {}
-        other => panic!("a user named an email that is not theirs: {other:?}"),
+        other => panic!("a user named an agent that is not theirs: {other:?}"),
     }
 
     let own = call("runtime.computeLog", json!({}), user_session(alice_did))
         .await
         .expect("a user may read their own compute log");
     assert_eq!(
-        owners(own),
-        vec![alice],
-        "no userEmail means the caller's own log"
+        owners(own.clone()),
+        vec![alice_did],
+        "no userDid means the caller's own log"
+    );
+    assert_eq!(
+        own[0]["email"], alice,
+        "the entry names its account's email"
     );
     let own_by_name = call(
         "runtime.computeLog",
-        json!({ "userEmail": alice }),
+        json!({ "userDid": alice_did }),
         user_session(alice_did),
     )
     .await
     .expect("a user may name themselves");
-    assert_eq!(owners(own_by_name), vec![alice]);
+    assert_eq!(owners(own_by_name), vec![alice_did]);
 
     let bobs = call(
         "runtime.computeLog",
-        json!({ "userEmail": bob }),
+        json!({ "userDid": bob_did }),
         operator_session(),
     )
     .await
     .expect("the operator may read any user's compute log");
-    assert_eq!(owners(bobs), vec![bob]);
+    assert_eq!(owners(bobs), vec![bob_did]);
 
-    let nobodys = call(
+    let carols = call(
         "runtime.computeLog",
-        json!({ "userEmail": "nobody@example.org" }),
+        json!({ "userDid": carol_did }),
         operator_session(),
     )
     .await
-    .expect("the operator reads an empty log for an unknown email");
+    .expect("the operator reads the log of an account without an email");
+    assert_eq!(owners(carols.clone()), vec![carol_did]);
+    assert!(
+        carols[0]["email"].is_null(),
+        "an account without an email has none in its log"
+    );
+
+    let nobodys = call(
+        "runtime.computeLog",
+        json!({ "userDid": "did:key:nobody" }),
+        operator_session(),
+    )
+    .await
+    .expect("the operator reads an empty log for an unknown agent");
     assert!(owners(nobodys).is_empty());
 
     // An app on the main agent is not the operator: AGENT_READ, the most common app
@@ -359,7 +381,7 @@ async fn a_user_reads_only_their_own_compute_log() {
     let app = Arc::new(RequestContext::app_for_test(vec![
         crate::agent::capabilities::AGENT_READ_CAPABILITY.clone(),
     ]));
-    match call("runtime.computeLog", json!({ "userEmail": bob }), app).await {
+    match call("runtime.computeLog", json!({ "userDid": bob_did }), app).await {
         Err((403, _)) => {}
         other => panic!("a main-agent app read a user's compute log: {other:?}"),
     }
@@ -464,11 +486,14 @@ impl TestLanguageLanguage {
         crate::test_utils::test_languages_directory();
 
         let controller = LanguageController::global_instance();
-        let (template_address, _) = controller
-            .save_language_bundle(TEMPLATE_SOURCE, None)
+        let template_address = crate::content_hash::content_hash(TEMPLATE_SOURCE);
+        controller
+            .save_language_bundle(&template_address, TEMPLATE_SOURCE, None)
             .unwrap();
-        let (address, bundle_path) = controller
-            .save_language_bundle(&in_memory_language_language(&template_address), None)
+        let ll_bundle = in_memory_language_language(&template_address);
+        let address = crate::content_hash::content_hash(&ll_bundle);
+        let bundle_path = controller
+            .save_language_bundle(&address, &ll_bundle, None)
             .unwrap();
         controller
             .load_language(bundle_path, false)
@@ -569,6 +594,44 @@ async fn apply_template_publishes_as_the_calling_session() {
             users_copy["address"].as_str().unwrap(),
             operators_copy["address"].as_str().unwrap(),
         ])
+        .await;
+}
+
+/// `language.applyTemplateLocal` templates on this machine only: the templated
+/// language saves and loads, but nothing reaches the language language — the
+/// template data may hold a secret (an Acorn project passphrase).
+#[tokio::test]
+async fn apply_template_local_publishes_nothing() {
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let languages = TestLanguageLanguage::install().await;
+
+    let local = call(
+        "language.applyTemplateLocal",
+        json!({
+            "sourceLanguageHash": languages.template_address,
+            "templateData": json!({ "uid": "secret words" }).to_string(),
+        }),
+        operator_session(),
+    )
+    .await
+    .expect("the operator may template a language locally");
+
+    // A publish would have put the templated meta in the language language;
+    // language.meta reads exactly that store and must miss.
+    let meta = call(
+        "language.meta",
+        json!({ "address": local["address"] }),
+        operator_session(),
+    )
+    .await;
+    assert!(
+        meta.is_err(),
+        "the local template must not be published: {meta:?}"
+    );
+
+    languages
+        .uninstall(&[local["address"].as_str().unwrap()])
         .await;
 }
 

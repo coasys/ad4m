@@ -8,8 +8,8 @@
 //! perspective directly.
 //!
 //! The buffered ops are handed to `apply_with_overlay` by the engine after
-//! the pass terminates (v3 §6 — writes only cross the overlay gate at pass
-//! boundary, not mid-loop). Design: [[planning/llm-harness-design-2026-08-21-v3.md]] §6.
+//! the pass terminates: writes cross the overlay gate only at the pass
+//! boundary, never mid-loop.
 //!
 //! ## Why decorator, not new dynamic MCP tools
 //!
@@ -166,8 +166,8 @@ pub fn class_propose_shape_from_shacl(class: &ShaclClass) -> ClassProposeShape {
 ///
 /// The class list is fixed at construction — new perspective classes
 /// registered mid-pass will NOT appear until the next pass. This matches
-/// the design v3 §6 guarantee that the tool surface a pass advertises is
-/// stable for the duration of that pass.
+/// the guarantee that the tool surface a pass advertises stays stable for
+/// the duration of that pass.
 pub struct ProposeWritesProvider<P: ToolProvider + ?Sized> {
     inner: Arc<P>,
     classes: Vec<ClassProposeShape>,
@@ -357,7 +357,7 @@ impl<P: ToolProvider + ?Sized> ProposeWritesProvider<P> {
         let missing: Vec<&String> = class
             .required
             .iter()
-            .filter(|k| !values.contains_key(*k) || values.get(*k).map_or(true, Value::is_null))
+            .filter(|k| !values.contains_key(*k) || values.get(*k).is_none_or(Value::is_null))
             .collect();
         if !missing.is_empty() {
             return Err(anyhow!(
@@ -592,6 +592,7 @@ fn strip_class_suffix(name: &str, suffix: &str) -> Option<String> {
 ///   formed scheme is accepted (so `flux://…`, `we://…`, and any
 ///   perspective-defined namespace pass), but a `_` in the scheme
 ///   position marks the paste class and rejects it
+///
 /// Resolve an LLM-supplied `predicate` string against a class's declared
 /// relations. Accepts exact URI matches and local-name matches (the tail
 /// after the last `/` or `:` — so `basedOn`, `soa:basedOn`, `ns://basedOn`
@@ -609,12 +610,7 @@ fn resolve_relation_predicate(relations: &[RelationInfo], raw: &str) -> Option<S
             return Some(r.predicate.clone());
         }
     }
-    let local_of = |s: &str| -> String {
-        s.rsplit(|c: char| c == '/' || c == ':')
-            .next()
-            .unwrap_or(s)
-            .to_string()
-    };
+    let local_of = |s: &str| -> String { s.rsplit(['/', ':']).next().unwrap_or(s).to_string() };
     let raw_local = local_of(trimmed).to_ascii_lowercase();
     if raw_local.is_empty() {
         return None;
@@ -639,7 +635,7 @@ fn placeholder_uri(uri: &str) -> Option<&'static str> {
         return Some("template-placeholder (angle brackets)");
     }
     let tail = trimmed
-        .rsplit(|c: char| c == '/' || c == ':')
+        .rsplit(['/', ':'])
         .next()
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
@@ -1661,7 +1657,7 @@ mod tests {
                     datatype: None,
                     min_count: None,
                     max_count: None,
-                    node_kind: Some("sh://IRI".into()),
+                    node_kind: Some("http://www.w3.org/ns/shacl#IRI".into()),
                     getter: None,
                     class: Some("Person".into()),
                     resolve_language: None,
@@ -1676,7 +1672,7 @@ mod tests {
                     datatype: None,
                     min_count: None,
                     max_count: None,
-                    node_kind: Some("sh://IRI".into()),
+                    node_kind: Some("http://www.w3.org/ns/shacl#IRI".into()),
                     getter: None,
                     class: None,
                     resolve_language: None,
@@ -1688,10 +1684,10 @@ mod tests {
                     name: "title".into(),
                     is_collection: false,
                     predicate: Some("ns://title".into()),
-                    datatype: Some("xsd://string".into()),
+                    datatype: Some("http://www.w3.org/2001/XMLSchema#string".into()),
                     min_count: Some(1),
                     max_count: Some(1),
-                    node_kind: Some("sh://Literal".into()),
+                    node_kind: Some("http://www.w3.org/ns/shacl#Literal".into()),
                     getter: None,
                     class: None,
                     resolve_language: None,

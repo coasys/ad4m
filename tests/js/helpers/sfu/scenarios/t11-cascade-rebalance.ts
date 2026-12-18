@@ -31,8 +31,9 @@ import {
   disconnectClusterPeers,
   ClusterPeerSession,
   registerClusterSfuMembers,
+  clusterJoinNode,
 } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 import { EventsClient, EventFrame } from "../events.js";
 
 const ROOM_NAME = "t11-rebalance";
@@ -106,48 +107,20 @@ export const t11CascadeRebalance: Scenario = {
       const node0 = cluster.nodes[0];
       for (let i = 0; i < PEER_COUNT; i++) {
         const session = sessions[i];
-        const entry = session.byNode.get(node0.id);
-        if (!entry) {
-          throw new Error(`T11: missing auth for peer ${i} on node ${node0.id}`);
-        }
-
         const peer = new WebRtcPeer(session.label, {
           audioToneHz: 440 + i * 40,
         });
         await peer.attachSyntheticStream();
         peers.push(peer);
 
-        const wire = await wireRenegotiation({
-          client: entry.client,
+        // No redirect targets: all peers must stay on node 0.
+        const { wire } = await joinWithRenegotiation({
           peer,
-          token: entry.token,
-          port: node0.port,
+          node: clusterJoinNode(session, node0, node0.id),
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
         wires.push(wire);
-
-        const offer = await peer.createOffer();
-        const joinResult = await entry.client.call<{
-          participantId: string;
-          sdpAnswer: string;
-          redirectTo?: string;
-          streamMapping?: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(offer),
-        });
-
-        if (joinResult.redirectTo) {
-          // Should NOT redirect — we want all peers on node 0.
-          throw new Error(
-            `T11: unexpected redirect for peer ${i} to ${joinResult.redirectTo}`,
-          );
-        }
-
-        const answer = JSON.parse(joinResult.sdpAnswer);
-        await peer.acceptAnswer(answer);
       }
 
       metrics["peersJoinedOnNode0"] = PEER_COUNT;

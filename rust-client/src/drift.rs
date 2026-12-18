@@ -175,6 +175,12 @@ fn every_wrapped_rpc_exists_in_the_generated_contract() {
     );
 }
 
+/// Reset waits on the join lock and on Holochain, so it uses the long budget.
+#[test]
+fn unyt_reset_keeps_the_long_timeout() {
+    assert!(crate::ws_rpc::LONG_METHODS.contains(&"runtime.unytReset"));
+}
+
 #[test]
 fn the_generated_contract_is_fresh_enough_to_name_new_methods() {
     let Some(source) = contract_source() else {
@@ -185,19 +191,16 @@ fn the_generated_contract_is_fresh_enough_to_name_new_methods() {
     // The methods this task relies on — a spot check that the compiled-in
     // contract is new enough (a stale one fails loudly here first).
     for method in [
-        "perspective.instanceCreate",
-        "perspective.instanceUpdate",
-        "perspective.instanceRemove",
-        "perspective.instanceAddToCollection",
-        "perspective.instanceRemoveFromCollection",
+        "perspective.mutate",
         "perspective.modelQuery",
-        "perspective.modelSubscribe",
+        "perspective.subscribe",
         "perspective.resyncSubscription",
         "perspective.disposeQuery",
         "perspective.createBatch",
         "perspective.commitBatch",
         "perspective.discardBatch",
-        "perspective.addSdna",
+        "perspective.registerShapes",
+        "perspective.shapes",
         "perspective.proposeFlowTransition",
         "perspective.acceptFlowProposal",
         "perspective.rejectFlowProposal",

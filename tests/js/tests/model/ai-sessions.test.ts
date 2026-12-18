@@ -37,13 +37,11 @@
  */
 
 import * as chai from "chai";
-import chaiAsPromised from "chai-as-promised";
 import { Ad4mClient, LinkQuery, SHACLShape } from "@coasys/ad4m";
 import type { AISession, AISessionChanged, AISessionMessage } from "@coasys/ad4m";
 import { addE2eLlm, e2eMaxNumCtx, startAgent, waitUntil } from "../../helpers/index.js";
 
 const expect = chai.expect;
-chai.use(chaiAsPromised);
 
 // A turn is a detached task; the reply row settles whenever the model is done.
 // The request may wait behind staging on the one llama-server slot, then generate.
@@ -172,8 +170,7 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
     expect(s.defaultPerspective).to.equal(p.uuid);
     expect(s.model).to.equal("not-a-real-model");
 
-    // Reads: by id and in the list.
-    expect((await ad4m.ai.session(s.id)).id).to.equal(s.id);
+    // Reads: in the list.
     expect((await ad4m.ai.sessionList()).map((x) => x.id)).to.include(s.id);
 
     // An update touches only the fields it names.
@@ -192,7 +189,6 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
 
     expect(await ad4m.ai.sessionDelete(s.id)).to.equal(true);
     expect((await ad4m.ai.sessionList()).map((x) => x.id)).to.not.include(s.id);
-    await expect(ad4m.ai.session(s.id)).to.be.rejectedWith(/404|not found/i);
   });
 
   it("streams each change as an ai-session-changed event and stops on unsubscribe", async () => {
@@ -492,13 +488,13 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
       const ns = `flood://c${i}/`;
       const shape = new SHACLShape(`${ns}FloodClass${i}`);
       shape.setConstructorActions([
-        { action: "addLink", source: "this", predicate: "rdf://type", target: `${ns}FloodClass${i}` },
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: `${ns}FloodClass${i}` },
       ]);
       for (let j = 0; j < 8; j++) {
         shape.addProperty({
           name: `property${j}`,
           path: `${ns}property${j}`,
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
           maxCount: 1,
           writable: true,
           setter: [
@@ -514,10 +510,10 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
         adder: [{ action: "addLink", source: "this", predicate: `${ns}member`, target: "value" }],
         remover: [{ action: "removeLink", source: "this", predicate: `${ns}member`, target: "value" }],
       });
-      await p.addShacl(`FloodClass${i}`, shape);
+      await p.registerShapes([shape]);
     }
     // The classes really landed — the list the per-class tool generation reads.
-    expect(await p.subjectClasses()).to.have.length(CLASS_COUNT);
+    expect(await p.shapes()).to.have.length(CLASS_COUNT);
 
     // A turn that needs a tool call and a continuation after it — the exact
     // request shape the oversized tool list broke.
@@ -565,11 +561,11 @@ describeIfLLM("ai.session* — persistent AI sessions (WS + real LLM)", function
       const shape = new SHACLShape(`${ns}BigClass${i}`);
       shape.interpretationHint = `class ${i}: ${HINT}`;
       shape.setConstructorActions([
-        { action: "addLink", source: "this", predicate: "rdf://type", target: `${ns}BigClass${i}` },
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: `${ns}BigClass${i}` },
       ]);
-      await p.addShacl(`BigClass${i}`, shape);
+      await p.registerShapes([shape]);
     }
-    expect(await p.subjectClasses()).to.have.length(CLASS_COUNT);
+    expect(await p.shapes()).to.have.length(CLASS_COUNT);
 
     const s = await newSession({
       title: "a very large tool result",

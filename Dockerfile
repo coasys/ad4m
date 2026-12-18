@@ -15,6 +15,10 @@
 #                           /dev/kfd and /dev/dri passed in. Without them the runtimes do not
 #                           become ready.
 #   RUN_HOLOCHAIN=true    — include Holochain conductor (false = standalone mode)
+#
+# The image is built from the checkout's seed, so it belongs to the network that seed names:
+# `development` unless `node scripts/network-seed.cjs staging` ran in the checkout first. A
+# /data volume from an image of another network is refused; use a new volume.
 # =============================================================================
 
 ARG RUST_VERSION=1.92
@@ -402,10 +406,10 @@ RUN ARCH=$(dpkg --print-architecture) && \
 COPY --from=builder /home/builder/ad4m-bin /usr/local/bin/ad4m
 COPY --from=builder /home/builder/ad4m-executor-bin /usr/local/bin/ad4m-executor
 
-# Docker bootstrap seed, language bundles, and language-language KV store
+# Docker bootstrap seed, language bundles, and the language-language's store
 COPY --from=builder /home/builder/ad4m/docker/seed-output/docker_seed.json /opt/ad4m/docker_seed.json
 COPY --from=builder /home/builder/ad4m/docker/seed-output/languages/ /opt/ad4m/bootstrap-languages/
-COPY --from=builder /home/builder/ad4m/docker/seed-output/language-language-kv/ /opt/ad4m/language-language-kv/
+COPY --from=builder /home/builder/ad4m/docker/seed-output/language-language-store/ /opt/ad4m/language-language-store/
 
 # WE web frontend (empty dir if INCLUDE_WE=false)
 COPY --from=we-builder /we-dist/ /opt/ad4m/we-dist/

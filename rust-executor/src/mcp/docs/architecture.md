@@ -113,7 +113,7 @@ Subject classes impose structure on the link graph using SHACL (Shapes Constrain
 
 ### How It Works
 
-Classes are registered via the `add_model` MCP tool (or `add_sdna()` in Rust) using a JSON representation of a SHACL shape. The JSON is parsed by `SHACLShape` / `PropertyShape` structs and converted to RDF links in the perspective.
+Classes are registered via the `add_model` MCP tool (the `perspective.registerShapes` RPC; `register_shapes()` in Rust) using a JSON representation of a SHACL shape. The JSON is parsed by `SHACLShape` / `PropertyShape` structs and converted to RDF links in the perspective. A class is its target class IRI. Registering the same shape again writes nothing. A class name (the IRI's local name) is unique in a perspective: a class whose name another registered class already has is refused.
 
 Each instance's identity is its base expression — a freshly generated, content-independent `ad4m://obj/<id>` IRI (see [Links Alone Don't Give You Uniqueness](#links-alone-dont-give-you-uniqueness) above). This is what makes subject classes the canonical way to model anything where two instances might end up with identical property values.
 
@@ -128,7 +128,7 @@ Registering a class this way is unaffected by the static-tools change — `add_m
     {
       "action": "addLink",
       "source": "this",
-      "predicate": "rdf://type",
+      "predicate": "rdf:type",
       "target": "message://Message"
     }
   ],
@@ -136,7 +136,7 @@ Registering a class this way is unaffected by the static-tools change — `add_m
     {
       "action": "removeLink",
       "source": "this",
-      "predicate": "rdf://type",
+      "predicate": "rdf:type",
       "target": "message://Message"
     }
   ],
@@ -144,7 +144,7 @@ Registering a class this way is unaffected by the static-tools change — `add_m
     {
       "path": "message://body",
       "name": "body",
-      "datatype": "xsd://string",
+      "datatype": "xsd:string",
       "min_count": 1,
       "max_count": 1,
       "writable": true,
@@ -198,9 +198,9 @@ Registering a class this way is unaffected by the static-tools change — `add_m
 | ------------------ | ------------ | ---------------------------------------------------------------------- |
 | `path`             | string (URI) | Predicate URI used in links for this property                          |
 | `name`             | string?      | Property name (derived from `path` if omitted)                         |
-| `datatype`         | string?      | Value type constraint, e.g. `xsd://string`, `xsd://dateTime`           |
+| `datatype`         | string?      | Value type constraint, e.g. `xsd:string`, `xsd:dateTime`           |
 | `min_count`        | number?      | Minimum cardinality. `1` = required on creation                        |
-| `max_count`        | number?      | Maximum cardinality, stored as `sh://maxCount`. On a relation, `1` makes it hydrate as a single value. On an ordinary property it does **not** make the property multi-valued — that is `collection` below |
+| `max_count`        | number?      | Maximum cardinality, stored as `sh:maxCount`. On a relation, `1` makes it hydrate as a single value. On an ordinary property it does **not** make the property multi-valued — that is `collection` below |
 | `writable`         | bool?        | Whether the property can be updated after creation                     |
 | `collection`       | bool?        | Marks an ordinary property multi-valued. This flag alone is what `describe_perspective` reads back as a collection; `max_count` is not a substitute |
 | `node_kind`        | string?      | `"IRI"` if the value is a URI rather than a literal. **Does not by itself make the property a relation** — see below |
@@ -215,7 +215,7 @@ Registering a class this way is unaffected by the static-tools change — `add_m
 ### Declaring a relation (not just an IRI)
 
 A property becomes a relation only when relation metadata is present —
-`relation_kind`, `target_class_name`, or an `sh://class` target. `node_kind: "IRI"`
+`relation_kind`, `target_class_name`, or an `sh:class` target. `node_kind: "IRI"`
 alone produces a **plain string property**: `describe_perspective` then reports
 `"type": "string"`, and the value is never hydrated as a linked instance.
 
@@ -323,13 +323,13 @@ The static tools write the same links: `instance_update` for the scalar case, `i
 SHACL definitions are decomposed into RDF links in the perspective. Key link patterns:
 
 ```
-(ad4m://self) --ad4m://has_shacl--> (literal:string:shacl://Message)
-(literal:string:shacl://Message) --ad4m://shacl_shape_uri--> (message://MessageShape)
-(message://Message) --rdf://type--> (ad4m://SubjectClass)
-(message://MessageShape) --sh://property--> (message://Message.body)
+(message://Message) --rdf:type--> (ad4m://SubjectClass)
+(message://Message) --ad4m://shape--> (message://MessageShape)
+(message://MessageShape) --sh:targetClass--> (message://Message)
+(message://MessageShape) --sh:property--> (message://Message.body)
 ```
 
-Query available models with `describe_perspective` (the fully-resolved schema of every class in one call — see Key Operations above), or retrieve the raw links with predicate `ad4m://has_shacl`.
+The first two links are the name index: the class name is the IRI's local name (`Message`). Query available models with `describe_perspective` (the fully-resolved schema of every class in one call — see Key Operations above), or retrieve the raw links with `rdf:type` `ad4m://SubjectClass`.
 
 ## Built-in Services
 
