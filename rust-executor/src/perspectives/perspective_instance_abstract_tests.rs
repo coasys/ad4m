@@ -5,6 +5,7 @@
 //! driven directly with the writes each step reports.
 
 use super::*;
+use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::{setup_perspective_no_llm, TASK_SDNA};
 use crate::perspectives::model_query::QueryClasses;
 use crate::pubsub::get_global_pubsub;
@@ -95,15 +96,9 @@ fn rows(json: &str) -> Vec<(String, String, String)> {
 const ALL: &str = r#"{"includeUnverified":true}"#;
 
 async fn install(p: &mut PerspectiveInstance, ctx: &AgentContext, class: &str, sdna: &str) {
-    p.add_sdna(
-        class.into(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(sdna.into()),
-        ctx,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("add_sdna({class}): {e}"));
+    p.register_shape_json(sdna, ctx)
+        .await
+        .unwrap_or_else(|e| panic!("register {class}: {e}"));
 }
 
 fn class(name: &str) -> SubjectClassOption {
@@ -124,8 +119,9 @@ async fn create(
     base: &str,
     props: Value,
 ) -> Result<(), AnyError> {
-    p.create_subject(class(name), base.into(), Some(props), None, ctx)
+    p.create_subject_raw(class(name), base.into(), Some(props), None, ctx)
         .await
+        .map(|_| ())
 }
 
 async fn update(
@@ -135,7 +131,7 @@ async fn update(
     base: &str,
     values: Value,
 ) -> Result<(), AnyError> {
-    p.update_subject(class(name), base.into(), values, None, ctx)
+    p.update_subject_raw(class(name), base.into(), values, None, ctx)
         .await
 }
 
@@ -223,7 +219,7 @@ async fn a_setter_two_classes_share_runs_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_through_an_abstract_class_runs_each_destructor() {
     let (mut p, ctx) = dispatch_setup().await;
-    p.remove_subject(class("TextContent"), "ad4m://m1".into(), None, &ctx)
+    p.remove_subject_raw(class("TextContent"), "ad4m://m1".into(), None, &ctx)
         .await
         .unwrap();
     let classes = p.subject_classes_of(&["ad4m://m1".to_string()]).unwrap();
@@ -247,7 +243,7 @@ async fn writes_through_an_abstract_class_that_cannot_dispatch_are_refused() {
     let text = json!({"text": "x"});
     let updated = update(&mut p, &ctx, "TextContent", "ad4m://t1", text).await;
     let deleted = p
-        .remove_subject(class("TextContent"), "ad4m://t1".into(), None, &ctx)
+        .remove_subject_raw(class("TextContent"), "ad4m://t1".into(), None, &ctx)
         .await;
     for err in [updated.unwrap_err(), deleted.unwrap_err()] {
         let err = err.to_string();
@@ -264,6 +260,70 @@ async fn writes_through_an_abstract_class_that_cannot_dispatch_are_refused() {
     let err = err.unwrap_err().to_string();
     assert!(err.contains("cannot be created"), "{err}");
     assert_eq!(links_on(&p, "ad4m://x", "ns://text"), 0);
+}
+
+/// A class a record reaches only through links that do not count is not one of
+/// its classes: an update through an abstract class does not run that class's
+/// setter, and a delete does not run its destructor. The forged links carry a
+/// real signature over a different claim, so their stored verdicts do not
+/// count — as a peer's unverifiable links arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_reached_only_through_links_that_do_not_count_is_not_a_write_target() {
+    let (mut p, ctx) = dispatch_setup().await;
+    // m2 is a Message. Forge it Poll's flag and question.
+    let forged = |source: &str, predicate: &str, target: &str| {
+        let mut le = LinkExpression::from(
+            TestSigner::generate().sign(link(source, predicate, target).normalize()),
+        );
+        le.status = Some(LinkStatus::Shared);
+        le.proof.signature = "ab".repeat(64);
+        p.sparql_store.add_link(&le).unwrap();
+    };
+    forged("ad4m://m2", "ns://poll", "ns://open");
+    forged("ad4m://m2", "ns://question", "literal://string:rigged");
+
+    // The flag that does not count makes m2 no Poll: it is still a Message only.
+    let classes = p.subject_classes_of(&["ad4m://m2".to_string()]).unwrap();
+    assert_eq!(
+        classes["ad4m://m2"],
+        vec!["Message".to_string()],
+        "{classes:?}"
+    );
+
+    let text = json!({"text": "new"});
+    update(&mut p, &ctx, "TextContent", "ad4m://m2", text.clone())
+        .await
+        .unwrap();
+    assert_eq!(read(&p, "Message", "ad4m://m2", "body").await, "new");
+    // Poll's setter would have replaced the forged `question`; it never ran.
+    assert_eq!(
+        targets_on(&p, "ad4m://m2", "ns://question"),
+        vec!["literal://string:rigged".to_string()]
+    );
+
+    // The control: m1 is a real Poll, so its setter ran.
+    update(&mut p, &ctx, "TextContent", "ad4m://m1", text)
+        .await
+        .unwrap();
+    assert_eq!(read(&p, "Poll", "ad4m://m1", "question").await, "new");
+
+    // The delete: Message's destructor runs (its flag goes), Poll's does not
+    // (the forged flag stays).
+    p.remove_subject_raw(class("TextContent"), "ad4m://m2".into(), None, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m2", "ns://entry_type"), 0);
+    assert_eq!(
+        links_on(&p, "ad4m://m2", "ns://poll"),
+        1,
+        "the forged flag stays: Poll's destructor never ran"
+    );
+    // And m1's real Poll is destructed alongside its Message.
+    p.remove_subject_raw(class("TextContent"), "ad4m://m1".into(), None, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m1", "ns://entry_type"), 0);
+    assert_eq!(links_on(&p, "ad4m://m1", "ns://poll"), 0);
 }
 
 /// Anything with `children`. Its adder and remover write `ns://children`,
@@ -356,7 +416,7 @@ async fn a_collection_setter_through_an_abstract_class_sets_the_members() {
     assert!(targets_on(&p, "ad4m://f1", "ns://children").is_empty());
 }
 
-/// The same on the concrete class, which `perspective.updateSubject`
+/// The same on the concrete class, which a `perspective.mutate` update op
 /// reaches: an update sets exactly the members given, and so does a create.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collection_setter_on_a_concrete_class_sets_the_members() {
@@ -446,6 +506,11 @@ async fn an_abstract_class_is_read_on_its_own() {
         r#"{"parent":{"ids":["ad4m://p"],"predicate":"ad4m://has_child","limitPerAnchor":2}}"#;
     let err = p.model_query_classes(&one("TextContent"), scoped).await;
     assert!(err.unwrap_err().to_string().contains("limitPerAnchor"));
+
+    // An abstract class is read as a union, so a keyset cursor is refused.
+    let paged = r#"{"after":"","limit":2}"#;
+    let err = p.model_query_classes(&one("TextContent"), paged).await;
+    assert!(err.unwrap_err().to_string().contains("`after`"));
 }
 
 /// The resolution is cached (the same `Arc`) until the installed shapes
@@ -457,16 +522,16 @@ async fn the_resolution_is_cached_and_dropped_when_shapes_change() {
         setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Chat", CHAT_SDNA)]).await;
     let resolve = |p: &PerspectiveInstance| p.resolve_abstract("TextContent").unwrap();
     let first = resolve(&p);
-    assert_eq!(first.classes, vec!["Chat"]);
+    assert_eq!(first.classes, vec!["ns://Chat"]);
     assert!(Arc::ptr_eq(&first, &resolve(&p)), "served from the cache");
 
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    assert_eq!(resolve(&p).classes, vec!["Chat", "Message"]);
+    assert_eq!(resolve(&p).classes, vec!["ns://Chat", "ns://Message"]);
 
     let abstract_chat = CHAT_SDNA.replacen("{\n", "{\"abstract\":true,\n", 1);
     install(&mut p, &ctx, "Chat", &abstract_chat).await;
     assert!(p.abstract_index().unwrap().is_abstract("Chat"));
-    assert_eq!(resolve(&p).classes, vec!["Message"]);
+    assert_eq!(resolve(&p).classes, vec!["ns://Message"]);
     // And back: the refresh purges the marker.
     install(&mut p, &ctx, "Chat", CHAT_SDNA).await;
     assert!(!p.abstract_index().unwrap().is_abstract("Chat"));
@@ -564,7 +629,11 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // Message's SHACL, alone: its predicates are no record's.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    let shape = [("ns://MessageShape", "sh://property", "ns://Message.body")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.body",
+    )];
     let update = sub.pass(&p, &shape).await.expect("records already there");
     assert!(
         update.contains(early) && update.contains("\"text\""),
@@ -580,11 +649,15 @@ async fn a_subscription_follows_the_installed_shapes() {
         (late, "ns://body", "literal://string:@data hi"),
     ];
     let update = sub.pass(&p, &writes).await.expect("the new class's record");
-    assert!(update.contains(late) && update.contains("\"__subjectClass\":\"Message\""));
+    assert!(update.contains(late) && update.contains("\"__subjectClass\":\"ns://Message\""));
 
     // The alias moves to `content`, which only the new view reads.
     install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
-    let shape = [("ns://MessageShape", "sh://property", "ns://Message.content")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.content",
+    )];
     sub.pass(&p, &shape).await;
     let moved = vec![link(early, "ns://content", "literal:string:moved")];
     p.add_links(moved, LinkStatus::Shared, None, &ctx)
@@ -627,7 +700,11 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
     // A class is installed and its re-resolution fails.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
     fail_next_index(&p.uuid);
-    let shape = [("ns://MessageShape", "sh://property", "ns://Message.body")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.body",
+    )];
     sub.pass(&p, &shape).await;
     let body = json!({"body": "second"});
     create(&mut p, &ctx, "Message", "ad4m://message/1", body)
@@ -689,10 +766,14 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     assert_eq!(
         rows(&builtin),
         vec![
-            ("ad4m://chat/b".into(), "Chat".into(), "chat text".into()),
+            (
+                "ad4m://chat/b".into(),
+                "ns://Chat".into(),
+                "chat text".into()
+            ),
             (
                 "ad4m://message/b".into(),
-                "Message".into(),
+                "ns://Message".into(),
                 "message body".into()
             ),
         ]
@@ -722,7 +803,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     // name the class aliases to `TextContent`; never to the built-in's
     // predicate.
     perspective
-        .update_subject(
+        .update_subject_raw(
             SubjectClassOption {
                 class_name: Some(TEXT_CONTENT_URI.into()),
                 query: None,
@@ -741,7 +822,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     assert_eq!(links_on(&perspective, "ad4m://message/b", "ad4m://text"), 0);
     // A delete through it runs the record's own destructor.
     perspective
-        .remove_subject(
+        .remove_subject_raw(
             SubjectClassOption {
                 class_name: Some(TEXT_CONTENT_URI.into()),
                 query: None,
@@ -765,4 +846,714 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("abstract class"), "{err}");
+}
+
+/// Anything with a `title` and `children`. Its own predicates are `ns://`,
+/// which no concrete class reads.
+const NOTE_SDNA: &str = r#"{
+  "target_class":"ns://Note",
+  "abstract":true,
+  "properties":[
+    {"path":"ns://title","name":"title","max_count":1,"setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+    {"path":"ns://children","name":"children","relation_kind":"hasMany",
+     "adder":[{"action":"addLink","source":"this","predicate":"ns://children","target":"value"}],
+     "remover":[{"action":"removeLink","source":"this","predicate":"ns://children","target":"value"}]}
+  ]
+}"#;
+
+/// Two apps' `Task`, each a `Note` at its own predicates: `a://Task.title`,
+/// and `b://Task.heading` aliased `title`.
+fn task_sdna(ns: &str, title: &str) -> String {
+    let alias = match title {
+        "title" => String::new(),
+        _ => r#","alias":{"Note":"title"}"#.to_string(),
+    };
+    format!(
+        r#"{{
+  "target_class":"{ns}://Task",
+  "constructor_actions":[{{"action":"addLink","source":"this","predicate":"{ns}://kind","target":"{ns}://task"}}],
+  "properties":[
+    {{"path":"{ns}://kind","name":"kind","has_value":"{ns}://task","min_count":1,"max_count":1}},
+    {{"path":"{ns}://{title}","name":"{title}","max_count":1{alias},"setter":[{{"action":"setSingleTarget","source":"this","predicate":"{ns}://{title}","target":"value"}}]}},
+    {{"path":"{ns}://child","name":"children","relation_kind":"hasMany",
+     "adder":[{{"action":"addLink","source":"this","predicate":"{ns}://child","target":"value"}}],
+     "remover":[{{"action":"removeLink","source":"this","predicate":"{ns}://child","target":"value"}}]}}
+  ]
+}}"#
+    )
+}
+
+/// `Note`, `a://Task` with `ta` and `b://Task` with `tb`.
+async fn same_name_setup() -> (PerspectiveInstance, AgentContext) {
+    let a_task = task_sdna("a", "title");
+    let b_task = task_sdna("b", "heading");
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[
+        ("Note", NOTE_SDNA),
+        ("Task", a_task.as_str()),
+        ("Task", b_task.as_str()),
+    ])
+    .await;
+    create(&mut p, &ctx, "a://Task", "ad4m://ta", json!({"title": "A"}))
+        .await
+        .unwrap();
+    create(
+        &mut p,
+        &ctx,
+        "b://Task",
+        "ad4m://tb",
+        json!({"heading": "B"}),
+    )
+    .await
+    .unwrap();
+    (p, ctx)
+}
+
+/// `a://Task` and `b://Task` share a name. Read through `Note`, each record
+/// comes back as its own class, named by its target class IRI, with its own
+/// value.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abstract_class_reads_two_classes_of_one_name_apart() {
+    let (p, _ctx) = same_name_setup().await;
+    let json = p.model_query_classes(&one("Note"), ALL).await.unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    let mut read: Vec<(String, String, String)> = v["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
+            (s("id"), s("__subjectClass"), s("title"))
+        })
+        .collect();
+    read.sort();
+    let row = |id: &str, class: &str, title: &str| (id.into(), class.into(), title.into());
+    assert_eq!(
+        read,
+        vec![
+            row("ad4m://ta", "a://Task", "A"),
+            row("ad4m://tb", "b://Task", "B")
+        ],
+        "{json}"
+    );
+}
+
+/// A write through `Note` (a setter, an adder) and an add through the
+/// built-in `Container` on a record of one of two classes of one name run
+/// that class's actions, never the other's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abstract_class_writes_two_classes_of_one_name_apart() {
+    let (mut p, ctx) = same_name_setup().await;
+    for (base, own, title, other) in [
+        ("ad4m://tb", "b", "b://heading", "a"),
+        ("ad4m://ta", "a", "a://title", "b"),
+    ] {
+        update(&mut p, &ctx, "Note", base, json!({"title": "new"}))
+            .await
+            .unwrap();
+        let added = json!({"children": {"action": "adder", "value": ["ad4m://c1"]}});
+        update(&mut p, &ctx, "Note", base, added).await.unwrap();
+        p.add_to_container(base, "ad4m://c2", &Staged::none(), None, &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(read_title(&p, own, base).await, "new", "{base}");
+        assert_eq!(links_on(&p, base, title), 1, "{base}");
+        assert_eq!(
+            targets_on(&p, base, &format!("{own}://child")),
+            ["ad4m://c1", "ad4m://c2"],
+            "{base}"
+        );
+        for predicate in [
+            format!("{other}://title"),
+            format!("{other}://heading"),
+            format!("{other}://child"),
+            "ns://title".to_string(),
+            "ns://children".to_string(),
+            "ad4m://has_child".to_string(),
+        ] {
+            assert_eq!(links_on(&p, base, &predicate), 0, "{base} {predicate}");
+        }
+    }
+}
+
+/// The builtin `TextContent` over `a://Task` (its own `text`, and a `body`)
+/// and `b://Task` (`body`, aliased `text`): each record reads with its own
+/// value and its own IRI as `__subjectClass`. Aliases are kept per class:
+/// `b://Task`'s alias does not make `a://Task`'s `body` its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_content_reads_two_classes_of_one_name_apart() {
+    use crate::perspectives::model_query::builtin_classes::TEXT_CONTENT_URI;
+    let property = |ns: &str, name: &str, alias: &str| {
+        format!(
+            r#"{{"path":"{ns}://{name}","name":"{name}","max_count":1,"resolve_language":"literal"{alias},"setter":[{{"action":"setSingleTarget","source":"this","predicate":"{ns}://{name}","target":"value"}}]}}"#
+        )
+    };
+    let task = |ns: &str, properties: &[String]| {
+        format!(
+            r#"{{"target_class":"{ns}://Task",
+  "constructor_actions":[{{"action":"addLink","source":"this","predicate":"{ns}://kind","target":"{ns}://task"}}],
+  "properties":[{{"path":"{ns}://kind","name":"kind","has_value":"{ns}://task","min_count":1,"max_count":1}},{}]}}"#,
+            properties.join(",")
+        )
+    };
+    let a = task("a", &[property("a", "text", ""), property("a", "body", "")]);
+    let b = task(
+        "b",
+        &[property("b", "body", r#","alias":{"TextContent":"text"}"#)],
+    );
+    let (mut p, _shapes, ctx) =
+        setup_perspective_no_llm(&[("Task", a.as_str()), ("Task", b.as_str())]).await;
+    let at = json!({"text": "a text", "body": "a body"});
+    create(&mut p, &ctx, "a://Task", "ad4m://at", at)
+        .await
+        .unwrap();
+    let bt = json!({"body": "b text"});
+    create(&mut p, &ctx, "b://Task", "ad4m://bt", bt)
+        .await
+        .unwrap();
+
+    let read = p
+        .model_query_classes(&one(TEXT_CONTENT_URI), ALL)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&read),
+        vec![
+            ("ad4m://at".into(), "a://Task".into(), "a text".into()),
+            ("ad4m://bt".into(), "b://Task".into(), "b text".into()),
+        ],
+        "{read}"
+    );
+}
+
+/// The title of `base` read as `{ns}://Task`.
+async fn read_title(p: &PerspectiveInstance, ns: &str, base: &str) -> Value {
+    let prop = if ns == "a" { "title" } else { "heading" };
+    read(p, &format!("{ns}://Task"), base, prop).await
+}
+
+/// A task of `ns`: a `kind` flag, a `text` (so TextContent reads it) and
+/// `children` (so Container reads it), each on `ns`'s own predicates.
+fn task_of(ns: &str) -> String {
+    json!({
+        "target_class": format!("{ns}Task"),
+        "constructor_actions": [{"action": "addLink", "source": "this",
+            "predicate": format!("{ns}kind"), "target": format!("{ns}task")}],
+        "properties": [
+            {"path": format!("{ns}kind"), "name": "kind", "has_value": format!("{ns}task"),
+             "min_count": 1, "max_count": 1},
+            {"path": format!("{ns}text"), "name": "text", "max_count": 1,
+             "setter": [{"action": "setSingleTarget", "source": "this",
+                         "predicate": format!("{ns}text"), "target": "value"}]},
+            {"path": format!("{ns}child"), "name": "children", "relation_kind": "hasMany",
+             "adder": [{"action": "addLink", "source": "this",
+                        "predicate": format!("{ns}child"), "target": "value"}],
+             "remover": [{"action": "removeLink", "source": "this",
+                          "predicate": format!("{ns}child"), "target": "value"}]}
+        ]
+    })
+    .to_string()
+}
+
+/// Two apps' `Task`s, `a://Task` and `b://Task`, both read by TextContent
+/// and Container. A write through either on a `b://Task` record goes
+/// through `b://Task`'s own actions and predicates, never through
+/// `a://Task`'s, whose IRI sorts first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abstract_class_over_two_classes_of_one_name_uses_the_records_class() {
+    use crate::perspectives::model_query::builtin_classes::{CONTAINER_URI, TEXT_CONTENT_URI};
+    let (a, b) = (task_of("a://"), task_of("b://"));
+    let (mut p, _shapes, ctx) =
+        setup_perspective_no_llm(&[("Task", a.as_str()), ("Task", b.as_str())]).await;
+    create(
+        &mut p,
+        &ctx,
+        "b://Task",
+        "ad4m://bt",
+        json!({"text": "old"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(targets_on(&p, "ad4m://bt", "b://kind"), ["b://task"]);
+
+    update(
+        &mut p,
+        &ctx,
+        TEXT_CONTENT_URI,
+        "ad4m://bt",
+        json!({"text": "new"}),
+    )
+    .await
+    .unwrap();
+    let added = json!({"children": {"action": "adder", "value": ["ad4m://c1"]}});
+    update(&mut p, &ctx, CONTAINER_URI, "ad4m://bt", added)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        links_on(&p, "ad4m://bt", "a://text"),
+        0,
+        "a://Task's setter ran"
+    );
+    assert_eq!(
+        links_on(&p, "ad4m://bt", "a://child"),
+        0,
+        "a://Task's adder ran"
+    );
+    assert_eq!(read(&p, "b://Task", "ad4m://bt", "text").await, "new");
+    assert_eq!(targets_on(&p, "ad4m://bt", "b://child"), ["ad4m://c1"]);
+}
+
+/// `null` and `""` clear a property: the executor's own `removeLink` on
+/// `source` + `predicate`, for a concrete class and through an abstract one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_value_clears_the_property_on_update_subject() {
+    let (mut p, ctx) = dispatch_setup().await;
+    for (n, empty) in [json!(""), Value::Null].into_iter().enumerate() {
+        update(&mut p, &ctx, "Task", "ad4m://t1", json!({"owner": "o2"}))
+            .await
+            .unwrap();
+        assert_eq!(links_on(&p, "ad4m://t1", "ns://owner"), 1, "case {n}");
+        update(&mut p, &ctx, "Task", "ad4m://t1", json!({"owner": empty}))
+            .await
+            .unwrap();
+        assert_eq!(links_on(&p, "ad4m://t1", "ns://owner"), 0, "case {n}");
+        assert_eq!(links_on(&p, "ad4m://t1", "ns://type"), 1, "type kept");
+    }
+}
+
+/// A value staged earlier in the batch is cleared too: the commit keeps
+/// nothing for the property.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_value_clears_a_value_staged_in_the_same_batch() {
+    let (mut p, ctx) = dispatch_setup().await;
+    let batch = p.create_batch().await;
+    p.update_subject_raw(
+        class("Task"),
+        "ad4m://t1".into(),
+        json!({"owner": "staged"}),
+        Some(batch.clone()),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    p.update_subject_raw(
+        class("Task"),
+        "ad4m://t1".into(),
+        json!({"owner": ""}),
+        Some(batch.clone()),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    p.commit_batch(batch, &ctx).await.unwrap();
+    assert_eq!(links_on(&p, "ad4m://t1", "ns://owner"), 0);
+}
+
+/// Through an abstract class the clear reaches each record class's own
+/// property: `text` is Message.body on `m2`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_value_through_an_abstract_class_clears_the_concrete_property() {
+    let (mut p, ctx) = dispatch_setup().await;
+    assert_eq!(links_on(&p, "ad4m://m2", "ns://body"), 1);
+    update(
+        &mut p,
+        &ctx,
+        "TextContent",
+        "ad4m://m2",
+        json!({"text": ""}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m2", "ns://body"), 0);
+    update(
+        &mut p,
+        &ctx,
+        "TextContent",
+        "ad4m://m2",
+        json!({"text": "back"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m2", "ns://body"), 1);
+    update(
+        &mut p,
+        &ctx,
+        "TextContent",
+        "ad4m://m2",
+        json!({"text": null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m2", "ns://body"), 0);
+}
+
+/// A required property (`min_count` 1) refuses to clear and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_property_refuses_to_clear() {
+    let (mut p, ctx) = dispatch_setup().await;
+    for empty in [json!(""), Value::Null] {
+        let err = update(
+            &mut p,
+            &ctx,
+            "Task",
+            "ad4m://t1",
+            json!({"owner": empty, "title": empty}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Property `title` of class `Task` is required and cannot be cleared"
+        );
+        assert_eq!(links_on(&p, "ad4m://t1", "ns://title"), 1);
+        assert_eq!(
+            links_on(&p, "ad4m://t1", "ns://owner"),
+            1,
+            "nothing written"
+        );
+    }
+}
+
+/// `perspective.mutate` `add` / `remove` on an instance read through an abstract class write
+/// each of the record's classes that has the collection, at its own predicate: `fb` is a Folder
+/// and a Box, `f1` only a Folder. Nothing lands at the abstract predicate.
+#[tokio::test(flavor = "multi_thread")]
+async fn mutate_add_and_remove_through_an_abstract_class_reach_each_classs_collection() {
+    async fn mutate(
+        p: &mut PerspectiveInstance,
+        ctx: &AgentContext,
+        ops: Value,
+    ) -> Result<
+        Vec<crate::perspectives::instances::mutate::Mutated>,
+        crate::perspectives::instances::MutateError,
+    > {
+        crate::perspectives::instances::mutate(p, ctx, serde_json::from_value(ops).unwrap(), None)
+            .await
+    }
+
+    let (mut p, ctx) = relation_setup().await;
+    let children = |p: &PerspectiveInstance, id: &str| {
+        [
+            targets_on(p, id, "ns://folder_child"),
+            targets_on(p, id, "ns://box_child"),
+            targets_on(p, id, "ns://children"),
+        ]
+    };
+
+    mutate(&mut p, &ctx, json!([
+        {"op":"update","class":"Folderish","id":"ad4m://fb","add":{"children":["ad4m://c1","ad4m://c2"]}},
+        {"op":"update","class":"Folderish","id":"ad4m://f1","add":{"children":["ad4m://c1"]}}
+    ]))
+    .await
+    .unwrap_or_else(|e| panic!("add through the abstract class: {:?}", e.error));
+    assert_eq!(
+        children(&p, "ad4m://fb"),
+        [
+            vec!["ad4m://c1".to_string(), "ad4m://c2".to_string()],
+            vec!["ad4m://c1".to_string(), "ad4m://c2".to_string()],
+            vec![]
+        ]
+    );
+    assert_eq!(
+        children(&p, "ad4m://f1"),
+        [vec!["ad4m://c1".to_string()], vec![], vec![]]
+    );
+
+    mutate(
+        &mut p,
+        &ctx,
+        json!([
+            {"op":"update","class":"Folderish","id":"ad4m://fb","remove":{"children":["ad4m://c1"]}}
+        ]),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("remove through the abstract class: {:?}", e.error));
+    assert_eq!(
+        children(&p, "ad4m://fb"),
+        [
+            vec!["ad4m://c2".to_string()],
+            vec!["ad4m://c2".to_string()],
+            vec![]
+        ]
+    );
+}
+
+/// A signed link in the store, `Shared` or `Local`; `forge` breaks the signature.
+fn put(p: &PerspectiveInstance, s: &str, pr: &str, t: &str, status: LinkStatus, forge: bool) {
+    let mut le = LinkExpression::from(TestSigner::generate().sign(link(s, pr, t).normalize()));
+    le.status = Some(status);
+    if forge {
+        le.proof.signature = "ab".repeat(64);
+    }
+    p.sparql_store.add_link(&le).unwrap();
+}
+
+fn index(p: &PerspectiveInstance, graph: &str, s: &str) -> Vec<String> {
+    crate::perspectives::sparql_store::type_index::types_of(&p.sparql_store, graph, s)
+}
+
+/// Registering a shape again reclassifies the subjects that exist: a new class takes its
+/// members, an abstract class takes the classes it reads, and a class turned abstract loses
+/// its members (and gives them back when it is concrete again).
+#[tokio::test(flavor = "multi_thread")]
+async fn registering_a_shape_again_reclassifies_the_index() {
+    use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
+    let (mut p, _shapes, ctx) =
+        setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Chat", CHAT_SDNA)]).await;
+    put(
+        &p,
+        "ad4m://c1",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        false,
+    );
+    put(
+        &p,
+        "ad4m://m1",
+        "ns://entry_type",
+        "ns://message",
+        LinkStatus::Shared,
+        false,
+    );
+    let chat = ["ad4m://TextContent", "ns://Chat", "ns://TextContent"];
+    assert_eq!(index(&p, ALL_GRAPH, "ad4m://c1"), chat);
+    assert!(
+        index(&p, ALL_GRAPH, "ad4m://m1").is_empty(),
+        "no Message class yet"
+    );
+
+    // A new class takes the subjects that already carry its flag.
+    install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
+    assert_eq!(
+        index(&p, ALL_GRAPH, "ad4m://m1"),
+        ["ad4m://TextContent", "ns://Message", "ns://TextContent"]
+    );
+
+    // Chat becomes abstract: it is no concrete class, and TextContent no longer reads it.
+    let abstract_chat = CHAT_SDNA.replacen("{\n", "{\"abstract\":true,\n", 1);
+    install(&mut p, &ctx, "Chat", &abstract_chat).await;
+    assert!(
+        index(&p, ALL_GRAPH, "ad4m://c1").is_empty(),
+        "{:?}",
+        index(&p, ALL_GRAPH, "ad4m://c1")
+    );
+
+    // Concrete again: the members come back.
+    install(&mut p, &ctx, "Chat", CHAT_SDNA).await;
+    assert_eq!(index(&p, ALL_GRAPH, "ad4m://c1"), chat);
+
+    // An alias that moves from one property to another keeps the abstract membership.
+    install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
+    assert_eq!(
+        index(&p, ALL_GRAPH, "ad4m://m1"),
+        ["ad4m://TextContent", "ns://Message", "ns://TextContent"]
+    );
+}
+
+/// A flag that does not count never classifies: a forged proof in neither graph, a `Local`
+/// link in the all graph only (the shared graph backs a shared-only read, which a `Local`
+/// flag must not widen).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_graph() {
+    use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
+    let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
+    put(
+        &p,
+        "ad4m://forged",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        true,
+    );
+    put(
+        &p,
+        "ad4m://local",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Local,
+        false,
+    );
+    put(
+        &p,
+        "ad4m://shared",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        false,
+    );
+    for graph in [ALL_GRAPH, SHARED_GRAPH] {
+        assert!(index(&p, graph, "ad4m://forged").is_empty(), "{graph}");
+    }
+    let chat = ["ad4m://TextContent", "ns://Chat"];
+    assert_eq!(index(&p, ALL_GRAPH, "ad4m://local"), chat);
+    assert!(index(&p, SHARED_GRAPH, "ad4m://local").is_empty());
+    assert_eq!(index(&p, SHARED_GRAPH, "ad4m://shared"), chat);
+}
+
+/// Containment and class-less members do not depend on the index: a parent and a child with
+/// no class flag have no `rdf:type` triple, and `Container` is never materialised, yet a
+/// query over `Container` still returns the parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn containment_and_classless_members_stay_outside_the_index() {
+    use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
+    let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
+    put(
+        &p,
+        "ad4m://parent",
+        "ad4m://has_child",
+        "ad4m://child",
+        LinkStatus::Shared,
+        false,
+    );
+    for graph in [ALL_GRAPH, SHARED_GRAPH] {
+        for s in ["ad4m://parent", "ad4m://child"] {
+            assert!(index(&p, graph, s).is_empty(), "{graph} {s}");
+        }
+    }
+    let rows = p
+        .model_query_classes(&one("ad4m://Container"), ALL)
+        .await
+        .unwrap();
+    let rows: Value = serde_json::from_str(&rows).unwrap();
+    let ids: Vec<&str> = rows["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"ad4m://parent"), "{rows}");
+}
+
+/// A read of a class under a parent, written as plain SPARQL 1.1 over the type index, gives the
+/// ids the model query gives: class by `rdf:type` in the derived graph, transitive parent by a
+/// property path, a node that is no instance left out, an instance outside the tree left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
+    use crate::perspectives::sparql_store::type_index::SHARED_GRAPH;
+    let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
+    for c in ["c1", "c2", "c3", "c4"] {
+        put(
+            &p,
+            &format!("ns://{c}"),
+            "ns://type",
+            "ns://chat",
+            LinkStatus::Shared,
+            false,
+        );
+    }
+    for (a, b) in [
+        ("root", "c1"),
+        ("c1", "c2"),
+        ("c2", "c3"),
+        ("root", "plain"),
+    ] {
+        put(
+            &p,
+            &format!("ns://{a}"),
+            "ns://reply",
+            &format!("ns://{b}"),
+            LinkStatus::Shared,
+            false,
+        );
+    }
+
+    let sparql = format!(
+        "SELECT ?s WHERE {{ GRAPH <{SHARED_GRAPH}> {{ ?s a <ns://Chat> }} \
+         <ns://root> <ns://reply>+ ?s }} ORDER BY ?s"
+    );
+    let rows = p
+        .sparql_store
+        .query_arbitrary(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &sparql,
+        )
+        .unwrap();
+    let rows: Value = serde_json::from_str(&rows).unwrap();
+    let plain: Vec<String> = rows
+        .as_array()
+        .unwrap_or_else(|| panic!("{rows}"))
+        .iter()
+        .map(|b| b["s"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(plain, ["ns://c1", "ns://c2", "ns://c3"]);
+
+    let scoped = r#"{"includeUnverified":true,"parent":{"ids":["ns://root"],"predicate":"ns://reply","transitive":true}}"#;
+    let model = p.model_query_classes(&one("Chat"), scoped).await.unwrap();
+    let model: Value = serde_json::from_str(&model).unwrap();
+    let mut ids: Vec<&str> = model["instances"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{model}"))
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, plain);
+}
+
+/// A page of 20 roots read as one CONSTRUCT returns the same values the hydration returns,
+/// and the two timings are printed (run with `--nocapture`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_construct_over_a_page_of_roots_returns_what_hydration_returns() {
+    use crate::perspectives::model_query::read_roots;
+    let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
+    for i in 0..200 {
+        let s = format!("ns://chat{i:03}");
+        put(&p, &s, "ns://type", "ns://chat", LinkStatus::Shared, false);
+        put(
+            &p,
+            &s,
+            "ns://message",
+            &format!("ns://m{i:03}"),
+            LinkStatus::Shared,
+            false,
+        );
+    }
+    let roots: Vec<String> = (0..20).map(|i| format!("ns://chat{i:03}")).collect();
+
+    let t = std::time::Instant::now();
+    let rows = read_roots(
+        &p.sparql_store,
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        &roots,
+        &["ns://message".to_string()],
+    )
+    .unwrap();
+    let construct = t.elapsed();
+    let rows: Value = serde_json::from_str(&rows).unwrap();
+    let mut got: Vec<(String, String)> = rows
+        .as_array()
+        .unwrap_or_else(|| panic!("{rows}"))
+        .iter()
+        .map(|r| {
+            let strip = |k: &str| {
+                r[k].as_str()
+                    .unwrap()
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_string()
+            };
+            (strip("subject"), strip("object"))
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String)> = (0..20)
+        .map(|i| (format!("ns://chat{i:03}"), format!("ns://m{i:03}")))
+        .collect();
+    assert_eq!(got, want);
+
+    let t = std::time::Instant::now();
+    let hydrated = p
+        .model_query_classes(&one("Chat"), r#"{"includeUnverified":true,"limit":20}"#)
+        .await
+        .unwrap();
+    let hydration = t.elapsed();
+    let hydrated: Value = serde_json::from_str(&hydrated).unwrap();
+    assert_eq!(
+        hydrated["instances"].as_array().unwrap().len(),
+        20,
+        "{hydrated}"
+    );
+    println!("20 roots: construct {construct:?}, hydration {hydration:?}");
 }

@@ -3,9 +3,10 @@
 //! `identity.*` calls. See `AGENTS.md` in this directory.
 //!
 //! The executor holds device keys only (the wallet key `main`, one per managed user); master
-//! keys and the 12 words stay with the apps (`ad4m-identity-client`). Logs arrive only through
-//! the agent language ([`backend`]) and are kept, after `fold`, in the executor database
-//! ([`cache`]).
+//! keys and the 12 words stay with the apps (`ad4m-identity-client`). A master key sent to the
+//! desktop app's computer is sealed to its custody service's own key and never opens here: the
+//! custody service reads it sealed (`identity.inboxSealed`, [`inbox`]). Logs arrive only through the agent language ([`backend`]) and are
+//! kept, after `fold`, in the executor database ([`cache`]).
 
 pub mod backend;
 pub mod cache;
@@ -13,23 +14,32 @@ pub mod claim;
 pub mod custody;
 pub mod device;
 pub mod head;
+pub mod inbox;
+pub mod key_login;
 pub mod operator;
 pub mod person;
+pub mod record;
 pub mod rekey;
 pub mod resolver;
 pub mod service;
 pub mod src_fetch;
+pub mod store_protocol;
 pub mod types;
+pub mod unlink;
+pub mod verdict;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use crate::api::ws_handler::WsRpcError;
 use crate::events::{Audience, Event, Topic};
+use crate::types::{Expression, LinkExpression};
 use backend::AgentLanguageBackend;
 use cache::{CacheError, KelCache};
 pub use resolver::verify_expression;
-use resolver::Resolver;
+use resolver::{CheckedLink, Resolver};
 use service::IdentityService;
 use types::IdentityForkEvent;
 
@@ -108,9 +118,22 @@ pub struct IdentitySettings {
     pub store_url_source: StoreSource,
     /// Where `store_keys` came from (`Config` when they are unset).
     pub store_keys_source: StoreSource,
+    /// Whether the config set `identity.storeKeys`, even to an empty list. A production build
+    /// refuses it ([`IdentitySettings::check_for`]): an empty list would replace the seed's keys.
+    pub store_keys_set: bool,
     /// `identity.allowPrivateSrc`: let a DID URL's `src` reach loopback and private addresses.
     /// Off by default; for tests and local development only.
     pub allow_private_src: bool,
+    /// `public_origins`: the origins clients reach this executor at, as configured. A key
+    /// statement's `audience` must be one of them (`key_login::Audiences`).
+    pub public_origins: Vec<String>,
+    /// The API port: without `public_origins`, a key statement's `audience` must be one of the
+    /// loopback origins on it.
+    pub api_port: Option<u16>,
+    /// Whether the API answers on a listener the network reaches
+    /// (`Ad4mConfig::listens_on_network`): with it and no `public_origins`, `audiences`
+    /// accepts no origin — key login is refused until `public_origins` names them.
+    pub network_listener: bool,
 }
 
 impl IdentitySettings {
@@ -151,15 +174,53 @@ impl IdentitySettings {
             store_keys,
             store_url_source,
             store_keys_source,
+            store_keys_set: config.identity_store_keys.is_some(),
             allow_private_src: config.identity_allow_private_src.unwrap_or(false),
+            public_origins: config.public_origins.clone().unwrap_or_default(),
+            api_port: config.port,
+            network_listener: config.listens_on_network(),
         }
     }
 
     /// The store keys and URL as the executor can use them ([`check_store_keys`],
     /// [`check_store_url`]), the error naming where each came from. Checked at start.
     pub fn check(&self) -> Result<(), String> {
+        self.check_for(crate::runtime_service::built_for())
+    }
+
+    /// [`IdentitySettings::check`] for a build of `network`. A production build takes its store
+    /// from its seed only: a store URL or keys from the config, the command line or the
+    /// environment would point it at another network's store, so it refuses to start with one.
+    /// A staging build keeps them for tests and local stores.
+    pub fn check_for(&self, network: ad4m_ldk::network::Network) -> Result<(), String> {
+        if network == ad4m_ldk::network::Network::Production {
+            let set = [
+                (self.store_url.is_some() && self.store_url_source == StoreSource::Config)
+                    .then_some("storeUrl (AD4M_IDENTITY_STORE_URL)"),
+                (self.store_keys_set
+                    || (!self.store_keys.is_empty()
+                        && self.store_keys_source == StoreSource::Config))
+                    .then_some("storeKeys (AD4M_IDENTITY_STORE_KEYS)"),
+            ];
+            if let Some(setting) = set.into_iter().flatten().next() {
+                return Err(format!(
+                    "identity.{setting} is set, and this is a production build: it speaks only to \
+                     the production identity store its seed names, and no setting changes that. \
+                     Remove the setting."
+                ));
+            }
+        }
         check_store_keys(&self.store_keys, self.store_keys_source)?;
-        check_store_url(self.store_url.as_deref(), self.store_url_source)
+        check_store_url(self.store_url.as_deref(), self.store_url_source)?;
+        self.audiences().map(|_| ())
+    }
+
+    /// The origins a key statement may name here: `public_origins` normalised, else the
+    /// loopback origins of the API port — and none at all on a network listener without
+    /// `public_origins` (`key_login::Audiences::None`). Fails on a configured value that is
+    /// no origin.
+    pub fn audiences(&self) -> Result<key_login::Audiences, String> {
+        key_login::Audiences::new(&self.public_origins, self.api_port, self.network_listener)
     }
 }
 
@@ -208,6 +269,7 @@ pub fn no_store_keys_cause(store_url: Option<&str>, keys_source: StoreSource) ->
 pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheError> {
     let mut cache = KelCache::open(db_path, settings.store_keys.clone())?;
     cache.set_fork_listener(Box::new(publish_fork));
+    cache.set_change_listener(service::change_listener(|| SERVICE.get().cloned()));
     if let Some(warning) = missing_store_keys_warning(settings) {
         log::warn!("{warning}");
     }
@@ -224,17 +286,499 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         settings.store_url.as_deref(),
         settings.allow_private_src,
     );
+    // `check` refused a bad origin at start; past it, none is accepted.
+    let audiences = settings.audiences().unwrap_or_default();
+    if audiences == key_login::Audiences::None {
+        log::warn!(
+            "identity: key login is off: this executor listens on the network and has no \
+             public_origins (--public-origin)"
+        );
+    }
     let service = IdentityService {
         backend,
         cache,
         store_url: settings.store_url.clone(),
         store_keys_source: settings.store_keys_source,
         resolver: Arc::new(resolver),
+        challenges: Default::default(),
+        inbox: Default::default(),
+        audiences,
+        main_identity: Default::default(),
     };
-    if SERVICE.set(Arc::new(service)).is_err() {
+    let service = Arc::new(service);
+    if SERVICE.set(service.clone()).is_err() {
         log::warn!("identity: the module was started twice; keeping the first");
+        return Ok(());
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            // Subscribed here, so no change the cache fires before the task runs is lost.
+            let changes = service.cache.subscribe();
+            handle.spawn(run_recheck(service.clone(), changes));
+            handle.spawn(inbox::run_pull(service.clone()));
+            // The key sessions' watcher too: `load_local_identities` replays the held
+            // verdicts before the spawned task may first run. It waits for the main
+            // agent's DID first — its `agent_speaks` reads it and `AgentService` is not
+            // yet initialised — and the subscription, made here before the spawn, holds
+            // what fires meanwhile.
+            let changes = service.cache.subscribe();
+            handle.spawn(key_login::run_key_session_watch(
+                service,
+                changes,
+                crate::agent::agent_ready(),
+            ));
+        }
+        Err(_) => log::error!(
+            "identity: no runtime for the re-check of links, the inbox pull and key sessions"
+        ),
     }
     Ok(())
+}
+
+/// How often links whose signer's log could not be read are checked again.
+pub const RECHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// The re-check of stored links: the links of each key whose verdict the cache changed (a
+/// revocation, a key a log lists for the first time), and every [`RECHECK_EVERY`] the links
+/// that could not be checked. When the receiver lags, the changes it missed are made up
+/// for by [`lag_scopes`], which sweeps the marks the cache journaled as well as the key
+/// map, so a lost change of a log the map's bound dropped is found anyway. Each re-check
+/// judges a link again from the key map and rewrites it only when its verdict or person
+/// changed, so it is idempotent.
+async fn run_recheck(
+    service: Arc<IdentityService>,
+    mut changes: tokio::sync::broadcast::Receiver<verdict::VerdictChange>,
+) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    // The stored links are there to re-judge once the perspectives are open. Every log the
+    // cache holds is read into the key map then: each key that no longer counts fires a change
+    // (a log the map did not hold), so a link stored `valid` by a device revoked while this
+    // executor was down is re-judged though its log may never be read again otherwise.
+    crate::perspectives::opened().await;
+    match service.cache.load_held().await {
+        Ok(read) => log::debug!("identity: read {read} key logs for the re-check"),
+        Err(e) => log::warn!("identity: could not list the cached key logs: {e}"),
+    }
+    // A key a log ended while this executor was down (or whose change was lost) is removed from
+    // the wallet now.
+    tokio::spawn({
+        let cache = service.cache.clone();
+        async move { unlink::sweep_dead_keys(&cache).await }
+    });
+    let mut tick = tokio::time::interval(RECHECK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The id of the last journaled mark a lag recovery already swept ([`lag_scopes`]).
+    let mut marks_swept = 0;
+    // Signers whose re-check failed in some perspective: asked again on the next tick.
+    let mut failed: BTreeSet<String> = BTreeSet::new();
+    // A lag recovery's sweep of the links stored with a person failed somewhere: run again on
+    // the next tick.
+    let mut logged_failed = false;
+    loop {
+        tokio::select! {
+            change = changes.recv() => {
+                let mut signers = BTreeSet::new();
+                let mut lagged = false;
+                match change {
+                    Ok(change) => {
+                        unlink::end_sessions_of(&change);
+                        signers.insert(format!("did:key:{}", change.key));
+                        loop {
+                            match changes.try_recv() {
+                                Ok(change) => {
+                                    unlink::end_sessions_of(&change);
+                                    signers.insert(format!("did:key:{}", change.key));
+                                }
+                                Err(TryRecvError::Lagged(_)) => lagged = true,
+                                Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+                            }
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => lagged = true,
+                    Err(RecvError::Closed) => return,
+                }
+                // A change the receiver lost may have ended a local agent's key: check every
+                // local agent against its own trusted log.
+                if lagged {
+                    tokio::spawn({
+                        let cache = service.cache.clone();
+                        async move { unlink::sweep_dead_keys(&cache).await }
+                    });
+                }
+                let scopes = if lagged {
+                    let (scopes, swept) =
+                        lag_scopes(&service.cache, signers, marks_swept).await;
+                    marks_swept = swept;
+                    retire_spent_marks(&service.cache, marks_swept);
+                    scopes
+                } else {
+                    vec![crate::perspectives::Recheck::Signers(signers)]
+                };
+                for scope in scopes {
+                    if !crate::perspectives::recheck_links(&scope).await {
+                        match scope {
+                            crate::perspectives::Recheck::Signers(signers) => {
+                                failed.extend(signers)
+                            }
+                            crate::perspectives::Recheck::Logged => logged_failed = true,
+                            crate::perspectives::Recheck::CantCheck => {}
+                        }
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let signers = std::mem::take(&mut failed);
+                if !signers.is_empty() {
+                    let scope = crate::perspectives::Recheck::Signers(signers);
+                    if !crate::perspectives::recheck_links(&scope).await {
+                        if let crate::perspectives::Recheck::Signers(signers) = scope {
+                            failed = signers;
+                        }
+                    }
+                }
+                if logged_failed {
+                    logged_failed =
+                        !crate::perspectives::recheck_links(&crate::perspectives::Recheck::Logged)
+                            .await;
+                }
+                crate::perspectives::recheck_links(&crate::perspectives::Recheck::CantCheck).await;
+            }
+        }
+    }
+}
+
+/// Deletes the journal rows the lag recovery swept ([`KelCache::retire_marks`]). A failure
+/// only logs; the rows go with the next call.
+pub(crate) fn retire_spent_marks(cache: &KelCache, marks_swept: u64) {
+    if let Err(e) = cache.retire_marks(marks_swept) {
+        log::warn!("identity: could not retire the spent journal marks: {e}");
+    }
+}
+
+/// The re-checks after the receiver lagged (changes were missed): the links of `signers`
+/// (the changes it did receive), of every key the map lists, and of every key journaled
+/// past the mark `since` ([`KelCache::marked_since`]) — a lost change may belong to a log
+/// the map's bound dropped (a start-up load past the bound overflows the change buffer
+/// too), and the marks still name its keys, so a link stored `valid` with no person is
+/// found whether or not the log is still held. The journaled logs are read back into the
+/// map first, so the links are judged with them. Then every link stored with a person: a
+/// stored person names the log, which the re-check reads back from the cache
+/// ([`read_logs_of`]). The id answered beside the scopes is where the next sweep starts.
+pub(crate) async fn lag_scopes(
+    cache: &KelCache,
+    mut signers: BTreeSet<String>,
+    since: u64,
+) -> (Vec<crate::perspectives::Recheck>, u64) {
+    signers.extend(
+        cache::global_key_map()
+            .listed_keys()
+            .into_iter()
+            .map(|key| format!("did:key:{key}")),
+    );
+    // The head is read before the marks: a mark written while this sweep runs lies above
+    // it, so the next sweep reads it and `retire_marks` never deletes it unread.
+    let swept = cache.last_mark().unwrap_or_else(|e| {
+        log::warn!("identity: could not read the change journal's head: {e}");
+        since
+    });
+    match cache.marked_since(since) {
+        Ok(marks) => {
+            let mut logs = BTreeSet::new();
+            for (key, scid) in &marks {
+                signers.insert(format!("did:key:{key}"));
+                logs.insert(scid.clone());
+            }
+            for scid in logs {
+                if let Err(e) = cache.trusted(&scid).await {
+                    log::warn!(
+                        "identity: could not read the journaled log {scid} for the lag recovery: {e}"
+                    );
+                }
+            }
+        }
+        Err(e) => log::warn!("identity: could not read the journaled key changes: {e}"),
+    }
+    (
+        vec![
+            crate::perspectives::Recheck::Signers(signers),
+            crate::perspectives::Recheck::Logged,
+        ],
+        swept,
+    )
+}
+
+/// The verdict of a signed expression (a link) and its person, from the executor's key map,
+/// with no I/O ([`resolver::check_signed_with`]). No space order is known here: a link by a
+/// key revoked after its anchor is `flagged` ([`check_signed_entered`] for the one order the
+/// executor does know).
+pub fn check_signed<T: serde::Serialize>(expr: &Expression<T>) -> CheckedLink {
+    resolver::check_signed_with(expr, &cache::global_key_map(), None, service::now())
+}
+
+/// [`check_signed`] with what the caller knows of the order: `Some(false)` for a link this
+/// executor held as `valid` before the signer's revocation reached its key map (the link store
+/// at a re-judgement), `Some(true)` for one that arrived after, `None` when nothing is known.
+/// `received_at`: when this executor first received the statement the link's proof signs (unix
+/// ms), from the link store's receipt of that key and signature; a revoke's `since` reads it.
+pub fn check_signed_entered<T: serde::Serialize>(
+    expr: &Expression<T>,
+    entered_after_revoke: Option<bool>,
+    received_at: Option<u64>,
+) -> CheckedLink {
+    resolver::check_signed_with_provenance(
+        expr,
+        &cache::global_key_map(),
+        entered_after_revoke,
+        received_at,
+        service::now(),
+        |_| false,
+    )
+}
+
+/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]):
+/// `signers` is what the import read about its file's signers before this judgement.
+pub fn check_signed_import<T: serde::Serialize>(
+    expr: &Expression<T>,
+    signers: &resolver::ImportSigners,
+    received_at: Option<u64>,
+) -> CheckedLink {
+    resolver::check_signed_import_with(
+        expr,
+        &cache::global_key_map(),
+        signers,
+        received_at,
+        service::now(),
+    )
+}
+
+/// [`check_signed_entered`] for a link this executor signs during the call that writes it —
+/// the paths that create the proof (`perspective.addLink`, `perspective.addLinks`,
+/// `perspective.linkMutations`, `perspective.updateLink`, a `commitBatch`, and every write
+/// through them). A link one of this executor's own agents signed ([`is_local_agent`]) needs
+/// no head the store confirmed within the window, since no revocation this executor has not
+/// seen can be at stake for a link it signs now. A link a caller hands in already signed
+/// (`perspective.addLinkExpression`, `import_perspective`, a migration) is checked as one
+/// from a peer, whichever key signed it — the exemption is the write's, not the key's: the
+/// same key, copied and revoked, may have signed it elsewhere.
+pub fn check_signed_own<T: serde::Serialize>(
+    expr: &Expression<T>,
+    entered_after_revoke: Option<bool>,
+    received_at: Option<u64>,
+) -> CheckedLink {
+    resolver::check_signed_with_provenance(
+        expr,
+        &cache::global_key_map(),
+        entered_after_revoke,
+        received_at,
+        service::now(),
+        is_local_agent,
+    )
+}
+
+/// Whether `did` is one of this executor's agents: the main agent, or a managed user's. Reads
+/// no lock that panics: before the agent service or the database opens, `false`.
+pub(crate) fn is_local_agent(did: &str) -> bool {
+    let main = crate::agent::AgentService::global_instance()
+        .lock()
+        .ok()
+        .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
+    main.as_deref() == Some(did)
+        || crate::db_backend::db_backend()
+            .get_user_by_did(did)
+            .ok()
+            .flatten()
+            .is_some()
+}
+
+/// Puts the trusted logs of `people` (the persons stored links carry) back into the key map
+/// where its bound dropped them ([`Resolver::read_logs`]), before those links are judged again.
+/// `Err` when a log the cache holds could not be read: the links it names are judged without
+/// it, so the caller's re-check is incomplete and runs again.
+pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
+    if people.is_empty() {
+        return Ok(());
+    }
+    match current_resolver() {
+        Some(resolver) => resolver.read_logs(people).await,
+        None => Ok(()),
+    }
+}
+
+/// Fills the key map for the signers of `links` before they are checked and stored: the key
+/// index and the logs it names, through the agent language. Does nothing before [`init`].
+/// A listed signer's log is also refreshed when the store last confirmed its head more than
+/// [`resolver::ADMIT_FRESHNESS`] ago, which is what the receipt paths lean on before they
+/// re-judge carried links under the same window a live write is admitted under.
+///
+/// Keep the returned hold until `links` are judged: while it lives a signer the prepare got no
+/// answer for is pending ([`cache::KeyMap::hold`]), so its link is `CantCheck`, however long
+/// the prepare took.
+pub async fn prepare_link_signers(links: &[LinkExpression]) -> cache::PendingHold {
+    match current_resolver() {
+        Some(resolver) => resolver.prepare(&signers_to_prepare(links)).await,
+        None => cache::PendingHold::none(),
+    }
+}
+
+/// The resolver that reads signers' logs: the started module's, `None` before [`init`].
+pub(crate) fn current_resolver() -> Option<Arc<Resolver>> {
+    #[cfg(test)]
+    if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
+        return Some(resolver);
+    }
+    SERVICE.get().map(|service| service.resolver.clone())
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only: the resolver [`current_resolver`] answers inside [`with_test_resolver`],
+    /// in place of the one [`init`] puts in [`SERVICE`]. Scoped to one test's task, so a test
+    /// can drive an entry point through the prepare step on a fake store without setting the
+    /// process-wide `SERVICE` (a `OnceLock`) under every other test in the binary.
+    static TEST_RESOLVER: Arc<Resolver>;
+}
+
+/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver
+/// ([`current_resolver`]).
+#[cfg(test)]
+pub(crate) async fn with_test_resolver<F: std::future::Future>(
+    resolver: Arc<Resolver>,
+    fut: F,
+) -> F::Output {
+    TEST_RESOLVER.scope(resolver, fut).await
+}
+
+/// The `(did:key, anchor)` pairs of `links` worth asking the key index about: those whose
+/// signature holds for their own `author`. A link whose signature fails is `invalid` whatever
+/// any log says ([`verdict::judge`]), so a peer sending well-formed DIDs with bad signatures
+/// costs no lookup; the signature check is local.
+pub(crate) fn signers_to_prepare(links: &[LinkExpression]) -> Vec<(String, Option<u64>)> {
+    links
+        .iter()
+        .filter(|l| {
+            // The same bytes `LinkExpression::check` verifies: the normalised data.
+            let expr = Expression::<crate::types::Link> {
+                author: l.author.clone(),
+                timestamp: l.timestamp.clone(),
+                data: l.data.normalize(),
+                proof: l.proof.clone(),
+            };
+            crate::agent::signatures::signature_holds(&expr)
+        })
+        .map(|l| (l.author.clone(), l.proof.anchor))
+        .collect()
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::signers_to_prepare;
+    use crate::agent::signatures::TestSigner;
+    use crate::types::{Link, LinkExpression};
+
+    /// A peer floods a diff with well-formed `did:key` authors and empty or wrong signatures:
+    /// none of them reaches the key index. Only a link that verifies against its author does.
+    #[test]
+    fn only_a_link_whose_signature_holds_is_prepared() {
+        let link = |n: u32| Link {
+            source: "a".into(),
+            predicate: Some("p".into()),
+            target: format!("t{n}"),
+        };
+        let signed: LinkExpression = TestSigner::generate().sign(link(0)).into();
+        let mut unsigned: LinkExpression = TestSigner::generate().sign(link(1)).into();
+        unsigned.proof.signature = String::new();
+        let mut forged: LinkExpression = TestSigner::generate().sign(link(2)).into();
+        forged.author = TestSigner::generate().did;
+        let mut re_anchored: LinkExpression = TestSigner::generate().sign(link(3)).into();
+        re_anchored.proof.anchor = Some(4);
+        assert_eq!(
+            signers_to_prepare(&[signed.clone(), unsigned, forged, re_anchored]),
+            vec![(signed.author, None)]
+        );
+    }
+}
+
+/// The anchor of a link that the local agent `agent_did` signs now: the trusted seq of its
+/// identity's log, when the agent is bound to an identity (`identity_agents`) and that log
+/// lists its key as a device key up to that seq. `None` otherwise: the link carries no anchor.
+///
+/// Read from the key map, with no I/O: the logs of local identities are loaded at start
+/// ([`load_local_identities`]) and never leave the map, and each accepted head replaces its
+/// log there, so a link signed after a newer head is accepted carries the new anchor.
+pub fn anchor_for(agent_did: &str) -> Option<u64> {
+    let service = SERVICE.get()?;
+    let scid = crate::db_backend::db_backend()
+        .agent_identity(agent_did)
+        .ok()
+        .flatten()?;
+    anchor_in(service.cache.key_map(), agent_did, &scid)
+}
+
+/// [`anchor_for`] of `agent_did` bound to `scid`, from `key_map`.
+fn anchor_in(key_map: &cache::KeyMap, agent_did: &str, scid: &str) -> Option<u64> {
+    let log = key_map.log(scid)?;
+    let key = resolver::multikey_of(agent_did)?;
+    let id = log.state.device_key_id_of(&key.to_string())?;
+    log.state
+        .keys
+        .get(id)
+        .is_some_and(|r| r.added <= log.trusted)
+        .then_some(log.trusted)
+}
+
+/// Loads the trusted log of every identity a local agent speaks for into the key map and pins
+/// it there ([`KelCache::keep_local`]), so [`anchor_for`] knows it from the first link. Called
+/// once at startup, after [`init`] and before the API and the perspectives start. A log that
+/// cannot be read is logged and skipped: links then carry no anchor until its next accepted
+/// head.
+pub async fn load_local_identities() {
+    let Some(service) = SERVICE.get() else {
+        return;
+    };
+    let scids = match crate::db_backend::db_backend().local_identities() {
+        Ok(scids) => scids,
+        Err(e) => {
+            log::warn!("identity: could not read the local identities: {e}");
+            return;
+        }
+    };
+    keep_local_all(&service.cache, &scids).await;
+    // The keys whose unlink is pending stay fenced from the first signature, then the unlink is
+    // finished (when the wallet is still locked, at its unlock).
+    match crate::db_backend::db_backend().unlink_intents() {
+        Ok(intents) => {
+            crate::agent::fence::load(intents.into_iter().map(|(did, _)| did));
+        }
+        Err(e) => log::warn!("identity: could not read the pending unlinks: {e}"),
+    }
+    resume_pending_unlinks();
+}
+
+/// Finishes the pending unlinks of this executor's agents on their own task (see
+/// [`IdentityService::resume_pending`]). Called at start and when the wallet unlocks; does
+/// nothing without a runtime or an identity module.
+pub fn resume_pending_unlinks() {
+    let (Some(service), Ok(handle)) = (
+        SERVICE.get().cloned(),
+        tokio::runtime::Handle::try_current(),
+    ) else {
+        return;
+    };
+    handle.spawn(async move { service.resume_pending().await });
+}
+
+async fn keep_local_all(cache: &KelCache, scids: &[String]) {
+    for scid in scids {
+        match cache.keep_local(scid).await {
+            Ok(true) => {}
+            Ok(false) => log::warn!(
+                "identity: no trusted log of the local identity {scid} yet; its links carry no anchor until its next accepted head"
+            ),
+            Err(e) => log::warn!(
+                "identity: the log of the local identity {scid} is unreadable ({e}); its links carry no anchor until its next accepted head"
+            ),
+        }
+    }
 }
 
 /// The module, once [`init`] ran.
@@ -363,6 +907,161 @@ pub fn settings_from_config() -> IdentitySettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ad4m_identity_core::build::Signer;
+    use cache::tests::{accept_signed, on_file, store_key, trusting, TestLog};
+
+    fn agent_of(log: &TestLog) -> String {
+        format!("did:key:{}", log.device.key())
+    }
+
+    /// Adds a second device key to `log` at the next seq; the agent's d1 stays.
+    fn add_device(log: &mut TestLog, seed: u8) {
+        use ad4m_identity_core::build::{add_unsigned, cosign};
+        use ad4m_identity_core::{DeviceKey, KeyLife};
+        let added = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let chain = log.chain();
+        let device = DeviceKey {
+            id: chain.state().next_device_id(),
+            sign: added.key(),
+            enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
+            life: KeyLife::Bot,
+        };
+        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
+        cosign(&mut event, "m0", &log.master).unwrap();
+        log.events.push(event);
+    }
+
+    /// After the receiver lags, the journaled marks name every key whose verdict changed —
+    /// including of a log the key map's bound dropped before the recovery — so the re-check
+    /// finds its stored links though none carries a person ([`lag_scopes`]).
+    #[tokio::test]
+    async fn the_lag_recovery_sweeps_the_journaled_keys_the_map_dropped() {
+        let mut log = TestLog::new(70);
+        let cache = trusting();
+        accept_signed(&cache, &log.events).await;
+        log.revoke_d1();
+        accept_signed(&cache, &log.events).await;
+        let signer = agent_of(&log);
+        // The bound evicts the log before the recovery runs.
+        cache.key_map().forget(&log.scid());
+        let (scopes, swept) = lag_scopes(&cache, BTreeSet::new(), 0).await;
+        let signers = scopes
+            .iter()
+            .find_map(|scope| match scope {
+                crate::perspectives::Recheck::Signers(signers) => Some(signers),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            signers.contains(&signer),
+            "the journaled mark names the revoked key"
+        );
+        // Marks at or before `swept` are not swept again.
+        assert!(
+            cache.marked_since(swept).unwrap().is_empty(),
+            "already swept"
+        );
+    }
+
+    /// A key reported changed twice (a second head, or the log evicted and read back while
+    /// the key stays revoked) leaves one journal row, not one per report.
+    #[tokio::test]
+    async fn a_repeated_mark_of_a_key_leaves_one_row() {
+        let mut log = TestLog::new(80);
+        let cache = trusting();
+        accept_signed(&cache, &log.events).await;
+        log.revoke_d1();
+        accept_signed(&cache, &log.events).await;
+        let key = log.device.key().to_string();
+        let rows_of_key =
+            |cache: &KelCache| cache.mark_rows().into_iter().filter(|r| r.1 == key).count();
+        assert_eq!(rows_of_key(&cache), 1, "one row for the revocation");
+        // Evicted and read back: the load reports the revoked key again.
+        for _ in 0..2 {
+            cache.key_map().forget(&log.scid());
+            cache.trusted(&log.scid()).await.unwrap();
+        }
+        assert_eq!(
+            rows_of_key(&cache),
+            1,
+            "the reload marks it again: no new row"
+        );
+    }
+
+    /// Marks go once the lag sweep passed them, and a later change is journaled afresh.
+    #[tokio::test]
+    async fn spent_marks_are_retired_and_the_rest_kept() {
+        let mut log = TestLog::new(81);
+        let cache = trusting();
+        accept_signed(&cache, &log.events).await;
+        log.revoke_d1();
+        accept_signed(&cache, &log.events).await;
+        let changes = cache.mark_rows().len();
+        assert!(changes > 0, "the revocation is journaled");
+
+        // No sweep ran: nothing goes.
+        assert_eq!(cache.retire_marks(0).unwrap(), 0);
+        assert_eq!(cache.mark_rows().len(), changes);
+        // A sweep passed them: the journal is empty.
+        let (_, swept) = lag_scopes(&cache, BTreeSet::new(), 0).await;
+        retire_spent_marks(&cache, swept);
+        assert!(cache.mark_rows().is_empty());
+        // A later change is journaled afresh and found past the sweep's mark.
+        cache.key_map().forget(&log.scid());
+        cache.trusted(&log.scid()).await.unwrap();
+        assert!(!cache.marked_since(swept).unwrap().is_empty());
+    }
+
+    /// The anchor of a bound agent is its log's trusted seq, read from the key map with no
+    /// `await`; after a newer head is accepted, a link signed then carries the new seq.
+    #[tokio::test]
+    async fn the_anchor_is_the_trusted_seq_and_follows_a_newer_head() {
+        let mut log = TestLog::new(61);
+        let cache = trusting();
+        let agent = agent_of(&log);
+        assert_eq!(anchor_in(cache.key_map(), &agent, &log.scid()), None);
+        accept_signed(&cache, &log.events).await;
+        assert_eq!(anchor_in(cache.key_map(), &agent, &log.scid()), Some(0));
+
+        add_device(&mut log, 62);
+        // Events with no store head move nothing.
+        cache.ingest(&log.scid(), &log.events[1..]).await.unwrap();
+        assert_eq!(anchor_in(cache.key_map(), &agent, &log.scid()), Some(0));
+        accept_signed(&cache, &log.events).await;
+        assert_eq!(anchor_in(cache.key_map(), &agent, &log.scid()), Some(1));
+    }
+
+    /// A key the log lists only as its master, or not at all, signs with no anchor.
+    #[tokio::test]
+    async fn only_a_listed_device_key_gets_an_anchor() {
+        let log = TestLog::new(63);
+        let cache = trusting();
+        accept_signed(&cache, &log.events).await;
+        let master = format!("did:key:{}", log.master.key());
+        assert_eq!(anchor_in(cache.key_map(), &master, &log.scid()), None);
+        let stranger = format!("did:key:{}", TestLog::new(64).device.key());
+        assert_eq!(anchor_in(cache.key_map(), &stranger, &log.scid()), None);
+    }
+
+    /// After a restart the key map is empty; the startup load puts every local identity's
+    /// trusted log there, so the anchor is known with no read by the signer. A log that cannot
+    /// be loaded is skipped.
+    #[tokio::test]
+    async fn the_startup_load_makes_the_anchor_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ad4m_db.sqlite");
+        let log = TestLog::new(65);
+        {
+            let cache = on_file(&path, vec![store_key().multikey()]);
+            accept_signed(&cache, &log.events).await;
+        }
+        let cache = on_file(&path, vec![store_key().multikey()]);
+        let agent = agent_of(&log);
+        assert_eq!(anchor_in(cache.key_map(), &agent, &log.scid()), None);
+        let unknown = TestLog::new(66).scid();
+        keep_local_all(&cache, &[unknown, log.scid()]).await;
+        assert_eq!(anchor_in(cache.key_map(), &agent, &log.scid()), Some(0));
+    }
 
     #[test]
     fn the_store_url_reaches_the_agent_languages_settings_and_keeps_the_others() {
@@ -523,6 +1222,49 @@ mod tests {
         assert_eq!(overridden.store_url_source, StoreSource::Config);
         assert_eq!(overridden.store_keys_source, StoreSource::Config);
         assert_eq!(overridden.check(), Ok(()));
+    }
+
+    /// A production build takes its store from its seed only; a staging build keeps the settings.
+    #[test]
+    fn a_production_build_refuses_a_configured_store_and_a_staging_build_keeps_it() {
+        use ad4m_ldk::network::Network;
+        let seed = crate::runtime_service::IdentityStoreSeed {
+            url: "https://seed.store".into(),
+            keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
+        };
+        let seeded = IdentitySettings::from_config(&config(None, None), Some(&seed));
+        assert_eq!(seeded.check_for(Network::Production), Ok(()));
+        assert_eq!(seeded.check_for(Network::Staging), Ok(()));
+
+        let url =
+            IdentitySettings::from_config(&config(Some("https://other.store"), None), Some(&seed));
+        let err = url.check_for(Network::Production).unwrap_err();
+        assert!(
+            err.contains("storeUrl") && err.contains("production build"),
+            "{err}"
+        );
+        assert_eq!(url.check_for(Network::Staging), Ok(()));
+
+        let keys = IdentitySettings::from_config(
+            &config(
+                None,
+                Some(&["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]),
+            ),
+            Some(&seed),
+        );
+        let err = keys.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+
+        // An explicit empty list would replace the seed's keys with none: refused too, while a
+        // staging build keeps it.
+        let empty = IdentitySettings::from_config(&config(None, Some(&[])), Some(&seed));
+        assert!(empty.store_keys.is_empty() && empty.store_keys_set);
+        let err = empty.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+        assert_eq!(empty.check_for(Network::Staging), Ok(()));
+        // Absent, the seed's keys stay.
+        assert!(!seeded.store_keys_set);
+        assert_eq!(seeded.store_keys, seed.keys);
     }
 
     fn config(url: Option<&str>, keys: Option<&[&str]>) -> crate::config::Ad4mConfig {
@@ -701,6 +1443,53 @@ mod tests {
         }
     }
 
+    /// With no `public_origins` on a listener the network reaches (`localhost` off, or
+    /// TLS — that listener binds 0.0.0.0), `audiences` accepts no origin: key login is
+    /// refused until `public_origins` names the origins clients reach the executor at.
+    /// Loopback-only executors keep their own loopback origins, and a configured
+    /// `public_origins` counts on a network listener too.
+    #[test]
+    fn on_a_network_listener_without_public_origins_key_login_accepts_no_audience() {
+        let mut network = config(None, None);
+        network.port = Some(12000);
+        network.localhost = Some(false);
+        let settings = IdentitySettings::from_config(&network, None);
+        assert_eq!(settings.audiences(), Ok(key_login::Audiences::None));
+
+        // The TLS listener binds 0.0.0.0 even when `localhost` stays on.
+        network.localhost = Some(true);
+        network.tls = Some(crate::config::TlsConfig {
+            cert_file_path: "/cert".into(),
+            key_file_path: "/key".into(),
+            tls_port: 12001,
+        });
+        assert_eq!(
+            IdentitySettings::from_config(&network, None).audiences(),
+            Ok(key_login::Audiences::None)
+        );
+
+        // With `public_origins` they alone are the audiences, on a network listener too.
+        network.public_origins = Some(vec!["https://a.example".into()]);
+        assert_eq!(
+            IdentitySettings::from_config(&network, None).audiences(),
+            Ok(key_login::Audiences::Public(vec![
+                "https://a.example".into()
+            ]))
+        );
+
+        // A loopback-only executor keeps its own loopback origins on the API port.
+        let mut local = config(None, None);
+        local.port = Some(12000);
+        for localhost in [None, Some(true)] {
+            local.localhost = localhost;
+            assert_eq!(
+                IdentitySettings::from_config(&local, None).audiences(),
+                Ok(key_login::Audiences::loopback(12000)),
+                "{localhost:?}"
+            );
+        }
+    }
+
     /// A store key the executor cannot match against a head is refused before the executor
     /// starts, named in the error: the cache must never say it trusts a store it cannot check.
     #[test]
@@ -708,7 +1497,7 @@ mod tests {
         let key = crate::identity::head::test_store_key::TestStoreKey::new(1).multikey();
         for source in [StoreSource::Config, StoreSource::Seed] {
             assert_eq!(check_store_keys(&[], source), Ok(()));
-            assert_eq!(check_store_keys(&[key.clone()], source), Ok(()));
+            assert_eq!(check_store_keys(std::slice::from_ref(&key), source), Ok(()));
             for bad in [
                 format!(" {key}"),
                 format!("did:key:{key}"),

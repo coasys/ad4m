@@ -23,7 +23,6 @@ import {
   SHACLPropertyShape,
   ConformanceCondition,
 } from "../shacl/SHACLShape";
-import { compileWhereClause } from "./query-utils";
 
 // ============================================================================
 // Test models
@@ -560,7 +559,7 @@ describe("sh:class target shape reference", () => {
     shape.addProperty(prop);
 
     const links = shape.toLinks();
-    const classLink = links.find(l => l.predicate === "sh://class");
+    const classLink = links.find(l => l.predicate === "http://www.w3.org/ns/shacl#class");
     expect(classLink).toBeDefined();
     expect(classLink!.target).toBe("test://TargetShape");
 
@@ -652,7 +651,7 @@ describe("relation datatype vs target (#908)", () => {
         @HasMany({
           through: "test://pred",
           target: () => FlaggedTarget,
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         items: string[] = [];
       }
@@ -665,7 +664,7 @@ describe("relation datatype vs target (#908)", () => {
       class _Invalid extends Ad4mModel {
         @HasMany(() => FlaggedTarget, {
           through: "test://pred",
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         items: string[] = [];
       }
@@ -679,7 +678,7 @@ describe("relation datatype vs target (#908)", () => {
         @HasMany({
           getter: "SELECT ?target WHERE { ?target ?p <Base> . }",
           target: () => FlaggedTarget,
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         items: string[] = [];
       }
@@ -692,7 +691,7 @@ describe("relation datatype vs target (#908)", () => {
       class _Invalid extends Ad4mModel {
         @HasOne(() => FlaggedTarget, {
           through: "test://pred",
-          datatype: "xsd://string",
+          datatype: "http://www.w3.org/2001/XMLSchema#string",
         })
         item: string = "";
       }
@@ -702,14 +701,14 @@ describe("relation datatype vs target (#908)", () => {
   it("keeps datatype with through as a literal relation", () => {
     @Model({ name: "ValidDatatypeThrough" })
     class ValidDatatypeThrough extends Ad4mModel {
-      @HasMany({ through: "test://pred", datatype: "xsd://string" })
+      @HasMany({ through: "test://pred", datatype: "http://www.w3.org/2001/XMLSchema#string" })
       items: string[] = [];
     }
 
     const { shape } = (ValidDatatypeThrough as any).generateSHACL();
     const rel = shape.properties.find((p: any) => p.name === "items");
 
-    expect(rel.datatype).toBe("xsd://string");
+    expect(rel.datatype).toBe("http://www.w3.org/2001/XMLSchema#string");
     expect(rel.nodeKind).toBe("Literal");
     expect(rel.class).toBeUndefined();
   });
@@ -719,7 +718,7 @@ describe("relation datatype vs target (#908)", () => {
     class ValidDatatypeGetter extends Ad4mModel {
       @HasMany({
         getter: "SELECT ?target WHERE { <Base> <test://pred> ?target . }",
-        datatype: "xsd://string",
+        datatype: "http://www.w3.org/2001/XMLSchema#string",
       })
       items: string[] = [];
     }
@@ -727,7 +726,7 @@ describe("relation datatype vs target (#908)", () => {
     const { shape } = (ValidDatatypeGetter as any).generateSHACL();
     const rel = shape.properties.find((p: any) => p.name === "items");
 
-    expect(rel.datatype).toBe("xsd://string");
+    expect(rel.datatype).toBe("http://www.w3.org/2001/XMLSchema#string");
     expect(rel.nodeKind).toBe("Literal");
   });
 
@@ -926,53 +925,6 @@ describe("where clause compilation", () => {
 });
 
 // ============================================================================
-// compileWhereClause() unit tests
-// ============================================================================
-
-describe("compileWhereClause()", () => {
-  it("should compile simple equality to SPARQL condition", () => {
-    const conditions = compileWhereClause(
-      { status: "active" },
-      { properties: { status: { name: "status", predicate: "test://status", required: false, readOnly: false } }, relations: {}, className: "Test" }
-    );
-    expect(conditions).toHaveLength(1);
-    expect(conditions[0]).toContain("test://status");
-    expect(conditions[0]).toContain("active");
-  });
-
-  it("should compile not operator", () => {
-    const conditions = compileWhereClause(
-      { status: { not: "archived" } },
-      { properties: { status: { name: "status", predicate: "test://status", required: false, readOnly: false } }, relations: {}, className: "Test" }
-    );
-    expect(conditions).toHaveLength(1);
-    expect(conditions[0]).toContain("NOT EXISTS");  // negation
-    expect(conditions[0]).toContain("archived");
-  });
-
-  it("should compile array values to IN clause", () => {
-    const conditions = compileWhereClause(
-      { category: ["food", "drink"] },
-      { properties: { category: { name: "category", predicate: "test://category", required: false, readOnly: false } }, relations: {}, className: "Test" }
-    );
-    expect(conditions).toHaveLength(1);
-    expect(conditions[0]).toContain("food");
-    expect(conditions[0]).toContain("drink");
-    expect(conditions[0]).toContain("IN");
-  });
-
-  it("should fall back to raw predicate URIs when metadata is null", () => {
-    const conditions = compileWhereClause(
-      { "test://raw_pred": "value" },
-      null as any
-    );
-    expect(conditions).toHaveLength(1);
-    expect(conditions[0]).toContain("test://raw_pred");
-    expect(conditions[0]).toContain("value");
-  });
-});
-
-// ============================================================================
 // readOnly relations
 // ============================================================================
 
@@ -1030,18 +982,13 @@ class SavesReadOnly extends Ad4mModel {
 
 describe("readOnly relations when saving", () => {
   it("are skipped by save() and create(), even without a getter", async () => {
-    const proto = SavesReadOnly.prototype as any;
-    const plan = jest.spyOn(proto, "planRelation").mockReturnValue([]);
-    try {
-      const instance = new SavesReadOnly({ uuid: "p" } as any, "test://instance");
-      await (instance as any).innerUpdate(true);
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
+    const instance = new SavesReadOnly(perspective, "test://instance");
+    await instance.save("batch");
 
-      const touched = plan.mock.calls.map((call) => call[0]);
-      expect(touched).toContain("writableLinks");
-      expect(touched).not.toContain("readOnlyLinks");
-    } finally {
-      plan.mockRestore();
-    }
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    const [op] = perspective.mutate.mock.calls[0][0];
+    expect(op.values).toEqual({ writableLinks: ["test://b"] });
   });
 
   it("refuse `through` with `getter` on @HasOne, where the getter would be dropped", () => {
