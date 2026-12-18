@@ -175,8 +175,14 @@ pub fn open_at_start() {
         for task in tasks {
             let _ = task.await;
         }
-        OPENED.send_replace(true);
+        set_opened(true);
     });
+}
+
+/// Sets whether the start-up has opened the perspectives (`opened` waits for it). A test that
+/// has no start-up sets it by hand.
+pub(crate) fn set_opened(opened: bool) {
+    OPENED.send_replace(opened);
 }
 
 /// Waits until the start-up has opened the perspectives in the database (`open_at_start`).
