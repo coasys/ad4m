@@ -1,0 +1,32 @@
+
+ ┌ad4m tui  1 Node 2 Unyt 3 Perspectives 4 Links [5 Settings]─────────────────────────────────────┐
+ │Settings  http://127.0.0.1:12000                                                                │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │  ── CLI (read-only; set by flags/env) ──                                                       │
+ │    Executor URL             http://127.0.0.1:12000                                             │
+ │    Authentication           none (tokenless loopback / --no-capability)                        │
+ │    Token store              ~/.config/ad4m-connect/tokens.json                                 │
+ │    Insecure remote          refused                                                            │
+ │    Unyt session file        ~/.config/ad4m/hosting-session.json                                │
+ │    Unyt index               https://hosting.ad4m.dev                                           │
+ │    Executor data dir        ~/.ad4m                                                            │
+ │  ── Executor (editable) ──                                                                     │
+ │    Trusted agents           1 entry  [a add]                                                   │
+ │>       • did:key:z6MkTrusted  [d remove]                                                       │
+ │    Link language templates  1 entry  [a add]                                                   │
+ │        • QmTemplate  [d remove]                                                                │
+ │    Friends                  unavailable: capability denied  [a add]                            │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌Status──────────────────────────────────────────────────────────────────────────────────────────┐
+ │                                                                                                │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ┌Keys────────────────────────────────────────────────────────────────────────────────────────────┐
+ │j/k move  a add  d remove  r refresh  ? help  q quit                                            │
+ └────────────────────────────────────────────────────────────────────────────────────────────────┘
+

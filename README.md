@@ -303,9 +303,13 @@ Basic usage:
 # Initialize AD4M
 ad4m-executor init
 
-# Start the executor
-export AD4M_ADMIN_CREDENTIAL="$(cat /path/to/admin-credential)"   # required
+# Start the executor; choose G (the default) to save a private admin credential
 ad4m-executor run
+
+# In another terminal: the local credential is discovered automatically
+ad4m tui
+# Or use any ad4m command. Scripts can bootstrap with:
+# ad4m-executor run --generate-admin-credential
 
 # Create a perspective
 ad4m perspectives add <name>

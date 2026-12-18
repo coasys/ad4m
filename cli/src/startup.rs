@@ -62,9 +62,12 @@ pub fn reset_executor_port(data_path: Option<&str>) -> Result<Option<u16>> {
     }
 }
 
-/// The executor's default data folder for this build's network (`~/.ad4m`, `~/.ad4m-staging`,
+/// `AD4M_APP_DATA_PATH` if set, else the executor's default data folder for this build's network (`~/.ad4m`, `~/.ad4m-staging`,
 /// `~/.ad4m-dev`): the one the executor of the same build uses.
 pub fn executor_data_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("AD4M_APP_DATA_PATH").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     rust_executor::utils::ad4m_data_directory()
 }
 

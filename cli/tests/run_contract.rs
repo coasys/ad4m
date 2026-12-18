@@ -959,3 +959,187 @@ async fn a_local_only_method_on_a_network_listener_answers_403_local_only() {
     }
     assert!(executor.running(), "{}", executor.output());
 }
+
+/// Secure bootstrap, silent restart reuse, and explicit open mode all work with
+/// the same CLI invocation: no credential arguments and no --no-capability.
+#[test]
+#[cfg(unix)]
+fn local_admin_bootstrap_and_open_mode_need_no_cli_flags() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let folder = DataFolder::new();
+    let credential = folder.data().join("admin-credential");
+    let mut previous = None;
+    for (name, flags) in [
+        ("generated", vec!["--generate-admin-credential"]),
+        ("reused", vec![]),
+        ("open", vec!["--insecure-no-admin-credential"]),
+    ] {
+        let port = free_port();
+        let mut executor = spawn(
+            &folder,
+            port,
+            run_args(&folder, port, &flags),
+            Stdio::null(),
+            &format!("{name}.log"),
+            &[],
+        );
+        executor.ready();
+        let saved = std::fs::read_to_string(&credential).unwrap();
+        assert_eq!(
+            std::fs::metadata(&credential).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        if let Some(first) = &previous {
+            assert_eq!(first, &saved);
+        }
+        previous = Some(saved.clone());
+        assert!(
+            !executor.output().contains(saved.trim()),
+            "credential must not be logged"
+        );
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ad4m"));
+        for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AD4M_")) {
+            command.env_remove(key);
+        }
+        command
+            .args(["--executor-url", &executor.url(), "agent", "status"])
+            .env("AD4M_APP_DATA_PATH", folder.data())
+            .env("AD4M_TOKEN_DIR", folder.file("cli-tokens"));
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if name == "generated" {
+            // No local file at the selected CLI data path: only the explicit
+            // environment/file source can authorize these calls.
+            command.env("AD4M_APP_DATA_PATH", folder.file("missing"));
+            let output = command
+                .env("AD4M_ADMIN_CREDENTIAL", saved.trim())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "environment credential: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = command
+                .env_remove("AD4M_ADMIN_CREDENTIAL")
+                .env("AD4M_ADMIN_CREDENTIAL_FILE", &credential)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "file credential: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = command
+                .env_remove("AD4M_ADMIN_CREDENTIAL_FILE")
+                .env("AD4M_ADMIN_CREDENTIAL", "wrong-explicit-credential")
+                .env("AD4M_APP_DATA_PATH", folder.data())
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "must not downgrade an explicit credential to local discovery"
+            );
+        }
+    }
+}
+
+/// The identity commands that `init --operator` advertises — `claim` and `link-code` —
+/// discover the credential `run` generated into the data folder when the executor URL is
+/// loopback, with no flag and no environment credential. A data folder without the file
+/// gives no discovery: the same claim sends no credential and is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
+async fn the_identity_commands_discover_the_saved_credential_on_loopback() {
+    let _serial = SERIAL.lock().await;
+    let folder = DataFolder::new();
+    let port = free_port();
+    let args = run_args(&folder, port, &["--generate-admin-credential"]);
+    let mut executor = spawn(&folder, port, args, Stdio::null(), "discovery.log", &[]);
+    executor.ready();
+    let saved = std::fs::read_to_string(folder.data().join("admin-credential")).unwrap();
+
+    // The device string needs the agent; generate it as the operator.
+    let admin = WsRpcClient::connect(&executor.url(), saved.trim())
+        .await
+        .unwrap();
+    let _: Value = admin
+        .call("agent.generate", json!({ "passphrase": "run-contract" }))
+        .await
+        .unwrap();
+    drop(admin);
+
+    // A subcommand of the executor binary with only AD4M_APP_DATA_PATH set: the saved
+    // credential's folder is the same data folder the executor-port lookup reads.
+    let subcommand = |args: &[&str], data_path: &std::path::Path| {
+        let mut command = Command::new(BINARY);
+        for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AD4M_")) {
+            command.env_remove(key);
+        }
+        command
+            .args(args)
+            .env("AD4M_APP_DATA_PATH", data_path)
+            .stdin(Stdio::null());
+        command
+    };
+    let url = executor.url();
+
+    // `claim` reaches the offer check: with the discovered credential it is the offer,
+    // not the caller, that is refused.
+    let output = subcommand(
+        &["--executor-url", &url, "claim", "not-an-offer"],
+        &folder.data(),
+    )
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("the offer"), "{stderr}");
+    assert!(!stderr.contains("Capability is not matched"), "{stderr}");
+
+    // A data folder without the file: nothing is found, the claim goes out with no
+    // credential and the capability guard refuses the caller before the offer is read.
+    let empty = folder.file("empty-data");
+    std::fs::create_dir_all(&empty).unwrap();
+    let output = subcommand(&["--executor-url", &url, "claim", "not-an-offer"], &empty)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("Capability is not matched"), "{stderr}");
+    assert!(!stderr.contains("the offer"), "{stderr}");
+
+    // `link-code` gets past the Operator guard of `identity.prepareDevice` and prints the
+    // device string; it then waits for an app, so the test kills it once the string is out.
+    let log = folder.file("link-code.log");
+    let out = File::create(&log).unwrap();
+    let mut link = subcommand(&["--executor-url", &url, "link-code"], &folder.data())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + EXIT;
+    let shown = loop {
+        let shown = std::fs::read_to_string(&log).unwrap_or_default();
+        if shown.contains("coasys:device:1:") {
+            break shown;
+        }
+        if let Some(status) = link.try_wait().unwrap() {
+            panic!("link-code exited ({status}) without a device string:\n{shown}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "link-code printed no device string:\n{shown}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = link.kill();
+    let _ = link.wait();
+    assert!(!shown.contains("Capability is not matched"), "{shown}");
+}

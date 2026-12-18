@@ -77,6 +77,10 @@ impl<P: TypedValueParser> TypedValueParser for NonEmpty<P> {
 /// than a value.
 #[derive(clap::Args, Debug)]
 pub struct RunArgs {
+    /// Generate and save a private local admin credential, or reuse the saved one.
+    /// Without this flag, an interactive terminal offers generation at startup.
+    #[arg(long, conflicts_with = "insecure_no_admin_credential")]
+    pub generate_admin_credential: bool,
     /// JSON config file with the launcher's key names (see the docs'
     /// "Executor config file" page). There is no default path.
     #[arg(long, env = "AD4M_CONFIG", value_parser = non_empty(PathBufValueParser::new()))]
@@ -164,8 +168,8 @@ pub struct RunArgs {
     #[arg(long, action, env = "AD4M_RUN_HOLOCHAIN", value_parser = non_empty(BoolValueParser::new()))]
     pub run_holochain: Option<bool>,
     /// Admin credential granting full capabilities to whoever presents it.
-    /// Required: `run` refuses to start without one unless
-    /// --insecure-no-admin-credential is set.
+    /// Without one, interactive `run` offers secure generation; scripts must use
+    /// --generate-admin-credential or explicitly opt into --insecure-no-admin-credential.
     /// Prefer AD4M_ADMIN_CREDENTIAL_FILE (or the AD4M_ADMIN_CREDENTIAL
     /// environment variable): a flag value is visible to every user on the
     /// host via `ps` and stays in shell history. Must not be empty.

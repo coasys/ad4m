@@ -45,6 +45,7 @@ extern crate tokio;
 
 mod formatting;
 mod identity;
+mod local_admin;
 mod startup;
 mod util;
 
@@ -148,8 +149,9 @@ enum Domain {
     },
     /// Join an identity: claim an offer link (or offer string) its app opened, show the match
     /// code, and wait until the app confirms. Needs the operator's admin credential
-    /// (`--admin-credential` or AD4M_ADMIN_CREDENTIAL) and an operator recorded with
-    /// `init --operator` (a `--custody-channel` executor at its first run needs none).
+    /// (`--admin-credential`, AD4M_ADMIN_CREDENTIAL or AD4M_ADMIN_CREDENTIAL_FILE; on a loopback
+    /// executor URL the credential `run` saved into the data folder) and an operator recorded
+    /// with `init --operator` (a `--custody-channel` executor at its first run needs none).
     Claim {
         /// The offer link (`https://coasys.id/o#coasys:offer:1:…`) or the offer string.
         offer: String,
@@ -163,8 +165,9 @@ enum Domain {
     Run(RunArgs),
     /// Give this executor a new main wallet key (a revoked server links again with it). Runs
     /// only on the executor's own machine: it reaches the executor on a loopback address with
-    /// the admin credential from AD4M_ADMIN_CREDENTIAL_FILE (or --admin-credential,
-    /// AD4M_ADMIN_CREDENTIAL). The old key stays for history.
+    /// the admin credential (--admin-credential, AD4M_ADMIN_CREDENTIAL or
+    /// AD4M_ADMIN_CREDENTIAL_FILE, else the credential `run` saved into the data folder). The
+    /// old key stays for history.
     Rekey,
     /// Show this executor's device string and its QR code for an app to scan (for a server
     /// with no address an app can reach). The executor reads its pre-join inbox for 5 minutes;
@@ -336,11 +339,16 @@ async fn main() -> Result<()> {
         };
         // No credential: an executor started with --insecure-no-admin-credential, where the
         // empty token on loopback is the operator.
-        let token = args
-            .admin_credential
-            .or_else(|| std::env::var("AD4M_ADMIN_CREDENTIAL").ok())
-            .unwrap_or_default();
-        if let Err(e) = identity::claim(&executor_url, &token, &offer, hint, no_wait).await {
+        let claimed = match identity::admin_credential(
+            args.admin_credential,
+            |name| std::env::var(name).ok(),
+            &executor_url,
+            &startup::executor_data_path(),
+        ) {
+            Ok(token) => identity::claim(&executor_url, &token, &offer, hint, no_wait).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = claimed {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -352,9 +360,12 @@ async fn main() -> Result<()> {
             Some(url) => url,
             None => startup::local_executor_url()?,
         };
-        let rekeyed = match identity::admin_credential(args.admin_credential, |name| {
-            std::env::var(name).ok()
-        }) {
+        let rekeyed = match identity::admin_credential(
+            args.admin_credential,
+            |name| std::env::var(name).ok(),
+            &executor_url,
+            &startup::executor_data_path(),
+        ) {
             Ok(token) => identity::rekey(&executor_url, &token).await,
             Err(e) => Err(e),
         };
@@ -370,9 +381,12 @@ async fn main() -> Result<()> {
             Some(url) => url,
             None => startup::local_executor_url()?,
         };
-        let shown = match identity::admin_credential(args.admin_credential, |name| {
-            std::env::var(name).ok()
-        }) {
+        let shown = match identity::admin_credential(
+            args.admin_credential,
+            |name| std::env::var(name).ok(),
+            &executor_url,
+            &startup::executor_data_path(),
+        ) {
             Ok(token) => identity::link_code(&executor_url, &token).await,
             Err(e) => Err(e),
         };
@@ -420,11 +434,19 @@ async fn main() -> Result<()> {
             eprintln!("{message}");
             exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         };
+        let generate_admin_credential = run_args.generate_admin_credential;
         let ResolvedRun {
             mut config,
             unlock_passphrase,
         } = run_args
             .resolve(process_env)
+            .unwrap_or_else(|e| refused(format!("{e:#}")));
+        use std::io::IsTerminal;
+        // Custody mode owns stdin; never consume its secret as an interactive choice.
+        let interactive = std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal()
+            && config.custody_channel != Some(true);
+        local_admin::bootstrap(&mut config, generate_admin_credential, interactive)
             .unwrap_or_else(|e| refused(format!("{e:#}")));
         let mut checked = config.clone();
         checked.prepare();

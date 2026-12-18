@@ -34,7 +34,10 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 }
 
 /// `ad4m-executor init [--operator <did>] [--reset]`: `init` runs the executor's init
-/// (`data_path`, `seed`). With `--reset` the data folder is emptied first
+/// (`data_path`, `seed`) in the one folder resolved here — an explicit `--data-path`,
+/// then `AD4M_APP_DATA_PATH`, then `~/.ad4m` — which the operator database shares
+/// (`init`'s own fallback is `~/.ad4m` alone and knows no `AD4M_APP_DATA_PATH`).
+/// With `--reset` the data folder is emptied first
 /// (`reset_data_folder`, which refuses while an executor runs on it, on a
 /// dangerous or non-UTF-8 canonical target, or while it holds no evidence of
 /// being the executor's own — and `init --reset` refuses a `session_file`
@@ -79,9 +82,18 @@ pub fn init_with_operator(
     init: impl FnOnce(Option<String>, Option<String>) -> Result<()>,
     on_reset: impl FnOnce(&rust_executor::exit::DataFolderLock, &Path) -> Result<()>,
 ) -> Result<()> {
+    // Resolve the folder once: a `None` passed on to `init` would fall back to
+    // `~/.ad4m` there, so the seed and the operator database could land in
+    // different folders.
+    let mut data_path = Some(match data_path {
+        Some(path) => path,
+        None => crate::startup::executor_data_path()
+            .to_str()
+            .context("the executor data folder is not valid UTF-8")?
+            .to_owned(),
+    });
     let mut db = database_path(data_path.as_deref());
     let mut dir = db.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let mut data_path = data_path;
     let mut seed = seed;
     // Held from the wipe through `init` and the operator record.
     let _guard: Option<rust_executor::exit::DataFolderLock> = if reset {
@@ -472,7 +484,7 @@ pub fn qr_code(text: &str) -> Result<String> {
 /// follows the claim until the holder confirms. After a ticket the person rejects it waits for
 /// the next one until the string expires.
 pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
-    if !is_loopback_url(executor_url) {
+    if !crate::local_admin::is_loopback_url(executor_url) {
         bail!(
             "link-code runs only on the executor's own machine: {executor_url} is not a \
              loopback address (use ws://127.0.0.1:<port>/api/v1/ws)"
@@ -526,33 +538,24 @@ pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// The admin credential a subcommand presents: the file `AD4M_ADMIN_CREDENTIAL_FILE` names
-/// (mode 0600 or 0400), else `flag` (`--admin-credential` or `AD4M_ADMIN_CREDENTIAL`), else
-/// none (an executor started with `--insecure-no-admin-credential`).
+/// The admin credential a subcommand presents: `flag` (`--admin-credential`) or
+/// `AD4M_ADMIN_CREDENTIAL`, then the file `AD4M_ADMIN_CREDENTIAL_FILE` names
+/// (mode 0600 or 0400), then — only when `executor_url` literally names a
+/// loopback host — the credential `run` generated into `data_folder`. Empty
+/// means an executor started with `--insecure-no-admin-credential`.
 pub fn admin_credential(
     flag: Option<String>,
     env: impl Fn(&str) -> Option<String>,
+    executor_url: &str,
+    data_folder: &Path,
 ) -> Result<String> {
-    if let Some(path) = env("AD4M_ADMIN_CREDENTIAL_FILE").filter(|p| !p.trim().is_empty()) {
-        return rust_executor::config_file::read_secret_file(Path::new(&path))
-            .map_err(|e| anyhow!("{e}"));
-    }
-    Ok(flag
-        .or_else(|| env("AD4M_ADMIN_CREDENTIAL"))
-        .unwrap_or_default())
-}
-
-/// Whether `url` names a loopback host: `identity.rekey` answers only there.
-fn is_loopback_url(url: &str) -> bool {
-    let Ok(url) = url::Url::parse(url) else {
-        return false;
-    };
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(name)) => name == "localhost",
-        None => false,
-    }
+    crate::local_admin::client_credential(
+        flag.or_else(|| env("AD4M_ADMIN_CREDENTIAL")),
+        env("AD4M_ADMIN_CREDENTIAL_FILE"),
+        crate::local_admin::is_loopback_url(executor_url),
+        data_folder,
+    )
+    .map(|credential| credential.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -564,7 +567,7 @@ struct DeviceKeys {
 /// `ad4m-executor rekey`: gives the executor at `executor_url` (a loopback address) a new main
 /// wallet key, so a revoked server can link again, and prints its new device keys.
 pub async fn rekey(executor_url: &str, token: &str) -> Result<()> {
-    if !is_loopback_url(executor_url) {
+    if !crate::local_admin::is_loopback_url(executor_url) {
         bail!(
             "rekey runs only on the executor's own machine: {executor_url} is not a loopback \
              address (use http://127.0.0.1:<port>)"
@@ -648,46 +651,54 @@ mod tests {
         assert!(none.err().unwrap().to_string().contains("expired"));
     }
 
-    #[test]
-    fn rekey_reaches_only_a_loopback_executor() {
-        assert!(is_loopback_url("http://127.0.0.1:12000"));
-        assert!(is_loopback_url("ws://127.0.0.1:12000/api/v1/ws"));
-        assert!(is_loopback_url("ws://[::1]:12000/api/v1/ws"));
-        assert!(is_loopback_url("ws://localhost:12000/api/v1/ws"));
-        assert!(!is_loopback_url("ws://10.0.0.5:12000/api/v1/ws"));
-        assert!(!is_loopback_url("wss://executor.example/api/v1/ws"));
-        assert!(!is_loopback_url("not a url"));
-    }
-
+    /// `flag`/`AD4M_ADMIN_CREDENTIAL` win over `AD4M_ADMIN_CREDENTIAL_FILE`,
+    /// which wins over the credential `run` saved in the data folder; the saved
+    /// file is read only on a literal loopback executor URL.
     #[cfg(unix)]
     #[test]
-    fn the_admin_credential_comes_from_its_file_first() {
+    fn the_admin_credential_resolves_explicit_sources_then_the_saved_file() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ad4m-cli-credential-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("credential");
         std::fs::write(&file, "from-file\n").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let saved = dir.join(crate::local_admin::FILE_NAME);
+        std::fs::write(&saved, "saved\n").unwrap();
+        std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
         let path = file.to_string_lossy().into_owned();
+        let loopback = "http://127.0.0.1:12000";
         let env = |name: &str| match name {
             "AD4M_ADMIN_CREDENTIAL_FILE" => Some(path.clone()),
             "AD4M_ADMIN_CREDENTIAL" => Some("from-env".to_string()),
             _ => None,
         };
         assert_eq!(
-            admin_credential(Some("from-flag".into()), env).unwrap(),
-            "from-file"
-        );
-        let no_file =
-            |name: &str| (name == "AD4M_ADMIN_CREDENTIAL").then(|| "from-env".to_string());
-        assert_eq!(
-            admin_credential(Some("from-flag".into()), no_file).unwrap(),
+            admin_credential(Some("from-flag".into()), env, loopback, &dir).unwrap(),
             "from-flag"
         );
-        assert_eq!(admin_credential(None, no_file).unwrap(), "from-env");
+        assert_eq!(
+            admin_credential(None, env, loopback, &dir).unwrap(),
+            "from-env"
+        );
+        let only_file = |name: &str| (name == "AD4M_ADMIN_CREDENTIAL_FILE").then(|| path.clone());
+        assert_eq!(
+            admin_credential(None, only_file, loopback, &dir).unwrap(),
+            "from-file"
+        );
+        let none = |_: &str| None;
+        assert_eq!(
+            admin_credential(None, none, loopback, &dir).unwrap(),
+            "saved"
+        );
+        assert_eq!(
+            admin_credential(None, none, "https://executor.example", &dir).unwrap(),
+            "",
+            "the saved file is never discovered for a remote URL"
+        );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
-            admin_credential(None, env).is_err(),
+            admin_credential(None, only_file, loopback, &dir).is_err(),
             "a group-readable file is refused"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1094,6 +1105,49 @@ mod tests {
         assert!(!seed.exists(), "a refused operator writes no seed");
         init_with_operator(path, None, Some(A), false, &session, init, ok).unwrap();
         assert!(seed.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `--data-path`, `init` and the operator database share the folder
+    /// `AD4M_APP_DATA_PATH` names: `init`'s own default is `~/.ad4m` and knows
+    /// no `AD4M_APP_DATA_PATH`, so a `None` passed on would split the seed from
+    /// the database.
+    #[test]
+    fn init_uses_the_environment_folder_for_the_seed_and_the_database() {
+        let _env = crate::run_config::tests::lock_env();
+        let dir = std::env::temp_dir().join(format!("ad4m-cli-env-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let previous = std::env::var_os("AD4M_APP_DATA_PATH");
+        std::env::set_var("AD4M_APP_DATA_PATH", &dir);
+        let seen = std::cell::RefCell::new(None);
+        let ran = init_with_operator(
+            None,
+            None,
+            Some(A),
+            false,
+            &dir.join("session.json"),
+            |data_path, _| {
+                *seen.borrow_mut() = data_path;
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("mainnet_seed.seed"), "{}")?;
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+        match previous {
+            Some(value) => std::env::set_var("AD4M_APP_DATA_PATH", value),
+            None => std::env::remove_var("AD4M_APP_DATA_PATH"),
+        }
+        ran.unwrap();
+        assert_eq!(seen.into_inner().as_deref(), dir.to_str());
+        // The operator record landed in the same folder's database.
+        let refused = record_operator(&dir.join("ad4m_db.sqlite"), B)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("This executor's operator is {A}")),
+            "{refused}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
