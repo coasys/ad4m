@@ -248,7 +248,9 @@ pub struct HostPolicyPatch {
 pub struct IndexConfig {
     /// The index's base URL, e.g. `https://api.coasys.app/v1/index`. Empty: none.
     pub url: String,
-    /// `false`: no call leaves for the index.
+    /// `false`: no call leaves for the index, a withdrawal included. To take a listing down,
+    /// call `index.withdraw` first, then turn the index off: a listing left standing stays until
+    /// the index's health check stops matching `host.info`.
     pub enabled: bool,
 }
 

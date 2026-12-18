@@ -721,7 +721,8 @@ pub fn spawn_republisher() {
 // ── host.info ──────────────────────────────────────────────────────────────
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    // The operator sets which index to use and whether to call it.
+    // The operator sets which index to use and whether to call it. Off stops every call, a
+    // withdrawal included: withdraw first, then turn it off.
     // It waits for the listing lock, which a call below holds across its index requests.
     map.method::<IndexConfig, IndexConfig>("index.configure", index_configure)
         .long()
