@@ -8,7 +8,9 @@
 import axiod from "https://deno.land/x/axiod/mod.ts";
 import { defineLanguage, agentCreateSignedExpression, hash } from "@coasys/ad4m-ldk";
 
-const PROXY_URL = "https://bootstrap-store-gateway.perspect3vism.workers.dev/";
+// The network's bootstrap-store gateway, set at build time from networks.json (../network-defines.mjs).
+declare const __AD4M_BOOTSTRAP_STORE_GATEWAY__: string;
+const PROXY_URL = `${__AD4M_BOOTSTRAP_STORE_GATEWAY__}/`;
 
 // A neighbourhood's address is the hash of its content, so the expression under
 // an address never changes: keep the ones written or read here, and answer a

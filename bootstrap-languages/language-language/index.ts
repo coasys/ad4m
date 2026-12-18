@@ -13,7 +13,9 @@ import axiod from "https://deno.land/x/axiod/mod.ts";
 // Constants
 // =============================================================================
 
-const PROXY_URL = "https://bootstrap-store-gateway.perspect3vism.workers.dev";
+// The network's bootstrap-store gateway, set at build time from networks.json (../network-defines.mjs).
+declare const __AD4M_BOOTSTRAP_STORE_GATEWAY__: string;
+const PROXY_URL = __AD4M_BOOTSTRAP_STORE_GATEWAY__;
 
 // A language's address is the hash of its bundle and its meta is published once,
 // so the meta under an address never changes: each is fetched at most once.
