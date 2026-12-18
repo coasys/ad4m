@@ -6,6 +6,8 @@
     "test-main": "pnpm run test-main-local",
     "test-main-local": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && pnpm run test-all-local && node scripts/cleanTestingData.js",
     "test-main-identity": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test-identity && node scripts/cleanup.js && node scripts/cleanTestingData.js",
+    "test-main-custody-live": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test-custody-live && node scripts/cleanup.js && node scripts/cleanTestingData.js",
+    "test-custody-live": "R=$(cd ../.. && pwd) && T=${CARGO_TARGET_DIR:-target} && case $T in /*) ;; *) T=$R/$T ;; esac && E=${AD4M_EXECUTOR:-$T/release/ad4m-executor} && S=${IDENTITY_STORE_BIN:-$T/release/identity-store} && case $E in /*) ;; *) E=$PWD/$E ;; esac && case $S in /*) ;; *) S=$PWD/$S ;; esac && cd \"$R\" && CUSTODY_LIVE=1 AD4M_EXECUTOR=$E IDENTITY_STORE_BIN=$S cargo test --release -p ad4m-custody --features cheap-kdf,ad4m-client/vendored --test live -- --test-threads=1",
     "test-main-server-link": "export LOCAL_MODE=true && node scripts/cleanTestingData.js && pnpm run prepare-test-local && node scripts/cleanup.js && pnpm run test-integration-server-link && node scripts/cleanup.js && pnpm run test-perspective-status && node scripts/cleanup.js && node scripts/cleanTestingData.js",
     "test-main-multi-node-holochain": "node scripts/cleanTestingData.js && pnpm run prepare-test && node scripts/cleanup.js && pnpm run test-integration && node scripts/cleanup.js && node scripts/cleanTestingData.js",
     "test:windows": "pnpm run prepare-test:windows && pnpm run test-all:windows && node scripts/cleanTestingData.js",
@@ -21,6 +23,7 @@
     "test-auth": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/authentication.test.ts",
     "test-config-file": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/executor-config-file.test.ts",
     "test-multi-user-connect": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/multi-user-connect.test.ts",
+    "test-unyt-billing": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/unyt-billing.test.ts",
     "test-multi-user-simple": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/multi-user-simple.test.ts",
     "test-multi-user-with-setup": "./test-multi-user-with-setup.sh",
     "test-email-verification": "ts-mocha -p tsconfig.json --timeout 1200000 --exit tests/email-verification.test.ts",
@@ -113,5 +116,5 @@
     "uuid": "*",
     "ws": "^8.16.0"
   },
-  "version": "0.13.1-staging.28"
+  "version": "0.13.1-staging.30"
 }

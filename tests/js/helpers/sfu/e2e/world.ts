@@ -141,7 +141,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
       const email = `${spec.id}-${name}@example.com`;
       const created = await admin.agent.createUser(email, "password");
       if (!created.success) throw new Error(`creating ${name} failed: ${created.error}`);
-      await admin.runtime.setUserFreeAccess(email, true);
+      await admin.runtime.setUserFreeAccess(created.did, true);
       const token = await admin.agent.loginUser(email, "password");
       const client = new Ad4mClient(baseUrl(port), token);
       clients.push(client);

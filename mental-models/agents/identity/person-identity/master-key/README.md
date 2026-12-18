@@ -2,7 +2,7 @@
 
 The **master key** is the key that signs the key log of a person's identity. The 12 words derive each master key in turn, by its index. A holder keeps one in its **vault**, and only the one that the log names as current counts.
 
-**Why:** The person chooses which devices keep it. The words derive the next one, so the person can replace a master key that leaked and keep the identity.
+**Why:** The person chooses which devices keep it. The words derive the next one, so the person can rotate a master key that leaked and keep the identity.
 
 **Parent:** [Person identity](../README.md)
 
@@ -27,7 +27,7 @@ vault:  kept key (signs)      staged key (signs nothing until promoted)
    - A kept key at the current index changes nothing (`Current`): no other key is needed. It does not confirm the record mark. A take that still owes its mark and acknowledgement is finished by `complete_taken`, the mark alone by `complete_pending_mark` or from this device's custody note ([Copies](copies.md)), which also proves the holder fact when the vault keeps no usable one of this device (a promote whose own mark failed, another app's proof on a shared vault, a newer "keeps none").
    - In an ended identity no key is current: the vault forgets the kept key (`Ended`), and nothing is taken or asked.
    - A current key that waits in the device inbox is taken (`take_master`). Its message is acknowledged only after the record says that this device holds the key. A take that finds a newer key already in the vault (`Stored::AlreadyNewer`) marks nothing, because it acquired nothing, and acknowledges. A mark from a vault that no longer keeps it, or cannot say which key it keeps, or that a removal denies, leaves the message (`CustodyMoved`).
-   - For a kept key that the vault knows to be replaced, a `send-master` request asks a holder for the current one ([Request box](../store-data/request-box.md)), and then the vault forgets the old key, so a failed post leaves it for the next refresh. When the vault cannot tell the index of its key, it keeps the key.
+   - For a kept key that the vault knows to be rotated out, a `send-master` request asks a holder for the current one ([Request box](../store-data/request-box.md)), and then the vault forgets the old key, so a failed post leaves it for the next refresh. When the vault cannot tell the index of its key, it keeps the key.
    - A vault that keeps no key, with none waiting, takes this device off the list of holders ([Copies](copies.md); `unlist_lost_master` does this step alone).
    - Before it promotes, forgets or discards a key, it refuses a log that does not hold what the vault says the master key was used at or signed ([Device inbox](../store-data/device-inbox.md), item 7). A signed sibling branch then replaces and destroys no key.
 5. `remove_master` removes the key from this device. It is refused (`OnlyCopy`) unless the record lists a copy in another vault ([Copies](copies.md) has the check and its limits). The recovery words remain the way back.

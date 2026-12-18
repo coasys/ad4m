@@ -5,10 +5,19 @@
 //! Stubbed: `RuntimeService` without a seed. Trusted agents are the agent itself plus the
 //! ones stored in the database (native adds the seed's); there is no direct message language.
 
+// The native file's helpers that only the native runtime_service calls stay
+// compiled but uncalled here.
+#[allow(dead_code)]
 #[path = "../../runtime_service/notification_access.rs"]
 pub(crate) mod notification_access;
 
 use crate::agent::did;
+
+/// The web executor has no seed and no data folder to name: staging, the network of a
+/// seed without the field.
+pub fn built_for() -> ad4m_ldk::network::Network {
+    ad4m_ldk::network::Network::default()
+}
 
 pub struct RuntimeService;
 

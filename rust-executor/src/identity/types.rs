@@ -88,6 +88,12 @@ pub struct StoreInfo {
     /// keys). Without one it accepts no head from it, so no `did:scid` record verifies, and
     /// `identity.publish` and `identity.claimOffer` refuse `no-store-keys`.
     pub trusted: bool,
+    /// The interface number the store's `/v1/health` names (`0`: it names none); `null` when the
+    /// store did not answer, or was not asked (`identity.status` only).
+    pub protocol: Option<u32>,
+    /// The store serves an older interface than this build needs: it lacks routes a flow calls,
+    /// and the person is told to update it (`ad4m_ldk::identity::STORE_PROTOCOL`).
+    pub outdated: bool,
 }
 
 /// The configured store answering a log behind this executor's cache (`identity.status`).
@@ -138,7 +144,7 @@ pub struct KeyOwner {
     /// The seq of the event that added it.
     #[ts(type = "number")]
     pub added: u64,
-    /// The seq of the revoke that ended it, the rotate that replaced it (a master key), or the
+    /// The seq of the revoke that ended it, the rotate that rotated it out (a master key), or the
     /// event that ended the log. `None` for a key that was only unlinked.
     #[ts(type = "number | null")]
     pub revoked: Option<u64>,

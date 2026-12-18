@@ -28,7 +28,17 @@ exclude = [
     # lockfiles). identity-store uses it as a path dependency for the shared identity wire
     # types; excluding it lets cargo load it as a dependency rather than a second root.
     "ad4m-ldk/rust",
+    # A local WE checkout (git-ignored; scripts/build-we.sh fills it). Its phone crate
+    # (apps/we-mobile/rust) has its own lockfile, and cargo would otherwise take it for a member
+    # of this workspace.
+    "we",
 ]
+
+# Deny rustc warnings in workspace members only. Dependencies stay
+# cap-linted by cargo. Do not move this to RUSTFLAGS: that also fails
+# the build on warnings inside dependencies. Clippy is a separate gate.
+[workspace.lints.rust]
+warnings = "deny"
 
 [patch.crates-io]
 # coasys/lair 0.9.0-coasys-rusqlite-0.40 fork: upstream lair 0.9.0 with

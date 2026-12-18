@@ -341,7 +341,7 @@ pub async fn ask_for_master<R: ExecutorRpc>(
 }
 
 /// The device's side: asks a holder to revoke `key_ids` of `did`, its executor's identity,
-/// and with `rotate` to replace the master key too ("Also replace my master key": a
+/// and with `rotate` to rotate the master key too ("Also rotate my master key": a
 /// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the
 /// post when no key is named, a named key is not valid at the head, or `did` is not the identity
 /// this executor speaks for (the post is signed for that identity). Answers the request's id.

@@ -44,6 +44,7 @@ use super::caller::Opened;
 use super::server::McpContext;
 use crate::agent::capabilities::{
     perspective_query_capability, perspective_update_capability, Capability, ListenerReach,
+    EXPRESSION_UPDATE_CAPABILITY,
 };
 use crate::agent::session::{AuthError, Session};
 use crate::agent::AgentContext;
@@ -186,7 +187,6 @@ impl ServerHandler for Ad4mMcpHandler {
                 website_url: Some("https://ad4m.dev".to_string()),
             },
             instructions: Some(SERVER_INSTRUCTIONS.to_string()),
-            ..Default::default()
         }
     }
 
@@ -215,8 +215,12 @@ impl ServerHandler for Ad4mMcpHandler {
             // The link writes the tool makes count for its caller's agent
             // (`GET /metrics`), as they do for an RPC call
             // (`metrics::as_caller` in `HandlerMap::dispatch`).
+            // An interaction command the tool makes needs `expression:update`, as on RPC:
+            // the write tools ask it of the session (`admit_interaction_write`)
+            // before writing.
             Ok(this) => {
-                let did = this.session().await.ok().and_then(|s| s.acts_as_did());
+                let session = this.session().await.ok();
+                let did = session.as_ref().and_then(|s| s.acts_as_did());
                 crate::metrics::as_caller(did.as_deref(), this.dispatch_tool(request, context))
                     .await
             }
@@ -732,6 +736,30 @@ impl Ad4mMcpHandler {
         Ok((perspective, session.acts_as()))
     }
 
+    /// `Ok` if the caller may make a write that reaches `targets` — `(class, base)` pairs as
+    /// `PerspectiveInstance::write_runs_interactions` takes. A write that can invoke a
+    /// language interaction needs `expression:update`, the same capability
+    /// `expression.interact` requires on RPC: the interaction runs as the caller's agent.
+    /// Write tools call this after `get_writable_perspective`, before anything is written;
+    /// a refusal is worded as a [`method_error`] (403), a store error as plain tool text.
+    pub(crate) async fn admit_interaction_write(
+        &self,
+        perspective: &PerspectiveInstance,
+        targets: &[(String, Option<String>)],
+    ) -> Result<(), String> {
+        if !perspective.write_runs_interactions(targets).map_err(|e| {
+            instances::error_json(format!("Error reading the write's classes: {e:#}"))
+        })? {
+            return Ok(());
+        }
+        if self.session().await?.may(&EXPRESSION_UPDATE_CAPABILITY) {
+            return Ok(());
+        }
+        Err(method_error(WsRpcError::forbidden(
+            "a write that runs a language interaction needs the expression:update capability",
+        )))
+    }
+
     /// Extract a required string argument from the args map (used by dynamic tools)
     pub(crate) fn require_arg<'a>(
         args: &'a serde_json::Map<String, serde_json::Value>,
@@ -914,7 +942,7 @@ pub(crate) mod test_support {
             "target_class": format!("attack://{class}"),
             "constructor_actions": [{
                 "action": "addLink", "source": "this",
-                "predicate": "rdf://type", "target": format!("attack://{class}"),
+                "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": format!("attack://{class}"),
             }],
             "properties": [
                 {

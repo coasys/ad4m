@@ -205,14 +205,30 @@ describe("thresholds.json", () => {
     assert.equal(limits("agent_scale.events.leaked").ceiling, 0);
     assert.equal(limits("agent_scale.rss_peak_mib").factor, 1.3);
     // A growth name also matches the rules of the metric it is the growth of: the last rule wins.
-    // Only the growth rule opts into max_cv. The absolute series and other jobs do not.
-    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 1.5, min_delta: 1, max_cv: 0.5 });
+    // Every growth rule inherits max_cv from the general growth rule. The absolute series and other jobs do not.
     assert.deepEqual(limits("agent_scale.rss_peak_mib.growth_10_100"), { factor: 1.5, min_delta: 1, max_cv: 0.5 });
+    assert.deepEqual(limits("agent_scale.threads_peak.growth_10_100"), { factor: 1.5, min_delta: 1, max_cv: 0.5 });
+    // Idle CPU at 10 agents is under 1 per cent of a core: its growth fails only at 3x.
+    assert.deepEqual(limits("agent_scale.idle.cpu_pct.growth_10_100"), { factor: 3, min_delta: 1, max_cv: 0.5 });
+    // The growth of a time divides by a few ms at 10 agents: only a twenty-fold change fails.
+    assert.deepEqual(limits("agent_scale.restart.ready_ms.growth_10_100"), { factor: 20, min_delta: 1, max_cv: 0.5 });
+    assert.deepEqual(limits("agent_scale.restart.first_query_ms.median.growth_10_100"), { factor: 20, min_delta: 1, max_cv: 0.5 });
+    assert.deepEqual(limits("agent_scale.onboard.concurrent_login_ms.wall.growth_10_100"), { factor: 20, min_delta: 1, max_cv: 0.5 });
     assert.equal(limits("agent_scale.read.query_ms.median").max_cv, undefined);
     assert.equal(limits("agent_scale.events.leaked").max_cv, undefined);
     assert.equal(limitsFor({ job: "feed-scale", metric: "feed.newest_page.median" }, rules).max_cv, undefined);
     // Another job's metrics are not touched.
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
+  });
+
+  test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "integration-tests-sfu", metric }, rules);
+    assert.deepEqual(limits("sfu.s2-sfu.downloadMean"), { factor: 3, min_delta: 500 });
+    assert.deepEqual(limits("sfu.s2-sfu.downloadBytesPerPeer.median"), { factor: 3, min_delta: 500 });
+    assert.deepEqual(limits("sfu.s2-sfu.downloadBytesPerPeer.min"), { factor: 100, min_delta: 500 });
+    // The t6 and t7 scenarios keep the default.
+    assert.deepEqual(limits("sfu.t6.downloadBytesPerPeer.min"), { factor: 1.5, min_delta: 500 });
   });
 
   test("the SFU's CPU per thousand datagrams needs 50 ms more at 3 participants, 3 ms more at 8 and 16", () => {
@@ -474,10 +490,10 @@ describe("check", () => {
     // shared.join p95 growth, the cited window, oldest to newest. The jump from the first three to 7.2
     // is one noisy run: it does not fail. The same numbers on the absolute series (no max_cv) do.
     const join = [1.29, 0.94, 0.38, 7.2, 3.6, 2.3, 4.2];
-    const once = at("agent_scale.shared.join_ms.p95.growth_10_100", join.slice(0, 3), 7.2);
+    const once = at("agent_scale.threads_peak.growth_10_100", join.slice(0, 3), 7.2);
     assert.equal(once.regressed, false);
     assert.match(once.report, /baseline CV .* is above 0\.5, so this does not fail/);
-    const tail = at("agent_scale.shared.join_ms.p95.growth_10_100", join.slice(0, -1), 4.2);
+    const tail = at("agent_scale.threads_peak.growth_10_100", join.slice(0, -1), 4.2);
     assert.equal(tail.regressed, false);
     assert.match(tail.report, /does not fail/);
     const absolute = at("agent_scale.read.query_ms.median", join.slice(0, 3), 7.2);
@@ -488,8 +504,8 @@ describe("check", () => {
     assert.ok(Math.min(...read) <= 1.5 && Math.max(...read) >= 25);
     const readHit = at("agent_scale.read.query_ms.median.growth_10_100", read.slice(0, -1), read.at(-1));
     assert.ok(readHit.cv > 0.5);
+    // A time's growth fails only at 20x its median (dev's rule), so this is no factor hit at all.
     assert.equal(readHit.regressed, false);
-    assert.match(readHit.report, /does not fail/);
 
     // restart first_query median growth, oldest to newest. The series runs from 6 to 205.
     // 35.27 is a single jump off a baseline that already spans that noise.
@@ -497,11 +513,11 @@ describe("check", () => {
     assert.ok(Math.min(...restart) < 7 && Math.max(...restart) > 200);
     const restartHit = at("agent_scale.restart.first_query_ms.median.growth_10_100", restart.slice(0, 14), 35.27);
     assert.ok(restartHit.cv > 0.5);
+    // A time's growth fails only at 20x its median (dev's rule), so this is no factor hit at all.
     assert.equal(restartHit.regressed, false);
-    assert.match(restartHit.report, /does not fail/);
 
     // A calm growth series that then jumps still fails.
-    const calm = at("agent_scale.shared.join_ms.p95.growth_10_100", [1.2, 1.25, 1.1, 1.3, 1.15, 1.22, 1.18], 4);
+    const calm = at("agent_scale.threads_peak.growth_10_100", [1.2, 1.25, 1.1, 1.3, 1.15, 1.22, 1.18], 4);
     assert.ok(calm.cv < 0.5);
     assert.equal(calm.regressed, true);
     assert.match(calm.reasons[0], /above the median/);
@@ -524,14 +540,14 @@ describe("check", () => {
 
   test("a noisy growth jump prints why it did not fail and exits 0", () => {
     const h = history();
-    const metric = "agent_scale.shared.join_ms.p95.growth_10_100";
+    const metric = "agent_scale.threads_peak.growth_10_100";
     const params = { from: 10, to: 100, links: 200 };
     const opt = { metric, params, job: "agent-scale", unit: "ratio" };
     [1.29, 0.94, 0.38].forEach((v, i) => recordValue(h, `b${i}`, i + 1, v, opt));
     recordValue(h, "jump", 4, 7.2, opt);
     const r = check(h, "jump", [], "agent-scale");
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, /REPORT agent-scale agent_scale\.shared\.join_ms\.p95\.growth_10_100/);
+    assert.match(r.out, /REPORT agent-scale agent_scale\.threads_peak\.growth_10_100/);
     assert.match(r.out, /7\.2 ratio .* baseline CV .* above 0\.5, so this does not fail/);
     assert.match(r.out, /1 metrics, 0 regressed, 1 report-only - OK/);
     assert.equal(h.checks("agent-scale").at(-1).verdict, "report-only");

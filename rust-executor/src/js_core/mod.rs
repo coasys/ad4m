@@ -95,6 +95,12 @@ pub struct IsolateState {
     pub language_settings: Option<String>,
 }
 
+impl Default for IsolateState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IsolateState {
     pub fn new() -> Self {
         Self {
