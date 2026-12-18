@@ -2674,12 +2674,14 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     Err(e) => return answer(reply, Ok(failed(&e))),
                 };
                 let note = host_listed_note(&linked.record);
-                retry_quietly(executor, unlocking, did).await;
+                // The pending pushes run beside the wait for the host, not before it: the
+                // window's reply and its cancel do not wait on an unlock or an executor call.
                 return finish_cloud_add(
                     &cloud.target.rpc,
                     &handle,
                     host,
                     note,
+                    retry_quietly(executor, unlocking, did),
                     vault,
                     address,
                     rx,
@@ -2737,25 +2739,31 @@ async fn first_status<H: ExecutorRpc>(
 /// serves the person. A cancel during the wait is answered with the same `cloud-added` screen as the
 /// pending step, with its `note`: the add stands, only whether the host serves yet is left unknown
 /// (`active: false`), and a host that closes the window on the cancel's reply must not lose the note.
+/// `retry` (the retry of pushes that wait for the network) runs beside the wait, so neither the
+/// reply of the add nor a cancel waits for it.
 #[allow(clippy::too_many_arguments)]
 async fn finish_cloud_add<H: ExecutorRpc>(
     rpc: &H,
     handle: &str,
     host: String,
     note: Option<String>,
+    retry: impl std::future::Future<Output = ()>,
     vault: &Arc<DesktopVault>,
     address: &ExecutorAddress,
     rx: &mut Rx,
     reply: &mut Reply,
 ) {
-    let (followed, cancel) = tokio::select! {
-        followed = crate::cloud::until_active(
-            rpc,
-            handle,
-            JOIN_POLL,
-            crate::cloud::ACTIVATION_WAIT,
-        ) => (Some(followed), None),
-        cancel = next_cancel(vault, address, rx) => (None, cancel),
+    let follow = crate::cloud::until_active(rpc, handle, JOIN_POLL, crate::cloud::ACTIVATION_WAIT);
+    tokio::pin!(follow, retry);
+    // `retry` (the pushes on the retry list, which may wait for an unlock) is best effort: the
+    // reply and a cancel never wait for it, and a push cut short stays on the list.
+    let mut retrying = true;
+    let (followed, cancel) = loop {
+        tokio::select! {
+            followed = &mut follow => break (Some(followed), None),
+            cancel = next_cancel(vault, address, rx) => break (None, cancel),
+            () = &mut retry, if retrying => retrying = false,
+        }
     };
     let active = match followed {
         Some(Ok(active)) => active,
@@ -13562,6 +13570,7 @@ mod tests {
             "h1",
             "Garden host".into(),
             Some(HOST_NOT_LISTED.into()),
+            std::future::ready(()),
             &vault,
             &address,
             &mut rx,
@@ -13627,6 +13636,7 @@ mod tests {
             "h1",
             "Garden host".into(),
             Some(HOST_NOT_LISTED.into()),
+            std::future::ready(()),
             &vault,
             &address,
             &mut rx,
@@ -13640,6 +13650,80 @@ mod tests {
         };
         assert_eq!(first.await.unwrap().unwrap(), added);
         // The cancel gets the screen too: a host may close the window on its reply.
+        assert_eq!(cancelled.await.unwrap(), Some(added));
+    }
+
+    /// Pending master-key pushes that wait for an unlock do not hold the add's reply: the host
+    /// serves the person, so the window gets `cloud-added` while the pushes are still waiting.
+    #[tokio::test(start_paused = true)]
+    async fn the_cloud_added_reply_does_not_wait_for_pending_pushes() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "active", "reason": null }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, _window, first) = opened();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            finish_cloud_add(
+                &SharedHost(host.clone()),
+                "h1",
+                "Garden host".into(),
+                None,
+                std::future::pending::<()>(),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+            ),
+        )
+        .await
+        .expect("the add does not wait for the pushes");
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            Screen::CloudAdded {
+                host: "Garden host".into(),
+                active: true,
+                note: None,
+            }
+        );
+    }
+
+    /// The window's cancel is answered while the pending pushes still wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_is_answered_while_pending_pushes_wait() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "pending", "reason": null }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, window, first) = opened();
+        let (cancel, cancelled) = oneshot::channel();
+        window.tx.send(Request::Cancel(cancel)).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            finish_cloud_add(
+                &SharedHost(host.clone()),
+                "h1",
+                "Garden host".into(),
+                None,
+                std::future::pending::<()>(),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+            ),
+        )
+        .await
+        .expect("the cancel does not wait for the pushes");
+        let added = Screen::CloudAdded {
+            host: "Garden host".into(),
+            active: false,
+            note: None,
+        };
+        assert_eq!(first.await.unwrap().unwrap(), added);
         assert_eq!(cancelled.await.unwrap(), Some(added));
     }
 

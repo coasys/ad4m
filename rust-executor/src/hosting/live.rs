@@ -34,6 +34,33 @@ fn account_did(tenant_id: &str) -> Result<Option<String>, String> {
         .filter(|did| !did.is_empty()))
 }
 
+/// The uuids of the perspectives `did` owns, in the database: those the start-up did not open
+/// are in it too. A perspective the start-up could not open has no instance to guard its
+/// owners, and its files are not ours to judge: when one is owned by `did`, the answer is an
+/// error, so a leave or a move of the owner's data fails and a later one retries once it opens.
+fn owned_perspectives_all_open(did: &str) -> Result<Vec<String>, String> {
+    let owned: Vec<String> = crate::db_backend::db_backend()
+        .get_all_perspectives()
+        .map_err(db_error)?
+        .into_iter()
+        .filter(|h| {
+            h.owners
+                .as_ref()
+                .is_some_and(|o| o.iter().any(|o| o == did))
+        })
+        .map(|h| h.uuid)
+        .collect();
+    if let Some(uuid) = owned
+        .iter()
+        .find(|uuid| crate::perspectives::failed_to_open(uuid))
+    {
+        return Err(format!(
+            "perspective {uuid} did not open: its owners cannot be changed"
+        ));
+    }
+    Ok(owned)
+}
+
 /// Deletes the perspectives of the tenant whose account is `did`: every perspective it solely owns
 /// (files and store rows, as `perspectives::remove_perspective` does), and its name out of the
 /// owners of every perspective it shares. The caller has ended the tenant's sessions first, so
@@ -48,23 +75,7 @@ async fn delete_tenant_data(did: Option<&str>) -> Result<LeaveResult, String> {
     let Some(did) = did.map(str::to_string) else {
         return Ok(left);
     };
-    let owned: Vec<String> = db
-        .get_all_perspectives()
-        .map_err(db_error)?
-        .into_iter()
-        .filter(|h| h.owners.as_ref().is_some_and(|o| o.contains(&did)))
-        .map(|h| h.uuid)
-        .collect();
-    // A perspective the start-up could not open has no instance to guard its owners, and its
-    // files are not ours to judge: the leave fails and a later one retries once it opens.
-    if let Some(uuid) = owned
-        .iter()
-        .find(|uuid| crate::perspectives::failed_to_open(uuid))
-    {
-        return Err(format!(
-            "perspective {uuid} did not open: its owners cannot be changed"
-        ));
-    }
+    let owned = owned_perspectives_all_open(&did)?;
     for uuid in owned {
         // The owners are read again where the write happens: no decision rests on the list above.
         match leave_owner(&uuid, &did).await? {
@@ -162,29 +173,21 @@ impl HostEnv for LiveEnv {
         Ok(())
     }
 
-    async fn make_device(
-        &self,
-        tenant_id: &str,
-        previous_did: Option<&str>,
-    ) -> Result<(String, String), String> {
+    async fn make_device(&self, tenant_id: &str) -> Result<(String, String), String> {
         crate::user_management::check_executor_unlocked()?;
         // A shared wallet names the key by the tenant's id: a tenant has no email.
         let did = AgentService::create_managed_agent_key(Some(tenant_id))
             .map_err(|e| format!("Failed to create the tenant's key: {e}"))?;
         save_wallet()?;
         let name = AgentService::wallet_key_for_did(&did).map_err(db_error)?;
-        // A rejoin's key has no account yet: the kept one moves to it once the offer is claimed
-        // (`move_kept_account`).
-        if previous_did.is_none() {
-            // The key belongs to no record yet: a failed make leaves none behind.
-            if let Err(e) = crate::db_backend::db_backend().add_user(&did, None, None) {
-                if let Err(end) = self.end_device(&did, &name) {
-                    log::warn!("the key {did} of a failed join did not end: {end}");
-                }
-                return Err(db_error(e));
-            }
-        }
         Ok((name, did))
+    }
+
+    fn make_account(&self, device_did: &str) -> Result<(), String> {
+        crate::db_backend::db_backend()
+            .add_user(device_did, None, None)
+            .map(|_| ())
+            .map_err(db_error)
     }
 
     async fn move_kept_account(&self, from: &str, to: &str) -> Result<(), String> {
@@ -195,6 +198,11 @@ impl HostEnv for LiveEnv {
         // that is also how a move is undone (the roles swapped). With no kept account (`from`
         // empty), the account is made as a first join's is.
         let from = Some(from).filter(|old| !old.is_empty() && *old != to);
+        // The move enumerates the loaded perspectives, so one that did not open at start-up
+        // would stay with `from` while the move reports done: nothing moves until it opens.
+        if let Some(old) = from {
+            owned_perspectives_all_open(old)?;
+        }
         let mut has = db.get_user_by_did(to).map_err(db_error)?.is_some();
         if let Some(old) = from {
             if db.rekey_user(old, to).map_err(db_error)? {
@@ -716,10 +724,7 @@ mod tests {
         db.add_user(old, None, None).unwrap();
         db.set_agent_credits(old, 7.5).unwrap();
 
-        let (_, new) = LiveEnv
-            .make_device("t-rejoin-acct", Some(old))
-            .await
-            .unwrap();
+        let (_, new) = LiveEnv.make_device("t-rejoin-acct").await.unwrap();
         // The key alone: nothing moves before the offer is claimed.
         assert!(db.get_user_by_did(old).unwrap().is_some());
         assert!(db.get_user_by_did(&new).unwrap().is_none());
@@ -746,12 +751,11 @@ mod tests {
         async fn log_known(&self, _did_scid: &str) -> Result<(), HostRefusal> {
             Ok(())
         }
-        async fn make_device(
-            &self,
-            tenant_id: &str,
-            previous_did: Option<&str>,
-        ) -> Result<(String, String), String> {
-            LiveEnv.make_device(tenant_id, previous_did).await
+        async fn make_device(&self, tenant_id: &str) -> Result<(String, String), String> {
+            LiveEnv.make_device(tenant_id).await
+        }
+        fn make_account(&self, device_did: &str) -> Result<(), String> {
+            LiveEnv.make_account(device_did)
         }
         async fn move_kept_account(&self, previous_did: &str, did: &str) -> Result<(), String> {
             LiveEnv.move_kept_account(previous_did, did).await
@@ -891,7 +895,13 @@ mod tests {
     async fn a_first_join_makes_an_account_keyed_by_the_new_key() {
         ensure_db_init();
         AgentService::init_global_test_instance();
-        let (_, did) = LiveEnv.make_device("t-first-acct", None).await.unwrap();
+        let (_, did) = LiveEnv.make_device("t-first-acct").await.unwrap();
+        // The key alone has no account: the join records the key before it makes one.
+        assert!(crate::db_backend::db_backend()
+            .get_user_by_did(&did)
+            .unwrap()
+            .is_none());
+        LiveEnv.make_account(&did).unwrap();
         let user = crate::db_backend::db_backend()
             .get_user_by_did(&did)
             .unwrap()
@@ -997,6 +1007,46 @@ mod tests {
         let left = LiveEnv.leave_person("leave-unopened", false).await.unwrap();
         assert_eq!(left.removed_perspectives, 1);
         assert_eq!(owners_of(&sole.uuid), None);
+    }
+
+    /// A rejoin's move enumerates loaded perspectives only: while a perspective of the old key
+    /// did not open at start-up, the move fails and moves nothing, as the delete does, and it
+    /// runs through once the perspective opens.
+    #[tokio::test]
+    async fn a_move_fails_while_a_perspective_of_the_old_key_did_not_open() {
+        let (sole, _, _) = tenant_with_data(
+            "move-unopened",
+            "did:key:move-unopened-old",
+            "did:key:move-unopened-other",
+        );
+        let db = crate::db_backend::db_backend();
+        crate::perspectives::note_open(&sole.uuid, false);
+        let failed = LiveEnv
+            .move_kept_account("did:key:move-unopened-old", "did:key:move-unopened-new")
+            .await;
+        assert!(failed.is_err(), "the move does not report done");
+        assert!(db
+            .get_user_by_did("did:key:move-unopened-old")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_user_by_did("did:key:move-unopened-new")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            owners_of(&sole.uuid),
+            Some(vec!["did:key:move-unopened-old".to_string()])
+        );
+
+        crate::perspectives::note_open(&sole.uuid, true);
+        LiveEnv
+            .move_kept_account("did:key:move-unopened-old", "did:key:move-unopened-new")
+            .await
+            .unwrap();
+        assert!(db
+            .get_user_by_did("did:key:move-unopened-new")
+            .unwrap()
+            .is_some());
     }
 
     /// A delete whose last step fails removes nothing of the perspective and keeps the owner on
