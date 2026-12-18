@@ -252,13 +252,14 @@ impl Ad4mDb {
         )? == 1)
     }
 
-    /// Turns record `id` into its tombstone: `deleted`, with no identity, key or route.
+    /// Turns record `id`, whose deletion started (`leaving_delete`), into its tombstone:
+    /// `deleted`, with no identity, key or route. `false` for a record in any other state.
     /// `did_scid` becomes the hash the caller gives, so the record names no person.
     pub fn tombstone_tenant(&self, id: &str, did_hash: &str, now: u64) -> Ad4mDbResult<bool> {
         Ok(self.conn.execute(
             "UPDATE tenants SET state = 'deleted', did_scid = ?2, device_key_name = NULL,
                 device_did = NULL, joined_via = '{}', detached_at = ?3, pending_expires_at = NULL
-             WHERE id = ?1 AND state <> 'deleted'",
+             WHERE id = ?1 AND state = 'leaving_delete'",
             params![id, did_hash, now],
         )? == 1)
     }
@@ -340,6 +341,15 @@ impl Ad4mDb {
             "UPDATE host_invites SET used_by = NULL WHERE used_by = ?1",
             [tenant_id],
         )? > 0)
+    }
+
+    /// Makes the invite `id` that `tenant_id` spent usable again, and no other invite of the
+    /// tenant. `false` when `tenant_id` did not spend it.
+    pub fn release_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool> {
+        Ok(self.conn.execute(
+            "UPDATE host_invites SET used_by = NULL WHERE id = ?1 AND used_by = ?2",
+            params![id, tenant_id],
+        )? == 1)
     }
 
     /// Revokes an invite that nobody used. `false` for an unknown or used one.
@@ -556,7 +566,13 @@ mod tests {
                 .unwrap(),
             TenantInsert::LiveExists
         );
-        db.tombstone_tenant("t-1", "hash", 20).unwrap();
+        assert!(
+            !db.tombstone_tenant("t-1", "hash", 20).unwrap(),
+            "only a record whose deletion started becomes a tombstone"
+        );
+        let gone = row("t-1", "did:scid:coasys:1:a", "leaving_delete");
+        assert!(db.transition_tenant("t-1", &["active"], &gone).unwrap());
+        assert!(db.tombstone_tenant("t-1", "hash", 20).unwrap());
         assert_eq!(
             db.insert_tenant(&row("t-2", "did:scid:coasys:1:a", "pending"))
                 .unwrap(),
@@ -601,6 +617,32 @@ mod tests {
             !db.revoke_invite("i1").unwrap(),
             "a used invite is not revoked"
         );
+    }
+
+    #[test]
+    fn releasing_an_invite_leaves_the_other_invites_a_tenant_spent() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        for id in ["i1", "i2"] {
+            db.insert_invite(&InviteRow {
+                id: id.into(),
+                secret_hash: vec![id.as_bytes()[1]; 32],
+                created_by: "op".into(),
+                created_at: 1,
+                expires_at: 100,
+                used_by: None,
+                revoked: false,
+                note: None,
+            })
+            .unwrap();
+            assert!(db.spend_invite(id, "t-1", 50).unwrap());
+        }
+        assert!(!db.release_invite("i2", "t-9").unwrap(), "not its spender");
+        assert!(db.release_invite("i2", "t-1").unwrap());
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
+            Some("t-1")
+        );
+        assert_eq!(db.invite("i2").unwrap().unwrap().used_by, None);
     }
 
     #[test]

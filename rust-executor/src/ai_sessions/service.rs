@@ -640,6 +640,27 @@ impl Drop for SessionsMoving {
     }
 }
 
+/// Aborted tasks of `did` that [`cancel_turns_of`] awaits. Those not finished when it drops
+/// (the caller was dropped mid-wait) return to [`ENDING`], where the next move finds them.
+struct Awaiting {
+    did: String,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Awaiting {
+    fn drop(&mut self) {
+        let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for task in self.tasks.drain(..) {
+            if !task.is_finished() {
+                ending.push(EndingTask {
+                    did: self.did.clone(),
+                    task,
+                });
+            }
+        }
+    }
+}
+
 /// Ends every turn of the managed agent `did`, for the move of `did`'s sessions to another DID
 /// (a re-key, a tenant's rejoin). Afterwards no turn of `did` runs, none of its rows is `running`,
 /// and no send is admitted until the returned guard drops:
@@ -693,25 +714,47 @@ pub async fn cancel_turns_of(did: &str) -> Result<SessionsMoving, anyhow::Error>
         .await;
     }
     // Every slot of `did` is registered now (or gone): no send holds a lock, none is admitted.
-    let ended: Vec<(RunningTurn, JoinHandle<()>)> = {
+    // Every task is aborted at once, under the lock that removed it, before any is awaited: a
+    // caller dropped during the wait leaves no turn running (the unfinished tasks go back to
+    // `ENDING` for the next move).
+    let mut awaiting = Awaiting {
+        did: did.to_string(),
+        tasks: Vec::new(),
+    };
+    let mut ended: Vec<RunningTurn> = Vec::new();
+    {
         let mut running = RUNNING.lock().unwrap();
         let ids: Vec<String> = running
             .iter()
             .filter(|(_, turn)| turn.agent.managed_did() == Some(did))
             .map(|(id, _)| id.clone())
             .collect();
-        ids.into_iter()
-            .filter_map(|id| {
-                let mut turn = running.remove(&id)?;
-                let task = turn.task.take()?;
-                Some((turn, task))
-            })
-            .collect()
-    };
-    for (turn, task) in ended {
-        task.abort();
-        // The turn's future is dropped by now, observer and all; a panic is no concern here.
+        for id in ids {
+            let Some(mut turn) = running.remove(&id) else {
+                continue;
+            };
+            if let Some(task) = turn.task.take() {
+                task.abort();
+                awaiting.tasks.push(task);
+                ended.push(turn);
+            }
+        }
+    }
+    // The tasks a cancel or a delete aborted without waiting.
+    {
+        let mut ending = ENDING.lock().unwrap();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *ending)
+            .into_iter()
+            .partition(|t| t.did == did);
+        *ending = others;
+        awaiting.tasks.extend(mine.into_iter().map(|t| t.task));
+    }
+    // The turns' futures are dropped by now, observers and all; a panic is no concern here.
+    while let Some(task) = awaiting.tasks.last_mut() {
         let _ = task.await;
+        awaiting.tasks.pop();
+    }
+    for turn in ended {
         settle(
             &store,
             &turn.agent,
@@ -720,18 +763,6 @@ pub async fn cancel_turns_of(did: &str) -> Result<SessionsMoving, anyhow::Error>
             Some("the agent's key changed while the turn ran"),
             None,
         );
-    }
-    // The tasks a cancel or a delete aborted without waiting.
-    let aborted: Vec<EndingTask> = {
-        let mut ending = ENDING.lock().unwrap();
-        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *ending)
-            .into_iter()
-            .partition(|t| t.did == did);
-        *ending = others;
-        mine
-    };
-    for ending in aborted {
-        let _ = ending.task.await;
     }
     // The last sweep over every session of `did`, after every destructor ran.
     // A failed sweep is the caller's error: the sessions must not change owner with a row

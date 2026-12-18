@@ -32,6 +32,21 @@ struct FakeEnv {
     fail_undo: Mutex<Option<String>>,
     /// Whether `make_device` removes the tenant's record, as a concurrent removal would.
     drop_row_on_make: Mutex<bool>,
+    /// Whether `claim` never answers: a join held between its row change and its handle.
+    pend_claim: Mutex<bool>,
+    /// Whether `bind_device` fails.
+    fail_bind: Mutex<bool>,
+    /// What `key_standing` does while the store call is out: the seconds the clock moves, and the
+    /// device DID the tenant's pending row is given (a newer attempt).
+    clock_on_standing: Mutex<u64>,
+    rekey_on_standing: Mutex<Option<(String, String)>>,
+    /// An `Active` record `key_standing` inserts while the store call is out: a join that took
+    /// the slot meanwhile.
+    fill_on_standing: Mutex<Option<TenantRow>>,
+    /// The DIDs that hold a `users` account: a first join's key, a rejoin's moved account.
+    accounts: Mutex<std::collections::HashSet<String>>,
+    /// Whether `move_kept_account` fails (and leaves the account where it was).
+    fail_move: Mutex<bool>,
 }
 
 const T0: u64 = 1_000_000;
@@ -57,6 +72,13 @@ impl FakeEnv {
             made: Mutex::new(0),
             fail_undo: Mutex::new(None),
             drop_row_on_make: Mutex::new(false),
+            pend_claim: Mutex::new(false),
+            fail_bind: Mutex::new(false),
+            clock_on_standing: Mutex::new(0),
+            rekey_on_standing: Mutex::new(None),
+            fill_on_standing: Mutex::new(None),
+            accounts: Mutex::new(Default::default()),
+            fail_move: Mutex::new(false),
         }
     }
 
@@ -111,16 +133,52 @@ impl HostEnv for FakeEnv {
         if *self.drop_row_on_make.lock().unwrap() {
             db_backend().remove_tenant_row(tenant_id).unwrap();
         }
+        if previous_did.is_none() {
+            self.accounts
+                .lock()
+                .unwrap()
+                .insert(format!("did:key:dev{n}"));
+        }
         Ok((format!("key-{n}"), format!("did:key:dev{n}")))
+    }
+    async fn move_kept_account(&self, previous_did: &str, device_did: &str) -> Result<(), String> {
+        if *self.fail_move.lock().unwrap() {
+            return Err("the kept data did not move".into());
+        }
+        self.note(format!("move {previous_did} {device_did}"));
+        let mut accounts = self.accounts.lock().unwrap();
+        accounts.remove(previous_did);
+        accounts.insert(device_did.to_string());
+        Ok(())
+    }
+    fn holds_account(&self, did: &str) -> Result<bool, String> {
+        Ok(self.accounts.lock().unwrap().contains(did))
     }
     async fn claim(&self, device_did: &str, _offer: &str) -> Result<ClaimFacts, HostRefusal> {
         self.note(format!("claim {device_did}"));
+        if *self.pend_claim.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
         self.claim.lock().unwrap().clone()
     }
     async fn key_standing(&self, _did_scid: &str, _device_did: &str) -> KeyStanding {
+        self.advance(*self.clock_on_standing.lock().unwrap());
+        if let Some((tenant_id, device)) = self.rekey_on_standing.lock().unwrap().take() {
+            let mut row = row_of(&tenant_id).row;
+            row.device_did = Some(device);
+            db_backend()
+                .transition_tenant(&tenant_id, &["pending"], &row)
+                .unwrap();
+        }
+        if let Some(row) = self.fill_on_standing.lock().unwrap().take() {
+            db_backend().insert_tenant(&row).unwrap();
+        }
         *self.standing.lock().unwrap()
     }
     fn bind_device(&self, device_did: &str, did_scid: &str, _now: u64) -> Result<(), String> {
+        if *self.fail_bind.lock().unwrap() {
+            return Err("store busy".into());
+        }
         self.note(format!("bind {device_did} {did_scid}"));
         Ok(())
     }
@@ -373,7 +431,7 @@ async fn check_6_by_invite_needs_an_invite_that_is_open() {
         HostRefusal::InviteInvalid
     );
 
-    let (id, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     let joined = join_as(&env, "a", Some(&secret)).await.unwrap();
     assert_eq!(
         row_of(&joined.tenant_id).row.joined_via,
@@ -396,14 +454,14 @@ async fn check_6_a_revoked_or_expired_invite_is_invalid() {
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("a"));
-    let (id, secret) = create_invite(&env, "operator", Some(1), None).unwrap();
+    let (id, secret, _) = create_invite(&env, "operator", Some(1), None).unwrap();
     assert!(revoke_invite(&id).unwrap());
     assert_eq!(
         join_as(&env, "a", Some(&secret)).await.unwrap_err(),
         HostRefusal::InviteInvalid
     );
 
-    let (_, expiring) = create_invite(&env, "operator", Some(1), None).unwrap();
+    let (_, expiring, _) = create_invite(&env, "operator", Some(1), None).unwrap();
     env.advance(86_400);
     assert_eq!(
         join_as(&env, "a", Some(&expiring)).await.unwrap_err(),
@@ -437,17 +495,16 @@ async fn check_7_the_cap_counts_active_and_pending() {
     let env = FakeEnv::new();
     env.knows(&did("a"));
     env.knows(&did("b"));
-    join_as(&env, "a", None).await.unwrap();
+    let first = join_as(&env, "a", None).await.unwrap();
     assert_eq!(
         join_as(&env, "b", None).await.unwrap_err(),
         HostRefusal::HostFull
     );
-    assert!(is_full(None).unwrap());
-    assert!(
-        !is_full(Some(&did("a"))).unwrap(),
-        "a pending join of the asker is theirs to retry: the host is not full for them"
-    );
-    assert!(is_full(Some(&did("b"))).unwrap());
+    assert!(is_full().unwrap());
+    // The pending join of `a` is theirs to retry: `host.join` admits it at the cap.
+    join_again(&env, "a", None, &first.join_handle)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -541,7 +598,7 @@ async fn an_offer_that_is_not_a_node_offer_or_expired_removes_the_record_and_uns
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("a"));
-    let (id, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     *env.claim.lock().unwrap() = Ok(ClaimFacts {
         is_node: false,
         expires: T0 + 300,
@@ -579,7 +636,7 @@ async fn a_failed_claim_removes_the_record_the_key_and_the_person_and_unspends_t
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("a"));
-    let (id, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     *env.claim.lock().unwrap() = Err(HostRefusal::StoreUnreachable);
     assert_eq!(
         join_as(&env, "a", Some(&secret)).await.unwrap_err(),
@@ -611,7 +668,7 @@ async fn a_pending_record_past_its_time_is_removed_with_its_key_and_person_and_i
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("a"));
-    let (id, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     let joined = join_as(&env, "a", Some(&secret)).await.unwrap();
     env.advance(PENDING_SECS - 1);
     assert!(sweep(&env).await.unwrap().expired.is_empty());
@@ -633,7 +690,7 @@ async fn a_new_join_replaces_a_pending_record_of_the_same_identity_even_on_the_s
     open(SignupPolicy::ByInvite);
     let env = FakeEnv::new();
     env.knows(&did("a"));
-    let (_, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (_, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     let first = join_as(&env, "a", Some(&secret)).await.unwrap();
     let second = join_again(&env, "a", Some(&secret), &first.join_handle)
         .await
@@ -1227,7 +1284,7 @@ async fn a_held_tenant_with_no_verdict_on_its_key_keeps_its_row_and_its_invite()
     let env = FakeEnv::new();
     env.knows(&did("g"));
     admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
-    let (invite_id, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (invite_id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     // The log cannot be read: no verdict.
     assert_eq!(
         join_from(&env, "g", Some(&secret), "did:key:guest-1")
@@ -1249,7 +1306,7 @@ async fn a_held_tenant_whose_key_is_gone_detaches_and_rejoins_with_a_new_key() {
     let env = FakeEnv::new();
     env.knows(&did("g"));
     admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
-    let (invite_id, secret) = create_invite(&env, "operator", None, None).unwrap();
+    let (invite_id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
     *env.standing.lock().unwrap() = KeyStanding::Gone;
     let joined = join_from(&env, "g", Some(&secret), "did:key:guest-1")
         .await
@@ -1298,8 +1355,152 @@ async fn a_join_whose_record_changed_under_it_claims_no_offer_and_ends_only_its_
         "no offer is claimed for an unrecorded device: {calls:?}"
     );
     assert!(
-        calls.contains(&"end did:key:dev1 key-1".to_string()),
-        "{calls:?}"
+        calls
+            .iter()
+            .any(|c| c.ends_with("key=true") && c.starts_with("undo ")),
+        "a first join also undoes its person: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("end ")),
+        "the key goes with the person: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sweep_whose_bind_fails_leaves_the_row_pending_for_the_next_pass() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let joined = join_as(&env, "a", None).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    *env.fail_bind.lock().unwrap() = true;
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    assert_eq!(
+        row_of(&joined.tenant_id).state,
+        TenantState::Pending,
+        "no Active tenant whose device is not bound"
+    );
+    *env.fail_bind.lock().unwrap() = false;
+    assert_eq!(
+        sweep_pending(&env).await.unwrap().activated,
+        vec![joined.tenant_id.clone()]
+    );
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+}
+
+#[tokio::test]
+async fn a_held_join_whose_bind_fails_stays_held_and_keeps_its_invite() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
+    let (invite_id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    *env.fail_bind.lock().unwrap() = true;
+    assert!(join_from(&env, "g", Some(&secret), "did:key:guest-1")
+        .await
+        .is_err());
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Held);
+    assert_eq!(
+        db_backend().invite(&invite_id).unwrap().unwrap().used_by,
+        None
+    );
+    *env.fail_bind.lock().unwrap() = false;
+    join_from(&env, "g", Some(&secret), "did:key:guest-1")
+        .await
+        .unwrap();
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Active);
+}
+
+#[tokio::test]
+async fn an_invite_that_expires_during_the_key_check_is_not_spent() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
+    let (invite_id, secret, _) = create_invite(&env, "operator", Some(1), None).unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    *env.clock_on_standing.lock().unwrap() = 2 * 86_400;
+    assert_eq!(
+        join_from(&env, "g", Some(&secret), "did:key:guest-1")
+            .await
+            .unwrap_err(),
+        HostRefusal::InviteInvalid
+    );
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Held);
+    assert_eq!(
+        db_backend().invite(&invite_id).unwrap().unwrap().used_by,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_held_tenant_does_not_take_a_slot_that_filled_during_the_key_check() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    env.knows(&did("x"));
+    env.knows(&did("g"));
+    assert!(matches!(
+        admit_claimed_guest(&env, "did:key:guest-x", &did("x")).await,
+        ClaimAdmission::Admitted { .. }
+    ));
+    assert!(matches!(
+        admit_claimed_guest(&env, "did:key:guest-g", &did("g")).await,
+        ClaimAdmission::HeldOnly { .. }
+    ));
+    // The slot frees; the held tenant joins, and another join takes it during the key check.
+    let mut gone = row_of("did:key:guest-x").row;
+    gone.state = "detached".into();
+    assert!(db_backend()
+        .transition_tenant("did:key:guest-x", &["active"], &gone)
+        .unwrap());
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    *env.fill_on_standing.lock().unwrap() = Some(TenantRow {
+        id: "t-filler".into(),
+        did_scid: did("filler"),
+        device_key_name: Some("k".into()),
+        device_did: Some("did:key:filler".into()),
+        state: "active".into(),
+        joined_via: JoinRoute::Anyone.json(),
+        created_at: T0,
+        activated_at: Some(T0),
+        detached_at: None,
+        pending_expires_at: None,
+    });
+    assert_eq!(
+        join_from(&env, "g", None, "did:key:guest-g")
+            .await
+            .unwrap_err(),
+        HostRefusal::HostFull
+    );
+    assert_eq!(row_of("did:key:guest-g").state, TenantState::Held);
+    assert_eq!(db_backend().count_serving_tenants().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_key_verdict_for_an_earlier_attempt_does_not_activate_a_newer_one() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let joined = join_as(&env, "a", None).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    *env.rekey_on_standing.lock().unwrap() =
+        Some((joined.tenant_id.clone(), "did:key:newer".to_string()));
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Pending);
+    assert_eq!(
+        row_of(&joined.tenant_id).row.device_did.as_deref(),
+        Some("did:key:newer")
     );
 }
 
@@ -1315,6 +1516,11 @@ async fn one_rows_failed_cleanup_does_not_stop_the_sweep_of_the_others() {
     env.advance(1);
     let b = join_as(&env, "b", None).await.unwrap();
     env.advance(PENDING_SECS);
+    assert_eq!(
+        live_tenants().unwrap()[0].row.id,
+        a.tenant_id,
+        "the failing row sorts first"
+    );
     *env.fail_undo.lock().unwrap() = Some(a.tenant_id.clone());
     let report = sweep_pending(&env).await.unwrap();
     assert_eq!(report.expired, vec![b.tenant_id.clone()]);
@@ -1349,9 +1555,14 @@ fn a_host_keeps_at_most_a_hundred_open_invites() {
 fn an_invite_stores_only_the_hash_of_its_secret_and_expires_in_one_to_thirty_days() {
     fresh();
     let env = FakeEnv::new();
-    let (id, secret) = create_invite(&env, "operator", Some(30), Some("for Sam".into())).unwrap();
+    let (id, secret, expires_at) =
+        create_invite(&env, "operator", Some(30), Some("for Sam".into())).unwrap();
     let row = db_backend().invite(&id).unwrap().unwrap();
     assert_eq!(row.expires_at, T0 + 30 * 86_400);
+    assert_eq!(
+        expires_at, row.expires_at,
+        "the answer carries the stored expiry"
+    );
     assert_eq!(row.secret_hash, secret_hash(&secret).unwrap());
     assert_ne!(row.secret_hash, secret.as_bytes());
     assert!(create_invite(&env, "operator", Some(0), None).is_err());
@@ -1393,6 +1604,11 @@ fn every_refusal_has_its_code_and_status() {
         (HostRefusal::PinnedByConfig, "pinned-by-config", 409),
         (HostRefusal::NotAdmitted, "not-admitted", 403),
         (HostRefusal::NotATenant, "not-a-tenant", 403),
+        (
+            HostRefusal::KeepDataUnavailable,
+            "keep-data-unavailable",
+            409,
+        ),
     ];
     for (refusal, code, status) in table {
         assert_eq!(refusal.code(), code);
@@ -1575,4 +1791,314 @@ async fn an_email_tenant_is_admitted_as_a_tenant_and_the_sweep_leaves_it_alone()
 
 fn row_of_device(device: &str) -> Tenant {
     live_tenant_of_device(device).unwrap().unwrap()
+}
+
+// ---- The leave of an email tenant ------------------------------------------------------------
+
+#[tokio::test]
+async fn an_email_tenants_leave_ends_its_key_and_deletes_its_account() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    record_email_tenant(&env, "did:key:email-9").unwrap();
+    let id = row_of_device("did:key:email-9").row.id;
+    assert_eq!(
+        row_of(&id).row.device_key_name.as_deref(),
+        Some("guest-did:key:email-9"),
+        "the record names the account's wallet key"
+    );
+
+    // Kept data has no way back for an account with no key log: refused before any change.
+    assert_eq!(
+        leave(&env, &id, true).await.unwrap_err(),
+        HostRefusal::KeepDataUnavailable
+    );
+    assert_eq!(row_of(&id).state, TenantState::Active);
+    assert!(env.calls().is_empty(), "{:?}", env.calls());
+
+    leave(&env, &id, false).await.unwrap();
+    assert!(env
+        .calls()
+        .contains(&"end did:key:email-9 guest-did:key:email-9".to_string()));
+    assert!(env.calls().contains(&format!("leave {id} keep=false")));
+    assert_eq!(row_of(&id).state, TenantState::Deleted);
+}
+
+// ---- The email sign-up as one step ------------------------------------------------------------
+
+fn sign_up(
+    env: &FakeEnv,
+    operator: bool,
+    did: &str,
+    published: &std::sync::atomic::AtomicU32,
+) -> Result<String, HostRefusal> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(sign_up_email_tenant(
+            env,
+            operator,
+            || {
+                // The time a password hash takes: every sign-up has passed the check by now.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok((did.to_string(), ()))
+            },
+            |_, _| {
+                published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        ))
+}
+
+#[test]
+fn concurrent_email_sign_ups_do_not_overshoot_the_cap() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(2),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    let published = std::sync::atomic::AtomicU32::new(0);
+    let answers: Vec<_> = std::thread::scope(|s| {
+        let spawned: Vec<_> = (0..6)
+            .map(|i| {
+                let (env, published) = (&env, &published);
+                s.spawn(move || sign_up(env, false, &format!("did:key:email-c{i}"), published))
+            })
+            .collect();
+        spawned.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        answers.iter().filter(|a| a.is_ok()).count(),
+        2,
+        "{answers:?}"
+    );
+    assert!(answers
+        .iter()
+        .filter_map(|a| a.as_ref().err())
+        .all(|e| *e == HostRefusal::HostFull));
+    assert_eq!(db_backend().count_serving_tenants().unwrap(), 2);
+    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_operator_adds_an_email_account_on_a_full_host() {
+    fresh();
+    open(SignupPolicy::NoOne);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    let published = std::sync::atomic::AtomicU32::new(0);
+    sign_up(&env, true, "did:key:email-op1", &published).unwrap();
+    sign_up(&env, true, "did:key:email-op2", &published).unwrap();
+    assert_eq!(
+        sign_up(&env, false, "did:key:email-op3", &published).unwrap_err(),
+        HostRefusal::SignupsClosed
+    );
+    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_sign_up_whose_record_fails_takes_the_account_and_its_key_out_and_publishes_nothing() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    // A live record of this identity exists already: the new record cannot be written.
+    db_backend()
+        .insert_tenant(&TenantRow {
+            id: "t-taken".into(),
+            did_scid: "did:key:email-dup".into(),
+            device_key_name: None,
+            device_did: None,
+            state: TenantState::Active.as_str().into(),
+            joined_via: JoinRoute::Anyone.json(),
+            created_at: T0,
+            activated_at: Some(T0),
+            detached_at: None,
+            pending_expires_at: None,
+        })
+        .unwrap();
+    let published = std::sync::atomic::AtomicU32::new(0);
+    assert_eq!(
+        sign_up(&env, false, "did:key:email-dup", &published).unwrap_err(),
+        HostRefusal::AlreadyATenant
+    );
+    assert!(
+        env.calls()
+            .contains(&"undo did:key:email-dup key=true".to_string()),
+        "{:?}",
+        env.calls()
+    );
+    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+// ---- A rejoin moves nothing before the offer is claimed ---------------------------------------
+
+#[tokio::test]
+async fn a_rejoin_whose_offer_fails_the_claim_moves_no_account() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    *env.claim.lock().unwrap() = Err(HostRefusal::OfferInvalid);
+    assert_eq!(
+        join_as(&env, "a", None).await.unwrap_err(),
+        HostRefusal::OfferInvalid
+    );
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("move ")),
+        "nothing moved: {:?}",
+        env.calls()
+    );
+    // The record is back, owning the account of the key it had.
+    let back = row_of(&first.tenant_id);
+    assert_eq!(back.state, TenantState::Detached);
+    assert_eq!(
+        back.row.device_did.as_deref(),
+        Some(first.device_did.as_str())
+    );
+    assert!(env.holds_account(&first.device_did).unwrap());
+}
+
+#[tokio::test]
+async fn a_rejoin_whose_move_fails_ends_the_new_key_and_keeps_the_old_account() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    *env.fail_move.lock().unwrap() = true;
+    assert!(join_as(&env, "a", None).await.is_err());
+    let back = row_of(&first.tenant_id);
+    assert_eq!(back.state, TenantState::Detached);
+    assert_eq!(
+        back.row.device_did.as_deref(),
+        Some(first.device_did.as_str())
+    );
+    assert!(env
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("end did:key:dev2")));
+}
+
+#[tokio::test]
+async fn a_rejoin_that_loses_its_reservation_moves_no_account() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    // The record is removed while the new key is made (a concurrent removal).
+    *env.drop_row_on_make.lock().unwrap() = true;
+    assert_eq!(
+        join_as(&env, "a", None).await.unwrap_err(),
+        HostRefusal::AlreadyATenant
+    );
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("move ")),
+        "nothing moved: {:?}",
+        env.calls()
+    );
+    assert!(env
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("end did:key:dev2")));
+    assert!(env.holds_account(&first.device_did).unwrap());
+}
+
+// ---- A removal is not raced by a rejoin ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_removal_starts_with_a_durable_state_and_a_rejoin_that_came_first_stops_it() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    // A removal that stops in its data step leaves the record `leaving_delete`: no rejoin can
+    // take it, and the sweep finishes the removal.
+    *env.fail_leave.lock().unwrap() = true;
+    assert!(remove_tenant(&env, &first.tenant_id).await.is_err());
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::LeavingDelete);
+    assert_eq!(
+        join_as(&env, "a", None).await.unwrap_err(),
+        HostRefusal::AlreadyATenant
+    );
+    *env.fail_leave.lock().unwrap() = false;
+    sweep(&env).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Deleted);
+
+    // A rejoin that moved the record to `pending` first: the removal touches no data.
+    let env = FakeEnv::new();
+    let first = active(&env, "b").await;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+    join_as(&env, "b", None).await.unwrap();
+    assert_eq!(
+        remove_tenant(&env, &first.tenant_id).await.unwrap_err(),
+        HostRefusal::AlreadyATenant
+    );
+    assert!(!env
+        .calls()
+        .iter()
+        .any(|c| c.starts_with(&format!("leave {} keep=false", first.tenant_id))));
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+}
+
+#[tokio::test]
+async fn the_tombstone_needs_a_record_whose_deletion_started() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let joined = active(&env, "a").await;
+    assert!(!db_backend()
+        .tombstone_tenant(&joined.tenant_id, "hash", T0)
+        .unwrap());
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+}
+
+// ---- A held guest promotes itself with host.join ----------------------------------------------
+
+#[tokio::test]
+async fn a_held_device_may_call_host_join_but_a_leaving_one_may_not() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await;
+    assert_eq!(
+        admit_call("did:key:guest-1", "host.join", false),
+        Ok(()),
+        "the held device's own join is the way to be promoted"
+    );
+    assert_eq!(
+        admit_call("did:key:guest-1", "perspective.add", false),
+        Err(HostRefusal::NotAdmitted)
+    );
+    // Promoted through the join the call admitted.
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    let (_, secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    join_from(&env, "g", Some(&secret), "did:key:guest-1")
+        .await
+        .unwrap();
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Active);
+
+    // A record whose leave stopped half way admits nothing but reads, `host.join` included.
+    env.knows(&did("h"));
+    admit_claimed_guest(&env, "did:key:guest-2", &did("h")).await;
+    *env.fail_leave.lock().unwrap() = true;
+    assert!(leave(&env, "did:key:guest-2", true).await.is_err());
+    assert_eq!(row_of("did:key:guest-2").state, TenantState::LeavingKeep);
+    assert_eq!(
+        admit_call("did:key:guest-2", "host.join", false),
+        Err(HostRefusal::NotAdmitted)
+    );
 }

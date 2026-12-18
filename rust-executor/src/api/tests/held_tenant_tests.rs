@@ -92,6 +92,26 @@ async fn a_held_tenant_may_read_see_its_usage_and_leave() {
     }
 }
 
+/// `host.join` from the held device is how a held guest is promoted: the dispatcher lets it
+/// through to the handler, which checks the device, the offer, the policy and the key.
+#[tokio::test]
+async fn a_held_tenants_host_join_reaches_the_handler() {
+    world();
+    let params = json!({ "didScid": "did:scid:coasys:1:x", "offer": "o" });
+    let answer = admit("host.join", params.clone(), HELD_DID).await;
+    assert!(!not_admitted(&answer), "{answer:?}");
+    // Through the dispatcher: the handler answers (this executor is no host), not the gate.
+    let refused = build_handler_map()
+        .dispatch("host.join", params, session(HELD_DID))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.starts_with("not-a-host"),
+        "{}",
+        refused.message
+    );
+}
+
 #[tokio::test]
 async fn an_active_tenant_is_not_refused_as_held() {
     world();
