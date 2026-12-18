@@ -1973,7 +1973,7 @@ describe('Ad4mClient', () => {
         ws.emit(event('agent-status-changed', { agent: { did: 'did:test:upd', didDocument: null, error: null, isInitialized: true, isUnlocked: true, identity: 'did:scid:coasys:1:QmTest' } }));
         ws.emit(event('apps-changed', {
             requestId: 'app1', token: 'tok', revoked: null,
-            auth: { appName: 'a', appDesc: 'd', appDomain: null, appUrl: null, appIconPath: null, capabilities: null, userEmail: null },
+            auth: { appName: 'a', appDesc: 'd', appDomain: null, appUrl: null, appIconPath: null, capabilities: null, userEmail: null, appId: null },
         }));
         ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(perspectiveAdded('uuid-a'));
