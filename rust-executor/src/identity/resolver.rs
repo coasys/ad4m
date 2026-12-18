@@ -1094,9 +1094,12 @@ impl Resolver {
         {
             Ok(_) => {}
             Err(CacheError::NotFound) => {}
-            // A refresh that failed says nothing of whether the log lists the key (a later
-            // format, a store behind, a bad event): the link is judged again when it reads.
-            Err(e) => {
+            // A refresh that cannot finish yet says nothing of whether the log lists the key (a
+            // later format, an outage, a store behind): the link is judged again when it reads.
+            Err(e)
+                if e.later_format().is_some()
+                    || matches!(e, CacheError::Unavailable(_) | CacheError::Behind { .. }) =>
+            {
                 log::info!("identity: refresh of {} failed ({e})", did_of(&scid));
                 if matches!(e, CacheError::Unavailable(_)) {
                     self.index_failed();
@@ -1104,6 +1107,9 @@ impl Resolver {
                 map.note_pending(key);
                 return KeyLookup::Unknown;
             }
+            // A log that does not read (a broken event, a fork): judged on what the cache
+            // holds, as before; waiting would not change it.
+            Err(e) => log::info!("identity: refresh of {} failed ({e})", did_of(&scid)),
         }
         if let found @ KeyLookup::Listed { .. } = self.trusted_listing(&scid, key).await {
             return found;
@@ -4443,18 +4449,16 @@ mod link_check_tests {
         );
     }
 
-    /// The key index lists a signer, but the read of its log fails (a later format, a bad
-    /// event, an outage): no verdict is stored, whether the link is anchored or not. Only an
-    /// outage opens the key-index breaker. Once the log reads, the links are `Valid`.
+    /// The key index lists a signer, but the read of its log cannot finish yet (a later
+    /// format, an outage): no verdict is stored, whether the link is anchored or not. Only an
+    /// outage opens the key-index breaker. Once the log reads, the links are `Valid`. A log that
+    /// is just invalid is not a reason to wait: see
+    /// `a_broken_log_read_gets_a_final_verdict_not_pending`.
     #[tokio::test]
     async fn a_failed_log_read_leaves_the_signers_links_pending_never_not_listed() {
         for (tail, outage) in [
             (
                 Some(serde_json::json!({"format": "coasys/2", "seq": 1})),
-                false,
-            ),
-            (
-                Some(serde_json::json!({"format": "coasys/1", "seq": 1})),
                 false,
             ),
             (None, true),
@@ -4498,6 +4502,42 @@ mod link_check_tests {
                 "outage: {outage}"
             );
         }
+    }
+
+    /// The key index lists a signer, but its log in the store has a broken `coasys/1` tail (an
+    /// invalid event, not a later format). That is no reason to wait: the key stays unlisted
+    /// and the links get a final verdict, as before later formats were named. The store is
+    /// not asked again on every prepare, and the breaker stays shut.
+    #[tokio::test]
+    async fn a_broken_log_read_gets_a_final_verdict_not_pending() {
+        let log = TestLog::new(77);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        *store.raw_tail.lock().unwrap() = Some(serde_json::json!({"format": "coasys/1", "seq": 1}));
+        let resolver = resolver_on(store.clone());
+        let now = super::super::service::now();
+        let links = [
+            signed_with(&log.device, Some(0)),
+            signed_with(&log.device, None),
+        ];
+        let signers: Vec<(String, Option<u64>)> = links
+            .iter()
+            .map(|l| (l.author.clone(), l.proof.anchor))
+            .collect();
+        let _hold = resolver.prepare_at(&signers, now).await;
+        let verdicts: Vec<_> = links
+            .iter()
+            .map(|l| check_signed_with(l, resolver.cache.key_map(), None, now).verdict)
+            .collect();
+        eprintln!("broken-tail verdicts: {verdicts:?}");
+        assert_eq!(
+            verdicts,
+            [
+                LinkVerdict::Invalid(InvalidReason::NotListed),
+                LinkVerdict::Valid
+            ],
+            "the verdicts a log that does not read had before later formats were named"
+        );
+        assert!(resolver.index_down_until.lock().unwrap().is_none());
     }
 
     /// Whoever holds a revoked device key (a thief, say) signs a link today, after the
