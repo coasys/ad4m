@@ -1,6 +1,6 @@
 /**
  * The messages between an app's page (this library) and the Connect frame on the auth domain
- * (`https://<auth domain>/connect`, in an iframe or a popup). Both sides check the sender's
+ * (`https://<auth domain>/connect`, in an iframe). Both sides check the sender's
  * origin and `source`; every message but `ready` carries the session's `state`.
  *
  * Nothing in them is secret: the one-time `code` is useless without the PKCE `codeVerifier`, which

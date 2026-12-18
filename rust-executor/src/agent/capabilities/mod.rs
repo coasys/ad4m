@@ -950,6 +950,7 @@ mod app_token_tests {
             app_icon_path: None,
             capabilities: Some(vec![ALL_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         }
     }
 

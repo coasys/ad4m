@@ -26,7 +26,12 @@ Options:
 | `endpoints.authDomain` | Where the Connect frame lives. Required. |
 | `capabilities` | What the app asks for. |
 | `appInfo` | Name, description and icon the frame shows. Default: the page's title. |
-| `mode` | `iframe` (default) or `popup`. A popup needs a user gesture. |
+
+The frame is an iframe on the auth domain inside your page. Browsers partition an iframe's storage
+by the top-level site, so the browser key is per app site: the person links each site separately,
+and the key the frame holds for your site is the one that signs the hourly renewal. There is no
+popup mode: a popup runs as a top-level page of the auth domain, where the key is another one, so
+a session it started could not be renewed through the hidden frame.
 
 `core.disconnect()` ends the session. `core.connectAsGuest(hostUrl)` connects to a hosted
 multi-user node as a guest, with no frame.

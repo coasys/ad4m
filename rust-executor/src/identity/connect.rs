@@ -59,10 +59,6 @@ fn is_verifier(verifier: &str) -> bool {
 /// A login waiting for its code to be redeemed.
 struct Pending {
     code_challenge: String,
-    /// The origin the code was issued for. Redeeming checks the verifier alone; the tests read
-    /// this through `Codes::origin_of` to pin that a login binds the statement's origin.
-    #[cfg_attr(not(test), allow(dead_code))]
-    origin: String,
     expires: u64,
     /// The session the code opens; its token is not released before the redeem.
     session: KeySessionResult,
@@ -79,13 +75,12 @@ pub struct Codes {
 
 impl Codes {
     /// A one-time code for the login `session` (whose grant `grant` is not yet answered), bound
-    /// to `code_challenge` and the app's `origin`, open until the expiry it answers with.
+    /// to `code_challenge`, open until the expiry it answers with.
     pub(super) fn issue(
         &self,
         session: KeySessionResult,
         grant: EndUnlessAnswered,
         code_challenge: String,
-        origin: String,
         now: u64,
     ) -> Result<(String, u64), KeyLoginError> {
         let mut bytes = [0u8; 32];
@@ -93,27 +88,33 @@ impl Codes {
         let code = B64.encode(bytes);
         let expires = now + CODE_TTL;
         let mut open = self.lock()?;
-        // Expired codes go first, and end their grants as they drop.
-        open.retain(|_, pending| pending.expires >= now);
+        // Expired codes go first. They end their grants as they drop, a database write, so they
+        // drop once the lock is released.
+        let expired: Vec<String> = open
+            .iter()
+            .filter(|(_, pending)| pending.expires < now)
+            .map(|(code, _)| code.clone())
+            .collect();
+        let dropped: Vec<Pending> = expired.iter().filter_map(|c| open.remove(c)).collect();
         open.insert(
             code.clone(),
             Pending {
                 code_challenge,
-                origin,
                 expires,
                 session,
                 grant,
             },
         );
         drop(open);
+        drop(dropped);
         // A code nobody redeems ends its grant at its expiry, not at the next call.
         let codes = self.clone();
         let sweep = code.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(CODE_TTL + 1)).await;
-            if let Ok(mut open) = codes.lock() {
-                open.remove(&sweep);
-            }
+            // The grant of a code nobody redeemed ends as it drops, after the lock is released.
+            let unredeemed = codes.lock().ok().and_then(|mut open| open.remove(&sweep));
+            drop(unredeemed);
         });
         Ok((code, expires))
     }
@@ -136,12 +137,6 @@ impl Codes {
         }
         pending.grant.keep();
         Ok(pending.session)
-    }
-
-    /// The origin `code` was issued for, while it is open.
-    #[cfg(test)]
-    pub fn origin_of(&self, code: &str) -> Option<String> {
-        self.lock().ok()?.get(code).map(|p| p.origin.clone())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Pending>>, KeyLoginError> {

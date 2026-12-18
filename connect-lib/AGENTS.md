@@ -9,7 +9,7 @@ host browser, no token in storage.
 
 1. Make `state` (16 random bytes) and `codeVerifier` (32 random bytes, `src/pkce.ts`);
    `codeChallenge` = base64url SHA-256 of the verifier (RFC 7636 S256).
-2. Open the Connect frame at `<authDomain>/connect`: an iframe overlay (default) or a popup.
+2. Open the Connect frame at `<authDomain>/connect`: an iframe overlay.
    Wait for its `ready` message.
 3. Post `ConnectRequest` to the auth origin (never `*`). Accept only a message whose origin is
    the auth origin, whose `source` is the frame's window and whose `state` is this one
@@ -21,6 +21,12 @@ host browser, no token in storage.
    `agent.logout` and posts `ConnectSignOut`.
 
 ## Rules
+
+- The frame is an iframe, never a popup. Browsers partition an iframe's storage by the top-level
+  site, and WE's frame documents one key per embedding site. A popup is a top-level page of the
+  auth domain: its key is not the one the hidden renewal iframe sees, so a popup session could not
+  renew. The browser key is per app site and each site links separately. A top-level flow for
+  third-party apps (a later slice) must bring its own renewal.
 
 - The token lives in the object's memory. Never write it to storage. `removeLegacyTokens`
   (`src/utils.ts`) removes the `<version>/ad4m-token` keys the old package left, at start.

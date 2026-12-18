@@ -28,8 +28,6 @@ export type Ad4mConnectOptions = {
   capabilities: CapabilityInput[];
   /** What the frame shows of the app. Default: the page's title. */
   appInfo?: { name?: string; description?: string; iconPath?: string };
-  /** Where the Connect frame opens. Default `iframe`; a popup needs a user gesture. */
-  mode?: 'iframe' | 'popup';
 };
 
 /** The frame answers `ready` this soon after it loads, or it is not the Connect frame. */
@@ -41,7 +39,7 @@ const RENEW_LEAD_S = 300;
 /** A failed renewal is tried again this often until the session ends. */
 const RENEW_RETRY_S = 30;
 
-/** An open window or iframe of the Connect frame. */
+/** An open iframe of the Connect frame. */
 type Frame = {
   window: Window;
   ready: Promise<void>;
@@ -50,25 +48,17 @@ type Frame = {
   close(): void;
 };
 
-function openFrame(url: string, origin: string, mode: 'iframe' | 'popup', visible: boolean): Frame {
-  let target: Window | null;
-  let element: HTMLIFrameElement | undefined;
-  if (mode === 'popup') {
-    target = window.open(url, 'coasys-connect', 'popup,width=480,height=720');
-    if (!target) throw new Error('The browser blocked the Connect window');
-  } else {
-    element = document.createElement('iframe');
-    element.src = url;
-    element.title = 'Coasys Connect';
-    // The frame draws its own backdrop and dialog; a hidden one only signs.
-    Object.assign(element.style, visible
-      ? { position: 'fixed', inset: '0', width: '100%', height: '100%', border: '0', zIndex: '2147483647', colorScheme: 'normal' }
-      : { display: 'none' });
-    document.body.appendChild(element);
-    target = element.contentWindow;
-    if (!target) throw new Error('The Connect frame did not open');
-  }
-  const frameWindow = target;
+function openFrame(url: string, origin: string, visible: boolean): Frame {
+  const element = document.createElement('iframe');
+  element.src = url;
+  element.title = 'Coasys Connect';
+  // The frame draws its own backdrop and dialog; a hidden one only signs.
+  Object.assign(element.style, visible
+    ? { position: 'fixed', inset: '0', width: '100%', height: '100%', border: '0', zIndex: '2147483647', colorScheme: 'normal' }
+    : { display: 'none' });
+  document.body.appendChild(element);
+  const frameWindow = element.contentWindow;
+  if (!frameWindow) throw new Error('The Connect frame did not open');
   const ready = new Promise<void>((resolve, reject) => {
     const onMessage = (event: MessageEvent) => {
       if (isFrameMessage(event, origin, frameWindow) && event.data.type === 'ready') {
@@ -88,14 +78,11 @@ function openFrame(url: string, origin: string, mode: 'iframe' | 'popup', visibl
   return {
     window: frameWindow,
     ready,
-    closed: () => (element ? !element.isConnected : frameWindow.closed),
+    closed: () => !element.isConnected,
     hide: () => {
-      if (element) element.style.display = 'none';
+      element.style.display = 'none';
     },
-    close: () => {
-      if (element) element.remove();
-      else frameWindow.close();
-    },
+    close: () => element.remove(),
   };
 }
 
@@ -177,7 +164,7 @@ export default class Ad4mConnect extends EventTarget {
     const state = newState();
     const verifier = newVerifier();
     const codeChallenge = await challengeOf(verifier);
-    const frame = openFrame(this.authUrl, this.authOrigin, this.options.mode ?? 'iframe', true);
+    const frame = openFrame(this.authUrl, this.authOrigin, true);
     try {
       const answer = await this.exchange<ConnectAnswer>(
         frame,
@@ -203,11 +190,8 @@ export default class Ad4mConnect extends EventTarget {
       this.baseUrl = base;
       this.token = session.token;
       this.adopt(new Ad4mClient(base, session.token));
-      if (this.options.mode === 'popup') frame.close();
-      else {
-        frame.hide();
-        this.frame = frame;
-      }
+      frame.hide();
+      this.frame = frame;
       this.scheduleRenewal();
       this.setAuth('authenticated');
       return this.ad4mClient!;
@@ -304,13 +288,21 @@ export default class Ad4mConnect extends EventTarget {
     });
   }
 
-  /** The frame this session renews through: the hidden one, or a new one after a popup. */
+  /** The hidden frame this session renews through; a new one when it is gone or never became ready. */
   private async sessionFrame(): Promise<Frame> {
     if (!this.frame || this.frame.closed()) {
-      this.frame = openFrame(this.authUrl, this.authOrigin, 'iframe', false);
+      this.frame = openFrame(this.authUrl, this.authOrigin, false);
     }
-    await this.frame.ready;
-    return this.frame;
+    const frame = this.frame;
+    try {
+      await frame.ready;
+    } catch (e) {
+      // A frame that missed its `ready` is not tried again: the next renewal opens a new one.
+      frame.close();
+      if (this.frame === frame) this.frame = undefined;
+      throw e;
+    }
+    return frame;
   }
 
   private scheduleRenewal(): void {

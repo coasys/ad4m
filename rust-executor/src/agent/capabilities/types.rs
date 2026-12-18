@@ -21,6 +21,10 @@ pub struct AuthInfo {
     /// The user a multi-user token is minted for: the login name of a managed agent's
     /// account. The token's `sub` carries the agent's DID; this stays as the account's name.
     pub user_email: Option<String>,
+    /// The app's id in the platform registry, set by a web key login (never by the client's
+    /// input): a renewal reads the registry under it again.
+    #[serde(default)]
+    pub app_id: Option<String>,
 }
 
 impl TryFrom<crate::types::AuthInfoInput> for AuthInfo {
@@ -40,6 +44,7 @@ impl TryFrom<crate::types::AuthInfoInput> for AuthInfo {
             app_icon_path: input.app_icon_path,
             capabilities,
             user_email: None, // Will be set by login process
+            app_id: None,     // Will be set by a web key login
         })
     }
 }

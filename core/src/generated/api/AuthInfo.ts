@@ -6,4 +6,9 @@ export type AuthInfo = { appName: string, appDesc: string, appDomain: string | n
  * The user a multi-user token is minted for: the login name of a managed agent's
  * account. The token's `sub` carries the agent's DID; this stays as the account's name.
  */
-userEmail: string | null, };
+userEmail: string | null, 
+/**
+ * The app's id in the platform registry, set by a web key login (never by the client's
+ * input): a renewal reads the registry under it again.
+ */
+appId: string | null, };

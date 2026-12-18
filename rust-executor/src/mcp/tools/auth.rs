@@ -203,6 +203,7 @@ impl Ad4mMcpHandler {
             app_icon_path: None,
             capabilities: Some(vec![ALL_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         };
         let mut request = json!({ "authInfo": {
             "appName": p.app_name,
@@ -927,6 +928,7 @@ mod capability_mint_tests {
                 app_icon_path: None,
                 capabilities: Some(caps),
                 user_email: None,
+                app_id: None,
             })
         };
         let alice = crate::test_utils::managed_user("mcp-alice");

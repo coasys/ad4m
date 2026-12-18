@@ -645,11 +645,15 @@ async fn admitted_key(
     let found = match read(LOGIN_MAX_AGE).await {
         // The cached log may be older than the key: a device logs in right after its link.
         // Before the key is refused, one fresh read of the store may admit it; a store that
-        // does not answer leaves the refusal as it was.
-        Err(SessionKeyError::NotListed) => match read(0).await {
-            Err(SessionKeyError::StoreUnavailable) => Err(SessionKeyError::NotListed),
-            other => other,
-        },
+        // does not answer leaves the refusal as it was. The read is per identity at most once
+        // per [`UNLISTED_READ_FLOOR`]: a caller's own made-up key must not cost a store read
+        // per challenge.
+        Err(SessionKeyError::NotListed) if service.resolver.unlisted_read_due(&statement.scid) => {
+            match read(0).await {
+                Err(SessionKeyError::StoreUnavailable) => Err(SessionKeyError::NotListed),
+                other => other,
+            }
+        }
         other => other,
     }
     .map_err(|e| match e {
@@ -774,26 +778,34 @@ pub async fn login(
     if !signature_holds(&proof) {
         return Err(KeyLoginError::Signature);
     }
-    // A web login: the registry says whether this origin is the app's and whether the app is
-    // first-party. Only a first-party app holds the operator role; any other web app gets
-    // the grant of the agent that speaks for the identity, within what it asked for.
-    let web = match &statement.client {
+    let web_app = match &statement.client {
         SessionClient::Native => None,
         SessionClient::Web { origin } => {
             let app_id = app_id
                 .as_deref()
                 .ok_or_else(|| KeyLoginError::BadRequest("a web login names its appId".into()))?;
+            Some((origin, app_id))
+        }
+    };
+    let key = admitted_key(service, statement).await?;
+    // A web login: the registry says whether this origin is the app's and whether the app is
+    // first-party. Only a first-party app holds the operator role; any other web app gets
+    // the grant of the agent that speaks for the identity, within what it asked for.
+    let web = match web_app {
+        None => None,
+        Some((origin, app_id)) => {
             let registered = service.connect.registry.app(app_id).await?;
             if !registered.has_origin(origin) {
                 return Err(KeyLoginError::Origin);
             }
-            // The grant names the page it was made for; a renewal holds it to that origin.
+            // The grant names the page and the app it was made for; a renewal holds it to
+            // that origin and reads the registry for that app again.
             auth.app_url = Some(origin.clone());
-            Some((origin.clone(), registered.first_party))
+            auth.app_id = Some(app_id.to_string());
+            Some(registered.first_party)
         }
     };
-    let key = admitted_key(service, statement).await?;
-    let operator_allowed = web.as_ref().is_none_or(|(_, first_party)| *first_party);
+    let operator_allowed = web.unwrap_or(true);
     let role = role_for(service, &statement.scid, &key, operator_allowed).await?;
 
     let (what, session_role) = match role {
@@ -889,18 +901,17 @@ pub async fn login(
         did,
         scid: statement.scid.clone(),
     };
-    let Some((origin, _)) = web else {
+    if web.is_none() {
         grant.keep();
         return Ok(LoginWithKeyResult::Session(session));
-    };
+    }
     // A web login answers a code; the token waits for the app's verifier. The code's store
     // holds the grant now, and ends it unless the code is redeemed.
     let code_challenge = statement.code_challenge.clone().unwrap_or_default();
-    let (code, expires_at) =
-        service
-            .connect
-            .codes
-            .issue(session, grant, code_challenge, origin, now)?;
+    let (code, expires_at) = service
+        .connect
+        .codes
+        .issue(session, grant, code_challenge, now)?;
     Ok(LoginWithKeyResult::Code(WebLoginCode { code, expires_at }))
 }
 
@@ -942,10 +953,18 @@ pub async fn renew(
         KeyPurpose::Renew,
         true,
     )?;
-    // A web statement renews only a grant made for its origin.
-    if let SessionClient::Web { origin } = &statement.client {
-        if grant.auth.app_url.as_deref() != Some(origin.as_str()) {
-            return Err(KeyLoginError::Grant);
+    // A web statement renews only a grant made for its origin, and a web grant only a web
+    // statement: the registry check below must not be skipped by a native one.
+    match &statement.client {
+        SessionClient::Web { origin } => {
+            if grant.auth.app_url.as_deref() != Some(origin.as_str()) {
+                return Err(KeyLoginError::Grant);
+            }
+        }
+        SessionClient::Native => {
+            if grant.auth.app_id.is_some() {
+                return Err(KeyLoginError::Grant);
+            }
         }
     }
     if statement.grant.as_deref() != Some(grant.id.0.as_str())
@@ -957,6 +976,20 @@ pub async fn renew(
     check_audience(statement, &executor_did()?, &service.audiences, now)?;
     if !signature_holds(&proof) {
         return Err(KeyLoginError::Signature);
+    }
+    // A web renewal asks the registry again, as the login did: an origin or an app taken out
+    // of it stops renewing, and an operator grant ends with its app's `firstParty`. A registry
+    // that cannot be read refuses, as at the login.
+    if let SessionClient::Web { origin } = &statement.client {
+        let app_id = grant.auth.app_id.as_deref().ok_or(KeyLoginError::Grant)?;
+        let registered = service.connect.registry.app(app_id).await?;
+        if !registered.has_origin(origin) {
+            return Err(KeyLoginError::Origin);
+        }
+        if grant.is_operator() && !registered.first_party {
+            end(&grant);
+            return Err(KeyLoginError::Grant);
+        }
     }
     // The store is read whatever the cache's age: a failed refresh also marks the log as read
     // (backoff), and a renewal on that cached log would count as a check. On the cached log, the
@@ -2177,10 +2210,6 @@ mod tests {
 
         let code = world.web_code().await;
         assert!(code.expires_at.abs_diff(now() + connect::CODE_TTL) <= 2);
-        assert_eq!(
-            world.service.connect.codes.origin_of(&code.code).as_deref(),
-            Some(WEB_ORIGIN)
-        );
 
         let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
         assert_eq!(session.role, SessionRole::Operator);
@@ -2425,6 +2454,166 @@ mod tests {
         .await
         .unwrap();
         assert!(open(&renewed.token).is_ok());
+        no_operator();
+    }
+
+    /// A web renewal statement of the phone for `grant_id` and `origin`.
+    fn web_renewal(world: &World, grant_id: &str, origin: &str) -> SignedKeyStatement {
+        let mut statement = world.statement(&world.phone);
+        statement.purpose = KeyPurpose::Renew;
+        statement.grant = Some(grant_id.to_string());
+        statement.client = SessionClient::Web {
+            origin: origin.into(),
+        };
+        signed(statement, &world.phone)
+    }
+
+    #[tokio::test]
+    async fn a_web_renewal_asks_the_registry_again() {
+        let world = world(166).await;
+        world.operate();
+        let url = registry(vec![("coasys-app", vec![WEB_ORIGIN], true)]).await;
+        let world = world.with_registry(&url);
+        let code = world.web_code().await;
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        let opened = open(&session.token).unwrap();
+        assert_eq!(
+            opened.grant().unwrap().auth.app_id.as_deref(),
+            Some("coasys-app"),
+            "the grant keeps its app"
+        );
+        async fn renew_with(
+            world: &World,
+            opened: &Session,
+            grant_id: &str,
+        ) -> Result<RenewedSession, KeyLoginError> {
+            let proof = web_renewal(world, grant_id, WEB_ORIGIN);
+            renew(&world.service, opened, proof, now() + 10).await
+        }
+
+        // The origin is no longer the app's: refused, whatever the cache held at the login.
+        let moved = world.with_registry(
+            &registry(vec![("coasys-app", vec!["https://other.example"], true)]).await,
+        );
+        assert_eq!(
+            renew_with(&moved, &opened, &session.grant_id)
+                .await
+                .unwrap_err(),
+            KeyLoginError::Origin
+        );
+        // The app is gone.
+        let gone = moved.with_registry(&registry(vec![]).await);
+        assert_eq!(
+            renew_with(&gone, &opened, &session.grant_id)
+                .await
+                .unwrap_err(),
+            KeyLoginError::Origin
+        );
+        // The registry cannot be read: the login's own refusal.
+        let down = gone.with_registry("http://127.0.0.1:1");
+        assert_eq!(
+            renew_with(&down, &opened, &session.grant_id)
+                .await
+                .unwrap_err(),
+            KeyLoginError::RegistryUnavailable
+        );
+        assert_eq!(
+            live_grants_of(&down.phone),
+            1,
+            "a refusal alone ends nothing"
+        );
+        // Listed again: it renews.
+        let back =
+            down.with_registry(&registry(vec![("coasys-app", vec![WEB_ORIGIN], true)]).await);
+        assert!(renew_with(&back, &opened, &session.grant_id).await.is_ok());
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn an_operator_web_grant_ends_when_its_app_is_no_longer_first_party() {
+        let world = world(168).await;
+        world.operate();
+        let url = registry(vec![("coasys-app", vec![WEB_ORIGIN], true)]).await;
+        let world = world.with_registry(&url);
+        let code = world.web_code().await;
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        assert_eq!(session.role, SessionRole::Operator);
+        let opened = open(&session.token).unwrap();
+
+        let demoted =
+            world.with_registry(&registry(vec![("coasys-app", vec![WEB_ORIGIN], false)]).await);
+        let proof = web_renewal(&demoted, &session.grant_id, WEB_ORIGIN);
+        assert_eq!(
+            renew(&demoted.service, &opened, proof, now() + 10)
+                .await
+                .unwrap_err(),
+            KeyLoginError::Grant
+        );
+        assert_eq!(
+            live_grants_of(&demoted.phone),
+            0,
+            "the operator grant ended"
+        );
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn an_app_grant_keeps_renewing_when_its_app_is_no_longer_first_party() {
+        let (world, _bound) = main_agent_world(172, true).await;
+        let code = world.web_code().await;
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        assert_eq!(session.role, SessionRole::App);
+        let opened = open(&session.token).unwrap();
+
+        let demoted =
+            world.with_registry(&registry(vec![("coasys-app", vec![WEB_ORIGIN], false)]).await);
+        let proof = web_renewal(&demoted, &session.grant_id, WEB_ORIGIN);
+        assert!(renew(&demoted.service, &opened, proof, now() + 10)
+            .await
+            .is_ok());
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn a_web_grant_does_not_renew_on_a_native_statement() {
+        let world = world(174).await;
+        world.operate();
+        let url = registry(vec![("coasys-app", vec![WEB_ORIGIN], true)]).await;
+        let world = world.with_registry(&url);
+        let code = world.web_code().await;
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        let opened = open(&session.token).unwrap();
+        let mut statement = world.statement(&world.phone);
+        statement.purpose = KeyPurpose::Renew;
+        statement.grant = Some(session.grant_id.clone());
+        assert_eq!(
+            renew(
+                &world.service,
+                &opened,
+                signed(statement, &world.phone),
+                now() + 10,
+            )
+            .await
+            .unwrap_err(),
+            KeyLoginError::Grant
+        );
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn a_web_login_with_an_unknown_key_reads_no_registry() {
+        let world = world(176).await;
+        world.operate();
+        // A registry that cannot be read: reaching it would answer `registry-unavailable`.
+        let world = world.with_registry("http://127.0.0.1:1");
+        let stranger = signing_key(179);
+        let proof = signed(world.web_statement(&stranger, WEB_ORIGIN), &stranger);
+        let mut params = params(proof);
+        params.app_id = Some("coasys-app".into());
+        assert_eq!(
+            super::login(&world.service, params, now()).await.err(),
+            Some(KeyLoginError::Key)
+        );
         no_operator();
     }
 
@@ -2942,6 +3131,30 @@ mod tests {
         *world.store.events.lock().unwrap() = world.log.events.clone();
         world.login_as(&browser).await.unwrap();
         assert_eq!(grants_of(&browser), 1);
+        no_operator();
+    }
+
+    // A caller's own made-up keys: the store is read afresh for the first, not again within the
+    // floor.
+    #[tokio::test]
+    async fn a_second_unlisted_key_within_the_floor_reads_the_store_no_more() {
+        let world = world(190).await;
+        world.operate();
+        let scid = world.log.scid();
+        world.service.cache.note_read(&scid, now());
+        let reads = || world.store.log_calls.load(Ordering::SeqCst);
+        let before = reads();
+        assert_eq!(
+            world.login_as(&signing_key(200)).await.unwrap_err(),
+            KeyLoginError::Key
+        );
+        let first = reads();
+        assert!(first > before, "the first unlisted key reads the store");
+        assert_eq!(
+            world.login_as(&signing_key(201)).await.unwrap_err(),
+            KeyLoginError::Key
+        );
+        assert_eq!(reads(), first, "the second one does not");
         no_operator();
     }
 

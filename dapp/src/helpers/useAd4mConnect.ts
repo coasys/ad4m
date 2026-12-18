@@ -1,8 +1,8 @@
 import { Ad4mClient } from "@coasys/ad4m";
 import { useState } from "react";
 
-// The executor serves this page, so its RPC is on the same host. The token stays in
-// memory: reloading the page asks the person to approve again.
+// The executor serves this page locally, so its RPC is on the same host; the old Connect used
+// the same default. The token stays in memory: reloading the page asks the person to approve again.
 const EXECUTOR_URL = `http://${window.location.hostname}:12000`;
 
 const AUTH_INFO = {
@@ -25,8 +25,11 @@ export function useAdamConnect() {
     try {
       setConnectionError(false);
       const anonymous = new Ad4mClient(EXECUTOR_URL);
-      setRequestId(await anonymous.agent.requestCapability(AUTH_INFO));
-      anonymous.close();
+      try {
+        setRequestId(await anonymous.agent.requestCapability(AUTH_INFO));
+      } finally {
+        anonymous.close();
+      }
     } catch (e: any) {
       setConnectionError(true);
     }
@@ -36,8 +39,12 @@ export function useAdamConnect() {
     if (!requestId) return;
     try {
       const anonymous = new Ad4mClient(EXECUTOR_URL);
-      const token = await anonymous.agent.generateJwt(requestId, code);
-      anonymous.close();
+      let token: string;
+      try {
+        token = await anonymous.agent.generateJwt(requestId, code);
+      } finally {
+        anonymous.close();
+      }
       setClient(new Ad4mClient(EXECUTOR_URL, token));
       setRequestId(null);
       setIsConnected(true);

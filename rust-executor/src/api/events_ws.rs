@@ -438,6 +438,7 @@ mod app_approval_event_tests {
             app_icon_path: None,
             capabilities: Some(vec![AGENT_READ_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         };
         let request_id = request_capability(auth.clone(), AgentContext::main_agent())
             .await

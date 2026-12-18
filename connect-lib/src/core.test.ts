@@ -71,6 +71,8 @@ class FakeFrame {
 
 let frame: FakeFrame;
 let opened: HTMLIFrameElement[];
+/** How many of the next iframes never say `ready`. */
+let silentFrames = 0;
 
 function options(extra = {}) {
   return {
@@ -88,6 +90,7 @@ beforeEach(() => {
   clients.length = 0;
   frame = new FakeFrame();
   opened = [];
+  silentFrames = 0;
   redeem = async () => ({ token: 't1', grantId: 'g1', expiresAt: Date.now() / 1000 + 3600, did: 'did:key:a', scid: 'did:scid:s' });
   renew = async () => ({ token: 't2', expiresAt: Date.now() / 1000 + 3600 });
   const create = document.createElement.bind(document);
@@ -99,7 +102,8 @@ beforeEach(() => {
       Object.defineProperty(element, 'src', { set() {}, get: () => '' });
       opened.push(element as HTMLIFrameElement);
       // A real frame loads, then says it is ready.
-      setTimeout(() => frame.send({ type: 'ready' }), 0);
+      if (silentFrames > 0) silentFrames--;
+      else setTimeout(() => frame.send({ type: 'ready' }), 0);
     }
     return element;
   }) as any);
@@ -231,26 +235,6 @@ describe('Ad4mConnect.connect', () => {
     expect(clients.every((c) => c.closed)).toBe(true);
   });
 
-  it('opens a popup when asked, and closes it once connected', async () => {
-    const popup = { closed: false, close: vi.fn(function (this: any) { this.closed = true; }) };
-    Object.assign(popup, frame.window);
-    frame.window = popup as unknown as Window;
-    (popup as any).postMessage = (message: any, targetOrigin: string) => {
-      frame.posted.push({ message, targetOrigin });
-      queueMicrotask(() => frame.handler(message));
-    };
-    const open = vi.spyOn(window, 'open').mockImplementation(() => {
-      setTimeout(() => frame.send({ type: 'ready' }), 0);
-      return popup as unknown as Window;
-    });
-    answerConnect();
-    const connect = new Ad4mConnect(options({ mode: 'popup' }));
-    const promise = connect.connect();
-    await pump(promise);
-    expect(open).toHaveBeenCalledWith(`${AUTH}/connect`, expect.any(String), expect.any(String));
-    expect(popup.close).toHaveBeenCalled();
-    expect(opened).toHaveLength(0);
-  });
 });
 
 describe('Ad4mConnect session', () => {
@@ -274,6 +258,27 @@ describe('Ad4mConnect session', () => {
     expect(connect.token).toBe('t2');
     expect(connect.ad4mClient).toBe(client);
     expect(client.token).toBe('t2');
+  });
+
+  it('opens a new frame for the next renewal when the last one never became ready', async () => {
+    const connect = await connected();
+    // The hidden frame is gone from the page; its replacement never answers `ready` the first time.
+    opened[0].remove();
+    silentFrames = 1;
+    frame.handler = (message) => {
+      if (message.type === 'renew') frame.send({ type: 'renewed', state: message.state, proof: { signed: true } });
+    };
+    await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
+    // The first renewal waits 30 s for `ready` and fails; the silent frame must not be kept.
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(opened).toHaveLength(2);
+    expect(opened[1].isConnected).toBe(false);
+    expect(connect.token).toBe('t1');
+    // The retry opens a new frame, which answers.
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(opened).toHaveLength(3);
+    expect(opened[2].isConnected).toBe(true);
+    expect(connect.token).toBe('t2');
   });
 
   it('signs out: the executor ends the grant, the frame is told, the token goes', async () => {

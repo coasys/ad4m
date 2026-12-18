@@ -61,6 +61,10 @@ pub const BREAKER: Duration = Duration::from_secs(30);
 /// [`Resolver::session_key`] tries the store again: a few seconds, per identity, so an
 /// unreachable store is not paid a read timeout per login attempt.
 const SESSION_READ_BACKOFF: Duration = Duration::from_secs(5);
+/// The least time between two fresh store reads of one identity that a login for a key its
+/// cached log does not list asks for ([`Resolver::unlisted_read_due`]): a few seconds, so an
+/// anonymous caller with self-made keys cannot make one store read per challenge.
+pub const UNLISTED_READ_FLOOR: Duration = Duration::from_secs(5);
 
 /// The most identities `admission_failed` remembers a failed read for: past it the
 /// oldest goes, as `note_refreshed`'s bound does. Per-identity backoff, never a
@@ -956,6 +960,9 @@ pub struct Resolver {
     /// answers `StoreUnavailable` during it without another store call — and never
     /// counts the cached head as a fresh read.
     admission_failed: StdMutex<HashMap<String, Instant>>,
+    /// When a login for a key the cached log does not list last had its fresh read, by SCID
+    /// ([`UNLISTED_READ_FLOOR`]).
+    unlisted_reads: StdMutex<HashMap<String, Instant>>,
     /// One "stale? → refresh → record the outcome" per identity at a time
     /// ([`Resolver::admission_read`]): the cache's fetch gate shares successful
     /// reads, not failures, so a caller that waited on a peer's read sees the
@@ -999,6 +1006,7 @@ impl Resolver {
             keys: StdMutex::new(HashMap::new()),
             index_down_until: StdMutex::new(None),
             admission_failed: StdMutex::new(HashMap::new()),
+            unlisted_reads: StdMutex::new(HashMap::new()),
             admission_reads: StdMutex::new(HashMap::new()),
             discovery_tried: StdMutex::new(HashMap::new()),
             discovery_pass: AtomicU64::new(0),
@@ -1402,6 +1410,23 @@ impl Resolver {
             }
         }
         failed.insert(scid.to_string(), Instant::now());
+    }
+
+    /// Whether a login for a key that the cached log of `scid` does not list may read the
+    /// store afresh now: not when one did less than [`UNLISTED_READ_FLOOR`] ago. Asking
+    /// counts as the read. Entries past the floor go, and a map full of live ones answers
+    /// no: the floor holds for every identity at once.
+    pub fn unlisted_read_due(&self, scid: &str) -> bool {
+        let scid = scid_from(scid);
+        let Ok(mut reads) = self.unlisted_reads.lock() else {
+            return false;
+        };
+        reads.retain(|_, at| at.elapsed() < UNLISTED_READ_FLOOR);
+        if reads.contains_key(scid) || reads.len() >= ADMISSION_FAILED_BOUND {
+            return false;
+        }
+        reads.insert(scid.to_string(), Instant::now());
+        true
     }
 
     /// Test seam: drops every recorded admission-read failure, so the next

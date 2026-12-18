@@ -156,6 +156,18 @@ jobs:
       - name: Build modules
         run: pnpm run build-npm-packages
 
+      # `@coasys/identity-wasm` is Rust built for wasm32, which `build-npm-packages` does not
+      # build. The wasm-bindgen CLI must be the version `Cargo.lock` pins; the build script
+      # refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
       - name: Set NPM tag
         run: |
           if [ "$CONTAINS_PRERELEASE" = "true" ]; then
@@ -174,6 +186,14 @@ jobs:
         with:
           token: ${{ secrets.COASYS_NPM_TOKEN }}
           package: core/package.json
+          tag: ${{ env.NPM_TAG }}
+          access: public
+
+      - name: Publish identity-wasm
+        uses: JS-DevTools/npm-publish@v1
+        with:
+          token: ${{ secrets.COASYS_NPM_TOKEN }}
+          package: identity-wasm/package.json
           tag: ${{ env.NPM_TAG }}
           access: public
 

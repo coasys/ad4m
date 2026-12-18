@@ -71,8 +71,14 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   dropped ends its grant (`EndUnlessAnswered` lives in the pending entry); a wrong try spends
   the code. Only a `firstParty` app may hold the operator role (and only on the operator
   record's identity): any other web app gets the grant of the agent that speaks for the
-  identity, within the capabilities it asked for. The web grant's `auth.app_url` is the origin,
-  and a web renewal statement must name that origin (`grant`). `agent.signSessionStatement`
+  identity, within the capabilities it asked for. The web grant keeps the app's `auth.app_id` and
+  `auth.app_url` (the origin). A web renewal statement must name that origin (`grant`; a native
+  statement never renews a web grant), and `renew` reads the registry again for that app (the 5
+  minute cache): an origin or app no longer listed is `origin`, an unreadable registry
+  `registry-unavailable`, and an operator grant whose app lost `firstParty` ends (`grant`). The
+  registry read comes after the key is admitted: a made-up key costs the platform no request.
+  A login for a key the cached log does not list reads the store once more, at most once per
+  identity per `UNLISTED_READ_FLOOR` (`Resolver::unlisted_read_due`). `agent.signSessionStatement`
   stays native-only. `tests/js/tests/identity-web-login.test.ts` runs it against a real
   executor: a fake registry on loopback (`AD4M_IDENTITY_REGISTRY_URL`), a browser key held in
   JS that claims the holder's offer and signs every statement itself (nothing asks the
