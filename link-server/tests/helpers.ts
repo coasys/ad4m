@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,13 +8,8 @@ import WebSocket from "ws";
 import { hashMessageForVerify, publicKeyToDid, signHex } from "../src/auth.js";
 import { generateRoomKey, roomKeyCommitment, sealToDid } from "./sealed-box.js";
 import { buildServer, type ServerOptions } from "../src/server.js";
-import {
-  canonicalLinkPayload,
-  linkHash as computeLinkHash,
-  type EncryptedLinkData,
-  type LinkData,
-  type LinkExpression,
-} from "../src/types.js";
+import { xorInto, type BatchCommit, type LogEntry } from "../src/types.js";
+
 
 /** Everything needed to act as an AD4M agent in tests: identity + signing key. */
 export interface TestAgent {
@@ -36,23 +32,51 @@ export async function signChallenge(agent: TestAgent, challenge: string): Promis
   return signHex(agent.privateKey, hashed);
 }
 
-/** Builds a fully-signed LinkExpression as a real AD4M client would. */
-export async function createSignedLink(
-  agent: TestAgent,
-  data: LinkData | EncryptedLinkData,
-  timestamp: string = new Date().toISOString()
-): Promise<LinkExpression> {
-  const unsigned = { author: agent.did, timestamp, data } as LinkExpression;
-  const payload = canonicalLinkPayload(unsigned);
-  const signature = await signHex(agent.privateKey, payload);
-  return {
-    ...unsigned,
-    proof: { signature, key: `${agent.did}#primary` },
-  };
+/** The room's revision when `hashes` are its live links: their XOR. */
+export function revisionOf(hashes: string[]): string {
+  const revision = Buffer.alloc(32);
+  for (const hash of hashes) xorInto(revision, Buffer.from(hash, "hex"));
+  return revision.toString("hex");
 }
 
-export function linkHashOf(link: LinkExpression): string {
-  return computeLinkHash(link);
+/** What a commit answers: no sequence for a commit that changed nothing. */
+export interface CommitReply {
+  sequence?: number;
+  revision?: string;
+  error?: string;
+}
+
+/** One `/sync` page: the log after `since`, and the room's head sequence. */
+export interface SyncReply {
+  entries: LogEntry[];
+  sequence: number;
+  next: number | null;
+}
+
+/** One `/render` page: the live entries in `(after, upto]`, and the revision at `upto`. */
+export interface RenderReply {
+  entries: LogEntry[];
+  upto: number;
+  revision: string;
+  next: number | null;
+}
+
+/** A random link hash: the server cannot tell it from a real one, as it never opens a batch. */
+export function randomLinkHash(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/**
+ * A batch commit naming `added` and `removed`, with a batch of `bytes` random
+ * ciphertext bytes. The server never opens a batch, so its content does not
+ * matter here; the language's tests commit real ones.
+ */
+export function makeBatchCommit(added: string[], removed: string[] = [], bytes = 64): BatchCommit {
+  return {
+    batch: { ciphertext: randomBytes(bytes).toString("base64"), nonce: randomBytes(12).toString("base64"), key_version: 1 },
+    added,
+    removed,
+  };
 }
 
 type Built = Awaited<ReturnType<typeof buildServer>>;

@@ -153,10 +153,10 @@ pub fn create_test_user(email: &str) -> String {
             return user.did;
         }
     }
-    let did = AgentService::create_managed_agent_key(email).expect("managed agent key");
+    let did = AgentService::create_managed_agent_key(Some(email)).expect("managed agent key");
     crate::db::Ad4mDb::with_global_instance(|db| {
         // `add_user_prehashed` keeps a row whose email exists: point it at the new agent.
-        db.add_user_prehashed(email, &did, "test-hash")?;
+        db.add_user_prehashed(&did, Some(email), Some("test-hash"))?;
         db.set_user_did(email, &did)
     })
     .expect("users row");
@@ -175,7 +175,7 @@ pub fn keyless_user_token(email: &str) -> String {
     }
     let keyless_did = format!("did:key:z6MkKeyless{}", email.replace(['@', '.'], ""));
     crate::db::Ad4mDb::with_global_instance(|db| {
-        db.add_user_prehashed(email, &keyless_did, "test-hash")?;
+        db.add_user_prehashed(&keyless_did, Some(email), Some("test-hash"))?;
         db.set_user_did(email, &keyless_did)
     })
     .expect("users row");
@@ -221,6 +221,12 @@ pub fn resigned_token(token: &str, edit: impl FnOnce(&mut serde_json::Value)) ->
     .unwrap()
 }
 
+/// Tests that set or clear the one global operator record (or a binding of the shared
+/// main agent in `identity_agents`) serialize on this, held for the whole test: another
+/// test's clear cannot fail this one's login mid-flight. `identity::key_login`'s worlds
+/// hold it; the pattern is `identity::rekey`'s `REKEY`.
+pub static OPERATOR_RECORD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Opens an in-memory database for the grants when no test has opened one. Tests that mint
 /// tokens call this: a token works only while the database holds its grant.
 pub fn ensure_test_db() {
@@ -228,6 +234,30 @@ pub fn ensure_test_db() {
     let mut db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if db.is_none() {
         *db = Some(crate::db::Ad4mDb::new(":memory:").expect("an in-memory database"));
+    }
+}
+
+/// Closes the global database (takes it out of its slot) and puts it back when dropped, even
+/// if the test panics: every domain method then returns the "database is not open" error, as
+/// it does before the database opens. Opens an in-memory database first when none is open.
+pub struct DbClosed(Option<crate::db::Ad4mDb>);
+
+impl DbClosed {
+    pub fn now() -> Self {
+        ensure_test_db();
+        let db = crate::db::Ad4mDb::global_instance();
+        let mut db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        DbClosed(db.take())
+    }
+}
+
+impl Drop for DbClosed {
+    fn drop(&mut self) {
+        let db = crate::db::Ad4mDb::global_instance();
+        let mut db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if db.is_none() {
+            *db = self.0.take();
+        }
     }
 }
 
@@ -240,7 +270,7 @@ pub fn granted_token(auth: crate::agent::capabilities::AuthInfo) -> String {
         None => crate::agent::AgentContext::main_agent(),
     };
     let request_id = format!("test-{}", uuid::Uuid::new_v4());
-    crate::agent::grants::mint(agent, auth, Some(request_id), 3600)
+    crate::agent::grants::mint(agent, auth, Some(request_id), 3600, None)
         .expect("the test wallet signs and the test database stores the grant")
         .0
 }

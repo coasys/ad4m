@@ -1,5 +1,7 @@
 import path from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
+import compressPlugin from "@fastify/compress";
+import corsPlugin from "@fastify/cors";
 import websocketPlugin from "@fastify/websocket";
 import { AuthManager, ChallengeStore } from "./auth.js";
 import { LinkServerDB } from "./db.js";
@@ -31,18 +33,22 @@ export interface ServerOptions {
    */
   autoAdmit?: boolean;
   /**
-   * Override the sliding-window rate limiter thresholds. Defaults match the
-   * project brief exactly (100/min per-IP auth, 300/min per-JWT room
-   * endpoints, 60/min per-JWT commits); tests use small windows here to
-   * exercise 429 behavior in milliseconds instead of real minutes.
+   * Override the sliding-window rate limiter thresholds. Defaults: 100/min
+   * per-IP auth, 300/min per-JWT room endpoints (commits included), 32 MiB/min
+   * of commit bodies per JWT, 2000/min per-JWT `/missing` calls (a member's
+   * fallback sync of a large room asks about 500 links a call). The commit
+   * budget counts bytes, not commits: a publish of 100 000 links sends about
+   * 19 MB of commit bodies and passes without a wait, while one member cannot
+   * write more than 32 MiB a minute into a room. Tests use small windows here
+   * to exercise 429 behavior in milliseconds instead of real minutes.
    */
   rateLimits?: {
     authIp?: { limit: number; windowMs: number };
     roomJwt?: { limit: number; windowMs: number };
-    commitJwt?: { limit: number; windowMs: number };
+    /** `limit` is in bytes of commit bodies. */
+    commitBytes?: { limit: number; windowMs: number };
+    missingJwt?: { limit: number; windowMs: number };
   };
-  /** Maximum diff entries retained per room. Older diffs get pruned. Default 10 000. */
-  maxDiffsPerRoom?: number;
   /** Maximum HTTP request body size. Default "10mb". */
   bodyLimit?: number;
   /** How often expired sessions get swept from the DB (ms). Default 900 000 (15 min). */
@@ -74,7 +80,7 @@ export interface BuiltServer {
  */
 export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
   const dbPath = opts.dataDir === ":memory:" ? ":memory:" : path.join(opts.dataDir, "data.sqlite");
-  const db = new LinkServerDB(dbPath, { maxDiffsPerRoom: opts.maxDiffsPerRoom });
+  const db = new LinkServerDB(dbPath);
 
   // One destination for both apps, so the operator's log view shows the
   // public app's lines and its own.
@@ -86,6 +92,22 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
   const app = Fastify({
     logger,
     bodyLimit: opts.bodyLimit ?? 10 * 1024 * 1024, // 10 MiB
+  });
+  // Compresses JSON answers (above 1 kB) for a client that sends
+  // Accept-Encoding: the Deno host's fetch sends it and decodes br/gzip. A
+  // client that sends none gets the uncompressed body, as before. Request
+  // bodies stay uncompressed: decompressing them would let a small upload
+  // grow past bodyLimit.
+  await app.register(compressPlugin, { globalDecompression: false });
+  // Any origin may call: a language that runs in a browser (the web
+  // executor) calls from the page's origin. Auth is a bearer JWT in a
+  // header, never a cookie, so a page gets nothing it could not get with its
+  // own token. The operator app is a separate Fastify instance and keeps its
+  // own origin check (operator.ts).
+  await app.register(corsPlugin, {
+    origin: "*",
+    methods: ["GET", "POST", "DELETE"],
+    exposedHeaders: ["Retry-After"],
   });
   await app.register(websocketPlugin, {
     options: {
@@ -111,9 +133,13 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
       opts.rateLimits?.roomJwt?.limit ?? 300,
       opts.rateLimits?.roomJwt?.windowMs ?? 60_000
     ),
-    commitJwt: new SlidingWindowLimiter(
-      opts.rateLimits?.commitJwt?.limit ?? 60,
-      opts.rateLimits?.commitJwt?.windowMs ?? 60_000
+    commitBytes: new SlidingWindowLimiter(
+      opts.rateLimits?.commitBytes?.limit ?? 32 * 1024 * 1024,
+      opts.rateLimits?.commitBytes?.windowMs ?? 60_000
+    ),
+    missingJwt: new SlidingWindowLimiter(
+      opts.rateLimits?.missingJwt?.limit ?? 2000,
+      opts.rateLimits?.missingJwt?.windowMs ?? 60_000
     ),
   };
 
@@ -146,7 +172,8 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
     telepresence.close();
     rateLimits.authIp.close();
     rateLimits.roomJwt.close();
-    rateLimits.commitJwt.close();
+    rateLimits.commitBytes.close();
+    rateLimits.missingJwt.close();
     ws.closeAll();
     db.close();
   });

@@ -1,12 +1,12 @@
 use super::core::{
-    AIPromptExamples, AITask, DecoratedExpressionProof, DecoratedLinkExpression, Expression,
-    ExpressionProof, Link, ModelType,
+    AIPromptExamples, AITask, DecoratedExpressionProof, DecoratedLinkExpression, Expression, Link,
+    ModelType,
 };
 use crate::agent::capabilities::{AuthInfo, Capability};
 use crate::agent::signatures::verify_or_false;
 use crate::secret::Secret;
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -31,6 +31,15 @@ pub struct RequestContext {
     /// per socket. Live queries belong to it and end when it closes. `None`
     /// outside the WS RPC socket (REST, `/api/v1/ws/events`, internal code).
     pub connection_id: Option<String>,
+    /// The address the WS RPC connection comes from, as the listener saw it (a proxy's own
+    /// address behind a reverse proxy). `None` outside the WS RPC socket, or on a server that
+    /// keeps no connect info.
+    pub peer: Option<std::net::IpAddr>,
+    /// The connection's running-query slots: a query-running call acquires
+    /// one before evaluating and holds it until the evaluation has actually
+    /// ended. `None` outside the WS RPC dispatcher — those calls are not
+    /// per-connection limited.
+    pub query_slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl RequestContext {
@@ -50,6 +59,8 @@ impl RequestContext {
             cancel_token: None,
             session: std::sync::Arc::new(session),
             connection_id: None,
+            peer: None,
+            query_slots: None,
         })
     }
 
@@ -86,6 +97,8 @@ impl RequestContext {
             cancel_token: None,
             session: std::sync::Arc::new(session),
             connection_id: None,
+            peer: None,
+            query_slots: None,
         }
     }
 
@@ -150,6 +163,10 @@ pub struct AgentStatus {
     pub error: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// The `did:scid` the agent's device key speaks for, or `null`. `did` stays the device
+    /// `did:key`, so links and profiles keep the author they had.
+    #[serde(default)]
+    pub identity: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -271,6 +288,9 @@ pub struct ExpressionProofInput {
     pub key: Option<String>,
     pub signature: Option<String>,
     pub valid: Option<bool>,
+    /// The seq of the signer's log the link is anchored at (`ExpressionProof::anchor`).
+    #[ts(type = "number", optional)]
+    pub anchor: Option<u64>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -433,6 +453,10 @@ pub struct LinkQuery {
     pub source: Option<String>,
     pub target: Option<String>,
     pub until_date: Option<DateTime>,
+    /// A display read leaves out links whose verdict is `invalid`; `Some(true)` returns
+    /// them too, each with its verdict (so the owner can see and remove them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_unverified: Option<bool>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -554,8 +578,12 @@ impl TryFrom<LinkExpressionInput> for DecoratedLinkExpression {
                 signature: input.proof.signature.ok_or(anyhow!("Key is required"))?,
                 valid: input.proof.valid,
                 invalid: input.proof.invalid,
+                anchor: input.proof.anchor,
             },
             status: input.status,
+            verdict: None,
+            person: None,
+            by_bot: None,
         })
     }
 }
@@ -579,6 +607,7 @@ impl From<Expression<Perspective>> for PerspectiveExpression {
                 signature: expr.proof.signature,
                 valid: None,
                 invalid: None,
+                anchor: expr.proof.anchor,
             },
             timestamp: expr.timestamp,
         }
@@ -592,10 +621,7 @@ impl PerspectiveExpression {
         let perspective_expression = Expression::<Perspective> {
             author: self.author.clone(),
             data: self.data.clone(),
-            proof: ExpressionProof {
-                key: self.proof.key.clone(),
-                signature: self.proof.signature.clone(),
-            },
+            proof: self.proof.plain(),
             timestamp: self.timestamp.clone(),
         };
 
@@ -803,7 +829,7 @@ pub struct SentMessage {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInfo {
-    pub username: String,
+    pub email: Option<String>,
     pub did: String,
     pub last_seen: Option<f64>,
 }
@@ -811,8 +837,8 @@ pub struct UserInfo {
 impl From<crate::types::User> for UserInfo {
     fn from(user: crate::types::User) -> Self {
         UserInfo {
-            username: user.username,
             did: user.did,
+            email: user.email,
             last_seen: user.last_seen.map(|ts| ts as f64),
         }
     }
@@ -821,8 +847,8 @@ impl From<crate::types::User> for UserInfo {
 impl From<crate::types::UserInfo> for UserInfo {
     fn from(user: crate::types::UserInfo) -> Self {
         UserInfo {
-            username: user.username,
             did: user.did,
+            email: user.email,
             last_seen: user.last_seen.map(|ts| ts as f64),
         }
     }
@@ -839,7 +865,8 @@ pub struct UserCreationResult {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct UserStatistics {
-    pub email: String,
+    /// `None` for an account that has no email.
+    pub email: Option<String>,
     pub did: String,
     pub last_seen: Option<DateTime>,
     pub perspective_count: i32,
@@ -860,7 +887,10 @@ pub struct VerificationRequestResult {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HostingUserInfo {
-    pub email: String,
+    /// The managed agent that owns the account: the account's key.
+    pub did: String,
+    /// `None` for an account that has no email.
+    pub email: Option<String>,
     pub remaining_credits: String,
     pub hot_wallet_address: Option<String>,
     pub free_access: bool,
@@ -877,7 +907,10 @@ pub struct PaymentRequestResult {
 #[serde(rename_all = "camelCase")]
 pub struct ComputeLogEntry {
     pub id: i32,
-    pub user_email: String,
+    /// The agent the entry bills: the DID of a managed agent.
+    pub agent_did: String,
+    /// The email of the account that owns the agent, when it has one.
+    pub email: Option<String>,
     pub timestamp: String,
     pub operation: String,
     pub summary: Option<String>,
@@ -926,23 +959,27 @@ pub struct PerspectiveStateFilter {
     pub perspective: PerspectiveHandle,
 }
 
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+/// An endpoint to add, or the new settings of one (`ai.addEndpoint`, `ai.updateEndpoint`).
+#[derive(Debug, Deserialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(optional_fields)]
-pub struct ModelApiInput {
-    pub base_url: String,
-    /// The provider key. An empty key stores no key, and so does `ai.addModel` without
-    /// one. `ai.updateModel` without one keeps the stored key; it refuses the update if
-    /// `baseUrl` changes too, because a key goes only to the endpoint it was set for.
-    /// Never serialised back out.
-    #[serde(default, skip_serializing)]
+#[ts(rename = "AiEndpointInput", optional_fields)]
+pub struct EndpointInput {
+    pub name: String,
+    pub kind: crate::types::EndpointKind,
+    pub base_url: url::Url,
+    /// The provider key. Left out on add: no key. Left out on update: the stored key stays,
+    /// and the update is refused if `baseUrl` changes too, because a key goes only to the
+    /// endpoint it was set for. Empty: no key. Never serialised back out.
     #[ts(as = "Option<String>")]
     pub api_key: Option<Secret>,
-    pub model: String,
-    pub api_type: String,
-    /// Optional ceiling for the provider's context window, in tokens.
-    /// See [`crate::types::ModelApi::max_num_ctx`].
+    /// Left out: probed from the models the endpoint lists.
+    pub capabilities: Option<Vec<crate::types::AiCapability>>,
     pub max_num_ctx: Option<u32>,
+    /// How long one `/v1` request to the endpoint may take, queueing included. Left out:
+    /// the route's default.
+    pub request_timeout_secs: Option<u32>,
+    /// At most this many requests to the endpoint at once, at least 1. Left out: no limit.
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -970,33 +1007,20 @@ impl From<AIPromptExamples> for AIPromptExamplesInput {
     }
 }
 
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(optional_fields)]
-pub struct LocalModelInput {
-    pub file_name: String,
-    pub tokenizer_source: Option<TokenizerSourceInput>,
-    pub huggingface_repo: Option<String>,
-    pub revision: Option<String>,
-}
-
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct TokenizerSourceInput {
-    pub repo: String,
-    pub revision: String,
-    pub file_name: String,
-}
-
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+/// A model to add, or the new settings of one (`ai.addModel`, `ai.updateModel`): an
+/// upstream model on a registered endpoint.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct ModelInput {
     pub name: String,
-    pub api: Option<ModelApiInput>,
-    pub local: Option<LocalModelInput>,
-    #[serde(rename = "type")]
     pub model_type: ModelType,
+    pub endpoint_id: String,
+    /// The id the endpoint knows the model by (`ai.discoverModels` lists them).
+    pub remote_model: String,
+    /// Whether prompts with tools send them as tool definitions. Left out: yes on
+    /// Anthropic and Ollama endpoints, no on an OpenAI-shaped server.
+    pub native_tools: Option<bool>,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -1084,39 +1108,6 @@ pub struct PerspectiveRemovedEvent {
     pub uuid: String,
 }
 
-#[derive(Serialize, Deserialize, Default, Debug, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct AIModelLoadingStatus {
-    pub model: String,
-    pub progress: f64,
-    pub status: String,
-    pub downloaded: bool,
-    pub loaded: bool,
-}
-
-#[derive(Serialize, Deserialize, Default, Debug, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(optional_fields)]
-pub struct VoiceActivityParamsInput {
-    pub start_threshold: Option<f64>,
-    pub start_window: Option<i32>,
-    pub end_threshold: Option<f64>,
-    pub end_window: Option<i32>,
-    pub time_before_speech: Option<i32>,
-}
-
-impl From<VoiceActivityParamsInput> for crate::ai_service::VoiceActivityParams {
-    fn from(val: VoiceActivityParamsInput) -> Self {
-        crate::ai_service::VoiceActivityParams {
-            start_threshold: val.start_threshold.map(|x| x as f32),
-            start_window: val.start_window.map(|x| x as u64),
-            end_threshold: val.end_threshold.map(|x| x as f32),
-            end_window: val.end_window.map(|x| x as u64),
-            time_before_speech: val.time_before_speech.map(|x| x as u64),
-        }
-    }
-}
-
 #[derive(Debug, serde::Serialize, serde::Deserialize, TS)]
 pub struct ImportStats {
     pub total: i32,
@@ -1134,6 +1125,7 @@ pub struct ImportResult {
     pub expressions: ImportStats,
     pub perspective_diffs: ImportStats,
     pub notifications: ImportStats,
+    pub ai_endpoints: ImportStats,
     pub models: ImportStats,
     pub default_models: ImportStats,
     pub tasks: ImportStats,
@@ -1175,6 +1167,7 @@ impl ImportResult {
             expressions: ImportStats::new(),
             perspective_diffs: ImportStats::new(),
             notifications: ImportStats::new(),
+            ai_endpoints: ImportStats::new(),
             models: ImportStats::new(),
             default_models: ImportStats::new(),
             tasks: ImportStats::new(),
@@ -1197,7 +1190,7 @@ pub struct QuerySubscription {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(untagged)]
 pub enum QuerySubscriptionUpdateEvent {
-    Update(QuerySubscriptionUpdate),
+    Update(Box<QuerySubscriptionUpdate>),
     Lagged(QueryUpdatesLagged),
 }
 

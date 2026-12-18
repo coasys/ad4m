@@ -14,6 +14,7 @@ pub use types::*;
 use crate::agent::grants::now;
 use crate::agent::AgentContext;
 use crate::events::Event;
+use crate::presence::{last_seen_write_due, LAST_SEEN_CLOCK_SKEW_S};
 use crate::pubsub::get_global_pubsub;
 use crate::secret::Secret;
 use crate::types::*;
@@ -38,12 +39,6 @@ lazy_static! {
 }
 
 const CACHE_TTL_SECONDS: i64 = 300; // 5 minutes cache TTL
-
-/// Minimum interval (seconds) between two `users.last_seen` writes for the same
-/// user, so an active user's `last_seen` can be this stale. The auto-processor
-/// supervisor's online window depends on it
-/// ([`crate::perspectives::auto_processor::watcher::MANAGED_USER_ONLINE_WINDOW_S`], #1070).
-pub const LAST_SEEN_WRITE_THROTTLE_S: i64 = 300;
 
 /// Who can connect to the listener a request arrived on.
 ///
@@ -125,18 +120,75 @@ pub fn capability_matches(capabilities: &[Capability], expected: &Capability) ->
     })
 }
 
+/// Whether any of `capabilities` covers `expected` on at least one pointer: the same domain
+/// and every action, whatever pointers it names (a capability naming none grants nothing).
+/// For the methods that list a kind of resource (`Guard::CapAnyPointer`): a caller that may
+/// read part of the list is admitted and the handler narrows its answer, instead of
+/// refusing everyone without `*`.
+pub fn capability_matches_any_pointer(capabilities: &[Capability], expected: &Capability) -> bool {
+    capabilities.iter().any(|cap| {
+        (cap.with.domain == WILD_CARD || cap.with.domain == expected.with.domain)
+            && !cap.with.pointers.is_empty()
+            && (cap.can.contains(&WILD_CARD.to_string())
+                || expected.can.iter().all(|c| cap.can.contains(c)))
+    })
+}
+
+/// `Ok` if any of `capabilities` covers `expected` on at least one pointer
+/// ([`capability_matches_any_pointer`]); otherwise the error a refused call reports.
+pub fn require_capability_any_pointer(
+    capabilities: &[Capability],
+    expected: &Capability,
+) -> Result<(), String> {
+    if !capability_matches_any_pointer(capabilities, expected) {
+        return Err(format!(
+            "Capability is not matched, you have capabilities: {:?}, expected: {:?}",
+            capabilities, expected
+        ));
+    }
+    Ok(())
+}
+
+/// The pointers of `domain` that `capabilities` grant `action` on: `None` when one names
+/// `*` (every pointer of the domain), else the pointers they name. For the handler of a
+/// `Guard::CapAnyPointer` method, which keeps the listed entries in the set.
+pub fn pointers_covered(
+    capabilities: &[Capability],
+    domain: &str,
+    action: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut covered = std::collections::BTreeSet::new();
+    for cap in capabilities {
+        let domain_matches = cap.with.domain == WILD_CARD || cap.with.domain == domain;
+        let action_covered =
+            cap.can.contains(&WILD_CARD.to_string()) || cap.can.iter().any(|c| c == action);
+        if !domain_matches || !action_covered {
+            continue;
+        }
+        if cap.with.pointers.iter().any(|p| p == WILD_CARD) {
+            return None;
+        }
+        covered.extend(cap.with.pointers.iter().cloned());
+    }
+    Some(covered)
+}
+
 /// Seconds of clock skew that JWT validation allows (jsonwebtoken's default leeway).
 pub(crate) const TOKEN_EXPIRY_LEEWAY_SECONDS: u64 = 60;
 
 /// Update the last_seen timestamp of the account that owns the managed agent `agent_did`, the
-/// agent the caller's session acts as.
-/// Throttled to one write per [`LAST_SEEN_WRITE_THROTTLE_S`] to reduce database writes
-/// Uses an in-memory cache to avoid blocking the async runtime with repeated DB lookups
+/// agent the caller's session acts as. See [`track_last_seen_at`].
 pub async fn track_last_seen(agent_did: &str) {
-    use crate::db::Ad4mDb;
+    track_last_seen_at(agent_did, chrono::Utc::now().timestamp()).await;
+}
 
+/// Record activity by the account that owns `agent_did` at `now` in `users.last_seen`, at most
+/// once per [`LAST_SEEN_WRITE_THROTTLE_S`](crate::presence::LAST_SEEN_WRITE_THROTTLE_S). Both the in-memory cache path and the DB path decide
+/// through [`last_seen_write_due`], the same rule the presence readers are tested against
+/// (#1070). The cache only avoids DB lookups: a cached value is never fresher than the DB, so it
+/// cannot suppress a write the DB path would make.
+pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
     let agent_did = agent_did.to_string();
-    let now = chrono::Utc::now().timestamp();
 
     // Check cache first (non-blocking read)
     {
@@ -145,12 +197,11 @@ pub async fn track_last_seen(agent_did: &str) {
             let cache_age = now - entry.last_checked;
             if cache_age < CACHE_TTL_SECONDS {
                 // Cache is fresh, check if update is needed based on cached value
-                let time_since_last_seen = now - entry.last_seen_value;
-                if time_since_last_seen < LAST_SEEN_WRITE_THROTTLE_S {
+                if !last_seen_write_due(Some(entry.last_seen_value), now) {
                     // Still inside the throttle period, no need to update
                     log::trace!(
                         "last_seen tracking for {}: cache hit, no update needed (last_seen={}, age={}s)",
-                        agent_did, entry.last_seen_value, time_since_last_seen
+                        agent_did, entry.last_seen_value, now - entry.last_seen_value
                     );
                     return;
                 }
@@ -161,42 +212,35 @@ pub async fn track_last_seen(agent_did: &str) {
     // Cache miss or stale - need to check database
     // Use spawn_blocking to avoid blocking the async runtime
     let agent_did_clone = agent_did.clone();
-    let should_update = tokio::task::spawn_blocking(move || {
-        Ad4mDb::with_global_instance(|db| {
-            if let Ok(Some(user)) = db.get_user_by_did(&agent_did_clone) {
-                if let Some(last_seen) = user.last_seen {
-                    let throttle_cutoff = now.saturating_sub(LAST_SEEN_WRITE_THROTTLE_S);
-
-                    // Handle unrealistic future timestamps by treating them as stale
-                    // (allow some clock skew tolerance of 1 minute)
-                    let should_update = if last_seen > now + 60 {
-                        log::warn!(
-                            "last_seen tracking for {}: unrealistic future timestamp {}, treating as stale",
-                            agent_did_clone, last_seen
-                        );
-                        true
-                    } else {
-                        last_seen < throttle_cutoff
-                    };
-
-                    log::trace!("last_seen tracking for {}: last_seen={}, throttle_cutoff={}, should_update={}",
-                        agent_did_clone, last_seen, throttle_cutoff, should_update);
-                    (should_update, Some(last_seen))
-                } else {
-                    log::debug!(
-                        "last_seen tracking for {}: never seen before, updating now",
-                        agent_did_clone
+    let should_update = crate::rt::spawn_blocking(move || {
+        let user = crate::db_backend::db_backend().get_user_by_did(&agent_did_clone);
+        if let Ok(Some(user)) = user {
+            if let Some(last_seen) = user.last_seen {
+                if last_seen > now + LAST_SEEN_CLOCK_SKEW_S {
+                    log::warn!(
+                        "last_seen tracking for {}: unrealistic future timestamp {}, treating as stale",
+                        agent_did_clone, last_seen
                     );
-                    (true, None) // Never updated, do it now
                 }
+                let should_update = last_seen_write_due(Some(last_seen), now);
+
+                log::trace!("last_seen tracking for {}: last_seen={}, should_update={}",
+                    agent_did_clone, last_seen, should_update);
+                (should_update, Some(last_seen))
             } else {
-                log::warn!(
-                    "last_seen tracking: no user owns the agent {}",
+                log::debug!(
+                    "last_seen tracking for {}: never seen before, updating now",
                     agent_did_clone
                 );
-                (false, None) // User not found
+                (true, None) // Never updated, do it now
             }
-        })
+        } else {
+            log::warn!(
+                "last_seen tracking: no user owns the agent {}",
+                agent_did_clone
+            );
+            (false, None) // User not found
+        }
     })
     .await;
 
@@ -228,8 +272,8 @@ pub async fn track_last_seen(agent_did: &str) {
 
         // Perform the update in spawn_blocking
         let agent_did_for_update = agent_did.clone();
-        let update_result = tokio::task::spawn_blocking(move || {
-            Ad4mDb::with_global_instance(|db| db.update_agent_last_seen(&agent_did_for_update))
+        let update_result = crate::rt::spawn_blocking(move || {
+            crate::db_backend::db_backend().update_agent_last_seen(&agent_did_for_update)
         })
         .await;
 
@@ -267,10 +311,11 @@ pub async fn track_last_seen(agent_did: &str) {
 /// mode is on, plus sign up, log in and verify an email when it is. Reading users is left out,
 /// so anonymous callers cannot list them.
 pub fn anonymous_capabilities() -> Vec<Capability> {
-    use crate::db::Ad4mDb;
-    anonymous_capabilities_when(Ad4mDb::with_global_instance(|db| {
-        db.get_multi_user_enabled().unwrap_or(false)
-    }))
+    anonymous_capabilities_when(
+        crate::db_backend::db_backend()
+            .get_multi_user_enabled()
+            .unwrap_or(false),
+    )
 }
 
 /// [`anonymous_capabilities`] with multi-user mode on or off.
@@ -447,7 +492,11 @@ pub fn request_target(request_id: &str) -> Option<RequestTarget> {
 /// every capability: [`permit_capability_within`] with no limit beyond the request's agent.
 /// For the operator and dev-mode auto-permit; a session approves with its own capabilities.
 pub fn permit_capability(auth_info_extended: AuthInfoExtended) -> Result<String, String> {
-    permit_capability_within(auth_info_extended, std::slice::from_ref(&*ALL_CAPABILITY))
+    permit_capability_within(
+        auth_info_extended,
+        std::slice::from_ref(&*ALL_CAPABILITY),
+        None,
+    )
 }
 
 /// Approves a pending request with `auth_info_extended.auth`, which may grant less than the
@@ -456,10 +505,15 @@ pub fn permit_capability(auth_info_extended: AuthInfoExtended) -> Result<String,
 /// (`agent.permitCapability`'s guard, `api::guards::Owner::Request`, which MCP's auto-permit
 /// calls through as its caller). An approver grants no more than it holds itself (`approver`, its
 /// session's capabilities): an app with AGENT_PERMIT approves only within its own grant, so
-/// it cannot mint a wider one.
+/// it cannot mint a wider one. `session` is the approving session's grant: when it is
+/// key-bound, the approval carries its binding and the minted grant inherits it delegated,
+/// so the app's token ends with the device and the identity (`grants::mint`), and a
+/// request still waiting for its code ends with them too ([`pending::Approval`]). `None`
+/// when no key-bound session approves.
 pub fn permit_capability_within(
     auth_info_extended: AuthInfoExtended,
     approver: &[Capability],
+    session: Option<&crate::agent::grants::LiveGrant>,
 ) -> Result<String, String> {
     let mut auth = auth_info_extended.auth;
     if let Some(approved) = &auth.capabilities {
@@ -477,6 +531,12 @@ pub fn permit_capability_within(
         auth,
         Secret::new(code.clone()),
         now(),
+        session.and_then(|g| {
+            g.key.as_ref().map(|key| pending::Approval {
+                key: key.delegate(),
+                grant: g.id.clone(),
+            })
+        }),
     )?;
     Ok(code)
 }
@@ -549,7 +609,30 @@ fn capability_overlap(a: &Capability, b: &Capability) -> Option<Capability> {
 /// token goes only to the caller; the grant keeps its id.
 pub async fn generate_capability_token(request_id: String, code: String) -> Result<Secret, String> {
     let (token, grant) = PendingRequests::global()
-        .redeem(&request_id, &code, now(), |target, auth| {
+        .redeem(&request_id, &code, now(), |target, auth, approval| {
+            // The approving key session must still hold: a revocation that ended it ends
+            // what it approved, and a request approved just before (or by a session ended
+            // between the drop and the approval) mints nothing.
+            // The grant takes the binding of that live session: it holds the key check the
+            // session has now, which the copy the approval took does not.
+            let key = match approval {
+                Some(approval) => {
+                    let Some(approver) =
+                        crate::agent::grants::Grants::global().get(&approval.grant)
+                    else {
+                        return Err("The session that approved this request has ended; the \
+                                    request must be approved again"
+                            .to_string());
+                    };
+                    Some(
+                        approver
+                            .key
+                            .as_ref()
+                            .map_or_else(|| approval.key.clone(), |key| key.delegate()),
+                    )
+                }
+                None => None,
+            };
             let capabilities = match &auth.capabilities {
                 Some(approved) => {
                     let caps = grant_caps_for(target, approved);
@@ -572,6 +655,7 @@ pub async fn generate_capability_token(request_id: String, code: String) -> Resu
                 auth,
                 Some(request_id.clone()),
                 DEFAULT_TOKEN_VALID_PERIOD,
+                key,
             )
         })
         .map_err(|e| e.to_string())?;
@@ -594,6 +678,59 @@ pub fn gen_random_digits() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The writer itself, through the real DB and cache, writes exactly when
+    /// [`last_seen_write_due`] says so (#1070). The first call (no cache entry)
+    /// takes the DB path at the last not-due second; the second call, one
+    /// second later, first passes the cache entry the first call left behind
+    /// and then the DB path. An inline comparison on either path that
+    /// disagrees with the shared rule fails one of the two asserts.
+    #[tokio::test]
+    async fn track_last_seen_writes_exactly_when_the_throttle_has_elapsed() {
+        use crate::db::Ad4mDb;
+        use crate::presence::LAST_SEEN_WRITE_THROTTLE_S;
+        crate::perspectives::interpretation_test_support::ensure_db_init();
+
+        let email = "track-last-seen-throttle@test";
+        let did = "did:key:track-last-seen-throttle";
+        let t0 = chrono::Utc::now().timestamp() - 10_000;
+        Ad4mDb::with_global_instance(|db| {
+            db.import_from_json(
+                serde_json::json!({
+                    "users": [{
+                        "username": email,
+                        "did": did,
+                        "password_hash": "x",
+                        "last_seen": t0,
+                    }],
+                    "unyt_settlements": [],
+                }),
+                None,
+            )
+        })
+        .expect("seed user");
+        let stored = || {
+            Ad4mDb::with_global_instance(|db| db.get_user_by_did(did))
+                .expect("read user")
+                .expect("user")
+                .last_seen
+        };
+        assert_eq!(stored(), Some(t0));
+
+        track_last_seen_at(did, t0 + LAST_SEEN_WRITE_THROTTLE_S).await;
+        assert_eq!(
+            stored(),
+            Some(t0),
+            "exactly one throttle after the last write is not due yet"
+        );
+
+        track_last_seen_at(did, t0 + LAST_SEEN_WRITE_THROTTLE_S + 1).await;
+        assert_ne!(
+            stored(),
+            Some(t0),
+            "one second past the throttle the writer must record the activity"
+        );
+    }
 
     #[test]
     fn all_capability_is_expected() {
@@ -922,6 +1059,7 @@ mod app_token_tests {
     // every code and receive the app's token.
     #[tokio::test]
     async fn a_request_stops_accepting_codes_after_too_many_wrong_ones() {
+        setup();
         let (request_id, code) = permitted_request().await;
         let mut last_err = String::new();
         for _ in 0..MAX_CODE_ATTEMPTS {
@@ -952,6 +1090,7 @@ mod app_token_tests {
     // The request goes once it runs out of code attempts.
     #[tokio::test]
     async fn a_locked_out_request_is_deleted() {
+        setup();
         let (request_id, code) = permitted_request().await;
         assert!(PendingRequests::global().contains(&request_id));
         for _ in 0..MAX_CODE_ATTEMPTS {
@@ -1087,7 +1226,7 @@ mod app_token_tests {
             "the app list carried the app token"
         );
         assert!(!serde_json::to_string(&apps).unwrap().contains(&token));
-        let rows = crate::db::Ad4mDb::with_global_instance(|db| db.grants()).unwrap();
+        let rows = crate::db_backend::db_backend().grants().unwrap();
         assert!(rows.iter().any(|row| row.request_id == request_id));
         assert!(!format!("{rows:?}").contains(&token));
 
@@ -1173,7 +1312,10 @@ mod app_token_tests {
         let alice = AgentContext::managed("did:key:z6MkAlice".into());
         let user = get_user_default_capabilities();
         assert_eq!(
-            caps_text(&grant_caps_for(&alice, &[ALL_CAPABILITY.clone()])),
+            caps_text(&grant_caps_for(
+                &alice,
+                std::slice::from_ref(&*ALL_CAPABILITY)
+            )),
             caps_text(&user)
         );
         assert!(!capability_matches(&user, &AGENT_LOCK_CAPABILITY));
@@ -1182,17 +1324,17 @@ mod app_token_tests {
                 &alice,
                 &[AGENT_LOCK_CAPABILITY.clone(), AGENT_READ_CAPABILITY.clone()]
             )),
-            caps_text(&[AGENT_READ_CAPABILITY.clone()])
+            caps_text(std::slice::from_ref(&*AGENT_READ_CAPABILITY))
         );
-        assert!(grant_caps_for(&alice, &[AGENT_LOCK_CAPABILITY.clone()]).is_empty());
+        assert!(grant_caps_for(&alice, std::slice::from_ref(&*AGENT_LOCK_CAPABILITY)).is_empty());
 
         // The main agent holds every capability.
         assert_eq!(
             caps_text(&grant_caps_for(
                 &AgentContext::main_agent(),
-                &[ALL_CAPABILITY.clone()]
+                std::slice::from_ref(&*ALL_CAPABILITY)
             )),
-            caps_text(&[ALL_CAPABILITY.clone()])
+            caps_text(std::slice::from_ref(&*ALL_CAPABILITY))
         );
     }
 
@@ -1213,7 +1355,7 @@ mod app_token_tests {
     fn an_approval_of_several_actions_keeps_those_the_agent_holds() {
         let alice = AgentContext::managed("did:key:x".into());
         let read_update = perspective_cap(&["p1"], &[READ, UPDATE]);
-        let caps = grant_caps_for(&alice, &[read_update.clone()]);
+        let caps = grant_caps_for(&alice, std::slice::from_ref(&read_update));
         assert!(!caps.is_empty());
         for action in [READ, UPDATE] {
             assert!(capability_matches(
@@ -1255,9 +1397,77 @@ mod app_token_tests {
             &perspective_cap(&["p1"], &[UPDATE])
         ));
         assert!(caps_within(&reader, &[perspective_cap(&["p1"], &[UPDATE])]).is_empty());
-        assert!(caps_within(&reader, &[AGENT_READ_CAPABILITY.clone()]).is_empty());
-        let caps = caps_within(&reader, &[ALL_CAPABILITY.clone()]);
+        assert!(caps_within(&reader, std::slice::from_ref(&*AGENT_READ_CAPABILITY)).is_empty());
+        let caps = caps_within(&reader, std::slice::from_ref(&*ALL_CAPABILITY));
         assert_eq!(caps_text(&caps), caps_text(&reader));
+    }
+
+    /// `capability_matches_any_pointer` admits the capability on any pointer it names (what
+    /// `Guard::CapAnyPointer` checks), and `pointers_covered` hands the handler the pointers
+    /// it narrows the list by: `None` for `*`, else the named pointers' union.
+    #[test]
+    fn a_capability_on_any_pointer_covers_a_list_and_names_its_entries() {
+        let expected = || perspective_cap(&[WILD_CARD], &[READ]);
+
+        // One pointer admits; none and another domain refuse.
+        assert!(capability_matches_any_pointer(
+            &[perspective_cap(&["a"], &[READ])],
+            &expected()
+        ));
+        assert!(!capability_matches_any_pointer(
+            &[perspective_cap(&[], &[READ])],
+            &expected()
+        ));
+        assert!(!capability_matches_any_pointer(
+            std::slice::from_ref(&*AGENT_READ_CAPABILITY),
+            &expected()
+        ));
+        // `*` in pointers, in the domain or in `can` admits as `capability_matches` does.
+        assert!(capability_matches_any_pointer(
+            &[perspective_cap(&[WILD_CARD], &[READ])],
+            &expected()
+        ));
+        assert!(capability_matches_any_pointer(
+            std::slice::from_ref(&*ALL_CAPABILITY),
+            &expected()
+        ));
+        // Every action the expected capability names must be held.
+        assert!(!capability_matches_any_pointer(
+            &[perspective_cap(&["a"], &[READ])],
+            &perspective_cap(&[WILD_CARD], &[READ, UPDATE])
+        ));
+
+        // The pointers the caller may read: a set, or every one (`None`) under `*`.
+        let caps = [
+            perspective_cap(&["a"], &[READ]),
+            perspective_cap(&["b"], &[READ, UPDATE]),
+            perspective_cap(&["c"], &[UPDATE]),
+            AGENT_READ_CAPABILITY.clone(),
+        ];
+        assert_eq!(
+            pointers_covered(&caps, PERSPECTIVE, READ),
+            Some(["a".to_string(), "b".to_string()].into())
+        );
+        assert_eq!(
+            pointers_covered(&caps, PERSPECTIVE, UPDATE),
+            Some(["b".to_string(), "c".to_string()].into())
+        );
+        assert_eq!(
+            pointers_covered(&[perspective_cap(&[WILD_CARD], &[READ])], PERSPECTIVE, READ),
+            None
+        );
+        assert_eq!(
+            pointers_covered(std::slice::from_ref(&*ALL_CAPABILITY), PERSPECTIVE, READ),
+            None
+        );
+        assert_eq!(
+            pointers_covered(
+                std::slice::from_ref(&*AGENT_READ_CAPABILITY),
+                PERSPECTIVE,
+                READ
+            ),
+            Some(std::collections::BTreeSet::new())
+        );
     }
 
     #[tokio::test]
@@ -1373,11 +1583,7 @@ mod app_token_tests {
         assert!(requested_agent(Some("did:key:z6MkNoSuchAgent")).is_err());
         // An email without a user is taken, as one for nobody: the answer does not say
         // whether the email has an account.
-        let users = || {
-            crate::db::Ad4mDb::with_global_instance(|db| db.list_users())
-                .unwrap()
-                .len()
-        };
+        let users = || crate::db_backend::db_backend().list_users().unwrap().len();
         let before = users();
         assert_eq!(
             requested_agent(Some("nobody-here@example.org")).unwrap(),

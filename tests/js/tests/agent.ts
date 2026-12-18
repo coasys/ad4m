@@ -109,7 +109,7 @@ export default function agentTests(testContext: TestContext) {
                 expect(currentAgentPostUpdate.perspective!.links.length).to.equal(1);
                 expect(currentAgentPostUpdate.directMessageLanguage).to.equal("newlang");
 
-                const getByDid = await ad4mClient.agent.byDID(currentAgent.did);
+                const getByDid = (await ad4mClient.agent.byDID(currentAgent.did))!;
                 expect(getByDid.did).to.equal(currentAgent.did);
                 expect(currentAgent.perspective).not.to.be.undefined;
                 expect(getByDid.perspective!.links.length).to.equal(1);

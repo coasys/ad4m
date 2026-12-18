@@ -1,6 +1,6 @@
 import { PerspectiveExpression, Link, Perspective, LinkExpression, ExpressionProof, LinkQuery, PerspectiveState, NeighbourhoodProxy, PerspectiveUnsignedInput, PerspectiveProxy, PerspectiveHandle } from "@coasys/ad4m";
 import { TestContext } from './test-context'
-import { assertStaysFalse, pollUntil, sleep } from "../utils/utils";
+import { assertStaysFalse, listenForSignals, pollUntil, sleep } from "../utils/utils";
 import { LinkLangConfig, publishLinkLanguage } from "../utils/linkLangConfig";
 import { expect } from "chai";
 
@@ -526,6 +526,9 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     const testPerspective = new Perspective([link])
                     await aliceNH!.setOnlineStatus(testPerspective)
                     await bobNH!.setOnlineStatus(testPerspective)
+                    // "sig" by "key" is no signature: the receiver judges the link
+                    // invalid and says why.
+                    link.verdict = { kind: "invalid", reason: "badSignature" };
 
                     // Both sides need to see the peer's status. Polling avoids
                     // racing propagation (fixed sleep here was Holochain-tuned).
@@ -567,6 +570,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     expect(bobOnline2[0].status.data.links[0].data.source).to.equal("test://source")
                     expect(bobOnline2[0].status.data.links[0].data.target).to.equal("test://target")
                     expect(bobOnline2[0].status.data.links[0].proof.valid).to.be.true
+                    expect(bobOnline2[0].status.data.links[0].verdict).to.deep.equal({ kind: "valid" })
                     // TODO: Signature check for the whole perspective is broken
                     // Got to fix that and add back this assertion
                     //expect(bobOnline2[0].status.proof.valid).to.be.true
@@ -581,10 +585,10 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         aliceData = payload;
                     };
-                    // Awaited: it resolves once the executor applied the
-                    // socket's `signal` watch. A signal that arrives before
-                    // that is not delivered to the client, nor sent again.
-                    await aliceNH!.addSignalHandler(aliceHandler)
+                    // A signal that arrives before the executor applied the
+                    // socket's `signal` watch is not delivered to the client,
+                    // nor sent again: listenForSignals returns once it did.
+                    await listenForSignals(aliceNH!, aliceHandler)
 
                     let bobCalls = 0;
                     let bobData = null;
@@ -593,7 +597,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         bobData = payload;
                     };
-                    await bobNH!.addSignalHandler(bobHandler)
+                    await listenForSignals(bobNH!, bobHandler)
 
                     let link = new LinkExpression()
                     link.author = aliceDID!;
@@ -611,6 +615,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
 
                     link.proof.invalid = true;
                     link.proof.valid = false;
+                    link.verdict = { kind: "invalid", reason: "badSignature" };
                     //@ts-ignore
                     expect(bobData.data.links).to.deep.equal(aliceSignal.links)
 
@@ -636,7 +641,7 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         aliceData = payload;
                     };
-                    await aliceNH!.addSignalHandler(aliceHandler)
+                    await listenForSignals(aliceNH!, aliceHandler)
 
                     let bobCalls = 0;
                     let bobData = null;
@@ -645,17 +650,22 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                         //@ts-ignore
                         bobData = payload;
                     };
-                    await bobNH!.addSignalHandler(bobHandler)
+                    await listenForSignals(bobNH!, bobHandler)
 
-                    // Test broadcast without loopback
+                    // Test broadcast without loopback. The executor routes a
+                    // broadcast to every agent it hosts in the neighbourhood,
+                    // the sender's own agent too (its other clients must hear
+                    // it), so Alice's client gets one copy of her broadcast.
                     let link = new Link({source: "alice", target: "broadcast", predicate: "test"});
                     const aliceSignal = new PerspectiveUnsignedInput([link])
                     await aliceNH!.sendBroadcastU(aliceSignal)
 
-                    await pollUntil(() => bobCalls >= 1, { label: "bob receives non-loopback broadcast" })
+                    await pollUntil(() => bobCalls >= 1 && aliceCalls >= 1, { label: "alice+bob receive non-loopback broadcast" })
 
                     expect(bobCalls).to.be.equal(1)
-                    expect(aliceCalls).to.be.equal(0) // Alice shouldn't receive her own broadcast
+                    expect(aliceCalls).to.be.equal(1) // her own agent's copy
+                    //@ts-ignore
+                    expect(aliceData.data.links[0].data).to.deep.equal(link)
                     //@ts-ignore
                     expect(bobData.data.links[0].data).to.deep.equal(link)
 
@@ -671,12 +681,13 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     // @ts-ignore - Ignoring the type error since we know the implementation supports loopback
                     await aliceNH!.sendBroadcastU(aliceSignal2, true)
 
-                    // Loopback: BOTH counters must reach 1 — polling on just one
-                    // would race the other's assertion.
-                    await pollUntil(() => bobCalls >= 1 && aliceCalls >= 1, { label: "alice+bob receive loopback broadcast" })
+                    // Loopback adds a second copy for the sender's executor:
+                    // Alice gets two, Bob one. Wait for both counters, polling
+                    // on just one would race the other's assertion.
+                    await pollUntil(() => bobCalls >= 1 && aliceCalls >= 2, { label: "alice+bob receive loopback broadcast" })
 
                     expect(bobCalls).to.be.equal(1)
-                    expect(aliceCalls).to.be.equal(1) // Alice should receive her own broadcast
+                    expect(aliceCalls).to.be.equal(2) // her agent's copy and the loopback copy
                     //@ts-ignore
                     expect(bobData.data.links[0].data).to.deep.equal(link2)
                     //@ts-ignore
@@ -688,15 +699,15 @@ export default function neighbourhoodTests(testContext: TestContext, getLinkLang
                     // @ts-ignore - Ignoring the type error since we know the implementation supports loopback
                     await bobNH!.sendBroadcastU(bobSignal, true)
 
-                    // Wait for BOTH counters. Bob's local loopback echo lands
+                    // Wait for BOTH counters. Bob's two local copies land
                     // on Bob's own pubsub within microseconds; Alice receives
                     // via the link-language broadcast which is much slower.
-                    // Polling on just `bobCalls >= 2` returns as soon as the
+                    // Polling on just `bobCalls >= 3` returns as soon as the
                     // fast half lands and races the aliceCalls assertion below.
-                    await pollUntil(() => bobCalls >= 2 && aliceCalls >= 2, { label: "bob+alice receive bob's loopback broadcast" })
+                    await pollUntil(() => bobCalls >= 3 && aliceCalls >= 3, { label: "bob+alice receive bob's loopback broadcast" })
 
-                    expect(bobCalls).to.be.equal(2) // Bob should receive his own broadcast
-                    expect(aliceCalls).to.be.equal(2) // Alice should receive Bob's broadcast
+                    expect(bobCalls).to.be.equal(3) // two copies of his own broadcast
+                    expect(aliceCalls).to.be.equal(3) // Alice should receive Bob's broadcast
                     //@ts-ignore
                     expect(bobData.data.links[0].data).to.deep.equal(link3)
                     //@ts-ignore

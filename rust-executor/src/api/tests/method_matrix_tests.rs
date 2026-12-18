@@ -19,9 +19,9 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::pending::PendingRequests;
 use crate::agent::capabilities::{
-    anonymous_capabilities_when, capability_matches, perspective_query_capability, AuthInfo,
-    Capability, AGENT_AUTH_CAPABILITY, AGENT_READ_CAPABILITY, AGENT_UPDATE_CAPABILITY,
-    AI_PROMPT_CAPABILITY,
+    anonymous_capabilities_when, capability_matches, capability_matches_any_pointer,
+    perspective_query_capability, AuthInfo, Capability, AGENT_AUTH_CAPABILITY,
+    AGENT_READ_CAPABILITY, AGENT_UPDATE_CAPABILITY, AI_PROMPT_CAPABILITY,
 };
 use crate::agent::grants::{Grants, LiveGrant};
 use crate::agent::{AgentContext, AgentService};
@@ -41,6 +41,12 @@ pub(super) const OTHER_USER_DID: &str = "did:key:matrix-other-user";
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Caller {
     Operator,
+    /// The admin credential on a listener that the network reaches: the operator, but not on
+    /// this machine, so every `.local_only()` method refuses it.
+    OperatorOnNetwork,
+    /// The operator from a key login (a grant with the operator role, `OperatorSource::Key`),
+    /// on a loopback listener: the operator for every method but the `.local_only()` ones.
+    OperatorFromKeyLogin,
     /// An app token on the main agent without the guard's capability.
     AppWithout,
     /// An app token on the main agent with the guard's capability.
@@ -80,8 +86,9 @@ pub(super) enum Expect {
 }
 
 /// What [`Caller::UserAppWithout`] holds: querying one perspective that no row names. No
-/// guard checks it: a perspective guard builds its capability from the row's uuid, and every
-/// other perspective capability names `*`, which a single pointer does not cover.
+/// other guard checks it: a perspective guard builds its capability from the row's uuid, and
+/// every other perspective capability names `*`, which a single pointer does not cover.
+/// `Guard::CapAnyPointer` does admit it — the capability on one pointer is what it admits.
 pub(super) fn unrelated_capability() -> Capability {
     perspective_query_capability(vec!["matrix-unrelated-perspective".to_string()])
 }
@@ -131,11 +138,60 @@ pub(super) fn resource_rows(guard: &Guard) -> Vec<(Caller, Expect)> {
                 },
             ),
         ],
+        // The capability on at least one pointer: `UserAppWithout` is the scoped grant
+        // (`unrelated_capability` is perspective READ on one pointer no row names) — the
+        // caller `perspective.all` now admits, whose answer the handler narrows.
+        Guard::CapAnyPointer(cap) => vec![
+            (Operator, Granted),
+            (AppWithout, Forbidden),
+            (AppWith, Granted),
+            (User, Granted),
+            (OtherUser, Granted),
+            (
+                UserAppWithout,
+                if capability_matches_any_pointer(&[unrelated_capability()], cap) {
+                    Granted
+                } else {
+                    Forbidden
+                },
+            ),
+            (
+                Anonymous,
+                if capability_matches_any_pointer(&anonymous_capabilities_when(true), cap) {
+                    Granted
+                } else {
+                    Forbidden
+                },
+            ),
+        ],
         Guard::Executor(_) => vec![
             (Operator, Granted),
             (AppWithout, Forbidden),
             (AppWith, Granted),
             (User, Forbidden),
+            (UserAppWithout, Forbidden),
+            (Anonymous, Forbidden),
+        ],
+        // The capability, then the operator or a session on a managed agent: the main agent's
+        // apps never, whatever they hold.
+        Guard::UserOrOperator(_) => vec![
+            (Operator, Granted),
+            (AppWithout, Forbidden),
+            (AppWith, Forbidden),
+            (User, Granted),
+            (OtherUser, Granted),
+            (UserAppWithout, Forbidden),
+            (Anonymous, Forbidden),
+        ],
+        // The same rows: the callers here that act on a managed agent hold a login grant
+        // (`Session::for_test`), and an approved app that holds the capability is refused in
+        // `guards.rs`.
+        Guard::UserLoginOrOperator(_) => vec![
+            (Operator, Granted),
+            (AppWithout, Forbidden),
+            (AppWith, Forbidden),
+            (User, Granted),
+            (OtherUser, Granted),
             (UserAppWithout, Forbidden),
             (Anonymous, Forbidden),
         ],
@@ -202,7 +258,7 @@ fn agent_resource_rows() -> &'static [(Caller, Target, Expect)] {
 pub(super) fn owns_rows(owner: Owner) -> &'static [(Caller, Target, Expect)] {
     match owner {
         Owner::Perspective => perspective_rows(),
-        Owner::Task | Owner::Grant | Owner::Request => agent_resource_rows(),
+        Owner::Task | Owner::Grant | Owner::Request | Owner::AiSession => agent_resource_rows(),
     }
 }
 
@@ -261,17 +317,35 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     (
         "ai.discoverModels",
-        || json!({ "baseUrl": "https://api.example.org/v1" }),
+        || json!({ "kind": "OPEN_AI", "baseUrl": "https://api.example.org/v1" }),
     ),
     (
         "ai.addModel",
-        || json!({ "model": { "name": "m", "type": "LLM" } }),
+        || json!({ "model": { "name": "m", "modelType": "LLM", "endpointId": "e1", "remoteModel": "r" } }),
     ),
     (
         "ai.updateModel",
-        || json!({ "id": "m1", "model": { "name": "m", "type": "LLM" } }),
+        || json!({ "id": "m1", "model": { "name": "m", "modelType": "LLM", "endpointId": "e1", "remoteModel": "r" } }),
     ),
     ("ai.removeModel", || json!({ "id": "m1" })),
+    ("ai.modelStatus", || json!({ "id": "m1" })),
+    (
+        "ai.addEndpoint",
+        || json!({ "name": "e", "kind": "OLLAMA", "baseUrl": "http://127.0.0.1:11434" }),
+    ),
+    (
+        "ai.updateEndpoint",
+        || json!({ "id": "e1", "endpoint": { "name": "e", "kind": "VLLM", "baseUrl": "http://127.0.0.1:8000" } }),
+    ),
+    ("ai.removeEndpoint", || json!({ "id": "e1" })),
+    (
+        "ai.pullModel",
+        || json!({ "endpointId": "e1", "remoteModel": "qwen3:8b" }),
+    ),
+    (
+        "ai.deleteUpstreamModel",
+        || json!({ "endpointId": "e1", "remoteModel": "qwen3:8b" }),
+    ),
     ("ai.getDefaultModel", || json!({ "modelType": "LLM" })),
     ("ai.addTask", || json!({ "task": ai_task() })),
     ("ai.updateTask", || {
@@ -283,6 +357,15 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     }),
     ("ai.removeTask", || json!({ "id": TARGET })),
     ("ai.prompt", || json!({ "taskId": TARGET, "prompt": "p" })),
+    // The AI sessions: `id` on the session methods, `sessionId` on the turn calls.
+    ("ai.sessionUpdate", || json!({ "id": TARGET })),
+    ("ai.sessionDelete", || json!({ "id": TARGET })),
+    (
+        "ai.sessionSend",
+        || json!({ "sessionId": TARGET, "text": "t" }),
+    ),
+    ("ai.sessionCancel", || json!({ "sessionId": TARGET })),
+    ("ai.sessionMessages", || json!({ "sessionId": TARGET })),
     ("ai.embed", || json!({ "modelId": "m1", "text": "t" })),
     ("ai.transcriptionOpen", || json!({ "modelId": "m1" })),
     ("ai.transcriptionClose", || json!({ "streamId": "s1" })),
@@ -302,6 +385,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("language.source", || json!({ "address": "QmLang" })),
     (
         "language.applyTemplate",
+        || json!({ "sourceLanguageHash": "QmLang", "templateData": "{}" }),
+    ),
+    (
+        "language.applyTemplateLocal",
         || json!({ "sourceLanguageHash": "QmLang", "templateData": "{}" }),
     ),
     (
@@ -368,7 +455,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "user.requestVerification",
         || json!({ "email": "new@example.org" }),
     ),
-    ("user.wallet", || json!({ "email": "new@example.org" })),
+    ("user.wallet", || json!({ "did": "did:key:new" })),
     ("user.emailTest", || json!({ "action": "clear" })),
     (
         "neighbourhood.join",
@@ -421,28 +508,35 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "url": "https://example.org" }),
     ),
     ("runtime.setHostRates", || json!({ "rates": [] })),
+    ("runtime.logTail", || json!({ "lines": 10 })),
+    (
+        "runtime.setLogFilter",
+        || json!({ "filter": "ws_rpc=debug" }),
+    ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
+    ("runtime.unytReset", || json!({})),
+    ("runtime.unytJoin", || json!({ "provision": {} })),
     (
         "runtime.unytSendHot",
         || json!({ "recipient": "r", "amount": "1" }),
     ),
+    ("runtime.unytCommit", || json!({ "proposal": "p" })),
     ("user.setMultiUserEnabled", || json!({ "enabled": true })),
     (
         "user.freeAccess",
-        || json!({ "email": "new@example.org", "enabled": true }),
+        || json!({ "did": "did:key:new", "enabled": true }),
     ),
     (
         "user.credits",
-        || json!({ "email": "new@example.org", "amount": 1.0 }),
+        || json!({ "did": "did:key:new", "amount": 1.0 }),
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
     ("perspective.queryProlog", || json!({ "query": "true." })),
     ("perspective.querySparql", || json!({ "query": "ASK {}" })),
-    ("perspective.subscribeQuery", || json!({ "query": "true." })),
     (
-        "perspective.subscribeSparql",
-        || json!({ "query": "ASK {}" }),
+        "perspective.subscribe",
+        || json!({ "sparql": "ASK {}", "subscriptionId": "s" }),
     ),
     (
         "perspective.resyncSubscription",
@@ -450,10 +544,6 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     (
         "perspective.disposeQuery",
-        || json!({ "subscriptionId": "s" }),
-    ),
-    (
-        "perspective.disposeSparql",
         || json!({ "subscriptionId": "s" }),
     ),
     (
@@ -465,17 +555,11 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "class_name": "C", "query_json": "{}" }),
     ),
     (
-        "perspective.modelSubscribe",
-        || json!({ "class_name": "C", "query_json": "{}" }),
-    ),
-    (
         "perspective.evaluateGetters",
         || json!({ "class_name": "C" }),
     ),
     ("perspective.verifyFlowReceipt", || json!({ "receipt": {} })),
     ("perspective.flowValidOutputs", || json!({ "flow": "f" })),
-    ("perspective.getShaclTargetClass", || json!({ "name": "S" })),
-    ("perspective.getShacl", || json!({ "name": "S" })),
     ("perspective.update", || json!({ "name": "n" })),
     ("perspective.addLink", || json!({ "link": link() })),
     ("perspective.addLinkExpression", || {
@@ -503,25 +587,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "perspective.linkMutations",
         || json!({ "mutations": { "additions": [link()], "removals": [] } }),
     ),
+    ("perspective.registerShapes", || json!({ "shapes": [] })),
     (
-        "perspective.addSdna",
-        || json!({ "name": "C", "sdnaType": "subject_class" }),
-    ),
-    (
-        "perspective.executeCommands",
-        || json!({ "commands": "[]", "expression": "e" }),
-    ),
-    (
-        "perspective.createSubject",
-        || json!({ "subjectClass": "C", "expressionAddress": "e" }),
-    ),
-    (
-        "perspective.updateSubject",
-        || json!({ "subjectClass": "C", "expressionAddress": "e", "values": "{}" }),
-    ),
-    (
-        "perspective.removeSubject",
-        || json!({ "subjectClass": "C", "expressionAddress": "e" }),
+        "perspective.mutate",
+        || json!({ "ops": [{ "op": "delete", "class": "C", "id": "ad4m://e" }] }),
     ),
     ("perspective.commitBatch", || json!({ "batchId": "b" })),
     ("perspective.discardBatch", || json!({ "batchId": "b" })),
@@ -572,31 +641,42 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "perspective.mintFlowReceipt",
         || json!({ "instanceUri": "i" }),
     ),
-    ("perspective.flowFired", || json!({ "instance": "i" })),
+    ("perspective.flowFired", || json!({ "instances": ["i"] })),
     // #712's SFU. `sfu.servesAllMembers` names its perspective in `uuid`; the reads without
     // params take `{}`.
     ("sfu.startRoom", sfu_room),
     ("sfu.stopRoom", sfu_room),
-    ("sfu.callLeave", sfu_room),
+    (
+        "sfu.callLeave",
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1" }),
+    ),
+    (
+        "sfu.callRestartIce",
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1" }),
+    ),
+    (
+        "sfu.callResume",
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1" }),
+    ),
     (
         "sfu.callJoin",
-        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "sdpOffer": "{}" }),
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "sdpOffer": "{}", "deviceId": "d", "sessionKey": "k" }),
     ),
     (
         "sfu.callSetQualityPreference",
-        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "preference": "low" }),
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1", "preference": "low" }),
     ),
     (
         "sfu.callAnswerServerOffer",
-        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "sdpAnswer": "{}" }),
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1", "offerId": "o1", "sdpAnswer": "{}" }),
     ),
     (
         "sfu.addIceCandidate",
-        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "candidate": "c" }),
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1", "candidate": "c" }),
     ),
     (
         "sfu.sendData",
-        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "channelLabel": "c", "data": "d" }),
+        || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "roomName": "r", "participantId": "P1", "channelLabel": "c", "data": "d" }),
     ),
     ("sfu.getConfig", sfu_neighbourhood),
     ("sfu.sfuPeerForNeighbourhood", sfu_neighbourhood),
@@ -609,7 +689,99 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "sfu.ensureMembership",
         || json!({ "neighbourhoodUrl": "neighbourhood://Qm", "did": "did:key:z6Mk" }),
     ),
+    // The identity calls.
+    ("identity.log", || json!({ "did": "did:scid:coasys:1:Qm" })),
+    (
+        "identity.resetLog",
+        || json!({ "did": "did:scid:coasys:1:Qm" }),
+    ),
+    (
+        "identity.resolve",
+        || json!({ "didUrl": "did:scid:coasys:1:Qm" }),
+    ),
+    ("identity.cosignIncept", || json!({ "event": {} })),
+    ("identity.publish", || json!({ "events": [] })),
+    ("identity.unlinkSelf", || json!({})),
+    (
+        "identity.openOffer",
+        || json!({ "signedOffer": signed_offer() }),
+    ),
+    ("identity.offers", || json!({ "request": signed_request() })),
+    (
+        "identity.claimOffer",
+        || json!({ "offer": "coasys:offer:1:x" }),
+    ),
+    ("identity.joinStatus", || json!({ "offerId": "o" })),
+    ("identity.keyOwner", || json!({ "key": "z6Mk" })),
+    ("identity.acceptJoin", || json!({ "offerId": "o" })),
+    ("identity.cancelJoin", || json!({ "offerId": "o" })),
+    ("identity.endPrepared", || json!({ "device": "d" })),
+    ("identity.inboxAck", || json!({ "id": "m" })),
+    (
+        "identity.inboxPut",
+        || json!({ "address": { "pre": "a" }, "sealed": "s", "request": signed_request() }),
+    ),
+    (
+        "identity.recordPut",
+        || json!({ "record": { "version": 1, "wrapped": {}, "keyHash": "h", "nonce": "n", "ciphertext": "c", "signer": "d1", "sig": "z" } }),
+    ),
+    (
+        "identity.postRequest",
+        || json!({ "body": { "kind": "send-master" } }),
+    ),
+    ("identity.deleteRequest", || json!({ "id": "r" })),
+    ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    (
+        "identity.signHolderFact",
+        || json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
+    ),
+    // Key sessions.
+    (
+        "user.loginWithKey",
+        || json!({ "proof": signed_key_statement("login"), "app": { "appName": "a", "appDesc": "", "appDomain": "" } }),
+    ),
+    (
+        "user.renewSession",
+        || json!({ "proof": signed_key_statement("renew") }),
+    ),
+    ("user.endAllSessions", || json!({ "keepCurrent": true })),
+    (
+        "agent.signSessionStatement",
+        || json!({ "statement": { "v": 1, "purpose": "login", "executor": "did:key:z6Mk", "audience": "http://127.0.0.1:12000", "challenge": "c", "client": { "kind": "native" }, "issuedAt": 1 } }),
+    ),
 ];
+
+fn signed_key_statement(purpose: &str) -> Value {
+    json!({
+        "statement": {
+            "v": 1, "purpose": purpose, "scid": "did:scid:coasys:1:Qm", "key": "z6Mk",
+            "executor": "did:key:z6Mk", "audience": "http://127.0.0.1:12000", "challenge": "c",
+            "client": { "kind": "native" },
+            "issuedAt": 1,
+        },
+        "sig": "z",
+    })
+}
+
+fn signed_offer() -> Value {
+    json!({
+        "offer": { "scid": "Qm", "offerId": "o", "kind": "node", "commit": "Qm", "expires": 1 },
+        "by": { "keyId": "m0", "kelSeq": 0, "kelHash": "Qm" },
+        "sig": "z",
+    })
+}
+
+fn signed_request() -> Value {
+    json!({
+        "req": {
+            "did": "did:scid:coasys:1:Qm", "store": "did:key:z6Mk", "keyId": "m0",
+            "kelSeq": 0, "kelHash": "Qm",
+            "method": "GET", "path": "/v1/offers/Qm", "bodyHash": "Qm", "nonce": "n",
+            "expires": 1,
+        },
+        "sig": "z",
+    })
+}
 
 fn sfu_neighbourhood() -> Value {
     json!({ "neighbourhoodUrl": "neighbourhood://Qm" })
@@ -690,6 +862,14 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
     let caps = || capability.clone().into_iter().collect::<Vec<_>>();
     match caller {
         Caller::Operator => RequestContext::operator_for_test(),
+        Caller::OperatorOnNetwork => RequestContext::for_session(
+            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+                .on_network(),
+        ),
+        Caller::OperatorFromKeyLogin => RequestContext::for_session(
+            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+                .with_key_login(),
+        ),
         Caller::AppWithout => RequestContext::app_for_test(vec![]),
         Caller::AppWith => RequestContext::app_for_test(caps()),
         Caller::User => RequestContext::user_for_test(USER_DID, caps()),
@@ -718,6 +898,8 @@ pub(super) struct World {
     main_agents_grant: String,
     users_request: String,
     main_agents_request: String,
+    users_ai_session: String,
+    main_agents_ai_session: String,
 }
 
 impl World {
@@ -733,8 +915,10 @@ impl World {
         }
         // The two users' accounts: an email names its user's agent only through `users`.
         for (email, did) in [(USER_EMAIL, USER_DID), (OTHER_USER_EMAIL, OTHER_USER_DID)] {
-            crate::db::Ad4mDb::with_global_instance(|db| db.add_user_prehashed(email, did, ""))
-                .expect("a user account");
+            crate::db::Ad4mDb::with_global_instance(|db| {
+                db.add_user_prehashed(did, Some(email), None)
+            })
+            .expect("a user account");
         }
         let main_did = AgentService::with_global_instance(|a| a.did.clone()).expect("main DID");
         let run = uuid::Uuid::new_v4();
@@ -771,6 +955,24 @@ impl World {
             id
         };
         let user = || AgentContext::managed(USER_DID.to_string());
+        let ai_session = |name: &str, owner: Option<&str>| {
+            let id = format!("{run}-{name}-session");
+            crate::db::Ad4mDb::with_global_instance(|db| {
+                db.create_ai_session(&crate::ai_sessions::types::AiSession {
+                    id: id.clone(),
+                    owner_did: owner.map(str::to_string),
+                    title: "matrix".into(),
+                    model: None,
+                    default_perspective: None,
+                    library_perspective: None,
+                    capabilities: vec![],
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                })
+            })
+            .expect("an AI session");
+            id
+        };
         let world = World {
             users_own: format!("{run}-users-own"),
             main_agents: format!("{run}-main-agents"),
@@ -781,6 +983,8 @@ impl World {
             main_agents_grant: grant("main", AgentContext::main_agent()),
             users_request: request("users", user()),
             main_agents_request: request("main", AgentContext::main_agent()),
+            users_ai_session: ai_session("users", Some(USER_DID)),
+            main_agents_ai_session: ai_session("main", None),
         };
         for (uuid, owners) in [
             (&world.users_own, Some(vec![USER_DID.to_string()])),
@@ -807,6 +1011,7 @@ impl World {
             Owner::Task => (&self.users_task, &self.operators_task),
             Owner::Grant => (&self.users_grant, &self.main_agents_grant),
             Owner::Request => (&self.users_request, &self.main_agents_request),
+            Owner::AiSession => (&self.users_ai_session, &self.main_agents_ai_session),
         };
         match target {
             Target::UsersOwn => users.clone(),
@@ -823,6 +1028,12 @@ impl World {
         for task in [self.users_task, self.operators_task] {
             crate::db::Ad4mDb::with_global_instance(|db| db.remove_task(task)).unwrap();
         }
+        for (owner, id) in [
+            (Some(USER_DID), self.users_ai_session),
+            (None, self.main_agents_ai_session),
+        ] {
+            crate::db::Ad4mDb::with_global_instance(|db| db.delete_ai_session(owner, &id)).unwrap();
+        }
         // A test may have removed one already.
         for grant in [&self.users_grant, &self.main_agents_grant] {
             let _ = Grants::global().remove(&Grants::global().find(grant));
@@ -836,15 +1047,19 @@ fn outcome(result: Result<(), WsRpcError>) -> Result<(), u16> {
 }
 
 /// Every row of every method in `map` whose answer differs from the row's (and every method
-/// without a guard), and the number of rows checked.
+/// without a guard), and the number of rows checked. A `.local_only()` method admits only the
+/// operator on this machine: every row its guard grants to another caller is a 403, and the
+/// operator on the network and the operator from a key login get a 403 too.
 async fn walk(map: &HandlerMap, world: &World) -> (Vec<String>, usize) {
     let mut failures = Vec::new();
     let mut checked = 0;
+    let local_only = map.local_only_methods();
     for (method, guard) in map.guards() {
         let Some(guard) = guard else {
             failures.push(format!("{method} has no guard"));
             continue;
         };
+        let is_local = local_only.contains(&method);
         let mut cases: Vec<(Caller, Option<String>, Expect)> = resource_rows(guard)
             .into_iter()
             .map(|(caller, expect)| (caller, None, expect))
@@ -859,8 +1074,23 @@ async fn walk(map: &HandlerMap, world: &World) -> (Vec<String>, usize) {
                     (caller, Some(world.id(owner, target)), expect)
                 }),
             );
+        } else {
+            // Every guard but `Owns` admits the operator, wherever it calls from and however
+            // it proved it is the operator.
+            let expect = if is_local {
+                Expect::Forbidden
+            } else {
+                Expect::Granted
+            };
+            cases.push((Caller::OperatorOnNetwork, None, expect));
+            cases.push((Caller::OperatorFromKeyLogin, None, expect));
         }
         for (caller, target, expect) in cases {
+            let expect = match (is_local, caller, expect) {
+                (true, Caller::Operator, expect) => expect,
+                (true, _, Expect::Granted) => Expect::Forbidden,
+                (_, _, expect) => expect,
+            };
             let ctx = context(caller, guard.capability("*"));
             let params = params(method, target.as_deref(), owner == Some(Owner::Perspective));
             let got = outcome(map.admit(method, &params, &ctx).await);
@@ -935,6 +1165,212 @@ fn register_test_methods(map: &mut HandlerMap, calls: &Arc<AtomicUsize>) {
         .guard(Guard::Open);
     map.method::<NoParams, bool>("test.operator", handler())
         .guard(Guard::Operator);
+    map.method::<NoParams, bool>("test.user_or_operator", handler())
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<NoParams, bool>("test.user_login_or_operator", handler())
+        .guard(Guard::UserLoginOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<NoParams, bool>("test.executor.local_only", handler())
+        .local_only()
+        .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));
+}
+
+/// `.local_only()` admits only the operator on this machine, after its guard: the app its
+/// guard admits and the admin credential on a network listener get 403 `local-only`.
+#[tokio::test]
+async fn a_local_only_method_admits_only_the_operator_on_this_machine() {
+    let mut map = HandlerMap::new();
+    register_test_methods(&mut map, &Arc::new(AtomicUsize::new(0)));
+    let method = "test.executor.local_only";
+    let operator = context(Caller::Operator, None);
+    assert!(map.admit(method, &json!({}), &operator).await.is_ok());
+    for caller in [Caller::OperatorOnNetwork, Caller::AppWith] {
+        let ctx = context(caller, Some(AGENT_UPDATE_CAPABILITY.clone()));
+        let refused = map.admit(method, &json!({}), &ctx).await.unwrap_err();
+        assert_eq!(refused.code, 403, "{caller:?}");
+        assert_eq!(
+            refused.message,
+            crate::api::guards::LOCAL_ONLY,
+            "{caller:?}"
+        );
+    }
+    // The guard runs first: an app without the capability gets the guard's refusal.
+    let without = context(Caller::AppWithout, None);
+    let refused = map.admit(method, &json!({}), &without).await.unwrap_err();
+    assert_ne!(refused.message, crate::api::guards::LOCAL_ONLY);
+    assert_eq!(map.local_only_methods(), vec![method]);
+}
+
+/// No `.local_only()` method admits an operator from a key login, though it arrives on a
+/// loopback listener: a forwarded port makes a remote device key look local.
+#[tokio::test]
+async fn no_local_only_method_admits_an_operator_from_a_key_login() {
+    let map = build_handler_map();
+    let key = RequestContext::for_session(
+        crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+            .with_key_login(),
+    );
+    let local_only = map.local_only_methods();
+    assert!(!local_only.is_empty());
+    for method in local_only {
+        let refused = map
+            .admit(method, &params(method, None, false), &key)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (403, crate::api::guards::LOCAL_ONLY),
+            "{method}"
+        );
+    }
+}
+
+/// The calls that stay on this machine: opening and replacing the executor's own key, signing
+/// as this device, the custody channel and stopping or restarting its process.
+/// [`OPERATOR_ANYWHERE`] are not among them.
+#[test]
+fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
+    assert_eq!(
+        build_handler_map().local_only_methods(),
+        vec![
+            "agent.signSessionStatement",
+            "agent.unlock",
+            "identity.acceptJoin",
+            "identity.cancelJoin",
+            "identity.custodyStatus",
+            "identity.endPrepared",
+            "identity.inbox",
+            "identity.inboxAck",
+            "identity.inboxSealed",
+            "identity.prepareDevice",
+            "identity.rekey",
+            "identity.signHolderFact",
+            "identity.unwrapRecordKey",
+            "runtime.quit",
+            "runtime.restart",
+            "runtime.setUnytMembraneProof",
+            "runtime.unytCommit",
+            "runtime.unytInitializeNetwork",
+            "runtime.unytJoin",
+            "runtime.unytReinstallDna",
+            "runtime.unytReset",
+            "runtime.unytSendHot",
+        ]
+    );
+}
+
+/// The calls that create, import or lock the executor's agent and move its data folder: not
+/// local only, so the operator calls them from anywhere, an operator from a key login included
+/// (a remote operator may move the whole data folder).
+const OPERATOR_ANYWHERE: [&str; 5] = [
+    "agent.generate",
+    "agent.import",
+    "agent.lock",
+    "runtime.exportData",
+    "runtime.importData",
+];
+
+/// An operator from a key login calls each of [`OPERATOR_ANYWHERE`], on a loopback listener and
+/// on a network listener, and still gets 403 `local-only` from a local-only method.
+#[tokio::test]
+async fn an_operator_from_a_key_login_moves_the_data_folder_but_stays_off_this_machine() {
+    let map = build_handler_map();
+    let key_login = |on_network: bool| {
+        let session =
+            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+                .with_key_login();
+        RequestContext::for_session(if on_network {
+            session.on_network()
+        } else {
+            session
+        })
+    };
+    let local_only = map.local_only_methods();
+    for on_network in [false, true] {
+        let key = key_login(on_network);
+        assert_eq!(
+            key.session.operator_source(),
+            Some(crate::agent::session::OperatorSource::Key)
+        );
+        for method in OPERATOR_ANYWHERE {
+            assert!(!local_only.contains(&method), "{method}");
+            let admitted = map.admit(method, &params(method, None, false), &key).await;
+            assert!(
+                admitted.is_ok(),
+                "{method} (network {on_network}): {admitted:?}"
+            );
+        }
+        let refused = map
+            .admit(
+                "identity.rekey",
+                &params("identity.rekey", None, false),
+                &key,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (403, crate::api::guards::LOCAL_ONLY),
+            "identity.rekey (network {on_network})"
+        );
+    }
+}
+
+/// The operator role of a key login is not an app's: an app grant on the main agent without
+/// the methods' capabilities, or a user's session, calls none of [`OPERATOR_ANYWHERE`] but
+/// `agent.import` (a `Cap` guard), and no app imports a data folder, whatever it holds.
+#[tokio::test]
+async fn an_app_grant_does_not_call_the_operators_data_folder_methods() {
+    let map = build_handler_map();
+    let app = context(Caller::AppWithout, None);
+    for method in OPERATOR_ANYWHERE {
+        let refused = map
+            .admit(method, &params(method, None, false), &app)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "{method}");
+    }
+    let every =
+        RequestContext::app_for_test(vec![crate::agent::capabilities::ALL_CAPABILITY.clone()]);
+    let user = RequestContext::user_for_test(
+        USER_DID,
+        vec![crate::agent::capabilities::ALL_CAPABILITY.clone()],
+    );
+    for (who, ctx) in [("app with every capability", &every), ("user", &user)] {
+        let refused = map
+            .admit(
+                "runtime.importData",
+                &params("runtime.importData", None, false),
+                ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "{who}");
+    }
+    for method in ["agent.generate", "agent.lock", "runtime.exportData"] {
+        let refused = map
+            .admit(method, &params(method, None, false), &user)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "user: {method}");
+    }
+}
+
+/// With no supervisor, a restart is a stop: the operator on a network listener cannot.
+#[tokio::test]
+async fn runtime_restart_admits_only_the_operator_on_this_machine() {
+    let map = build_handler_map();
+    let operator = context(Caller::Operator, None);
+    assert!(map
+        .admit("runtime.restart", &json!({}), &operator)
+        .await
+        .is_ok());
+    let network = context(Caller::OperatorOnNetwork, None);
+    let refused = map
+        .admit("runtime.restart", &json!({}), &network)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert_eq!(refused.message, crate::api::guards::LOCAL_ONLY);
 }
 
 #[tokio::test]
@@ -946,9 +1382,10 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
     let (failures, checked) = walk(&map, &world).await;
     world.remove().await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // The test methods alone: Open, Operator and Executor × 6 rows, 2 Cap guards × 7 rows, 2
-    // perspective guards and 1 task guard: the walk reached them all.
-    let least = 3 * 6 + 2 * 7 + 2 * perspective_rows().len() + agent_resource_rows().len();
+    // The test methods alone: Open, Operator and Executor × 6 rows, 2 Cap guards and the
+    // two user-or-operator guards × 7 rows, 2 perspective guards and 1 task guard: the walk
+    // reached them all.
+    let least = 3 * 6 + 4 * 7 + 2 * perspective_rows().len() + agent_resource_rows().len();
     assert!(checked >= least, "only {checked} rows checked");
 }
 
@@ -970,9 +1407,68 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
         .is_ok());
 }
 
+/// An app token on the main agent holds `agent:SIGN` and `agent:UPDATE` (the default set every
+/// app gets) and still may not co-sign an incept, publish, unlink its key or claim an offer for
+/// the main agent: that binds the main agent to an identity for good or ends its key, so only
+/// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
+#[tokio::test]
+async fn only_the_operator_binds_the_main_agent_to_an_identity() {
+    let map = build_handler_map();
+    let app = RequestContext::app_for_test(vec![
+        crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
+        AGENT_UPDATE_CAPABILITY.clone(),
+    ]);
+    let all =
+        RequestContext::app_for_test(vec![crate::agent::capabilities::ALL_CAPABILITY.clone()]);
+    let user = RequestContext::user_for_test(
+        USER_DID,
+        vec![
+            crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
+            AGENT_UPDATE_CAPABILITY.clone(),
+        ],
+    );
+    let operator = RequestContext::operator_for_test();
+    for method in [
+        "identity.cosignIncept",
+        "identity.publish",
+        "identity.unlinkSelf",
+        "identity.claimOffer",
+    ] {
+        let params = params(method, None, false);
+        for app in [&app, &all] {
+            let refused = map.admit(method, &params, app).await.unwrap_err();
+            assert_eq!(refused.code, 403, "{method}: {}", refused.message);
+            assert!(
+                refused.message.contains("needs the admin credential"),
+                "{method}: {}",
+                refused.message
+            );
+        }
+        assert!(
+            map.admit(method, &params, &operator).await.is_ok(),
+            "{method}"
+        );
+        assert!(map.admit(method, &params, &user).await.is_ok(), "{method}");
+    }
+    // A log reset is the operator's alone.
+    let reset = params("identity.resetLog", None, false);
+    for caller in [&app, &all, &user] {
+        let refused = map
+            .admit("identity.resetLog", &reset, caller)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403);
+    }
+    assert!(map
+        .admit("identity.resetLog", &reset, &operator)
+        .await
+        .is_ok());
+}
+
 /// `Guard::Cap` checks the capability alone, so a caller without a token reaches exactly the
 /// methods whose capability is in the anonymous set (and the `Open` ones): asking for a
-/// capability, redeeming it, signing up, logging in, verifying an email.
+/// capability, redeeming it, signing up, logging in (by password or by a device key), verifying
+/// an email.
 #[test]
 fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
     let map = build_handler_map();
@@ -991,6 +1487,7 @@ fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
             "agent.requestCapability",
             "user.create",
             "user.login",
+            "user.loginWithKey",
             "user.multiUserEnabled",
             "user.requestVerification",
             "user.verifyEmail",
@@ -1011,16 +1508,45 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
     assert_eq!(
         operator_methods,
         vec![
+            "agent.signSessionStatement",
+            "ai.localInstall",
+            "ai.localRemove",
+            "ai.localStart",
+            "ai.localStop",
+            "identity.acceptJoin",
+            "identity.cancelJoin",
+            "identity.custodyStatus",
+            "identity.endPrepared",
+            "identity.inbox",
+            "identity.inboxAck",
+            "identity.inboxSealed",
+            "identity.prepareDevice",
+            "identity.rekey",
+            "identity.resetLog",
+            "identity.signHolderFact",
+            "identity.unwrapRecordKey",
+            "runtime.config",
             "runtime.grantNotification",
             "runtime.importData",
+            "runtime.logFilter",
+            "runtime.logTail",
             "runtime.openLink",
+            "runtime.restart",
             "runtime.restartHolochain",
+            "runtime.setConfig",
             "runtime.setHostRates",
+            "runtime.setLogFilter",
             "runtime.setUnytMembraneProof",
             "runtime.unytAgentKey",
+            "runtime.unytCommit",
             "runtime.unytHotAgentPubkey",
+            "runtime.unytIncomingProposals",
+            "runtime.unytInitializeNetwork",
+            "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
+            "runtime.unytStatus",
             "runtime.unytWalletBalance",
             "runtime.unytWalletHistory",
             "sfu.ensureMembership",
@@ -1201,6 +1727,139 @@ async fn perspective_get_answers_null_and_query_links_404_for_another_users_pers
     world.remove().await;
 }
 
+/// `perspective.status` answers the perspective's owner and the operator, and another user
+/// as if the perspective were missing.
+#[tokio::test]
+async fn perspective_status_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+
+    let status = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::User),
+        )
+        .await
+        .expect("its owner reads its status");
+    assert_eq!(status["uuid"], json!(mine));
+    assert_eq!(status["state"], json!("PRIVATE"));
+    assert_eq!(status["sharedWith"], json!(1));
+    assert_eq!(status["outbound"]["queuedDiffs"], json!(0));
+    assert_eq!(status["store"]["links"], json!(0));
+    assert!(
+        status.get("language").is_none(),
+        "a private perspective has no link language: {status}"
+    );
+
+    let operator = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::Operator),
+        )
+        .await
+        .expect("the operator reads any perspective's status");
+    assert_eq!(operator["uuid"], json!(mine));
+
+    let err = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::OtherUser),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
+    );
+    world.remove().await;
+}
+
+/// `perspective.languageLog` has the access of `perspective.status`: its owner and the
+/// operator get past the access check (to the answer for a perspective with no link
+/// language), another user gets a 404.
+#[tokio::test]
+async fn perspective_language_log_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+    let params = json!({ "uuid": mine, "after": 0, "minLevel": "warn" });
+
+    for who in [Caller::User, Caller::Operator] {
+        let err = map
+            .dispatch("perspective.languageLog", params.clone(), caller(who))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.message),
+            (
+                400,
+                format!("Perspective {mine} is not a neighbourhood: it has no link language")
+            ),
+        );
+    }
+
+    let err = map
+        .dispatch("perspective.languageLog", params, caller(Caller::OtherUser))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
+    );
+    world.remove().await;
+}
+
+/// `perspective.all` is `Guard::CapAnyPointer`: perspective READ on one pointer admits a
+/// caller (an AI session scoped to one perspective; the handler narrows its answer to the
+/// pointers it may read), `*` admits as before, and a caller with no perspective READ at
+/// all is refused, as it was under `Cap`.
+#[tokio::test]
+async fn perspective_all_admits_read_on_any_pointer_and_refuses_none() {
+    let map = build_handler_map();
+    let one = |pointer: &str| perspective_query_capability(vec![pointer.to_string()]);
+    for (who, caller) in [
+        (
+            "app scoped to one",
+            RequestContext::app_for_test(vec![one("some-uuid")]),
+        ),
+        (
+            "app holding `*`",
+            RequestContext::app_for_test(vec![one("*")]),
+        ),
+        (
+            "user scoped to one",
+            RequestContext::user_for_test(USER_DID, vec![one("some-uuid")]),
+        ),
+    ] {
+        assert!(
+            map.admit("perspective.all", &json!({}), &caller)
+                .await
+                .is_ok(),
+            "{who}"
+        );
+    }
+    for (who, caller) in [
+        ("app without it", RequestContext::app_for_test(vec![])),
+        ("anonymous", context(Caller::Anonymous, None)),
+    ] {
+        let refused = map
+            .admit("perspective.all", &json!({}), &caller)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "{who}: {}", refused.message);
+    }
+}
+
 /// D12, D14: a user approves and revokes the requests and grants of their own agent; another
 /// user's and the main agent's are 404 to them. The operator approves and revokes any.
 #[tokio::test]
@@ -1309,10 +1968,11 @@ fn every_registered_method_has_a_guard() {
     assert_eq!(unguarded, Vec::<&str>::new());
 }
 
-/// The methods that check no capability: any caller, anonymous included, reaches the
-/// handler.
+/// The methods whose REGISTERED GUARD checks no capability (`Guard::Open`): any caller,
+/// anonymous included, reaches the handler — which may still refuse. `user.sessionChallenge`
+/// is one: its handler asks AGENT_AUTH of a caller with no key-bound grant.
 #[test]
-fn only_methods_that_check_no_capability_are_open() {
+fn only_methods_whose_guard_checks_no_capability_are_open() {
     let map = build_handler_map();
     let open: Vec<&str> = map
         .guards()
@@ -1326,7 +1986,11 @@ fn only_methods_that_check_no_capability_are_open() {
             "runtime.freeHostingEnabled",
             "runtime.info",
             "runtime.tlsDomain",
+            "user.currentSession",
+            "user.endAllSessions",
             "user.logout",
+            "user.renewSession",
+            "user.sessionChallenge",
         ]
     );
 }

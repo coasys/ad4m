@@ -1,6 +1,6 @@
 import { Ad4mClient } from '../Ad4mClient';
 import { Perspective } from '../perspectives/Perspective';
-import { NullCache } from '../cache/PersistentCache';
+import { NullCache, prefixEnd } from '../cache/PersistentCache';
 import { AgentClient } from '../agent/AgentClient';
 import { ExpressionClient } from '../expression/ExpressionClient';
 
@@ -17,21 +17,43 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'agent.get': { did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://dm' },
     'events.watch': true,
     'agent.status': { did: 'did:test:123', didDocument: 'doc', isInitialized: true, isUnlocked: true },
-    'agent.byDid': (p: Record<string, unknown>) => ({ did: p.did, perspective: new Perspective() }),
-    'expression.get': (p: Record<string, unknown>) => ({
-        author: 'did:test:123', timestamp: '2024-01-01', data: `{"url":"${p.url}"}`,
-        language: { address: 'lang://test' }, proof: { valid: true },
-    }),
-    'expression.getMany': (p: Record<string, unknown>) => {
-        const urls = (p.urls || []) as string[];
-        return urls.map((url: string) => ({
+    // Like the executor: `did:test:missing` is unknown (null), `did:test:broken`
+    // fails, and one failing DID fails the whole `agent.byDIDs` call (#1213).
+    'agent.byDid': (p: Record<string, unknown>) => {
+        if (p.did === 'did:test:missing') return null;
+        if (p.did === 'did:test:broken') throw { code: 500, message: `Failed to get agent ${p.did}: language failed` };
+        return { did: p.did, perspective: new Perspective() };
+    },
+    'agent.byDIDs': (p: Record<string, unknown>) =>
+        (p.dids as string[]).map(did => (MOCK_RESPONSES['agent.byDid'] as (p: Record<string, unknown>) => unknown)({ did })),
+    // Like the executor: `.../missing` is unknown (null), `.../broken` fails, and
+    // `getMany` answers per URL what `get` does (a failure as `{ code, message }`).
+    'expression.get': (p: Record<string, unknown>) => {
+        const url = p.url as string;
+        if (url.endsWith('/missing')) return null;
+        if (url.endsWith('/broken')) throw { code: 500, message: `Failed to get expression ${url}: language failed` };
+        return {
             author: 'did:test:123', timestamp: '2024-01-01', data: `{"url":"${url}"}`,
             language: { address: 'lang://test' }, proof: { valid: true },
-        }));
+        };
     },
+    'expression.getMany': (p: Record<string, unknown>) =>
+        ((p.urls || []) as string[]).map(url => {
+            try {
+                return (MOCK_RESPONSES['expression.get'] as (p: Record<string, unknown>) => unknown)({ url });
+            } catch (failure) {
+                return failure;
+            }
+        }),
+    'agent.updateProfile': () => ({
+        did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://written',
+    }),
     'expression.interact': () => 'ok',
     'expression.create': (p: Record<string, unknown>) => `lang://test/Qm-created-${Date.now()}`,
 };
+
+/** How long the mock executor takes to answer a call; reset to 0 before each test. */
+let replyDelayMs: (type: string, params: Record<string, unknown>) => number = () => 0;
 
 // ===================== MOCK WEBSOCKET =====================
 
@@ -83,13 +105,18 @@ class MockWebSocket {
                 return;
             }
 
-            const result = typeof handler === 'function'
-                ? (handler as (p: Record<string, unknown>) => unknown)(params)
-                : handler;
+            let reply: Record<string, unknown>;
+            try {
+                reply = { id, result: typeof handler === 'function'
+                    ? (handler as (p: Record<string, unknown>) => unknown)(params)
+                    : handler };
+            } catch (error) {
+                reply = { id, error }; // a handler throws `{ code, message }` to fail the call
+            }
 
             setTimeout(() => {
-                this.onmessage?.({ data: JSON.stringify({ id, result }) });
-            }, 0);
+                this.onmessage?.({ data: JSON.stringify(reply) });
+            }, replyDelayMs(msgType, params));
         } catch { /* malformed JSON */ }
     }
 
@@ -133,12 +160,35 @@ afterAll(() => {
 
 beforeEach(() => {
     rpcCallLog = [];
+    replyDelayMs = () => 0;
     MockWebSocket.instances = [];
     // Fresh client per test to avoid cache leakage
     ad4m = new Ad4mClient('http://127.0.0.1:12000', 'test-token');
 });
 
 // ===================== NULLCACHE TESTS =====================
+
+describe('prefixEnd', () => {
+    const inRange = (key: string, prefix: string) => {
+        const end = prefixEnd(prefix);
+        return key >= prefix && (end === undefined || key < end);
+    };
+
+    test('every key that starts with the prefix is in the range, and no other key is', () => {
+        expect(inRange('o|did|a', 'o|did|')).toBe(true);
+        expect(inRange('o|did|￿x', 'o|did|')).toBe(true);
+        expect(inRange('o|did|￿￿', 'o|did|')).toBe(true);
+        expect(inRange('o|did}', 'o|did|')).toBe(false);
+        expect(inRange('o|dic|a', 'o|did|')).toBe(false);
+    });
+
+    test('a prefix of U+FFFF units has no end; a trailing U+FFFF is skipped', () => {
+        expect(prefixEnd('￿￿')).toBeUndefined();
+        expect(prefixEnd('')).toBeUndefined();
+        expect(prefixEnd('a￿')).toBe('b');
+        expect(inRange('a￿z', 'a￿')).toBe(true);
+    });
+});
 
 describe('NullCache', () => {
     test('get() always returns undefined', async () => {
@@ -179,7 +229,7 @@ describe('AgentClient Cache', () => {
         expect(a3.did).toBe('did:test:dedup');
 
         // Only 1 RPC was actually made
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
         expect(byDidCalls).toHaveLength(1);
     });
 
@@ -191,7 +241,7 @@ describe('AgentClient Cache', () => {
         expect(a2.did).toBe('did:test:cached');
 
         // Only 1 RPC
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
         expect(byDidCalls).toHaveLength(1);
     });
 
@@ -199,10 +249,10 @@ describe('AgentClient Cache', () => {
         await ad4m.agent.byDID('did:test:one');
         await ad4m.agent.byDID('did:test:two');
 
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
         expect(byDidCalls).toHaveLength(2);
-        expect(byDidCalls[0].params.did).toBe('did:test:one');
-        expect(byDidCalls[1].params.did).toBe('did:test:two');
+        expect(byDidCalls[0].params.dids).toEqual(['did:test:one']);
+        expect(byDidCalls[1].params.dids).toEqual(['did:test:two']);
     });
 
     test('agent-updated event updates L1 cache', async () => {
@@ -227,7 +277,7 @@ describe('AgentClient Cache', () => {
         expect(a2.directMessageLanguage).toBe('lang://updated');
 
         // Should still be just 1 RPC (the second call was served from event-updated cache)
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
         expect(byDidCalls).toHaveLength(1);
     });
 
@@ -245,95 +295,309 @@ describe('AgentClient Cache', () => {
             await ad4m.agent.byDID('did:test:ttl');
 
             // Should have made 2 RPCs (first + re-fetch after TTL)
-            const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
+            const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
             expect(byDidCalls).toHaveLength(2);
         } finally {
             AgentClient.REMOTE_AGENT_TTL_MS = originalTTL;
         }
     });
 
-    test('self-DID never expires from TTL', async () => {
+    test('the own DID expires after the TTL too', async () => {
+        // agent-updated only comes from this executor, so a profile changed
+        // through another executor of the same agent needs the TTL: every
+        // cached profile expires, the own one included.
         const originalTTL = AgentClient.REMOTE_AGENT_TTL_MS;
         AgentClient.REMOTE_AGENT_TTL_MS = 1; // 1ms
 
         try {
-            ad4m.agent.setSelfDid('did:test:self');
-            await ad4m.agent.byDID('did:test:self');
+            const own = (await ad4m.agent.status()).did!;
+            await ad4m.agent.byDID(own);
 
             // Wait longer than TTL
             await new Promise(r => setTimeout(r, 10));
 
-            await ad4m.agent.byDID('did:test:self');
+            await ad4m.agent.byDID(own);
 
-            // Should still be 1 RPC — self-DID is event-invalidated, not TTL-invalidated
-            const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
-            expect(byDidCalls).toHaveLength(1);
+            const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
+            expect(byDidCalls).toHaveLength(2);
         } finally {
             AgentClient.REMOTE_AGENT_TTL_MS = originalTTL;
         }
     });
 
-    test('invalidateByDid() clears cache and forces re-fetch', async () => {
-        await ad4m.agent.byDID('did:test:invalidate');
+    test('byDID() — one failing DID rejects only its own callers', async () => {
+        // What a lone byDID gives for each DID.
+        const lone = {
+            ok: await ad4m.agent.byDID('did:test:lone-ok'),
+            missing: await ad4m.agent.byDID('did:test:missing'),
+            broken: await ad4m.agent.byDID('did:test:broken').then(() => null, (e) => e),
+        };
+        expect(lone.ok.did).toBe('did:test:lone-ok');
+        expect(lone.missing).toBeNull();
+        expect(lone.broken).toMatchObject({ status: 500 });
+        rpcCallLog = [];
 
-        // Invalidate
-        ad4m.agent.invalidateByDid('did:test:invalidate');
+        const [ok, missing, broken] = await Promise.allSettled([
+            ad4m.agent.byDID('did:test:batch-ok'),
+            ad4m.agent.byDID('did:test:missing'),
+            ad4m.agent.byDID('did:test:broken'),
+        ]);
+        expect(ok).toMatchObject({ status: 'fulfilled', value: { did: 'did:test:batch-ok' } });
+        expect(missing).toEqual({ status: 'fulfilled', value: null });
+        expect(broken).toMatchObject({ status: 'rejected', reason: { status: lone.broken.status, message: lone.broken.message } });
 
-        // Next call should make a new RPC
-        await ad4m.agent.byDID('did:test:invalidate');
-
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
-        expect(byDidCalls).toHaveLength(2);
+        // One batch, then each DID of the failed batch alone.
+        expect(rpcCallLog.filter(c => c.type.startsWith('agent.by')).map(c => [c.type, c.params.dids ?? c.params.did])).toEqual([
+            ['agent.byDIDs', ['did:test:batch-ok', 'did:test:missing', 'did:test:broken']],
+            ['agent.byDid', 'did:test:batch-ok'],
+            ['agent.byDid', 'did:test:missing'],
+            ['agent.byDid', 'did:test:broken'],
+        ]);
     });
 
-    test('clearByDidCache() clears all L1 entries', async () => {
-        await ad4m.agent.byDID('did:test:clear1');
-        await ad4m.agent.byDID('did:test:clear2');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(2);
+    test('50 byDID() misses of one tick make one agent.byDIDs', async () => {
+        const dids = Array.from({ length: 50 }, (_, i) => `did:test:fifty-${i}`);
 
-        ad4m.agent.clearByDidCache();
+        const agents = await Promise.all(dids.map(did => ad4m.agent.byDID(did)));
 
-        // Both should re-fetch
-        await ad4m.agent.byDID('did:test:clear1');
-        await ad4m.agent.byDID('did:test:clear2');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(4);
+        expect(agents.map(a => a.did)).toEqual(dids);
+        const calls = rpcCallLog.filter(c => c.type.startsWith('agent.by'));
+        expect(calls.map(c => c.type)).toEqual(['agent.byDIDs']);
+        expect(calls[0].params.dids).toEqual(dids);
     });
 
-    test('byDID() RPC failure cleans up cache entry for retry', async () => {
-        // Temporarily make agent.byDid return an error response
+    test('read-your-writes: me() and byDID() answer with what updatePublicPerspective returned, before any event', async () => {
+        expect((await ad4m.agent.me()).directMessageLanguage).toBe('lang://dm');
+        expect((await ad4m.agent.byDID('did:test:123')).directMessageLanguage).toBeUndefined();
+
+        await ad4m.agent.updatePublicPerspective({ links: [] } as any);
+
+        expect((await ad4m.agent.me()).directMessageLanguage).toBe('lang://written');
+        expect((await ad4m.agent.byDID('did:test:123')).directMessageLanguage).toBe('lang://written');
+        expect(rpcCallLog.filter(c => c.type === 'agent.get')).toHaveLength(1);
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(1);
+    });
+
+    test('agent-updated for the own DID replaces me(); for another DID it leaves me() alone', async () => {
+        const me = ad4m.agent.me();
+        await me;
+        const seen: unknown[] = [];
+        me.subscribe(s => seen.push(s.value?.directMessageLanguage));
+
+        const ws = lastOf(MockWebSocket.instances);
+        ws.emit({ type: 'agent-updated', agent: { did: 'did:test:other', perspective: null, directMessageLanguage: 'lang://other' } });
+        ws.emit({ type: 'agent-updated', agent: { did: 'did:test:123', perspective: null, directMessageLanguage: 'lang://pushed' } });
+
+        expect(me.getSnapshot()).toMatchObject({ state: 'fresh', value: { directMessageLanguage: 'lang://pushed' } });
+        expect(seen).toEqual(['lang://pushed']);
+        expect(rpcCallLog.filter(c => c.type === 'agent.get')).toHaveLength(1);
+    });
+
+    test('agent-updated refreshes the live view of a profile before its TTL runs out', async () => {
+        const live = ad4m.agent.byDID('did:test:view');
+        const seen: unknown[] = [];
+        live.subscribe(s => seen.push([s.state, s.value?.directMessageLanguage]));
+        await live;
+
+        lastOf(MockWebSocket.instances).emit({
+            type: 'agent-updated',
+            agent: { did: 'did:test:view', perspective: null, directMessageLanguage: 'lang://fresh' },
+        });
+
+        expect(live.getSnapshot()).toMatchObject({ state: 'fresh', value: { directMessageLanguage: 'lang://fresh' } });
+        expect(seen[seen.length - 1]).toEqual(['fresh', 'lang://fresh']);
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(1);
+    });
+
+    test('after a lag marker the subscribed profiles reload together, the others wait for a read', async () => {
+        const subscribed = ['did:test:sub-1', 'did:test:sub-2'].map(did => ad4m.agent.byDID(did));
+        subscribed.forEach(live => live.subscribe(() => {}));
+        await Promise.all(subscribed);
+        await ad4m.agent.byDID('did:test:idle');
+        rpcCallLog = [];
+
+        lastOf(MockWebSocket.instances).emit({ type: 'query-subscription-update', lagged: true });
+        await Promise.all(subscribed);
+
+        const calls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
+        expect(calls.map(c => c.params.dids)).toEqual([['did:test:sub-1', 'did:test:sub-2']]);
+    });
+
+    test('a lagged marker makes every profile stale: the next read asks again', async () => {
+        await ad4m.agent.byDID('did:test:lag1');
+        await ad4m.agent.byDID('did:test:lag2');
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(2);
+
+        lastOf(MockWebSocket.instances).emit({ type: 'query-subscription-update', lagged: true });
+
+        await ad4m.agent.byDID('did:test:lag1');
+        await ad4m.agent.byDID('did:test:lag2');
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(4);
+    });
+
+    test('a failed byDID() is not cached: the next read retries', async () => {
         const origHandler = MOCK_RESPONSES['agent.byDid'];
-        let failCount = 0;
-        // Override to fail once, then succeed
+        let failures = 1;
         MOCK_RESPONSES['agent.byDid'] = (p: Record<string, unknown>) => {
-            if (failCount === 0) {
-                failCount++;
-                // Return a value that will cause a TypeError when accessing .did
-                // Actually, we need to test RPC-level failure.
-                // The mock sends back result, so let's do a different approach:
-                // Just test that invalidateByDid works to force re-fetch.
-                return { did: p.did, perspective: new Perspective() };
-            }
-            return { did: p.did, perspective: new Perspective(), retry: true };
+            if (failures-- > 0) throw { code: 500, message: 'language failed' };
+            return { did: p.did, perspective: new Perspective() };
         };
 
         try {
-            // First call
-            await ad4m.agent.byDID('did:test:fail');
-            // Invalidate to simulate failure recovery
-            ad4m.agent.invalidateByDid('did:test:fail');
-            // Second call should fetch again
+            const view = ad4m.agent.byDID('did:test:fail');
+            const off = view.subscribe(() => {});
+            await expect(ad4m.agent.byDID('did:test:fail')).rejects.toMatchObject({ status: 500 });
+            expect(view.getSnapshot().state).toBe('error');
+            off();
+
             const agent = await ad4m.agent.byDID('did:test:fail');
             expect(agent.did).toBe('did:test:fail');
-
-            const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
-            expect(byDidCalls).toHaveLength(2);
+            expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(2);
         } finally {
             MOCK_RESPONSES['agent.byDid'] = origHandler;
         }
     });
 });
 
+// ===================== BATCHED LOOKUPS =====================
+
+describe('Profile and expression lookups batch concurrent misses', () => {
+    const calls = (type: string) => rpcCallLog.filter(c => c.type === type);
+
+    test('20 concurrent byDID() calls for 5 DIDs make 1 RPC, with the results a single lookup gives', async () => {
+        const dids = ['did:test:b1', 'did:test:b2', 'did:test:b3', 'did:test:b4', 'did:test:b5'];
+        const requested = Array.from({ length: 20 }, (_, i) => dids[i % 5]);
+
+        const agents = await Promise.all(requested.map(did => ad4m.agent.byDID(did)));
+
+        expect(calls('agent.byDIDs')).toHaveLength(1);
+        expect(calls('agent.byDid')).toHaveLength(0);
+        expect([...(calls('agent.byDIDs')[0].params.dids as string[])].sort()).toEqual(dids);
+        // Golden: each result equals what one `agent.byDid` lookup of that DID returns.
+        const single = new Ad4mClient('http://127.0.0.1:12001', 'test-token');
+        for (let i = 0; i < requested.length; i++) {
+            const alone = await single.agent.byDID(requested[i]);
+            expect(JSON.stringify(agents[i])).toEqual(JSON.stringify(alone));
+        }
+    });
+
+    test('an unknown DID resolves to null for its caller only', async () => {
+        const orig = MOCK_RESPONSES['agent.byDid'];
+        MOCK_RESPONSES['agent.byDid'] = (p: Record<string, unknown>) =>
+            p.did === 'did:test:nobody' ? null : { did: p.did, perspective: new Perspective() };
+        try {
+            const [known, unknown] = await Promise.all([
+                ad4m.agent.byDID('did:test:somebody'),
+                ad4m.agent.byDID('did:test:nobody'),
+            ]);
+            expect(known.did).toBe('did:test:somebody');
+            expect(unknown).toBeNull();
+            expect(calls('agent.byDIDs')).toHaveLength(1);
+        } finally {
+            MOCK_RESPONSES['agent.byDid'] = orig;
+        }
+    });
+
+    test('more than 200 concurrent DIDs go out in calls of at most 200', async () => {
+        const dids = Array.from({ length: 250 }, (_, i) => `did:test:many-${i}`);
+        const agents = await Promise.all(dids.map(did => ad4m.agent.byDID(did)));
+        expect(agents.map(a => a.did)).toEqual(dids);
+        expect(calls('agent.byDIDs').map(c => (c.params.dids as string[]).length)).toEqual([200, 50]);
+    });
+
+    test('a failed batch rejects every waiting caller, and the next call retries', async () => {
+        const orig = MOCK_RESPONSES['agent.byDIDs'];
+        delete MOCK_RESPONSES['agent.byDIDs']; // the mock answers an unknown method with an error
+        let results: PromiseSettledResult<unknown>[];
+        try {
+            results = await Promise.allSettled([ad4m.agent.byDID('did:test:f1'), ad4m.agent.byDID('did:test:f2')]);
+        } finally {
+            MOCK_RESPONSES['agent.byDIDs'] = orig;
+        }
+        expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+        expect((await ad4m.agent.byDID('did:test:f1')).did).toBe('did:test:f1');
+        expect(calls('agent.byDIDs')).toHaveLength(2);
+    });
+
+    test('concurrent getMany() calls share one expression.getMany, each URL fetched once', async () => {
+        const [first, second] = await Promise.all([
+            ad4m.expression.getMany(['lang://test/Qm-s1', 'lang://test/Qm-s2']),
+            ad4m.expression.getMany(['lang://test/Qm-s2', 'lang://test/Qm-s3']),
+        ]);
+        expect(calls('expression.getMany')).toHaveLength(1);
+        expect(calls('expression.getMany')[0].params.urls).toEqual(['lang://test/Qm-s1', 'lang://test/Qm-s2', 'lang://test/Qm-s3']);
+        expect(first.map(e => JSON.parse(e.data).url)).toEqual(['lang://test/Qm-s1', 'lang://test/Qm-s2']);
+        expect(second.map(e => JSON.parse(e.data).url)).toEqual(['lang://test/Qm-s2', 'lang://test/Qm-s3']);
+    });
+
+    test('a fast get() settles without waiting for a slow get() of the same tick', async () => {
+        // Like a language that answers one URL in 5 ms and another in 300 ms.
+        const delay = (url: string) => url.endsWith('/Qm-slow') ? 300 : 5;
+        replyDelayMs = (type, params) => type === 'expression.get' ? delay(params.url as string)
+            : type === 'expression.getMany' ? Math.max(0, ...(params.urls as string[]).map(delay)) : 0;
+        await ad4m.agent.status(); // connect first, so the timing is the call's own
+        rpcCallLog = [];
+
+        const started = Date.now();
+        const fast = ad4m.expression.get('lang://test/Qm-fast').then(() => Date.now() - started);
+        const slow = ad4m.expression.get('lang://test/Qm-slow').then(() => Date.now() - started);
+        expect(await fast).toBeLessThan(150);
+        expect(await slow).toBeGreaterThanOrEqual(290);
+        expect(calls('expression.get').map(c => c.params.url)).toEqual(['lang://test/Qm-fast', 'lang://test/Qm-slow']);
+        expect(calls('expression.getMany')).toHaveLength(0);
+    });
+
+    test('a get() in flight serves a concurrent getMany() of the same URL', async () => {
+        const [one, many] = await Promise.all([
+            ad4m.expression.get('lang://test/Qm-shared'),
+            ad4m.expression.getMany(['lang://test/Qm-shared', 'lang://test/Qm-own']),
+        ]);
+        expect(calls('expression.get').map(c => c.params.url)).toEqual(['lang://test/Qm-shared']);
+        expect(calls('expression.getMany').map(c => c.params.urls)).toEqual([['lang://test/Qm-own']]);
+        expect(JSON.stringify(many[0])).toEqual(JSON.stringify(one));
+    });
+
+    test('concurrent get() calls make one expression.get per URL', async () => {
+        const urls = ['lang://test/Qm-g1', 'lang://test/Qm-g2', 'lang://test/Qm-g1'];
+        await Promise.all(urls.map(url => ad4m.expression.get(url)));
+        expect(calls('expression.get').map(c => c.params.url)).toEqual(['lang://test/Qm-g1', 'lang://test/Qm-g2']);
+        expect(calls('expression.getMany')).toHaveLength(0);
+    });
+
+    test('concurrent getMany() reads make one expression.getMany, each URL settling as a lone get() does', async () => {
+        const urls = ['lang://test/Qm-g1', 'lang://test/Qm-g2', 'lang://test/missing', 'lang://test/broken', 'lang://test/Qm-g1'];
+        const batched = await Promise.allSettled(urls.map(url => ad4m.expression.getMany([url]).then(([expression]) => expression)));
+        expect(calls('expression.getMany')).toHaveLength(1);
+        expect(calls('expression.get')).toHaveLength(0);
+
+        // Golden: each outcome equals what one `expression.get` call gives.
+        const alone = await Promise.allSettled(urls.map(url => new Ad4mClient('http://127.0.0.1:12002', 'test-token').expression.get(url, true)));
+        expect(calls('expression.get')).toHaveLength(urls.length);
+        const outcome = (r: PromiseSettledResult<unknown>) => r.status === 'fulfilled'
+            ? { value: JSON.stringify(r.value) }
+            : { error: (r.reason as Error).constructor.name, message: (r.reason as Error).message, status: (r.reason as { status?: number }).status };
+        expect(batched.map(outcome)).toEqual(alone.map(outcome));
+        expect(batched[2]).toEqual({ status: 'fulfilled', value: null });
+        expect(batched[3]).toMatchObject({ status: 'rejected', reason: { name: 'RpcError', status: 500 } });
+    });
+
+    test('a failed URL rejects only its own get(), and is read again next time', async () => {
+        const [good, bad] = await Promise.allSettled([
+            ad4m.expression.get('lang://test/Qm-ok'),
+            ad4m.expression.get('lang://test/broken'),
+        ]);
+        expect(good.status).toBe('fulfilled');
+        expect(bad.status).toBe('rejected');
+        await expect(ad4m.expression.getMany(['lang://test/Qm-ok', 'lang://test/broken'])).rejects.toMatchObject({ status: 500 });
+        expect(calls('expression.get').map(c => c.params.url)).toEqual(['lang://test/Qm-ok', 'lang://test/broken']);
+        expect(calls('expression.getMany').map(c => c.params.urls)).toEqual([['lang://test/broken']]);
+    });
+});
+
 // ===================== EXPRESSION CACHE TESTS =====================
+
+/** RPCs that read expressions: `expression.get` (a `get` miss) or a batch of `getMany` misses. */
+const expressionReads = () => rpcCallLog.filter(c => c.type === 'expression.get' || c.type === 'expression.getMany');
 
 describe('ExpressionClient Cache', () => {
     test('get() deduplication — 3 concurrent calls = 1 RPC', async () => {
@@ -347,7 +611,7 @@ describe('ExpressionClient Cache', () => {
         expect(e2.author).toBe('did:test:123');
         expect(e3.author).toBe('did:test:123');
 
-        const getCalls = rpcCallLog.filter(c => c.type === 'expression.get');
+        const getCalls = expressionReads();
         expect(getCalls).toHaveLength(1);
     });
 
@@ -355,7 +619,7 @@ describe('ExpressionClient Cache', () => {
         await ad4m.expression.get('lang://test/Qm-l1hit');
         await ad4m.expression.get('lang://test/Qm-l1hit');
 
-        const getCalls = rpcCallLog.filter(c => c.type === 'expression.get');
+        const getCalls = expressionReads();
         expect(getCalls).toHaveLength(1);
     });
 
@@ -363,15 +627,22 @@ describe('ExpressionClient Cache', () => {
         await ad4m.expression.get('lang://test/Qm-always');
         await ad4m.expression.get('lang://test/Qm-always', true);
 
-        const getCalls = rpcCallLog.filter(c => c.type === 'expression.get');
+        const getCalls = expressionReads();
         expect(getCalls).toHaveLength(2);
+    });
+
+    test('get() alwaysGet stores what it read for the next get()', async () => {
+        await ad4m.expression.get('lang://test/Qm-always-fills', true);
+        await ad4m.expression.get('lang://test/Qm-always-fills');
+
+        expect(expressionReads()).toHaveLength(1);
     });
 
     test('get() different URLs make separate RPCs', async () => {
         await ad4m.expression.get('lang://test/Qm-a');
         await ad4m.expression.get('lang://test/Qm-b');
 
-        const getCalls = rpcCallLog.filter(c => c.type === 'expression.get');
+        const getCalls = expressionReads();
         expect(getCalls).toHaveLength(2);
     });
 
@@ -384,19 +655,19 @@ describe('ExpressionClient Cache', () => {
             await ad4m.expression.get('lang://test/Qm-lru-1');
             await ad4m.expression.get('lang://test/Qm-lru-2');
             await ad4m.expression.get('lang://test/Qm-lru-3');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(3);
+            expect(expressionReads()).toHaveLength(3);
 
             // Add 4th — should evict Qm-lru-1
             await ad4m.expression.get('lang://test/Qm-lru-4');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(4);
+            expect(expressionReads()).toHaveLength(4);
 
             // Qm-lru-2 should still be cached (no new RPC)
             await ad4m.expression.get('lang://test/Qm-lru-2');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(4);
+            expect(expressionReads()).toHaveLength(4);
 
             // Qm-lru-1 was evicted — should need a new RPC
             await ad4m.expression.get('lang://test/Qm-lru-1');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(5);
+            expect(expressionReads()).toHaveLength(5);
         } finally {
             ExpressionClient.MAX_MEM_ENTRIES = originalMax;
         }
@@ -405,7 +676,7 @@ describe('ExpressionClient Cache', () => {
     test('getMany() partial cache hits — only fetches uncached URLs', async () => {
         // Pre-populate Qm-1 in cache
         await ad4m.expression.get('lang://test/Qm-1');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(1);
+        expect(expressionReads()).toHaveLength(1);
 
         // getMany with Qm-1 (cached) + Qm-2 (not cached)
         const results = await ad4m.expression.getMany([
@@ -438,27 +709,28 @@ describe('ExpressionClient Cache', () => {
         expect(rpcCallLog).toHaveLength(0); // no RPCs at all
     });
 
-    test('clearCache() forces re-fetch', async () => {
-        await ad4m.expression.get('lang://test/Qm-clear');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(1);
+    test('an expression is immutable: a lagged marker leaves it, a reconnect does not refetch it', async () => {
+        await ad4m.expression.get('lang://test/Qm-immutable');
+        expect(expressionReads()).toHaveLength(1);
 
-        ad4m.expression.clearCache();
+        lastOf(MockWebSocket.instances).emit({ type: 'query-subscription-update', lagged: true });
+        ad4m.reconnectNow();
 
-        await ad4m.expression.get('lang://test/Qm-clear');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(2);
+        await ad4m.expression.get('lang://test/Qm-immutable');
+        expect(expressionReads()).toHaveLength(1);
     });
 
     test('interact() invalidates cache for that URL', async () => {
         const url = 'lang://test/Qm-interact';
         await ad4m.expression.get(url);
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(1);
+        expect(expressionReads()).toHaveLength(1);
 
         // interact should invalidate cache
         await ad4m.expression.interact(url, { interactionName: 'modify', parameters: {} } as any);
 
         // Next get should hit network again (cache invalidated)
         await ad4m.expression.get(url);
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(2);
+        expect(expressionReads()).toHaveLength(2);
     });
 });
 
@@ -468,17 +740,17 @@ describe('ExpressionClient Cache — mutation & edge cases', () => {
     test('interact() only invalidates the targeted URL, not others', async () => {
         await ad4m.expression.get('lang://test/Qm-keep');
         await ad4m.expression.get('lang://test/Qm-invalidate');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(2);
+        expect(expressionReads()).toHaveLength(2);
 
         await ad4m.expression.interact('lang://test/Qm-invalidate', { interactionName: 'modify', parameters: {} } as any);
 
         // Qm-keep should still be cached
         await ad4m.expression.get('lang://test/Qm-keep');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(2); // no new RPC
+        expect(expressionReads()).toHaveLength(2); // no new RPC
 
         // Qm-invalidate was invalidated — needs re-fetch
         await ad4m.expression.get('lang://test/Qm-invalidate');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(3);
+        expect(expressionReads()).toHaveLength(3);
     });
 
     test('create() does not pollute cache — fresh get() fetches from network', async () => {
@@ -486,7 +758,7 @@ describe('ExpressionClient Cache — mutation & edge cases', () => {
         // create returns an address string, not an ExpressionRendered
         // Cache should not have this address yet
         await ad4m.expression.get(addr);
-        const getCalls = rpcCallLog.filter(c => c.type === 'expression.get');
+        const getCalls = expressionReads();
         expect(getCalls).toHaveLength(1); // went to network
     });
 
@@ -554,12 +826,12 @@ describe('ExpressionClient Cache — mutation & edge cases', () => {
         await ad4m.expression.get('lang://test/Qm-cross1');
         await ad4m.expression.get('lang://test/Qm-cross2');
 
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(0); // no individual RPCs
+        expect(expressionReads()).toHaveLength(1); // no RPC after the getMany
     });
 
     test('get() populates cache for subsequent getMany()', async () => {
         await ad4m.expression.get('lang://test/Qm-pre');
-        expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(1);
+        expect(expressionReads()).toHaveLength(1);
 
         rpcCallLog = [];
 
@@ -585,15 +857,15 @@ describe('ExpressionClient Cache — mutation & edge cases', () => {
         try {
             await ad4m.expression.get('lang://test/Qm-bytes-1');
             await ad4m.expression.get('lang://test/Qm-bytes-2');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(2);
+            expect(expressionReads()).toHaveLength(2);
 
             // Adding 3rd should evict 1st (oldest)
             await ad4m.expression.get('lang://test/Qm-bytes-3');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(3);
+            expect(expressionReads()).toHaveLength(3);
 
             // Qm-bytes-1 was evicted — needs re-fetch
             await ad4m.expression.get('lang://test/Qm-bytes-1');
-            expect(rpcCallLog.filter(c => c.type === 'expression.get')).toHaveLength(4);
+            expect(expressionReads()).toHaveLength(4);
         } finally {
             ExpressionClient.MAX_MEM_ENTRIES = origMaxEntries;
             ExpressionClient.MAX_MEM_BYTES = origMaxBytes;
@@ -624,26 +896,11 @@ describe('AgentClient Cache — additional edge cases', () => {
         expect(agent.did).toBe('did:test:preload');
         expect(agent.directMessageLanguage).toBe('lang://pre');
 
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid' && c.params.did === 'did:test:preload');
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs' && (c.params.dids as string[]).includes('did:test:preload'));
         expect(byDidCalls).toHaveLength(0);
     });
 
-    test('invalidateByDid() on non-existent DID does not throw', () => {
-        expect(() => ad4m.agent.invalidateByDid('did:test:nonexistent')).not.toThrow();
-    });
-
-    test('setSelfDid() then invalidateByDid() allows re-fetch of self', async () => {
-        ad4m.agent.setSelfDid('did:test:self-inv');
-        await ad4m.agent.byDID('did:test:self-inv');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(1);
-
-        ad4m.agent.invalidateByDid('did:test:self-inv');
-
-        await ad4m.agent.byDID('did:test:self-inv');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(2);
-    });
-
-    test('concurrent byDID() for different DIDs makes parallel RPCs', async () => {
+    test('concurrent byDID() for different DIDs makes one RPC', async () => {
         const [a1, a2, a3] = await Promise.all([
             ad4m.agent.byDID('did:test:par-1'),
             ad4m.agent.byDID('did:test:par-2'),
@@ -654,19 +911,20 @@ describe('AgentClient Cache — additional edge cases', () => {
         expect(a2.did).toBe('did:test:par-2');
         expect(a3.did).toBe('did:test:par-3');
 
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
-        expect(byDidCalls).toHaveLength(3); // all different DIDs
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
+        expect(byDidCalls).toHaveLength(1);
+        expect(byDidCalls[0].params.dids).toEqual(['did:test:par-1', 'did:test:par-2', 'did:test:par-3']);
     });
 
     test('updatePublicPerspective() does not interact with byDID cache', async () => {
         // updatePublicPerspective uses agent.updateProfile RPC, not agent.byDid
         // Verify cache is unaffected
         await ad4m.agent.byDID('did:test:update-profile');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(1);
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(1);
 
         // byDID should still be cached
         await ad4m.agent.byDID('did:test:update-profile');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(1);
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(1);
     });
 });
 
@@ -684,9 +942,9 @@ describe('Cache isolation between clients', () => {
         await client2.expression.get('lang://test/Qm-isolated');
 
         // 2 RPCs for each — both clients went to network independently
-        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDid');
+        const byDidCalls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
         expect(byDidCalls).toHaveLength(2);
-        const getCalls = rpcCallLog.filter(c => c.type === 'expression.get');
+        const getCalls = expressionReads();
         expect(getCalls).toHaveLength(2);
     });
 });
@@ -694,19 +952,15 @@ describe('Cache isolation between clients', () => {
 // ===================== AD4M CLIENT INTEGRATION =====================
 
 describe('Ad4mClient cache integration', () => {
-    test('close() clears agent L1 cache', async () => {
+    test('a new client after close() has its own mirror', async () => {
         await ad4m.agent.byDID('did:test:close');
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(1);
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(1);
 
         ad4m.close();
 
-        // After close, a new client is needed; but we can test that
-        // the clearByDidCache was called by checking the old client
-        // Note: close() calls apiClient.closeAll() which may close sockets,
-        // so we create a fresh client to verify the pattern
         const fresh = new Ad4mClient('http://127.0.0.1:12000', 'test-token');
         await fresh.agent.byDID('did:test:close');
         // New client should make its own RPC (separate cache)
-        expect(rpcCallLog.filter(c => c.type === 'agent.byDid')).toHaveLength(2);
+        expect(rpcCallLog.filter(c => c.type === 'agent.byDIDs')).toHaveLength(2);
     });
 });

@@ -70,18 +70,111 @@ export function toneSource(hz: number): Source {
   return { track, stop: () => { clearInterval(timer); track.stop(); } };
 }
 
-export function videoSource(width: number, height: number, fps = 15): Source {
+/**
+ * Where this process's event loop stood still. The tone source is a timer on
+ * that loop, and received audio reaches a `Receiver` through it: while the
+ * loop stands still (a host too loaded to run the process), the participant
+ * sends no tone and hears nothing, whatever the call does.
+ */
+export class PauseWatch {
+  /** How often the watch runs: a gap well past this is a pause. */
+  private static readonly TICK_MS = 20;
+  /** Gaps shorter than this are timer jitter, not pauses. */
+  private static readonly MIN_PAUSE_MS = 100;
+  private last = Date.now();
+  private pauses: { end: number; ms: number }[] = [];
+  private timer: ReturnType<typeof setInterval>;
+
+  constructor() {
+    this.timer = setInterval(() => {
+      const now = Date.now();
+      const gap = now - this.last;
+      this.last = now;
+      if (gap >= PauseWatch.MIN_PAUSE_MS) this.pauses.push({ end: now, ms: gap });
+      while (this.pauses.length && this.pauses[0].end < now - 60_000) this.pauses.shift();
+    }, PauseWatch.TICK_MS);
+    this.timer.unref();
+  }
+
+  /** The longest pause that lasted into the last `windowMs`, the current one included. */
+  longestWithin(windowMs: number): number {
+    const now = Date.now();
+    const ongoing = now - this.last;
+    const past = this.pauses.filter((p) => p.end >= now - windowMs).map((p) => p.ms);
+    return Math.max(ongoing >= PauseWatch.MIN_PAUSE_MS ? ongoing : 0, ...past, 0);
+  }
+
+  stop(): void {
+    clearInterval(this.timer);
+  }
+}
+
+/** The ramp's period, in pixels (a power of two, for the mask). */
+export const RAMP_SIZE = 512;
+/** Smooth luma 48..208: a wide gradient the encoder predicts well. */
+const RAMP = Uint8Array.from({ length: RAMP_SIZE }, (_, i) => Math.round(128 + 80 * Math.sin((2 * Math.PI * i) / RAMP_SIZE)));
+const NOISE_SIZE = 1 << 20;
+/** Random numbers 0..255, drawn once for the process (a seeded generator, so a run repeats). */
+const NOISE = (() => {
+  const noise = new Uint8Array(NOISE_SIZE);
+  let state = 0x9e3779b9;
+  for (let i = 0; i < NOISE_SIZE; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    noise[i] = state >>> 24;
+  }
+  return noise;
+})();
+
+/**
+ * A moving picture that compresses like camera video and still costs bits:
+ * a smooth gradient that drifts, soft discs that move across it, and sensor
+ * noise (a different draw each frame, `noise` levels wide). The encoder
+ * spends its target on it, a keyframe is at most about twice a steady frame
+ * (high layer: 17.6 kB steady, up to 32 kB), and frames are not dropped after
+ * one. At 1280x720 a frame costs about 1.5 ms of CPU, 2% of a core at 15 fps.
+ */
+export function videoSource(width: number, height: number, fps = 15, noise = 10): Source {
   const source = new wrtc.nonstandard.RTCVideoSource();
   const track = source.createTrack();
   const luma = width * height;
   const chroma = (width / 2) * (height / 2);
+  const discs = [0, 1, 2, 3].map((i) => ({
+    radius: Math.round(height / (5 + i)),
+    gain: i % 2 ? -70 : 70,
+    speedX: 0.011 + 0.004 * i,
+    speedY: 0.007 + 0.003 * i,
+    phase: i * 1.7,
+  }));
   let n = 0;
   const timer = setInterval(() => {
     const data = new Uint8Array(luma + 2 * chroma);
-    // A moving pattern, so the encoder spends real bits on it.
-    const shift = (n++ * 3) & 0xff;
+    // Written through a clamping view: overlapping discs saturate, not wrap.
+    const pixels = new Uint8ClampedArray(data.buffer);
+    const frame = n++;
+    const drift = frame * 2;
+    // Noise in -noise/2 .. noise/2, from a window of the table that moves every frame.
+    const offset = (frame * 7919) & (NOISE_SIZE - 1);
+    const scale = noise / 256;
+    const bias = noise / 2;
     for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) data[y * width + x] = ((x + y + shift) * 7) & 0xff;
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        pixels[row + x] = RAMP[(x + y + drift) & (RAMP_SIZE - 1)] + NOISE[(row + x + offset) & (NOISE_SIZE - 1)] * scale - bias;
+      }
+    }
+    for (const d of discs) {
+      const cx = Math.round((0.5 + 0.4 * Math.sin(frame * d.speedX + d.phase)) * width);
+      const cy = Math.round((0.5 + 0.4 * Math.cos(frame * d.speedY + d.phase)) * height);
+      const r = d.radius;
+      for (let y = Math.max(0, cy - r); y < Math.min(height, cy + r); y++) {
+        const dy = y - cy;
+        for (let x = Math.max(0, cx - r); x < Math.min(width, cx + r); x++) {
+          const dx = x - cx;
+          const q = (dx * dx + dy * dy) / (r * r);
+          // A soft edge: the gain falls smoothly to 0 at the rim.
+          if (q < 1) pixels[y * width + x] += d.gain * (1 - q) * (1 - q);
+        }
+      }
     }
     data.fill(128, luma);
     source.onFrame({ width, height, data });
@@ -162,6 +255,8 @@ export class Receiver {
 /** A participant as the SDK session reports it: who, and the stream their media arrives on. */
 export interface Heard {
   agentDid: string;
+  /** The participant's session; an agent on two devices is two participants. */
+  participantId?: string;
   stream: MediaStream;
 }
 
@@ -175,25 +270,38 @@ export interface Heard {
 export class Hearing {
   /** One receiver per track id, kept across snapshots so it collects frames. */
   private receivers = new Map<string, Receiver>();
+  /** Who each receiver's track last belonged to, to credit its frames when the track goes. */
+  private owners = new Map<string, Heard>();
+  /** Frames of receivers whose track left, by the participant that held it. */
+  private retired: { owner: Heard; audio: number; video: number }[] = [];
 
   /** Attach a receiver to every track of every participant that has none yet. */
   attach(participants: readonly Heard[]): void {
     for (const participant of participants) {
       for (const track of participant.stream.getTracks()) {
         if (!this.receivers.has(track.id)) this.receivers.set(track.id, new Receiver(track));
+        this.owners.set(track.id, participant);
       }
     }
   }
 
-  /** Per participant: the frames arriving, the tone their audio carries, their video's size. */
-  remotes(participants: readonly Heard[], tones: number[]): Record<string, Remote> {
+  /**
+   * Per participant — by DID unless `key` says otherwise — the frames
+   * arriving, the tone their audio carries, their video's size. The frame
+   * totals (`audioFrames`, `videoFrames`) never fall: a retired receiver's
+   * frames stay in the total of the participant that held its track, so a
+   * replaced track is not read as media that stopped. `audioRecent`,
+   * `videoRecent`, the tone and the size come from the held tracks only.
+   */
+  remotes(participants: readonly Heard[], tones: number[], key: (p: Heard) => string = (p) => p.agentDid): Record<string, Remote> {
     this.attach(participants);
     const held = new Set<string>();
     const remotes: Record<string, Remote> = {};
     for (const participant of participants) {
-      const remote = (remotes[participant.agentDid] ??= { audioFrames: 0, audioRecent: 0, tone: null, videoFrames: 0, videoRecent: 0, width: 0, height: 0 });
+      const remote = (remotes[key(participant)] ??= { audioFrames: 0, audioRecent: 0, tone: null, videoFrames: 0, videoRecent: 0, width: 0, height: 0 });
       for (const track of participant.stream.getTracks()) {
         held.add(track.id);
+        this.owners.set(track.id, participant);
         const receiver = this.receivers.get(track.id)!;
         if (track.kind === "audio") {
           remote.audioFrames += receiver.frames;
@@ -213,7 +321,17 @@ export class Hearing {
     for (const [id, receiver] of this.receivers) {
       if (held.has(id)) continue;
       receiver.stop();
+      const owner = this.owners.get(id);
+      // A receiver with no known owner is credited to no one.
+      if (owner) this.retired.push({ owner, audio: receiver.track.kind === "audio" ? receiver.frames : 0, video: receiver.track.kind === "audio" ? 0 : receiver.frames });
       this.receivers.delete(id);
+      this.owners.delete(id);
+    }
+    for (const { owner, audio, video } of this.retired) {
+      const remote = remotes[key(owner)];
+      if (!remote) continue;
+      remote.audioFrames += audio;
+      remote.videoFrames += video;
     }
     return remotes;
   }

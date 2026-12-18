@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+// The identity and token wire types live in their own
+// modules and are part of the language data shapes.
+pub use crate::identity::*;
+pub use crate::token::*;
+
 pub type Did = String;
 pub type Address = String;
 
@@ -14,6 +19,15 @@ pub struct ExpressionProof {
     pub valid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid: Option<bool>,
+    /// `proof.record`: the agent record a `did:scid` profile came in. The agent language's
+    /// `expressionGet` answers a `did:scid` agent's profile as the record stores it, plus this
+    /// field and nothing else, so a reader can check the record itself at its anchor: removing
+    /// `proof.record` gives back the record's `profile` exactly, and `sig` is the record
+    /// signature over `{profile, version, anchor}` (`coasys:agent-record`) by `proof.key`, the record's
+    /// `signedBy`. Absent on every other expression. See
+    /// [`AgentRecordProof`](crate::identity::AgentRecordProof).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::identity::AgentRecordProof>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,4 +115,40 @@ pub struct InteractionParameter {
     pub name: String,
     #[serde(rename = "type")]
     pub param_type: String,
+}
+
+// ----- Mount capability -----
+
+/// One `{ name, shape }` pair of the `mountShapes()` answer — `shape` is
+/// the class's SHACL JSON (the mount contract's wire form).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountShapeEntry {
+    pub name: String,
+    pub shape: serde_json::Value,
+}
+
+/// The `mountShapes()` answer — the classes this language exposes in a
+/// mounted perspective, plus the format version the mount engine keys
+/// re-installs on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountShapes {
+    pub version: String,
+    pub shapes: Vec<MountShapeEntry>,
+}
+
+/// One record shown in the mounted perspective — `class` names the
+/// mounted class, `address` the record's expression address without the
+/// `<lang>://` prefix (as in `mount_types.rs`), `data` its fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountEntry {
+    pub class: String,
+    pub address: Address,
+    pub data: serde_json::Value,
+}
+
+/// The `mountSnapshot()` answer — the current records of every mounted
+/// class.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountSnapshot {
+    pub entries: Vec<MountEntry>,
 }

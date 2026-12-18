@@ -503,6 +503,7 @@ mod tests {
             title: "Write the design doc".to_string(),
             class: "Intention".to_string(),
             properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let ops = plan_interpretation_ops_with_context(&shapes, &proposed, "soa://ext/", &known);
         assert_eq!(ops.len(), 2);
@@ -579,6 +580,7 @@ mod tests {
             title: "Ship the MVP".to_string(),
             class: "Task".to_string(),
             properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         // …but the LLM emits an Intention pointing at the Task's id.
         let raw = r#"[
@@ -682,7 +684,7 @@ mod tests {
 
         // 1. build_interpretation_input must not offer the relation as a field.
         let input = build_interpretation_input(
-            &[shape.clone()],
+            std::slice::from_ref(&shape),
             &[TranscriptTurn::from_speaker_text("Nico", "block it")],
             &no_existing(),
             &[],
@@ -873,6 +875,7 @@ mod tests {
             title: "Existing".to_string(),
             class: "Task".to_string(),
             properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let ops = plan_interpretation_ops_with_context(&[shape], &proposed, "soa://ext/", &known);
 
@@ -935,6 +938,7 @@ mod tests {
             title: "Existing Title".to_string(),
             class: "Task".to_string(),
             properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let ops = plan_interpretation_ops_resolved(
             &[shape],
@@ -992,18 +996,20 @@ mod tests {
                 title: "Child".to_string(),
                 class: "Task".to_string(),
                 properties: std::collections::BTreeMap::new(),
+                updated_at: String::new(),
             },
             InstanceContext {
                 id: parent.clone(),
                 title: "Parent".to_string(),
                 class: "Task".to_string(),
                 properties: std::collections::BTreeMap::new(),
+                updated_at: String::new(),
             },
         ]);
-        let proposed = vec![proposal(
+        let proposed = [proposal(
             "Task",
             Some(&child),
-            &[("parent", serde_json::json!([parent.clone()]))],
+            &[("parent", serde_json::json!(std::slice::from_ref(&parent)))],
         )];
         let resolved: Vec<_> = proposed
             .iter()
@@ -1065,10 +1071,11 @@ mod tests {
                     title: (**id).clone(),
                     class: "Task".to_string(),
                     properties: std::collections::BTreeMap::new(),
+                    updated_at: String::new(),
                 })
                 .collect(),
         );
-        let base_proposed = vec![proposal(
+        let base_proposed = [proposal(
             "Task",
             Some(&hub),
             &[("blocks", serde_json::json!([a.clone(), b.clone()]))],
@@ -1110,7 +1117,7 @@ mod tests {
         );
 
         // Pass 3: same two targets PLUS a new one -> only the new edge is added.
-        let grown_proposed = vec![proposal(
+        let grown_proposed = [proposal(
             "Task",
             Some(&hub),
             &[(

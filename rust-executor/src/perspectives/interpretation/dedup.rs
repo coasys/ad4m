@@ -34,15 +34,16 @@ pub enum Resolution {
 /// tree-aware writes; [`Self::Semantic`] embeds the identity strings via an
 /// Ollama-compatible endpoint and dedups by cosine similarity — the same
 /// primitive an activity runner will later expose per-neighbourhood.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum DedupStrategy {
     /// Trim + collapse whitespace + lowercase, then exact-match against the
     /// per-class set of existing identity values. Zero external calls. This is
     /// the default: existing callers observe no behaviour change.
+    #[default]
     NormalizedString,
     /// Embed each identity string through the executor's own
-    /// [`AIService`](crate::ai_service::AIService) embedding model (a local
-    /// candle Bert, CPU-capable — no external endpoint and no CUDA CI switch).
+    /// [`AIService`](crate::ai_service::AIService) embedding model (on the
+    /// endpoint that serves it).
     /// Proposals whose maximum cosine similarity to any existing identity in
     /// the same class meets or exceeds `threshold` are treated as duplicates
     /// and dropped.
@@ -56,12 +57,6 @@ pub enum DedupStrategy {
         /// the same instance.
         threshold: f32,
     },
-}
-
-impl Default for DedupStrategy {
-    fn default() -> Self {
-        Self::NormalizedString
-    }
 }
 
 impl DedupStrategy {
@@ -98,11 +93,16 @@ pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// The most identity strings semantic dedup sends in one embedding request. Endpoints cap
+/// a request's inputs (OpenAI at 2048) and its tokens; identity strings are short, so the
+/// count is what binds.
+pub(crate) const EMBED_BATCH: usize = 64;
+
 /// Embed `texts` through the executor's own [`AIService`] embedding model
-/// (`model_id` must be a registered `ModelType::Embedding` model — a local
-/// candle Bert, so this runs on CPU with no external endpoint). One call per
-/// text against the shared embedding channel; order is preserved so callers can
-/// zip results back onto their inputs.
+/// (`model_id` names a registered `ModelType::Embedding` model, by id or name, on the
+/// endpoint that serves it). One request per [`EMBED_BATCH`] texts, so a large class
+/// stays within what an endpoint takes in one
+/// request; order is preserved so callers can zip results back onto their inputs.
 pub(crate) async fn embed_via_ai_service(
     model_id: &str,
     texts: &[String],
@@ -113,25 +113,24 @@ pub(crate) async fn embed_via_ai_service(
     let service = crate::ai_service::AIService::global_instance()
         .await
         .map_err(|e| anyhow::anyhow!("semantic dedup: AIService not ready: {e:#}"))?;
-    let mut out = Vec::with_capacity(texts.len());
     let batch_started = std::time::Instant::now();
-    for text in texts {
+    let mut vectors = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(EMBED_BATCH) {
         let embedded = service
-            // Internal caller (SHACL dedup) — no user auth context; billing skipped.
-            .embed(model_id.to_string(), text.clone(), None)
+            // Internal caller (SHACL dedup): no user to bill, and it sets up no local AI.
+            .embed_batch(model_id, batch.to_vec(), None)
             .await
             .map_err(|e| anyhow::anyhow!("semantic dedup: embed('{model_id}') failed: {e:#}"))?;
-        out.push(embedded.embeddings);
+        vectors.extend(embedded.vectors);
     }
-    // Batch-level info replaces the per-call info in AIService::embed (now
-    // debug). One line per dedup pass; see rust-executor/LOGGING.md.
+    // One line per dedup pass; see rust-executor/LOGGING.md.
     log::info!(
         "🤖 embed batch model={} n={} latency_total={}ms (semantic-dedup)",
         model_id,
         texts.len(),
         batch_started.elapsed().as_millis()
     );
-    Ok(out)
+    Ok(vectors)
 }
 
 /// PURE (no I/O) semantic-dedup filter over pre-computed vectors — the
@@ -408,6 +407,43 @@ pub async fn resolve_already_present_semantic(
     Ok(out)
 }
 
+/// The strategy a pass runs: `strategy`, except a semantic one whose embedding model is not
+/// registered on this executor, which compares normalized strings. Its threshold was set
+/// for that model: another model's similarities do not compare to it, and could drop real
+/// proposals as duplicates.
+fn effective_strategy(strategy: &DedupStrategy) -> std::borrow::Cow<'_, DedupStrategy> {
+    use std::borrow::Cow;
+    let DedupStrategy::Semantic { model, .. } = strategy else {
+        return Cow::Borrowed(strategy);
+    };
+    let registered = crate::db_backend::db_backend()
+        .get_models()
+        .map(|models| {
+            models.into_iter().any(|m| {
+                m.model_type == crate::types::ModelType::Embedding
+                    && (m.id == *model || m.name == *model)
+            })
+        })
+        .unwrap_or(false);
+    if registered {
+        return Cow::Borrowed(strategy);
+    }
+    log::warn!(
+        "Semantic dedup: no EMBEDDING model '{model}' on this executor; comparing normalized \
+         strings instead"
+    );
+    Cow::Owned(DedupStrategy::NormalizedString)
+}
+
+/// The embedding model of a semantic `strategy` when this executor has it,
+/// else `None`: the model the `existing` block's similarity order embeds with.
+pub(crate) fn semantic_embedding_model(strategy: &DedupStrategy) -> Option<String> {
+    match effective_strategy(strategy).as_ref() {
+        DedupStrategy::Semantic { model, .. } => Some(model.clone()),
+        DedupStrategy::NormalizedString => None,
+    }
+}
+
 /// Strategy dispatcher: pick the string or semantic dedup path based on
 /// `strategy`, preserving [`ProposedInstance`] order in both cases so
 /// downstream `new:<Class>:<n>` ordinals still line up.
@@ -417,7 +453,7 @@ pub async fn filter_already_present_with_strategy(
     identity_props: &HashMap<String, String>,
     strategy: &DedupStrategy,
 ) -> anyhow::Result<Vec<ProposedInstance>> {
-    match strategy {
+    match effective_strategy(strategy).as_ref() {
         DedupStrategy::NormalizedString => {
             Ok(filter_already_present(instances, existing, identity_props))
         }
@@ -440,7 +476,7 @@ pub async fn resolve_already_present_with_strategy(
     identity_props: &HashMap<String, String>,
     strategy: &DedupStrategy,
 ) -> anyhow::Result<Vec<(ProposedInstance, Resolution)>> {
-    match strategy {
+    match effective_strategy(strategy).as_ref() {
         DedupStrategy::NormalizedString => {
             Ok(resolve_already_present(instances, existing, identity_props))
         }
@@ -449,6 +485,134 @@ pub async fn resolve_already_present_with_strategy(
                 .await
         }
     }
+}
+
+/// Deterministic dedup safety-net (pure): drop proposed instances whose
+/// (class, identity-value) already exists in the graph, compared under
+/// [`normalize_identity`]. This is the hard guarantee behind the soft
+/// `existing` hint in [`build_interpretation_input`] — even if the model
+/// re-proposes a known item, it never becomes a new instance.
+///
+/// This is the **`DedupStrategy::NormalizedString`** implementation, not a
+/// separate/legacy path: `run_interpretation` always dedups through
+/// [`filter_already_present_with_strategy`](super::filter_already_present_with_strategy),
+/// which calls this for the (default) string strategy and the embedding path
+/// for `DedupStrategy::Semantic`. No production caller invokes this directly.
+///
+/// `existing` is the id-keyed [`ExistingInstances`] source of truth; the
+/// per-class identity values are projected from it here. `identity_props` maps
+/// a class's local name to the NAME of its declared identity property. An
+/// instance whose class has no identity property is always kept (no dedup);
+/// likewise one missing that property's value.
+///
+/// Filters **in place**: the surviving instances keep the LLM's emission order,
+/// which is what the `new:<Class>:<n>` relation ordinals in
+/// [`plan_interpretation_ops_with_context`] resolve against.
+///
+/// Thin wrapper over [`resolve_already_present`] that keeps only the
+/// [`Resolution::Keep`] instances — the historical contract. New callers that
+/// need ordinals to survive dedup use `resolve_already_present` directly.
+pub fn filter_already_present(
+    instances: Vec<ProposedInstance>,
+    existing: &ExistingInstances,
+    identity_props: &HashMap<String, String>,
+) -> Vec<ProposedInstance> {
+    resolve_already_present(instances, existing, identity_props)
+        .into_iter()
+        .filter_map(|(inst, r)| matches!(r, Resolution::Keep).then_some(inst))
+        .collect()
+}
+
+/// Tagging core behind [`filter_already_present`]: classify every proposed
+/// instance as [`Resolution::Keep`] / `DupOfExisting` / `DupOfEarlier` while
+/// preserving the input order **and length** — nothing is dropped. This is what
+/// lets the planner index EVERY emitted item for `new:<Class>:<n>` ordinals
+/// even though duplicates never get written (James #883: dedup that *removes*
+/// items shifts later ordinals).
+///
+/// - A *trusted* id (one the graph holds) is an explicit upsert → `Keep`.
+/// - A class with no declared identity, or a proposal missing that identity's
+///   value, can't be deduped → `Keep`.
+/// - Otherwise, under [`normalize_identity`]: a match against a pre-existing
+///   graph instance → `DupOfExisting(that base)`; a match against an *earlier*
+///   kept proposal in this response → `DupOfEarlier(its index)`; else `Keep`
+///   (and remembered so a later copy dedups against it).
+pub fn resolve_already_present(
+    instances: Vec<ProposedInstance>,
+    existing: &ExistingInstances,
+    identity_props: &HashMap<String, String>,
+) -> Vec<(ProposedInstance, Resolution)> {
+    // Pre-existing graph identities → the base id that owns them, per class,
+    // under identity normalization. First writer of a normalized value wins.
+    let mut existing_norm_to_id: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (class, rows) in instances_by_class(existing) {
+        let entry = existing_norm_to_id.entry(class).or_default();
+        for row in rows {
+            entry
+                .entry(normalize_identity(&row.title))
+                .or_insert_with(|| row.id.clone());
+        }
+    }
+    // (class, normalized identity) → index of the first KEPT proposal in this
+    // response, so a later same-key proposal becomes `DupOfEarlier`.
+    let mut seen_in_response: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut out = Vec::with_capacity(instances.len());
+    for (idx, inst) in instances.into_iter().enumerate() {
+        // Trusted id (graph holds it) = explicit upsert → keep it verbatim.
+        if inst
+            .id
+            .as_deref()
+            .is_some_and(|id| existing.contains_key(id))
+        {
+            out.push((inst, Resolution::Keep));
+            continue;
+        }
+        let Some(idp_name) = identity_props.get(&inst.class) else {
+            out.push((inst, Resolution::Keep));
+            continue;
+        };
+        let Some(value) = inst.props.get(idp_name).and_then(|v| v.as_str()) else {
+            out.push((inst, Resolution::Keep));
+            continue;
+        };
+        let normalized = normalize_identity(value);
+        // Prefer a pre-existing graph match (a stable base) over an earlier
+        // in-response one — a second copy of an already-present identity should
+        // still point at the real node.
+        if let Some(existing_id) = existing_norm_to_id
+            .get(&inst.class)
+            .and_then(|m| m.get(&normalized))
+            .cloned()
+        {
+            log::debug!(
+                "interpretation: already-present {} '{}' → dup of {}",
+                inst.class,
+                value,
+                existing_id
+            );
+            out.push((inst, Resolution::DupOfExisting(existing_id)));
+            continue;
+        }
+        if let Some(first_idx) = seen_in_response
+            .get(&inst.class)
+            .and_then(|m| m.get(&normalized))
+            .copied()
+        {
+            log::debug!(
+                "interpretation: {} '{}' duplicates earlier proposal #{first_idx}",
+                inst.class,
+                value,
+            );
+            out.push((inst, Resolution::DupOfEarlier(first_idx)));
+            continue;
+        }
+        seen_in_response
+            .entry(inst.class.clone())
+            .or_default()
+            .insert(normalized, idx);
+        out.push((inst, Resolution::Keep));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -522,6 +686,7 @@ mod tests {
             title: "Ship the MVP".to_string(),
             class: "Task".to_string(),
             properties: BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let mut identity_props = HashMap::new();
         identity_props.insert("Task".to_string(), "title".to_string());
@@ -731,6 +896,7 @@ mod tests {
             title: "Ship the MVP".to_string(),
             class: "Task".to_string(),
             properties: BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let string_res: Vec<Resolution> =
             resolve_already_present(proposed_str, &existing, &identity_props)
@@ -782,6 +948,165 @@ mod tests {
             semantic_res, string_res,
             "semantic tagging precedence must match the string path exactly"
         );
+    }
+
+    // A fresh executor has no embedding model: a semantic pass compares strings instead of
+    // failing the whole interpretation on the embed.
+    #[tokio::test]
+    async fn a_semantic_pass_without_its_embedding_model_compares_strings() {
+        crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
+        let proposed = parse_interpretation_response(
+            r#"[
+              {"class":"Task","title":"  ship   the   mvp  "},
+              {"class":"Task","title":"Write the docs"}
+            ]"#,
+        )
+        .unwrap();
+        let existing = existing_by_identity(&[("Task", "ship the MVP")]);
+        let mut identity_props = HashMap::new();
+        identity_props.insert("Task".to_string(), "title".to_string());
+        let semantic = DedupStrategy::Semantic {
+            model: "not-registered".into(),
+            threshold: 0.9,
+        };
+
+        let kept = filter_already_present_with_strategy(
+            proposed.clone(),
+            &existing,
+            &identity_props,
+            &semantic,
+        )
+        .await
+        .unwrap();
+        let titles: Vec<&str> = kept
+            .iter()
+            .filter_map(|i| i.props.get("title").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(titles, vec!["Write the docs"]);
+        let tagged =
+            resolve_already_present_with_strategy(proposed, &existing, &identity_props, &semantic)
+                .await
+                .unwrap();
+        assert_eq!(tagged.len(), 2);
+    }
+
+    /// An EMBEDDING model `name` on a mock endpoint that embeds every text to one vector,
+    /// loaded; and that mock, expecting `hits` batches.
+    async fn same_vector_embedder(
+        server: &mut mockito::ServerGuard,
+        name: &str,
+        hits: usize,
+    ) -> (String, mockito::Mock) {
+        let mock = server
+            .mock("POST", "/v1/embeddings")
+            .with_body_from_request(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let n = body["input"].as_array().map_or(1, Vec::len);
+                serde_json::json!({
+                    "data": (0..n)
+                        .map(|i| serde_json::json!({ "index": i, "embedding": [1.0, 0.0] }))
+                        .collect::<Vec<_>>(),
+                })
+                .to_string()
+                .into_bytes()
+            })
+            .expect(hits)
+            .create_async()
+            .await;
+        let endpoint = crate::types::Endpoint {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: format!("{name}-server"),
+            kind: crate::types::EndpointKind::LlamaServer,
+            base_url: url::Url::parse(&server.url()).unwrap(),
+            api_key: crate::secret::Secret::new(""),
+            capabilities: vec![crate::types::AiCapability::Embeddings],
+            max_num_ctx: None,
+            request_timeout_secs: None,
+            max_concurrent: None,
+            managed: false,
+            health: Default::default(),
+        };
+        crate::db::Ad4mDb::with_global_instance(|db| db.insert_endpoint(&endpoint)).unwrap();
+        let id = crate::db::Ad4mDb::with_global_instance(|db| {
+            db.add_model(&crate::types::ModelInput {
+                name: name.into(),
+                model_type: crate::types::ModelType::Embedding,
+                endpoint_id: endpoint.id.clone(),
+                remote_model: "nomic-embed-text-v1.5".into(),
+                native_tools: None,
+            })
+        })
+        .unwrap();
+        crate::ai_service::AIService::global_instance()
+            .await
+            .unwrap()
+            .reload_model(id.clone())
+            .await
+            .unwrap();
+        (id, mock)
+    }
+
+    // A threshold is set for the model a pass names: another model's similarities do not
+    // compare to it. So a pass whose model is missing compares strings, even when other
+    // embedding models are there, and never drops a proposal by another model's vectors.
+    #[tokio::test]
+    async fn a_semantic_pass_without_its_model_compares_strings_not_another_models_vectors() {
+        crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
+        crate::ai_service::AIService::init_global_instance()
+            .await
+            .unwrap();
+        let proposed = parse_interpretation_response(
+            r#"[
+              {"class":"Task","title":"  ship   the   mvp  "},
+              {"class":"Task","title":"Write the docs"}
+            ]"#,
+        )
+        .unwrap();
+        let existing = existing_by_identity(&[("Task", "ship the MVP")]);
+        let mut identity_props = HashMap::new();
+        identity_props.insert("Task".to_string(), "title".to_string());
+        let titles = |kept: &[ProposedInstance]| -> Vec<String> {
+            kept.iter()
+                .filter_map(|i| i.props.get("title").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect()
+        };
+
+        // The default embedding model embeds every text to one vector, so with it
+        // "Write the docs" would be a duplicate too. It is called once: by the pass that
+        // names it.
+        let mut server = mockito::Server::new_async().await;
+        let (id, embedder) = same_vector_embedder(&mut server, "embed", 1).await;
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.set_default_model(crate::types::ModelType::Embedding, &id)
+        })
+        .unwrap();
+
+        let missing = DedupStrategy::Semantic {
+            model: "interpretation-embed".into(),
+            threshold: 0.9,
+        };
+        let kept = filter_already_present_with_strategy(
+            proposed.clone(),
+            &existing,
+            &identity_props,
+            &missing,
+        )
+        .await
+        .unwrap();
+        assert_eq!(titles(&kept), vec!["Write the docs"]);
+
+        let named = DedupStrategy::Semantic {
+            model: "embed".into(),
+            threshold: 0.9,
+        };
+        let kept =
+            filter_already_present_with_strategy(proposed, &existing, &identity_props, &named)
+                .await
+                .unwrap();
+        assert!(titles(&kept).is_empty(), "{:?}", titles(&kept));
+        embedder.assert_async().await;
     }
 
     #[tokio::test]
@@ -846,6 +1171,7 @@ mod tests {
             title: "Ship the MVP".to_string(),
             class: "Task".to_string(),
             properties: BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let mut identity_props = HashMap::new();
         identity_props.insert("Task".to_string(), "title".to_string());
@@ -900,6 +1226,7 @@ mod tests {
             title: "Ship the MVP".to_string(),
             class: "Task".to_string(),
             properties: BTreeMap::new(),
+            updated_at: String::new(),
         }]);
         let kept = filter_already_present(proposed, &existing_trusted, &identity_props);
         assert_eq!(kept.len(), 1, "a trusted id bypasses dedup; got {kept:#?}");
@@ -940,132 +1267,4 @@ mod tests {
         "intra-response duplicates must be dropped after the first occurrence; got {kept_titles:?}"
     );
     }
-}
-
-/// Deterministic dedup safety-net (pure): drop proposed instances whose
-/// (class, identity-value) already exists in the graph, compared under
-/// [`normalize_identity`]. This is the hard guarantee behind the soft
-/// `existing` hint in [`build_interpretation_input`] — even if the model
-/// re-proposes a known item, it never becomes a new instance.
-///
-/// This is the **`DedupStrategy::NormalizedString`** implementation, not a
-/// separate/legacy path: `run_interpretation` always dedups through
-/// [`filter_already_present_with_strategy`](super::filter_already_present_with_strategy),
-/// which calls this for the (default) string strategy and the embedding path
-/// for `DedupStrategy::Semantic`. No production caller invokes this directly.
-///
-/// `existing` is the id-keyed [`ExistingInstances`] source of truth; the
-/// per-class identity values are projected from it here. `identity_props` maps
-/// a class's local name to the NAME of its declared identity property. An
-/// instance whose class has no identity property is always kept (no dedup);
-/// likewise one missing that property's value.
-///
-/// Filters **in place**: the surviving instances keep the LLM's emission order,
-/// which is what the `new:<Class>:<n>` relation ordinals in
-/// [`plan_interpretation_ops_with_context`] resolve against.
-///
-/// Thin wrapper over [`resolve_already_present`] that keeps only the
-/// [`Resolution::Keep`] instances — the historical contract. New callers that
-/// need ordinals to survive dedup use `resolve_already_present` directly.
-pub fn filter_already_present(
-    instances: Vec<ProposedInstance>,
-    existing: &ExistingInstances,
-    identity_props: &HashMap<String, String>,
-) -> Vec<ProposedInstance> {
-    resolve_already_present(instances, existing, identity_props)
-        .into_iter()
-        .filter_map(|(inst, r)| matches!(r, Resolution::Keep).then_some(inst))
-        .collect()
-}
-
-/// Tagging core behind [`filter_already_present`]: classify every proposed
-/// instance as [`Resolution::Keep`] / `DupOfExisting` / `DupOfEarlier` while
-/// preserving the input order **and length** — nothing is dropped. This is what
-/// lets the planner index EVERY emitted item for `new:<Class>:<n>` ordinals
-/// even though duplicates never get written (James #883: dedup that *removes*
-/// items shifts later ordinals).
-///
-/// - A *trusted* id (one the graph holds) is an explicit upsert → `Keep`.
-/// - A class with no declared identity, or a proposal missing that identity's
-///   value, can't be deduped → `Keep`.
-/// - Otherwise, under [`normalize_identity`]: a match against a pre-existing
-///   graph instance → `DupOfExisting(that base)`; a match against an *earlier*
-///   kept proposal in this response → `DupOfEarlier(its index)`; else `Keep`
-///   (and remembered so a later copy dedups against it).
-pub fn resolve_already_present(
-    instances: Vec<ProposedInstance>,
-    existing: &ExistingInstances,
-    identity_props: &HashMap<String, String>,
-) -> Vec<(ProposedInstance, Resolution)> {
-    // Pre-existing graph identities → the base id that owns them, per class,
-    // under identity normalization. First writer of a normalized value wins.
-    let mut existing_norm_to_id: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for (class, rows) in instances_by_class(existing) {
-        let entry = existing_norm_to_id.entry(class).or_default();
-        for row in rows {
-            entry
-                .entry(normalize_identity(&row.title))
-                .or_insert_with(|| row.id.clone());
-        }
-    }
-    // (class, normalized identity) → index of the first KEPT proposal in this
-    // response, so a later same-key proposal becomes `DupOfEarlier`.
-    let mut seen_in_response: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    let mut out = Vec::with_capacity(instances.len());
-    for (idx, inst) in instances.into_iter().enumerate() {
-        // Trusted id (graph holds it) = explicit upsert → keep it verbatim.
-        if inst
-            .id
-            .as_deref()
-            .is_some_and(|id| existing.contains_key(id))
-        {
-            out.push((inst, Resolution::Keep));
-            continue;
-        }
-        let Some(idp_name) = identity_props.get(&inst.class) else {
-            out.push((inst, Resolution::Keep));
-            continue;
-        };
-        let Some(value) = inst.props.get(idp_name).and_then(|v| v.as_str()) else {
-            out.push((inst, Resolution::Keep));
-            continue;
-        };
-        let normalized = normalize_identity(value);
-        // Prefer a pre-existing graph match (a stable base) over an earlier
-        // in-response one — a second copy of an already-present identity should
-        // still point at the real node.
-        if let Some(existing_id) = existing_norm_to_id
-            .get(&inst.class)
-            .and_then(|m| m.get(&normalized))
-            .cloned()
-        {
-            log::debug!(
-                "interpretation: already-present {} '{}' → dup of {}",
-                inst.class,
-                value,
-                existing_id
-            );
-            out.push((inst, Resolution::DupOfExisting(existing_id)));
-            continue;
-        }
-        if let Some(first_idx) = seen_in_response
-            .get(&inst.class)
-            .and_then(|m| m.get(&normalized))
-            .copied()
-        {
-            log::debug!(
-                "interpretation: {} '{}' duplicates earlier proposal #{first_idx}",
-                inst.class,
-                value,
-            );
-            out.push((inst, Resolution::DupOfEarlier(first_idx)));
-            continue;
-        }
-        seen_in_response
-            .entry(inst.class.clone())
-            .or_default()
-            .insert(normalized, idx);
-        out.push((inst, Resolution::Keep));
-    }
-    out
 }

@@ -44,7 +44,9 @@ pnpm install && pnpm build-dapp && (cd core && pnpm install) && pnpm run build-d
 ```
 
 Expected: a `Finished` line for the `release` profile at the end. The first
-build takes 30 to 90 minutes; later ones reuse `target/`. Install it under
+build takes 30 to 90 minutes; later ones reuse `target/`, and
+`build-deno-snapshot` skips the snapshot when its inputs did not change
+(`FORCE_DENO_SNAPSHOT=1` makes it anyway). Install it under
 the commit it was built from:
 
 ```bash
@@ -53,6 +55,35 @@ sha=$(git rev-parse --short HEAD) && install -D -m 0755 -t ~/.local/share/ad4m/r
 
 Expected: no output. `readlink ~/.local/share/ad4m/current` prints
 `releases/<sha>`.
+
+### Or download a release build
+
+Each release on GitHub carries the headless executor for Linux x86_64
+(`ad4m-cli-executor-linux-<version>-x64`) and macOS on Apple silicon
+(`ad4m-cli-executor-macos-<version>-aarch64`), each with a `.sha256` file
+beside it. There is no macOS Intel and no Windows build. Download the
+binary and its `.sha256` into one directory and check it there:
+
+```bash
+sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256
+```
+
+On macOS: `shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256`.
+Expected: `ad4m-cli-executor-...: OK`. Anything else is a damaged or altered
+download; do not run it. Then install it under its version. On Linux:
+
+```bash
+v=<version> && install -D -m 0755 ad4m-cli-executor-linux-$v-x64 ~/.local/share/ad4m/releases/$v/ad4m-executor && ln -sfn releases/$v ~/.local/share/ad4m/current
+```
+
+On macOS (its `install` has no `-D`):
+
+```bash
+v=<version> && mkdir -p ~/.local/share/ad4m/releases/$v && install -m 0755 ad4m-cli-executor-macos-$v-aarch64 ~/.local/share/ad4m/releases/$v/ad4m-executor && ln -sfn releases/$v ~/.local/share/ad4m/current
+```
+
+The release build already holds the dapp and the Deno snapshot; the steps
+below are the same for both.
 
 ## First-time setup
 

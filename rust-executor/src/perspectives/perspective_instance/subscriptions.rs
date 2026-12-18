@@ -4,14 +4,33 @@
 //! A child module of `perspective_instance` so it can reach the private
 //! subscription registry without widening its visibility.
 
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
+use futures::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Semaphore;
 
 use super::{PerspectiveInstance, SubscribedQuery};
 use crate::agent::{did_for_context, AgentContext};
 use crate::events::{Audience, Event, Topic};
 use crate::pubsub::get_global_pubsub;
+
+/// A subscribe call named an id that a subscription on the perspective already has.
+#[derive(Debug)]
+pub struct SubscriptionIdTaken(pub String);
+
+impl std::fmt::Display for SubscriptionIdTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Subscription id {} is already in use on this perspective",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SubscriptionIdTaken {}
 
 impl PerspectiveInstance {
     /// Resync after a revision gap (`perspective.resyncSubscription`): the
@@ -30,29 +49,34 @@ impl PerspectiveInstance {
         Some((query.revision, query.last_result.clone()))
     }
 
-    /// Register `query` under a new id, then compute its first result with
-    /// `first_result`. Registering first means a write that lands meanwhile
-    /// is still checked, and reported. Until the first result is stored,
-    /// `last_result` is empty, so an update published before then carries
-    /// the whole `result`. Returns the id, and the revision and result the
-    /// subscribe reply carries: revision 0 and the first result, or the
-    /// newer revision a check already published.
+    /// Register `query` under `id`, the client's, then compute its first
+    /// result with `first_result`. Registering first means a write that lands
+    /// meanwhile is still checked, and reported. Until the first result is
+    /// stored, `last_result` is empty, so an update published before then
+    /// carries the whole `result`. Returns the id, and the revision and result
+    /// the subscribe reply carries: revision 0 and the first result, or the
+    /// newer revision a check already published. An `id` already registered on
+    /// this perspective, by any connection, fails with [`SubscriptionIdTaken`]
+    /// and registers nothing.
     pub(super) async fn open_subscription(
         &self,
+        id: String,
         query: SubscribedQuery,
         first_result: impl std::future::Future<Output = Result<String, AnyError>>,
     ) -> Result<(String, u64, String), AnyError> {
-        let id = uuid::Uuid::new_v4().to_string();
-        log::info!(
-            "🔗 subscription {} created for connection {} [{}]",
-            id,
-            query.connection,
-            self.uuid
-        );
-        self.subscribed_queries
-            .lock()
-            .await
-            .insert(id.clone(), query);
+        {
+            let mut queries = self.subscribed_queries.lock().await;
+            if queries.contains_key(&id) {
+                return Err(SubscriptionIdTaken(id).into());
+            }
+            log::debug!(
+                "🔗 subscription {} created for connection {} [{}]",
+                id,
+                query.connection,
+                self.uuid
+            );
+            queries.insert(id.clone(), query);
+        }
         // A call the client cancels (`request.cancel`, or its connection closing) drops this
         // future while the first result computes. Take the subscription out again then, or it
         // stays registered and re-runs on every change for a query nobody holds (#1595).
@@ -114,7 +138,7 @@ impl PerspectiveInstance {
         payload.insert("revision".into(), json!(revision));
         let main = || did_for_context(&AgentContext::main_agent()).ok();
         let subscriber = subscriber.or_else(main);
-        let audience = super::super::event_recipients(&*self.persisted.lock().await)
+        let audience = super::super::event_recipients(&self.persisted.snapshot())
             .into_iter()
             .filter(|owner| Some(owner) == subscriber.as_ref())
             .collect();
@@ -125,6 +149,17 @@ impl PerspectiveInstance {
         )
         .for_connection(connection_id);
         get_global_pubsub().await.publish_event(event);
+    }
+
+    /// The subscriber of each live subscription (a managed agent's DID; `None` for the main
+    /// agent), for the gauges of `GET /metrics`.
+    pub(crate) async fn subscription_subscribers(&self) -> Vec<Option<String>> {
+        self.subscribed_queries
+            .lock()
+            .await
+            .values()
+            .map(|q| q.subscriber.clone())
+            .collect()
     }
 
     /// End one subscription that `connection_id` opened. `false` when there
@@ -153,7 +188,7 @@ impl PerspectiveInstance {
             before - queries.len()
         };
         if removed > 0 {
-            log::info!("🔗 {} subscription(s) dropped [{}]", removed, self.uuid);
+            log::debug!("🔗 {} subscription(s) dropped [{}]", removed, self.uuid);
         }
         removed
     }
@@ -168,8 +203,8 @@ pub(crate) fn result_json(result: &str) -> Value {
 /// The change from `old` to `new`.
 ///
 /// - Model results (`{ instances, totalCount }`): `ids` (the new order, which
-///   also defines membership), `upsert` (instances that are new or differ) and
-///   `totalCount`.
+///   also defines membership), `upsert` (instances that are new or differ) and,
+///   when the query asked for it, `totalCount`.
 /// - Query results (a JSON array of rows): a row has no id, so rows are a
 ///   multiset: `added` and `removed` rows, or `result` when applying them
 ///   would not give the new row order.
@@ -200,17 +235,18 @@ fn model_delta(old: &Value, new: &Value) -> Option<Map<String, Value>> {
             (id, changed.then_some(v))
         })
         .unzip();
-    Some(Map::from_iter([
+    let mut delta = Map::from_iter([
         ("ids".into(), json!(ids)),
         (
             "upsert".into(),
             json!(upsert.into_iter().flatten().collect::<Vec<_>>()),
         ),
-        (
-            "totalCount".into(),
-            new.get("totalCount").cloned().unwrap_or(Value::Null),
-        ),
-    ]))
+    ]);
+    // Present only when the subscription asked for it (`count: true`).
+    if let Some(total) = new.get("totalCount") {
+        delta.insert("totalCount".into(), total.clone());
+    }
+    Some(delta)
 }
 
 fn rows_delta(old: &Value, new: &Value) -> Option<Map<String, Value>> {
@@ -258,6 +294,7 @@ struct UnregisterOnDrop {
     id: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
@@ -272,6 +309,220 @@ impl Drop for UnregisterOnDrop {
                 queries.lock().await.remove(&id);
             });
         }
+    }
+}
+
+/// The web executor's (wasm32) drop: the same, with the task on `crate::rt` (there is no
+/// tokio runtime to ask for).
+#[cfg(target_arch = "wasm32")]
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        if let Ok(mut queries) = self.queries.try_lock() {
+            queries.remove(&id);
+            return;
+        }
+        let queries = self.queries.clone();
+        crate::rt::spawn(async move {
+            queries.lock().await.remove(&id);
+        });
+    }
+}
+
+/// What one re-check of a subscription evaluates. Subscriptions with the same
+/// key get the same result, whoever subscribed: a re-check pass runs each key
+/// once and hands its result to all of them (`check_subscribed_queries`).
+pub(super) fn evaluation_key(
+    query: &str,
+    model: Option<&super::ModelSubscriptionParams>,
+) -> String {
+    match model {
+        Some(params) => format!("model\0{:?}\0{}", params.classes, params.query_json),
+        None => format!("sparql\0{query}"),
+    }
+}
+
+/// Test hook: how many evaluations re-check passes ran, per perspective, and a
+/// gate that holds each of them where it starts.
+#[cfg(test)]
+pub(super) mod evaluations {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
+    use std::time::Duration;
+
+    static EVALUATIONS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
+
+    /// How long a held evaluation waits for its gate to open before it goes on
+    /// (the gate then reports it): a test that never opens it still ends.
+    const HOLD_LIMIT: Duration = Duration::from_secs(30);
+
+    /// Holds every evaluation of one perspective, on the thread that runs it,
+    /// until `open` is called. A test learns that evaluations are in progress
+    /// at the same time from `arrivals`, with no clock.
+    #[derive(Default)]
+    pub(in crate::perspectives) struct Gate {
+        arrived: AtomicUsize,
+        gave_up: AtomicBool,
+        opened: Mutex<bool>,
+        opened_changed: Condvar,
+        arrival: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        /// Hold the evaluations of `perspective_uuid` until the gate opens.
+        pub(in crate::perspectives) fn install(perspective_uuid: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate::default());
+            GATES
+                .lock()
+                .unwrap()
+                .insert(perspective_uuid.to_string(), gate.clone());
+            gate
+        }
+
+        fn hold(&self) {
+            self.arrived.fetch_add(1, Ordering::AcqRel);
+            self.arrival.notify_waiters();
+            let opened = self.opened.lock().unwrap();
+            let (_opened, timeout) = self
+                .opened_changed
+                .wait_timeout_while(opened, HOLD_LIMIT, |opened| !*opened)
+                .unwrap();
+            if timeout.timed_out() {
+                self.gave_up.store(true, Ordering::Release);
+            }
+        }
+
+        /// Resolve once `n` evaluations are held at once.
+        pub(in crate::perspectives) async fn arrivals(&self, n: usize) {
+            loop {
+                let arrival = self.arrival.notified();
+                tokio::pin!(arrival);
+                arrival.as_mut().enable();
+                if self.arrived.load(Ordering::Acquire) >= n {
+                    return;
+                }
+                arrival.await;
+            }
+        }
+
+        pub(in crate::perspectives) fn open(&self) {
+            *self.opened.lock().unwrap() = true;
+            self.opened_changed.notify_all();
+        }
+
+        /// Whether a held evaluation waited out `HOLD_LIMIT` with the gate shut.
+        pub(in crate::perspectives) fn gave_up(&self) -> bool {
+            self.gave_up.load(Ordering::Acquire)
+        }
+    }
+
+    pub(in crate::perspectives) fn note(perspective_uuid: &str) {
+        *EVALUATIONS
+            .lock()
+            .unwrap()
+            .entry(perspective_uuid.to_string())
+            .or_default() += 1;
+        let gate = GATES.lock().unwrap().get(perspective_uuid).cloned();
+        if let Some(gate) = gate {
+            gate.hold();
+        }
+    }
+
+    pub(in crate::perspectives) fn count(perspective_uuid: &str) -> usize {
+        EVALUATIONS
+            .lock()
+            .unwrap()
+            .get(perspective_uuid)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The most subscription re-checks that run at once in the executor.
+const MAX_CONCURRENT_RECHECKS: usize = 8;
+
+/// How many re-checks run at once across all perspectives: one per core,
+/// at most [`MAX_CONCURRENT_RECHECKS`]. A perspective can hold many
+/// subscriptions, each perspective runs its own passes, and each running
+/// re-check holds a thread of the blocking pool the executor shares.
+pub(super) fn recheck_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_CONCURRENT_RECHECKS)
+}
+
+/// The executor's re-check slots, shared by every perspective's passes.
+pub(super) static RECHECK_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(recheck_concurrency())));
+
+/// Run one pass's subscription re-checks off the async workers, each
+/// holding a permit of `slots` while it runs, and return their outputs in
+/// the order they finish.
+///
+/// A re-check reads the SPARQL store synchronously: a raw SPARQL
+/// subscription through `query_arbitrary`, a model subscription in parts
+/// of `execute_model_query`. Each re-check runs on a blocking-pool thread
+/// that drives its future with `Handle::block_on`, so the store work never
+/// holds an async worker, nor the task that runs the perspective's
+/// background loops (`start_background_tasks` joins them on one task).
+/// A re-check is spawned only once it holds a permit, so all passes of all
+/// perspectives together run at most `slots`' permits of re-checks; one
+/// that panics is logged and yields nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn run_rechecks<T: Send + 'static>(
+    checks: Vec<BoxFuture<'static, T>>,
+    slots: &Arc<Semaphore>,
+) -> Vec<T> {
+    let runtime = tokio::runtime::Handle::current();
+    let mut running = tokio::task::JoinSet::new();
+    let mut outputs = Vec::with_capacity(checks.len());
+    for check in checks {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the re-check semaphore is never closed");
+        running.spawn_blocking(blocking_check(runtime.clone(), permit, check));
+    }
+    while let Some(joined) = running.join_next().await {
+        match joined {
+            Ok(output) => outputs.push(output),
+            Err(e) => log::error!("❌ 🔗 subscription re-check failed: {}", e),
+        }
+    }
+    outputs
+}
+
+/// The web executor's (wasm32) `run_rechecks`: one thread and no blocking pool, so the
+/// re-checks run here, one after another, each holding a permit of `slots` while it runs
+/// (the slots are shared with every other perspective's passes, as on native).
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn run_rechecks<T: Send + 'static>(
+    checks: Vec<BoxFuture<'static, T>>,
+    slots: &Arc<Semaphore>,
+) -> Vec<T> {
+    let mut outputs = Vec::with_capacity(checks.len());
+    for check in checks {
+        // `acquire` fails only on a closed semaphore, and this one is never closed.
+        let _permit = slots.acquire().await;
+        outputs.push(check.await);
+    }
+    outputs
+}
+
+/// One check as the closure a blocking-pool thread runs: it drives `check` on
+/// `runtime` and holds `permit` until the check ends.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn blocking_check<T: Send + 'static>(
+    runtime: tokio::runtime::Handle,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    check: BoxFuture<'static, T>,
+) -> impl FnOnce() -> T + Send + 'static {
+    move || {
+        let _permit = permit;
+        runtime.block_on(check)
     }
 }
 
@@ -349,7 +600,7 @@ mod tests {
     const TODO_SDNA: &str = r#"{
       "target_class": "test://Todo",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
       ],
       "properties": [
         {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -398,13 +649,27 @@ mod tests {
         let (mut p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
         let query = r#"{"includeUnverified": true}"#.to_string();
         let (id, _, initial) = p
-            .model_subscribe_and_query("Todo".into(), query.clone(), "c".into(), None)
+            .model_subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                "Todo".into(),
+                query.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
             .await
             .unwrap();
         let initial: Value = serde_json::from_str(&initial).unwrap();
         assert_eq!(initial["instances"], json!([]));
+        assert!(initial.get("totalCount").is_none(), "{initial}");
 
-        add(&mut p, "test://t1", "rdf://type", "test://Todo").await;
+        add(
+            &mut p,
+            "test://t1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        )
+        .await;
         add(&mut p, "test://t1", "test://title", "literal://string:one").await;
         let updates = updates_after_check(&p, &id).await;
         assert_eq!(updates.len(), 1, "{updates:?}");
@@ -422,7 +687,13 @@ mod tests {
         // Nothing changed: no update, revision stays.
         assert!(updates_after_check(&p, &id).await.is_empty());
 
-        add(&mut p, "test://t2", "rdf://type", "test://Todo").await;
+        add(
+            &mut p,
+            "test://t2",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        )
+        .await;
         add(&mut p, "test://t2", "test://title", "literal://string:two").await;
         let u = &updates_after_check(&p, &id).await[0];
         assert_eq!(u["revision"], json!(2));
@@ -432,7 +703,10 @@ mod tests {
             "t1 is unchanged: {u}"
         );
         assert_eq!(u["upsert"][0]["id"], json!("test://t2"));
-        assert_eq!(u["totalCount"], json!(2));
+        assert!(
+            u.get("totalCount").is_none(),
+            "no totalCount unless the subscription asked for it: {u}"
+        );
     }
 
     #[tokio::test]
@@ -440,7 +714,13 @@ mod tests {
         let (mut p, _, _) = setup_perspective_no_llm(&[]).await;
         let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
         let (id, _, _) = p
-            .subscribe_and_query(q.clone(), "c".into(), None)
+            .subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                q.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
             .await
             .unwrap();
         let (revision, result) = p.subscription_state(&id, "c").await.unwrap();
@@ -461,6 +741,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_subscription_takes_the_id_its_caller_gives() {
+        let (p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
+        let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
+        let (id, revision, _) = p
+            .subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                q.clone(),
+                "client-minted".into(),
+                "c".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!((id.as_str(), revision), ("client-minted", 0));
+        assert!(p.subscription_state("client-minted", "c").await.is_some());
+
+        let (id, _, _) = p
+            .model_subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                "Todo".into(),
+                "{}".into(),
+                "client-minted-model".into(),
+                "c".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(id, "client-minted-model");
+        assert!(p
+            .subscription_state("client-minted-model", "c")
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn an_id_already_registered_is_refused_and_registers_nothing() {
+        let (p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
+        let held = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
+        p.subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            held.clone(),
+            "taken".into(),
+            "c".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        // Any connection's id counts, whichever kind of live query asks for it.
+        for connection in ["c", "other"] {
+            let err = p
+                .subscribe_and_query(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    "SELECT ?s WHERE { ?s <test://q> ?o }".into(),
+                    "taken".into(),
+                    connection.into(),
+                    None,
+                )
+                .await
+                .expect_err("the id is taken");
+            assert!(
+                err.downcast_ref::<super::SubscriptionIdTaken>().is_some(),
+                "{err}"
+            );
+            let err = p
+                .model_subscribe_and_query(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    "Todo".into(),
+                    "{}".into(),
+                    "taken".into(),
+                    connection.into(),
+                    None,
+                )
+                .await
+                .expect_err("the id is taken");
+            assert!(
+                err.downcast_ref::<super::SubscriptionIdTaken>().is_some(),
+                "{err}"
+            );
+        }
+        let queries = p.subscribed_queries.lock().await;
+        assert_eq!(queries.len(), 1, "nothing else registered");
+        let kept = &queries["taken"];
+        assert_eq!(
+            (kept.query.as_str(), kept.connection.as_str()),
+            (held.as_str(), "c")
+        );
+        assert!(
+            kept.model_query_params.is_none(),
+            "the first one is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dispose_after_the_open_completed_ends_it() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
+        p.subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            q.clone(),
+            "mine".into(),
+            "c".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        // The client gave up on the call after the executor answered: it releases the
+        // id it minted, without the reply.
+        assert!(p.dispose_query_subscription("mine", "c").await);
+        assert!(p.subscribed_queries.lock().await.is_empty());
+        // The id is free again.
+        p.subscribe_and_query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            q,
+            "mine".into(),
+            "c".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_write_while_the_first_result_is_computed_is_reported() {
         let (p, _, _) = setup_perspective_no_llm(&[]).await;
         let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
@@ -476,7 +878,10 @@ mod tests {
                 .await;
             Ok(stale)
         };
-        let (id, revision, result) = p.open_subscription(query, first_result).await.unwrap();
+        let (id, revision, result) = p
+            .open_subscription("s".into(), query, first_result)
+            .await
+            .unwrap();
         assert_eq!(revision, 1, "the reply carries the write");
         assert_eq!(super::result_json(&result).as_array().unwrap().len(), 1);
         assert_eq!(p.subscription_state(&id, "c").await.unwrap().0, 1);
@@ -487,7 +892,13 @@ mod tests {
         let (mut p, _, _) = setup_perspective_no_llm(&[]).await;
         let q = "SELECT ?s ?o WHERE { ?s <test://p> ?o }".to_string();
         let (first, _, _) = p
-            .subscribe_and_query(q.clone(), "c".into(), None)
+            .subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                q.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
             .await
             .unwrap();
         add(&mut p, "test://a", "test://p", "test://b").await;
@@ -496,7 +907,16 @@ mod tests {
             json!(1)
         );
 
-        let (second, _, _) = p.subscribe_and_query(q, "c".into(), None).await.unwrap();
+        let (second, _, _) = p
+            .subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                q,
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
+            .await
+            .unwrap();
         assert_ne!(first, second, "not shared");
         assert_eq!(p.subscription_state(&second, "c").await.unwrap().0, 0);
     }
@@ -505,7 +925,13 @@ mod tests {
     async fn a_prolog_live_query_is_refused_and_not_registered() {
         let (p, _, _) = setup_perspective_no_llm(&[]).await;
         let err = p
-            .subscribe_and_query(r#"triple(X, _, "test://b")."#.into(), "c".into(), None)
+            .subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                r#"triple(X, _, "test://b")."#.into(),
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
             .await
             .expect_err("a Prolog live query is refused");
         assert_eq!(err.to_string(), super::super::PROLOG_LIVE_QUERY_UNSUPPORTED);
@@ -522,8 +948,8 @@ mod tests {
         );
         // The client cancels (or its connection closes) while the first
         // result is still being computed: the call future is dropped (#1595).
-        let never = std::future::pending::<Result<String, deno_core::error::AnyError>>();
-        let opening = p.open_subscription(query, never);
+        let never = std::future::pending::<Result<String, anyhow::Error>>();
+        let opening = p.open_subscription("s".into(), query, never);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), opening)
                 .await
@@ -544,7 +970,11 @@ mod tests {
         );
         let (computed, first_result) = tokio::sync::oneshot::channel();
         let mut opening =
-            Box::pin(p.open_subscription(query, async move { first_result.await.unwrap() }));
+            Box::pin(p.open_subscription(
+                "s".into(),
+                query,
+                async move { first_result.await.unwrap() },
+            ));
         let short = std::time::Duration::from_millis(20);
         assert!(tokio::time::timeout(short, opening.as_mut()).await.is_err());
         // A check of the live queries holds the registry as the first result comes in,
@@ -559,5 +989,102 @@ mod tests {
         drop(held);
         tokio::time::sleep(short).await;
         assert!(p.subscribed_queries.lock().await.is_empty());
+    }
+
+    // ── Re-check passes ─────────────────────────────────────────────────
+
+    /// A pass never runs more re-checks at once than its semaphore has
+    /// permits, and every re-check's output comes back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_runs_at_most_its_limit_of_rechecks_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let checks = (0..20usize)
+            .map(|i| {
+                let (running, peak) = (running.clone(), peak.clone());
+                Box::pin(async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    i
+                }) as futures::future::BoxFuture<'static, usize>
+            })
+            .collect();
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut outputs = super::run_rechecks(checks, &slots).await;
+
+        outputs.sort();
+        assert_eq!(outputs, (0..20).collect::<Vec<_>>());
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+    }
+
+    /// Two passes running at once share one semaphore: together they never
+    /// run more re-checks than it has permits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn passes_together_run_at_most_the_semaphore_s_permits_of_rechecks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let pass = |first: usize| {
+            (first..first + 10)
+                .map(|i| {
+                    let (running, peak) = (running.clone(), peak.clone());
+                    Box::pin(async move {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        i
+                    }) as futures::future::BoxFuture<'static, usize>
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(3));
+        let (a, b) = tokio::join!(
+            super::run_rechecks(pass(0), &slots),
+            super::run_rechecks(pass(10), &slots)
+        );
+
+        let mut outputs = [a, b].concat();
+        outputs.sort();
+        assert_eq!(outputs, (0..20).collect::<Vec<_>>());
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+    }
+
+    /// A re-check runs on a blocking-pool thread, not on an async worker.
+    #[tokio::test]
+    async fn a_recheck_runs_off_the_async_workers() {
+        let caller = std::thread::current().id();
+        let check = Box::pin(async { std::thread::current().id() })
+            as futures::future::BoxFuture<'static, std::thread::ThreadId>;
+
+        let ran_on = super::run_rechecks(vec![check], &super::RECHECK_SLOTS).await;
+
+        assert_eq!(ran_on.len(), 1);
+        assert_ne!(ran_on[0], caller);
+    }
+
+    /// A re-check that panics yields nothing; the rest of the pass is kept.
+    #[tokio::test]
+    async fn a_panicking_recheck_drops_only_its_own_output() {
+        let checks: Vec<futures::future::BoxFuture<'static, u8>> = vec![
+            Box::pin(async { 1 }),
+            Box::pin(async { panic!("re-check failed") }),
+            Box::pin(async { 3 }),
+        ];
+
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let mut outputs = super::run_rechecks(checks, &slots).await;
+
+        outputs.sort();
+        assert_eq!(outputs, vec![1, 3]);
     }
 }

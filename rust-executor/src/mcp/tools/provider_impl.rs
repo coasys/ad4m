@@ -6,8 +6,6 @@
 //! `call_tool_by_name`) which live in `harness_bridge.rs`. The provider
 //! itself has no policy — filtering (e.g. read-only) is caller-composed via
 //! `FilteredProvider`, not baked in here.
-//!
-//! Design: [[planning/llm-harness-design-2026-08-21-v3.md]] §6.
 
 use super::Ad4mMcpHandler;
 use crate::ai_service::harness::provider::{ToolProvider, ToolSchema};
@@ -39,7 +37,8 @@ impl ToolProvider for Ad4mToolProvider {
         // Re-read on every call — dynamic per-class tools reflect the
         // currently-registered SHACL shape, so a class registration mid-pass
         // is visible on the next loop iteration. `handler.list_tool_schemas`
-        // does the merge (static router + dynamic per-class).
+        // applies the context's `dynamic_class_tools` rule (static router +
+        // per-class tools only while the flag is on).
         self.handler.list_tool_schemas().await
     }
 

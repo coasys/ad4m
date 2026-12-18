@@ -1,18 +1,19 @@
 use std::path;
 use std::sync::{Arc, Mutex};
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 
-use crate::db::Ad4mDb;
 use crate::types::domain::Perspective;
 use crate::types::{Agent, AgentStatus};
 use crate::types::{Expression, ExpressionProof};
 use crate::wallet::wallet_backend;
 
 pub mod capabilities;
+pub mod fence;
 pub mod grants;
+pub mod rekey;
 pub mod sealed_box;
 pub mod session;
 pub mod signatures;
@@ -136,20 +137,14 @@ fn managed_key_name(
 /// D16 is the usual cause. Runs at unlock, the first time the keys are in memory.
 fn warn_users_without_an_agent_key() {
     // Unlock can run before the database is up: then there are no users to check.
-    let db = Ad4mDb::global_instance();
-    let users = match db.lock() {
-        Ok(guard) => guard.as_ref().map(|db| db.list_users()),
-        Err(_) => None,
-    };
-    let Some(Ok(users)) = users else {
+    let Ok(users) = crate::db_backend::db_backend().list_users() else {
         return;
     };
     let wallet = wallet_backend();
     let without: Vec<String> = users
         .into_iter()
-        .filter(|user| !user.did.is_empty())
         .filter(|user| managed_key_name(wallet.as_ref(), &user.did).is_err())
-        .map(|user| user.username)
+        .map(|user| user.email.unwrap_or(user.did))
         .collect();
     if !without.is_empty() {
         log::warn!(
@@ -203,7 +198,11 @@ fn did_document_without_secrets(did_document: &str) -> Option<String> {
                 map.values_mut().fold(removed, |acc, v| strip(v) || acc)
             }
             serde_json::Value::Array(items) => {
-                items.iter_mut().fold(false, |acc, v| strip(v) || acc)
+                let mut stripped = false;
+                for v in items.iter_mut() {
+                    stripped |= strip(v);
+                }
+                stripped
             }
             _ => false,
         }
@@ -237,6 +236,7 @@ fn did_document_without_secrets(did_document: &str) -> Option<String> {
 /// load-time private-key strip both go through it. It started as #1163's
 /// `try_save` write (0600, original mode kept, `sync_all`, rename) and adds the
 /// unique temp name, the cleanup on error and the directory sync.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(), AnyError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -290,6 +290,28 @@ fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(
     Ok(())
 }
 
+/// The web executor's `write_json_atomically`: the file goes to `rt::fs`'s in-memory map in
+/// one step, so no reader sees half of it. No mode, no sync: nothing reaches a disk.
+#[cfg(target_arch = "wasm32")]
+fn write_json_atomically<T: Serialize>(path: &path::Path, value: &T) -> Result<(), AnyError> {
+    crate::rt::fs::write(path, serde_json::to_vec(value)?)?;
+    Ok(())
+}
+
+/// The agent profile file's bytes, from the filesystem the build writes it to: `std::fs` on
+/// native, `rt::fs`'s in-memory map on wasm32 (where `write_json_atomically` puts it).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+/// The web executor's [`read_profile_file`]: `rt::fs` keeps whole files in memory, so a read
+/// never sees a write cut short.
+#[cfg(target_arch = "wasm32")]
+fn read_profile_file(path: &str) -> std::io::Result<Vec<u8>> {
+    crate::rt::fs::read_to_string(path).map(String::into_bytes)
+}
+
 pub fn did_document_for_context(context: &AgentContext) -> Result<did_key::Document, AnyError> {
     let key_name = context.wallet_key_name()?;
     wallet_backend()
@@ -304,16 +326,47 @@ pub fn signing_key_id_for_context(context: &AgentContext) -> Result<String, AnyE
 
 pub fn did_for_context(context: &AgentContext) -> Result<String, AnyError> {
     match context {
-        AgentContext::Main => AgentService::with_global_instance(|a| {
-            a.did
+        // An error, not a panic, before the AgentService exists: callers such as
+        // `Session::acts_as_did` (on every RPC since metrics) treat it as "no DID yet".
+        AgentContext::Main => {
+            let service = AgentService::global_instance();
+            let service = service
+                .lock()
+                .map_err(|_| anyhow!("Couldn't get lock on AgentService"))?;
+            service
+                .as_ref()
+                .ok_or(anyhow!("DID requested but AgentService not initialized"))?
+                .did
                 .clone()
                 .ok_or(anyhow!("DID requested but not yet set in AgentService"))
-        }),
+        }
         AgentContext::Managed { did } => Ok(did.clone()),
     }
 }
 
 pub fn sign_for_context(payload: &[u8], context: &AgentContext) -> Result<Vec<u8>, AnyError> {
+    if fence::any() {
+        // The DID of the key that would sign, read from the wallet: `AgentService`'s lock may
+        // be held by the caller (a re-key signs the profile under it).
+        let key_name = context.wallet_key_name()?;
+        if let Some(document) = wallet_backend().get_did_document(&key_name) {
+            if fence::is_raised(&document.id) {
+                return Err(anyhow!(
+                    "the key of {} is being unlinked and signs nothing new",
+                    document.id
+                ));
+            }
+        }
+    }
+    sign_for_context_unfenced(payload, context)
+}
+
+/// [`sign_for_context`] without the signing fence: only the `unlink` event of the key that is
+/// being unlinked signs this way.
+pub(crate) fn sign_for_context_unfenced(
+    payload: &[u8],
+    context: &AgentContext,
+) -> Result<Vec<u8>, AnyError> {
     let backend = wallet_backend();
     let key_name = context.wallet_key_name()?;
     let signature = backend
@@ -366,21 +419,47 @@ pub fn create_signed_expression<T: Serialize>(
     data: T,
     context: &AgentContext,
 ) -> Result<Expression<T>, AnyError> {
-    let timestamp = chrono::Utc::now();
-    let signature = hex::encode(sign_for_context(
-        &signatures::hash_data_and_timestamp(&data, &timestamp),
-        context,
-    )?);
+    create_signed_expression_anchored(data, context, None)
+}
+
+/// Signs `data` for `context`. With `anchor` (a seq of the log that lists the agent's key) the
+/// signature covers `coasys:link` `{data, timestamp, anchor}`; without it, the old signed bytes.
+pub fn create_signed_expression_anchored<T: Serialize>(
+    data: T,
+    context: &AgentContext,
+    anchor: Option<u64>,
+) -> Result<Expression<T>, AnyError> {
+    let now = chrono::Utc::now();
+    let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let payload = match anchor {
+        Some(anchor) => signatures::anchored_signing_bytes(&data, &timestamp, anchor)?,
+        None => signatures::hash_data_and_timestamp(&data, &now),
+    };
+    let signature = hex::encode(sign_for_context(&payload, context)?);
 
     Ok(Expression {
         author: did_for_context(context)?,
-        timestamp: timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        timestamp,
         data,
         proof: ExpressionProof {
             key: signing_key_id_for_context(context)?,
             signature,
+            anchor,
         },
     })
+}
+
+/// Signs a link for `context`, anchored at the trusted head of the agent's identity's log when
+/// the agent is bound to one ([`crate::identity::anchor_for`]); without an anchor otherwise.
+/// Synchronous: the anchor comes from the key map, where the local identities' logs are loaded
+/// at start and replaced by each accepted head. The link is signed in its normal form (an empty
+/// predicate is none), the form it is stored and verified in.
+pub fn create_signed_link(
+    link: crate::types::Link,
+    context: &AgentContext,
+) -> Result<Expression<crate::types::Link>, AnyError> {
+    let anchor = crate::identity::anchor_for(&did_for_context(context)?);
+    create_signed_expression_anchored(link.normalize(), context, anchor)
 }
 
 pub fn sign_string_hex_for_context(
@@ -485,6 +564,32 @@ lazy_static! {
 /// bookkeeping without decoupling them.
 static AGENT_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// How long one managed agent's profile publish after unlock may take (the did:key profile and
+/// the person's, each a few agent-language calls with their own store timeouts).
+const MANAGED_PROFILE_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Set once the main agent's DID is known — `load` reads it from the agent file at start,
+/// `create_new_keys` sets it on a first run. `did_for_context(&AgentContext::Main)` answers
+/// from then on; before it (and before the service exists at all, where the call panics) a
+/// task that needs the DID, like the key-session watcher, waits on [`agent_ready`].
+static AGENT_READY: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// A receiver of [`AGENT_READY`]: `true` once the main agent's DID is known.
+pub fn agent_ready() -> tokio::sync::watch::Receiver<bool> {
+    AGENT_READY.subscribe()
+}
+
+fn mark_agent_ready() {
+    AGENT_READY.send_replace(true);
+}
+
+/// Back to "no main agent yet", as a fresh process starts: a test of what marks it.
+#[cfg(test)]
+pub(crate) fn unmark_agent_ready_for_test() {
+    AGENT_READY.send_replace(false);
+}
+
 /// SHA-256 over the names and public keys in a wallet, in name order.
 fn key_set_fingerprint(wallet: &dyn crate::wallet::WalletBackend) -> String {
     use sha2::{Digest, Sha256};
@@ -556,7 +661,7 @@ impl AgentService {
             did_document: None,
             file: agent_path,
             file_profile: agent_profile_path,
-            users_dir: users_dir,
+            users_dir,
             agent: None,
             signing_key_id: None,
             passphrase: None,
@@ -595,7 +700,7 @@ impl AgentService {
     }
 
     pub fn is_initialized(&self) -> bool {
-        let is_initialized = path::Path::new(self.file.as_str()).exists();
+        let is_initialized = crate::rt::fs::exists(self.file.as_str()).unwrap_or(false);
         is_initialized
     }
 
@@ -638,10 +743,11 @@ impl AgentService {
     /// Creates the key of a new managed agent and returns its DID. A wallet that can name keys
     /// freely names it by the DID. A shared wallet's service creates a key under the name it
     /// is given and cannot rename it, so there it is named by the user's email, where
-    /// [`AgentService::wallet_key_for_did`] finds it.
-    pub fn create_managed_agent_key(user_email: &str) -> Result<String, AnyError> {
+    /// [`AgentService::wallet_key_for_did`] finds it: a shared wallet cannot make a key for
+    /// an account without an email.
+    pub fn create_managed_agent_key(user_email: Option<&str>) -> Result<String, AnyError> {
         // A shared wallet's `get_or_create_keypair` would hand out the executor's own key.
-        if is_executor_key_name(user_email) {
+        if let Some(user_email) = user_email.filter(|email| is_executor_key_name(email)) {
             return Err(anyhow!(
                 "{} is the name of one of the executor's own keys",
                 user_email
@@ -651,6 +757,9 @@ impl AgentService {
         if backend.can_rename_keys() {
             return backend.generate_keypair_named_by_did();
         }
+        let user_email = user_email.ok_or_else(|| {
+            anyhow!("This executor's wallet names keys by email: an account needs an email here")
+        })?;
         backend.get_or_create_keypair(user_email)?;
         derived_did(backend.as_ref(), user_email)
             .ok_or_else(|| anyhow!("The wallet did not create a key for {}", user_email))
@@ -659,7 +768,7 @@ impl AgentService {
     /// The DID of the managed agent of the user `user_email`, from the `users` table. On an
     /// executor with a shared database, a user created on another executor is imported first.
     pub fn did_for_email(user_email: &str) -> Result<String, AnyError> {
-        let local = Ad4mDb::with_global_instance(|db| db.get_user(user_email).ok());
+        let local = crate::db_backend::db_backend().get_user(user_email).ok();
         let did = match local {
             Some(user) => user.did,
             None => crate::user_management::import_user_from_shared_db(user_email)?
@@ -671,39 +780,42 @@ impl AgentService {
         Ok(did)
     }
 
-    /// The DID of the managed agent of the user `user_email` in this executor's `users` table,
-    /// without importing from a shared database: for publishers, which must not create users.
-    pub fn local_did_for_email(user_email: &str) -> Option<String> {
-        Ad4mDb::with_global_instance(|db| db.get_user(user_email).ok())
-            .map(|user| user.did)
-            .filter(|did| !did.is_empty())
-    }
-
     /// The DID of the managed agent of the user `user_email`, writing nothing: the `users`
     /// table, else, on an executor with a shared database, the shared record read without
     /// importing the user. For lookups that anonymous callers trigger (D15), where
     /// [`Self::did_for_email`] would import, and so write, a user.
     pub fn did_for_email_read_only(user_email: &str) -> Option<String> {
-        match Ad4mDb::with_global_instance(|db| db.get_user(user_email).ok()) {
+        match crate::db_backend::db_backend().get_user(user_email).ok() {
             Some(user) => Some(user.did).filter(|did| !did.is_empty()),
             None => crate::user_management::shared_did_for_email(user_email),
         }
     }
 
-    /// The email of the user who owns the managed agent `did`: the address to write to, and
-    /// the name of the user's profile directory. Not an identity: everything else names the
-    /// agent by its DID.
+    /// The email of the user who owns the managed agent `did`: the address to write to. Not an
+    /// identity: everything else names the agent by its DID. Fails when no user owns the agent
+    /// and when the account has no email.
     pub fn email_for_did(did: &str) -> Result<String, AnyError> {
-        Ad4mDb::with_global_instance(|db| db.get_username_by_did(did))?
-            .ok_or_else(|| anyhow!("No user owns the agent {}", did))
+        crate::db_backend::db_backend()
+            .get_email_by_did(did)?
+            .ok_or_else(|| anyhow!("No email is known for the agent {}", did))
+    }
+
+    /// The directory name of the stored profile of the managed agent `did`: the user's email
+    /// when it has one, else the DID with `:` made `_` (some filesystems refuse a `:`). Fails
+    /// when no user owns the agent.
+    fn profile_dir_name(did: &str) -> Result<String, AnyError> {
+        let user = crate::db_backend::db_backend()
+            .get_user_by_did(did)?
+            .ok_or_else(|| anyhow!("No user owns the agent {}", did))?;
+        Ok(user.email.unwrap_or_else(|| did.replace(':', "_")))
     }
 
     /// The DIDs of the executor's managed agents: every user with an agent.
     pub fn managed_agent_dids() -> Result<Vec<String>, AnyError> {
-        Ok(Ad4mDb::with_global_instance(|db| db.list_users())?
+        Ok(crate::db_backend::db_backend()
+            .list_users()?
             .into_iter()
             .map(|user| user.did)
-            .filter(|did| !did.is_empty())
             .collect())
     }
 
@@ -723,7 +835,10 @@ impl AgentService {
         sub: &str,
         email_hint: Option<&str>,
     ) -> Result<AgentContext, AnyError> {
-        if Self::email_for_did(sub).is_err() {
+        if crate::db_backend::db_backend()
+            .get_user_by_did(sub)?
+            .is_none()
+        {
             let imported = match email_hint {
                 Some(email) => crate::user_management::import_user_from_shared_db(email)?,
                 None => None,
@@ -753,8 +868,8 @@ impl AgentService {
         Ok(name)
     }
 
-    /// The file that holds a user's agent profile. Profiles sit in a directory named by the
-    /// user's email: a DID carries `:`, which some filesystems refuse in a name.
+    /// The file that holds a user's agent profile. Profiles sit in a directory named by
+    /// [`Self::profile_dir_name`].
     pub fn user_profile_path(&self, user_email: &str) -> Result<path::PathBuf, AnyError> {
         validate_user_email_for_path(user_email)?;
         Ok(path::Path::new(&self.users_dir)
@@ -765,14 +880,14 @@ impl AgentService {
     /// The stored profile of the managed agent `did`, if it has one.
     pub fn load_managed_agent_profile(did: &str) -> Result<Option<Agent>, AnyError> {
         // Resolved before the service lock: the lookup takes the database lock.
-        let email = Self::email_for_did(did)?;
-        Self::with_global_instance(|svc| svc.load_user_agent_profile(&email))
+        let dir = Self::profile_dir_name(did)?;
+        Self::with_global_instance(|svc| svc.load_user_agent_profile(&dir))
     }
 
     /// Stores the profile of the managed agent `did`.
     pub fn store_managed_agent_profile(did: &str, agent: &Agent) -> Result<(), AnyError> {
-        let email = Self::email_for_did(did)?;
-        Self::with_global_instance(|svc| svc.store_user_agent_profile(&email, agent))
+        let dir = Self::profile_dir_name(did)?;
+        Self::with_global_instance(|svc| svc.store_user_agent_profile(&dir, agent))
     }
 
     /// Store agent profile for a specific user
@@ -783,22 +898,101 @@ impl AgentService {
     ) -> Result<(), AnyError> {
         let profile_path = self.user_profile_path(user_email)?;
         if let Some(user_profile_dir) = profile_path.parent() {
-            std::fs::create_dir_all(user_profile_dir)?;
+            crate::rt::fs::create_dir_all(user_profile_dir)?;
         }
-        std::fs::write(profile_path, serde_json::to_string(agent)?)?;
+        crate::rt::fs::write(profile_path, serde_json::to_string(agent)?)?;
         Ok(())
     }
 
     /// Unified method to publish an agent profile to the agent language.
     /// Works for both the main agent and managed users.
-    /// Strips link decorations before publishing.
+    /// Strips link decorations before publishing. When the agent speaks for a person, also
+    /// publishes the person's profile under its `did:scid` (`identity::person`).
     pub async fn publish_agent_to_language(context: &AgentContext) -> Result<(), AnyError> {
         let controller = crate::languages::LanguageController::global_instance();
         let agent_lang = controller
             .get_agent_language()
             .await
             .map_err(|e| anyhow!("Agent language not available: {}", e))?;
+        let identity = crate::identity::service().ok();
+        let (controller, agent_lang) = (&controller, &agent_lang);
+        Self::publish_profile(context, identity.as_deref(), |agent_json| async move {
+            controller
+                .expression_create(agent_lang.address(), agent_json, context)
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow!("Failed to publish agent to language: {}", e))
+        })
+        .await
+    }
 
+    /// Publishes again the profile of every managed agent that has a stored one, through
+    /// [`AgentService::publish_agent_to_language`]. Run after the main agent unlocks, so the
+    /// profiles an earlier agent language held (mock.ad4m.dev) reach the configured store. A
+    /// publish replaces the agent's record, so running it twice changes nothing. Returns the
+    /// DIDs published; a failure is logged and the next agent is tried.
+    pub async fn publish_managed_profiles() -> Vec<String> {
+        Self::publish_managed_profiles_with(|context| async move {
+            Self::publish_agent_to_language(&context).await
+        })
+        .await
+    }
+
+    /// [`AgentService::publish_managed_profiles`] with `publish` in place of the agent
+    /// language, one agent after another.
+    pub(crate) async fn publish_managed_profiles_with<F, Fut>(publish: F) -> Vec<String>
+    where
+        F: Fn(AgentContext) -> Fut,
+        Fut: std::future::Future<Output = Result<(), AnyError>>,
+    {
+        let dids = match Self::managed_agent_dids() {
+            Ok(dids) => dids,
+            Err(e) => {
+                log::warn!("Could not list the managed agents to publish their profiles: {e}");
+                return vec![];
+            }
+        };
+        let mut published = vec![];
+        for did in dids {
+            match Self::load_managed_agent_profile(&did) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(e) => {
+                    log::warn!("Could not read the profile of {did} to publish it: {e}");
+                    continue;
+                }
+            }
+            // A hung publish must not stop the next agents or keep the publish lock: dropping
+            // it at the deadline releases the lock.
+            match crate::rt::time::timeout(
+                MANAGED_PROFILE_PUBLISH_TIMEOUT,
+                publish(AgentContext::managed(did.clone())),
+            )
+            .await
+            {
+                Ok(Ok(())) => published.push(did),
+                Ok(Err(e)) => log::warn!("Error publishing the profile of {did}: {e}"),
+                Err(_) => log::warn!(
+                    "The profile of {did} was not published within {} s; the next agent is tried",
+                    MANAGED_PROFILE_PUBLISH_TIMEOUT.as_secs()
+                ),
+            }
+        }
+        published
+    }
+
+    /// Publishes `context`'s profile with `publish_did_key` (the did:key profile), then, through
+    /// `identity`, the person's profile. A failure of the person's profile is logged and leaves
+    /// the did:key publish successful; the next publish tries again.
+    pub(crate) async fn publish_profile<F, Fut>(
+        context: &AgentContext,
+        identity: Option<&crate::identity::service::IdentityService>,
+        publish_did_key: F,
+    ) -> Result<(), AnyError>
+    where
+        F: FnOnce(serde_json::Value) -> Fut,
+        Fut: std::future::Future<Output = Result<(), AnyError>>,
+    {
         // Must be taken before the read below, not after: reading the profile
         // outside the lock would let a stale snapshot be published last.
         let _publish_guard = AGENT_PUBLISH_LOCK.lock().await;
@@ -812,13 +1006,35 @@ impl AgentService {
             ));
         }
         let agent_json = agent_to_publish_json(&agent)?;
-        controller
-            .expression_create(agent_lang.address(), agent_json, context)
-            .await
-            .map_err(|e| anyhow!("Failed to publish agent to language: {}", e))?;
-
+        publish_did_key(agent_json.clone()).await?;
         log::info!("Published agent {} to agent language", agent.did);
+
+        if let Some(identity) = identity {
+            match identity.publish_person_profile(context, &agent_json).await {
+                Ok(Some(person)) => log::info!("Published the profile of {person} from {}", agent.did),
+                Ok(None) => {}
+                Err(e) => log::warn!(
+                    "The person's profile of {} was not published ({}); the next publish tries again",
+                    agent.did,
+                    e.message
+                ),
+            }
+        }
         Ok(())
+    }
+
+    /// Publishes only the person's profile of `context` through `identity` (right after the
+    /// agent is bound to a person); `None` when it speaks for no one.
+    pub async fn publish_person_profile(
+        context: &AgentContext,
+        identity: &crate::identity::service::IdentityService,
+    ) -> Result<Option<String>, AnyError> {
+        let _publish_guard = AGENT_PUBLISH_LOCK.lock().await;
+        let agent = Self::get_agent_for_context(context)?;
+        identity
+            .publish_person_profile(context, &agent_to_publish_json(&agent)?)
+            .await
+            .map_err(|e| anyhow!(e.message))
     }
 
     /// Get the Agent data for a given context (main agent or managed user).
@@ -845,26 +1061,29 @@ impl AgentService {
     fn load_user_agent_profile(&self, user_email: &str) -> Result<Option<Agent>, AnyError> {
         let profile_path = self.user_profile_path(user_email)?;
 
-        if !profile_path.exists() {
+        if !crate::rt::fs::exists(&profile_path).unwrap_or(false) {
             return Ok(None);
         }
 
-        let profile_json = std::fs::read_to_string(profile_path)?;
+        let profile_json = crate::rt::fs::read_to_string(profile_path)?;
         let agent: Agent = serde_json::from_str(&profile_json)?;
         Ok(Some(agent))
     }
 
     pub fn store_agent_profile(&self) {
-        let agent = self.agent.as_ref().expect("Agent profile not found");
-        std::fs::write(
-            self.file_profile.as_str(),
-            serde_json::to_string(&agent).unwrap(),
-        )
-        .expect("Failed to write agent profile file");
+        self.write_agent_profile()
+            .expect("Failed to write agent profile file");
 
         // Note: callers who need the agent published to the agent language
         // should call publish_agent_to_language() separately (this method
         // is sync and cannot await).
+    }
+
+    /// Writes the profile file, and says when it cannot. Through `write_json_atomically`, so a
+    /// crash mid-write leaves the old file, not a truncated one.
+    pub(crate) fn write_agent_profile(&self) -> Result<(), AnyError> {
+        let agent = self.agent.as_ref().expect("Agent profile not found");
+        write_json_atomically(path::Path::new(self.file_profile.as_str()), agent)
     }
 
     pub fn save_agent_profile(&mut self, agent: Agent) {
@@ -908,6 +1127,7 @@ impl AgentService {
 
         self.did_document = Some(serde_json::to_string(&did_document()).unwrap());
         self.did = Some(did.clone());
+        mark_agent_ready();
         self.agent = Some(Agent {
             did,
             perspective: Some(Perspective { links: vec![] }),
@@ -923,7 +1143,7 @@ impl AgentService {
     /// file. The rewrite binds the file to whichever of them was typed. Until an unlock
     /// opens the rewritten file directly, a failed unlock on a locked executor falls back to
     /// this copy (`unlock_from_legacy_backup`).
-    fn legacy_backup_file(&self) -> String {
+    pub(crate) fn legacy_backup_file(&self) -> String {
         format!("{}.legacy", self.file)
     }
 
@@ -1045,6 +1265,10 @@ impl AgentService {
                 })?;
                 log::info!("Created shared signing key '{}'", signing_name);
             }
+            // An unlink the executor left half done (a key still fenced, its secret still in
+            // the wallet) is finished now that the wallet can sign and be saved. Runs on its
+            // own task: it takes this service's lock itself.
+            crate::identity::resume_pending_unlinks();
         }
         result
     }
@@ -1124,7 +1348,8 @@ impl AgentService {
             return;
         }
 
-        let file = std::fs::read_to_string(self.file.as_str()).expect("Failed to read agent file");
+        let file =
+            crate::rt::fs::read_to_string(self.file.as_str()).expect("Failed to read agent file");
         let mut dump: AgentStore = serde_json::from_str(&file).unwrap();
         Self::strip_private_keys_from_stored_document(&self.file, &mut dump);
 
@@ -1145,6 +1370,7 @@ impl AgentService {
         }
 
         self.did = Some(dump.did.clone());
+        mark_agent_ready();
         self.did_document = Some(dump.did_document);
         self.signing_key_id = Some(dump.signing_key_id);
 
@@ -1154,25 +1380,66 @@ impl AgentService {
             backend.load(&dump.keystore);
         }
 
-        if std::path::Path::new(self.file_profile.as_str()).exists() {
-            let file_profile = std::fs::read_to_string(self.file_profile.as_str())
-                .expect("Failed to read agent profile file");
-            self.agent =
-                Some(serde_json::from_str(&file_profile).expect("Failed to parse agent profile"));
-        } else if let Some(agent) = dump.agent {
+        let profile_file_exists =
+            crate::rt::fs::exists(self.file_profile.as_str()).unwrap_or(false);
+        // A profile file that is there but cannot be read (a permission or I/O error) may hold
+        // a profile newer than the agent file's: it is left alone, and the agent file's profile
+        // serves in memory. Only a file that reads but does not parse is rewritten below.
+        let mut profile_file_readable = false;
+        let file_profile: Option<Agent> = profile_file_exists
+            .then(|| {
+                // Bytes, not a string: a write cut inside a multi-byte character is not UTF-8.
+                let bytes = match read_profile_file(self.file_profile.as_str()) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        log::warn!("Could not read the agent profile file: {e}: using the agent file's profile");
+                        return None;
+                    }
+                };
+                profile_file_readable = true;
+                match serde_json::from_slice::<Agent>(&bytes) {
+                    Ok(agent) => Some(agent),
+                    // A write cut short (a crash mid-write) left no profile here.
+                    Err(e) => {
+                        log::warn!("Could not parse the agent profile file: {e}: using the agent file's profile");
+                        None
+                    }
+                }
+            })
+            .flatten();
+        match (file_profile, dump.agent) {
+            // A profile file with another DID than the agent file is older than it: a re-key
+            // saved the agent file and stopped before the profile file. The agent file's
+            // profile wins and goes back into the file.
+            (Some(file), Some(saved)) if file.did != dump.did => {
+                log::warn!("The agent profile file names {}, the agent file {}: using the agent file's profile", file.did, dump.did);
+                self.agent = Some(saved);
+                if let Err(e) = self.write_agent_profile() {
+                    log::warn!("Could not rewrite the agent profile file: {e}");
+                }
+            }
+            (Some(file), _) => self.agent = Some(file),
             // Restore agent profile from agent.json (save() embeds it there).
             // agentProfile.json may not exist if the profile was only saved via save().
-            self.agent = Some(agent);
-        } else {
+            (None, Some(saved)) => {
+                self.agent = Some(saved);
+                if profile_file_readable {
+                    if let Err(e) = self.write_agent_profile() {
+                        log::warn!("Could not rewrite the agent profile file: {e}");
+                    }
+                }
+            }
             // No profile anywhere - create a minimal placeholder with just the DID.
             // DO NOT call check_keys_and_create() here because that would initialize
             // wallet keys without a passphrase, making is_unlocked() return true
             // before the user has actually entered their password.
-            self.agent = Some(Agent {
-                did: dump.did.clone(),
-                perspective: Some(Perspective { links: vec![] }),
-                direct_message_language: None,
-            });
+            (None, None) => {
+                self.agent = Some(Agent {
+                    did: dump.did.clone(),
+                    perspective: Some(Perspective { links: vec![] }),
+                    direct_message_language: None,
+                });
+            }
         }
     }
 
@@ -1188,7 +1455,22 @@ impl AgentService {
             is_initialized: self.is_initialized(),
             is_unlocked: self.is_unlocked(),
             error: None,
+            // The identity lives in the executor database: callers that answer a status fill it
+            // (`with_identity`), so this needs no database lock under the agent lock.
+            identity: None,
         }
+    }
+}
+
+impl AgentStatus {
+    /// The status with `identity`: the `did:scid` its `did` speaks for
+    /// (`identity::service::identity_of_agent`: bound, and the key valid at the trusted seq).
+    pub async fn with_identity(mut self) -> AgentStatus {
+        self.identity = match self.did.as_deref() {
+            Some(did) => crate::identity::service::identity_of_agent(did).await,
+            None => None,
+        };
+        self
     }
 }
 
@@ -1210,6 +1492,95 @@ mod tests {
             setup_wallet();
             setup_agent();
         });
+    }
+
+    /// After unlock every managed agent with a stored profile is published again: one without
+    /// a profile is skipped, and a failed publish leaves the others published.
+    #[tokio::test]
+    async fn managed_profiles_are_published_again_and_a_failure_skips_only_that_agent() {
+        ensure_setup();
+        let failing = crate::test_utils::create_test_user(&format!(
+            "failing-{}@example.org",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let with_profile = crate::test_utils::create_test_user(&format!(
+            "profile-{}@example.org",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let without_profile = crate::test_utils::create_test_user(&format!(
+            "bare-{}@example.org",
+            uuid::Uuid::new_v4().simple()
+        ));
+        for did in [&failing, &with_profile] {
+            let agent = Agent {
+                did: did.clone(),
+                direct_message_language: None,
+                perspective: None,
+            };
+            AgentService::store_managed_agent_profile(did, &agent).unwrap();
+        }
+
+        let tried = std::sync::Mutex::new(Vec::<String>::new());
+        let published = AgentService::publish_managed_profiles_with(|context| {
+            let did = context.managed_did().unwrap().to_string();
+            tried.lock().unwrap().push(did.clone());
+            let fails = did == failing;
+            async move {
+                if fails {
+                    Err(anyhow!("the store is down"))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        let tried = tried.into_inner().unwrap();
+        assert!(tried.contains(&failing), "{tried:?}");
+        assert!(tried.contains(&with_profile), "{tried:?}");
+        assert!(!tried.contains(&without_profile), "no profile, no publish");
+        assert!(published.contains(&with_profile));
+        assert!(!published.contains(&failing));
+    }
+
+    /// A publish that never answers ends at its deadline: the next agent is published, and the
+    /// publish lock it held is free again.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_managed_profile_publish_ends_at_its_deadline() {
+        ensure_setup();
+        let hung = crate::test_utils::create_test_user(&format!(
+            "hung-{}@example.org",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let next = crate::test_utils::create_test_user(&format!(
+            "next-{}@example.org",
+            uuid::Uuid::new_v4().simple()
+        ));
+        for did in [&hung, &next] {
+            let agent = Agent {
+                did: did.clone(),
+                direct_message_language: None,
+                perspective: None,
+            };
+            AgentService::store_managed_agent_profile(did, &agent).unwrap();
+        }
+
+        let started = tokio::time::Instant::now();
+        let published = AgentService::publish_managed_profiles_with(|context| {
+            let hangs = context.managed_did() == Some(hung.as_str());
+            async move {
+                // As a real publish does, under the publish lock.
+                let _guard = AGENT_PUBLISH_LOCK.lock().await;
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        })
+        .await;
+        assert!(published.contains(&next), "{published:?}");
+        assert!(!published.contains(&hung));
+        assert!(started.elapsed() >= MANAGED_PROFILE_PUBLISH_TIMEOUT);
+        assert!(AGENT_PUBLISH_LOCK.try_lock().is_ok(), "the lock is free");
     }
 
     /// Serialises one map entry, then fails: a write that breaks partway.
@@ -1301,6 +1672,56 @@ mod tests {
                 .expect("Verification failed"),
             "Signature verification for sign_string_hex failed"
         );
+    }
+
+    /// A link with an empty predicate is signed in its normalized form (no predicate), the
+    /// form it is stored and checked in, so its signature holds there.
+    #[test]
+    fn a_signed_link_is_signed_normalized() {
+        ensure_setup();
+        let link = crate::types::Link {
+            source: "ad4m://a".into(),
+            predicate: Some(String::new()),
+            target: "ad4m://b".into(),
+        };
+        let signed: crate::types::LinkExpression =
+            create_signed_link(link, &AgentContext::main_agent())
+                .unwrap()
+                .into();
+        assert_eq!(signed.data.predicate, None);
+        assert!(signatures::signature_holds(&Expression::from(signed)));
+    }
+
+    /// An anchored link whose timestamp is not a date does not hold, though its key signed
+    /// exactly those bytes: date filters and ordering read the timestamp as a date.
+    #[test]
+    fn an_anchored_link_with_a_timestamp_that_is_no_date_does_not_hold() {
+        ensure_setup();
+        let context = AgentContext::main_agent();
+        let data = crate::types::Link {
+            source: "ad4m://a".into(),
+            predicate: None,
+            target: "ad4m://b".into(),
+        };
+        let sign_at = |timestamp: &str| {
+            let bytes = signatures::anchored_signing_bytes(&data, timestamp, 0).unwrap();
+            Expression {
+                author: did_for_context(&context).unwrap(),
+                timestamp: timestamp.to_string(),
+                data: data.clone(),
+                proof: ExpressionProof {
+                    key: signing_key_id_for_context(&context).unwrap(),
+                    signature: hex::encode(sign_for_context(&bytes, &context).unwrap()),
+                    anchor: Some(0),
+                },
+            }
+        };
+        assert!(signatures::signature_holds(&sign_at(
+            "2026-01-01T00:00:00.000Z"
+        )));
+        let no_date = sign_at("tomorrow");
+        assert!(!signatures::signature_holds(&no_date));
+        assert!(signatures::verify(&no_date).is_err());
     }
 
     #[test]
@@ -1499,7 +1920,7 @@ mod tests {
         ensure_setup();
         let email = "test.keygeneration@example.com";
 
-        let did = AgentService::create_managed_agent_key(email).expect("key created");
+        let did = AgentService::create_managed_agent_key(Some(email)).expect("key created");
         let backend = wallet_backend();
         assert_eq!(
             backend.get_did_document(&did).map(|doc| doc.id),
@@ -1512,7 +1933,7 @@ mod tests {
         );
 
         // Each call makes a new agent: `create_user` refuses a taken email before it.
-        let other = AgentService::create_managed_agent_key(email).expect("second key");
+        let other = AgentService::create_managed_agent_key(Some(email)).expect("second key");
         assert_ne!(other, did);
     }
 
@@ -1545,13 +1966,17 @@ mod tests {
 
         let did1 = crate::test_utils::create_test_user("user1.list@example.com");
         let did2 = crate::test_utils::create_test_user("user2.list@example.com");
-        // A user without an agent is no agent.
-        Ad4mDb::with_global_instance(|db| db.add_user("no.agent@example.com", "", "pw")).unwrap();
+        // An account without an email is a managed agent too.
+        let did3 = format!("did:key:no-email-{}", uuid::Uuid::new_v4());
+        crate::db_backend::db_backend()
+            .add_user(&did3, None, None)
+            .unwrap();
 
         let managed = AgentService::managed_agent_dids().unwrap();
-        assert_eq!(managed.len(), initial.len() + 2, "{managed:?}");
+        assert_eq!(managed.len(), initial.len() + 3, "{managed:?}");
         assert!(managed.contains(&did1));
         assert!(managed.contains(&did2));
+        assert!(managed.contains(&did3));
         assert!(
             !managed.contains(&did()),
             "the main agent is not a managed agent"
@@ -1793,7 +2218,7 @@ mod tests {
             crate::wallet::KEY_NAME_PLATFORM,
         ] {
             assert!(
-                AgentService::create_managed_agent_key(name).is_err(),
+                AgentService::create_managed_agent_key(Some(name)).is_err(),
                 "{name}"
             );
         }
@@ -1840,7 +2265,9 @@ mod tests {
         for name in [crate::wallet::KEY_NAME_MAIN, "shared.user@example.org"] {
             wallet.generate_keypair(name).unwrap();
             let did = wallet.get_did_document(name).unwrap().id;
-            Ad4mDb::with_global_instance(|db| db.add_user(name, &did, "pw")).unwrap();
+            crate::db_backend::db_backend()
+                .add_user(&did, Some(name), Some("pw"))
+                .unwrap();
         }
         let did_of = |name: &str| wallet.get_did_document(name).unwrap().id;
 

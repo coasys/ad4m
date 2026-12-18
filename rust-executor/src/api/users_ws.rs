@@ -6,7 +6,6 @@ use std::sync::Arc;
 use ts_rs::TS;
 
 use crate::agent::capabilities::*;
-use crate::db::Ad4mDb;
 use crate::types::{RequestContext, UserCreationResult, UserStatistics, VerificationRequestResult};
 
 use super::guards::Guard;
@@ -17,7 +16,8 @@ async fn get_multi_user_enabled(
     _params: Value,
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let enabled = Ad4mDb::with_global_instance(|db| db.get_multi_user_enabled())
+    let enabled = crate::db_backend::db_backend()
+        .get_multi_user_enabled()
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(Value::Bool(enabled))
 }
@@ -35,8 +35,11 @@ async fn set_multi_user_enabled(
             crate::config::MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR,
         ));
     }
+    // The custody channel stays on with multi-user mode: it serves only the owner's main
+    // agent; tenants never reach custody (Nico 2026-12-14).
 
-    Ad4mDb::with_global_instance(|db| db.set_multi_user_enabled(body.enabled))
+    crate::db_backend::db_backend()
+        .set_multi_user_enabled(body.enabled)
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(Value::Bool(true))
 }
@@ -46,16 +49,18 @@ async fn list_users(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
         return Ok(serde_json::json!([]));
     }
 
-    let users = Ad4mDb::with_global_instance(|db| db.list_user_statistics())
+    let users = crate::db_backend::db_backend()
+        .list_user_statistics()
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
     Ok(serde_json::to_value(users).unwrap_or_default())
 }
 
 async fn get_user_wallet(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let email = params.require_str("email")?;
+    let did = params.require_str("did")?;
 
-    let wallet = Ad4mDb::with_global_instance(|db| db.get_user_hot_wallet(&email))
+    let wallet = crate::db_backend::db_backend()
+        .get_agent_hot_wallet(&did)
         .map_err(|e| WsRpcError::internal(e.to_string()))?
         .ok_or_else(|| WsRpcError::not_found("Wallet not found"))?;
 
@@ -69,17 +74,16 @@ async fn set_user_free_access(
     let body: SetUserFreeAccessRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let email = body.email.trim().to_lowercase();
-    Ad4mDb::with_global_instance(|db| db.set_user_free_access(&email, body.enabled)).map_err(
-        |e| {
+    crate::db_backend::db_backend()
+        .set_agent_free_access(body.did.trim(), body.enabled)
+        .map_err(|e| {
             let message = e.to_string();
             if message.contains("User not found") {
                 WsRpcError::not_found(message)
             } else {
                 WsRpcError::internal(message)
             }
-        },
-    )?;
+        })?;
 
     Ok(Value::Bool(true))
 }
@@ -100,7 +104,7 @@ async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
         }));
     }
 
-    let user_exists = Ad4mDb::with_global_instance(|db| db.get_user(&email).is_ok());
+    let user_exists = crate::db_backend::db_backend().get_user(&email).is_ok();
 
     if user_exists {
         match um::verify_credentials(&email, &body.password) {
@@ -122,9 +126,9 @@ async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     let did =
         um::create_user(&email, &body.password).map_err(|e| WsRpcError::internal(e.to_string()))?;
 
-    um::init_user_profile(&did)
-        .await
-        .map_err(WsRpcError::internal)?;
+    // Detached: the reply does not wait for the agent-language publish (see
+    // `init_user_profile`).
+    let _publish = um::init_user_profile(&did).map_err(WsRpcError::internal)?;
 
     let code = um::create_verification_code(&email, "signup")
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
@@ -199,10 +203,9 @@ async fn email_test(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, W
                 .expires_at
                 .ok_or_else(|| WsRpcError::bad_request("'expiresAt' required"))?;
 
-            Ad4mDb::with_global_instance(|db| {
-                db.set_verification_code_expiry(&email, &verification_type, expires_at)
-            })
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
+            crate::db_backend::db_backend()
+                .set_verification_code_expiry(&email, &verification_type, expires_at)
+                .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
             Ok(Value::Bool(true))
         }
@@ -229,7 +232,7 @@ async fn request_verification(
         }));
     }
 
-    let user_exists = Ad4mDb::with_global_instance(|db| db.get_user(&email).is_ok());
+    let user_exists = crate::db_backend::db_backend().get_user(&email).is_ok();
 
     if !user_exists {
         return Ok(serde_json::json!({
@@ -285,10 +288,15 @@ async fn request_verification(
 }
 
 /// user.logout — revokes the caller's own grant: its token stops working and its open
-/// sockets close. The user's other logins keep working.
+/// sockets close. Every session a token opened has one: a user's login, an app's grant, a key
+/// login (the operator role included). The caller's other sessions keep working, and a key
+/// login's device key stays valid. 400 for a session without a grant (the admin credential,
+/// the loopback operator, an anonymous caller).
 async fn logout(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let grant = ctx.session.user_grant().ok_or_else(|| {
-        WsRpcError::bad_request("user.logout ends a user session; this session is not one")
+    let grant = ctx.session.grant().ok_or_else(|| {
+        WsRpcError::bad_request(
+            "user.logout ends a session a token opened; this session has no token",
+        )
     })?;
     crate::agent::grants::Grants::global()
         .revoke(std::slice::from_ref(grant))
@@ -308,7 +316,9 @@ async fn revoke_all_sessions(params: Value, ctx: Arc<RequestContext>) -> Result<
     // The email names the user's agent: it resolves to the DID here, once. `None` when no
     // user with an agent has it.
     let did_of = |email: &str| {
-        crate::db::Ad4mDb::with_global_instance(|db| db.get_user(email).ok())
+        crate::db_backend::db_backend()
+            .get_user(email)
+            .ok()
             .map(|user| user.did)
             .filter(|did| !did.is_empty())
     };
@@ -364,8 +374,8 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Cap(
             RUNTIME_USER_MANAGEMENT_VERIFY_CAPABILITY.clone(),
         ));
-    // Open: a login ends itself whatever its capabilities. The handler checks the session's
-    // principal. Revokes the caller's user token; 400 for any other session. Answers `true`.
+    // Open: a session ends itself whatever its capabilities. Revokes the caller's own grant
+    // (a login, an app, a key session); 400 for a session without one. Answers `true`.
     map.method::<NoParams, bool>("user.logout", logout)
         .guard(Guard::Open);
     // Revokes every token of a user issued up to now, logins and apps. AGENT_UPDATE, as
@@ -394,8 +404,8 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // Operator until implemented: set the real guard with the handler.
     map.method::<UsersSetCreditsParams, bool>("user.credits", users_credits)
         .guard(Guard::Operator);
-    // Any user's hot-wallet address, named by email (404 when none).
-    map.method::<UsersEmailParams, String>("user.wallet", get_user_wallet)
+    // Any account's hot-wallet address, named by the managed agent's DID (404 when none).
+    map.method::<UsersDidParams, String>("user.wallet", get_user_wallet)
         .read()
         .guard(Guard::Executor(
             RUNTIME_USER_MANAGEMENT_READ_CAPABILITY.clone(),
@@ -418,15 +428,17 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct UsersSetCreditsParams {
-    pub email: String,
+    /// The managed agent's DID.
+    pub did: String,
     pub amount: f64,
 }
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct UsersEmailParams {
-    pub email: String,
+pub struct UsersDidParams {
+    /// The managed agent's DID.
+    pub did: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -543,12 +555,9 @@ mod operator_tests {
             ("user.setMultiUserEnabled", json!({ "enabled": true })),
             (
                 "user.freeAccess",
-                json!({ "email": "a@example.org", "enabled": true }),
+                json!({ "did": "did:key:a", "enabled": true }),
             ),
-            (
-                "user.credits",
-                json!({ "email": "a@example.org", "amount": 1.0 }),
-            ),
+            ("user.credits", json!({ "did": "did:key:a", "amount": 1.0 })),
         ] {
             for ctx in &callers {
                 let err = map
@@ -561,6 +570,57 @@ mod operator_tests {
         }
     }
 
+    // An account with no email is named by its DID: the operator turns its free access on and
+    // reads its wallet, and a DID no account holds is not found.
+    #[tokio::test]
+    async fn free_access_and_wallet_of_an_account_without_an_email_go_by_did() {
+        crate::test_utils::ensure_test_db();
+        let did = "did:key:users-ws-no-email";
+        let db = crate::db_backend::db_backend();
+        db.add_user(did, None, None).unwrap();
+        db.set_agent_hot_wallet(did, "uhCAkusersws").unwrap();
+        let mut map = HandlerMap::new();
+        super::register_ws_handlers(&mut map);
+        let operator = || Arc::new(RequestContext::operator_for_test());
+
+        assert!(!db.get_agent_free_access(did).unwrap());
+        let on = map
+            .dispatch(
+                "user.freeAccess",
+                json!({ "did": did, "enabled": true }),
+                operator(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on, json!(true));
+        assert!(db.get_agent_free_access(did).unwrap());
+
+        let wallet = map
+            .dispatch("user.wallet", json!({ "did": did }), operator())
+            .await
+            .unwrap();
+        assert_eq!(wallet, json!("uhCAkusersws"));
+
+        let missing = map
+            .dispatch(
+                "user.wallet",
+                json!({ "did": "did:key:nobody" }),
+                operator(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, 404, "{}", missing.message);
+        let missing = map
+            .dispatch(
+                "user.freeAccess",
+                json!({ "did": "did:key:nobody", "enabled": true }),
+                operator(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, 404, "{}", missing.message);
+    }
+
     // `user.credits` has no implementation yet: the operator reaches the handler and gets
     // its 501.
     #[tokio::test]
@@ -570,7 +630,7 @@ mod operator_tests {
         let err = map
             .dispatch(
                 "user.credits",
-                json!({ "email": "a@example.org", "amount": 1.0 }),
+                json!({ "did": "did:key:a", "amount": 1.0 }),
                 Arc::new(RequestContext::operator_for_test()),
             )
             .await
@@ -590,7 +650,8 @@ mod operator_tests {
             .clone();
         let saved_mode = crate::user_management::is_multi_user_enabled();
         let set_mode = |enabled: bool| {
-            crate::db::Ad4mDb::with_global_instance(|db| db.set_multi_user_enabled(enabled))
+            crate::db_backend::db_backend()
+                .set_multi_user_enabled(enabled)
                 .unwrap()
         };
         set_mode(false);
@@ -617,6 +678,16 @@ mod operator_tests {
             ..Default::default()
         });
         let credentialed = set(true).await;
+        let _ = set(false).await;
+
+        crate::config::set_global_config(Ad4mConfig {
+            admin_credential: Some("users-ws-admin".into()),
+            custody_channel: Some(true),
+            ..Default::default()
+        });
+        let custody_allowed = set(true).await;
+        let custody_mode = crate::user_management::is_multi_user_enabled();
+        let _ = set(false).await;
 
         set_mode(saved_mode);
         *GLOBAL_AD4M_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = saved_config;
@@ -629,6 +700,12 @@ mod operator_tests {
         assert!(!refused_mode, "the refused call left multi-user mode on");
         assert_eq!(turned_off.unwrap(), json!(true));
         assert_eq!(credentialed.unwrap(), json!(true));
+        // The custody channel (owner's main agent only) does not stop multi-user mode.
+        assert_eq!(custody_allowed.unwrap(), json!(true));
+        assert!(
+            custody_mode,
+            "multi-user mode did not turn on with the custody channel"
+        );
     }
 }
 
@@ -640,7 +717,6 @@ mod session_revocation_tests {
     use crate::agent::session::{AuthError, Session};
     use crate::agent::AgentContext;
     use crate::api::ws_handler::build_handler_map;
-    use crate::db::Ad4mDb;
     use crate::test_utils::{granted_token, managed_user, setup_agent, setup_wallet};
     use crate::types::RequestContext;
     use crate::user_management::generate_user_jwt;
@@ -749,16 +825,22 @@ mod session_revocation_tests {
         assert!(open(&phone).is_ok());
     }
 
+    // Every session a token opened logs out of its own grant; the admin credential has none.
     #[tokio::test]
-    async fn logout_is_a_bad_request_for_a_session_without_a_user_token() {
+    async fn logout_ends_an_apps_grant_and_is_a_bad_request_for_the_admin_credential() {
         setup();
+        let (code, message) = call("user.logout", json!({}), ctx(ADMIN))
+            .await
+            .unwrap_err();
+        assert_eq!(code, 400, "{message}");
+        assert!(message.contains("no token"), "{message}");
+
         let app = app_token("logout app");
-        for caller in [ctx(ADMIN), ctx(&app)] {
-            let (code, message) = call("user.logout", json!({}), caller).await.unwrap_err();
-            assert_eq!(code, 400, "{message}");
-            assert!(message.contains("user session"), "{message}");
-        }
-        assert!(open(&app).is_ok(), "the app's grant stays");
+        let other = app_token("other app");
+        let reply = call("user.logout", json!({}), ctx(&app)).await.unwrap();
+        assert_eq!(reply, json!(true));
+        assert_eq!(open(&app).unwrap_err(), AuthError::Revoked);
+        assert!(open(&other).is_ok(), "another app's grant stays");
     }
 
     #[tokio::test]
@@ -886,7 +968,7 @@ mod session_revocation_tests {
         .unwrap();
 
         let reloaded = Grants::default();
-        Ad4mDb::with_global_instance(|db| reloaded.load(db)).unwrap();
+        reloaded.load(crate::db_backend::db_backend()).unwrap();
         assert!(reloaded.get(&id).is_none());
         let listed = reloaded.list(&AgentContext::managed(
             crate::agent::AgentService::did_for_email(&email).unwrap(),

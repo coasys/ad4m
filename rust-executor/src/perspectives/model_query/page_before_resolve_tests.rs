@@ -18,7 +18,8 @@ use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// A file language served by the test, one call at a time as a language
 /// runtime serves them, `latency` per `expressionGet`. `gets` counts those.
@@ -43,7 +44,7 @@ impl FileLanguage {
         let counter = gets.clone();
         tokio::spawn(async move {
             while let Some(request) = requests.recv().await {
-                let LanguageOperation::Execute(script, _) = &request.operation else {
+                let LanguageOperation::Execute(script, ..) = &request.operation else {
                     let _ = request.response_tx.send(Ok("null".to_string()));
                     continue;
                 };
@@ -97,7 +98,7 @@ fn file_expression(script: &str) -> String {
 }
 
 pub(super) fn file_type(i: usize) -> &'static str {
-    if i % 3 == 0 {
+    if i.is_multiple_of(3) {
         "image/png"
     } else {
         "text/plain"
@@ -116,6 +117,7 @@ pub(super) fn link(source: &str, predicate: &str, target: &str, ts: &str) -> Lin
         proof: ExpressionProof {
             key: "key".to_string(),
             signature: "sig".to_string(),
+            anchor: None,
         },
         status: Some(LinkStatus::Shared),
     }
@@ -221,11 +223,14 @@ pub(super) async fn run(
     let mut query: ModelQueryInput = serde_json::from_value(query).unwrap();
     // Fixture proofs do not verify.
     query.include_unverified = Some(true);
+    // The tests assert the total, which a query gets only when it asks for one.
+    query.count = Some(true);
     let started = Instant::now();
     let result = execute_model_query_from_json(store, "Item", &query, shape)
         .await
         .unwrap();
-    (result.instances, result.total_count, started.elapsed())
+    let total = result.total_count.expect("the query asked for its total");
+    (result.instances, total, started.elapsed())
 }
 
 pub(super) fn ids(instances: &[Value]) -> Vec<String> {

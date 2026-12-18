@@ -249,13 +249,13 @@ impl AutoProcessorEvent {
 
 /// The DIDs that may read perspective `uuid` now: its owners, or the main agent for an
 /// unowned perspective (`perspectives::event_recipients`, the audience of every perspective
-/// topic). Empty when no perspective with this UUID is registered. Waits for the handle; no
-/// emitter holds it while it emits.
+/// topic). Empty when no perspective with this UUID is registered. Takes a snapshot without
+/// waiting for handle writers.
 pub(crate) async fn readers(uuid: &str) -> Vec<String> {
     let Some(instance) = crate::perspectives::get_perspective(uuid) else {
         return vec![];
     };
-    let handle = instance.persisted.lock().await;
+    let handle = instance.persisted.snapshot();
     crate::perspectives::event_recipients(&handle)
 }
 
@@ -310,6 +310,24 @@ impl EventReceiver {
             }
         }
     }
+
+    /// The next already-published event of the topic, without waiting: `Empty` once
+    /// drained. Test-only. Tests drain with it to assert that an event was *not*
+    /// published, so a lag (events dropped before they were read) panics: ending the
+    /// drain early would let that assertion pass on a partial view.
+    #[cfg(test)]
+    pub fn try_recv(&mut self) -> Result<String, broadcast::error::TryRecvError> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) if event.topic == self.topic => return Ok(event.payload.to_string()),
+                Ok(_) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                    panic!("{missed} events dropped before they were read")
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 /// Subscription to the auto-processor event topic (JSON strings), whoever the events'
@@ -329,13 +347,13 @@ pub async fn next_event_matching<F>(
 where
     F: FnMut(&AutoProcessorEvent) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = crate::rt::time::TimerInstant::now() + timeout;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(crate::rt::time::TimerInstant::now());
         if remaining.is_zero() {
             return None;
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
+        match crate::rt::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(json)) => {
                 if let Ok(ev) = serde_json::from_str::<AutoProcessorEvent>(&json) {
                     if pred(&ev) {

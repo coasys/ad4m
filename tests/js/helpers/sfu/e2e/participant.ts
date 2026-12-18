@@ -8,6 +8,7 @@ import type { WorldUser } from "./world.js";
 
 const CHILD = fileURLToPath(new URL("./participant-child.ts", import.meta.url));
 const COMMAND_TIMEOUT_MS = 60_000;
+const START_CRASH_RETRIES = 1;
 
 export class Participant {
   /** How the process ended, when it has: a signal is a crash or a kill, never a clean exit. */
@@ -16,36 +17,48 @@ export class Participant {
   private next = 1;
   private pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
 
-  private constructor(readonly user: WorldUser, private proc: ChildProcess) {
+  /** `name` is the user's name, or `user:client` for another client of the same user (a second tab, a phone). */
+  private constructor(readonly user: WorldUser, readonly name: string, private proc: ChildProcess) {
     proc.on("message", (message: any) => {
       const waiter = this.pending.get(message.id);
       if (!waiter) return;
       this.pending.delete(message.id);
       if (message.ok) waiter.resolve(message.result);
-      else waiter.reject(new Error(`${user.name}: ${message.error}`));
+      else waiter.reject(new Error(`${name}: ${message.error}`));
     });
     proc.on("exit", (code, signal) => {
       this.exit = { code, signal };
-      for (const waiter of this.pending.values()) waiter.reject(new Error(`${user.name}'s process ended (${signal ?? code})`));
+      for (const waiter of this.pending.values()) waiter.reject(new Error(`${name}'s process ended (${signal ?? code})`));
       this.pending.clear();
     });
   }
 
-  static async start(user: WorldUser): Promise<Participant> {
-    const proc = fork(CHILD, [], {
-      execArgv: process.execArgv,
-      env: { ...process.env, E2E_WHO: user.name },
-      stdio: ["ignore", "inherit", "inherit", "ipc"],
-    });
-    await new Promise<void>((resolve, reject) => {
-      proc.once("message", (message: any) => (message?.ready ? resolve() : reject(new Error("unexpected first message"))));
-      proc.once("exit", (code, signal) => reject(new Error(`${user.name}'s process ended before it was ready (${signal ?? code})`)));
-    });
-    return new Participant(user, proc);
-  }
-
-  get name(): string {
-    return this.user.name;
+  /**
+   * Fork the process and wait for its `ready`. The libwebrtc binding sometimes dies of a signal while
+   * it loads, when many processes load it at once. No step has acted on the process by then, so one
+   * start is tried again, in a new process; an exit with a code, or a second signal, is an error.
+   * `child` is the script to fork (the participant child unless a test names another).
+   */
+  static async start(user: WorldUser, name = user.name, child = CHILD): Promise<Participant> {
+    for (let attempt = 0; ; attempt++) {
+      const proc = fork(child, [], {
+        execArgv: process.execArgv,
+        env: { ...process.env, E2E_WHO: name },
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+      const died = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | null>((resolve, reject) => {
+        proc.once("message", (message: any) =>
+          message?.ready ? resolve(null) : reject(new Error("unexpected first message")));
+        proc.once("error", reject);
+        proc.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      if (!died) return new Participant(user, name, proc);
+      if (died.signal && attempt < START_CRASH_RETRIES) {
+        console.warn(`[${name}] process died of ${died.signal} before it was ready; starting it again`);
+        continue;
+      }
+      throw new Error(`${name}'s process ended before it was ready (${died.signal ?? died.code})`);
+    }
   }
 
   get did(): string {
@@ -79,6 +92,7 @@ export class Participant {
   }
 
   join(options: JoinOptions): Promise<void> { return this.send({ kind: "join", options }); }
+  open(options: JoinOptions): Promise<void> { return this.send({ kind: "open", options }); }
   rejoin(): Promise<void> { return this.send({ kind: "rejoin" }); }
   leave(): Promise<void> { return this.send({ kind: "leave" }); }
   mute(media: "audio" | "video"): Promise<void> { return this.send({ kind: "mute", media }); }
@@ -88,6 +102,10 @@ export class Participant {
   quality(preference: SfuQualityPreference): Promise<void> { return this.send({ kind: "quality", preference }); }
   sendData(label: string, data: string, binary = false): Promise<void> { return this.send({ kind: "send", label, data, binary }); }
   snapshot(): Promise<Snapshot> { return this.send<Snapshot>({ kind: "snapshot" }); }
+  /** Tell the process its network changed, as a browser's `online` event does. */
+  networkChanged(): Promise<void> { return this.send({ kind: "networkChanged" }); }
+  /** One RPC over the participant's app socket; resolves once it is answered. */
+  probe(): Promise<void> { return this.send({ kind: "probe" }); }
 
   /** End the process at once, as a closed tab or a lost device does: no leave, no goodbye. */
   kill(): void {

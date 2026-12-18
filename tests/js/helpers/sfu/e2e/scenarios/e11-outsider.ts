@@ -6,11 +6,16 @@
  * call RPCs with her own token for a neighbourhood she has no perspective
  * of — the only way a non-member could try. Every attempt must be refused,
  * and none of the call's events (roster, data) may reach her, while Ann and
- * Ben carry on.
+ * Ben carry on. The call config carries the operator's TURN credential: a
+ * member reads it, Eve does not.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type { SfuDataMessage, SfuRoomRoster } from "@coasys/ad4m";
 import { e2eScenario } from "../scenario.js";
+
+/** The operator's relay, with a credential only members may read. Nothing listens there. */
+const ICE_SERVERS = [{ urls: ["turn:127.0.0.1:9"], username: "relay-user", credential: "relay-secret" }];
 
 export const e11Outsider = e2eScenario({
   id: "e11",
@@ -19,6 +24,7 @@ export const e11Outsider = e2eScenario({
   world: {
     users: [{ name: "ann" }, { name: "ben" }, { name: "eve" }],
     neighbourhoods: [{ name: "space", owner: "ann", members: ["ann", "ben"], call: { mode: "designated" } }],
+    executorEnv: { AD4M_SFU_ICE_SERVERS: JSON.stringify(ICE_SERVERS) },
   },
   async run({ world, call: inSpace, step }) {
     const call = inSpace("space", "e11");
@@ -28,15 +34,24 @@ export const e11Outsider = e2eScenario({
     const stopRosters = eve.neighbourhood.subscribeSfuRoomRoster((r) => seen.rosters.push(r));
     const stopData = eve.neighbourhood.subscribeSfuDataChannel((d) => seen.data.push(d));
 
+    // Eve's read of the same config is refused below.
+    await step("a member reads the executor's ICE servers", async () => {
+      const { iceServers } = await world.users.ben.client.neighbourhood.sfuGetConfig(url);
+      if (!isDeepStrictEqual(iceServers, ICE_SERVERS)) {
+        throw new Error(`ben read ${JSON.stringify(iceServers)}`);
+      }
+    });
+
     await step("ann and ben call", async () => {
       await call.join(["ann", "ben"]);
       await call.eventually(call.hearsEveryone(), 60_000, "audio");
     });
 
     const attempts: [string, () => Promise<unknown>][] = [
-      ["join the room", () => eve.neighbourhood.sfuCallJoin(url, "e11", "{}")],
+      ["join the room", () => eve.neighbourhood.sfuCallJoin(url, "e11", "{}", "eve-laptop", "eve-key")],
       ["read the call config", () => eve.neighbourhood.sfuGetConfig(url)],
-      ["send data into the room", () => eve.neighbourhood.sfuSendData(url, "e11", "chat", "hi")],
+      ["send data into the room", () => eve.neighbourhood.sfuSendData(url, "e11", "P1", "chat", "hi")],
+      ["end a session in the room", () => eve.neighbourhood.sfuCallLeave(url, "e11", "P1")],
     ];
     for (const [what, attempt] of attempts) {
       await step(`eve cannot ${what}`, async () => {

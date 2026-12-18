@@ -816,13 +816,13 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   };
 
   const handleToggleFreeAccess = async (
-    email: string,
+    did: string,
     currentFreeAccess: boolean,
   ) => {
-    const key = `free-${email}`;
+    const key = `free-${did}`;
     setActionLoading((prev) => ({ ...prev, [key]: true }));
     try {
-      await client!.runtime.setUserFreeAccess(email, !currentFreeAccess);
+      await client!.runtime.setUserFreeAccess(did, !currentFreeAccess);
       await getUsers();
     } catch (error) {
       console.error("Failed to toggle free access:", error);
@@ -831,14 +831,14 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     }
   };
 
-  const handleSetCredits = async (email: string) => {
-    const amount = parseFloat(creditAmounts[email] || "0");
+  const handleSetCredits = async (did: string) => {
+    const amount = parseFloat(creditAmounts[did] || "0");
     if (isNaN(amount) || amount < 0) return;
-    const key = `credits-${email}`;
+    const key = `credits-${did}`;
     setActionLoading((prev) => ({ ...prev, [key]: true }));
     try {
-      await client!.runtime.setUserCredits(email, amount);
-      setCreditAmounts((prev) => ({ ...prev, [email]: "" }));
+      await client!.runtime.setUserCredits(did, amount);
+      setCreditAmounts((prev) => ({ ...prev, [did]: "" }));
       await getUsers();
     } catch (error) {
       console.error("Failed to set credits:", error);
@@ -847,24 +847,24 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     }
   };
 
-  const handleViewUserLog = async (email: string) => {
-    if (userLogOpen === email) {
+  const handleViewUserLog = async (did: string) => {
+    if (userLogOpen === did) {
       setUserLogOpen(null);
       return;
     }
-    setUserLogOpen(email);
+    setUserLogOpen(did);
     const requestToken = Date.now();
-    setUserLogs(prev => ({ ...prev, [email]: { entries: prev[email]?.entries ?? [], loading: true, _token: requestToken } }));
+    setUserLogs(prev => ({ ...prev, [did]: { entries: prev[did]?.entries ?? [], loading: true, _token: requestToken } }));
     try {
-      const entries = await client!.agent.computeLog(undefined, 50, email);
+      const entries = await client!.agent.computeLog(undefined, 50, did);
       setUserLogs(prev => {
-        // Discard stale responses if another fetch started for this email
-        if ((prev[email]?._token ?? 0) > requestToken) return prev;
-        return { ...prev, [email]: { entries, loading: false, _token: requestToken } };
+        // Discard stale responses if another fetch started for this account
+        if ((prev[did]?._token ?? 0) > requestToken) return prev;
+        return { ...prev, [did]: { entries, loading: false, _token: requestToken } };
       });
     } catch (error) {
       console.error("Failed to load compute log:", error);
-      setUserLogs(prev => ({ ...prev, [email]: { entries: [], loading: false, unavailable: true } }));
+      setUserLogs(prev => ({ ...prev, [did]: { entries: [], loading: false, unavailable: true } }));
     }
   };
 
@@ -1578,7 +1578,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                     >
                       <j-flex gap="500" direction="column">
                         <j-flex gap="400" a="center">
-                          <j-avatar size="lg" hash={user.email}></j-avatar>
+                          <j-avatar size="lg" hash={user.did}></j-avatar>
                           <j-flex direction="column" gap="100">
                             <j-flex gap="300" a="center">
                               <j-text
@@ -1587,7 +1587,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                                 size="600"
                                 weight="600"
                               >
-                                {user.email}
+                                {user.email ?? user.did}
                               </j-text>
                               {getStatusBadge(user.lastSeen)}
                               {(freeHostingEnabled || (user as any).freeAccess) && (
@@ -1664,10 +1664,10 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                           <j-flex gap="500" a="center" wrap="wrap">
                             <j-toggle
                               checked={(user as any).freeAccess}
-                              disabled={actionLoading[`free-${user.email}`]}
+                              disabled={actionLoading[`free-${user.did}`]}
                               onChange={() =>
                                 handleToggleFreeAccess(
-                                  user.email,
+                                  user.did,
                                   (user as any).freeAccess,
                                 )
                               }
@@ -1680,11 +1680,11 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                                   size="sm"
                                   type="number"
                                   placeholder="Amount"
-                                  value={creditAmounts[user.email] || ""}
+                                  value={creditAmounts[user.did] || ""}
                                   onInput={(e: any) =>
                                     setCreditAmounts((prev) => ({
                                       ...prev,
-                                      [user.email]: e.target.value,
+                                      [user.did]: e.target.value,
                                     }))
                                   }
                                 ></j-input>
@@ -1692,13 +1692,13 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                                   size="sm"
                                   variant="primary"
                                   disabled={
-                                    actionLoading[`credits-${user.email}`] ||
-                                    !creditAmounts[user.email] ||
-                                    parseFloat(creditAmounts[user.email]) <= 0
+                                    actionLoading[`credits-${user.did}`] ||
+                                    !creditAmounts[user.did] ||
+                                    parseFloat(creditAmounts[user.did]) <= 0
                                   }
-                                  onClick={() => handleSetCredits(user.email)}
+                                  onClick={() => handleSetCredits(user.did)}
                                 >
-                                  {actionLoading[`credits-${user.email}`]
+                                  {actionLoading[`credits-${user.did}`]
                                     ? "Setting..."
                                     : "Set Credits"}
                                 </j-button>
@@ -1718,26 +1718,26 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                           <j-button
                             size="sm"
                             variant="subtle"
-                            onClick={() => handleViewUserLog(user.email)}
+                            onClick={() => handleViewUserLog(user.did)}
                           >
                             <j-icon
-                              name={userLogOpen === user.email ? "chevron-down" : "chevron-right"}
+                              name={userLogOpen === user.did ? "chevron-down" : "chevron-right"}
                               size="xs"
                               slot="start"
                             ></j-icon>
                             Activity Log
                           </j-button>
-                          {userLogOpen === user.email && (
+                          {userLogOpen === user.did && (
                             <div style={{ marginTop: "8px" }}>
-                              {userLogs[user.email]?.loading ? (
+                              {userLogs[user.did]?.loading ? (
                                 <j-text size="300" color="ui-500">Loading...</j-text>
-                              ) : userLogs[user.email]?.unavailable ? (
+                              ) : userLogs[user.did]?.unavailable ? (
                                 <j-text size="300" color="ui-500">Activity unavailable</j-text>
-                              ) : (userLogs[user.email]?.entries ?? []).length === 0 ? (
+                              ) : (userLogs[user.did]?.entries ?? []).length === 0 ? (
                                 <j-text size="300" color="ui-500">No activity yet</j-text>
                               ) : (
                                 <div style={{ maxHeight: "200px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "4px" }}>
-                                  {(userLogs[user.email]?.entries ?? []).map((entry: any) => (
+                                  {(userLogs[user.did]?.entries ?? []).map((entry: any) => (
                                     <div
                                       key={entry.id}
                                       style={{
@@ -2702,8 +2702,8 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                             {modelNames.map((name) => {
                               // Find the model object for this name
                               const model = aiModels.find((m) => m.name === name);
-                              // If modelType or type is 'transcription', show per word
-                              const isTranscription = model && (model.modelType === 'transcription' || model.type === 'transcription' || (model.name && model.name.toLowerCase().includes('whisper')));
+                              // Transcription is billed per word, the rest per token.
+                              const isTranscription = model?.modelType === 'TRANSCRIPTION';
                               return (
                                 <div key={name} style={rowStyle}>
                                   <span style={labelStyle}>

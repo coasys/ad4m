@@ -16,16 +16,11 @@
  *
  * ## Link confidentiality
  *
- * Once a room key is available, `encryptLinkForWire` / `decryptLinkFromWire`
- * protect the ENTIRE LinkExpression (author, timestamp, proof, and data)
- * crossing the wire. No metadata leaks — the server only sees ciphertext
- * plus a client-computed `link_hash` for OR-Set dedup. The local store
- * always holds decrypted links (see src/sync.ts); only the wire
- * representation is ciphertext.
- *
- * `decryptLinkFromWire` handles both the current full-encryption format and
- * the legacy data-only format (for backward compatibility with links
- * encrypted before the full-encryption change).
+ * A commit travels as one batch: `sealBatch` brotli-compresses the JSON of
+ * the whole diff (every LinkExpression with its author, timestamp, proof and
+ * data) and encrypts it with one AES-256-GCM under the room's latest key.
+ * Beside the batch go only the link hashes it adds and removes, in the
+ * clear, for the server's OR-Set. `openBatch` reverses it.
  */
 
 import { ed25519, x25519 } from "@noble/curves/ed25519";
@@ -35,13 +30,14 @@ import { hkdf } from "@noble/hashes/hkdf";
 
 import type { AgentAdapter } from "./adapters.js";
 import type {
+    BatchCommit,
+    EncryptedBatch,
     KeysResponseEntry,
     Link,
     LinkExpression,
+    PerspectiveDiff,
     SealedBox,
-    WireLinkExpression,
 } from "./types.js";
-import { isEncryptedLinkData } from "./types.js";
 
 export const AES_KEY_BYTES = 32; // AES-256
 export const AES_NONCE_BYTES = 12; // standard GCM nonce size
@@ -73,6 +69,19 @@ export function hexToBytes(hex: string): Uint8Array {
         }
         out[i] = parseInt(byte, 16);
     }
+    return out;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+    const binary = atob(b64.trim());
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
     return out;
 }
 
@@ -282,11 +291,11 @@ export function latestKeyVersion(ring: KeyRing): number {
 }
 
 // ---------------------------------------------------------------------------
-// Link expression encryption (room key, AES-256-GCM)
+// Commit batches (room key, brotli, AES-256-GCM)
 // ---------------------------------------------------------------------------
 
 /**
- * `status` is optional on LinkExpression/WireLinkExpression. Spreading this
+ * `status` is optional on LinkExpression. Spreading this
  * in (rather than always assigning `status: link.status`) keeps an absent
  * status truly absent from the reconstructed object instead of leaving a
  * `status: undefined` own-property behind — which would otherwise fail
@@ -297,11 +306,15 @@ export function statusField(status: string | undefined): { status?: string } {
 }
 
 /**
- * The `link_hash` an encrypted wire link carries: SHA-256 of the canonical
- * plaintext fields, the same inputs as the server's linkHash. Identifies a
- * link across its encrypted copies (each has a fresh nonce).
+ * A link's hash on the wire, in a batch's `added` and `removed`: SHA-256 of
+ * the canonical plaintext fields, the same inputs as the server's linkHash.
+ * The server's OR-Set and revision work on these hashes alone.
+ *
+ * WebCrypto, not a JS SHA-256: the executor runs language JS without V8's
+ * optimising tiers (`--max-opt=0`), where a JS SHA-256 costs some 0.15 ms a
+ * link and a large room's join spends most of its time hashing.
  */
-export function wireLinkHash(link: LinkExpression): string {
+export async function wireLinkHash(link: LinkExpression): Promise<string> {
     const canonical = JSON.stringify({
         source: link.data.source,
         predicate: link.data.predicate ?? null,
@@ -309,83 +322,137 @@ export function wireLinkHash(link: LinkExpression): string {
         author: link.author,
         timestamp: link.timestamp,
     });
-    return bytesToHex(sha256(utf8ToBytes(canonical)));
+    return bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8ToBytes(canonical) as Uint8Array<ArrayBuffer>)));
 }
 
 /**
- * Encrypts the entire LinkExpression (author, timestamp, proof, data) for
- * the wire. No metadata remains in cleartext — the server receives only
- * `{data: {ciphertext, nonce}, link_hash}`. The `link_hash` is a SHA-256
- * of the canonical plaintext fields, computed client-side so the server
- * can still content-address links for OR-Set dedup/removal matching
- * without seeing the plaintext.
+ * The most bytes the JSON of one batch's diff may take, before compression.
+ * The server's request limit is a different one: it counts the whole request
+ * body, base64 ciphertext and hash lists included. `sealBatch` does not seal a larger
+ * diff, and `openBatch` stops decompressing past it, so a small compressed
+ * batch cannot expand without bound in a receiving executor.
  */
-export function encryptLinkForWire(link: LinkExpression, roomKey: Uint8Array, keyVersion?: number): WireLinkExpression {
-    const linkHash = wireLinkHash(link);
+export const MAX_BATCH_BYTES = 10 * 1024 * 1024;
 
-    const fullPayload: Record<string, unknown> = {
-        author: link.author,
-        timestamp: link.timestamp,
-        proof: link.proof,
-        data: link.data,
-    };
-    if (link.status !== undefined) fullPayload.status = link.status;
-    const plaintext = utf8ToBytes(JSON.stringify(fullPayload));
-    const nonce = randomBytes(AES_NONCE_BYTES);
-    const ciphertext = gcm(roomKey, nonce).encrypt(plaintext);
-
-    return {
-        data: { ciphertext: bytesToHex(ciphertext), nonce: bytesToHex(nonce) },
-        link_hash: linkHash,
-        ...(keyVersion !== undefined ? { key_version: keyVersion } : {}),
-    };
+function tooLarge(): Error {
+    return new Error(`the batch's JSON takes more than MAX_BATCH_BYTES (${MAX_BATCH_BYTES})`);
 }
 
-/**
- * Reverses encryptLinkForWire. Handles both formats:
- * - Full encryption (current): ciphertext contains `{author, timestamp, proof, data}`
- * - Legacy data-only: ciphertext contains `{source, predicate, target}`
- * Throws if `roomKey` is wrong or the ciphertext was tampered with
- * (AES-GCM auth tag failure).
- */
-export function decryptLinkFromWire(wireLink: WireLinkExpression, roomKeyOrRing: Uint8Array | KeyRing): LinkExpression {
-    if (!isEncryptedLinkData(wireLink.data)) {
-        throw new Error("decryptLinkFromWire: wire link has no encrypted data (expected {ciphertext, nonce} in data)");
-    }
-    let roomKey: Uint8Array;
-    if (roomKeyOrRing instanceof Map) {
-        const version = wireLink.key_version ?? 1;
-        const key = roomKeyOrRing.get(version);
-        if (!key) {
-            throw new Error(
-                `decryptLinkFromWire: no key for version ${version} in ring ` +
-                `(have versions: ${[...roomKeyOrRing.keys()].join(", ")})`,
-            );
+/** Runs `bytes` through a compression or decompression stream; throws once the output passes `limit` bytes. */
+async function transform(
+    bytes: Uint8Array,
+    stream: CompressionStream | DecompressionStream,
+    limit = Infinity,
+): Promise<Uint8Array> {
+    const writer = stream.writable.getWriter();
+    const written = writer.write(bytes as Uint8Array<ArrayBuffer>).then(() => writer.close());
+    // A stream that errors or is cancelled rejects this too, after the read below throws: it must not go unhandled.
+    written.catch(() => undefined);
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    const reader = stream.readable.getReader();
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        length += value.length;
+        if (length > limit) {
+            await reader.cancel();
+            throw tooLarge();
         }
-        roomKey = key;
-    } else {
-        roomKey = roomKeyOrRing;
+        chunks.push(value);
     }
-    const nonce = hexToBytes(wireLink.data.nonce);
-    const ciphertext = hexToBytes(wireLink.data.ciphertext);
-    const plaintext = gcm(roomKey, nonce).decrypt(ciphertext);
-    const parsed = JSON.parse(bytesToUtf8(plaintext));
-
-    if (parsed.author && parsed.data && typeof parsed.data === "object") {
-        return {
-            author: parsed.author,
-            timestamp: parsed.timestamp,
-            proof: parsed.proof,
-            ...statusField(parsed.status),
-            data: parsed.data as Link,
-        };
+    await written;
+    const out = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
     }
+    return out;
+}
 
+/** Brotli, which the executor's Deno and Node both provide. The links of a
+ *  batch repeat their author, proof key and predicates, so they compress well. */
+const BROTLI = "brotli" as CompressionFormat;
+
+/**
+ * AES-256-GCM over a batch, through WebCrypto: a JS AES costs some 0.3 ms a
+ * KB where the executor runs language JS without V8's optimising tiers. The
+ * same cipher as `gcm` (nonce of `AES_NONCE_BYTES`, 16-byte tag appended).
+ * A wrong key or a changed ciphertext rejects.
+ */
+async function batchCipher(
+    direction: "encrypt" | "decrypt",
+    key: Uint8Array,
+    nonce: Uint8Array,
+    data: Uint8Array,
+): Promise<Uint8Array> {
+    const cryptoKey = await crypto.subtle.importKey("raw", key as Uint8Array<ArrayBuffer>, "AES-GCM", false, [direction]);
+    const params = { name: "AES-GCM", iv: nonce as Uint8Array<ArrayBuffer> };
+    const out = direction === "encrypt"
+        ? await crypto.subtle.encrypt(params, cryptoKey, data as Uint8Array<ArrayBuffer>)
+        : await crypto.subtle.decrypt(params, cryptoKey, data as Uint8Array<ArrayBuffer>);
+    return new Uint8Array(out);
+}
+
+/**
+ * Seals `diff` for the wire as one batch commit: the JSON of the whole diff,
+ * brotli-compressed, then AES-256-GCM under `roomKey` with a fresh nonce.
+ * The server sees only the ciphertext and the hashes (`wireLinkHash`) of the
+ * links it adds and removes.
+ */
+export async function sealBatch(diff: PerspectiveDiff, roomKey: Uint8Array, keyVersion: number): Promise<BatchCommit> {
+    const plaintext = utf8ToBytes(JSON.stringify({ additions: diff.additions, removals: diff.removals }));
+    if (plaintext.length > MAX_BATCH_BYTES) throw tooLarge();
+    const compressed = await transform(plaintext, new CompressionStream(BROTLI));
+    const nonce = randomBytes(AES_NONCE_BYTES);
     return {
-        author: wireLink.author ?? "",
-        timestamp: wireLink.timestamp ?? "",
-        proof: wireLink.proof ?? { signature: "", key: "" },
-        ...statusField(wireLink.status),
-        data: parsed as Link,
+        batch: {
+            ciphertext: bytesToBase64(await batchCipher("encrypt", roomKey, nonce, compressed)),
+            nonce: bytesToBase64(nonce),
+            key_version: keyVersion,
+        },
+        added: await Promise.all(diff.additions.map(wireLinkHash)),
+        removed: await Promise.all(diff.removals.map(wireLinkHash)),
     };
+}
+
+/** The link a batch's JSON holds at one position, or a throw when it is not a LinkExpression. */
+function batchLink(raw: unknown): LinkExpression {
+    const parsed = raw as Partial<LinkExpression> | null;
+    if (
+        !parsed || typeof parsed !== "object" || !parsed.author || typeof parsed.timestamp !== "string" ||
+        !parsed.proof || typeof parsed.proof !== "object" || !parsed.data || typeof parsed.data !== "object"
+    ) {
+        throw new Error("openBatch: a link in the batch is not {author, timestamp, proof, data}");
+    }
+    return {
+        author: parsed.author,
+        timestamp: parsed.timestamp,
+        proof: parsed.proof,
+        ...statusField(parsed.status),
+        data: parsed.data as Link,
+    };
+}
+
+/**
+ * Reverses `sealBatch` with the key the batch names from `ring`. Throws when
+ * the ring lacks that version, the key does not open the ciphertext (wrong
+ * key, tampering), or the content is not a compressed diff of links.
+ */
+export async function openBatch(batch: EncryptedBatch, ring: KeyRing): Promise<PerspectiveDiff> {
+    const key = ring.get(batch.key_version);
+    if (!key) {
+        throw new Error(`openBatch: no key for version ${batch.key_version} (have ${[...ring.keys()].join(", ")})`);
+    }
+    const compressed = await batchCipher("decrypt", key, base64ToBytes(batch.nonce), base64ToBytes(batch.ciphertext));
+    const json = await transform(compressed, new DecompressionStream(BROTLI), MAX_BATCH_BYTES);
+    const parsed = JSON.parse(bytesToUtf8(json)) as {
+        additions?: unknown;
+        removals?: unknown;
+    };
+    if (!parsed || !Array.isArray(parsed.additions) || !Array.isArray(parsed.removals)) {
+        throw new Error("openBatch: the batch is not {additions, removals}");
+    }
+    return { additions: parsed.additions.map(batchLink), removals: parsed.removals.map(batchLink) };
 }

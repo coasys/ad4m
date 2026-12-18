@@ -48,16 +48,49 @@ pub(crate) use accept::{accept_interpretation, list_overlays, reject_interpretat
 pub use classes::InterpretationRunCursor;
 pub(crate) use classes::{
     ensure_interpretation_overlay_classes, mint_interpretation_run, InterpretationRunMeta,
+    INTERPRETATION_OVERLAY, INTERPRETATION_RUN,
 };
 use gate::{gate_update, inferred_snapshot};
 use write::write_overlay;
 
 use super::InterpretationOp;
 use crate::agent::AgentContext;
-use crate::perspectives::model_query::types::ModelShape;
+use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::AITask;
+use crate::types::{AITask, Link};
 use std::collections::BTreeMap;
+
+/// The distinct `(parent id, predicate)` of the mint scopes, first-seen order: a scope named
+/// twice would otherwise write two link expressions for one triple. Only [`Scope::Raw`]
+/// carries an explicit predicate, so any other form is a configuration error
+/// that names its index in `scopes`, never a silent no-op.
+pub(crate) fn mint_scope_parents(scopes: &[Scope]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut parents = scopes
+        .iter()
+        .enumerate()
+        .map(|(index, scope)| match scope {
+            Scope::Raw { id, predicate } => Ok((id.clone(), predicate.clone())),
+            Scope::Model { .. } => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 `Model` scopes carry no linking predicate"
+            )),
+            // A traversal describes how to *read* outward from anchors. Minting
+            // against it would have to pick one of them to hang the new link
+            // under, and nothing in the scope says which.
+            Scope::Traverse { .. } => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 `Traverse` scopes describe a read and name no single parent"
+            )),
+            Scope::Contained(_) => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 a containment scope `{{ id }}` names no predicate to write"
+            )),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    parents.retain(|parent| seen.insert(parent.clone()));
+    Ok(parents)
+}
 
 // ---- shared predicate vocabulary -------------------------------------------
 
@@ -97,6 +130,35 @@ pub(super) struct OverlayWrite {
     pub inferred: BTreeMap<String, serde_json::Value>,
 }
 
+/// Mint one `InterpretationRun` and commit that batch. A mint or commit
+/// failure discards the batch. `commit_error` is the sentence in front of
+/// the commit error.
+pub(crate) async fn mint_and_commit_interpretation_run(
+    perspective: &mut PerspectiveInstance,
+    meta: &InterpretationRunMeta,
+    cursor: Option<&InterpretationRunCursor>,
+    context: &AgentContext,
+    commit_error: &str,
+) -> anyhow::Result<String> {
+    ensure_interpretation_overlay_classes(perspective, context).await?;
+    let batch_id = perspective.create_batch().await;
+    let run_uri =
+        match mint_interpretation_run(perspective, meta, cursor, Some(batch_id.clone()), context)
+            .await
+        {
+            Ok(uri) => uri,
+            Err(error) => {
+                let _ = perspective.discard_batch(&batch_id).await;
+                return Err(error);
+            }
+        };
+    if let Err(error) = perspective.commit_batch(batch_id.clone(), context).await {
+        let _ = perspective.discard_batch(&batch_id).await;
+        return Err(anyhow::anyhow!("{commit_error}: {error:#}"));
+    }
+    Ok(run_uri)
+}
+
 /// Plan + apply the provenance overlay for a fully-planned set of real ops, and
 /// apply the (possibly gated) real ops themselves. This is the single tail-step
 /// [`crate::perspectives::interpretation::run_interpretation`] runs after
@@ -109,6 +171,12 @@ pub(super) struct OverlayWrite {
 /// overlays. The run node is minted when there is at least one overlay to
 /// anchor, **or** when an AutoProcessor cursor must be recorded (even if the
 /// LLM wrote nothing — those turns are still consumed).
+///
+/// For every `Create` op and every [`Scope::Raw`] in `mint_scopes`, the
+/// `scope.id --scope.predicate--> base` link joins the real ops' batch, so a
+/// record and its scope links commit together. An `Update` is a pre-existing
+/// base and gets none.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_with_overlay(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -119,10 +187,11 @@ pub(crate) async fn apply_with_overlay(
     context: &AgentContext,
     cursor: Option<&InterpretationRunCursor>,
     debug: Option<&crate::perspectives::interpretation::InterpretationDebug>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<Vec<String>> {
+    let parents = mint_scope_parents(mint_scopes)?;
     if ops.is_empty() {
         if cursor.is_some() {
-            ensure_interpretation_overlay_classes(perspective, context).await?;
             let mut meta = InterpretationRunMeta::from_task(task, run_id, ran_at);
             if let Some(d) = debug {
                 meta.debug_prompt = Some(d.prompt.clone());
@@ -139,35 +208,14 @@ pub(crate) async fn apply_with_overlay(
             // dup'd because Bob's cursor at process time saw only one of
             // Alice's sources). Batch the whole mint so it lands atomically
             // as a single revision.
-            let batch_id = perspective.create_batch().await;
-            match mint_interpretation_run(
+            mint_and_commit_interpretation_run(
                 perspective,
                 &meta,
                 cursor,
-                Some(batch_id.clone()),
                 context,
+                "plan_interpretation_ops_resolved: empty-ops fast-path commit_batch failed",
             )
-            .await
-            {
-                Ok(_) => {
-                    perspective
-                        .commit_batch(batch_id.clone(), context)
-                        .await
-                        .map_err(|e| {
-                            // commit_batch already tries to drop the batch on
-                            // failure; belt-and-suspenders here too.
-                            let _ = perspective.discard_batch(&batch_id);
-                            anyhow::anyhow!(
-                                "plan_interpretation_ops_resolved: empty-ops fast-path \
-                                 commit_batch failed: {e:#}"
-                            )
-                        })?;
-                }
-                Err(e) => {
-                    let _ = perspective.discard_batch(&batch_id).await;
-                    return Err(e);
-                }
-            }
+            .await?;
         }
         return Ok(Vec::new());
     }
@@ -232,6 +280,25 @@ pub(crate) async fn apply_with_overlay(
             // scope for chunks 1+2 (scalar snapshot only). Pass through unchanged.
             other @ InterpretationOp::AddLinks { .. } => real_ops.push(other),
         }
+    }
+
+    // The scope links ride in the same batch as the bases they point at. A
+    // `Create` always names a base minted for it (`graph/write.rs` mints
+    // `<prefix><class>/<uuid>`; a match with an existing instance becomes an
+    // `Update` or no op), so each scope link here is new.
+    let created = crate::perspectives::flow_spawn::created_bases_of(&real_ops);
+    for (parent, predicate) in parents.into_iter().filter(|_| !created.is_empty()) {
+        real_ops.push(InterpretationOp::AddLinks {
+            source: parent.clone(),
+            links: created
+                .iter()
+                .map(|base| Link {
+                    source: parent.clone(),
+                    predicate: Some(predicate.clone()),
+                    target: base.clone(),
+                })
+                .collect(),
+        });
     }
 
     // Phase 2: apply the gated real ops (own batch, atomic).
@@ -375,6 +442,32 @@ mod tests {
     use crate::types::{AITask, LinkQuery};
     use serde_json::json;
 
+    /// A scope named twice yields one parent: `apply_with_overlay` emits one `AddLinks` per
+    /// returned parent, so a repeat would write two link expressions for one triple. Order is
+    /// first-seen.
+    #[test]
+    fn mint_scope_parents_returns_each_distinct_scope_once_in_first_seen_order() {
+        use super::mint_scope_parents;
+        use crate::perspectives::model_query::types::Scope;
+        let raw = |id: &str, predicate: &str| Scope::Raw {
+            id: id.into(),
+            predicate: predicate.into(),
+        };
+        let parents = mint_scope_parents(&[
+            raw("soa://a", "soa://contains"),
+            raw("soa://a", "soa://contains"),
+            raw("soa://b", "soa://holds"),
+        ])
+        .expect("all Raw");
+        assert_eq!(
+            parents,
+            vec![
+                ("soa://a".to_string(), "soa://contains".to_string()),
+                ("soa://b".to_string(), "soa://holds".to_string()),
+            ]
+        );
+    }
+
     /// The predicate a provenance snapshot uses for a real predicate.
     fn inferred_pred(real: &str) -> String {
         format!("{INFERRED_PREFIX}{real}")
@@ -408,6 +501,7 @@ mod tests {
             ctx,
             None,
             None,
+            &[],
         )
         .await
         .expect("apply_with_overlay")
@@ -629,7 +723,7 @@ mod tests {
         .await;
 
         // Human edits the real value in place (diverging from the baseline).
-        p.update_subject(
+        p.update_subject_raw(
             SubjectClassOption {
                 class_name: Some("Intention".to_string()),
                 query: None,
@@ -684,7 +778,7 @@ mod tests {
         let base = "soa://ext/intention/seed-1";
 
         // A non-LLM actor creates the instance directly (no overlay is minted).
-        p.create_subject(
+        p.create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Intention".to_string()),
                 query: None,

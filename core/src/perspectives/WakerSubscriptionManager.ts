@@ -7,6 +7,8 @@
  * own copy. Any behaviour change belongs here.
  */
 
+import { LiveSubscription, type LiveQuery } from "./LiveQuery";
+
 export interface WakerSubscription {
   id: string;
   type: "mention" | "channel-messages";
@@ -44,6 +46,17 @@ export interface WakerSubscription {
   mentionQuery?: string;
   /** The class `mentionQuery` reads: the built-in `ad4m://Mentioning`. */
   mentionClass?: string;
+  /**
+   * Set by the manager, not the caller: whether a mention subscription's text
+   * query has taken its opening result, which the manager records as history.
+   * It persists with the subscription. Until it is set, the text query's
+   * opening result is history even after a restart: the persisted seen set
+   * may hold the mention query's records only (the subscription listened
+   * without its text query, #1735), so the text query's old matches would all
+   * wake at once. A subscription saved without it (an older version) starts
+   * that way too.
+   */
+  textHistoryRead?: boolean;
   neighbourhood?: string;
 }
 
@@ -154,6 +167,32 @@ export function holdsAWholeWordTerm(text: string, terms: string[]): boolean {
     const escaped = term.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&");
     return new RegExp(`(?<!${WORD_CHAR})${escaped}(?!${WORD_CHAR})`, "iu").test(visible);
   });
+}
+
+/** How many records' words a mention subscription keeps to tell a part from its holder. */
+const TEXT_MEMORY = 2000;
+
+/**
+ * A row's text as words: what a reader sees of it ({@link readableParts}, up to
+ * {@link MENTION_TEXT_LIMIT} characters), lower case, runs of space as one. `undefined` for a row
+ * with no text, or none but space.
+ */
+export function wordsOf(row: any): string | undefined {
+  const text = Array.isArray(row?.text) ? row.text.join(" ") : row?.text;
+  if (typeof text !== "string") return undefined;
+  const words = readableParts(text.slice(0, MENTION_TEXT_LIMIT)).visible.replace(/\s+/gu, " ").trim().toLowerCase();
+  return words || undefined;
+}
+
+/**
+ * Whether `holder` carries `part` as whole words. `part` is one record's words ({@link wordsOf});
+ * a longer word that merely contains them does not carry them (`metadata` does not carry `data`,
+ * `hello data` does).
+ */
+export function carriesWords(holder: string, part: string): boolean {
+  if (!part) return false;
+  const escaped = part.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&");
+  return new RegExp(`(?<!${WORD_CHAR})${escaped}(?!${WORD_CHAR})`, "iu").test(holder);
 }
 
 /** Per-message parent resolution result for mention subscriptions. */
@@ -305,7 +344,7 @@ export interface WakerLogger {
 }
 
 export interface WakerSubscriptionManagerOptions {
-  /** PerspectiveClient from Ad4mClient (provides subscribeQuery etc.) */
+  /** PerspectiveClient from Ad4mClient (provides subscribe etc.) */
   perspectiveClient: any;
   /** Logger instance */
   logger: WakerLogger;
@@ -332,8 +371,6 @@ export interface WakerSubscriptionManagerOptions {
   onPersist?: (subscriptions: WakerSubscription[], seenMessages: Record<string, string[]>) => void;
   /** Previously persisted seen message IDs per subscription. Seeds seenMessages on resubscribe to avoid duplicate wakes. */
   previousSeenMessages?: Record<string, string[]>;
-  /** Optional: provide QuerySubscriptionProxy class directly (avoids require("@coasys/ad4m") at runtime). */
-  QuerySubscriptionProxy?: any;
   /** How long to wait before re-attempting a subscription the executor rejected
    *  (default 30000). 0 disables re-attempts. Each re-attempt round that still
    *  leaves something pending doubles the wait, up to `maxRetryPendingMs`. */
@@ -343,10 +380,13 @@ export interface WakerSubscriptionManagerOptions {
   /**
    * How long the executor gets to answer the subscribe handshake before the
    * attempt is abandoned and queued for re-attempt (default 15000). 0 removes
-   * the bound. Covers both `proxy.subscribe()` and `proxy.initialized`: when
-   * the executor accepts the socket but never answers, neither settles, and
+   * the bound. It covers the query's `first`: when
+   * the executor accepts the socket but never answers, it never settles, and
    * without a deadline the subscription ended up neither active nor pending,
-   * so the re-attempt cycle never saw it (#1016).
+   * so the re-attempt cycle never saw it (#1016). Each query of a mention
+   * subscription gets its own: one whose mention query opens listens through
+   * it, and re-attempts a text query that did not open on its own (#1735),
+   * with this budget doubled per failed re-attempt, up to `maxRetryPendingMs`.
    */
   subscribeTimeoutMs?: number;
   /** First delay before offering an undelivered mention wake again (default 5000); doubles per
@@ -404,7 +444,6 @@ export class WakerSubscriptionManager {
   private ancestorDepth: number;
   private onWake: WakerSubscriptionManagerOptions["onWake"];
   private onPersist?: (subscriptions: WakerSubscription[], seenMessages: Record<string, string[]>) => void;
-  private QuerySubscriptionProxyCtor: any;
   private previousSeenMessages: Record<string, string[]>;
   private retryPendingMs: number;
   private subscribeTimeoutMs: number;
@@ -429,10 +468,18 @@ export class WakerSubscriptionManager {
    */
   private reopening = new Map<string, { sub: WakerSubscription; proxies: Set<any> }>();
   /**
+   * Mention subscriptions listening through their mention query only, because
+   * their text query failed to open (#1735: a TextContent `contains` scan over a
+   * large neighbourhood can take longer than the handshake budget). The text
+   * query alone is re-attempted: `timer` is the wait before the next attempt,
+   * `proxy` the attempt in flight. `release()` cancels both.
+   */
+  private textRetries = new Map<string, { timer: ReturnType<typeof setTimeout> | null; proxy: any }>();
+  /**
    * Cancellation tokens for in-flight `subscribe()` calls.
    *
-   * `subscribe()` awaits `proxy.subscribe()` and `proxy.initialized`; a
-   * `dispose()` / `disposeAll()` landing during either await used to leave a
+   * `subscribe()` awaits the query's `first`; a
+   * `dispose()` / `disposeAll()` landing during the await used to leave a
    * live subscription behind, because nothing stopped the resumed call from
    * registering the proxy in `proxies` / `activeSubscriptions` afterwards.
    * `epoch` is bumped by `disposeAll()` (which cannot enumerate in-flight
@@ -456,6 +503,18 @@ export class WakerSubscriptionManager {
    * address. They accumulate across a debounce window, so one wake names all of them.
    */
   private undelivered = new Map<string, Map<string, MentionMessage>>();
+  /**
+   * The words of each record a subscription's results carried text for, read as a mention is
+   * ({@link wordsOf}), newest last, at most {@link TEXT_MEMORY} per subscription. They tell a
+   * part of a record from a record of its own ({@link partsOfHolders}).
+   */
+  private texts = new Map<string, Map<string, string>>();
+  /**
+   * The words each record had when the wake that reported it was delivered (or when it was
+   * settled as a part), at most {@link TEXT_MEMORY} per subscription. A delivered holder's words
+   * after its wake are not what the agent was told, so a part is matched against these.
+   */
+  private wokenTexts = new Map<string, Map<string, string>>();
   /** Failed wake attempts in a row per subscription, for the retry backoff. */
   private wakeFailures = new Map<string, number>();
 
@@ -466,7 +525,6 @@ export class WakerSubscriptionManager {
     this.ancestorDepth = options.ancestorDepth ?? 3;
     this.onWake = options.onWake;
     this.onPersist = options.onPersist;
-    this.QuerySubscriptionProxyCtor = options.QuerySubscriptionProxy ?? null;
     this.previousSeenMessages = options.previousSeenMessages ?? {};
     this.retryPendingMs = options.retryPendingMs ?? 30000;
     this.maxRetryPendingMs = Math.max(this.retryPendingMs, options.maxRetryPendingMs ?? 300000);
@@ -486,20 +544,35 @@ export class WakerSubscriptionManager {
     return token.epoch !== this.epoch || this.generations.get(id) !== token.gen;
   }
 
+  /** Open a live query over `query`: a model query (JSON) when `className` is set, SPARQL otherwise. */
+  private openLive(uuid: string, query: string, className?: string | string[]): LiveQuery<any> {
+    const client = this.perspectiveClient;
+    return new LiveSubscription(
+      client,
+      uuid,
+      (signal) => client.subscribe(uuid, className === undefined ? { sparql: query } : { className, queryJson: query }, { signal }),
+    );
+  }
+
   /**
    * Create a live subscription: SPARQL, or a model query when `sub.className` is set.
    * If a subscription with the same id already exists, it is disposed first.
    */
   async subscribe(sub: WakerSubscription): Promise<void> {
+    // The manager's own copy: it records `textHistoryRead` on it. A re-derived
+    // subscription under the same id keeps what the manager knows of its text
+    // query.
+    const prior =
+      this.activeSubscriptions.get(sub.id) ??
+      this.pendingSubscriptions.get(sub.id) ??
+      this.reopening.get(sub.id)?.sub;
+    sub = { ...sub };
+    if (prior?.textHistoryRead && sub.textHistoryRead === undefined) sub.textHistoryRead = true;
     // Dispose existing subscription with same id if any. Not `dispose()`: a
     // re-attempt must not start the backoff over.
     this.release(sub.id, false);
     const token = this.beginAttempt(sub.id);
 
-    if (!this.QuerySubscriptionProxyCtor) {
-      throw new Error("WakerSubscriptionManager: QuerySubscriptionProxy must be provided via constructor options");
-    }
-    const QuerySubscriptionProxy = this.QuerySubscriptionProxyCtor;
     if (
       sub.type === "mention" &&
       (!sub.className || !sub.terms?.length || !sub.did || !sub.mentionQuery || !sub.mentionClass)
@@ -521,47 +594,50 @@ export class WakerSubscriptionManager {
       this.logger.info(`[waker] ${sub.id}: model query over ${sub.mentionClass}:\n${sub.mentionQuery}`);
     }
 
-    const proxy = sub.className
-      ? new QuerySubscriptionProxy(sub.perspective, sub.query, this.perspectiveClient, sub.className)
-      : new QuerySubscriptionProxy(sub.perspective, sub.query, this.perspectiveClient);
+    const textProxy = () => this.openLive(sub.perspective, sub.query, sub.className);
+    const proxy = textProxy();
     const mentionProxy = sub.mentionQuery
-      ? new QuerySubscriptionProxy(sub.perspective, sub.mentionQuery, this.perspectiveClient, sub.mentionClass)
+      ? this.openLive(sub.perspective, sub.mentionQuery, sub.mentionClass)
       : undefined;
+    // The live proxies. A text query that failed while the mention query opened
+    // leaves it, and joins it again once a re-attempt opens (#1735).
     const proxies = mentionProxy ? [proxy, mentionProxy] : [proxy];
-    // `cancelOpening`: a handshake given up on must not keep the executor
-    // computing a first result nobody reads; abandoned ones piled up into
-    // hundreds of busy executor threads on staging (#1595).
+    // Disposing a query that is still opening cancels the handshake: it must
+    // not keep the executor computing a first result nobody reads; abandoned
+    // ones piled up into hundreds of busy executor threads on staging (#1595).
     const disposeProxies = () => {
       for (const p of proxies) {
-        try { p.dispose({ cancelOpening: true }); } catch {}
+        try { p.dispose(); } catch {}
       }
     };
-    // Suppress unhandled rejection from proxy.initialized — QuerySubscriptionProxy
-    // rejects this promise internally when subscribe() fails, and if nobody catches
-    // it before the next microtask it crashes the process.
-    for (const p of proxies) {
-      if (p.initialized && typeof p.initialized.catch === "function") p.initialized.catch(() => {});
-    }
-    // One deadline for the whole handshake: `proxy.subscribe()` and the
-    // `initialized` promise it resolves share the budget, so a hang in either
-    // surfaces as the same loud-but-recoverable failure a rejection does.
-    const budgetMs = this.subscribeTimeoutMs;
-    const startedAt = Date.now();
-    const bounded = <T>(step: Promise<T>, what: string): Promise<T> =>
-      budgetMs > 0
-        ? withTimeout(
-            step,
-            Math.max(0, budgetMs - (Date.now() - startedAt)),
-            `${what} timed out after ${budgetMs}ms`,
-          )
-        : step;
+    // One deadline per query's opening: a hang surfaces as the same
+    // loud-but-recoverable failure a rejection does. The caller disposes a
+    // query that did not open.
+    const open = async (p: LiveQuery<any>, budgetMs: number): Promise<void> => {
+      await (budgetMs > 0
+        ? withTimeout(p.first, budgetMs, `subscription opening timed out after ${budgetMs}ms`)
+        : p.first);
+    };
+    // A mention subscription's two queries open independently: on a large
+    // neighbourhood the text query (a `contains` scan over every TextContent)
+    // can take longer than the budget while the mention query answers in under
+    // a second (#1735). Waiting on both made the whole subscription fail, and
+    // the agent got no wake at all, not even through a mention link. The
+    // mention query decides; a text query that fails is re-attempted on its own
+    // once the subscription listens.
+    const openings = proxies.map((p) => open(p, this.subscribeTimeoutMs));
+    for (const o of openings) o.catch(() => {});
+    let textFailure: string | undefined;
     try {
-      await bounded(Promise.all(proxies.map((p) => p.subscribe())), "subscribe handshake");
-      if (this.isStale(sub.id, token)) {
-        disposeProxies();
-        return;
+      await openings[openings.length - 1];
+      if (mentionProxy) {
+        const [text] = await Promise.allSettled([openings[0]]);
+        if (text.status === "rejected") {
+          textFailure = text.reason?.message ?? String(text.reason);
+          try { proxy.dispose(); } catch {}
+          proxies.splice(proxies.indexOf(proxy), 1);
+        }
       }
-      await bounded(Promise.all(proxies.map((p) => p.initialized)), "subscription initialization");
     } catch (err: any) {
       const msg = err?.message ?? String(err);
       this.logger.warn(
@@ -609,12 +685,16 @@ export class WakerSubscriptionManager {
       this.logger.info(`[waker] ${sub.id}: seeded ${seen.size} seen message(s) from persisted state`);
     }
 
-    // `opening` is the result the subscription holds when it opens (`proxy.result`): `onResult`
-    // only reports later changes, so this is the one chance to see what was written meanwhile.
     // `of`: the query the result is from, for the log (a mention subscription has two).
-    const handleResult = async (result: any, opening = false, of = "") => {
+    // `opening` marks the result the query holds when `readOpening` reads it:
+    // the listener only reports later changes, so `readOpening` is the one chance to see what
+    // was written meanwhile.
+    // A mention subscription reads it as `"history"` (recorded as seen, no wake) or `"news"`
+    // (wakes on what is not seen yet: written while the waker was down).
+    const handleResult = async (result: any, of: string, opening?: "history" | "news") => {
+      if (this.isStale(sub.id, token)) return;
       this.logger.info(
-        `[waker] ${sub.id}: ${opening ? "opening result" : "onResult fired"}${of} — type=${typeof result}, isArray=${Array.isArray(result)}, value=${String(JSON.stringify(result)).substring(0, 500)}`,
+        `[waker] ${sub.id}: ${opening ? "opening result" : "update"}${of} — type=${typeof result}, isArray=${Array.isArray(result)}, value=${String(JSON.stringify(result)).substring(0, 500)}`,
       );
 
       // A model subscription delivers `{ instances }`, SPARQL an array of
@@ -638,7 +718,14 @@ export class WakerSubscriptionManager {
 
         for (const item of rows as any[]) {
           const address = item?.id;
-          if (typeof address !== "string" || !address || currentSeen.has(address)) continue;
+          if (typeof address !== "string" || !address) continue;
+          // Kept for every row, seen or not: a record already woken for may hold a part found later.
+          // A row whose text reads empty forgets the record's words; a row with no text (the
+          // mention query's) leaves them.
+          const words = wordsOf(item);
+          if (words) this.rememberWords(sub.id, address, words);
+          else if (item?.text !== undefined) this.texts.get(sub.id)?.delete(address);
+          if (currentSeen.has(address)) continue;
           // A mention link as it is; the text, a whole word only.
           const mention = mentionOf(item, sub);
           if (!mention) {
@@ -657,8 +744,8 @@ export class WakerSubscriptionManager {
           return;
         }
 
-        if (opening && !restored) {
-          // A new subscription: what it opens on is history, readable on demand, not news.
+        if (opening === "history") {
+          // What it opens on is history, readable on demand, not news.
           this.seenMessages.set(sub.id, currentSeen);
           const done = this.delivered.get(sub.id) ?? new Set<string>();
           for (const address of newMessages) done.add(address);
@@ -685,6 +772,9 @@ export class WakerSubscriptionManager {
           );
           mentions.push({ address: msgAddr, parents, ancestors, ...provenance.get(msgAddr)! });
         }
+        // Released, or replaced under the same id, during the lookups: the state under `sub.id`
+        // is no longer this subscription's, so write nothing and wake for nothing.
+        if (this.isStale(sub.id, token)) return;
 
         this.seenMessages.set(sub.id, currentSeen);
         const pending = this.undelivered.get(sub.id) ?? new Map<string, MentionMessage>();
@@ -713,11 +803,44 @@ export class WakerSubscriptionManager {
         );
       }
     };
-    proxy.onResult((result: any) => handleResult(result));
-    mentionProxy?.onResult((result: any) => handleResult(result, false, " (mention query)"));
-    for (const p of proxies) {
-      p.onStatus?.((status: any) => this.onReopenStatus(sub, proxies, p, status));
-    }
+    // Read `p`'s opening result. The mention query's is news only after a restart. The text
+    // query's is news only after a restart and once a text query of this subscription has read
+    // its history (`textHistoryRead`): it may have listened without it, so the seen set may not
+    // hold what the text query finds (#1735).
+    // The data each query's listener or opening read last took, by reference: a snapshot that
+    // only changed its status (a failed re-open, a recovery) holds the same data again.
+    const consumed = new Map<LiveQuery<any>, unknown>();
+    const readOpening = async (p: LiveQuery<any>, of: string) => {
+      const snapshot = p.getSnapshot();
+      if (snapshot.status !== "ready") return;
+      const result = snapshot.data;
+      consumed.set(p, result);
+      const isText = p !== mentionProxy;
+      const news = restored && (!isText || sub.type !== "mention" || sub.textHistoryRead === true);
+      try {
+        await handleResult(result, of, news ? "news" : "history");
+      } catch (e: any) {
+        this.logger.warn(`[waker] ${sub.id}: reading the opening result failed: ${e?.message ?? e}`);
+      }
+      const rows: unknown = sub.className ? result?.instances : result;
+      if (isText && sub.type === "mention" && Array.isArray(rows) && !this.isStale(sub.id, token)) {
+        sub.textHistoryRead = true;
+      }
+    };
+    // Until `readOpening` has read a query, its deliveries are skipped: the opening read takes
+    // the latest result, however many updates the handle applied before, under the history/news
+    // rule. Only a delivery after it is an update.
+    const listen = (p: LiveQuery<any>, of: string) => {
+      p.subscribe((snapshot) => {
+        if (snapshot.status !== "ready" || !consumed.has(p)) return;
+        if (consumed.get(p) === snapshot.data) return;
+        consumed.set(p, snapshot.data);
+        void handleResult(snapshot.data, of);
+      });
+      p.onStatus((status) => this.onReopenStatus(sub, proxies, p, status));
+    };
+    if (proxies.includes(proxy)) listen(proxy, "");
+    if (mentionProxy) listen(mentionProxy, " (mention query)");
 
     if (this.isStale(sub.id, token)) {
       disposeProxies();
@@ -725,16 +848,78 @@ export class WakerSubscriptionManager {
     }
     this.proxies.set(sub.id, proxies);
     this.activeSubscriptions.set(sub.id, sub);
+
+    if (textFailure !== undefined) {
+      // Re-attempt the text query alone, not the subscription: subscribing it
+      // again would re-seed its seen set from the persisted one, and wake again
+      // on mentions delivered since. Each failed attempt doubles the wait, up to
+      // `maxRetryPendingMs`, between half and all of it, as `scheduleRetry` does.
+      // The handshake budget doubles per failed attempt too: a scan that takes
+      // longer than `subscribeTimeoutMs` (#1735 measured over 30 s) would
+      // otherwise time out on every attempt. It is capped at `maxRetryPendingMs`
+      // (or the first budget, if longer): with one attempt in flight at a time,
+      // the executor then spends at most about as long on an attempt as the
+      // waker waits between two.
+      let ceiling = this.retryPendingMs;
+      let budgetMs = this.subscribeTimeoutMs;
+      const retryText = (): number => {
+        const delayMs = ceiling / 2 + Math.random() * (ceiling / 2);
+        ceiling = Math.min(ceiling * 2, this.maxRetryPendingMs);
+        const attemptBudgetMs = budgetMs;
+        budgetMs = Math.min(budgetMs * 2, Math.max(this.subscribeTimeoutMs, this.maxRetryPendingMs));
+        const timer = setTimeout(async () => {
+          if (this.textRetries.get(sub.id)?.timer !== timer || this.isStale(sub.id, token)) return;
+          const p = textProxy();
+          this.textRetries.set(sub.id, { timer: null, proxy: p });
+          // `release()` disposed it already when the entry no longer holds it.
+          const ours = () => this.textRetries.get(sub.id)?.proxy === p;
+          try {
+            await open(p, attemptBudgetMs);
+          } catch (err: any) {
+            if (!ours()) return;
+            try { p.dispose(); } catch {}
+            if (this.isStale(sub.id, token)) {
+              this.textRetries.delete(sub.id);
+              return;
+            }
+            const nextMs = retryText();
+            this.logger.debug(
+              `[waker] ${sub.id}: text query failed again (${err?.message ?? err}); re-attempting in ${Math.round(nextMs / 1000)}s`,
+            );
+            return;
+          }
+          if (!ours()) return;
+          this.textRetries.delete(sub.id);
+          if (this.isStale(sub.id, token) || this.proxies.get(sub.id) !== proxies) {
+            try { p.dispose(); } catch {}
+            return;
+          }
+          proxies.push(p);
+          listen(p, "");
+          this.logger.info(`[waker] ${sub.id}: text query opened; listening through both queries`);
+          // The seen set is the mention query's, so a record it already woke on does not wake
+          // again.
+          await readOpening(p, "");
+          if (!this.isStale(sub.id, token)) this.persist();
+        }, delayMs);
+        if (typeof timer.unref === "function") timer.unref();
+        this.textRetries.set(sub.id, { timer, proxy: null });
+        return delayMs;
+      };
+      const firstMs = this.retryPendingMs > 0 ? retryText() : undefined;
+      this.logger.warn(
+        `[waker] ${sub.id}: text query failed (${textFailure}); listening through the mention query only, ` +
+          (firstMs === undefined
+            ? "not re-attempting the text query (retryPendingMs is 0)"
+            : `re-attempting the text query in ${Math.round(firstMs / 1000)}s`),
+      );
+    }
+
     // After a restart this wakes on mentions written while the waker was down; on a new
     // subscription it records the existing ones as history. The mention query's first, so a
     // record both hold wakes through its mention link.
     for (const [p, of] of [[mentionProxy, " (mention query)"], [proxy, ""]] as const) {
-      if (p?.result === undefined) continue;
-      try {
-        await handleResult(p.result, true, of);
-      } catch (e: any) {
-        this.logger.warn(`[waker] ${sub.id}: reading the opening result failed: ${e?.message ?? e}`);
-      }
+      if (p && proxies.includes(p)) await readOpening(p, of);
     }
     this.persist();
 
@@ -771,7 +956,7 @@ export class WakerSubscriptionManager {
     this.activeSubscriptions.set(sub.id, sub);
     this.logger.info(`[waker] ${sub.id}: live query re-opened, listening again`);
     // Wakes held back while it was not active go out now, not with the next mention.
-    if (this.undelivered.get(sub.id)?.size) this.scheduleMentionWake(sub, proxy.result, this.debounceMs);
+    if (this.undelivered.get(sub.id)?.size) this.scheduleMentionWake(sub, proxy.getSnapshot().data, this.debounceMs);
   }
 
   /** The wait before the next re-attempt round: `retryPendingMs` doubled per
@@ -857,12 +1042,22 @@ export class WakerSubscriptionManager {
     this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
     for (const proxy of this.proxies.get(id) ?? []) {
       try {
-        proxy.dispose({ cancelOpening: true });
+        proxy.dispose();
       } catch {
         /* ignore */
       }
     }
     this.proxies.delete(id);
+    const textRetry = this.textRetries.get(id);
+    if (textRetry) {
+      if (textRetry.timer) clearTimeout(textRetry.timer);
+      try {
+        textRetry.proxy?.dispose();
+      } catch {
+        /* ignore */
+      }
+      this.textRetries.delete(id);
+    }
     this.reopening.delete(id);
     const timer = this.debounceTimers.get(id);
     if (timer) {
@@ -874,6 +1069,8 @@ export class WakerSubscriptionManager {
     this.seenMessages.delete(id);
     this.delivered.delete(id);
     this.undelivered.delete(id);
+    this.texts.delete(id);
+    this.wokenTexts.delete(id);
     this.wakeFailures.delete(id);
     if (persist) this.persist();
   }
@@ -898,7 +1095,32 @@ export class WakerSubscriptionManager {
   private async deliverMentions(sub: WakerSubscription, result: any): Promise<void> {
     const pending = this.undelivered.get(sub.id);
     if (!pending?.size || !this.activeSubscriptions.has(sub.id)) return;
-    const mentions = Array.from(pending.values());
+    const done = this.delivered.get(sub.id) ?? new Set<string>();
+    const all = Array.from(pending.values());
+    const parts = this.partsOfHolders(sub.id, pending, done);
+    const mentions = all.filter((m) => !parts.has(m));
+    if (parts.size) {
+      this.logger.info(
+        `[waker] ${sub.id}: ${parts.size} mention(s) are words their holder already carries, not woken for: ${Array.from(parts, (m) => m.address).join(", ")}`,
+      );
+    }
+    // The words this wake carries, as they are now: a row arriving while the wake is in flight
+    // changes `texts`, and what the agent was told is what it was handed.
+    const texts = this.texts.get(sub.id);
+    const carried = all.map((m) => [m.address, texts?.get(m.address)] as const);
+    const settle = () => {
+      for (const [address, words] of carried) {
+        pending.delete(address);
+        done.add(address);
+        if (words) this.remember(this.wokenTexts, sub.id, address, words);
+      }
+      this.delivered.set(sub.id, done);
+      this.persist();
+    };
+    if (!mentions.length) {
+      settle();
+      return;
+    }
     let delivered: boolean;
     try {
       delivered = (await this.onWake(sub, result, mentions)) !== false;
@@ -920,13 +1142,101 @@ export class WakerSubscriptionManager {
       return;
     }
     this.wakeFailures.delete(sub.id);
-    const done = this.delivered.get(sub.id) ?? new Set<string>();
-    for (const mention of mentions) {
-      pending.delete(mention.address);
-      done.add(mention.address);
+    settle();
+  }
+
+  /**
+   * The pending mentions that are parts of a record the agent is told about, in this wake or an
+   * earlier one. A composition carries the text of its parts (a document its paragraphs, a
+   * message its blocks), so both match the agent's name, and the words are one mention: the agent
+   * is told about the record, under the parents the record has, and not again about its part
+   * under the record.
+   *
+   * A mention is held by a holder (one of its `parents`) whose text holds the mention's words as
+   * whole words, not as a piece of a longer word (`metadata` does not hold `Data`): a pending
+   * holder by the words it has now, which this wake carries; a delivered one by the words
+   * it had when its wake was delivered, so words added to it since are news. A mention held by a
+   * delivered holder was said already. Of pending mentions held only by one another, the agent is
+   * woken for those nothing holds, and for each group that hold one another round (a cycle, as two
+   * records with the same words, each under the other), for one of them: the least address. Every
+   * other pending mention leads through its holders to one of those, or to one said already, and
+   * is a part.
+   *
+   * A holder whose text does not hold the words (a channel named after the agent, and a message in
+   * it) is a place, not the same words, and both wake. A record whose own text or whose holder's
+   * text no result carried is never taken for a part: a second wake is better than a missed one.
+   * The order a wake covers is the holder's first or both together: a part delivered before its
+   * holder arrives woke the agent already, and the holder wakes it again.
+   */
+  private partsOfHolders(
+    subId: string,
+    pending: Map<string, MentionMessage>,
+    done: Set<string>,
+  ): Set<MentionMessage> {
+    const texts = this.texts.get(subId);
+    const woken = this.wokenTexts.get(subId);
+    const said = new Set<string>();
+    const holders = new Map<string, string[]>();
+    for (const mention of pending.values()) {
+      const own = texts?.get(mention.address);
+      const held: string[] = [];
+      if (own) {
+        for (const holder of mention.parents) {
+          if (holder === mention.address) continue;
+          if (pending.has(holder)) {
+            const heldWords = texts!.get(holder);
+            if (heldWords && carriesWords(heldWords, own)) held.push(holder);
+          } else if (done.has(holder)) {
+            const heldWords = woken?.get(holder);
+            if (heldWords && carriesWords(heldWords, own)) said.add(mention.address);
+          }
+        }
+      }
+      holders.set(mention.address, said.has(mention.address) ? [] : held);
     }
-    this.delivered.set(sub.id, done);
-    this.persist();
+    // Every address a mention leads to through its holders, itself included.
+    const reach = (from: string): Set<string> => {
+      const seen = new Set<string>([from]);
+      const stack = [from];
+      while (stack.length) {
+        for (const next of holders.get(stack.pop()!) ?? []) {
+          if (!seen.has(next)) {
+            seen.add(next);
+            stack.push(next);
+          }
+        }
+      }
+      return seen;
+    };
+    const reaches = new Map(Array.from(holders.keys(), (address) => [address, reach(address)]));
+    const parts = new Set<MentionMessage>();
+    for (const [address, reached] of reaches) {
+      // Woken for: not said already, and the least address of a group nothing outside holds,
+      // which is a group every address it leads to leads back from.
+      const closed = Array.from(reached).every((r) => reaches.get(r)!.has(address));
+      const least = Array.from(reached).reduce((a, b) => (b < a ? b : a));
+      if (said.has(address) || !closed || least !== address) parts.add(pending.get(address)!);
+    }
+    return parts;
+  }
+
+  /** Keep `words` as `address`'s text for `subId`, dropping the oldest past {@link TEXT_MEMORY}. */
+  private rememberWords(subId: string, address: string, words: string): void {
+    this.remember(this.texts, subId, address, words);
+  }
+
+  /** Keep `words` under `address` in `store`'s map for `subId`, newest last, at most {@link TEXT_MEMORY}. */
+  private remember(
+    store: Map<string, Map<string, string>>,
+    subId: string,
+    address: string,
+    words: string,
+  ): void {
+    const texts = store.get(subId) ?? new Map<string, string>();
+    texts.delete(address);
+    texts.set(address, words);
+    while (texts.size > TEXT_MEMORY) texts.delete(texts.keys().next().value!);
+    store.set(subId, texts);
   }
 
   /** Dispose all active subscriptions and drop anything still pending. */
