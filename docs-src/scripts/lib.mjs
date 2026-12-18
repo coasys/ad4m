@@ -75,9 +75,7 @@ export function readFrontmatter(src) {
 
 /** Remove fenced code blocks and inline code so samples are not scanned. */
 export function stripCode(body) {
-  return body
-    .replace(/```[\s\S]*?```/g, (block) => block.replace(/[^\n]/g, " "))
-    .replace(/~~~[\s\S]*?~~~/g, (block) => block.replace(/[^\n]/g, " "))
+  return stripFences(body, true)
     .replace(/`[^`\n]*`/g, (s) => " ".repeat(s.length));
 }
 
@@ -101,19 +99,63 @@ export function fileForRoute(route) {
  * Slug for a heading, as Nextra 2 produces it with github-slugger: lowercase, drop
  * punctuation and symbols but keep letters, marks, numbers, `_` and `-`, then turn
  * EACH space into `-` without collapsing ("Firewall & Port" -> "firewall--port",
- * "`ad4m_language!`" -> "ad4m_language"). Works on the heading's markdown source, so
- * inline-code backticks and `*`/`~` emphasis markers are dropped first; `_` is kept,
- * because in headings it is part of identifiers far more often than emphasis.
+ * "`ad4m_language!`" -> "ad4m_language"). Works on the heading's markdown source and
+ * reduces it to the rendered text first: links keep their text, inline-code backticks and
+ * `*`/`~` emphasis markers are dropped, and `_` emphasis (`_Setup_`, `__Setup__`) is
+ * unwrapped outside inline code. Any other `_` is kept: in headings it is part of
+ * identifiers far more often than emphasis.
  */
 export function slug(text) {
-  return text
-    .replace(/\s*\[#[\w-]+\]\s*$/, "")
-    .trim()
+  return renderedHeadingText(text.replace(/\s*\[#[\w-]+\]\s*$/, "").trim())
     .toLowerCase()
     .replace(/<[^>]+>/g, "")
     .replace(/[`*~]/g, "")
     .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\s-]/gu, "")
     .replace(/\s/g, "-");
+}
+
+/** Markdown heading source -> the text it renders, enough for slugging (see `slug`). */
+function renderedHeadingText(md) {
+  return md
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .split(/(`[^`]*`)/)
+    .map((part) =>
+      part.startsWith("`")
+        ? part
+        : part.replace(/(^|[^\p{L}\p{N}_])(_{1,2})(?=\S)(.+?)(?<=\S)\2(?=$|[^\p{L}\p{N}_])/gu, "$1$3"),
+    )
+    .join("");
+}
+
+/**
+ * Remove fenced code blocks line by line, as CommonMark does: a fence opens with three or
+ * more backticks or tildes, and only a line holding nothing but at least as many of the
+ * same character (plus whitespace) closes it. A "```" inside a code line does not.
+ * An unclosed fence runs to the end of the text. With `blank`, fenced lines (fences
+ * included) become spaces instead of being removed, so line and column numbers hold.
+ */
+export function stripFences(text, blank = false) {
+  const out = [];
+  let open = null;
+  const drop = (line) => {
+    if (blank) out.push(line.replace(/[^\n]/g, " "));
+  };
+  for (const line of text.split("\n")) {
+    if (open) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+      if (close && close[1][0] === open[0] && close[1].length >= open.length) open = null;
+      drop(line);
+      continue;
+    }
+    const m = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (m && !(m[1][0] === "`" && line.slice(line.indexOf(m[1]) + m[1].length).includes("`"))) {
+      open = m[1];
+      drop(line);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
 }
 
 export function fail(msgs, what) {

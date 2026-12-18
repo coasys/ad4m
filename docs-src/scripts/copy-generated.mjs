@@ -45,7 +45,7 @@ const specs = [
 ];
 for (const [src, title, description, dstName] of specs) {
   const from = path.join(DOCS_SRC, src);
-  if (!fs.existsSync(from)) continue;
+  if (!fs.existsSync(from)) throw new Error(`copy-generated: missing spec source ${from}`);
   let body = fs.readFileSync(from, "utf8");
   // Links between the three files and to the WIT: keep them working from the new location.
   body = body

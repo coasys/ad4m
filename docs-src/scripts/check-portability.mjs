@@ -2,7 +2,7 @@
 // Exit 1 with a list of problems; exit 0 silently otherwise.
 import fs from "node:fs";
 import path from "node:path";
-import { PAGES_DIR, contentPages, readFrontmatter, stripCode, slug, fail } from "./lib.mjs";
+import { PAGES_DIR, contentPages, readFrontmatter, stripCode, stripFences, slug, fail } from "./lib.mjs";
 
 const ALLOWED_SOURCE = "nextra/components";
 const ALLOWED_NAMES = new Set(["Callout", "Tabs", "Tab"]);
@@ -82,7 +82,7 @@ for (const file of pages) {
       else if (anchor && !isImage && /\.(mdx|md)$/.test(abs)) {
         const t = fs.readFileSync(abs, "utf8");
         // Fenced blocks only: inline code in a heading is part of its slug.
-        const fencesOut = readFrontmatter(t).body.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "");
+        const fencesOut = stripFences(readFrontmatter(t).body);
         const headings = [...fencesOut.matchAll(/^#{1,6}\s+(.+?)\s*$/gm)].map((h) => slug(h[1]));
         const custom = [...t.matchAll(/\[#([\w-]+)\]/g)].map((c) => c[1]);
         if (!headings.includes(anchor) && !custom.includes(anchor)) {
