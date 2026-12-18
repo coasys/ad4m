@@ -24,6 +24,7 @@ fn row(id: &str, device: &str) -> TenantRow {
         activated_at: Some(11),
         detached_at: None,
         pending_expires_at: None,
+        moving_to: None,
     }
 }
 

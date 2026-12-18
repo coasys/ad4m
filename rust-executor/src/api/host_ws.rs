@@ -44,15 +44,6 @@ pub struct HostInfo {
     pub version: String,
 }
 
-/// `host.info`'s params.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", default)]
-#[ts(export)]
-pub struct HostInfoParams {
-    /// The person asking: a pending join of theirs does not make the host full for them.
-    pub did_scid: Option<String>,
-}
-
 /// `host.joinStatus`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -178,8 +169,7 @@ fn session_tenant(ctx: &RequestContext) -> Result<Tenant, HostRefusal> {
     tenants::live_tenant_of_device(did)?.ok_or(HostRefusal::NotATenant)
 }
 
-async fn info(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let p: HostInfoParams = params(raw)?;
+async fn info(_raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let env = LiveEnv;
     let policy = policy::current()?;
     let backend = crate::db_backend::db_backend();
@@ -190,7 +180,7 @@ async fn info(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError
         signup: policy.signup,
         name: policy.display.name,
         run_by_coasys: policy.display.run_by_coasys,
-        full: tenants::is_full(p.did_scid.as_deref())?,
+        full: tenants::is_full()?,
         operator_did: backend
             .operator_record()
             .ok()
@@ -208,7 +198,7 @@ async fn info(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError
 /// The address `host.join` budgets by: the client the trusted-proxy rule resolved for the
 /// connection (behind the reverse proxy, the forwarded address, not the proxy's), else the
 /// socket peer.
-fn join_source(ctx: &RequestContext) -> String {
+pub(super) fn join_source(ctx: &RequestContext) -> String {
     ctx.client_ip
         .clone()
         .or_else(|| ctx.peer.map(|p| p.to_string()))
@@ -263,12 +253,8 @@ async fn set_policy(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRp
 
 async fn create_invite(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: CreateInviteParams = params(raw)?;
-    let (id, secret) = tenants::create_invite(&LiveEnv, "operator", p.expires_in_days, p.note)?;
-    let expires_at = tenants::list_invites()?
-        .into_iter()
-        .find(|i| i.id == id)
-        .map(|i| i.expires_at)
-        .ok_or_else(|| WsRpcError::internal("the invite was not stored"))?;
+    let (id, secret, expires_at) =
+        tenants::create_invite(&LiveEnv, "operator", p.expires_in_days, p.note)?;
     value(CreateInviteResult {
         invite_id: id,
         secret,
@@ -311,7 +297,7 @@ async fn remove_tenant(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, W
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    map.method::<HostInfoParams, HostInfo>("host.info", info)
+    map.method::<NoParams, HostInfo>("host.info", info)
         .read()
         .guard(Guard::Open);
     map.method::<JoinRequest, JoinResult>("host.join", join)
@@ -357,18 +343,5 @@ mod tests {
         assert_eq!(join_source(&ctx), "10.0.0.2");
         ctx.client_ip = Some("198.51.100.7".into());
         assert_eq!(join_source(&ctx), "198.51.100.7");
-    }
-
-    #[test]
-    fn host_info_takes_no_params_or_the_asking_identity() {
-        use serde_json::json;
-        for (raw, expected) in [
-            (json!({}), None),
-            (json!({ "didScid": null }), None),
-            (json!({ "didScid": "did:scid:x" }), Some("did:scid:x")),
-        ] {
-            let p: HostInfoParams = params(raw).unwrap();
-            assert_eq!(p.did_scid.as_deref(), expected);
-        }
     }
 }

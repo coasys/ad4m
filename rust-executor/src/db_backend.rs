@@ -38,8 +38,8 @@ use tokio::sync::OnceCell;
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
     Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, InviteRow, JoinAccept,
-    JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest,
-    PendingDiffCounts, TenantInsert, TenantRow, UnytSettlement,
+    JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, OwnerLeave, PaymentRequest,
+    PendingDiffCounts, Promotion, TenantInsert, TenantRow, UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -333,6 +333,7 @@ macro_rules! ad4m_db_methods {
             fn get_all_perspectives(&self) -> Ad4mDbResult<Vec<PerspectiveHandle>>;
             fn update_perspective(&self, perspective: &PerspectiveHandle) -> Ad4mDbResult<()>;
             fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()>;
+            fn leave_perspective_owner(&self, uuid: &str, did: &str) -> Ad4mDbResult<OwnerLeave>;
             fn add_owner_to_neighbourhood(
                 &self,
                 neighbourhood_url: &str,
@@ -471,6 +472,21 @@ macro_rules! ad4m_db_methods {
             fn expired_pending_tenants(&self, now: u64) -> Ad4mDbResult<Vec<TenantRow>>;
             fn count_serving_tenants(&self) -> Ad4mDbResult<u32>;
             fn transition_tenant(&self, id: &str, from: &[&str], to: &TenantRow) -> Ad4mDbResult<bool>;
+            fn transition_tenant_if(
+                &self,
+                id: &str,
+                from: &[&str],
+                attempt: &TenantRow,
+                to: &TenantRow
+            ) -> Ad4mDbResult<bool>;
+            fn promote_tenant(
+                &self,
+                id: &str,
+                from: &[&str],
+                attempt: &TenantRow,
+                to: &TenantRow,
+                spend: Option<(&str, u64)>
+            ) -> Ad4mDbResult<Promotion>;
             fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool>;
             fn tombstone_tenant(&self, id: &str, did_hash: &str, now: u64) -> Ad4mDbResult<bool>;
             fn insert_invite(&self, invite: &InviteRow) -> Ad4mDbResult<()>;

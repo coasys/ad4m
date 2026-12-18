@@ -116,21 +116,32 @@ pub trait HostEnv: Send + Sync {
     /// The store's log of `did_scid`: `unknown-identity` for none, `store-unreachable` when
     /// it does not answer.
     async fn log_known(&self, did_scid: &str) -> Result<(), HostRefusal>;
-    /// Makes the tenant's device key (wallet key, saved) and its `users` account, keyed by
-    /// the key's DID. A rejoin passes the DID of the key the tenant had (`previous_did`, empty
-    /// when unknown): the kept account and its data move to the new key. Answers
+    /// Makes the tenant's device key (wallet key, saved) and, for a first join, its `users`
+    /// account, keyed by the key's DID. A rejoin passes the DID of the key the tenant had
+    /// (`previous_did`, empty when unknown) and gets the key alone: nothing of the kept account
+    /// moves until the offer is claimed ([`HostEnv::move_kept_account`]). Answers
     /// `(key name, did:key)`.
     async fn make_device(
         &self,
         tenant_id: &str,
         previous_did: Option<&str>,
     ) -> Result<(String, String), String>;
+    /// Moves the kept account of a rejoin and its data from the DID `from` (empty when the
+    /// record kept none) to the DID `to`, with its credits, perspectives, notifications, flow
+    /// bookkeeping, tasks, AI sessions and billing rows. It runs from the previous key to the
+    /// new one, and, to undo a move, the other way. Run again after a failure or a stop it
+    /// moves what is left, so a caller finishes or reverses an interrupted move by calling it.
+    async fn move_kept_account(&self, from: &str, to: &str) -> Result<(), String>;
+    /// Whether a `users` account is keyed by `did`.
+    fn holds_account(&self, did: &str) -> Result<bool, String>;
     /// Claims `offer` for the tenant's device key (`ClaimService::claim_for_tenant`).
     async fn claim(&self, device_did: &str, offer: &str) -> Result<ClaimFacts, HostRefusal>;
     /// Whether the person's log holds `device_did` valid.
     async fn key_standing(&self, did_scid: &str, device_did: &str) -> KeyStanding;
     /// Records that the agent `device_did` speaks for `did_scid` (key login finds it there).
     fn bind_device(&self, device_did: &str, did_scid: &str, now: u64) -> Result<(), String>;
+    /// Removes the record that the agent `device_did` speaks for a person (the key stays).
+    fn unbind_device(&self, device_did: &str) -> Result<(), String>;
     /// Ends the tenant's sessions and its binding, then destroys its wallet key (saved).
     fn end_device(&self, device_did: &str, key_name: &str) -> Result<(), String>;
     /// Removes the key (`(did, key name)`, when it was made) of a first join that did not
