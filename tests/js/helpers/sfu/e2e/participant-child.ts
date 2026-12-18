@@ -78,11 +78,12 @@ async function snapshot(): Promise<Snapshot> {
   const participants = session?.participants ?? [];
   const remotes = state.hearing.remotes(participants, options?.tones ?? []);
   const bySession = state.hearing.remotes(participants, options?.tones ?? [], keyOf);
+  const current = state.hearing.remotes(participants, options?.tones ?? [], keyOf, "current");
   const sessions = participants.map((p: any) => ({ ...bySession[keyOf(p)], agentDid: p.agentDid, participantId: keyOf(p) }));
   return {
     monitor: {
       ...telemetry!.read(), at: Date.now(), user: process.env.E2E_WHO!, joined: session?.getState() === "active",
-      pairs: sessions.map((s) => ({ receiver: process.env.E2E_WHO!, sender: s.participantId, audioPkts: 0, audioFrames: s.audioFrames ?? 0, videoPkts: 0, videoFrames: s.videoFrames ?? 0 })),
+      pairs: Object.entries(current).map(([sender, media]) => ({ receiver: process.env.E2E_WHO!, sender, audioPkts: 0, audioFrames: media.audioFrames, videoPkts: 0, videoFrames: media.videoFrames })),
       errors: [...state.errors],
     },
     joined: session?.getState() === "active",

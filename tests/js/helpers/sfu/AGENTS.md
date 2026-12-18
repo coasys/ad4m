@@ -201,7 +201,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   connection records survive sampling gaps. A replacement of a bound connection
   is judged even without a recovery event; a new peer's first receiving
   connection and initial negotiation before a receiver binding are not rebuilds.
-  Node probes count decoded sink frames; browser probes count
+  Node Monitor probes count decoded frames on currently held tracks, excluding
+  retired receivers; legacy snapshots retain cumulative totals. Browser probes count
   RTP packets and decoded video frames. Tone, dimensions, audibility, luminance
   and payload-type assertions remain scenario-specific. E25/E26 check tone and
   video throughout the active socket fault, including in the PR set.

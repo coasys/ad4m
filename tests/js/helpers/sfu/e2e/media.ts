@@ -288,12 +288,13 @@ export class Hearing {
   /**
    * Per participant — by DID unless `key` says otherwise — the frames
    * arriving, the tone their audio carries, their video's size. The frame
-   * totals (`audioFrames`, `videoFrames`) never fall: a retired receiver's
+   * totals (`audioFrames`, `videoFrames`) are cumulative by default: a retired receiver's
    * frames stay in the total of the participant that held its track, so a
    * replaced track is not read as media that stopped. `audioRecent`,
    * `videoRecent`, the tone and the size come from the held tracks only.
+   * `current` frame scope excludes retired receivers for connection-scoped monitoring.
    */
-  remotes(participants: readonly Heard[], tones: number[], key: (p: Heard) => string = (p) => p.agentDid): Record<string, Remote> {
+  remotes(participants: readonly Heard[], tones: number[], key: (p: Heard) => string = (p) => p.agentDid, frameScope: "cumulative" | "current" = "cumulative"): Record<string, Remote> {
     this.attach(participants);
     const held = new Set<string>();
     const remotes: Record<string, Remote> = {};
@@ -327,7 +328,7 @@ export class Hearing {
       this.receivers.delete(id);
       this.owners.delete(id);
     }
-    for (const { owner, audio, video } of this.retired) {
+    for (const { owner, audio, video } of frameScope === "cumulative" ? this.retired : []) {
       const remote = remotes[key(owner)];
       if (!remote) continue;
       remote.audioFrames += audio;

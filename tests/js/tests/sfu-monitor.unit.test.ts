@@ -14,7 +14,7 @@ import { Monitor, mediaGrowth, type Tick, type Rules } from "../helpers/sfu/inva
 import { createTelemetry } from "../helpers/sfu/telemetry.js";
 import { injectFault } from "../helpers/sfu/faults/inject.js";
 import { Call, all } from "../helpers/sfu/e2e/call.js";
-import { toneFor } from "../helpers/sfu/e2e/media.js";
+import { Hearing, toneFor } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import type { World } from "../helpers/sfu/e2e/world.js";
 import { e15Row } from "../helpers/sfu/e2e/scenarios/e15-one-dropout.js";
@@ -186,6 +186,44 @@ describe("SFU Monitor", () => {
     }, 100 + at);
     expect(violations("media")).to.have.length(2);
     expect(violations("asymmetric")).to.have.length(1);
+  });
+  for (const received of [false, true]) it(`a replacement ${received ? "with" : "without"} its own decoded frames ${received ? "satisfies" : "owes"} initial media at stop`, async () => {
+    const hearing = new Hearing();
+    const receivers = (hearing as unknown as { receivers: Map<string, unknown> }).receivers;
+    const receiver = (kind: string, frames: number) => ({ frames, recentFrames: 0, width: 0, height: 0,
+      track: { kind }, dominantTone: () => null, stop() {} });
+    const participant = (suffix: string) => ({ agentDid: "did:b", participantId: "b-1",
+      stream: { getTracks: () => ["audio", "video"].map((kind) => ({ id: kind + suffix, kind })) } }) as never;
+    const key = () => "b-1";
+    receivers.set("audio1", receiver("audio", 40));
+    receivers.set("video1", receiver("video", 25));
+    const { feed, monitor } = setup();
+    const connection = (incarnation: string, at: number) => ({ incarnation, at, ice: "connected", session: 1, peers: ["b-1"] });
+    const sample = (at: number, suffix: string) => feed(at, (batch) => {
+      const media = hearing.remotes([participant(suffix)], [], key, "current")["b-1"];
+      Object.assign(batch[0].pairs[0], { audioPkts: 0, videoPkts: 0, audioFrames: media.audioFrames, videoFrames: media.videoFrames });
+      batch[0].connections = [connection("old", 0)];
+      if (suffix === "2") {
+        batch[0].connections.push(connection("new", 50));
+        batch[0].failures = [{ connection: "old", at: 49, kind: "ice", reason: "failed before replacement" }];
+      }
+    });
+    sample(0, "1");
+    receivers.set("audio2", receiver("audio", received ? 3 : 0));
+    receivers.set("video2", receiver("video", received ? 2 : 0));
+    sample(50, "2");
+    const current = hearing.remotes([participant("2")], [], key, "current")["b-1"];
+    expect([current.audioFrames, current.videoFrames]).to.deep.equal(received ? [3, 2] : [0, 0]);
+    // Reading current counters first still credits the retired frames to legacy consumers.
+    const cumulative = hearing.remotes([participant("2")], [], key)["b-1"];
+    expect([cumulative.audioFrames, cumulative.videoFrames]).to.deep.equal(received ? [43, 27] : [40, 25]);
+    const result = await monitor.stop();
+    if (received) expect(result.violations).to.deep.equal([]);
+    else {
+      expect(result.violations).to.have.length(1);
+      expect(result.violations[0]).to.include({ rule: "media", user: "a" });
+    }
+    hearing.stop();
   });
   it("explicit receiver connection replacement starts a new counter baseline", () => {
     const { feed, violations } = setup();
@@ -648,7 +686,9 @@ describe("SFU Monitor sampling and fault continuity", () => {
           const media = { agentDid: other, audioRecent: 100, videoRecent: corrupted && bad === "video" ? 0 : 100,
             audioFrames: Date.now() + 1, videoFrames: Date.now() + 1,
             tone: corrupted && bad === "tone" ? null : toneFor(other === "a" ? 0 : 1) };
-          return [user, { sessions: [media], remotes: { [other]: media } } as unknown as Snapshot];
+          return [user, { sessions: [media], remotes: { [other]: media },
+            state: "active", peerStates: {}, recoveries: 0, errors: [], selectedRemotes: [],
+          } as unknown as Snapshot];
         }));
         let reconnected!: () => void;
         const recovery = new Promise<void>((resolve) => { reconnected = resolve; });
@@ -1114,6 +1154,7 @@ describe("browser report snapshot consistency", () => {
         return new Map([["rtp", { type: "inbound-rtp", kind: "video", packetsReceived: this.number === 1 ? 100 : 0, framesDecoded: this.number === 1 ? 100 : 0 }]]);
       } }]; }
       getSenders() { return []; }
+      getTransceivers() { return []; }
       async getStats() { return new Map(); }
       addEventListener() {} close() { this.connectionState = "closed"; }
       createOffer() {} createAnswer() {} setLocalDescription() {} setRemoteDescription() {}
