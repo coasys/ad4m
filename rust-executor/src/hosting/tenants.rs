@@ -95,9 +95,13 @@ pub enum JoinRoute {
     /// An invite admitted it.
     #[serde(rename_all = "camelCase")]
     Invite { invite_id: String },
-    /// A `Detached` record reattached.
+    /// A `Detached` record reattached. `invite_id` is the invite this attempt reserved (the
+    /// setting asked for one), which the abandon of the attempt gives back and no other.
     #[serde(rename_all = "camelCase")]
-    Rejoin { previous_device_did: String },
+    Rejoin {
+        previous_device_did: String,
+        invite_id: Option<String>,
+    },
     /// A guest's "Keep this" on this host.
     GuestClaim,
     /// An email and password sign-up (`user.create`): an agent of this host with no key log,
@@ -530,6 +534,7 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
             Some(to),
             JoinRoute::Rejoin {
                 previous_device_did,
+                ..
             },
         ) = (&row.moving_to, &route)
         {
@@ -551,6 +556,7 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
                 _ if moved => row.device_did.clone(),
                 JoinRoute::Rejoin {
                     previous_device_did,
+                    ..
                 } if !previous_device_did.is_empty() => Some(previous_device_did.clone()),
                 _ => None,
             },
@@ -569,7 +575,18 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
             .map_err(HostRefusal::internal)?;
         db_backend().remove_tenant_row(&row.id).map_err(db_err)?;
     }
-    db_backend().unspend_invite(&row.id).map_err(db_err)?;
+    // Only the invite this attempt reserved: a rejoin reuses the tenant's id, and the invite
+    // an earlier admission spent stays spent.
+    if let JoinRoute::Invite { invite_id }
+    | JoinRoute::Rejoin {
+        invite_id: Some(invite_id),
+        ..
+    } = &route
+    {
+        db_backend()
+            .unspend_invite(invite_id, &row.id)
+            .map_err(db_err)?;
+    }
     handles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -743,6 +760,7 @@ pub async fn join(
         Some(detached) if detached.state == TenantState::Detached => {
             let route = JoinRoute::Rejoin {
                 previous_device_did: detached.row.device_did.clone().unwrap_or_default(),
+                invite_id: invite.as_ref().map(|i| i.id.clone()),
             };
             let next = pending_row(&detached.row, None, &route, now);
             if !take_slot(policy.max_tenants, || {
@@ -789,14 +807,16 @@ pub async fn join(
         }
     }
 
-    // The device key and, for a first join, the person; then the claim.
+    // The device key, which the record names before anything else is made for it; then, for a
+    // first join, the person; then the claim.
     let previous_did = match JoinRoute::of(&row)? {
         JoinRoute::Rejoin {
             previous_device_did,
+            ..
         } => Some(previous_device_did),
         _ => None,
     };
-    let key = match env.make_device(&row.id, previous_did.as_deref()).await {
+    let key = match env.make_device(&row.id).await {
         Ok(key) => key,
         Err(e) => {
             abandon(env, &row).await?;
@@ -812,21 +832,24 @@ pub async fn join(
         Ok(true) => {}
         Ok(false) => {
             // The record changed under this attempt (expired, removed): the key is the only
-            // thing this attempt made that is still its own (with the person, for a first
-            // join), and no offer is claimed. A rejoin has moved no account yet.
-            if rejoin {
-                env.end_device(&key.1, &key.0)
-                    .map_err(HostRefusal::internal)?;
-            } else {
-                env.undo_first_join(&row.id, Some((&key.1, &key.0)))
-                    .await
-                    .map_err(HostRefusal::internal)?;
-            }
+            // thing this attempt made, it has no person yet, and no offer is claimed. A rejoin
+            // has moved no account.
+            env.end_device(&key.1, &key.0)
+                .map_err(HostRefusal::internal)?;
             return Err(HostRefusal::AlreadyATenant);
         }
         Err(e) => {
             abandon(env, &keyed).await?;
             return Err(db_err(e));
+        }
+    }
+    // The person of a first join is made once the record names its key: an expiry that finds
+    // the record then removes the key and the person together. A rejoin's key has no person:
+    // the kept one moves to it once the offer is claimed (`move_kept_account`).
+    if !rejoin {
+        if let Err(e) = env.make_account(&key.1) {
+            abandon(env, &keyed).await?;
+            return Err(HostRefusal::internal(e));
         }
     }
     let claimed = match env.claim(&key.1, &request.offer).await {
@@ -963,6 +986,7 @@ async fn sweep_row(
                 f.state == TenantState::Pending
                     && f.row.device_did == t.row.device_did
                     && f.row.pending_expires_at == t.row.pending_expires_at
+                    && f.row.moving_to == t.row.moving_to
             });
             if !same {
                 return Ok(());
@@ -1275,7 +1299,11 @@ pub async fn sign_up_email_tenant<T>(
             Ok(made) => Ok(made),
             Err(e) => {
                 if let Some(id) = recorded {
-                    if let Err(e) = db_backend().remove_tenant_row(&id) {
+                    // That row exactly: it is `active`, and `remove_tenant_row` takes `pending`
+                    // rows only.
+                    if let Err(e) =
+                        db_backend().remove_active_tenant_row(&id, &JoinRoute::Email.json())
+                    {
                         log::error!("the record {id} of a failed sign-up was not removed: {e}");
                     }
                 }
@@ -1308,6 +1336,10 @@ async fn undo_email_account(env: &dyn HostEnv, did: &str) {
     }
 }
 
+/// Admits a guest whose claim of an identity was read. Under the admission lock it binds the
+/// guest's key first and writes the record second, and takes the bind out again when the record
+/// is refused or fails, so no outcome leaves a bound key without a record or a record without a
+/// bind. A guest the setting or the cap does not admit is `Held`.
 pub async fn admit_claimed_guest(
     env: &dyn HostEnv,
     guest_did: &str,
@@ -1315,11 +1347,6 @@ pub async fn admit_claimed_guest(
 ) -> ClaimAdmission {
     if let Err(refusal) = identity_gate(env, did_scid).await {
         return ClaimAdmission::Refused(refusal);
-    }
-    match live_tenant_of(did_scid) {
-        Ok(None) => {}
-        Ok(Some(_)) => return ClaimAdmission::Refused(HostRefusal::AlreadyATenant),
-        Err(e) => return ClaimAdmission::Refused(e),
     }
     let (key_name, device_did) = match env.guest_device(guest_did) {
         Ok(device) => device,
@@ -1357,20 +1384,35 @@ pub async fn admit_claimed_guest(
             pending_expires_at: None,
             moving_to: None,
         };
-        match db_backend().insert_tenant(&row) {
-            Ok(TenantInsert::Inserted) => {}
-            Ok(TenantInsert::LiveExists) => {
-                return ClaimAdmission::Refused(HostRefusal::AlreadyATenant)
+        // Checked under the lock: a second claim by the same guest must not bind (and then
+        // unbind) the device the first one bound for its record.
+        match live_tenant_of(did_scid) {
+            Ok(None) => {}
+            Ok(Some(_)) => return ClaimAdmission::Refused(HostRefusal::AlreadyATenant),
+            Err(e) => return ClaimAdmission::Refused(e),
+        }
+        // The bind comes first, as in `activate_and_bind`: a bind that fails makes no record,
+        // so a retry is not told the person is a tenant already, and no slot stays taken.
+        if let Some(device) = &row.device_did {
+            if let Err(e) = env.bind_device(device, did_scid, now) {
+                return ClaimAdmission::Refused(HostRefusal::internal(e));
             }
-            Err(e) => return ClaimAdmission::Refused(db_err(e)),
+        }
+        let refused = match db_backend().insert_tenant(&row) {
+            Ok(TenantInsert::Inserted) => None,
+            Ok(TenantInsert::LiveExists) => Some(HostRefusal::AlreadyATenant),
+            Err(e) => Some(db_err(e)),
+        };
+        if let Some(refusal) = refused {
+            if let Some(device) = &row.device_did {
+                if let Err(e) = env.unbind_device(device) {
+                    log::error!("the binding of {device} for a refused guest stayed: {e}");
+                }
+            }
+            return ClaimAdmission::Refused(refusal);
         }
         (row, held_reason)
     };
-    if let Some(device) = &row.device_did {
-        if let Err(e) = env.bind_device(device, did_scid, now) {
-            return ClaimAdmission::Refused(HostRefusal::internal(e));
-        }
-    }
     match held_reason {
         None => {
             env.emit(HostEvent::TenantJoined {

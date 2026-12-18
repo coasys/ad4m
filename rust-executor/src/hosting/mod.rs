@@ -116,16 +116,15 @@ pub trait HostEnv: Send + Sync {
     /// The store's log of `did_scid`: `unknown-identity` for none, `store-unreachable` when
     /// it does not answer.
     async fn log_known(&self, did_scid: &str) -> Result<(), HostRefusal>;
-    /// Makes the tenant's device key (wallet key, saved) and, for a first join, its `users`
-    /// account, keyed by the key's DID. A rejoin passes the DID of the key the tenant had
-    /// (`previous_did`, empty when unknown) and gets the key alone: nothing of the kept account
-    /// moves until the offer is claimed ([`HostEnv::move_kept_account`]). Answers
-    /// `(key name, did:key)`.
-    async fn make_device(
-        &self,
-        tenant_id: &str,
-        previous_did: Option<&str>,
-    ) -> Result<(String, String), String>;
+    /// Makes the tenant's device key (wallet key, saved) and nothing else: the caller records
+    /// the key on the tenant's record before it makes the account
+    /// ([`HostEnv::make_account`]), so an interrupted join leaves nothing the record does not
+    /// name. Answers `(key name, did:key)`.
+    async fn make_device(&self, tenant_id: &str) -> Result<(String, String), String>;
+    /// Makes the `users` account of a first join, keyed by its device key's DID. A rejoin makes
+    /// none: nothing of the kept account moves until the offer is claimed
+    /// ([`HostEnv::move_kept_account`]).
+    fn make_account(&self, device_did: &str) -> Result<(), String>;
     /// Moves the kept account of a rejoin and its data from the DID `from` (empty when the
     /// record kept none) to the DID `to`, with its credits, perspectives, notifications, flow
     /// bookkeeping, tasks, AI sessions and billing rows. It runs from the previous key to the

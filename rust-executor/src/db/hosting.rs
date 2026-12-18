@@ -339,6 +339,15 @@ impl Ad4mDb {
         )? == 1)
     }
 
+    /// Removes the record `id` an email sign-up just wrote: `active` and of route `joined_via`,
+    /// no other. `false` when no record is that.
+    pub fn remove_active_tenant_row(&self, id: &str, joined_via: &str) -> Ad4mDbResult<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM tenants WHERE id = ?1 AND state = 'active' AND joined_via = ?2",
+            params![id, joined_via],
+        )? == 1)
+    }
+
     /// Turns record `id`, whose deletion started (`leaving_delete`), into its tombstone:
     /// `deleted`, with no identity, key or route. `false` for a record in any other state.
     /// `did_scid` becomes the hash the caller gives, so the record names no person.
@@ -422,12 +431,13 @@ impl Ad4mDb {
         )? == 1)
     }
 
-    /// Makes the invite that `tenant_id` spent usable again. `false` when it spent none.
-    pub fn unspend_invite(&self, tenant_id: &str) -> Ad4mDbResult<bool> {
+    /// Makes invite `id` usable again, when `tenant_id` spent it. `false` when it did not: an
+    /// invite another admission spent (a rejoin reuses the tenant's id) stays spent.
+    pub fn unspend_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool> {
         Ok(self.conn.execute(
-            "UPDATE host_invites SET used_by = NULL WHERE used_by = ?1",
-            [tenant_id],
-        )? > 0)
+            "UPDATE host_invites SET used_by = NULL WHERE id = ?1 AND used_by = ?2",
+            params![id, tenant_id],
+        )? == 1)
     }
 
     /// Revokes an invite that nobody used. `false` for an unknown or used one.
@@ -821,7 +831,11 @@ mod tests {
         .unwrap();
         assert!(db.spend_invite("i1", "t-1", 50).unwrap());
         assert!(!db.spend_invite("i1", "t-2", 50).unwrap());
-        assert!(db.unspend_invite("t-1").unwrap());
+        assert!(
+            !db.unspend_invite("i1", "t-2").unwrap(),
+            "only the tenant that spent an invite gives it back"
+        );
+        assert!(db.unspend_invite("i1", "t-1").unwrap());
         assert!(!db.spend_invite("i1", "t-2", 100).unwrap(), "expired");
         assert!(db.spend_invite("i1", "t-2", 99).unwrap());
         assert!(

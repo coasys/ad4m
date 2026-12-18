@@ -30,6 +30,8 @@ struct FakeEnv {
     made: Mutex<u32>,
     /// The tenant whose `undo_first_join` fails.
     fail_undo: Mutex<Option<String>>,
+    /// Whether `make_account` fails.
+    fail_account: Mutex<bool>,
     /// Whether `make_device` removes the tenant's record, as a concurrent removal would.
     drop_row_on_make: Mutex<bool>,
     /// Whether `claim` never answers: a join held between its row change and its handle.
@@ -40,6 +42,9 @@ struct FakeEnv {
     /// device DID the tenant's pending row is given (a newer attempt).
     clock_on_standing: Mutex<u64>,
     rekey_on_standing: Mutex<Option<(String, String)>>,
+    /// The tenant whose pending row `key_standing` marks as moving kept data (a rejoin whose
+    /// move started while the store call was out).
+    move_on_standing: Mutex<Option<String>>,
     /// An `Active` record `key_standing` inserts while the store call is out: a join that took
     /// the slot meanwhile.
     fill_on_standing: Mutex<Option<TenantRow>>,
@@ -84,6 +89,8 @@ impl FakeEnv {
             fail_bind: Mutex::new(false),
             clock_on_standing: Mutex::new(0),
             rekey_on_standing: Mutex::new(None),
+            move_on_standing: Mutex::new(None),
+            fail_account: Mutex::new(false),
             fill_on_standing: Mutex::new(None),
             accounts: Mutex::new(Default::default()),
             fail_move: Mutex::new(false),
@@ -131,27 +138,30 @@ impl HostEnv for FakeEnv {
             .cloned()
             .unwrap_or(Err(HostRefusal::UnknownIdentity))
     }
-    async fn make_device(
-        &self,
-        tenant_id: &str,
-        previous_did: Option<&str>,
-    ) -> Result<(String, String), String> {
+    async fn make_device(&self, tenant_id: &str) -> Result<(String, String), String> {
         if self.fail_device {
             return Err("wallet locked".into());
         }
         *self.made.lock().unwrap() += 1;
         let n = *self.made.lock().unwrap();
-        self.note(format!("make {tenant_id} first={}", previous_did.is_none()));
+        self.note(format!("make {tenant_id}"));
         if *self.drop_row_on_make.lock().unwrap() {
             db_backend().remove_tenant_row(tenant_id).unwrap();
         }
-        if previous_did.is_none() {
-            self.accounts
-                .lock()
-                .unwrap()
-                .insert(format!("did:key:dev{n}"));
-        }
         Ok((format!("key-{n}"), format!("did:key:dev{n}")))
+    }
+    fn make_account(&self, device_did: &str) -> Result<(), String> {
+        if *self.fail_account.lock().unwrap() {
+            return Err("users table busy".into());
+        }
+        // What the record names when the account is made: a crash here leaves both for the sweep.
+        let named = live_tenant_of_device(device_did)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.state == TenantState::Pending);
+        self.note(format!("account {device_did} recorded={named}"));
+        self.accounts.lock().unwrap().insert(device_did.to_string());
+        Ok(())
     }
     async fn move_kept_account(&self, from: &str, to: &str) -> Result<(), String> {
         // The move to the key the latest `make_device` made is the forward one; any other is
@@ -193,6 +203,13 @@ impl HostEnv for FakeEnv {
         if let Some((tenant_id, device)) = self.rekey_on_standing.lock().unwrap().take() {
             let mut row = row_of(&tenant_id).row;
             row.device_did = Some(device);
+            db_backend()
+                .transition_tenant(&tenant_id, &["pending"], &row)
+                .unwrap();
+        }
+        if let Some(tenant_id) = self.move_on_standing.lock().unwrap().take() {
+            let mut row = row_of(&tenant_id).row;
+            row.moving_to = row.device_did.clone();
             db_backend()
                 .transition_tenant(&tenant_id, &["pending"], &row)
                 .unwrap();
@@ -600,7 +617,8 @@ async fn a_join_makes_a_pending_record_a_key_and_a_claim_and_activates_when_the_
     assert_eq!(
         env.calls(),
         vec![
-            format!("make {} first=true", joined.tenant_id),
+            format!("make {}", joined.tenant_id),
+            format!("account {} recorded=true", joined.device_did),
             format!("claim {}", joined.device_did)
         ]
     );
@@ -825,15 +843,22 @@ async fn a_detached_tenant_rejoins_with_a_new_key_and_keeps_its_person() {
     assert!(again.rejoin);
     assert_eq!(again.tenant_id, first.tenant_id);
     assert_ne!(again.device_did, first.device_did);
-    assert!(env
-        .calls()
-        .contains(&format!("make {} first=false", first.tenant_id)));
+    assert!(env.calls().contains(&format!("make {}", first.tenant_id)));
+    assert_eq!(
+        env.calls()
+            .iter()
+            .filter(|c| c.starts_with("account "))
+            .count(),
+        1,
+        "only the first join made an account: a rejoin's kept one moves"
+    );
     let pending = row_of(&again.tenant_id);
     assert_eq!(pending.state, TenantState::Pending);
     assert_eq!(
         JoinRoute::of(&pending.row).unwrap(),
         JoinRoute::Rejoin {
-            previous_device_did: first.device_did.clone()
+            previous_device_did: first.device_did.clone(),
+            invite_id: None,
         }
     );
     *env.standing.lock().unwrap() = KeyStanding::Valid;
@@ -1390,14 +1415,12 @@ async fn a_join_whose_record_changed_under_it_claims_no_offer_and_ends_only_its_
         "no offer is claimed for an unrecorded device: {calls:?}"
     );
     assert!(
-        calls
-            .iter()
-            .any(|c| c.ends_with("key=true") && c.starts_with("undo ")),
-        "a first join also undoes its person: {calls:?}"
+        !calls.iter().any(|c| c.starts_with("account ")),
+        "no person is made for a record that is gone: {calls:?}"
     );
     assert!(
-        !calls.iter().any(|c| c.starts_with("end ")),
-        "the key goes with the person: {calls:?}"
+        calls.iter().any(|c| c.starts_with("end did:key:dev1")),
+        "the key this attempt made ends: {calls:?}"
     );
 }
 
@@ -2478,4 +2501,196 @@ fn an_email_sign_up_and_a_join_that_race_for_the_last_slot_leave_exactly_one_win
     };
     assert_eq!(refusal, HostRefusal::HostFull);
     assert_eq!(db_backend().count_serving_tenants().unwrap(), 1);
+}
+
+// ---- Review of PR 1759: what an abandoned or failed attempt leaves behind ----------------------
+
+#[tokio::test]
+async fn an_abandoned_rejoin_releases_only_the_invite_it_reserved() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let (first_invite, first_secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let (again_invite, again_secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let first = join_as(&env, "a", Some(&first_secret)).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    sweep(&env).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Unknown;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    // The rejoin reuses the tenant id and reserves a second invite.
+    let again = join_as(&env, "a", Some(&again_secret)).await.unwrap();
+    assert_eq!(again.tenant_id, first.tenant_id);
+    assert_eq!(
+        db_backend().invite(&again_invite).unwrap().unwrap().used_by,
+        Some(first.tenant_id.clone())
+    );
+    env.advance(PENDING_SECS);
+    sweep(&env).await.unwrap();
+
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+    assert_eq!(
+        db_backend().invite(&again_invite).unwrap().unwrap().used_by,
+        None,
+        "the abandoned attempt gives its own invite back"
+    );
+    assert_eq!(
+        db_backend().invite(&first_invite).unwrap().unwrap().used_by,
+        Some(first.tenant_id.clone()),
+        "the invite the first admission spent stays spent"
+    );
+}
+
+#[tokio::test]
+async fn a_first_join_whose_account_is_not_made_removes_its_record_and_its_key() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    *env.fail_account.lock().unwrap() = true;
+    assert!(join_as(&env, "a", None).await.is_err());
+    assert!(live_tenant_of(&did("a")).unwrap().is_none());
+    // The record named the key before the account step, so the undo has the key to remove.
+    assert!(
+        env.calls()
+            .iter()
+            .any(|c| c.starts_with("undo ") && c.ends_with("key=true")),
+        "{:?}",
+        env.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_move_that_starts_during_the_sweeps_store_call_keeps_the_row_for_the_next_pass() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+    let again = join_as(&env, "a", None).await.unwrap();
+    env.advance(PENDING_SECS);
+    // The move of the kept data starts while the sweep asks the store about the key.
+    *env.move_on_standing.lock().unwrap() = Some(again.tenant_id.clone());
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    let row = row_of(&again.tenant_id);
+    assert_eq!(row.state, TenantState::Pending);
+    assert_eq!(
+        row.row.moving_to.as_deref(),
+        Some(again.device_did.as_str())
+    );
+
+    // The next pass sees the marker and puts the data back before it detaches the row.
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&again.tenant_id).state, TenantState::Detached);
+    assert!(env
+        .calls()
+        .iter()
+        .any(|c| *c == format!("move {} {}", again.device_did, first.device_did)));
+}
+
+#[test]
+fn a_sign_up_whose_login_write_fails_gives_its_cap_slot_back() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    let failed = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(sign_up_email_tenant(
+            &env,
+            false,
+            |record| {
+                record("did:key:email-nologin")?;
+                Err("the login did not write".to_string())
+            },
+            |_, _: ()| panic!("nothing is published for a failed sign-up"),
+        ));
+    assert!(failed.is_err());
+    assert!(live_tenant_of_device("did:key:email-nologin")
+        .unwrap()
+        .is_none());
+    assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
+
+    let published = std::sync::atomic::AtomicU32::new(0);
+    let logins = std::sync::atomic::AtomicU32::new(0);
+    assert_eq!(
+        sign_up(&env, false, "did:key:email-next", &published, &logins).unwrap(),
+        "did:key:email-next"
+    );
+}
+
+#[tokio::test]
+async fn a_claimed_guest_whose_bind_fails_leaves_no_record_and_can_try_again() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    *env.fail_bind.lock().unwrap() = true;
+    assert!(matches!(
+        admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await,
+        ClaimAdmission::Refused(_)
+    ));
+    assert!(tenant("did:key:guest-1").unwrap().is_none());
+    assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
+
+    *env.fail_bind.lock().unwrap() = false;
+    assert_eq!(
+        admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await,
+        ClaimAdmission::Admitted {
+            tenant_id: "did:key:guest-1".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_second_claim_by_an_admitted_guest_leaves_its_binding() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    assert!(matches!(
+        admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await,
+        ClaimAdmission::Admitted { .. }
+    ));
+    assert_eq!(
+        admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await,
+        ClaimAdmission::Refused(HostRefusal::AlreadyATenant)
+    );
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("unbind")),
+        "the second claim unbound the first one's device: {:?}",
+        env.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_guest_whose_bind_fails_is_not_held_and_one_who_binds_is_held_when_the_setting_is_closed()
+{
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("g"));
+    *env.fail_bind.lock().unwrap() = true;
+    assert!(matches!(
+        admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await,
+        ClaimAdmission::Refused(_)
+    ));
+    assert!(tenant("did:key:guest-1").unwrap().is_none());
+    *env.fail_bind.lock().unwrap() = false;
+    assert!(matches!(
+        admit_claimed_guest(&env, "did:key:guest-1", &did("g")).await,
+        ClaimAdmission::HeldOnly { .. }
+    ));
+    assert_eq!(row_of("did:key:guest-1").state, TenantState::Held);
 }

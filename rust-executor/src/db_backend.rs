@@ -488,6 +488,7 @@ macro_rules! ad4m_db_methods {
                 spend: Option<(&str, u64)>
             ) -> Ad4mDbResult<Promotion>;
             fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool>;
+            fn remove_active_tenant_row(&self, id: &str, joined_via: &str) -> Ad4mDbResult<bool>;
             fn tombstone_tenant(&self, id: &str, did_hash: &str, now: u64) -> Ad4mDbResult<bool>;
             fn insert_invite(&self, invite: &InviteRow) -> Ad4mDbResult<()>;
             fn invite(&self, id: &str) -> Ad4mDbResult<Option<InviteRow>>;
@@ -495,7 +496,7 @@ macro_rules! ad4m_db_methods {
             fn invites(&self) -> Ad4mDbResult<Vec<InviteRow>>;
             fn count_open_invites(&self, now: u64) -> Ad4mDbResult<u32>;
             fn spend_invite(&self, id: &str, tenant_id: &str, now: u64) -> Ad4mDbResult<bool>;
-            fn unspend_invite(&self, tenant_id: &str) -> Ad4mDbResult<bool>;
+            fn unspend_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool>;
             fn revoke_invite(&self, id: &str) -> Ad4mDbResult<bool>;
             fn count_ai_run(&self, tenant_id: &str, day: &str) -> Ad4mDbResult<()>;
             fn ai_runs(&self, tenant_id: &str, day: &str) -> Ad4mDbResult<u64>;
