@@ -2016,6 +2016,8 @@ fn every_registered_method_has_a_guard() {
 /// The methods whose REGISTERED GUARD checks no capability (`Guard::Open`): any caller,
 /// anonymous included, reaches the handler — which may still refuse. `user.sessionChallenge`
 /// is one: its handler asks AGENT_AUTH of a caller with no key-bound grant.
+/// This list is also the anonymous HTTP surface: `POST /api/v1/rpc` runs exactly these
+/// (pinned again in `http_rpc_tests`).
 #[test]
 fn only_methods_whose_guard_checks_no_capability_are_open() {
     let map = build_handler_map();

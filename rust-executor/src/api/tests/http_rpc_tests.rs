@@ -138,6 +138,38 @@ async fn every_method_that_is_not_open_is_refused() {
     assert!(open > 0 && refused > open);
 }
 
+/// The exact HTTP surface: the methods `POST /api/v1/rpc` runs for an anonymous caller from
+/// any origin. With `every_method_that_is_not_open_is_refused` this pins the route both ways,
+/// so a new `Guard::Open` method fails here and its HTTP exposure is decided in review.
+#[test]
+fn the_methods_callable_anonymously_over_http_are_exactly_these() {
+    use crate::api::guards::Guard;
+    let map = crate::api::ws_handler::shared_handler_map();
+    let mut over_http: Vec<&str> = map
+        .guards()
+        .into_iter()
+        .filter_map(|(name, guard)| matches!(guard, Some(Guard::Open)).then_some(name))
+        .collect();
+    over_http.sort_unstable();
+    assert_eq!(
+        over_http,
+        vec![
+            "agent.isLocked",
+            "host.info",
+            "host.join",
+            "host.joinStatus",
+            "runtime.freeHostingEnabled",
+            "runtime.info",
+            "runtime.tlsDomain",
+            "user.currentSession",
+            "user.endAllSessions",
+            "user.logout",
+            "user.renewSession",
+            "user.sessionChallenge",
+        ]
+    );
+}
+
 /// `host.join` from `client` through a reverse proxy on this machine.
 async fn join_behind_the_proxy(app: &axum::Router, client: &str) -> Value {
     let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
