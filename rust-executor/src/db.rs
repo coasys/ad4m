@@ -3720,22 +3720,25 @@ impl Ad4mDb {
         Ok(())
     }
 
-    /// The due-write from `track_last_seen_at`. Stores `timestamp` unless a
-    /// newer stamp inside the clock-skew window is already there. A stored
-    /// value further ahead than [`LAST_SEEN_CLOCK_SKEW_S`](crate::presence::LAST_SEEN_CLOCK_SKEW_S)
-    /// is still replaced: that is the future-timestamp repair. A plain
-    /// `MAX(last_seen, timestamp)` would block that repair. `false` means the
-    /// row was left as it was.
-    pub fn advance_agent_last_seen(&self, agent_did: &str, timestamp: i64) -> Ad4mDbResult<bool> {
+    /// The due-write from `track_last_seen_at`. Stores `timestamp` only when
+    /// `last_seen` is still `expected`, the stamp that decision read. `None`
+    /// is a row that has never been seen: `IS` matches NULL to NULL, where
+    /// `=` would not. A heartbeat that stored any other stamp does not match,
+    /// including one past the clock-skew window. A future value the decision
+    /// itself read still matches, so that repair still runs. A plain
+    /// `MAX(last_seen, timestamp)` would keep that future value and block the
+    /// repair. `false` means the row was left as it was.
+    pub fn advance_agent_last_seen(
+        &self,
+        agent_did: &str,
+        timestamp: i64,
+        expected: Option<i64>,
+    ) -> Ad4mDbResult<bool> {
         let changed = self.conn.execute(
             "UPDATE users SET last_seen = ?1
              WHERE did = ?2 AND did != ''
-               AND (last_seen IS NULL OR last_seen <= ?1 OR last_seen > ?1 + ?3)",
-            params![
-                timestamp,
-                agent_did,
-                crate::presence::LAST_SEEN_CLOCK_SKEW_S
-            ],
+               AND last_seen IS ?3",
+            params![timestamp, agent_did, expected],
         )?;
         Ok(changed > 0)
     }

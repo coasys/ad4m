@@ -202,9 +202,11 @@ pub async fn track_last_seen(agent_did: &str) {
 /// that has stepped back does not treat a later fill as fresh. A future DB value must not
 /// stay in the cache: a direct write stamps server time and does not touch the cache, and
 /// the future value would skip a due write until the cache TTL. A cached value older than
-/// the DB only sends the decision on to the DB path. The write stores `now` only when that
-/// does not replace a newer stamp inside the skew window. The cache records `now` only
-/// then, so a heartbeat that landed in the window is what the next read sees.
+/// the DB only sends the decision on to the DB path. The write stores `now` only when the
+/// row still holds the stamp the decision read. A heartbeat that stored another stamp,
+/// inside the skew window or past it, blocks the write. A future value the decision itself
+/// read is still replaced. The cache records `now` only when the row changed, so the next
+/// read sees a heartbeat that landed.
 pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
     let agent_did = agent_did.to_string();
 
@@ -281,7 +283,10 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
         // Perform the update in spawn_blocking. The read is not cached first:
         // a failed write has to be retried on the next request inside the TTL.
         // Caching the clamped read would make that request look fresh.
+        // `expected` is the stamp this decision read. The update matches only
+        // that value, so a heartbeat that stored another stamp is left in place.
         let agent_did_for_update = agent_did.clone();
+        let expected = last_seen_value;
         let update_result = crate::rt::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(hook) = LAST_SEEN_BEFORE_WRITE
@@ -295,7 +300,11 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
             if FAIL_NEXT_LAST_SEEN_WRITE.swap(false, Ordering::SeqCst) {
                 return Err(deno_core::anyhow::anyhow!("test: last_seen write failed"));
             }
-            crate::db_backend::db_backend().advance_agent_last_seen(&agent_did_for_update, now)
+            crate::db_backend::db_backend().advance_agent_last_seen(
+                &agent_did_for_update,
+                now,
+                expected,
+            )
         })
         .await;
 
@@ -994,6 +1003,77 @@ mod tests {
             stored,
             Some(heartbeat),
             "the due write must not replace a newer stamp that landed after the decision"
+        );
+    }
+
+    /// The decision read and the write are separate tasks. A heartbeat can store
+    /// a stamp past the skew window in that gap, when more than
+    /// [`LAST_SEEN_CLOCK_SKEW_S`](crate::presence::LAST_SEEN_CLOCK_SKEW_S) seconds
+    /// pass after the decision takes `now`. The due write must leave that stamp.
+    /// A predicate that also matches every implausibly future value replaces it
+    /// with the older decision time.
+    #[tokio::test]
+    async fn a_due_last_seen_write_keeps_a_heartbeat_past_the_skew_window() {
+        use crate::db::Ad4mDb;
+        use crate::presence::{LAST_SEEN_CLOCK_SKEW_S, LAST_SEEN_WRITE_THROTTLE_S};
+        use std::sync::atomic::{AtomicI64, Ordering};
+        crate::perspectives::interpretation_test_support::ensure_db_init();
+
+        // What the hook read back after storing the heartbeat, before it returned
+        // to the due write. 0 means the hook did not run.
+        static SEEN_BEFORE_DUE_WRITE: AtomicI64 = AtomicI64::new(0);
+
+        let email = "track-last-seen-past-skew@test";
+        let did = "did:key:track-last-seen-past-skew";
+        let now = 1_700_000_500_i64;
+        let stale = now - LAST_SEEN_WRITE_THROTTLE_S - 1;
+        // One second past the window. A function pointer cannot capture this.
+        let heartbeat = now + LAST_SEEN_CLOCK_SKEW_S + 1;
+        assert_eq!(heartbeat, 1_700_000_561);
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *LAST_SEEN_BEFORE_WRITE.lock().expect("last_seen write hook") = None;
+                SEEN_BEFORE_DUE_WRITE.store(0, Ordering::SeqCst);
+            }
+        }
+        let _clear = ClearHook;
+
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(did, Some(email), None)?;
+            db.update_agent_last_seen_at(did, stale)
+        })
+        .expect("seed user");
+
+        fn land_heartbeat(agent_did: &str) {
+            crate::db_backend::db_backend()
+                .update_agent_last_seen_at(agent_did, 1_700_000_561)
+                .expect("heartbeat");
+            let seen = crate::db_backend::db_backend()
+                .get_user_by_did(agent_did)
+                .expect("read user")
+                .expect("user")
+                .last_seen
+                .unwrap_or(0);
+            SEEN_BEFORE_DUE_WRITE.store(seen, Ordering::SeqCst);
+        }
+        *LAST_SEEN_BEFORE_WRITE.lock().expect("last_seen write hook") = Some(land_heartbeat);
+
+        track_last_seen_at(did, now).await;
+        let seen = SEEN_BEFORE_DUE_WRITE.load(Ordering::SeqCst);
+        assert_eq!(
+            seen, heartbeat,
+            "the heartbeat must be the stored stamp when the due write runs"
+        );
+        let stored = Ad4mDb::with_global_instance(|db| db.get_user_by_did(did))
+            .expect("read user")
+            .expect("user")
+            .last_seen;
+        assert_eq!(
+            stored,
+            Some(heartbeat),
+            "the due write moved last_seen from {seen} back to {stored:?} (decision time {now})"
         );
     }
 
