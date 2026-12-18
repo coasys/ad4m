@@ -345,7 +345,8 @@ fn a_kind_read_asks_for_its_ids_apart_from_their_links() {
         .unwrap();
     let all = ModelQueryInput::default();
     let ids = ids_query(&shape, &all, None).expect("a checked kind has an id query");
-    assert!(ids.contains("?source <pc://flag> <pc://task>"), "{ids}");
+    let membership = "GRAPH <ad4m://derived/all>";
+    assert!(ids.contains(membership), "{ids}");
     assert!(!ids.contains("?predicate"), "no link in the ids: {ids}");
     assert!(ids.contains("FILTER(isIRI(?source))"), "{ids}");
 
@@ -362,7 +363,7 @@ fn a_kind_read_asks_for_its_ids_apart_from_their_links() {
     assert!(
         created_at.contains("VALUES ?source { <pc://task-00001> }")
             && created_at.contains("?source ?predicate ?target")
-            && !created_at.contains("?source <pc://flag> <pc://task>"),
+            && !created_at.contains(membership),
         "the links are bound to the ids found, not the membership check: {created_at}"
     );
 }

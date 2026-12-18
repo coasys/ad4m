@@ -806,7 +806,7 @@ pub async fn login(
         let speaks = match multikey_of(&agent_did) {
             Some(agent_key) => service
                 .resolver
-                .cached_session_key(&statement.scid, &agent_key)
+                .cached_session_key(&statement.scid, agent_key)
                 .await
                 .is_ok_and(|k| k.admits()),
             None => false,
@@ -1023,8 +1023,9 @@ fn end(grant: &Arc<LiveGrant>) {
 pub fn session_info(session: &Session) -> SessionInfo {
     let role = match &session.principal {
         Principal::Operator => SessionRole::Operator,
-        Principal::Agent(AgentContext::Managed { .. }) => SessionRole::Tenant,
-        Principal::Agent(AgentContext::Main) => SessionRole::App,
+        Principal::Custody => SessionRole::Custody,
+        Principal::Agent(agent) if agent.managed_did().is_some() => SessionRole::Tenant,
+        Principal::Agent(_) => SessionRole::App,
         Principal::Anonymous => SessionRole::Anonymous,
     };
     let binding = session.key_binding();
@@ -1623,7 +1624,7 @@ mod tests {
     use crate::identity::resolver::Resolver;
     use crate::types::{AuthInfoInput, CapabilityInput, ResourceInput};
     use ad4m_identity_core::build::{add_unsigned, cosign, revoke, sign_domain, Signer};
-    use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
+    use ad4m_identity_core::{DeviceKey, KeyLife};
     use ed25519_dalek::SigningKey;
     use std::sync::atomic::Ordering;
 
@@ -1675,22 +1676,9 @@ mod tests {
         let mut log = TestLog::new(seed);
         let phone = signing_key(seed.wrapping_add(1));
         let bot = signing_key(seed.wrapping_add(2));
-        let enc = |s: u8| ad4m_identity_core::encode_x25519_multikey(&[s; 32]);
-        add_key(
-            &mut log,
-            phone.key(),
-            enc(seed.wrapping_add(1)),
-            KeyLife::Standing,
-        );
-        add_key(
-            &mut log,
-            bot.key(),
-            enc(seed.wrapping_add(2)),
-            KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
-        );
+        let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
+        add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
+        add_key(&mut log, bot.key(), enc(&bot), KeyLife::Bot);
         let did = did_of(&log.scid());
         let world = World {
             service: service(log.events.clone()),
@@ -1715,6 +1703,7 @@ mod tests {
             cache,
             store_url: None,
             challenges: Default::default(),
+            inbox: Default::default(),
             audiences: Audiences::loopback(LOCAL_PORT),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
@@ -1737,6 +1726,7 @@ mod tests {
                 cache: self.service.cache.clone(),
                 store_url: None,
                 challenges: Default::default(),
+                inbox: Default::default(),
                 audiences: Audiences::loopback(LOCAL_PORT),
                 store_keys_source: crate::identity::StoreSource::Config,
                 main_identity: Default::default(),
@@ -1789,22 +1779,9 @@ mod tests {
         let mut log = TestLog::new(seed);
         let phone = signing_key(seed.wrapping_add(1));
         let bot = signing_key(seed.wrapping_add(2));
-        let enc = |s: u8| ad4m_identity_core::encode_x25519_multikey(&[s; 32]);
-        add_key(
-            &mut log,
-            phone.key(),
-            enc(seed.wrapping_add(1)),
-            KeyLife::Standing,
-        );
-        add_key(
-            &mut log,
-            bot.key(),
-            enc(seed.wrapping_add(2)),
-            KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
-        );
+        let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
+        add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
+        add_key(&mut log, bot.key(), enc(&bot), KeyLife::Bot);
         let did = did_of(&log.scid());
         let store = Arc::new(FakeStore::new(log.events.clone()));
         let backend: Arc<dyn IdentityBackend> = store.clone();
@@ -1817,6 +1794,7 @@ mod tests {
             challenges: Default::default(),
             audiences: Audiences::loopback(LOCAL_PORT),
             store_keys_source: crate::identity::StoreSource::Config,
+            inbox: Default::default(),
             main_identity: Default::default(),
         };
         let world = World {
@@ -2431,7 +2409,7 @@ mod tests {
         add_key(
             &mut world.log,
             laptop.key(),
-            ad4m_identity_core::encode_x25519_multikey(&[153; 32]),
+            crate::identity::device::enc_key_of(&laptop.key()).unwrap(),
             KeyLife::Standing,
         );
         let scid = world.log.scid();
@@ -2588,6 +2566,7 @@ mod tests {
             challenges: Default::default(),
             audiences: Audiences::loopback(LOCAL_PORT),
             store_keys_source: crate::identity::StoreSource::Config,
+            inbox: Default::default(),
             main_identity: Default::default(),
         };
         assert!(
@@ -2816,7 +2795,7 @@ mod tests {
     // the same identity answers StoreUnavailable without asking the store again.
     #[tokio::test]
     async fn a_failed_admission_read_backs_off_per_identity() {
-        let mut world = world(90).await;
+        let world = world(90).await;
         world.operate();
         world.service.cache.note_read(&world.log.scid(), 0);
         world.store.store_down.store(true, Ordering::SeqCst);
@@ -3468,7 +3447,7 @@ mod tests {
     // `checked_at`, or a device revoked on the store during the outage renews for ever.
     #[tokio::test]
     async fn an_outage_renewal_does_not_extend_the_outage_grace() {
-        let mut world = world(230).await;
+        let world = world(230).await;
         world.operate();
         let result = world.login_as(&world.phone).await.unwrap();
         let session = open(&result.token).unwrap();
@@ -3523,7 +3502,7 @@ mod tests {
     // `checked_at` on through the outage. A renewal reads the store whatever the cache's age.
     #[tokio::test]
     async fn a_renewal_after_a_failed_refresh_is_no_check_of_the_key() {
-        let mut world = world(250).await;
+        let world = world(250).await;
         world.operate();
         let result = world.login_as(&world.phone).await.unwrap();
         let session = open(&result.token).unwrap();
@@ -3638,7 +3617,8 @@ mod tests {
     // there.
     #[tokio::test]
     async fn a_revocation_between_the_verdict_and_the_grant_ends_it() {
-        let mut world = world(255).await;
+        // Not 255: the phone's enc key would be [0; 32], a small-order point the log refuses.
+        let mut world = world(252).await;
         world.operate();
         // A fresh read admits the key: the login's `session_key` serves it from the cache.
         let key = world
@@ -4861,7 +4841,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_outage_grace_that_ends_during_a_stalled_read_ends_the_grant() {
         use tokio::sync::Notify;
-        let mut world = world(237).await;
+        let world = world(237).await;
         world.operate();
         let result = world.login_as(&world.phone).await.unwrap();
         let session = open(&result.token).unwrap();
@@ -5405,7 +5385,7 @@ mod tests {
             enc_key_of(&device_multikey(&main).unwrap()).unwrap(),
             KeyLife::Standing,
         );
-        let mut world = world.with_store();
+        let world = world.with_store();
         accept_signed(&world.service.cache, &world.log.events).await;
         let _bound = MainBound::to(&world.log.scid());
         let result = world.login_as(&world.phone).await.unwrap();
@@ -5483,7 +5463,7 @@ mod tests {
             enc_key_of(&device_multikey(&main).unwrap()).unwrap(),
             KeyLife::Standing,
         );
-        let mut world = world.with_store();
+        let world = world.with_store();
         accept_signed(&world.service.cache, &world.log.events).await;
         let _bound = MainBound::to(&world.log.scid());
         let repaired = world.log.events[..world.log.events.len() - 1].to_vec();
@@ -5745,7 +5725,7 @@ mod tests {
         // The admission read is recent but not now: the store answered 250 seconds ago.
         let earlier = now() - 250;
         world.service.cache.note_read(&world.log.scid(), earlier);
-        assert!(LOGIN_MAX_AGE > 250);
+        assert!(now() - earlier < LOGIN_MAX_AGE);
         // The post-mint read fails: the store is down from here on.
         world.store.store_down.store(true, Ordering::SeqCst);
         let result = world.login_as(&world.phone).await.unwrap();

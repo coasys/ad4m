@@ -4,12 +4,21 @@
 // as the agent language suites build the store (bootstrap-languages/centralized-agent-language).
 import { ChildProcess, execSync, spawn } from "child_process";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "fs";
+import { createRequire } from "module";
 import path from "path";
 import readline from "readline";
 import { fileURLToPath } from "url";
 import { executorBinary, stopChildProcess } from "../utils/utils";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** The part of node:sqlite (Node 22.5+) used here: this package's @types/node predates it. */
+const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
+    DatabaseSync: new (file: string, options: { readOnly: boolean }) => {
+        prepare(sql: string): { get(...params: unknown[]): unknown };
+        close(): void;
+    };
+};
 export const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 
 function targetDir(): string {
@@ -26,7 +35,8 @@ const holderBinary = () => path.join(targetDir(), "release", "examples", "holder
  * them (the integration runners compile no Rust); locally this builds them when missing.
  */
 export function buildIdentityTools() {
-    if (existsSync(storeBinary()) && existsSync(holderBinary())) return;
+    // Always ask cargo: it rebuilds only what changed. A binary that merely exists can be one an
+    // older checkout built into the same target, and its holder lacks this branch's commands.
     const opts = { cwd: REPO_ROOT, stdio: "inherit" as const };
     // One invocation with `ad4m`, as CI builds them: only `ad4m`'s graph vendors OpenSSL.
     execSync(
@@ -67,6 +77,9 @@ export class IdentityStore {
                 IDENTITY_STORE_KEY: path.join(this.dir, "store-key"),
                 IDENTITY_STORE_LISTEN: `127.0.0.1:${this.port}`,
                 POW_BITS: "8",
+                // A suite makes an identity's writes (offers, inbox puts, record writes, posts)
+                // within seconds; the store's per-identity bucket is not under test here.
+                IDENTITY_BURST: "100",
             },
         });
         child.stderr!.on("data", (d) => console.log(`[identity-store] ${d}`));
@@ -120,6 +133,17 @@ export class IdentityStore {
         }
     }
 
+    /** Whether the database holds the device inbox message `id`: a read of its own, as no
+     *  device but the receiving one may list an inbox. */
+    holdsInboxMessage(id: string): boolean {
+        const db = new DatabaseSync(this.dbPath, { readOnly: true });
+        try {
+            return db.prepare("SELECT 1 FROM inbox WHERE id = ?").get(id) !== undefined;
+        } finally {
+            db.close();
+        }
+    }
+
     /** The executor settings that point an executor at this store. */
     executorEnv(): Record<string, string> {
         return {
@@ -154,7 +178,8 @@ export class Holder {
             ? this.answers.shift()!
             : await new Promise<string>((resolve) => this.waiting.push(resolve));
         const answer = JSON.parse(line);
-        if (answer.error) throw new Error(answer.error);
+        // `null` is an answer too (`takeMaster` with none waiting, `record` before the first write).
+        if (answer?.error) throw new Error(answer.error);
         return answer;
     }
 

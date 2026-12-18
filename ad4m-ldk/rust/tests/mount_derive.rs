@@ -10,11 +10,11 @@ use ad4m_ldk::types::{MountShapes, MountSnapshot};
 
 /// Same class as the `GoldenRecord` in `ad4m-ldk/tests/mount-fixtures.ts`:
 /// flag, optional literal, collection, an ordinary writable property
-/// with an alias map, read-only, `hasOne`, `hasMany` with call
-/// adder/remover, a `datatype` hasMany (`node_kind` Literal), call
-/// setter, call constructor/destructor. `members` declares before every
+/// with an alias map, read-only, `hasOne`, `hasMany` with interact
+/// adder/remover, a `datatype` hasMany (`node_kind` Literal), interact
+/// setter, interact constructor/destructor. `members` declares before every
 /// property, yet the namespace still derives from the first property
-/// entry (`rdf://type` → `rdf://`) and the shape still lists properties
+/// entry (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type` → `http://`) and the shape still lists properties
 /// before relations. `T` occurs only in the undecorated `scratch`
 /// field — the derive's `split_for_impl` keeps the generated `impl`
 /// generic, which this golden test also proves.
@@ -23,9 +23,9 @@ use ad4m_ldk::types::{MountShapes, MountSnapshot};
 #[ad4m(
     name = "GoldenRecord",
     target_class = "mountgold://Record",
-    constructor = call("create", source = "{language}://class/GoldenRecord"),
-    constructor = call("index", source = "{language}://class/GoldenRecord", params = "{\"kind\":\"record\"}"),
-    destructor = call("delete"),
+    constructor = interact("create", source = "{language}://class/GoldenRecord"),
+    constructor = interact("index", source = "{language}://class/GoldenRecord", params = "{\"kind\":\"record\"}"),
+    destructor = interact("delete"),
 )]
 struct GoldenRecord<T> {
     /// Declared first — a `kind = many` relation, so its `through`
@@ -33,15 +33,18 @@ struct GoldenRecord<T> {
     #[ad4m_relation(
         kind = many,
         through = "mountgold://member",
-        adder = call("add_member"),
-        remover = call("remove_member", params = "{\"soft\":true}"),
+        adder = interact("add_member"),
+        remover = interact("remove_member", params = "{\"soft\":true}"),
     )]
     members: Vec<String>,
-    #[ad4m_property(through = "rdf://type", flag = "mountgold://Record")]
+    #[ad4m_property(
+        through = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        flag = "mountgold://Record"
+    )]
     r#type: String,
-    #[ad4m_property(through = "mountgold://title", setter = call("update"))]
+    #[ad4m_property(through = "mountgold://title", setter = interact("update"))]
     title: String,
-    #[ad4m_property(through = "mountgold://tag", collection, setter = call("update"))]
+    #[ad4m_property(through = "mountgold://tag", collection, setter = interact("update"))]
     tags: Vec<String>,
     #[ad4m_property(through = "mountgold://note", alias(TextContent = "text"))]
     note: String,
@@ -50,7 +53,7 @@ struct GoldenRecord<T> {
     #[ad4m_relation(kind = one, through = "mountgold://owner", read_only)]
     owner: String,
     /// A `datatype` relation holds literal values — `node_kind` Literal.
-    #[ad4m_relation(kind = many, through = "mountgold://score", datatype = "xsd://integer")]
+    #[ad4m_relation(kind = many, through = "mountgold://score", datatype = "http://www.w3.org/2001/XMLSchema#integer")]
     scores: Vec<u32>,
     /// `T` occurs only here — a plain state field carries no `ad4m_*`
     /// attribute, so the shape never sees it.
@@ -119,7 +122,7 @@ fn mount_envelope_resolves_language() {
     assert_eq!(shape["target_class"], "mountgold://Record");
     let ctors = shape["constructor_actions"].as_array().unwrap();
     assert_eq!(ctors[0]["source"], "lang://abc://class/GoldenRecord");
-    assert_eq!(ctors[0]["action"], "call");
+    assert_eq!(ctors[0]["action"], "interact");
     // `this` stays `this`; params text keeps its JSON.
     assert_eq!(shape["destructor_actions"][0]["source"], "this");
     assert_eq!(shape["destructor_actions"][0]["target"], "{}");
@@ -133,7 +136,7 @@ fn mount_envelope_resolves_language() {
 }
 
 /// The placeholder walker is deliberately narrow — like the JS
-/// `resolveMountCallSources`, only a call action's `source`/`target`
+/// `resolveMountInteractionSources`, only an interaction command's `source`/`target`
 /// substitutes `{language}`; a `name`, `path` or `has_value` keeps it
 /// verbatim.
 #[allow(dead_code)]
@@ -142,19 +145,19 @@ fn mount_envelope_resolves_language() {
     name = "Keep",
     namespace = "keep://",
     target_class = "keep://Keep",
-    constructor = call("create", source = "{language}://class/Keep"),
+    constructor = interact("create", source = "{language}://class/Keep"),
 )]
 struct Keep {
     #[ad4m_property(
         through = "keep://data/{language}",
         flag = "keep://flag-{language}",
-        setter = call("update", source = "{language}://act"),
+        setter = interact("update", source = "{language}://act"),
     )]
     p: String,
 }
 
 #[test]
-fn mount_envelope_resolves_language_only_in_call_actions() {
+fn mount_envelope_resolves_language_only_in_interaction_commands() {
     let shapes = MountShapes::from_classes_at("1", &[Keep::generate_shacl()], "lang://abc");
     let prop = &shapes.shapes[0].shape["properties"][0];
     assert_eq!(prop["path"], "keep://data/{language}");

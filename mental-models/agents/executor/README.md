@@ -1,8 +1,10 @@
 # Executor
 
-The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`). It hosts the agents, runs the perspectives, the language runtimes and the executor services, and serves the APIs. The operator starts it with `ad4m-executor run`, or the **launcher** embeds it.
+The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`). It hosts the agents, runs the perspectives, the language runtimes and the executor services, and serves the APIs. The operator starts it with `ad4m-executor run`, or an app embeds it: the **launcher** (`ui/`) does, and no release ships it. The same crate builds for wasm32 as the [web executor](web/README.md): on that target the crate root is `lib_wasm.rs`, and the `web-executor` crate exposes in-memory boot and RPC dispatch through wasm-bindgen, with nothing stored on disk ([Web executor boot](web/boot.md)).
 
 **Why:** One process holds everything an agent needs, so an agent's data stays on the machine that runs it. Multi-user mode runs many agents on the same code paths, so a host can serve users who run no executor. Who may act on the executor is on [Access](../access/README.md).
+
+**Releases** ship the executor and CLI as binaries, and the Coasys app, built with WE's Coasys seed from the WE commit pinned in `we.ref` against the same ad4m commit: the Electron app (executor and `ad4m-custody` inside), the Android app, and the web app. WE releases and deploys WE itself. The docs site is released with them. The phone app runs no executor, and is built with the identity store of the executor's [bootstrap seed](../../languages/runtime/bootstrap-languages.md). Every build belongs to one network, fixed when it is built: a production release compiles in the production seed (the production store and `"network": "production"`), a staging release the seed sealed as `"network": "staging"`, every other build the committed development seed (the staging store, `"network": "development"`). Each network has its own data folder and custody keys, so the three run side by side on one computer. Which store a build uses and which seeds it refuses are on [Bootstrap languages](../../languages/runtime/bootstrap-languages.md). The apps of the two networks have different identities (name, application id), data folders (the Coasys app's `~/.coasys` and `~/.coasys-staging`: WE's `scripts/seed.cjs` adds `-staging` to the seed's `dataPath`) and custody folders and secret-store item names (`ad4m-custody --network`), so one machine runs both and they share none of that: the machine's ports and the OS keychain itself are still shared.
 
 **Parent:** [Agents](../README.md)
 
@@ -12,6 +14,8 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 - [Executor data](data.md): the files under the app data path, and the shared backends of hosted mode.
 - [Managed agents](managed-agents.md): multi-user mode: user accounts, sign-up and login, how a managed agent acts.
 - [Executor services](services/README.md): the Rust modules that are not languages: AI, SFU, Holochain, billing, email, runtime service.
+- [Executor runtime](runtime.md): `crate::rt`, the tasks, clocks and timers. Native uses tokio. The web executor uses the JS event loop.
+- [Web executor](web/README.md): the wasm32 build. It compiles the agent, the perspectives, the database and the wallet, and stubs the modules it does not run.
 
 <details><summary>How it works</summary>
 
@@ -43,5 +47,7 @@ Every service is a global singleton (`lazy_static`, `OnceLock` or `OnceCell`): t
 - [rust-executor/src/config.rs](../../../rust-executor/src/config.rs): `Ad4mConfig`.
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs): the `ad4m-executor` binary.
 - [ui/src-tauri/src/lib.rs](../../../ui/src-tauri/src/lib.rs): the launcher, which embeds the executor, holds the admin credential and shows the operator's UI.
+- [.github/workflows/build-apps.yml](../../../.github/workflows/build-apps.yml) and [scripts/build-we.sh](../../../scripts/build-we.sh): what a release builds, called by `publish.yml` (production) and `publish_staging.yml` (staging).
+- [scripts/fmt.sh](../../../scripts/fmt.sh): formats the workspace, then runs rustfmt on `lib_native.rs` and `lib_wasm.rs`. `cargo fmt` does not follow the `include!` in [lib.rs](../../../rust-executor/src/lib.rs).
 
 </details>

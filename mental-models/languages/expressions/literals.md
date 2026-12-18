@@ -9,14 +9,15 @@ A **literal expression** is a value encoded in the URL itself: `literal:string:<
 <details><summary>How it works</summary>
 
 1. `expression_create(…, "literal")` calls `agent::create_signed_expression(content, ctx)` and returns `literal:` + `literal_encode(signed_expression)`, a `json:` literal.
-2. `get_expression("literal", part)` calls `literal_decode(part)` and then `verify_expression_proof`, so a signed literal gets `proof.valid`.
+2. `get_expression("literal", part)` calls `literal_decode(part)` and re-verifies the signature on every read (`verify_expression_proof`; `check_signed_own` in the web executor, where only the tab's own agents count), so a signed literal gets `proof.valid`.
 3. The percent-encoding keeps only RFC 3986 "unreserved" characters (`A–Z a–z 0–9 - _ . ~`), as the SDK's `Literal.toUrl()` does.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/languages/literal.rs](../../../rust-executor/src/languages/literal.rs): `literal_encode`, `literal_decode`, `RFC3986_COMPONENT_ENCODE`.
+- [ad4m-literal/src/lib.rs](../../../ad4m-literal/src/lib.rs): `Literal` and `LiteralValue` for `string`, `number` and `json`. The crate has no I/O. The executor depends on it. [rust-client/src/lib.rs](../../../rust-client/src/lib.rs) re-exports it as `literal`.
+- [rust-executor/src/languages/literal.rs](../../../rust-executor/src/languages/literal.rs): `literal_encode`, `literal_decode`, `RFC3986_COMPONENT_ENCODE`, including `boolean`.
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): the `"literal"` branches in `get_expression`, `expression_create`, `is_immutable_expression`, `parse_expr_url`.
 - [core/src/Literal.ts](../../../core/src/Literal.ts): SDK `Literal.from(…).toUrl()`, `Literal.fromUrl(…).get()`.
 
