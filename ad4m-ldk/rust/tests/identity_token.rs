@@ -64,7 +64,6 @@ fn signed_offer() -> SignedOffer {
             commit: "zCommit".into(),
             expires: 1_700_000_300,
             device_key: None,
-            bot: None,
         },
         by: SignedBy {
             key_id: "m1".into(),
@@ -127,7 +126,6 @@ impl IdentityCapability for Agent {
             head: head(),
             note: None,
             vouched: false,
-            pauses: Vec::new(),
         }))
     }
     async fn identity_head(&mut self, did: String) -> LanguageResult<Option<SignedHead>> {
@@ -764,24 +762,6 @@ fn identity_wire_types_use_ar01_field_names() {
     let note_json = json!({"did": "did:scid:zScid", "method": "email", "time": 4, "voucher": "did:key:zV", "sig": "zN"});
     wire(&note, note_json.clone());
 
-    let by = SignedBy {
-        key_id: "d2".into(),
-        kel_seq: 3,
-        kel_hash: "zH3".into(),
-    };
-    let by_json = json!({"keyId": "d2", "kelSeq": 3, "kelHash": "zH3"});
-    let pause = PauseRecord {
-        scid: "zScid".into(),
-        key_id: "d4".into(),
-        paused: true,
-        version: 2,
-        by,
-        sig: "zP".into(),
-        stored_at: 7,
-    };
-    let pause_json = json!({"scid": "zScid", "keyId": "d4", "paused": true, "version": 2, "by": by_json, "sig": "zP", "storedAt": 7});
-    wire(&pause, pause_json.clone());
-
     wire(
         &LogPage {
             events: vec![json!({"op": "incept"})],
@@ -789,9 +769,8 @@ fn identity_wire_types_use_ar01_field_names() {
             head: head(),
             note: Some(note),
             vouched: true,
-            pauses: vec![pause],
         },
-        json!({"events": [{"op": "incept"}], "appendedAt": [10], "head": head_json, "note": note_json, "vouched": true, "pauses": [pause_json]}),
+        json!({"events": [{"op": "incept"}], "appendedAt": [10], "head": head_json, "note": note_json, "vouched": true}),
     );
 
     wire(
@@ -825,13 +804,11 @@ fn identity_wire_types_use_ar01_field_names() {
             added: 1,
             revoked: None,
             unlinked: None,
-            bot: Some(json!({"can": ["read"], "expires": 99})),
-            expires: Some(99),
-            paused: false,
+            bot: true,
             head: head(),
         },
-        json!({"did": "did:scid:zScid", "keyId": "d3", "added": 1, "revoked": null, "unlinked": null, "bot": {"can": ["read"], "expires": 99},
-               "expires": 99, "paused": false, "head": head_json}),
+        json!({"did": "did:scid:zScid", "keyId": "d3", "added": 1, "revoked": null, "unlinked": null, "bot": true,
+               "head": head_json}),
     );
 
     wire(
@@ -921,14 +898,13 @@ fn optional_fields_read_when_missing() {
     // A store or a JS language may leave a null field out.
     let page: LogPage = serde_json::from_value(json!({"events": [], "appendedAt": [], "head": serde_json::to_value(head()).unwrap(), "vouched": false})).unwrap();
     assert_eq!(page.note, None);
-    assert!(page.pauses.is_empty());
     let req: AppendRequest = serde_json::from_value(json!({"events": []})).unwrap();
     assert_eq!((req.vouch, req.pow), (None, None));
 }
 
 #[test]
 fn offer_wire_types_use_ar02_field_names() {
-    // Unbound, non-bot offer: deviceKey and bot are left out, not null.
+    // Unbound offer: deviceKey is left out, not null.
     wire(
         &signed_offer(),
         json!({"offer": {"scid": "zScid", "offerId": "zOffer", "kind": "device", "commit": "zCommit", "expires": 1_700_000_300},
@@ -937,13 +913,12 @@ fn offer_wire_types_use_ar02_field_names() {
     let bound = Offer {
         kind: OfferKind::Bot,
         device_key: Some("z6MkBot".into()),
-        bot: Some(json!({"can": ["post"], "expires": 9})),
         ..signed_offer().offer
     };
     wire(
         &bound,
         json!({"scid": "zScid", "offerId": "zOffer", "kind": "bot", "commit": "zCommit", "expires": 1_700_000_300,
-               "deviceKey": "z6MkBot", "bot": {"can": ["post"], "expires": 9}}),
+               "deviceKey": "z6MkBot"}),
     );
     assert_eq!(
         serde_json::to_value(OfferKind::Node).unwrap(),

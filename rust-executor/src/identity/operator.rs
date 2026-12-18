@@ -4,7 +4,7 @@
 //! <did:scid>` sets it while it is empty, and a different value never replaces it (only the
 //! recorded operator may change it, through a `runtime.setOperator` call that does not exist
 //! yet). A claim for the main agent while its key is in no valid log runs
-//! [`first_link_check`] (in `ClaimService::claim_for_main`): only an offer of the recorded
+//! [`first_link_check`] (in `ClaimService::claim`): only an offer of the recorded
 //! identity passes. The one exception is a desktop app's executor at its first run
 //! (`--custody-channel`, no record, the main agent of no identity yet): the desktop never runs
 //! `init --operator` and does not know its person before the first offer arrives, so it may claim
@@ -111,6 +111,16 @@ pub enum OperatorInitError {
     Database(String),
 }
 
+/// Whether `did` names a `did:scid:coasys:1` identity. `init --reset` checks it
+/// before the folder is wiped, so an unusable `--operator` never costs the old
+/// state.
+pub fn validate_operator_did(did: &str) -> Result<(), OperatorInitError> {
+    if ad4m_identity_core::scid_of(did).is_none() {
+        return Err(OperatorInitError::NotAnIdentity(did.to_string()));
+    }
+    Ok(())
+}
+
 /// Records `did` as the operator in the executor database at `db_path` while the record is
 /// empty. The same identity again is fine; another one stops with
 /// [`OperatorInitError::Recorded`]'s message.
@@ -119,9 +129,7 @@ pub fn record_operator_at_init(
     did: &str,
     now: u64,
 ) -> Result<OperatorRecordRow, OperatorInitError> {
-    if ad4m_identity_core::scid_of(did).is_none() {
-        return Err(OperatorInitError::NotAnIdentity(did.to_string()));
-    }
+    validate_operator_did(did)?;
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|e| OperatorInitError::Database(e.to_string()))?;
     let record = crate::db::set_operator_record_if_empty_in(&conn, did, now, OperatorSetBy::Cli)

@@ -9,7 +9,7 @@ mod common;
 
 use ad4m_hash_chain::canonical_json;
 use ad4m_identity_core::link::OfferKind;
-use ad4m_identity_core::{build, BotScope, DeviceKey, KeyLife};
+use ad4m_identity_core::{build, DeviceKey, KeyLife};
 use axum::http::StatusCode;
 use identity_store::held::{held_bytes_of, state_before};
 use identity_store::Settings;
@@ -118,10 +118,7 @@ async fn inbox_record_and_request_box_writes_check_the_held_fold_and_a_revoke_re
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let phone = Device::new("alice phone");
-    assert_eq!(
-        t.link(&mut alice, &phone, OfferKind::Device, None).await,
-        "d2"
-    );
+    assert_eq!(t.link(&mut alice, &phone, OfferKind::Device).await, "d2");
     let master = alice.current_master();
     let master_id = alice.master_id();
     let as_master = (master_id.as_str(), &master);
@@ -513,45 +510,25 @@ fn add_key(person: &Person, label: &str, life: KeyLife) -> ad4m_identity_core::E
     event
 }
 
-fn bot(can: &[&str], expires: u64) -> KeyLife {
-    KeyLife::Bot(BotScope {
-        can: can.iter().map(|s| s.to_string()).collect(),
-        expires,
-    })
-}
-
 #[test]
 fn the_state_before_a_seq_rebuilt_from_a_later_state_is_the_fold_of_the_events_before_it() {
-    // A log of every op and key life: bot and standing adds, scopes, revocations, rotations
+    // A log of every op and key life: bot and standing adds, revocations, rotations
     // that revoke, and the end.
     let mut alice = Person::new("alice");
-    let scope = |p: &Person, id: &str, can: &[&str], expires| {
-        let scope = BotScope {
-            can: can.iter().map(|s| s.to_string()).collect(),
-            expires,
-        };
-        build::scope(&p.chain, &p.current_master(), &id.to_string(), &scope).unwrap()
-    };
-    let e = add_key(&alice, "bot a", bot(&["read", "write"], 1_750_000_000));
+    let e = add_key(&alice, "bot a", KeyLife::Bot);
     alice.push(e); // d2
     let e = add_key(&alice, "phone", KeyLife::Standing);
     alice.push(e); // d3
-    let e = scope(&alice, "d2", &["read"], 1_800_000_000);
-    alice.push(e);
     let e = alice.revoke(&["d3"]);
     alice.push(e);
     let e = alice.rotate(&["d1"]);
     alice.push(e); // m1
-    let e = scope(&alice, "d2", &["join", "read", "join"], 1_900_000_000);
-    alice.push(e);
-    let e = add_key(&alice, "bot b", bot(&["join"], 1_760_000_000));
+    let e = add_key(&alice, "bot b", KeyLife::Bot);
     alice.push(e); // d4
     let e = alice.revoke(&["d2"]);
     alice.push(e);
     let e = alice.rotate(&[]);
     alice.push(e); // m2
-    let e = scope(&alice, "d4", &["read", "write", "join"], 1_950_000_000);
-    alice.push(e);
     let end = build::rotate(&alice.chain, &alice.master(3), &alice.salt(3), None, &[]).unwrap();
     alice.push(end); // m3, the end
     assert!(alice.chain.state().ended);

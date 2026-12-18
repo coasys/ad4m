@@ -110,7 +110,7 @@ impl ExpressionCapability for CentralizedAgentLanguage {
     }
 
     async fn expression_get(&mut self, address: Address) -> LanguageResult<Option<Expression>> {
-        agents::get(&self.store, &address, HostAgent.now_ms() / 1000).await
+        agents::get(&self.store, &address).await
     }
 }
 

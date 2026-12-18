@@ -30,7 +30,7 @@ export const SHARED_AGENT_PROFILES_DIR = path.resolve(__dirname, "..", "tst-tmp"
 
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-function base58(bytes: Buffer): string {
+export function base58(bytes: Buffer): string {
     const digits = [0];
     for (const byte of bytes) {
         let carry = byte;

@@ -6,8 +6,14 @@ use std::sync::OnceLock;
 
 static LANGUAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) fn ad4m_data_directory() -> PathBuf {
-    home_dir().unwrap().join(".ad4m")
+/// The data folder an executor uses when none is given: `~/.ad4m` for a production build,
+/// `~/.ad4m-staging` for staging, `~/.ad4m-dev` for development, so copies of different networks
+/// on one computer share no data.
+pub fn ad4m_data_directory() -> PathBuf {
+    home_dir().unwrap().join(format!(
+        ".ad4m{}",
+        crate::runtime_service::built_for().folder_suffix()
+    ))
 }
 
 /// Set the languages directory based on the app data path.
@@ -113,4 +119,22 @@ pub(crate) fn other_literal_spelling(value: &str) -> Option<String> {
     }
     let rest = value.strip_prefix("literal:")?;
     rest.contains(':').then(|| format!("literal://{rest}"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod data_directory_tests {
+    use super::*;
+    use ad4m_ldk::network::Network;
+
+    /// A build keeps to the data folder of its own network, so a hand-built development
+    /// executor never opens the production folder.
+    #[test]
+    fn the_default_data_folder_is_the_built_networks() {
+        let name = match crate::runtime_service::built_for() {
+            Network::Production => ".ad4m",
+            Network::Staging => ".ad4m-staging",
+            Network::Development => ".ad4m-dev",
+        };
+        assert_eq!(ad4m_data_directory(), home_dir().unwrap().join(name));
+    }
 }

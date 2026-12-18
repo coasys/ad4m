@@ -19,22 +19,19 @@ fn same_chain(a: &KelChain, b: &KelChain) -> bool {
 }
 
 /// A log with every op and key life, two rotations and the end: incept with two keys, bot and
-/// standing adds, scopes (one naming an action again), revocations, rotations that revoke.
+/// standing adds, revocations, rotations that revoke.
 fn varied_log() -> Log {
     let mut log = Log::incept(vec![
         device(1, KeyLife::Standing),
         device(2, KeyLife::Standing),
     ]);
-    let bot_a = log.add(bot(&["read", "write"], 1_750_000_000));
-    log.scope(&bot_a, &["read"], 1_800_000_000);
+    let bot_a = log.add(KeyLife::Bot);
     log.add(KeyLife::Standing);
     log.revoke(&["d2"]);
     log.rotate(&["d1"], false);
-    log.scope(&bot_a, &["join", "read", "join"], 1_900_000_000);
-    let bot_b = log.add(bot(&["join"], 1_760_000_000));
+    log.add(KeyLife::Bot);
     log.revoke(&[bot_a.as_str()]);
     log.rotate(&[], false);
-    log.scope(&bot_b, &["read", "write", "join"], 1_950_000_000);
     log.revoke(&["d4"]);
     log.rotate(&[], true);
     log
@@ -43,7 +40,7 @@ fn varied_log() -> Log {
 #[test]
 fn a_stored_fold_gives_the_chain_a_full_fold_gives_at_every_seq() {
     let log = varied_log();
-    assert_eq!(log.events.len(), 13);
+    assert_eq!(log.events.len(), 10);
     assert!(log.chain.state().ended);
     for end in 1..=log.events.len() {
         let events = &log.events[..end];
@@ -93,34 +90,6 @@ fn a_stored_fold_refuses_what_a_full_fold_refuses_but_a_bad_signature_or_a_reuse
     }
     // At least a wrong signature and a duplicate key.
     assert!(skipped >= 2, "{skipped}");
-}
-
-#[test]
-fn a_stored_fold_refuses_a_scope_with_no_action_or_an_unknown_one() {
-    // The action check is no signature check: it runs in a stored fold too.
-    for (name, want) in [
-        ("scope with no action", FoldError::EmptyScope),
-        (
-            "scope with an unknown action",
-            ad4m_identity_core::FormatError::UnknownAction("admin".into()).into(),
-        ),
-    ] {
-        let case = refusal_cases()
-            .into_iter()
-            .find(|c| c.name == name)
-            .unwrap();
-        let events: Vec<Event> = case
-            .events
-            .iter()
-            .map(|e| Event::from_json(e).unwrap())
-            .collect();
-        assert_eq!(fold(&events).unwrap_err(), ChainError::Policy(want.clone()));
-        assert_eq!(
-            fold_stored(&events).unwrap_err(),
-            ChainError::Policy(want),
-            "{name}"
-        );
-    }
 }
 
 #[test]

@@ -375,12 +375,12 @@ async fn links_from(
     perspective: &PerspectiveInstance,
     base: &str,
 ) -> anyhow::Result<Vec<DecoratedLinkExpression>> {
-    Ok(perspective
+    perspective
         .get_links(&LinkQuery {
             source: Some(base.to_string()),
             ..Default::default()
         })
-        .await?)
+        .await
 }
 
 fn first_target(links: &[DecoratedLinkExpression], predicate: &str) -> Option<String> {

@@ -148,14 +148,17 @@ export function loadThresholds(file = path.join(HERE, "thresholds.json")) {
   return JSON.parse(fs.readFileSync(file, "utf8")).rules.map((r) => ({ ...r, jobRe: globRe(r.job ?? "*"), metricRe: globRe(r.metric ?? "*") }));
 }
 
-/** The limits of a record: the defaults, then every matching rule in order (later rules win). */
+/** The limits of a record: the defaults, then every matching rule in order (later rules win).
+ *  A rule with `params` matches only records with those param values. */
 export function limitsFor(rec, rules) {
   const limits = { factor: DEFAULT_FACTOR, min_delta: 0 };
   for (const r of rules) {
-    if (r.jobRe.test(rec.job) && r.metricRe.test(rec.metric)) for (const k of LIMIT_KEYS) if (r[k] !== undefined) limits[k] = r[k];
+    if (r.jobRe.test(rec.job) && r.metricRe.test(rec.metric) && paramsMatch(r.params, rec.params)) for (const k of LIMIT_KEYS) if (r[k] !== undefined) limits[k] = r[k];
   }
   return limits;
 }
+
+const paramsMatch = (want = {}, have = {}) => Object.entries(want).every(([k, v]) => have[k] === v);
 
 // ---- the regression rule ---------------------------------------------------------------------
 

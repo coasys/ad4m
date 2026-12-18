@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperatorSetBy {
     /// A desktop app's executor at its first run: its first claim the store took, on a
-    /// `--custody-channel` executor with an empty record (`ClaimService::claim_for_main`).
+    /// `--custody-channel` executor with an empty record (`ClaimService::claim`).
     FirstRun,
     /// `ad4m-executor init --operator`.
     Cli,
@@ -47,7 +47,8 @@ pub struct OperatorRecordRow {
     pub set_by: OperatorSetBy,
 }
 
-/// A claim this executor made for its main agent, until the offer ends (`identity.joinStatus`).
+/// A claim this executor made for one of its agents, until the offer ends
+/// (`identity.joinStatus`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinRow {
     pub offer_id: String,
@@ -56,6 +57,8 @@ pub struct JoinRow {
     pub claimed_at: u64,
     /// Whether the person at this computer must accept the claim before the main agent joins.
     pub accept: JoinAccept,
+    /// The DID of the managed agent that claimed; `None` for the main agent.
+    pub agent: Option<String>,
 }
 
 /// A claim's local accept (`identity_joins.accept`). A claim that would set the operator
@@ -63,8 +66,8 @@ pub struct JoinRow {
 /// (`identity.acceptJoin`); any claim may be cancelled here (`identity.cancelJoin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinAccept {
-    /// A claim that sets no operator record: the main agent joins once the offer is spent. A
-    /// row written before the column existed reads as this.
+    /// A claim that sets no operator record: its agent joins once the offer is spent. A row
+    /// written before the column existed reads as this.
     NotNeeded,
     /// A first-run claim: the main agent does not join until the person accepts it.
     Awaiting,
@@ -99,6 +102,8 @@ pub enum JoinAdded {
     Cancelled,
     /// The offer is claimed already for another identity (the SCID answered).
     OtherIdentity(String),
+    /// The offer is claimed already by another agent of this executor.
+    OtherAgent,
 }
 
 impl JoinAccept {
@@ -130,8 +135,8 @@ fn from_sql(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
 
-/// Creates the identity tables (idempotent), and adds `identity_joins.accept` to a table made
-/// before it existed (its rows read `not-needed`).
+/// Creates the identity tables (idempotent), and adds `identity_joins.accept` and `.agent_did`
+/// to a table made before them (its rows read `not-needed`, the main agent's).
 pub(crate) fn create_identity_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS operator_record (
@@ -149,7 +154,8 @@ pub(crate) fn create_identity_tables(conn: &Connection) -> rusqlite::Result<()> 
             offer_id TEXT PRIMARY KEY,
             scid TEXT NOT NULL,
             claimed_at INTEGER NOT NULL,
-            accept TEXT NOT NULL DEFAULT 'not-needed'
+            accept TEXT NOT NULL DEFAULT 'not-needed',
+            agent_did TEXT
          );
          CREATE TABLE IF NOT EXISTS identity_unlinks (
             agent_did TEXT PRIMARY KEY,
@@ -157,15 +163,20 @@ pub(crate) fn create_identity_tables(conn: &Connection) -> rusqlite::Result<()> 
             set_at INTEGER NOT NULL
          );",
     )?;
-    let has_accept: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('identity_joins') WHERE name = 'accept'",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_accept {
-        conn.execute_batch(
-            "ALTER TABLE identity_joins ADD COLUMN accept TEXT NOT NULL DEFAULT 'not-needed'",
+    for (column, ddl) in [
+        ("accept", "TEXT NOT NULL DEFAULT 'not-needed'"),
+        ("agent_did", "TEXT"),
+    ] {
+        let has: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('identity_joins') WHERE name = ?1",
+            [column],
+            |row| row.get(0),
         )?;
+        if !has {
+            conn.execute_batch(&format!(
+                "ALTER TABLE identity_joins ADD COLUMN {column} {ddl}"
+            ))?;
+        }
     }
     Ok(())
 }
@@ -258,7 +269,8 @@ fn set_agent_identity_in(
 fn join_in(conn: &Connection, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>> {
     let row = conn
         .query_row(
-            "SELECT offer_id, scid, claimed_at, accept FROM identity_joins WHERE offer_id = ?1",
+            "SELECT offer_id, scid, claimed_at, accept, agent_did FROM identity_joins
+             WHERE offer_id = ?1",
             params![offer_id],
             |row| {
                 Ok((
@@ -266,15 +278,17 @@ fn join_in(conn: &Connection, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>> {
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(offer_id, scid, claimed_at, accept)| {
+    row.map(|(offer_id, scid, claimed_at, accept, agent)| {
         Ok(JoinRow {
             offer_id,
             scid,
             claimed_at: from_sql(claimed_at),
+            agent,
             accept: JoinAccept::parse(&accept)
                 .ok_or_else(|| anyhow::anyhow!("identity_joins.accept {accept:?} is unknown"))?,
         })
@@ -492,18 +506,26 @@ impl Ad4mDb {
 
     /// Remembers a claim this executor made, so `identity.joinStatus` can follow it. Writes the
     /// row only when the offer has none, in one transaction with that read: a repeated claim
-    /// keeps the identity and the decision (`accept`) the first one recorded, so a retry never
-    /// undoes a cancel or an accept.
+    /// keeps the identity, the agent and the decision (`accept`) the first one recorded, so a
+    /// retry never undoes a cancel or an accept.
     pub fn add_join(&self, join: &JoinRow) -> Ad4mDbResult<JoinAdded> {
         let tx = self.conn.unchecked_transaction()?;
         let added = match join_in(&tx, &join.offer_id)? {
             None => {
                 tx.execute(
-                    "INSERT INTO identity_joins (offer_id, scid, claimed_at, accept) VALUES (?1, ?2, ?3, ?4)",
-                    params![join.offer_id, join.scid, to_sql(join.claimed_at), join.accept.as_str()],
+                    "INSERT INTO identity_joins (offer_id, scid, claimed_at, accept, agent_did)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        join.offer_id,
+                        join.scid,
+                        to_sql(join.claimed_at),
+                        join.accept.as_str(),
+                        join.agent
+                    ],
                 )?;
                 JoinAdded::Added
             }
+            Some(row) if row.agent != join.agent => JoinAdded::OtherAgent,
             Some(row) if row.scid != join.scid => JoinAdded::OtherIdentity(row.scid),
             Some(row) if row.accept == JoinAccept::Cancelled => JoinAdded::Cancelled,
             Some(row) => JoinAdded::Kept(row),
@@ -696,6 +718,7 @@ mod tests {
             scid: "QmA".into(),
             claimed_at: 1,
             accept: JoinAccept::Accepted,
+            agent: None,
         }
     }
 
@@ -851,6 +874,7 @@ mod tests {
             scid: "QmA".into(),
             claimed_at: 5,
             accept: JoinAccept::Awaiting,
+            agent: None,
         };
         db.add_join(&join).unwrap();
         assert_eq!(db.join("offer").unwrap(), Some(join.clone()));
@@ -893,6 +917,7 @@ mod tests {
                 scid: "QmA".into(),
                 claimed_at: 7,
                 accept: JoinAccept::NotNeeded,
+                agent: None,
             })
         );
     }
