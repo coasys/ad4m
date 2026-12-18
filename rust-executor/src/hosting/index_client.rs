@@ -89,6 +89,21 @@ pub struct LocalListing {
     pub rates_hash: String,
 }
 
+impl LocalListing {
+    /// Whether the record belongs to the index at `url`, however either URL is spelled.
+    pub fn is_at(&self, url: &str) -> bool {
+        canonical_url(&self.index_url)
+            .is_ok_and(|mine| mine == canonical_url(url).unwrap_or_default())
+    }
+
+    /// Whether the index may hold a listing this record is the only way to withdraw: the record
+    /// is not `withdrawn`, or it is but its index never answered for it (no listing id: a publish
+    /// it took whose answer was lost may stand there).
+    pub fn may_be_listed(&self) -> bool {
+        self.state != "withdrawn" || self.listing_id.is_empty()
+    }
+}
+
 /// The SHA-256 of the models and rates a listing carries, in an order that does not depend on
 /// the order the tables answer in.
 pub fn rates_hash(models: &[ListedModel], rates: &[PricingItem]) -> String {
@@ -287,7 +302,7 @@ impl IndexClient {
     /// A client for the index at `url`. Only `https` is accepted, and `http` for a loopback
     /// host (a local index for development and tests).
     pub fn new(url: &str) -> Result<Self, IndexError> {
-        let base = url.trim().trim_end_matches('/').to_string();
+        let base = canonical_url(url)?;
         let parsed = reqwest::Url::parse(&base)
             .map_err(|e| IndexError::Malformed(format!("the index URL {base:?}: {e}")))?;
         let loopback = parsed.host_str().is_some_and(is_loopback_host);
@@ -448,8 +463,9 @@ impl IndexClient {
         .await
     }
 
-    /// `DELETE /listing`: withdraws the listing; it is hidden at once.
-    pub async fn withdraw(&self, session: &IndexSession) -> Result<(), IndexError> {
+    /// `DELETE /listing`: withdraws the listing; it is hidden at once. Returns whether the index
+    /// held one: `false` is its word that none stands there.
+    pub async fn withdraw(&self, session: &IndexSession) -> Result<bool, IndexError> {
         let sent: Result<Value, _> = self
             .send(
                 self.http
@@ -460,10 +476,20 @@ impl IndexClient {
         match sent {
             // The index holds no listing for this executor (`404`): none stands there, which is
             // what a withdrawal asks for.
-            Ok(_) | Err(IndexError::Refused { status: 404, .. }) => Ok(()),
+            Err(IndexError::Refused { status: 404, .. }) => Ok(false),
+            Ok(_) => Ok(true),
             Err(e) => Err(e),
         }
     }
+}
+
+/// The URL as the parser serializes it (lower-case host, default port dropped), without the
+/// trailing slash the endpoint paths are appended after: one spelling per index.
+fn canonical_url(url: &str) -> Result<String, IndexError> {
+    let url = url.trim();
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| IndexError::Malformed(format!("the index URL {url:?}: {e}")))?;
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 fn is_loopback_host(host: &str) -> bool {

@@ -29,11 +29,13 @@ pub struct HostInfo {
     pub run_by_coasys: bool,
     /// The tenant cap is reached.
     pub full: bool,
-    /// The operator's full `did:scid:coasys:1:...`; `null` while the executor has no operator.
-    /// The hosting index's health check compares it with the listing.
+    /// The operator's full `did:scid:coasys:1:...`; `null` while the executor has no operator or
+    /// is not listed in the hosting index (the index switch is off, or nothing was published or
+    /// the listing is withdrawn). The index's health check compares it with the listing.
     pub operator_did: Option<String>,
     /// This executor's main device key as `did:key` (AR-05-R54); `null` while the main agent
-    /// has no key to read. The health check compares it with the listing.
+    /// has no key to read, or while it is not listed (as `operator_did`). The health check
+    /// compares it with the listing.
     pub executor_did: Option<String>,
     /// `signup == anyone` (AR-07-R50).
     pub admits_guests: bool,
@@ -171,6 +173,7 @@ async fn info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
     let env = LiveEnv;
     let policy = policy::current()?;
     let backend = crate::db_backend::db_backend();
+    let listed = super::index_ws::is_listed();
     value(HostInfo {
         multi_user: env.multi_user(),
         admits_guests: policy.signup == SignupPolicy::Anyone,
@@ -178,8 +181,15 @@ async fn info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
         name: policy.display.name,
         run_by_coasys: policy.display.run_by_coasys,
         full: tenants::is_full()?,
-        operator_did: backend.operator_record().ok().flatten().map(|r| r.scid),
-        executor_did: crate::agent::did_for_context(&AgentContext::Main).ok(),
+        operator_did: backend
+            .operator_record()
+            .ok()
+            .flatten()
+            .map(|r| r.scid)
+            .filter(|_| listed),
+        executor_did: crate::agent::did_for_context(&AgentContext::Main)
+            .ok()
+            .filter(|_| listed),
         free_access: backend.get_free_hosting_enabled().unwrap_or(true),
         version: crate::globals::AD4M_VERSION.clone(),
     })

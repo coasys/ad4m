@@ -59,13 +59,9 @@ async fn host_info_answers_over_http_with_what_the_health_check_reads() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let info = &body["result"];
     assert_eq!(info["multiUser"], false, "{body}");
-    // The fields the hosting index's health check compares and shows.
-    assert!(
-        info["executorDid"]
-            .as_str()
-            .is_some_and(|d| d.starts_with("did:key:")),
-        "{body}"
-    );
+    // The identities the hosting index's health check compares are not shown while the executor
+    // is not listed there (`index_ws` tests the listed case).
+    assert!(info["executorDid"].is_null(), "{body}");
     assert!(info["operatorDid"].is_null(), "{body}");
     assert_eq!(info["signup"], "no_one", "{body}");
     assert_eq!(info["admitsGuests"], false, "{body}");

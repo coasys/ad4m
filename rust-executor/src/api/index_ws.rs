@@ -80,7 +80,7 @@ fn checked_config(config: IndexConfig) -> Result<IndexConfig, WsRpcError> {
         enabled: config.enabled,
     };
     if config.enabled || !config.url.is_empty() {
-        IndexClient::new(&config.url).map_err(index_failure)?;
+        IndexClient::new(&config.url).map_err(url_failure)?;
     }
     Ok(config)
 }
@@ -115,6 +115,24 @@ pub fn load_local() -> Result<Option<LocalListing>, WsRpcError> {
             .map_err(|e| WsRpcError::internal(format!("the stored listing: {e}")))
     })
     .transpose()
+}
+
+/// Whether the executor is listed (or may be: a publish is in flight or unconfirmed) while the
+/// index switch is on. `host.info` names the operator and the main device key only then: they
+/// are what the index's health check compares, and nobody else needs them.
+pub fn is_listed() -> bool {
+    load_config().is_ok_and(|c| c.enabled)
+        && load_local()
+            .ok()
+            .flatten()
+            .is_some_and(|k| k.may_be_listed())
+}
+
+/// Forgets the record: the index holds no listing it could withdraw.
+fn drop_local() -> Result<(), WsRpcError> {
+    crate::db_backend::db_backend()
+        .delete_setting(LISTING_KEY)
+        .map_err(|e| WsRpcError::internal(e.to_string()))
 }
 
 fn store_local(local: &LocalListing) -> Result<(), WsRpcError> {
@@ -152,7 +170,7 @@ fn listing_text(listing: &OwnListing) -> ListingText {
 fn observe(listing: &OwnListing, force: bool, index_url: &str) -> Result<bool, WsRpcError> {
     let known = load_local()?;
     // The record belongs to the index it was published to: another index's answer is not its.
-    if known.as_ref().is_some_and(|k| k.index_url != index_url) {
+    if known.as_ref().is_some_and(|k| !k.is_at(index_url)) {
         return Ok(false);
     }
     // A withdrawal that has begun ends only with the index's word that it is withdrawn: an
@@ -210,7 +228,7 @@ fn client_for(config: &IndexConfig) -> Result<IndexClient, WsRpcError> {
     if config.url.is_empty() {
         return Err(WsRpcError::bad_request("no hosting index URL is set"));
     }
-    IndexClient::new(&config.url).map_err(index_failure)
+    IndexClient::new(&config.url).map_err(url_failure)
 }
 
 /// The client of the configured index.
@@ -229,6 +247,15 @@ fn operator_scid() -> Result<String, WsRpcError> {
                 "this executor has no operator; start it with `ad4m-executor init --operator <did:scid>`",
             )
         })
+}
+
+/// An index URL the client would not use is the caller's to fix (400); anything else the client
+/// fails to build is the executor's.
+fn url_failure(e: IndexError) -> WsRpcError {
+    match e {
+        IndexError::Malformed(_) => WsRpcError::bad_request(e.to_string()),
+        e => index_failure(e),
+    }
 }
 
 /// Maps an index failure to a status: the index's refusals keep their meaning, a down index is
@@ -390,8 +417,19 @@ async fn index_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value
         match asked {
             Ok(me) => {
                 status.allowed = Some(me.allowed);
-                if let Some(listing) = &me.listing {
-                    observe(listing, false, client.url())?;
+                match &me.listing {
+                    Some(listing) => {
+                        observe(listing, false, client.url())?;
+                    }
+                    // The index holds none: a record of this index it never answered for stands
+                    // for nothing, and would block a move to another index.
+                    None => {
+                        if load_local()?
+                            .is_some_and(|k| k.is_at(client.url()) && k.listing_id.is_empty())
+                        {
+                            drop_local()?;
+                        }
+                    }
                 }
                 status.local = load_local()?;
                 status.listing = me.listing;
@@ -423,32 +461,38 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     let client = configured_client()?;
     let (ai_models, rates) = models_and_rates()?;
     let sent_hash = rates_hash(&ai_models, &rates);
+    let old = load_local()?;
     // The old index may still hold a listing: the record is the only way to withdraw it. The
-    // record may move only when it is `withdrawn` and its index has confirmed that (a listing id:
-    // the index assigns them, so an empty one means it never answered for this record, and a
-    // publish it took whose answer was lost may stand there).
-    if let Some(old) = load_local()?.filter(|k| {
-        k.index_url != client.url() && (k.state != "withdrawn" || k.listing_id.is_empty())
-    }) {
+    // record may move only when it cannot be holding one (`may_be_listed`).
+    if let Some(old) = old
+        .as_ref()
+        .filter(|k| !k.is_at(client.url()) && k.may_be_listed())
+    {
         return Err(WsRpcError::bad_request(format!(
             "the listing is still at {}; call index.withdraw first (it withdraws there)",
             old.index_url
         )));
     }
-    // Withdrawn at the old index: the record moves to this one before the publish is sent, with
-    // the text about to be sent and no listing id, so a publish this index takes but whose
-    // answer is lost is withdrawn here, read by `index.status` here, and blocks a move to a
-    // third index until this one has answered. `withdrawn` is not renewed until the index says
-    // otherwise.
-    if let Some(old) = load_local()?.filter(|k| k.index_url != client.url()) {
-        store_local(&LocalListing {
-            index_url: client.url().to_string(),
-            listing_id: String::new(),
-            draft: text.clone(),
-            rates_hash: sent_hash.clone(),
-            ..old
-        })?;
-    }
+    // Before every send the record names this index and the text about to be sent, so a publish
+    // the index takes but whose answer is lost is withdrawn here, read by `index.status` here,
+    // blocks a move to another index until this one has answered, and is never renewed with older
+    // text. The listing id stays only when this index confirmed a listing that is not withdrawn;
+    // else it is empty (unconfirmed) and the state `withdrawn`, which is not renewed until the
+    // index says otherwise.
+    let live = old
+        .as_ref()
+        .filter(|k| k.is_at(client.url()) && k.state != "withdrawn");
+    store_local(&LocalListing {
+        index_url: client.url().to_string(),
+        listing_id: live.map(|k| k.listing_id.clone()).unwrap_or_default(),
+        draft: text.clone(),
+        state: live.map_or_else(|| "withdrawn".into(), |k| k.state.clone()),
+        reason: live.and_then(|k| k.reason.clone()),
+        published_at: old.as_ref().map_or_else(now, |k| k.published_at),
+        // A live listing keeps what it last sent until the send succeeds, so a failed one is
+        // still due again.
+        rates_hash: live.map_or_else(|| sent_hash.clone(), |k| k.rates_hash.clone()),
+    })?;
     let draft = ListingDraft {
         text,
         ai_models,
@@ -474,18 +518,25 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
 
 /// The automatic publish: sends the stored text again, unless a withdrawal (or anything else
 /// that took the listing off) completed since the republisher looked.
-async fn republish_listing() -> Result<(), WsRpcError> {
+async fn republish_listing(
+    pending: &mut Option<PendingChange>,
+    now: u64,
+) -> Result<bool, WsRpcError> {
     let _held = LISTING_LOCK.lock().await;
-    match load_local()? {
-        // Only the index the listing was published to is renewed.
-        Some(local)
-            if matches!(local.state.as_str(), "listed" | "unreachable")
-                && local.index_url == configured_client()?.url() =>
-        {
-            publish_locked(local.draft).await.map(|_| ())
-        }
-        _ => Ok(()),
+    // The record is read again under the lock, and so are the triggers: a publish that finished
+    // while this waited has renewed the listing already.
+    let Some(local) = load_local()?.filter(|local| {
+        matches!(local.state.as_str(), "listed" | "unreachable")
+            // Only the index the listing was published to is renewed.
+            && configured_client().is_ok_and(|c| local.is_at(c.url()))
+    }) else {
+        return Ok(false);
+    };
+    let (models, rates) = models_and_rates()?;
+    if !republish_due(&local, &rates_hash(&models, &rates), pending, now) {
+        return Ok(false);
     }
+    publish_locked(local.draft).await.map(|_| true)
 }
 
 async fn index_publish(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -513,8 +564,8 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
     // goes there.
     let configured = configured_client()?;
     let client = match load_local()? {
-        Some(known) if known.index_url != configured.url() => {
-            IndexClient::new(&known.index_url).map_err(index_failure)?
+        Some(known) if !known.is_at(configured.url()) => {
+            IndexClient::new(&known.index_url).map_err(url_failure)?
         }
         _ => configured,
     };
@@ -526,11 +577,18 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
             ..known
         })?;
     }
-    with_session(&client, |s| {
+    let held = with_session(&client, |s| {
         let client = &client;
         async move { client.withdraw(&s).await }
     })
     .await?;
+    // The index holds no listing for this executor and never answered for this record (a
+    // publish whose answer was lost, never taken): nothing stands there, so no record is kept
+    // that would block a move to another index. DELETE's own word is enough; no read-back.
+    if !held && load_local()?.is_some_and(|k| k.listing_id.is_empty()) {
+        drop_local()?;
+        return Ok(Value::Bool(true));
+    }
     // The record says withdrawn whatever the next call answers; the operator hears of it from
     // the index's own view of the listing when it can be read.
     if let Some(known) = load_local()? {
@@ -540,17 +598,8 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
             ..known
         })?;
     }
-    match refresh_listing(&client, true).await {
-        // The index holds no listing for this executor and never answered for this record (a
-        // publish whose answer was lost, never taken): nothing stands there, so no record is
-        // kept that would block a move to another index.
-        Ok(None) if load_local()?.is_some_and(|k| k.listing_id.is_empty()) => {
-            crate::db_backend::db_backend()
-                .delete_setting(LISTING_KEY)
-                .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        }
-        Ok(_) => {}
-        Err(e) => log::warn!("index.withdraw: the listing could not be read back: {e}"),
+    if let Err(e) = refresh_listing(&client, true).await {
+        log::warn!("index.withdraw: the listing could not be read back: {e}");
     }
     Ok(Value::Bool(true))
 }
@@ -580,7 +629,7 @@ async fn republish_tick(state: &mut RepublishState, now: u64) {
         return;
     };
     // A listing published to another index is not renewed here, nor read from here.
-    if IndexClient::new(&config.url).map_or(true, |c| c.url() != local.index_url) {
+    if !local.is_at(&config.url) {
         state.pending = None;
         return;
     }
@@ -592,19 +641,25 @@ async fn republish_tick(state: &mut RepublishState, now: u64) {
     };
     let current = rates_hash(&models, &rates);
     let outcome = if republish_due(&local, &current, &mut state.pending, now) {
-        let published = republish_listing().await;
-        if published.is_ok() {
-            state.pending = None;
-            state.refreshed_at = now;
-        }
-        published
+        republish_listing(&mut state.pending, now)
+            .await
+            .map(|published| {
+                if published {
+                    state.pending = None;
+                    state.refreshed_at = now;
+                }
+            })
     } else if local.state != "withdrawn" && now.saturating_sub(state.refreshed_at) >= REFRESH_S {
-        state.refreshed_at = now;
-        // The read and its observation are one step against a publish or a withdraw.
+        // The read and its observation are one step against a publish or a withdraw, and the
+        // config and the record are read again under the lock: a configure or a withdrawal that
+        // ran while this waited ends the read.
         let _held = LISTING_LOCK.lock().await;
-        match configured_client() {
-            Ok(client) => refresh_listing(&client, false).await.map(|_| ()),
-            Err(e) => Err(e),
+        match (configured_client(), load_local()) {
+            (Ok(client), Ok(Some(k))) if k.state != "withdrawn" && k.is_at(client.url()) => {
+                state.refreshed_at = now;
+                refresh_listing(&client, false).await.map(|_| ())
+            }
+            _ => Ok(()),
         }
     } else {
         Ok(())
@@ -631,7 +686,9 @@ pub fn spawn_republisher() {
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // The operator sets which index to use and whether to call it.
+    // It waits for the listing lock, which a call below holds across its index requests.
     map.method::<IndexConfig, IndexConfig>("index.configure", index_configure)
+        .long()
         .guard(Guard::Operator);
     // The three calls below may sign in (three requests) and then send one, each up to 15 s.
     // Reads the listing from the index (signing in when needed).

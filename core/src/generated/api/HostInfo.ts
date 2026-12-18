@@ -10,13 +10,15 @@ export type HostInfo = { multiUser: boolean, signup: SignupPolicy, name: string,
  */
 full: boolean, 
 /**
- * The operator's full `did:scid:coasys:1:...`; `null` while the executor has no operator.
- * The hosting index's health check compares it with the listing.
+ * The operator's full `did:scid:coasys:1:...`; `null` while the executor has no operator or
+ * is not listed in the hosting index (the index switch is off, or nothing was published or
+ * the listing is withdrawn). The index's health check compares it with the listing.
  */
 operatorDid: string | null, 
 /**
  * This executor's main device key as `did:key` (AR-05-R54); `null` while the main agent
- * has no key to read. The health check compares it with the listing.
+ * has no key to read, or while it is not listed (as `operator_did`). The health check
+ * compares it with the listing.
  */
 executorDid: string | null, 
 /**

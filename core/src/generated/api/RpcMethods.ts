@@ -726,6 +726,7 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "data.importCommit",
   "host.leave",
   "host.removeTenant",
+  "index.configure",
   "index.publish",
   "index.status",
   "index.withdraw",

@@ -66,6 +66,8 @@ pub(crate) struct Fake {
     refuse_sign_in: Mutex<bool>,
     /// Keep the next published listing, then answer 500: the index took it, the answer is lost.
     pub(crate) lose_publish_answer: Mutex<bool>,
+    /// Answer 500 to `GET /me`.
+    pub(crate) fail_me: Mutex<bool>,
 }
 
 pub(crate) type Shared = Arc<Fake>;
@@ -160,6 +162,9 @@ async fn me(
     h: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorise(&f, &h)?;
+    if *f.fail_me.lock().unwrap() {
+        return Err(error(500, "me-down"));
+    }
     let listing = f.listing.lock().unwrap().clone().unwrap_or(Value::Null);
     Ok(Json(
         json!({ "scid": SCID, "allowed": true, "listing": listing, "proof": null }),
@@ -265,7 +270,7 @@ async fn signs_in_publishes_reads_and_withdraws() {
         "Home 2"
     );
 
-    client.withdraw(&session).await.unwrap();
+    assert!(client.withdraw(&session).await.unwrap());
     assert_eq!(
         client.me(&session).await.unwrap().listing.unwrap().state,
         "withdrawn"
@@ -282,8 +287,40 @@ async fn a_withdrawal_with_no_listing_at_the_index_succeeds() {
         .sign_in(&signer(), SCID, 1_760_500_000)
         .await
         .unwrap();
-    client.withdraw(&session).await.unwrap();
+    assert!(!client.withdraw(&session).await.unwrap());
     assert!(client.me(&session).await.unwrap().listing.is_none());
+}
+
+/// One index has one URL, whichever way it is spelled; a record stored with another spelling is
+/// still at that index.
+#[test]
+fn an_index_has_one_canonical_url() {
+    let canonical = IndexClient::new("https://Index.Example/v1/index").unwrap();
+    for spelled in [
+        "https://index.example:443/v1/index",
+        " https://index.example/v1/index/ ",
+        "https://INDEX.example/v1/index",
+    ] {
+        assert_eq!(IndexClient::new(spelled).unwrap().url(), canonical.url());
+    }
+    assert_eq!(canonical.url(), "https://index.example/v1/index");
+    assert_ne!(
+        IndexClient::new("https://index.example:8443/v1/index")
+            .unwrap()
+            .url(),
+        canonical.url()
+    );
+    let record = LocalListing {
+        index_url: "https://index.example:443/v1/index/".into(),
+        listing_id: String::new(),
+        draft: draft().text,
+        state: "withdrawn".into(),
+        reason: None,
+        published_at: 1,
+        rates_hash: String::new(),
+    };
+    assert!(record.is_at(canonical.url()));
+    assert!(!record.is_at("https://other.example/v1/index"));
 }
 
 #[tokio::test]

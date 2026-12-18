@@ -2,6 +2,7 @@ use super::*;
 use crate::agent::capabilities::AGENT_UPDATE_CAPABILITY;
 use crate::db::Ad4mDb;
 use crate::hosting::index_client::tests::{signer, start, SCID};
+use crate::hosting::index_client::REPUBLISH_DAILY_S;
 use serde_json::json;
 
 fn init_db() {
@@ -90,6 +91,8 @@ async fn configure_refuses_a_url_the_client_would_not_use() {
     )
     .await
     .unwrap_err();
+    // The caller's URL is at fault: a client error, not an upstream failure.
+    assert_eq!(err.code, 400, "{}", err.message);
     assert!(err.message.contains("https"), "{}", err.message);
     // Nothing was stored.
     assert!(!load_config().unwrap().enabled);
@@ -349,14 +352,21 @@ async fn a_withdrawal_that_completes_during_a_republish_is_not_undone() {
     // A withdrawal is in flight: it holds the lock; the republisher has already looked at the
     // `listed` record and waits for it.
     let withdrawing = LISTING_LOCK.lock().await;
-    let republish = tokio::spawn(async { republish_listing().await });
+    let mut republish = tokio::spawn(async { renew().await });
+    // The republish is waiting for the lock, not finished.
+    assert!(tokio::time::timeout(HELD, &mut republish).await.is_err());
     store_local(&stored_listing("withdrawn")).unwrap();
     drop(withdrawing);
     // Nothing is sent: a send would fail here (no index listens, no operator), and the record
     // would not stay withdrawn.
-    republish.await.unwrap().unwrap();
+    assert!(!republish.await.unwrap().unwrap());
     assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
     configure("", false).await;
+}
+
+/// The republish of a listing last sent long ago.
+async fn renew() -> Result<bool, WsRpcError> {
+    republish_listing(&mut None, now() + 2 * REPUBLISH_DAILY_S).await
 }
 
 async fn session_at(client: &IndexClient) -> IndexSession {
@@ -489,7 +499,7 @@ fn the_calls_that_sign_in_and_reach_the_index_are_long() {
     assert_eq!(
         long,
         [
-            ("index.configure", false),
+            ("index.configure", true),
             ("index.publish", true),
             ("index.status", true),
             ("index.withdraw", true),
@@ -537,7 +547,7 @@ async fn a_withdrawal_that_fails_at_the_index_is_not_renewed() {
     .unwrap_err();
     assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
     // A republish does nothing; an answer of the index that still lists it does not undo it.
-    republish_listing().await.unwrap();
+    assert!(!renew().await.unwrap());
     assert!(!observe(
         &own_listing("listed", None),
         false,
@@ -678,7 +688,7 @@ async fn a_publish_the_new_index_took_but_did_not_answer_is_found_and_withdrawn(
     )
     .await
     .unwrap();
-    republish_listing().await.unwrap();
+    assert!(renew().await.unwrap());
     assert_eq!(
         fb.listing.lock().unwrap().as_ref().unwrap()["name"],
         "changed at the index"
@@ -724,7 +734,7 @@ async fn a_publish_the_new_index_never_received_is_recovered_by_a_withdrawal() {
     publish_text("third").await.unwrap_err();
     assert_eq!(load_local().unwrap().unwrap().index_url, b.url());
 
-    // The status at B finds no listing: nothing is confirmed.
+    // The status at B finds no listing: the record it never answered for is dropped.
     configure(b.url(), true).await;
     *SESSION.lock().await = Some(session_at(&b).await);
     call(
@@ -734,7 +744,13 @@ async fn a_publish_the_new_index_never_received_is_recovered_by_a_withdrawal() {
     )
     .await
     .unwrap();
-    assert_eq!(load_local().unwrap().unwrap().listing_id, "");
+    assert_eq!(load_local().unwrap(), None);
+    store_local(&LocalListing {
+        index_url: b.url().into(),
+        listing_id: String::new(),
+        ..stored_listing("withdrawn")
+    })
+    .unwrap();
 
     // The withdrawal goes to B, which holds nothing: the record no longer blocks the move.
     configure(c.url(), true).await;
@@ -753,4 +769,273 @@ async fn a_publish_the_new_index_never_received_is_recovered_by_a_withdrawal() {
     assert!(fc.listing.lock().unwrap().is_some());
     *SESSION.lock().await = None;
     configure("", false).await;
+}
+
+/// A publish at `a` whose answer is lost, with `record` stored before it (none when `None`).
+async fn lost_publish_at(
+    a: &IndexClient,
+    fa: &crate::hosting::index_client::tests::Shared,
+    record: Option<LocalListing>,
+    name: &str,
+) {
+    match record {
+        Some(record) => store_local(&record).unwrap(),
+        None => drop_local().unwrap(),
+    }
+    configure(a.url(), true).await;
+    *SESSION.lock().await = Some(session_at(a).await);
+    *fa.lose_publish_answer.lock().unwrap() = true;
+    publish_text(name).await.unwrap_err();
+    assert!(fa.listing.lock().unwrap().is_some());
+}
+
+/// The operator moves to `b`: the publish there is refused for the listing that may stand at
+/// `a`, and `b` is not called.
+async fn refuses_a_move_from(
+    a: &IndexClient,
+    b: &IndexClient,
+    fb: &crate::hosting::index_client::tests::Shared,
+) {
+    configure(b.url(), true).await;
+    let err = publish_text("elsewhere").await.unwrap_err();
+    assert!(err.message.contains(a.url()), "{}", err.message);
+    assert_eq!(*fb.sessions_opened.lock().unwrap(), 0);
+    assert!(fb.listing.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_first_publish_the_index_took_but_did_not_answer_can_be_withdrawn_there() {
+    init_db();
+    let (a, fa) = start().await;
+    let (b, fb) = start().await;
+    lost_publish_at(&a, &fa, None, "first").await;
+    let kept = load_local().unwrap().unwrap();
+    assert_eq!(
+        (
+            kept.index_url.as_str(),
+            kept.listing_id.as_str(),
+            kept.state.as_str(),
+            kept.draft.name.as_str()
+        ),
+        (a.url(), "", "withdrawn", "first")
+    );
+    refuses_a_move_from(&a, &b, &fb).await;
+    // The withdrawal goes to A, where the listing stands.
+    *SESSION.lock().await = Some(session_at(&a).await);
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fa.listing.lock().unwrap().as_ref().unwrap()["state"],
+        "withdrawn"
+    );
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn a_relist_the_index_took_but_did_not_answer_blocks_a_move() {
+    init_db();
+    let (a, fa) = start().await;
+    let (b, fb) = start().await;
+    // Withdrawn at A and confirmed (a listing id), then the operator publishes there again.
+    let confirmed = LocalListing {
+        index_url: a.url().into(),
+        listing_id: "old".into(),
+        ..stored_listing("withdrawn")
+    };
+    lost_publish_at(&a, &fa, Some(confirmed), "again").await;
+    let kept = load_local().unwrap().unwrap();
+    assert_eq!(
+        (
+            kept.listing_id.as_str(),
+            kept.state.as_str(),
+            kept.draft.name.as_str()
+        ),
+        ("", "withdrawn", "again")
+    );
+    refuses_a_move_from(&a, &b, &fb).await;
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn an_update_the_index_took_but_did_not_answer_is_not_renewed_with_older_text() {
+    init_db();
+    let (a, fa) = start().await;
+    let listed = LocalListing {
+        index_url: a.url().into(),
+        ..stored_listing("listed")
+    };
+    lost_publish_at(&a, &fa, Some(listed), "new").await;
+    // The listing is the confirmed one, with the text last attempted.
+    let kept = load_local().unwrap().unwrap();
+    assert_eq!(
+        (
+            kept.listing_id.as_str(),
+            kept.state.as_str(),
+            kept.draft.name.as_str()
+        ),
+        ("l1", "listed", "new")
+    );
+    // A renewal sends the new text.
+    assert!(renew().await.unwrap());
+    assert_eq!(fa.listing.lock().unwrap().as_ref().unwrap()["name"], "new");
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+/// A republisher tick that has decided and waits for the listing lock; `change` runs while it
+/// waits (what a call that held the lock did).
+async fn tick_waiting_for_the_lock(change: impl FnOnce()) -> RepublishState {
+    let held = LISTING_LOCK.lock().await;
+    let mut tick = tokio::spawn(async {
+        let mut state = RepublishState::default();
+        republish_tick(&mut state, 10_000_000).await;
+        state
+    });
+    assert!(tokio::time::timeout(HELD, &mut tick).await.is_err());
+    change();
+    drop(held);
+    tick.await.unwrap()
+}
+
+/// Stores the record as a publish that just ran leaves it: sent a moment ago, with these rates.
+fn stored_as_just_published() {
+    let mut local = load_local().unwrap().unwrap();
+    local.published_at = 9_999_999;
+    local.rates_hash = {
+        let (m, r) = models_and_rates().unwrap();
+        rates_hash(&m, &r)
+    };
+    store_local(&local).unwrap();
+}
+
+#[tokio::test]
+async fn a_renewal_that_waited_for_an_explicit_publish_is_not_sent_again() {
+    let _a = delisting_index().await;
+    // Due by the day (sent at 5), so the tick waits for the lock; the publish that held it has
+    // renewed the listing. A send would set `refreshed_at`.
+    let state = tick_waiting_for_the_lock(stored_as_just_published).await;
+    assert_eq!((state.refreshed_at, state.hold_until), (0, 0));
+    assert_eq!(load_local().unwrap().unwrap().published_at, 9_999_999);
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn an_hourly_read_that_waited_for_a_withdrawal_or_a_configure_is_skipped() {
+    let _a = delisting_index().await;
+    stored_as_just_published();
+    // A withdrawal completed while the read waited.
+    let state = tick_waiting_for_the_lock(|| {
+        let mut local = load_local().unwrap().unwrap();
+        local.state = "withdrawn".into();
+        store_local(&local).unwrap();
+    })
+    .await;
+    // The index was not read (it answers `delisted`, which would have replaced the record's
+    // state), and the read is still due.
+    assert_eq!(state.refreshed_at, 0);
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
+
+    // A configure to another index completed while the read waited.
+    let mut local = load_local().unwrap().unwrap();
+    local.state = "listed".into();
+    store_local(&local).unwrap();
+    let state = tick_waiting_for_the_lock(|| {
+        store_config(IndexConfig {
+            url: "http://127.0.0.1:1/v1/index".into(),
+            enabled: true,
+        })
+        .unwrap();
+    })
+    .await;
+    assert_eq!(state.refreshed_at, 0);
+    assert_eq!(load_local().unwrap().unwrap().state, "listed");
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_the_index_answers_with_no_listing_clears_an_unconfirmed_record_without_a_read(
+) {
+    init_db();
+    let (a, fa) = start().await;
+    // A record the index never answered for, and an index that holds nothing and cannot be read.
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        listing_id: String::new(),
+        ..stored_listing("withdrawn")
+    })
+    .unwrap();
+    configure(a.url(), true).await;
+    *SESSION.lock().await = Some(session_at(&a).await);
+    *fa.fail_me.lock().unwrap() = true;
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_local().unwrap(), None);
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+#[tokio::test]
+async fn host_info_names_the_operator_and_the_device_only_while_listed() {
+    init_db();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(Some(SCID))).unwrap();
+    let mut hosts = HandlerMap::new();
+    crate::api::host_ws::register_ws_handlers(&mut hosts);
+    let info = || async {
+        hosts
+            .dispatch(
+                "host.info",
+                json!({}),
+                Arc::new(RequestContext::operator_for_test()),
+            )
+            .await
+            .unwrap()
+    };
+    let named = |info: &Value| {
+        (
+            info["operatorDid"].is_string(),
+            info["executorDid"].is_string(),
+        )
+    };
+
+    // Off, or no listing yet: neither is shown.
+    drop_local().unwrap();
+    configure("", false).await;
+    assert_eq!(named(&info().await), (false, false));
+    configure("http://127.0.0.1:1/v1/index", true).await;
+    assert_eq!(named(&info().await), (false, false));
+    // A publish in flight or live, and a withdrawn one the index never answered for, may stand.
+    for (state, id, shown) in [
+        ("listed", "l1", true),
+        ("withdrawing", "l1", true),
+        ("withdrawn", "", true),
+        ("withdrawn", "l1", false),
+    ] {
+        store_local(&LocalListing {
+            listing_id: id.into(),
+            ..stored_listing(state)
+        })
+        .unwrap();
+        assert_eq!(named(&info().await), (shown, shown), "{state} {id}");
+    }
+    // A live listing with the switch off: nothing to compare.
+    store_local(&stored_listing("listed")).unwrap();
+    configure("", false).await;
+    assert_eq!(named(&info().await), (false, false));
+    Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
 }

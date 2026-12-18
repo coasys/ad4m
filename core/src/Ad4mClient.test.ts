@@ -1582,7 +1582,12 @@ describe('HostingIndexClient', () => {
         const freshClient = newClient();
         const callback = jest.fn();
         const unsubscribe = freshClient.hostingIndex.onListingChanged(callback);
+        // A call made after the listener goes out behind the events.watch the listener needs.
+        await freshClient.hostingIndex.status();
         const listing = { state: 'delisted', reason: 'charging' } as any;
+        const watches = lastOf(MockWebSocket.instances).rpc.filter(c => c.type === 'events.watch');
+        expect(watches.length).toBeGreaterThan(0);
+        expect(lastOf(watches).params).toHaveProperty('index-listing-changed');
         lastOf(MockWebSocket.instances).emit(event('index-listing-changed', listing));
         expect(callback).toHaveBeenCalledTimes(1);
         expect(callback.mock.calls[0][0]).toMatchObject(listing);
