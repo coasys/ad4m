@@ -34,6 +34,8 @@ export class Mirror {
     #refused = false
     /** Counts the resets and refusals: a drain that sees it change knows the mirror was reset under it. */
     #resets = 0
+    /** Counts reveals of a seed other than the one the data belonged to: a persistent write started before one is discarded. */
+    #seedChanges = 0
     /** Per perspective, how many writes of this client have settled (see {@link wrote}). */
     #writes = new Map<string, number>()
     #origin: () => string
@@ -98,6 +100,7 @@ export class Mirror {
         for (const tier of this.#tiers) tier.revealed(seed)
         if (!changed) return
         this.#resets++
+        this.#seedChanges++
         const tell: ((current: () => boolean) => void)[] = []
         for (const entry of this.#entries.values()) entry.drop(tell)
         for (const { cache } of this.#caches.values()) cache.dropAll(tell)
@@ -242,8 +245,17 @@ export class Mirror {
         })
         return {
             get: async (key) => { const p = await scope(); return p ? inner.get(p + key) : undefined },
-            put: async (key, value) => { const p = await scope(); if (p) await inner.put(p + key, value) },
-            delete: async (key) => { const p = await scope(); if (p) await inner.delete(p + key) },
+            // A write belongs to the network and DID it started under: when either changes while its scope resolves, it is discarded.
+            put: async (key, value) => {
+                const changes = this.#seedChanges, did = this.#actingDid()
+                const p = await scope()
+                if (p && changes === this.#seedChanges && did === this.#actingDid()) await inner.put(p + key, value)
+            },
+            delete: async (key) => {
+                const changes = this.#seedChanges, did = this.#actingDid()
+                const p = await scope()
+                if (p && changes === this.#seedChanges && did === this.#actingDid()) await inner.delete(p + key)
+            },
             clear: async () => { const p = await scope(); if (p) await inner.clear(p) },
         }
     }

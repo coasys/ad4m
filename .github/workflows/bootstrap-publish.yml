@@ -328,10 +328,12 @@ jobs:
 
           Published and written by ad4m-executor dev generate-bootstrap in
           $RUN_URL"
-          # Puts the run's seed on HEAD. Fails when HEAD already has it.
-          # The artifact holds the files at its root; the repo keeps them in seeds/.
+          # Puts the run's languages on HEAD. Fails when HEAD already has them.
+          # Only the language fields come from the artifact (its development.json); every
+          # network profile is HEAD's own networks.json, so a profile change that reached dev
+          # after this run's build is not put back.
           commit_seed() {
-            for f in "${files[@]}"; do cp "$SEED/$f" "seeds/$f"; done
+            node scripts/build-network-seeds.mjs all --languages "$SEED/development.json"
             if git diff --quiet -- "${files[@]/#/seeds/}"; then return 1; fi
             git commit -q -m "$message" -- "${files[@]/#/seeds/}"
           }

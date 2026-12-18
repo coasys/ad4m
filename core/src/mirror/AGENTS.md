@@ -147,7 +147,9 @@ Each of these values has this one getter.
   of a different seed drops every value at once — entries, keyed values and live results go
   to `unknown`/`loading`, every subscriber is told, no view keeps an old value — the stores
   clear the origin's old-seed entries (the older `origin|DID|` key form included), and what
-  is watched reads again. The loss of the socket that reported it (`mirror.seedLost`) and
+  is watched reads again. A batched read that held a stored hit of the old seed reads it
+  from the executor instead; a persistent write started under the old seed is discarded, and
+  a view opened during the change waits for the reopened result. The loss of the socket that reported it (`mirror.seedLost`) and
   `closeAll` put the tier back on the remembered seed until the next report.
   `clear()` removes only the `origin|seed|DID|` prefix of this client. A profile loaded from the
   tier is shown `stale` and read again once per session (`persistentStale`); an expression

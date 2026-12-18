@@ -26,9 +26,9 @@ use std::path::PathBuf;
 /// (and `" "` would create a directory named ` ` there). The error names the
 /// variable or the flag the value came from, never the value.
 #[derive(Clone)]
-struct NonEmpty<P>(P);
+pub(crate) struct NonEmpty<P>(P);
 
-fn non_empty<P: TypedValueParser>(parser: P) -> NonEmpty<P> {
+pub(crate) fn non_empty<P: TypedValueParser>(parser: P) -> NonEmpty<P> {
     NonEmpty(parser)
 }
 
@@ -100,7 +100,7 @@ pub struct RunArgs {
     pub network_bootstrap_seed: Option<String>,
     /// The network to run on: development, staging or production. Default: the network this
     /// build is for. Must match the data folder's network (as `init --network`).
-    #[arg(long, value_parser = Network::parse)]
+    #[arg(long, env = "AD4M_NETWORK", value_parser = non_empty(Network::parse))]
     pub network: Option<Network>,
     #[arg(
         short,
@@ -1563,7 +1563,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 51, "every flag of run has a variable");
+        assert_eq!(checked, 52, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

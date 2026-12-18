@@ -699,7 +699,8 @@ mod tests {
     /// (`https://store.ad4m.dev`) with a key the executor can match against a signed head.
     #[test]
     fn the_embedded_seed_names_the_networks_identity_store() {
-        let seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
+        let seed: BootstrapSeed =
+            serde_json::from_str(include_str!("../../../seeds/development.json")).unwrap();
         let store = &seed.identity_store;
         assert_eq!(
             *store,

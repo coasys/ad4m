@@ -131,7 +131,7 @@ enum Domain {
         /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`) and compiled-in seed. A data folder
         /// already initialised for another network is refused; select its network to reuse it.
         /// Choosing production is announced loudly.
-        #[arg(long, value_parser = Network::parse)]
+        #[arg(long, env = "AD4M_NETWORK", value_parser = run_config::non_empty(Network::parse))]
         network: Option<Network>,
         /// The did:scid of the identity that operates this executor. Recorded only while the
         /// data folder has no operator; another identity never replaces it (only the recorded
@@ -400,6 +400,11 @@ async fn main() -> Result<()> {
         command: ConfigCommand::Print(run_args),
     } = args.domain
     {
+        // As `run` does: the network picks the data folder and the transport defaults printed.
+        if let Err(e) = rust_executor::init::select_network(run_args.network) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let resolved = run_args.resolve(process_env)?;
         println!(
             "{}",

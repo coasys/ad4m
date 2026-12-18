@@ -501,6 +501,19 @@ describe('Mirror', () => {
         expect(databases.get('db/store')!.has(`${ORIGIN}|sha256:net-a|did:a|k`)).toBe(false);
     });
 
+    test('persistent() discards a write started under the old seed when the seed changes before it lands', async () => {
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
+        mirror.seedRevealed('sha256:net-a');
+        const store = mirror.persistent<string>('db', 'store');
+        const write = store.put('k', 'from-a');
+        mirror.seedRevealed('sha256:net-b');
+        await write;
+        await store.put('probe', 'from-b');
+        const keys = [...databases.get('db/store')!.keys()];
+        expect(keys).toContain(`${ORIGIN}|sha256:net-b|did:a|probe`);
+        expect(keys.filter(k => k.endsWith('|k'))).toEqual([]);
+    });
+
     test('a different seed in runtime.info drops every value and notifies each subscriber', async () => {
         databases.set('db/store', new Map<string, unknown>([
             [`${ORIGIN}|meta`, 'sha256:net-a'],

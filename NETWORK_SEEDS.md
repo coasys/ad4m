@@ -35,6 +35,7 @@ ad4m-executor init --network development
 ad4m-executor run --network development
 ```
 
+`AD4M_NETWORK` is the fallback of `--network` on `init`, `run` and `config print`; the flag wins.
 Without `--network`, a production-default build remains production. Explicit selection is
 allowed even on a production-default build, with a warning. A process cannot switch after
 selection. Default data folders are `.ad4m-dev`, `.ad4m-staging` and `.ad4m`; explicit paths

@@ -150,11 +150,19 @@ class LiveView<T> implements LiveQuery<T> {
         this.first = new Promise<T>((resolve, reject) => {
             this.#rejectFirst = reject
             // The result the subscription has once it is ready, not the one it opened with.
-            subscription.first.then(() => {
+            const settle = () => {
                 const current = this.getSnapshot()
                 if (current.status === 'ready') resolve(current.data as T)
-                else reject(current.error)
-            }, reject)
+                else if (current.status === 'loading') {
+                    // Joined while a seed change dropped the result: wait for the reopened one.
+                    const off = this.subscribe(() => {
+                        if (this.getSnapshot().status === 'loading') return
+                        off()
+                        settle()
+                    })
+                } else reject(current.error)
+            }
+            subscription.first.then(settle, reject)
         })
         // `first` rejects for whoever reads it; one that does not must not get an unhandled rejection.
         this.first.catch(() => {})

@@ -463,6 +463,7 @@ export class KeyedCache<V> {
 
     async #loadBatch(keys: string[], wanted: Wanted[]): Promise<Map<string, Loaded<V | Error>>> {
         const loaded = new Map<string, Loaded<V | Error>>();
+        const dropped = this.#dropped;
         const stored = await Promise.all(keys.map(key => this.#stored(key)));
         const misses = keys.filter((key, i) => {
             if (stored[i]) loaded.set(key, stored[i]!);
@@ -475,6 +476,15 @@ export class KeyedCache<V> {
             const values = await this.#opts.loadMany(chunk);
             chunk.forEach((key, i) => loaded.set(key, { value: values[i] ?? null, stored: false }));
         }));
+        // A seed change while the misses were read: the stored hits are the other network's, read them from the source.
+        if (dropped !== this.#dropped) {
+            const old = keys.filter(key => loaded.get(key)?.stored);
+            for (let i = 0; i < old.length; i += size) {
+                const chunk = old.slice(i, i + size);
+                const values = await this.#opts.loadMany(chunk);
+                chunk.forEach((key, j) => loaded.set(key, { value: values[j] ?? null, stored: false }));
+            }
+        }
         return loaded;
     }
 

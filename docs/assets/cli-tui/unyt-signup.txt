@@ -11,7 +11,7 @@
  │Executor wallet (runtime.unytStatus)                                                            │
  │  installed: false                                                                              │
  │  networkSeed: unyt-beta                                                                        │
- │          ┌Unyt host signup on https://hosting-dev.coasys.app────────────────────────┐          │
+ │          ┌Unyt host signup (on the executor's index)────────────────────────────────┐          │
  │          │  Email:             op@example.org                                       │          │
  │          │> Password (min. 8): ********_                                            │          │
  │          │                                                                          │          │

@@ -148,6 +148,11 @@ pub async fn login(
     let logged_in = session.url().unwrap_or(&url).to_string();
     match state {
         AuthState::Authenticated => {
+            if session.credential_unsaved() {
+                bail!(
+                    "{logged_in} did not report its network, so no credential was saved. Run `ad4m login {url}` again once it does"
+                );
+            }
             println!("Logged in to {logged_in}");
             println!("Token file: {}", session.store().path().display());
             Ok(())

@@ -315,7 +315,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // refuses the same way. With no `app_data_path`, the folder checked is the default that
     // `prepare` picks later.
     if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
-        return failed_start(e.to_string());
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
     }
 
     if let Err(e) =
@@ -325,7 +327,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     {
         // This precedes logger initialization; stderr makes a CLI refusal actionable too.
         eprintln!("Network configuration refused: {e}");
-        return failed_start(e);
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
     }
 
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
@@ -341,7 +345,11 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             Ok(()) => {
                 RuntimeService::init_global_instance(seed_path.to_string_lossy().into_owned())
             }
-            Err(e) => return failed_start(e),
+            Err(e) => {
+                return refused_start(
+                    exit::StartRefused::new(exit::ExitReason::ConfigRefused, e).into(),
+                )
+            }
         }
     }
 

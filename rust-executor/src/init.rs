@@ -516,6 +516,9 @@ pub fn check_seed_text(seed: &str) -> Result<(), Box<dyn Error>> {
     let new = serde_json::from_str::<BootstrapSeed>(seed)
         .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
     check_seed(&new, "the bootstrap seed")?;
+    // The runtime hashes the seed to name its network: a seed that cannot be canonicalised is refused here.
+    crate::runtime_service::seed_hash(seed)
+        .map_err(|e| format!("The bootstrap seed cannot be hashed: {e}"))?;
     Ok(())
 }
 
@@ -667,6 +670,17 @@ mod tests {
             .into_iter()
             .filter(|n| *n != built_for())
             .collect()
+    }
+
+    /// A seed with a number the seed type does not declare cannot be canonicalised, so startup
+    /// refuses it before the runtime service would fail to load it.
+    #[test]
+    fn a_seed_that_cannot_be_hashed_is_refused() {
+        let mut seed: serde_json::Value =
+            serde_json::from_str(&seed_of(built_for().as_str())).unwrap();
+        seed["futureVersion"] = 1.into();
+        let err = check_seed_text(&seed.to_string()).unwrap_err();
+        assert!(err.to_string().contains("cannot be hashed"), "{err}");
     }
 
     /// A build refuses the seed and the data folder of each of the other two networks, with the

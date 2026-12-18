@@ -471,4 +471,22 @@ describe('KeyedCache stored value shown while a subscriber resets', () => {
         expect(loadMany).not.toHaveBeenCalled();
         off();
     });
+
+    test('dropAll() while a batch waits for its misses: a stored hit of the old network is read again', async () => {
+        const persistent = new MapStore<string>();
+        persistent.entries.set('a', { value: 'net-a', ts: Date.now() });
+        const slow = deferred<void>();
+        const loadMany = jest.fn(async (keys: string[]) => {
+            await slow.promise;
+            return keys.map(k => `loaded-${k}`);
+        });
+        const cache = new KeyedCache<string>({ loadMany, persistent });
+        const both = cache.getMany(['a', 'b']);
+        await until(() => loadMany.mock.calls.length === 1);
+        expect(loadMany.mock.calls[0][0]).toEqual(['b']);
+        cache.dropAll();
+        slow.resolve();
+        // 'a' came from the old network's key space: it is read from the executor now.
+        expect(await both).toEqual(['loaded-a', 'loaded-b']);
+    });
 });

@@ -1470,6 +1470,10 @@ pub struct Ad4mConnect<E: ExecutorIo = WsIo> {
     /// The seed hash of the network `url` answered on its last `runtime.info`
     /// read: the token store keys on it. `None` until a socket reported it.
     network_seed: Option<String>,
+    /// The last `connect` minted a token that nothing could be stored for (the
+    /// executor would not say its network): the session works, but no later
+    /// run finds a credential.
+    credential_unsaved: bool,
     state: watch::Sender<AuthState>,
     /// The generation of the adopted socket, bumped by every `adopt` and
     /// `disconnect`. A socket's refusal callback acts only while its own
@@ -1505,6 +1509,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             pinned: false,
             rpc: None,
             network_seed: None,
+            credential_unsaved: false,
             state,
             current: Arc::new(std::sync::Mutex::new(0)),
         })
@@ -1538,6 +1543,13 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
     /// The token store (e.g. to drop credentials on sign-out).
     pub fn store(&self) -> &TokenStore {
         &self.store
+    }
+
+    /// Whether the last `connect` minted a credential it could not store,
+    /// because the executor did not report its network: the session is
+    /// authenticated, but a later run starts without a login.
+    pub fn credential_unsaved(&self) -> bool {
+        self.credential_unsaved
     }
 
     fn set_state(&self, state: AuthState) -> AuthState {
@@ -1593,12 +1605,17 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             (seed, Some(auth))
         };
         self.network_seed = seed.clone();
+        self.credential_unsaved = false;
 
         if let Some(seed) = seed.as_deref() {
             if let Some(token) = self.store.token(&url, seed, &self.opts.app.name)? {
                 match self.open_and_read(&url, &token).await {
                     Ok((Reading::Authenticated, rpc)) if !email_chosen => {
                         anon.close().await;
+                        // The URL is remembered with the seed of the socket adopted, not the anonymous one's.
+                        if let Some(adopted) = self.network_seed(&rpc).await {
+                            self.network_seed = Some(adopted);
+                        }
                         let _ = self.remember_url(&url);
                         let generation = self.adopt(rpc, &token).await;
                         return Ok(self.publish(generation, AuthState::Authenticated));
@@ -1685,6 +1702,8 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
                         rpc.close().await;
                         return Err(e);
                     }
+                } else {
+                    self.credential_unsaved = !jwt.is_empty();
                 }
                 let _ = self.remember_url(&url);
                 let authed = matches!(r, Reading::Authenticated);
@@ -2945,6 +2964,65 @@ mod tests {
             Some("jwt-a"),
             "the unknown-seed session dropped another network's token"
         );
+    }
+
+    /// The remembered URL carries the seed the adopted socket reported, not the anonymous probe's.
+    #[tokio::test]
+    async fn the_remembered_seed_is_the_adopted_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        store.set_token(URL, SEED, "test-app", "jwt-a").unwrap();
+        let io = FakeIo::new(|token, method, _| match (token, method) {
+            ("jwt-a", "runtime.info") => {
+                let mut info = runtime_info();
+                info["network"]["seedHash"] = json!("sha256:moved");
+                Ok(info)
+            }
+            (_, "runtime.info") => Ok(runtime_info()),
+            ("jwt-a", "agent.status") => Ok(authed_status()),
+            (_, "agent.status") => Err(rpc_err(403, "missing capability for method")),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, opts());
+        assert_eq!(
+            s.connect(&mut NoPrompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert_eq!(
+            store
+                .last_url("test-app")
+                .unwrap()
+                .and_then(|r| r.seed_hash)
+                .as_deref(),
+            Some("sha256:moved")
+        );
+    }
+
+    /// An executor that will not report its network leaves a minted token
+    /// unsaved, and the session says so.
+    #[tokio::test]
+    async fn a_minted_token_without_a_known_seed_is_reported_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = single_user_handler("jwt-fresh");
+        let io = FakeIo::new(move |token, method, params| match method {
+            "runtime.info" => Ok(json!({
+                "ad4mExecutorVersion": "test",
+                "isInitialized": false,
+                "isUnlocked": false,
+            })),
+            _ => base(token, method, params),
+        });
+        let mut s = session(dir.path(), io, opts());
+        let mut prompts = ScriptedPrompts {
+            cap_codes: ["123456".into()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.connect(&mut prompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert!(s.credential_unsaved());
     }
 
     /// A token minted on another network is never presented to this one: the

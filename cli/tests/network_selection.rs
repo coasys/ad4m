@@ -95,3 +95,37 @@ fn run_selection_refuses_release_network_environment_overrides_before_services_s
         );
     }
 }
+
+/// `AD4M_NETWORK` and `--network` both pick the network `config print` resolves for, and the flag wins.
+#[test]
+fn config_print_follows_the_selected_network() {
+    let home = tempfile::tempdir().unwrap();
+    let print = |args: &[&str], env: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ad4m-executor"));
+        command
+            .env("HOME", home.path())
+            .args(["config", "print"])
+            .args(args);
+        for key in [
+            "AD4M_NETWORK",
+            "AD4M_CONFIG",
+            "AD4M_APP_DATA_PATH",
+            "AD4M_NETWORK_BOOTSTRAP_SEED",
+        ] {
+            command.env_remove(key);
+        }
+        if let Some(network) = env {
+            command.env("AD4M_NETWORK", network);
+        }
+        let output = command.output().expect("executor process runs");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let by_flag = print(&["--network", "staging"], None);
+    assert!(by_flag.contains(".ad4m-staging"), "{by_flag}");
+    let by_env = print(&[], Some("staging"));
+    assert!(by_env.contains(".ad4m-staging"), "{by_env}");
+    let flag_wins = print(&["--network", "development"], Some("staging"));
+    assert!(flag_wins.contains(".ad4m-dev"), "{flag_wins}");
+    assert!(!flag_wins.contains(".ad4m-staging"), "{flag_wins}");
+}

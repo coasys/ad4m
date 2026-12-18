@@ -612,11 +612,11 @@ impl Form {
         };
         let (title, fields) = match kind {
             FormKind::UnytSignup => (
-                format!("Unyt host signup on {}", unyt::default_index()),
+                "Unyt host signup (on the executor's index)".to_string(),
                 vec![field("Email", false), field("Password (min. 8)", true)],
             ),
             FormKind::UnytLogin => (
-                format!("Unyt host login on {}", unyt::default_index()),
+                "Unyt host login (on the executor's index)".to_string(),
                 vec![field("Email", false), field("Password", true)],
             ),
             FormKind::UnytVerify => (
