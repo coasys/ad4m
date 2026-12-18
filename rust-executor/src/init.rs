@@ -4,7 +4,7 @@ use log::{info, warn};
 use semver::{Version, VersionReq};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::utils::ad4m_data_directory;
 use crate::exit::DataFolderLock;
