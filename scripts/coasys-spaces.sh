@@ -290,7 +290,14 @@ cmd_we() {
     cd "$WE_DIR"
     pnpm install --no-frozen-lockfile
     check_override ad4m "$core"
-    check_override ad4m-connect "$connect"
+    # WE dev moved AD4M Connect out of the web app (coasys/we 0a71ed1d9, 12-16): only check it
+    # where we-web still declares it.
+    if jq -e '(.dependencies // {}) + (.devDependencies // {}) | has("@coasys/ad4m-connect")' \
+        "$WE_DIR/apps/we-web/package.json" >/dev/null; then
+        check_override ad4m-connect "$connect"
+    else
+        log "we-web declares no @coasys/ad4m-connect; not checked"
+    fi
     # `pnpm exec` only finds a bin of the filtered package. WE dev declares
     # playwright-core on @we/app-web. The e2e harness (coasys/we#468) moves it
     # to @we/e2e, and filtering the app then fails with "playwright-core not found".
