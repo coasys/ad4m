@@ -38,15 +38,9 @@ pub fn current() -> Result<HostPolicy, HostRefusal> {
     Ok(stored()?.unwrap_or_default())
 }
 
-/// Whether a person may sign up by email and password (`user.create`): the host's sign-up
-/// setting is the admission, so `no_one` and `by_invite` close it (a sign-up carries no
-/// invite). An executor whose operator chose no policy is no host yet, and keeps its sign-up
-/// open, as multi-user mode always had it.
-pub fn email_signup() -> Result<(), HostRefusal> {
-    match stored()? {
-        Some(policy) if policy.signup != SignupPolicy::Anyone => Err(HostRefusal::SignupsClosed),
-        _ => Ok(()),
-    }
+/// The stored policy, `None` while the operator has not chosen one.
+pub fn chosen() -> Result<Option<HostPolicy>, HostRefusal> {
+    stored()
 }
 
 /// [`current`] with whether the operator still has to choose.
