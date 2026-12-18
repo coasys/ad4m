@@ -248,7 +248,7 @@ async fn test_perf_guarded_selection_paginated_query() {
         by_name.clone(),
         opted_in(by_name),
     ] {
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let got = run(&store, q.clone()).await;
         let elapsed = start.elapsed();
         assert_eq!(got.instances.len(), 50, "{q}");
@@ -306,7 +306,7 @@ async fn test_perf_exists_guard_binds_the_reifier() {
             1,
         )],
     );
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let got = member_rows(&store, &exists_guarded_members());
     let elapsed = start.elapsed();
     eprintln!("exists guard over 3000 rows, 9001 signed links: {elapsed:?}");
@@ -324,7 +324,7 @@ fn exists_guarded_members() -> String {
 /// The same subjects by the join form: a valid reifier of the link.
 const JOINED_MEMBERS: &str = "SELECT DISTINCT ?s WHERE { ?s <sg://member> ?o . \
      ?_r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <sg://member> ?o )>> . \
-     ?_r <ad4m://ontology/proofValid> \"true\" . }";
+     ?_r <ad4m://ontology/proofValid> true . }";
 
 /// The rows `query` gives on `store`, sorted.
 fn member_rows(store: &SparqlStore, query: &str) -> Vec<String> {

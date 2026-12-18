@@ -137,14 +137,15 @@ pub(crate) fn log_upstream_error(provider: &str, error: &anyhow::Error) {
     log::error!("{provider} upstream error: {}", excerpt(&error.to_string()));
 }
 
-fn excerpt(text: &str) -> String {
+/// `text` cut to [`LOG_ERROR_EXCERPT`] bytes for a log line, `…` when cut.
+pub(crate) fn excerpt(text: &str) -> String {
     let mut end = LOG_ERROR_EXCERPT.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     let mut out = text[..end].to_string();
     if end < text.len() {
-        out.push_str("…");
+        out.push('…');
     }
     out
 }
@@ -435,15 +436,13 @@ mod tests {
         // `err()`, not `unwrap_err`: a failure must not print 16 MiB.
         let error = fetch_json(http.get(&url), &url, "")
             .await
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(error.to_string().contains("longer than"), "{error}");
 
         let url = format!("{}/big-error", server.url());
         let error = fetch_json(http.get(&url), &url, "")
             .await
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         let status = error.downcast_ref::<UpstreamStatus>().unwrap();
         assert_eq!(status.body.len(), MAX_ERROR_BODY_BYTES);
     }

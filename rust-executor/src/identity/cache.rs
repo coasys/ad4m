@@ -74,7 +74,9 @@ pub const NO_LOG_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const PENDING_TTL: Duration = Duration::from_secs(15 * 60);
 /// The most logs, the most "no log" answers and the most pending marks the key map holds.
 /// Past it the logs and the "no log" answers start over and fill again from the cache and the
-/// store; the pending marks never do ([`KeyMap::note_pending`]).
+/// store; the pending marks never do ([`KeyMap::note_pending`]). Over it stay only the logs of
+/// local identities ([`KeyMap::pin`]), and the logs and "no log" answers of the keys held now
+/// ([`KeyMap::hold`]).
 pub(crate) const KEY_MAP_BOUND: usize = 16_384;
 
 /// The trusted part of one log: its state and the seq of its accepted, store-signed head.
@@ -101,7 +103,7 @@ struct KeyMapInner {
     /// Signing multikey → SCID, for every key a trusted log lists at or below its trusted seq.
     keys: HashMap<String, String>,
     logs: HashMap<String, Arc<TrustedLog>>,
-    /// Keys no log lists, with when the store said so.
+    /// Keys no log lists, with when the store said so. The bound keeps a held key's answer.
     no_log: HashMap<String, Instant>,
     /// Signing keys asked about and not answered yet: the key index not asked (a batch's
     /// discovery cap) or not answering, or a log that lists the key only past its
@@ -113,8 +115,9 @@ struct KeyMapInner {
     pending_full_until: Option<Instant>,
     /// The signing keys of batches being judged now, each with how many [`PendingHold`]s name
     /// it: one of them with no answer at judgment is pending, whatever became of its mark
-    /// (pruned past [`PENDING_TTL`], or never held while the marks were full). Outside the
-    /// bound: it holds only the keys of batches in flight, and each batch drops its own.
+    /// (pruned past [`PENDING_TTL`], or never held while the marks were full), and the bound
+    /// keeps a log that lists one and the "no log" answer of one. Outside the bound: it holds
+    /// only the keys of batches in flight, and each batch drops its own.
     held: HashMap<String, usize>,
     /// The SCIDs of local identities (a row in `identity_agents`): the bound never drops them.
     pinned: HashSet<String>,
@@ -135,10 +138,12 @@ pub struct KeyMap {
     inner: StdMutex<KeyMapInner>,
 }
 
-/// The signing keys of one batch, held as pending while its links are judged
-/// ([`KeyMap::hold`]). Keep it until the last link of the batch is judged; dropping it lets the
-/// keys go. `PendingHold::none()` holds nothing (no key map to hold them in).
-#[must_use = "the batch's keys are pending only while the hold lives: keep it until its links are judged"]
+/// The signing keys of one batch, held while its links are judged ([`KeyMap::hold`]): one with
+/// no answer is pending, and the log that lists one stays in the map. Keep it until the last
+/// link of the batch is judged; dropping it lets the keys go. `PendingHold::none()` holds
+/// nothing (no key map to hold them in).
+#[derive(Default)]
+#[must_use = "the batch's keys are held only while the hold lives: keep it until its links are judged"]
 pub struct PendingHold {
     map: Option<Arc<KeyMap>>,
     keys: Vec<String>,
@@ -147,10 +152,15 @@ pub struct PendingHold {
 impl PendingHold {
     /// A hold of no key.
     pub fn none() -> Self {
-        PendingHold {
-            map: None,
-            keys: Vec::new(),
-        }
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for PendingHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHold")
+            .field("keys", &self.keys.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -242,17 +252,28 @@ impl KeyMap {
     }
 
     fn put(inner: &mut KeyMapInner, scid: &str, log: TrustedLog) {
-        if inner.logs.len() >= KEY_MAP_BOUND && !inner.logs.contains_key(scid) {
+        // Room for one log per held key on top of the bound, so a hold past the bound does
+        // not make every new log walk the map again.
+        if inner.logs.len() >= KEY_MAP_BOUND + inner.held.len() && !inner.logs.contains_key(scid) {
             let KeyMapInner {
                 keys,
                 logs,
+                held,
                 pinned,
                 confirmed,
                 ..
             } = inner;
-            logs.retain(|held, _| pinned.contains(held));
-            keys.retain(|_, held| pinned.contains(held));
-            confirmed.retain(|held, _| pinned.contains(held));
+            logs.retain(|scid, log| {
+                pinned.contains(scid)
+                    || log
+                        .state
+                        .masters
+                        .iter()
+                        .chain(log.state.keys.values())
+                        .any(|record| held.contains_key(&record.sign))
+            });
+            keys.retain(|_, scid| logs.contains_key(scid));
+            confirmed.retain(|scid, _| pinned.contains(scid) || logs.contains_key(scid));
         }
         let trusted = log.trusted;
         for record in log.state.masters.iter().chain(log.state.keys.values()) {
@@ -265,7 +286,8 @@ impl KeyMap {
         inner.logs.insert(scid.to_string(), Arc::new(log));
     }
 
-    /// The store's answer that no log lists `key`.
+    /// The store's answer that no log lists `key`. A full map first drops the expired answers,
+    /// then every other one; a held key's answer ([`KeyMap::hold`]) stays through both.
     pub fn note_no_log(&self, key: &str) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -273,10 +295,13 @@ impl KeyMap {
         if inner.keys.contains_key(key) {
             return;
         }
-        if inner.no_log.len() >= KEY_MAP_BOUND {
-            inner.no_log.retain(|_, at| at.elapsed() < NO_LOG_TTL);
-            if inner.no_log.len() >= KEY_MAP_BOUND {
-                inner.no_log.clear();
+        // Room for one answer per held key on top of the bound, as for logs ([`KeyMap::put`]).
+        let bound = KEY_MAP_BOUND + inner.held.len();
+        if inner.no_log.len() >= bound {
+            let KeyMapInner { no_log, held, .. } = &mut *inner;
+            no_log.retain(|key, at| held.contains_key(key) || at.elapsed() < NO_LOG_TTL);
+            if no_log.len() >= bound {
+                no_log.retain(|key, _| held.contains_key(key));
             }
         }
         inner.pending.remove(key);
@@ -352,10 +377,12 @@ impl KeyMap {
                 .is_none_or(|at| at.elapsed() >= NO_LOG_TTL)
     }
 
-    /// Holds `keys` (signing multikeys) as pending for one batch until the returned hold drops:
-    /// a key of them the map has no answer for when the batch's links are judged is pending
+    /// Holds `keys` (signing multikeys) for one batch until the returned hold drops. A key of
+    /// them the map has no answer for when the batch's links are judged is pending
     /// ([`KeyMap::is_pending`]), so its unanchored link is `CantCheck`, not `Valid` as one by a
-    /// key no log lists. The marks of [`KeyMap::note_pending`] are bounded and age out after
+    /// key no log lists. A log that lists a key of them and the "no log" answer of one stay
+    /// past [`KEY_MAP_BOUND`], so what the batch read is there to judge by; a newer head still
+    /// replaces it. The marks of [`KeyMap::note_pending`] are bounded and age out after
     /// [`PENDING_TTL`]; nothing bounds how long a batch takes between its prepare and its
     /// judgment (each signer's refresh waits on the store), so the batch keeps its own.
     pub fn hold(self: &Arc<Self>, keys: impl IntoIterator<Item = String>) -> PendingHold {
@@ -417,27 +444,6 @@ impl KeyMap {
             .lock()
             .map(|inner| inner.keys.keys().cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// The listed bot keys with a scope whose `expires` falls in `(after, upto]` (unix
-    /// seconds): the keys whose links the clock, not a new head, may have turned invalid.
-    pub fn expiring(&self, after: u64, upto: u64) -> Vec<String> {
-        let Ok(inner) = self.inner.lock() else {
-            return Vec::new();
-        };
-        inner
-            .logs
-            .values()
-            .flat_map(|log| log.state.keys.values())
-            .filter(|record| {
-                record
-                    .scopes
-                    .iter()
-                    .any(|(_, scope)| after < scope.expires && scope.expires <= upto)
-            })
-            .filter(|record| inner.keys.contains_key(&record.sign))
-            .map(|record| record.sign.clone())
-            .collect()
     }
 
     /// Keeps the log of the local identity `scid` through the bound, from now on (an agent of
@@ -559,6 +565,11 @@ pub enum Ingested {
 /// Called once for each fork the cache records for the first time: `(did, evidence)`.
 pub type ForkListener = Box<dyn Fn(&str, &ForkEvidence) + Send + Sync>;
 
+/// Called with an SCID each time the cache takes new state for its log: events appended, a
+/// head accepted that changed the trusted seq, or the log dropped (`reset`). It runs while the
+/// cache holds its locks: it must not wait on the cache (spawn instead).
+pub type ChangeListener = Box<dyn Fn(&str) + Send + Sync>;
+
 /// One identity's fetch gate: one fetch at a time, and which of them succeeded.
 #[derive(Default)]
 struct Gate {
@@ -567,7 +578,51 @@ struct Gate {
     begun: AtomicU64,
     /// The number (counted in `begun`) of the last fetch that succeeded.
     succeeded: AtomicU64,
+    /// When (Unix seconds) that fetch's store read succeeded: the time a reuse of its result
+    /// counts as read, not the time the reuser got the chains lock.
+    succeeded_at: AtomicU64,
 }
+
+/// A caller's hold on one identity's fetch gate ([`KelCache::fetching`]). Its
+/// drop — the fetch answered, or the caller's future was cancelled — removes
+/// the map's entry, but only while the map still holds this very handle and no
+/// other caller does ([`Arc::strong_count`] `== 2`: the map's and the handle the
+/// drop took out of this guard): a stale generation's drop removes no newer
+/// caller's entry. The drop takes the handle before it counts and lets it go
+/// while the map's mutex is still held, so two guards dropped at once can never
+/// both count their own holds: the second one's check sees the first one's
+/// handle already gone.
+struct FetchGate<'a> {
+    fetching: &'a StdMutex<HashMap<String, Arc<Gate>>>,
+    scid: String,
+    gate: Option<Arc<Gate>>,
+}
+
+impl Drop for FetchGate<'_> {
+    fn drop(&mut self) {
+        let mut fetching = self
+            .fetching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(gate) = self.gate.take() else {
+            return;
+        };
+        if fetching
+            .get(&self.scid)
+            .is_some_and(|held| Arc::ptr_eq(held, &gate))
+            && Arc::strong_count(&gate) == 2
+        {
+            fetching.remove(&self.scid);
+        }
+    }
+}
+
+/// Test seam: [`KelCache::fetch`] stores the time of the store's answer in `at` and notifies
+/// right after it takes that time, for the log `id`.
+#[cfg(test)]
+type AnsweredAtSlot = Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>;
+#[cfg(test)]
+static ANSWERED_AT: StdMutex<AnsweredAtSlot> = StdMutex::new(None);
 
 /// The verified key logs, by SCID.
 pub struct KelCache {
@@ -575,16 +630,27 @@ pub struct KelCache {
     /// `identity_heads`: the last signed head accepted per log.
     meta: StdMutex<Connection>,
     chains: Mutex<HashMap<String, KelChain>>,
-    /// One fetch per identity at a time, so concurrent callers share store round trips.
-    fetching: Mutex<HashMap<String, Arc<Gate>>>,
+    /// One fetch per identity at a time, so concurrent callers share store round
+    /// trips. Each caller holds the gate through a guard ([`FetchGate`]) whose
+    /// drop removes the entry once no other caller holds the handle — a refresh
+    /// cancelled mid-fetch leaves no gate a later refresh would find stale, and
+    /// the map holds exactly the identities with a fetch in flight.
+    fetching: StdMutex<HashMap<String, Arc<Gate>>>,
     /// When each log last refreshed from the configured store (unix seconds), in memory only:
-    /// after a restart every log counts as stale ([`KelCache::refreshed_within`]).
+    /// after a restart every log counts as stale ([`KelCache::refreshed_within`]). A failed
+    /// refresh notes one too, so a link's read keeps its backoff; a session admission counts
+    /// only `read_ok`.
     refreshed: StdMutex<HashMap<String, u64>>,
+    /// When the store last answered each log's read (unix seconds), in memory only: what a
+    /// session admission's freshness counts ([`KelCache::read_ok_within`]). A failed refresh
+    /// never notes one, so an outage cannot age-stamp a stale head as fresh.
+    read_ok: StdMutex<HashMap<String, u64>>,
     /// The logs the configured store answers behind the cache ([`CacheError::Behind`]), in
     /// memory only, until a refresh succeeds ([`KelCache::store_behind`]).
     behind: StdMutex<HashMap<String, StoreBehind>>,
     store_keys: Vec<String>,
     on_fork: Option<ForkListener>,
+    on_change: Option<ChangeListener>,
     /// What every trusted log says, for synchronous readers (the link check).
     key_map: Arc<KeyMap>,
     /// Key verdicts that an accepted head changed ([`KelCache::subscribe`]).
@@ -603,30 +669,14 @@ CREATE TABLE IF NOT EXISTS identity_fork_signers (
     theirs TEXT NOT NULL,
     PRIMARY KEY (scid, signer)
 );
--- One row per key-verdict change (`expires` NULL) and per bot scope `expires` an
--- accepted head publishes, so the re-check recovers from a change its receiver lagged
--- past and finds a scope that expires after its log left the bounded key map.
+-- One row per key-verdict change an accepted head publishes, so the re-check recovers from
+-- a change its receiver lagged past, after the log left the bounded key map too.
 CREATE TABLE IF NOT EXISTS identity_key_marks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     multikey TEXT NOT NULL,
     scid TEXT NOT NULL,
-    expires INTEGER,
-    UNIQUE (multikey, scid, expires)
+    UNIQUE (multikey, scid)
 );";
-
-/// Applied after [`META_SCHEMA`], in order, each safe to run again. A mark is one row per
-/// `(multikey, scid, expires-or-none)`: the table's own `UNIQUE` does not hold for a
-/// NULL `expires` (SQLite treats NULLs as distinct), so the first statement collapses the
-/// duplicates an earlier release wrote (keeping the newest id, the one a sweep from an
-/// older mark still finds), the unique index then makes a repeated mark a no-op, and the
-/// last index leads on `expires` for [`KelCache::marked_expiring`] and the retirement.
-const MARKS_MIGRATION: &str = "DELETE FROM identity_key_marks WHERE id NOT IN (
-    SELECT MAX(id) FROM identity_key_marks GROUP BY multikey, scid, IFNULL(expires, -1)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS identity_key_marks_once
-    ON identity_key_marks (multikey, scid, IFNULL(expires, -1));
-CREATE INDEX IF NOT EXISTS identity_key_marks_expires
-    ON identity_key_marks (expires) WHERE expires IS NOT NULL;";
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -817,16 +867,17 @@ impl KelCache {
         key_map: Arc<KeyMap>,
     ) -> Result<Self, CacheError> {
         meta.execute_batch(META_SCHEMA).map_err(storage)?;
-        meta.execute_batch(MARKS_MIGRATION).map_err(storage)?;
         Ok(KelCache {
             store,
             meta: StdMutex::new(meta),
             chains: Mutex::new(HashMap::new()),
-            fetching: Mutex::new(HashMap::new()),
+            fetching: StdMutex::new(HashMap::new()),
             refreshed: StdMutex::new(HashMap::new()),
+            read_ok: StdMutex::new(HashMap::new()),
             behind: StdMutex::new(HashMap::new()),
             store_keys,
             on_fork: None,
+            on_change: None,
             key_map,
             changes: broadcast::channel(CHANGES_CAPACITY).0,
         })
@@ -838,8 +889,7 @@ impl KelCache {
     }
 
     /// Fires when an accepted head changes a key's verdict at the trusted seq (a revocation,
-    /// an expiry the head reaches, a key a log lists for the first time after the key map
-    /// answered "no log" for it). A receiver that lags misses changes: it re-checks everything
+    /// a key a log lists for the first time after the key map answered "no log" for it). A receiver that lags misses changes: it re-checks everything
     /// it holds then.
     pub fn subscribe(&self) -> broadcast::Receiver<VerdictChange> {
         self.changes.subscribe()
@@ -851,7 +901,6 @@ impl KelCache {
     /// from what the map held. For a log the map did not hold: each key it had answered "no
     /// log" for or was still asking about, and each device key that no longer counts.
     fn publish_trusted(&self, scid: &str, state: &KeyState, trusted: u64, confirmed: Option<u64>) {
-        let now = now();
         let had_no_log = self.key_map.no_log_keys(state, trusted);
         let Some(held) = self.key_map.publish_newer(
             scid,
@@ -870,12 +919,12 @@ impl KelCache {
             .map(|r| r.sign.clone());
         let mut changed_keys = Vec::new();
         for key in keys {
-            let verdict = key_verdict(state, trusted, &key, now);
+            let verdict = key_verdict(state, trusted, &key);
             let changed = match &held {
-                Some(h) => key_verdict(&h.state, h.trusted, &key, now) != verdict,
+                Some(h) => key_verdict(&h.state, h.trusted, &key) != verdict,
                 // A log the map did not hold (loaded after a restart, or evicted and read
                 // again): its device keys that no longer count may have stored links judged
-                // while the log was away, an expired bot scope or a revocation among them.
+                // while the log was away, a revocation among them.
                 None => {
                     had_no_log.contains(&key)
                         || (verdict != KeyVerdict::Valid && state.device_key_id_of(&key).is_some())
@@ -891,45 +940,24 @@ impl KelCache {
                 });
             }
         }
-        self.journal_marks(scid, state, trusted, &changed_keys);
+        self.journal_marks(scid, &changed_keys);
     }
 
-    /// Writes `identity_key_marks` rows for this publish: one per changed key, and one per
-    /// bot scope `expires` `state` holds at `trusted`. A change the re-check's bounded
-    /// receiver lags past is still found in the journal after the log left the bounded key
-    /// map ([`KelCache::marked_since`]), and a scope that expires while its log is away is
-    /// still re-checked ([`KelCache::marked_expiring`]). A failed write only logs: the next
-    /// publish of a later head marks the same keys again.
-    fn journal_marks(&self, scid: &str, state: &KeyState, trusted: u64, changed_keys: &[String]) {
+    /// Writes one `identity_key_marks` row per changed key of this publish. A change the
+    /// re-check's bounded receiver lags past is still found in the journal after the log left
+    /// the bounded key map ([`KelCache::marked_since`]). A failed write only logs.
+    fn journal_marks(&self, scid: &str, changed_keys: &[String]) {
         let Ok(meta) = self.meta.lock() else {
             return;
         };
         for key in changed_keys {
             if let Err(e) = meta.execute(
-                "INSERT INTO identity_key_marks (multikey, scid, expires) VALUES (?1, ?2, NULL)
+                "INSERT INTO identity_key_marks (multikey, scid) VALUES (?1, ?2)
                  ON CONFLICT DO NOTHING",
                 params![key, scid],
             ) {
                 log::warn!("identity: could not journal the change of {key} in {scid}: {e}");
                 return;
-            }
-        }
-        for record in state.keys.values() {
-            if record.added > trusted {
-                continue;
-            }
-            for (_, scope) in &record.scopes {
-                if let Err(e) = meta.execute(
-                    "INSERT INTO identity_key_marks (multikey, scid, expires) VALUES (?1, ?2, ?3)
-                     ON CONFLICT DO NOTHING",
-                    params![record.sign, scid, scope.expires as i64],
-                ) {
-                    log::warn!(
-                        "identity: could not journal a scope expiry of {} in {scid}: {e}",
-                        record.sign
-                    );
-                    return;
-                }
             }
         }
     }
@@ -948,33 +976,27 @@ impl KelCache {
         rows.collect::<Result<_, _>>().map_err(storage)
     }
 
-    /// Retires the marks nothing reads again, after their consumers processed them. The
-    /// rule follows the two readers: [`KelCache::marked_since`] only reads ids past the
-    /// recovery's `swept` mark, so a change mark (no `expires`) at or below `swept` is
-    /// spent; [`KelCache::marked_expiring`] only reads `expires` past the tick's
-    /// `expired_until`, so a scope mark at or below it is spent (the tick keeps a failed
-    /// re-check's signers itself, and a lag sweep does not need a scope mark, which is not a
-    /// verdict change). A mark neither reader will read again is never needed: a repeated
-    /// change writes a fresh row. Returns the rows deleted.
-    pub(crate) fn retire_marks(&self, swept: u64, expired_until: u64) -> Result<usize, CacheError> {
+    /// Retires the marks nothing reads again: [`KelCache::marked_since`] only reads ids past
+    /// the lag recovery's `swept` mark, and a repeated change writes a fresh row. Returns the
+    /// rows deleted.
+    pub(crate) fn retire_marks(&self, swept: u64) -> Result<usize, CacheError> {
         let meta = self.meta.lock().map_err(storage)?;
         meta.execute(
-            "DELETE FROM identity_key_marks
-             WHERE (expires IS NULL AND id <= ?1) OR (expires IS NOT NULL AND expires <= ?2)",
-            params![swept as i64, expired_until as i64],
+            "DELETE FROM identity_key_marks WHERE id <= ?1",
+            params![swept as i64],
         )
         .map_err(storage)
     }
 
-    /// Every journal row as `(id, multikey, scid, expires)`, for tests.
+    /// Every journal row as `(id, multikey, scid)`, for tests.
     #[cfg(test)]
-    pub(crate) fn mark_rows(&self) -> Vec<(i64, String, String, Option<i64>)> {
+    pub(crate) fn mark_rows(&self) -> Vec<(i64, String, String)> {
         let meta = self.meta.lock().unwrap();
         let mut statement = meta
-            .prepare("SELECT id, multikey, scid, expires FROM identity_key_marks ORDER BY id")
+            .prepare("SELECT id, multikey, scid FROM identity_key_marks ORDER BY id")
             .unwrap();
         statement
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -992,29 +1014,6 @@ impl KelCache {
         .map_err(storage)
     }
 
-    /// The `(key, scid)` of bot scopes whose `expires` falls in `(after, upto]` journaled
-    /// under [`KelCache::journal_marks`] — including of logs the key map has since dropped,
-    /// which [`KeyMap::expiring`] can no longer see; the `scid` reads such a log back.
-    pub(crate) fn marked_expiring(
-        &self,
-        after: u64,
-        upto: u64,
-    ) -> Result<Vec<(String, String)>, CacheError> {
-        let meta = self.meta.lock().map_err(storage)?;
-        let mut statement = meta
-            .prepare(
-                "SELECT DISTINCT multikey, scid FROM identity_key_marks
-                 WHERE expires IS NOT NULL AND expires > ?1 AND expires <= ?2",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map(params![after as i64, upto as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(storage)?;
-        rows.collect::<Result<_, _>>().map_err(storage)
-    }
-
     /// Pins the local identity `scid` in the key map ([`KeyMap::pin`]) and loads its trusted
     /// log there, so a link its agents sign carries its anchor with no read of the cache. At
     /// startup for every bound identity, and when an agent binds to one. `Ok(false)`: the
@@ -1030,9 +1029,27 @@ impl KelCache {
         !self.store_keys.is_empty()
     }
 
+    /// `identity.storeKeys` (multikeys): the keys a store head counts under. A pre-join read,
+    /// which has no head to name its store, names one of them.
+    pub fn store_keys(&self) -> &[String] {
+        &self.store_keys
+    }
+
     /// Calls `listener` for each fork recorded for the first time.
     pub fn set_fork_listener(&mut self, listener: ForkListener) {
         self.on_fork = Some(listener);
+    }
+
+    /// Calls `listener` with the SCID each time the cache takes new state for a log (see
+    /// [`ChangeListener`]): the one place every refresh, ingest and accepted head goes through.
+    pub fn set_change_listener(&mut self, listener: ChangeListener) {
+        self.on_change = Some(listener);
+    }
+
+    fn changed(&self, scid: &str) {
+        if let Some(listener) = &self.on_change {
+            listener(scid);
+        }
     }
 
     /// The cached log of `scid` (memory, else rebuilt from the database with `fold`).
@@ -1071,6 +1088,20 @@ impl KelCache {
             .collect()
     }
 
+    /// The cached event of `scid` at `seq`, if cached.
+    pub async fn stored_event(&self, scid: &str, seq: u64) -> Result<Option<Event>, CacheError> {
+        let entries = self
+            .store
+            .range(KEL_TYPE, &scid.to_string(), seq, 1)
+            .await
+            .map_err(storage)?;
+        entries
+            .first()
+            .map(|e| e.entry::<Event>().map_err(storage))
+            .transpose()
+            .map(|event| event.filter(|e| e.seq == seq))
+    }
+
     /// The last signed head accepted for `scid`.
     pub fn accepted_head(&self, scid: &str) -> Result<Option<SignedHead>, CacheError> {
         let meta = self.meta.lock().map_err(storage)?;
@@ -1082,13 +1113,24 @@ impl KelCache {
             )
             .optional()
             .map_err(storage)?;
+        drop(meta);
+        #[cfg(test)]
+        {
+            let next = tests::ADVANCE_AFTER_HEAD_READ
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(next) = next {
+                self.accept_head(&next)?;
+            }
+        }
         row.map(|head| serde_json::from_str(&head).map_err(storage))
             .transpose()
     }
 
     /// Reads the trusted part of every log the cache holds a head for into the key map, so the
-    /// map fires a [`VerdictChange`] for each key that no longer counts (a bot scope expired
-    /// while the executor was down, a revocation) and the signer re-check re-judges the links
+    /// map fires a [`VerdictChange`] for each key that no longer counts (a revocation) and
+    /// the signer re-check re-judges the links
     /// stored `valid` by it ([`KelCache::publish_trusted`] on a log the map did not hold).
     /// Called once, at start, once the perspectives are open. A log that fails to read is
     /// logged and skipped: its next read fires the same changes. The number of logs read.
@@ -1122,6 +1164,22 @@ impl KelCache {
     /// to its person reads the log only up to this seq. Events past it (from a foreign `src`,
     /// or not yet under a store head) are for resolution display only.
     pub async fn trusted(&self, scid: &str) -> Result<Option<(KelChain, u64)>, CacheError> {
+        Ok(self
+            .trusted_head(scid)
+            .await?
+            .map(|(chain, head)| (chain, head.seq)))
+    }
+
+    /// [`KelCache::trusted`] with the accepted head itself, for a caller that signs over it:
+    /// both come from one read, so a head accepted meanwhile cannot split them.
+    pub async fn trusted_head(
+        &self,
+        scid: &str,
+    ) -> Result<Option<(KelChain, SignedHead)>, CacheError> {
+        #[cfg(test)]
+        if tests::FAIL_TRUSTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(CacheError::Storage("the read was made to fail".into()));
+        }
         let Some(head) = self.accepted_head(scid)? else {
             return Ok(None);
         };
@@ -1142,19 +1200,23 @@ impl KelCache {
         if matches {
             self.publish_trusted(scid, chain.state(), head.seq, None);
         }
-        Ok(matches.then_some((chain, head.seq)))
+        Ok(matches.then_some((chain, head)))
     }
 
     fn accept_head(&self, head: &SignedHead) -> Result<(), CacheError> {
         let text = serde_json::to_string(head).map_err(storage)?;
         let meta = self.meta.lock().map_err(storage)?;
-        meta.execute(
-            "INSERT INTO identity_heads (scid, head, accepted_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(scid) DO UPDATE SET head = ?2, accepted_at = ?3
-             WHERE excluded.head != identity_heads.head",
-            params![head.scid, text, now() as i64],
-        )
-        .map_err(storage)?;
+        let rows = meta
+            .execute(
+                "INSERT INTO identity_heads (scid, head, accepted_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(scid) DO UPDATE SET head = ?2, accepted_at = ?3
+                 WHERE excluded.head != identity_heads.head",
+                params![head.scid, text, now() as i64],
+            )
+            .map_err(storage)?;
+        if rows > 0 {
+            self.changed(&head.scid);
+        }
         Ok(())
     }
 
@@ -1200,8 +1262,12 @@ impl KelCache {
         if let Ok(mut refreshed) = self.refreshed.lock() {
             refreshed.remove(scid);
         }
+        if let Ok(mut read_ok) = self.read_ok.lock() {
+            read_ok.remove(scid);
+        }
         self.note_behind(scid, None);
         self.key_map.forget(scid);
+        self.changed(scid);
         Ok(())
     }
 
@@ -1326,6 +1392,7 @@ impl KelCache {
                 let fresh: Vec<&Event> = entries.iter().collect();
                 self.persist(scid, Some(&before), &fresh).await?;
                 chains.insert(scid.to_string(), next);
+                self.changed(scid);
                 Ok(Ingested::Appended(head))
             }
         }
@@ -1342,6 +1409,7 @@ impl KelCache {
         let refs: Vec<&Event> = sorted.iter().collect();
         self.persist(scid, None, &refs).await?;
         chains.insert(scid.to_string(), chain);
+        self.changed(scid);
         Ok(Ingested::Appended(head))
     }
 
@@ -1441,6 +1509,25 @@ impl KelCache {
         Ok(Some(ours))
     }
 
+    /// The gate one caller's [`KelCache::refresh`] runs under: the map's entry
+    /// for `scid` or a new one, handed back in a guard whose drop removes it
+    /// once no other caller holds the handle.
+    fn fetch_gate(&self, scid: &str) -> FetchGate<'_> {
+        let mut fetching = self
+            .fetching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = fetching
+            .entry(scid.to_string())
+            .or_insert_with(|| Arc::new(Gate::default()))
+            .clone();
+        FetchGate {
+            fetching: &self.fetching,
+            scid: scid.to_string(),
+            gate: Some(gate),
+        }
+    }
+
     /// Refreshes `did`'s log from the agent language: reads the pages from the cached head on
     /// (the head's own event included, so a different event there shows as a fork) and accepts
     /// them with [`KelCache::accept`]. One fetch per identity at a time; a caller that waited
@@ -1454,46 +1541,54 @@ impl KelCache {
         did: &str,
     ) -> Result<KelChain, CacheError> {
         let scid = scid_from(did).to_string();
-        let gate = {
-            let mut fetching = self.fetching.lock().await;
-            fetching
-                .entry(scid.clone())
-                .or_insert_with(|| Arc::new(Gate::default()))
-                .clone()
-        };
+        let one_fetch = self.fetch_gate(&scid);
+        let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
+        // The chain and the time the store answered the read that produced it: a fetch and a
+        // reuse of it both take that time, never one taken after a wait on the chains lock.
         let result = {
             let _one_fetch = gate.one_fetch.lock().await;
             let reused = if gate.succeeded.load(Ordering::SeqCst) > asked {
-                self.chain(&scid).await.ok().flatten()
+                let at = gate.succeeded_at.load(Ordering::SeqCst);
+                self.chain(&scid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|chain| (chain, at))
             } else {
                 None
             };
             match reused {
-                Some(chain) => Ok(chain),
+                Some(found) => Ok(found),
                 None => {
                     let number = gate.begun.fetch_add(1, Ordering::SeqCst) + 1;
-                    let fetched = self.fetch(backend, &scid).await;
-                    if fetched.is_ok() {
+                    self.fetch(backend, &scid).await.map(|(chain, at)| {
+                        gate.succeeded_at.store(at, Ordering::SeqCst);
                         gate.succeeded.store(number, Ordering::SeqCst);
-                    }
-                    fetched
+                        (chain, at)
+                    })
                 }
             }
         };
-        match &result {
-            Ok(_) => {
-                self.note_refreshed(&scid, now());
+        let result = match result {
+            Ok((chain, at)) => {
+                self.note_refreshed(&scid, at);
+                self.note_read(&scid, at);
                 self.note_behind(&scid, None);
+                Ok(chain)
             }
-            Err(CacheError::Behind { store, .. }) => self.note_behind(&scid, Some(*store)),
-            Err(_) => {}
-        }
-        let mut fetching = self.fetching.lock().await;
-        // The map's handle and ours: nobody else waits on this gate.
-        if Arc::strong_count(&gate) <= 2 {
-            fetching.remove(&scid);
-        }
+            // A head the store signed below the cache's is no read of the cached head:
+            // it does not mark it fresh (no `note_read`), so a session is not admitted
+            // on a head the store has not confirmed. The cached log stays the newer one.
+            Err(e) => {
+                if let CacheError::Behind { store, .. } = &e {
+                    self.note_behind(&scid, Some(*store));
+                }
+                Err(e)
+            }
+        };
+        // `one_fetch`'s drop removes the map's entry once no other caller waits
+        // on the gate — the same cleanup a cancelled refresh's drop runs.
         result
     }
 
@@ -1513,6 +1608,41 @@ impl KelCache {
             }
             refreshed.insert(scid.to_string(), at);
         }
+    }
+
+    /// Marks `scid`'s log as answered by the store at `at`: a refresh that folded. A
+    /// head the store signed behind the cache's is no read of the cached head — it
+    /// is noted `Behind`, never here. Sessions count these, never a failed attempt.
+    pub(crate) fn note_read(&self, scid: &str, at: u64) {
+        if let Ok(mut read_ok) = self.read_ok.lock() {
+            if read_ok.len() >= REFRESHED_BOUND && !read_ok.contains_key(scid) {
+                let oldest = read_ok
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(scid, _)| scid.clone());
+                if let Some(oldest) = oldest {
+                    read_ok.remove(&oldest);
+                }
+            }
+            read_ok.insert(scid.to_string(), at);
+        }
+    }
+
+    /// Whether the store answered `scid`'s log within `window` seconds before `now` (in this
+    /// run of the executor). Session admission uses this, never
+    /// [`KelCache::refreshed_within`]: a failed refresh marks an attempt, not a read.
+    pub fn read_ok_within(&self, scid: &str, now: u64, window: u64) -> bool {
+        self.read_ok_at(scid)
+            .is_some_and(|at| now.saturating_sub(at) < window)
+    }
+
+    /// When (Unix seconds) the store last answered `scid`'s log in this run of the executor:
+    /// the time of the last successful check, which a verdict read from the cache carries.
+    pub fn read_ok_at(&self, scid: &str) -> Option<u64> {
+        self.read_ok
+            .lock()
+            .ok()
+            .and_then(|read_ok| read_ok.get(scid).copied())
     }
 
     /// Whether `scid`'s log refreshed from the configured store within `window` seconds before
@@ -1585,17 +1715,28 @@ impl KelCache {
         Ok(events)
     }
 
-    /// The pages of [`KelCache::refresh`], under the identity's gate.
+    /// The pages of [`KelCache::refresh`], under the identity's gate. Answers the chain and
+    /// the time the store answered the page whose head it accepted: taken before the waits on
+    /// the chains lock that follow, so a wait there cannot make the read look newer.
     async fn fetch(
         &self,
         backend: &dyn IdentityBackend,
         scid: &str,
-    ) -> Result<KelChain, CacheError> {
+    ) -> Result<(KelChain, u64), CacheError> {
         let did = ad4m_identity_core::did_of(scid);
         for _ in 0..MAX_PAGES {
             let cached = self.chain(scid).await?;
             let from = cached.as_ref().map_or(0, |c| c.head().seq);
-            let Some(page) = backend.log(&did, from).await? else {
+            let page = backend.log(&did, from).await?;
+            let mut answered = now();
+            #[cfg(test)]
+            if let Some((id, at, notify)) = ANSWERED_AT.lock().unwrap().as_ref() {
+                if id == scid {
+                    at.store(answered, Ordering::SeqCst);
+                    notify.notify_one();
+                }
+            }
+            let Some(page) = page else {
                 return match cached {
                     // The store answers no log of one it signed a head of: it is behind (a
                     // store restored from a backup older than the log). No event names a rival,
@@ -1624,13 +1765,15 @@ impl KelCache {
                 // recorded as a fork wherever it sits.
                 Err(CacheError::Conflict(_)) if page.head.seq < from => {
                     let events = Self::store_events_to(backend, &did, page.head.seq).await?;
+                    answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
                 other => other?,
             };
             match reached {
                 Some(head) if head.seq >= page.head.seq => {
-                    return self.chain(scid).await?.ok_or(CacheError::NotFound);
+                    let chain = self.chain(scid).await?.ok_or(CacheError::NotFound)?;
+                    return Ok((chain, answered));
                 }
                 // A page holds at most PAGE events: read on from where it ended.
                 Some(head) if head.seq > from || cached.is_none() => continue,
@@ -1655,8 +1798,10 @@ pub(crate) mod tests {
     use ad4m_identity_core::build::{cosign, incept_human, revoke, Signer};
     use ad4m_identity_core::{DeviceKey, KeyLife};
     use ad4m_ldk::identity::{
-        AgentRecord, AppendRequest, Claim, ClaimReceipt, KeyIndexEntry, LogPage, OfferListing,
-        OfferOpened, OfferProgress, SignedOffer, SignedRequest,
+        AgentRecord, AppendRequest, Claim, ClaimReceipt, DeviceRequest, InboxAddress, InboxAuth,
+        InboxMessage, InboxStored, InboxWrite, KeyIndexEntry, LogPage, OfferListing, OfferOpened,
+        OfferProgress, PostedRequest, RecordReceipt, RecordStored, RequestPosted, SealedRecord,
+        SignedOffer, SignedRequest, StoredRecord,
     };
     use async_trait::async_trait;
     use ed25519_dalek::SigningKey;
@@ -1859,6 +2004,30 @@ pub(crate) mod tests {
         assert!(matches!(map.lookup("z6MkAnswered"), KeyLookup::NoLog));
     }
 
+    /// A held key's "no log" answer stays past the bound, as a held key's log does: an
+    /// import asks about many unknown signers before it reads their answers.
+    #[test]
+    fn a_held_keys_no_log_answer_stays_past_the_bound() {
+        let map = Arc::new(KeyMap::new());
+        let _hold = map.hold(["z6MkA".to_string(), "z6MkB".to_string()]);
+        for i in 0..KEY_MAP_BOUND {
+            map.note_no_log(&format!("z6MkFill{i}"));
+        }
+        map.note_no_log("z6MkA");
+        map.note_no_log("z6MkB");
+        assert!(matches!(map.lookup("z6MkA"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkB"), KeyLookup::NoLog));
+
+        // A full map of fresh answers still drops the unheld ones.
+        for i in 0..KEY_MAP_BOUND {
+            map.note_no_log(&format!("z6MkMore{i}"));
+        }
+        assert!(matches!(map.lookup("z6MkA"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkB"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkFill0"), KeyLookup::Unknown));
+        assert!(map.inner.lock().unwrap().no_log.len() <= KEY_MAP_BOUND + 2);
+    }
+
     /// The store key [`FakeStore`] signs its heads with.
     pub(crate) fn store_key() -> TestStoreKey {
         TestStoreKey::new(9)
@@ -1868,6 +2037,13 @@ pub(crate) mod tests {
     pub(crate) fn trusting() -> KelCache {
         in_memory(vec![store_key().multikey()])
     }
+
+    /// Test seam: the next `trusted` fails as a cache whose storage cannot be read.
+    pub(crate) static FAIL_TRUSTED: AtomicBool = AtomicBool::new(false);
+
+    /// Test seam: the head accepted right after the next `accepted_head` read, as a refresh
+    /// that runs between two reads would.
+    pub(crate) static ADVANCE_AFTER_HEAD_READ: StdMutex<Option<SignedHead>> = StdMutex::new(None);
 
     /// Takes `events` (a log from seq 0) into `cache` as the configured store would answer
     /// them: with a head signed by [`store_key`] at their last event, so that event is the log's
@@ -1897,7 +2073,7 @@ pub(crate) mod tests {
         pub(crate) fn with_device(seed: u8, device: SigningKey) -> Self {
             let master = SigningKey::from_bytes(&[seed; 32]);
             let next = ad4m_identity_core::commitment(&master.key(), "salt");
-            let enc = ad4m_identity_core::encode_x25519_multikey(&[seed; 32]);
+            let enc = crate::identity::device::enc_key_of(&device.key()).unwrap();
             let mut incept = incept_human(
                 &master,
                 next,
@@ -1937,6 +2113,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two messages and a deleted one never share an id.
+    #[tokio::test]
+    async fn the_fake_store_gives_each_message_its_own_id() {
+        let world = crate::identity::record::tests::Bound::new(74).await;
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+        let signed = position.request("PUT", "/v1/inbox/a", b"").unwrap();
+        let request: SignedRequest = crate::identity::types::convert(&signed).unwrap();
+        let store = FakeStore::new(vec![]);
+        let address = InboxAddress::Pre { pre: "a".into() };
+        let write = InboxWrite {
+            sealed: "s".into(),
+            bind: None,
+            ttl: None,
+        };
+        let first = store
+            .inbox_put(&address, &write, &request)
+            .await
+            .unwrap()
+            .id;
+        store.inbox_put(&address, &write, &request).await.unwrap();
+        store.inbox.lock().unwrap().retain(|(_, m)| m.id != first);
+        store.inbox_put(&address, &write, &request).await.unwrap();
+        let held = store.inbox.lock().unwrap();
+        assert_ne!(held[0].1.id, held[1].1.id);
+    }
+
     /// A store that serves one log through the backend interface and signs its heads.
     pub(crate) struct FakeStore {
         pub key: TestStoreKey,
@@ -1946,6 +2148,9 @@ pub(crate) mod tests {
         pub key_owner_override: StdMutex<Option<String>>,
         /// When set, the first `log` call notifies `.0`, then waits for `.1`.
         pub pause_store: StdMutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        /// A `log` call for one of these DIDs notifies the paired `Notify` once and never
+        /// answers: a store that stalls for that log only.
+        pub stall_for: StdMutex<HashMap<String, Arc<Notify>>>,
         /// A `log` call fails as unavailable.
         pub store_down: AtomicBool,
         /// A `key_owner` call fails as unavailable.
@@ -1959,6 +2164,30 @@ pub(crate) mod tests {
         pub puts: StdMutex<Vec<(AgentRecord, Option<SignedRequest>)>>,
         /// A `put_agent` call fails as unavailable.
         pub put_down: AtomicBool,
+        /// A `claim_offer` call is recorded, then fails as unavailable.
+        pub claim_down: AtomicBool,
+        /// A `claim_offer` call for one of these offer ids is recorded, then fails as unavailable.
+        pub claim_down_for: StdMutex<HashSet<String>>,
+        /// The inbox messages it holds, with their address.
+        pub inbox: StdMutex<Vec<(InboxAddress, InboxMessage)>>,
+        /// The id the next inbox write gets: never one given before.
+        next_inbox_id: AtomicUsize,
+        /// The ids of the inbox messages acknowledged, in order.
+        pub acks: StdMutex<Vec<String>>,
+        /// Each inbox read's and acknowledgement's authentication.
+        pub inbox_auths: StdMutex<Vec<InboxAuth>>,
+        /// The most messages an inbox read answers, when set (the store's page size).
+        pub inbox_page_limit: StdMutex<Option<usize>>,
+        /// The `after` of each inbox read, in order.
+        pub inbox_afters: StdMutex<Vec<u64>>,
+        /// The claims made, with their offer id.
+        pub claims: StdMutex<Vec<(String, Claim)>>,
+        /// The state an offer reads as, by offer id, instead of `claimed`.
+        pub offer_states: StdMutex<HashMap<String, String>>,
+        /// The private record it holds, with the receipt it signed for it.
+        pub record: StdMutex<Option<StoredRecord>>,
+        /// The signed requests of the record and request-box calls, by call name.
+        pub requests: StdMutex<Vec<(&'static str, SignedRequest)>>,
         /// The most events a page holds, when set (the head stays the log's).
         pub page_limit: StdMutex<Option<usize>>,
         /// How many times a page serves each of its events (1: once), as a store that pads its
@@ -1974,6 +2203,7 @@ pub(crate) mod tests {
                 log_calls: AtomicUsize::new(0),
                 key_owner_override: StdMutex::new(None),
                 pause_store: StdMutex::new(None),
+                stall_for: StdMutex::new(HashMap::new()),
                 store_down: AtomicBool::new(false),
                 key_index_down: AtomicBool::new(false),
                 key_index_down_for: StdMutex::new(HashSet::new()),
@@ -1981,8 +2211,61 @@ pub(crate) mod tests {
                 key_owner_calls: AtomicUsize::new(0),
                 puts: StdMutex::new(vec![]),
                 put_down: AtomicBool::new(false),
+                claim_down: AtomicBool::new(false),
+                claim_down_for: StdMutex::new(HashSet::new()),
+                inbox: StdMutex::new(vec![]),
+                next_inbox_id: AtomicUsize::new(0),
+                acks: StdMutex::new(vec![]),
+                inbox_auths: StdMutex::new(vec![]),
+                inbox_page_limit: StdMutex::new(None),
+                inbox_afters: StdMutex::new(vec![]),
+                claims: StdMutex::new(vec![]),
+                offer_states: StdMutex::new(HashMap::new()),
+                record: StdMutex::new(None),
+                requests: StdMutex::new(vec![]),
                 page_limit: StdMutex::new(None),
                 repeat: AtomicUsize::new(1),
+            }
+        }
+
+        /// Holds `sealed` at `address` as the store would keep it.
+        pub fn deliver(&self, address: InboxAddress, id: &str, sealed: String) {
+            let writer = match &address {
+                InboxAddress::Pre { .. } => ad4m_ldk::identity::InboxWriter::Offer {
+                    scid: "Qm".into(),
+                    offer_id: "o".into(),
+                },
+                InboxAddress::Joined { scid, .. } => ad4m_ldk::identity::InboxWriter::Master {
+                    scid: scid.clone(),
+                    key_id: "m0".into(),
+                },
+            };
+            let mut inbox = self.inbox.lock().unwrap();
+            // Above every message it holds, as the store's seq.
+            let seq = inbox.iter().map(|(_, m)| m.seq).max().unwrap_or(0) + 1;
+            inbox.push((
+                address,
+                InboxMessage {
+                    seq,
+                    id: id.into(),
+                    sealed,
+                    writer,
+                    stored_at: 1,
+                    expires: u64::MAX / 2,
+                },
+            ));
+        }
+
+        /// A pre-join read names the store it is for; one that names another is refused, as
+        /// the identity store refuses it.
+        fn check_pre_store(&self, auth: &InboxAuth) -> Result<(), IdentityError> {
+            match auth {
+                InboxAuth::Pre(pre) if pre.store != format!("did:key:{}", self.key.multikey()) => {
+                    Err(IdentityError::Forbidden(
+                        ad4m_ldk::identity::ForbiddenReason::Store,
+                    ))
+                }
+                _ => Ok(()),
             }
         }
 
@@ -2012,7 +2295,6 @@ pub(crate) mod tests {
                 head: self.key.sign_head(chain.id(), head.seq, &head.hash, 1),
                 note: None,
                 vouched: false,
-                pauses: vec![],
             })
         }
     }
@@ -2021,6 +2303,11 @@ pub(crate) mod tests {
     impl IdentityBackend for FakeStore {
         async fn log(&self, _did: &str, from: u64) -> Result<Option<LogPage>, IdentityError> {
             self.log_calls.fetch_add(1, Ordering::SeqCst);
+            let stalled = self.stall_for.lock().unwrap().get(_did).cloned();
+            if let Some(entered) = stalled {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
             let pause = self.pause_store.lock().unwrap().take();
             if let Some((entered, release)) = pause {
                 entered.notify_one();
@@ -2068,9 +2355,7 @@ pub(crate) mod tests {
                     added: 0,
                     revoked: None,
                     unlinked: None,
-                    bot: None,
-                    expires: None,
-                    paused: false,
+                    bot: false,
                     head: signed,
                 }),
                 (None, Some(record)) => Some(KeyIndexEntry {
@@ -2079,9 +2364,7 @@ pub(crate) mod tests {
                     added: record.added,
                     revoked: record.revoked,
                     unlinked: record.unlinked,
-                    bot: None,
-                    expires: record.scopes.last().map(|(_, scope)| scope.expires),
-                    paused: false,
+                    bot: record.bot,
                     head: signed,
                 }),
                 (None, None) => None,
@@ -2136,19 +2419,181 @@ pub(crate) mod tests {
         async fn claim_offer(
             &self,
             _: &str,
-            _: &str,
-            _: &Claim,
+            offer_id: &str,
+            claim: &Claim,
         ) -> Result<ClaimReceipt, IdentityError> {
-            unimplemented_call("claim_offer")
+            self.claims
+                .lock()
+                .unwrap()
+                .push((offer_id.to_string(), claim.clone()));
+            if self.claim_down.load(Ordering::SeqCst)
+                || self.claim_down_for.lock().unwrap().contains(offer_id)
+            {
+                return Err(IdentityError::Unavailable("down".into()));
+            }
+            Ok(ClaimReceipt {
+                state: "claimed".into(),
+                kind: ad4m_ldk::identity::OfferKind::Device,
+                expires: u64::MAX / 2,
+            })
         }
+        /// A claimed offer reads `claimed` unless `offer_states` names another state; any
+        /// other offer is not found.
         async fn offer_state(
             &self,
             _: &str,
-            _: &str,
+            offer_id: &str,
             _: &str,
             _: u8,
         ) -> Result<OfferProgress, IdentityError> {
-            unimplemented_call("offer_state")
+            if !self
+                .claims
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == offer_id)
+            {
+                return Err(IdentityError::NotFound);
+            }
+            let state = self.offer_states.lock().unwrap().get(offer_id).cloned();
+            Ok(OfferProgress {
+                state: state.unwrap_or_else(|| "claimed".into()),
+                seq: None,
+            })
+        }
+        async fn inbox_put(
+            &self,
+            address: &InboxAddress,
+            write: &InboxWrite,
+            _: &SignedRequest,
+        ) -> Result<InboxStored, IdentityError> {
+            let id = format!("m{}", self.next_inbox_id.fetch_add(1, Ordering::SeqCst));
+            self.deliver(address.clone(), &id, write.sealed.clone());
+            Ok(InboxStored {
+                id,
+                expires: u64::MAX / 2,
+            })
+        }
+        async fn inbox_list(
+            &self,
+            address: &InboxAddress,
+            auth: &InboxAuth,
+            _: u8,
+            after: u64,
+        ) -> Result<Vec<InboxMessage>, IdentityError> {
+            // Answers after a yield, as a store over the network does: reads at once interleave.
+            tokio::task::yield_now().await;
+            self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.check_pre_store(auth)?;
+            self.inbox_afters.lock().unwrap().push(after);
+            let page = self.inbox_page_limit.lock().unwrap().unwrap_or(usize::MAX);
+            Ok(self
+                .inbox
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(at, m)| at == address && m.seq > after)
+                .map(|(_, m)| m.clone())
+                .take(page)
+                .collect())
+        }
+        async fn inbox_ack(
+            &self,
+            address: &InboxAddress,
+            id: &str,
+            auth: &InboxAuth,
+        ) -> Result<(), IdentityError> {
+            self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.check_pre_store(auth)?;
+            let mut inbox = self.inbox.lock().unwrap();
+            let before = inbox.len();
+            inbox.retain(|(at, m)| !(at == address && m.id == id));
+            if inbox.len() == before {
+                return Err(IdentityError::NotFound);
+            }
+            self.acks.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+        async fn get_record(
+            &self,
+            _: &str,
+            req: &SignedRequest,
+        ) -> Result<Option<StoredRecord>, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("get_record", req.clone()));
+            Ok(self.record.lock().unwrap().clone())
+        }
+        async fn put_record(
+            &self,
+            _: &str,
+            record: &SealedRecord,
+            req: &SignedRequest,
+        ) -> Result<RecordStored, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("put_record", req.clone()));
+            // The receipt the identity store signs: over the envelope, at the log's head.
+            let events = self.events.lock().unwrap().clone();
+            let chain = ad4m_identity_core::fold(&events).unwrap();
+            let sealed: ad4m_identity_core::record::SealedRecord =
+                serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+            let receipt = ad4m_identity_core::record::sign_receipt(
+                chain.id(),
+                &sealed,
+                &chain.head(),
+                chrono::Utc::now().timestamp() as u64,
+                &self.key.0,
+            )
+            .unwrap();
+            let receipt: RecordReceipt =
+                serde_json::from_value(serde_json::to_value(&receipt).unwrap()).unwrap();
+            *self.record.lock().unwrap() = Some(StoredRecord {
+                record: record.clone(),
+                receipt: receipt.clone(),
+            });
+            Ok(RecordStored {
+                version: record.version,
+                receipt,
+            })
+        }
+        async fn post_request(
+            &self,
+            _: &str,
+            _: &PostedRequest,
+            req: &SignedRequest,
+        ) -> Result<RequestPosted, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("post_request", req.clone()));
+            Ok(RequestPosted { id: "r1".into() })
+        }
+        async fn list_requests(
+            &self,
+            _: &str,
+            _: u64,
+            req: &SignedRequest,
+        ) -> Result<Vec<DeviceRequest>, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("list_requests", req.clone()));
+            Ok(vec![])
+        }
+        async fn delete_request(
+            &self,
+            _: &str,
+            _: &str,
+            req: &SignedRequest,
+        ) -> Result<(), IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("delete_request", req.clone()));
+            Ok(())
         }
     }
 
@@ -2166,6 +2611,40 @@ pub(crate) mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
         }));
         forks
+    }
+
+    /// The change listener hears every way the cache takes new state: events appended, a head
+    /// accepted, the log dropped; and nothing when a refresh finds nothing new.
+    #[tokio::test]
+    async fn the_change_listener_hears_appended_events_accepted_heads_and_a_reset() {
+        let mut log = TestLog::new(3);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard = seen.clone();
+        let mut cache = in_memory(vec![store_key().multikey()]);
+        cache.set_change_listener(Box::new(move |scid| {
+            heard.lock().unwrap().push(scid.into())
+        }));
+        let scid = log.scid();
+        let count = || seen.lock().unwrap().len();
+
+        cache.ingest(&scid, &log.events).await.unwrap();
+        assert_eq!(count(), 1, "a new log");
+        cache.ingest(&scid, &log.events).await.unwrap();
+        assert_eq!(count(), 1, "events it holds");
+
+        let head = log.chain().head();
+        let signed = store_key().sign_head(&scid, head.seq, &head.hash, 1);
+        cache.accept(&scid, &signed, &log.events).await.unwrap();
+        assert_eq!(count(), 2, "a head that makes the incept trusted");
+        cache.accept(&scid, &signed, &log.events).await.unwrap();
+        assert_eq!(count(), 2, "the same head again");
+
+        log.revoke_d1();
+        accept_signed(&cache, &log.events).await;
+        assert_eq!(count(), 4, "the revocation and its head");
+        cache.reset(&scid).await.unwrap();
+        assert_eq!(count(), 5, "a reset");
+        assert!(seen.lock().unwrap().iter().all(|s| *s == scid));
     }
 
     /// A "no log" answer holds for `NO_LOG_TTL`, then the key counts as unknown again, so a
@@ -2370,7 +2849,7 @@ pub(crate) mod tests {
             DeviceKey {
                 id: chain.state().next_device_id(),
                 sign: device.key(),
-                enc: ad4m_identity_core::encode_x25519_multikey(&seed),
+                enc: crate::identity::device::enc_key_of(&device.key()).unwrap(),
                 life: KeyLife::Standing,
             },
             "offer",
@@ -2877,7 +3356,9 @@ pub(crate) mod tests {
             tokio::spawn(async move { cache.refresh(store.as_ref(), &did).await.map(|c| c.head()) })
         };
         let mut tasks = vec![refresh()];
-        entered.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
+            .await
+            .expect("the read reached the paused store");
         for _ in 0..19 {
             tasks.push(refresh());
         }
@@ -2885,7 +3366,7 @@ pub(crate) mod tests {
         while cache
             .fetching
             .lock()
-            .await
+            .unwrap()
             .get(&log.scid())
             .map(Arc::strong_count)
             != Some(21)
@@ -2901,7 +3382,7 @@ pub(crate) mod tests {
         assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
         assert!(cache.forks(&log.scid()).await.unwrap().is_empty());
         assert!(
-            cache.fetching.lock().await.is_empty(),
+            cache.fetching.lock().unwrap().is_empty(),
             "the last fetch drops the gate"
         );
     }
@@ -2918,7 +3399,106 @@ pub(crate) mod tests {
                 Err(CacheError::NotFound)
             ));
         }
-        assert!(cache.fetching.lock().await.is_empty());
+        assert!(cache.fetching.lock().unwrap().is_empty());
+    }
+
+    /// A refresh that reuses a fetch another caller's store read made counts the log as read
+    /// at that read's time, not at the time it got the chains lock.
+    #[tokio::test]
+    async fn a_reused_fetch_stamps_the_time_of_its_store_read() {
+        let log = TestLog::new(1);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        let calls = store.log_calls.load(Ordering::SeqCst);
+        let scid = scid_from(&log.scid()).to_string();
+        // A fetch that began after this caller asked succeeded at second 100.
+        let held = cache.fetch_gate(&scid);
+        let gate = held.gate.as_ref().unwrap();
+        gate.succeeded.store(1, Ordering::SeqCst);
+        gate.succeeded_at.store(100, Ordering::SeqCst);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        assert_eq!(
+            store.log_calls.load(Ordering::SeqCst),
+            calls,
+            "the result was reused, not read again"
+        );
+        assert_eq!(cache.read_ok_at(&scid), Some(100));
+    }
+
+    /// A fresh fetch whose accept waits on the chains lock after the store answered stamps the
+    /// time of the answer, not the time it got the lock: a wait there cannot make the read
+    /// look newer. The test releases the lock only after the clock passed the answer's second.
+    #[tokio::test]
+    async fn a_fetch_that_waits_for_the_chains_lock_stamps_the_stores_answer() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let scid = scid_from(&log.scid()).to_string();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (answered_at, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
+        *ANSWERED_AT.lock().unwrap() = Some((scid.clone(), answered_at.clone(), answered.clone()));
+        let refreshing = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        entered.notified().await;
+        let held = cache.chains.lock().await;
+        release.notify_one();
+        // The fetch took the answer's time; its accept now waits on the lock.
+        answered.notified().await;
+        *ANSWERED_AT.lock().unwrap() = None;
+        let at = answered_at.load(Ordering::SeqCst);
+        while now() <= at {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(held);
+        refreshing.await.unwrap().unwrap();
+        assert_eq!(
+            cache.read_ok_at(&scid),
+            Some(at),
+            "the read is stamped when the store answered, not after the lock wait"
+        );
+    }
+
+    /// A refresh dropped mid-fetch — the caller's timeout cancelled it, as a
+    /// renewal's read bound does — leaves no gate behind: the next refresh of the
+    /// same identity reads the store again, not a stale gate, and the map holds
+    /// no entry for it once it is done.
+    #[tokio::test]
+    async fn a_refresh_dropped_mid_fetch_leaves_no_gate() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let first = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
+            .await
+            .expect("the read reached the paused store");
+        first.abort();
+        assert!(first.await.is_err(), "the caller went away");
+        release.notify_one();
+        assert!(
+            cache.fetching.lock().unwrap().is_empty(),
+            "a dropped fetch leaves no gate in fetching"
+        );
+        let chain = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            cache.refresh(store.as_ref(), &log.scid()),
+        )
+        .await
+        .expect("a later refresh reads again")
+        .unwrap();
+        assert_eq!(chain.head(), log.chain().head());
+        assert!(
+            cache.fetching.lock().unwrap().is_empty(),
+            "the map holds no entry for it afterwards"
+        );
     }
 
     /// The trusted seq is the accepted, store-signed head's: events from `ingest` (any source)
@@ -3032,41 +3612,19 @@ pub(crate) mod tests {
     }
 
     /// A log the map did not hold yet (loaded after a restart, or evicted and read again)
-    /// may list a bot key whose scope already expired, or a device revoked meanwhile. The
-    /// stored links of such a key were judged before, so the publish must fire a verdict
-    /// change for it, as it does for a head that newly revokes a key.
+    /// may list a device revoked meanwhile. The stored links of such a key were judged
+    /// before, so the publish must fire a verdict change for it, as it does for a head that
+    /// newly revokes a key.
     #[tokio::test]
     async fn a_log_first_published_fires_for_its_keys_that_no_longer_count() {
         use crate::identity::verdict::KeyVerdict;
-        use ad4m_identity_core::build::add_unsigned;
-        use ad4m_identity_core::BotScope;
         let mut log = TestLog::new(76);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[77; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
         log.revoke_d1();
 
         let cache = trusting();
         let mut changes = cache.subscribe();
         accept_signed(&cache, &log.events).await;
         let fired: Vec<VerdictChange> = std::iter::from_fn(|| changes.try_recv().ok()).collect();
-        assert!(
-            fired
-                .iter()
-                .any(|c| c.key == bot.key() && c.verdict == KeyVerdict::Expired),
-            "the expired bot key: {fired:?}"
-        );
         assert!(
             fired
                 .iter()

@@ -17,8 +17,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use deno_core::anyhow::anyhow;
-use deno_core::error::AnyError;
+use anyhow::anyhow;
+use anyhow::Error as AnyError;
 
 use super::PerspectiveInstance;
 use crate::languages::capability::Capability;
@@ -44,7 +44,7 @@ const RTC_PREDICATE: &str = "ad4m://session/rtc";
 #[derive(Default)]
 pub(crate) struct BroadcastQueue {
     pending: VecDeque<PerspectiveExpression>,
-    drain: Option<tokio::task::AbortHandle>,
+    drain: Option<crate::rt::AbortHandle>,
 }
 
 impl BroadcastQueue {
@@ -137,7 +137,7 @@ impl PerspectiveInstance {
         // Spawned under the queue's lock, so the handle is in place before
         // the task can look at the queue (and clear it when done).
         let this = self.clone();
-        let drain = tokio::spawn(async move {
+        let drain = crate::rt::spawn(async move {
             let mut language = language;
             loop {
                 let next = {
@@ -152,7 +152,7 @@ impl PerspectiveInstance {
                 };
                 // A slow language call holds this task, never the RPCs that
                 // queued behind it — they already answered.
-                match tokio::time::timeout(SEND_TIMEOUT, language.send_broadcast(next)).await {
+                match crate::rt::time::timeout(SEND_TIMEOUT, language.send_broadcast(next)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         log::warn!("Telepresence broadcast via the link language failed: {e}")

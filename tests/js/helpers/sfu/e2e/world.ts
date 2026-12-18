@@ -141,7 +141,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
       const email = `${spec.id}-${name}@example.com`;
       const created = await admin.agent.createUser(email, "password");
       if (!created.success) throw new Error(`creating ${name} failed: ${created.error}`);
-      await admin.runtime.setUserFreeAccess(email, true);
+      await admin.runtime.setUserFreeAccess(created.did, true);
       const token = await admin.agent.loginUser(email, "password");
       const client = new Ad4mClient(baseUrl(port), token);
       clients.push(client);
@@ -176,7 +176,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
       },
       ports: async () => {
         // The operator's view of the SFU, read only to aim the network impairment.
-        const { bindAddress } = await admin.neighbourhood.sfuStatus();
+        const { bindAddress } = await admin.runtime.sfuStatus();
         return [port, Number(bindAddress.split(":").pop())];
       },
       executorPid: () => {

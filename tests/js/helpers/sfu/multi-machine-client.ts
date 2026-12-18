@@ -16,7 +16,7 @@
 
 import { WebRtcPeer, PeerStats } from "./peer.js";
 import { InstrumentedClient } from "./client.js";
-import { wireRenegotiation } from "./renegotiation.js";
+import { joinWithRenegotiation } from "./renegotiation.js";
 import { hostname } from "node:os";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -125,42 +125,8 @@ async function main(): Promise<void> {
     peer = new WebRtcPeer(args.label, { audioToneHz: args.audioToneHz });
     await peer.attachSyntheticStream();
 
-    const wire = await wireRenegotiation({
-      client,
-      peer,
-      token: args.token,
-      port: args.executorPort,
-      host: args.executorHost,
-      neighbourhoodUrl: args.neighbourhoodUrl,
-      roomName: args.roomName,
-    });
-
-    // Create offer.  ICE candidates trickle in after setLocalDescription;
-    // the SFU's answer carries the server's candidates, and the peer
-    // initiates STUN bindings to those — the SFU learns the peer's
-    // transport address from the incoming binding request (peer-reflexive).
-    const offer = await peer.createOffer();
-
-    const joinStart = Date.now();
-    const joinResponse = await client.call<{
-      sdpAnswer: string;
-      participantId: string;
-      redirectTo?: string;
-    }>("sfu.callJoin", {
-      neighbourhoodUrl: args.neighbourhoodUrl,
-      roomName: args.roomName,
-      sdpOffer: JSON.stringify(offer),
-    });
-    result.joinDurationMs = Date.now() - joinStart;
-    result.participantId = joinResponse.participantId;
-    if (joinResponse.redirectTo) {
-      result.redirectTo = joinResponse.redirectTo;
-    }
-
-    await peer.acceptAnswer(JSON.parse(joinResponse.sdpAnswer));
-    result.sdpExchangeComplete = true;
-
-    // Collect stats and capture a frame eagerly when the first remote video arrives
+    // Collect stats and capture a frame eagerly when the first remote video
+    // arrives.  Listen before the join: its answer already brings tracks.
     const statsHistory: PeerStats[] = [];
     peer.on("stats", (s: PeerStats) => statsHistory.push(s));
 
@@ -171,6 +137,25 @@ async function main(): Promise<void> {
         framePromise = captureFrame(ev.track, screenshotPath);
       }
     });
+
+    // ICE candidates trickle in after setLocalDescription; the SFU's answer
+    // carries the server's candidates, and the peer initiates STUN bindings to
+    // those — the SFU learns the peer's transport address from the incoming
+    // binding request (peer-reflexive).
+    const { session, wire, joinMs } = await joinWithRenegotiation({
+      peer,
+      node: {
+        client,
+        token: args.token,
+        port: args.executorPort,
+        host: args.executorHost,
+      },
+      neighbourhoodUrl: args.neighbourhoodUrl,
+      roomName: args.roomName,
+    });
+    result.joinDurationMs = joinMs;
+    result.participantId = session.participantId;
+    result.sdpExchangeComplete = true;
 
     peer.startStats();
     await sleep(args.durationSec * 1000);

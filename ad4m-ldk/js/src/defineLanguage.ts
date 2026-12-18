@@ -10,6 +10,7 @@
 import type {
     Address,
     Expression,
+    LinkExpression,
     Perspective,
     PerspectiveDiff,
     QueryRequest,
@@ -31,6 +32,17 @@ import type {
     Claim,
     ClaimReceipt,
     OfferProgress,
+    InboxAddress,
+    InboxWrite,
+    InboxStored,
+    InboxMessage,
+    PreInboxAuth,
+    SealedRecord,
+    StoredRecord,
+    RecordStored,
+    PostedRequest,
+    RequestPosted,
+    DeviceRequest,
     Amount,
     TokenBalance,
     TokenTransfer,
@@ -53,11 +65,23 @@ export interface PerspectiveCommitCapability {
 }
 
 export interface PerspectiveSyncCapability {
+    /** Rejects when it cannot reach the shared state: the runtime records the error
+     *  (`perspective.status` `sync.lastError`) and marks the perspective not synced. */
     sync(): Promise<PerspectiveDiff>;
     /** The links the remote holds; null when the language does not know them
      *  (the executor's fallback sync then skips, rather than push what is missing). */
     render(): Promise<Perspective | { links: any[] } | null>;
     currentRevision(): Promise<string | null> | string | null;
+    /** Of `links`, the ones the remote lacks, compared by author, timestamp,
+     *  source, predicate ("" = none) and target; null when the language does
+     *  not know what the remote holds. Optional: when present, the executor's
+     *  fallback sync asks this in batches instead of calling `render()`. */
+    missing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
+    /** The language's own sync figures for `perspective.status` (`language.report`): flat
+     *  values only, or null for none. It must answer from memory and local storage, without
+     *  the network: the executor waits 1 s for it, and leaves out a report past its caps
+     *  (16 KB of JSON, 64 values, 1,024 bytes per name or text). Optional. */
+    status?(): Promise<Record<string, string | number | boolean> | null> | Record<string, string | number | boolean> | null;
 }
 
 export interface PerspectiveQueryCapability {
@@ -122,7 +146,7 @@ export interface MountClassesSpec {
     /** The records to show in the mounted perspective. */
     snapshot(): MountSnapshot | Promise<MountSnapshot>;
     /**
-     * How the `{language}` placeholder in a call action's `source`/`target`
+     * How the `{language}` placeholder in an interaction command's `source`/`target`
      * resolves to this language's own address. Defaults to the
      * `languageAddress()` host call — override only where the host import
      * is unavailable (e.g. tests outside a language runtime).
@@ -166,28 +190,31 @@ export interface LanguageSpec {
     mount?: MountCapability | MountClassesSpec;
 }
 
-/** A link action the placeholder applies to. Other actions stay as written. */
-function isCallAction(action: unknown): action is { source?: unknown; target?: unknown } {
-    return !!action && typeof action === "object" && (action as { action?: unknown }).action === "call";
+/** An interaction command (`"interact"`), the only action the placeholder
+ *  applies to. Other actions stay as written. */
+function isInteractionCommand(action: unknown): action is { source?: unknown; target?: unknown } {
+    if (!action || typeof action !== "object") return false;
+    const kind = (action as { action?: unknown }).action;
+    return kind === "interact";
 }
 
 /**
- * Replace every `{language}` in a call action's `source` and `target`
+ * Replace every `{language}` in an interaction command's `source` and `target`
  * with the language's own address. A class is decorated before it knows
  * which language mounts it, so `source: "{language}://class/X"` defers the
- * address to `mountShapes()` time. An action whose `action` is not `"call"`
+ * address to `mountShapes()` time. An action whose `action` is not `"interact"`
  * is returned unchanged, including literal `{language}` text in `source` or
  * `target`. Returns a new shape; the `generateSHACL()` output (which callers
  * may memoize) is never mutated.
  */
-export function resolveMountCallSources<T>(shape: T, languageAddress: string): T {
+export function resolveMountInteractionSources<T>(shape: T, languageAddress: string): T {
     const sub = (v: unknown) =>
         typeof v === "string" && v.includes("{language}")
             ? v.replaceAll("{language}", languageAddress)
             : v;
     const actions = (list: unknown) =>
         Array.isArray(list)
-            ? list.map((a) => (isCallAction(a)
+            ? list.map((a) => (isInteractionCommand(a)
                 ? { ...a, source: sub(a.source), target: sub(a.target) }
                 : a))
             : list;
@@ -215,7 +242,7 @@ function textHasLanguage(value: unknown): boolean {
 }
 
 function actionHasLanguage(action: unknown): boolean {
-    if (!isCallAction(action)) return false;
+    if (!isInteractionCommand(action)) return false;
     return textHasLanguage(action.source) || textHasLanguage(action.target);
 }
 
@@ -224,8 +251,8 @@ function listHasLanguage(list: unknown): boolean {
 }
 
 /**
- * Whether a call action's `source` or `target` still contains `{language}`.
- * Only the lists `resolveMountCallSources` rewrites are checked — constructor,
+ * Whether an interaction command's `source` or `target` still contains `{language}`.
+ * Only the lists `resolveMountInteractionSources` rewrites are checked — constructor,
  * destructor, setter, adder and remover. Other shape text (an
  * `interpretation_hint`, a path, a `has_value`) is left alone and must not
  * force a `languageAddress()` call.
@@ -320,6 +347,8 @@ export interface FlatLanguageExports {
     perspectiveSyncSync?(): Promise<PerspectiveDiff>;
     perspectiveSyncRender?(): Promise<Perspective | { links: any[] } | null>;
     perspectiveSyncCurrentRevision?(): Promise<string | null> | string | null;
+    perspectiveSyncMissing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
+    perspectiveSyncStatus?(): Promise<Record<string, string | number | boolean> | null> | Record<string, string | number | boolean> | null;
 
     // Perspective-query
     perspectiveQuerySupportedKinds?(): string[];
@@ -349,6 +378,14 @@ export interface FlatLanguageExports {
     identityCancelOffer?(did: string, offerId: string, req: SignedRequest): Promise<void>;
     identityClaimOffer?(did: string, offerId: string, claim: Claim): Promise<ClaimReceipt>;
     identityOfferState?(did: string, offerId: string, key: string, waitSec?: number): Promise<OfferProgress>;
+    identityInboxPut?(address: InboxAddress, write: InboxWrite, req: SignedRequest): Promise<InboxStored>;
+    identityInboxList?(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number, after?: number): Promise<InboxMessage[]>;
+    identityInboxAck?(address: InboxAddress, id: string, auth: SignedRequest | PreInboxAuth): Promise<void>;
+    identityGetRecord?(did: string, req: SignedRequest): Promise<StoredRecord | null>;
+    identityPutRecord?(did: string, record: SealedRecord, req: SignedRequest): Promise<RecordStored>;
+    identityPostRequest?(did: string, post: PostedRequest, req: SignedRequest): Promise<RequestPosted>;
+    identityListRequests?(did: string, since: number, req: SignedRequest): Promise<DeviceRequest[]>;
+    identityDeleteRequest?(did: string, id: string, req: SignedRequest): Promise<void>;
 
     // Token (agent language only)
     tokenAssets?(): Promise<string[]>;
@@ -431,6 +468,10 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         out.perspectiveSyncSync = s.sync.bind(s);
         out.perspectiveSyncRender = s.render.bind(s);
         out.perspectiveSyncCurrentRevision = s.currentRevision.bind(s) as any;
+        // Only when defined: the executor detects the capability by the
+        // export, and a default answering null would fail every fallback pass.
+        if (s.missing) out.perspectiveSyncMissing = s.missing.bind(s);
+        if (s.status) out.perspectiveSyncStatus = s.status.bind(s);
     }
 
     // Perspective-query
@@ -470,6 +511,14 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         out.identityCancelOffer = i.cancelOffer.bind(i);
         out.identityClaimOffer = i.claimOffer.bind(i);
         out.identityOfferState = i.offerState.bind(i);
+        out.identityInboxPut = i.inboxPut.bind(i);
+        out.identityInboxList = i.inboxList.bind(i);
+        out.identityInboxAck = i.inboxAck.bind(i);
+        out.identityGetRecord = i.getRecord.bind(i);
+        out.identityPutRecord = i.putRecord.bind(i);
+        out.identityPostRequest = i.postRequest.bind(i);
+        out.identityListRequests = i.listRequests.bind(i);
+        out.identityDeleteRequest = i.deleteRequest.bind(i);
     }
 
     // Token
@@ -490,7 +539,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         const m = spec.mount;
         if ("classes" in m) {
             // `mount.classes` form: `mountShapes()` builds itself from each
-            // class's `generateSHACL()`; `{language}` in call action
+            // class's `generateSHACL()`; `{language}` in interaction command
             // sources resolves to the language's own address (the
             // `languageAddress()` host call unless overridden).
             const resolveAddress = async (): Promise<string> => {
@@ -541,7 +590,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
                     }
                     shapes.push({
                         name,
-                        shape: address === undefined ? shape : resolveMountCallSources(shape, address),
+                        shape: address === undefined ? shape : resolveMountInteractionSources(shape, address),
                     });
                 }
                 for (const entry of shapes) {

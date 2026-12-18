@@ -7,13 +7,9 @@
 # `cargo nextest run` still run them all.
 #
 # One full test path per line; `#` starts a comment. .circleci/scripts/timing-tests.sh
-# turns this list into the nextest filter of both jobs and the `--skip` arguments of the
-# serial `cargo test`. rust-tests runs `not (<filter>)`, so every test runs in one job.
+# turns this list into the nextest filter of both jobs. rust-tests runs `not (<filter>)`,
+# so every test runs in one job.
 
-# Four re-checks side by side take under 60% of their serial time.
-perspectives::perspective_instance::subscription_recheck_tests::independent_rechecks_run_side_by_side
-# The longest hold of the task is under half the time of one re-check.
-perspectives::perspective_instance::subscription_recheck_tests::a_recheck_pass_leaves_its_task_free_while_the_store_works
 # The indexed lookup is twice as fast as the scan, and ten times for a non-IRI base.
 perspectives::interpretation::overlay::accept::tests::list_overlays_300_overlays_same_result_and_faster
 perspectives::interpretation::overlay::accept::tests::list_overlays_non_iri_base_does_not_scan

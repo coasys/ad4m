@@ -20,10 +20,11 @@ Model Context Protocol server exposing AD4M to LLM agents (`rmcp`). Transport in
   calls unless the session works and is not anonymous. Tools read it through
   `session()` / `get_agent_context()` and the perspective helpers, which run
   `Session::check` again, so a token whose grant was revoked or removed (logout,
-  `revokeToken`, `removeApp`) or that expired is refused mid-session. The in-process harness (`harness_bridge.rs`) skips `call_tool`, so
+  `revokeToken`, `removeApp`) or that has expired (a renewal moves the expiry) is refused mid-session. The in-process harness (`harness_bridge.rs`) skips `call_tool`, so
   these helpers are the check there.
 - Never resolve tokens in a tool (`decode_jwt`): ask the `Session`. A JWT acts as its
-  grant's agent (`Principal::Agent`); `auth_status` names a grant on the main agent
+  grant's agent (`Principal::Agent`), the JWT of an operator-role grant (key login)
+  as the operator; `auth_status` names a grant on the main agent
   `"app"` and one on a managed agent `"user"` on the wire, and a token without an active
   grant "no active grant".
 - An interpretation pass holds a session instead of a token (`McpContext::with_session`):
@@ -80,8 +81,8 @@ causes no side effect.
   another perspective, the operator's list, functional round trips). A new tool goes into
   its `tools()` list or its `NOT_WRAPPED` list; `every_tool_is_classified` fails otherwise.
 - The `instance_*` write tools (`_create`, `_update`, `_remove`, `_add_to_collection`,
-  `_remove_from_collection`) call the same functions that `perspective.mutate` runs
-  (`perspectives/instances/`), not the method: they keep their own text, worded from
+  `_remove_from_collection`) call single-op adapters through the same `mutate` core
+  (`perspectives/instances/single.rs`), not the RPC method: they keep their own text, worded from
   the shared typed results and errors, and their own guard (below, the same rule as the
   methods'), so the MCP matrix lists them with the perspective tools.
 - Tools with no RPC method keep their own logic: `describe_perspective`, `execute_commands`
@@ -126,8 +127,8 @@ is a second, raw-link parser slated for deletion.
 ## Rules
 
 - A tool that does the job of an RPC method calls it (`call`), never the code behind
-  it. The one exception is the five `instance_*` write tools: they call the functions in
-  `perspectives/instances/` that `perspective.mutate` runs, under the same
+  it. The one exception is the five `instance_*` write tools: they call single-op adapters through
+  `perspectives/instances/` mutate, under the same
   guard (above). The other tools call `PerspectiveInstance` directly; keep their semantics
   aligned with the WS handlers (same capability, same `Session::acts_as`).
 - Permission denial on a perspective is 404 from the guard (D6), never 403: don't leak

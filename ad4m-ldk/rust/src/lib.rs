@@ -27,6 +27,7 @@ pub mod identity;
 pub mod imports;
 pub mod macros;
 pub mod model;
+pub mod network;
 pub mod state;
 pub mod token;
 pub mod traits;
@@ -84,8 +85,9 @@ pub mod prelude {
     pub use crate::model::{MountClassShape, MountShapeBuilder};
     pub use crate::traits::{
         ExpressionCapability, HolochainSignalHandler, IdentityCapability, Language,
-        MountCapability, PeersCapability, PerspectiveCommitCapability, PerspectiveQueryCapability,
-        PerspectiveSyncCapability, TelepresenceCapability, TokenCapability,
+        MountCapability, PeersCapability, PerspectiveCommitCapability,
+        PerspectiveMissingCapability, PerspectiveQueryCapability, PerspectiveSyncCapability,
+        TelepresenceCapability, TokenCapability,
     };
     pub use crate::types::*;
     pub use crate::Ad4mModel;

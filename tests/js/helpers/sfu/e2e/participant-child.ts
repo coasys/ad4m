@@ -13,7 +13,7 @@
 import { Ad4mClient, type Session } from "@coasys/ad4m";
 import { Hearing, PauseWatch, SCREEN, Source, toneSource, videoSource, wrtc } from "./media.js";
 import type { Command, JoinOptions, Snapshot } from "./protocol.js";
-import { failNextOffer, installWebRtc, selectedRemoteAddresses, sentMedia } from "./webrtc.js";
+import { failNextOffer, installWebRtc, selectedLocalCandidates, selectedRemoteAddresses, sentMedia, useRelayOnly } from "./webrtc.js";
 
 import { createTelemetry, type Telemetry } from "../telemetry.js";
 let telemetry: Telemetry | null = null;
@@ -100,6 +100,7 @@ async function snapshot(): Promise<Snapshot> {
     peerStates: state.peerStates,
     recoveries: state.recoveries,
     selectedRemotes: await selectedRemoteAddresses(),
+    selectedLocals: await selectedLocalCandidates(),
     sent: await sentMedia(),
     pausedMs: pauses.longestWithin(PAUSE_RECENT_MS),
   };
@@ -108,6 +109,7 @@ async function snapshot(): Promise<Snapshot> {
 /** The user's session for the space, created as an app creates it, not joined. */
 async function open(opts: JoinOptions): Promise<Session> {
   options = opts;
+  if (opts.relayOnly) useRelayOnly();
   if (!client) {
     client = new Ad4mClient(`http://127.0.0.1:${opts.port}`, opts.token);
     telemetry = createTelemetry(client.neighbourhood);
@@ -133,7 +135,7 @@ async function open(opts: JoinOptions): Promise<Session> {
     session.on("participant-updated", () => receiveAll());
     session.on("stream-added", () => receiveAll());
     session.on("participant-left", (p: any) => { state.roster.delete(keyOf(p)); state.left.add(didOf(p)); state.departures += 1; });
-    session.on("replaced", () => { state.replaced = true; });
+    session.on("ended", (ended: { reason: string }) => { if (ended.reason === "replaced") state.replaced = true; });
     const debug = (line: string) => {
       if (process.env.E2E_DEBUG) console.log(`[e2e ${process.env.E2E_WHO}] ${new Date().toISOString().slice(17, 23)} ${line}`);
     };

@@ -41,8 +41,7 @@ CREATE TABLE IF NOT EXISTS keys (
     added   INTEGER NOT NULL,
     revoked INTEGER,
     unlinked INTEGER,
-    bot     TEXT,
-    expires INTEGER,
+    bot     INTEGER NOT NULL CHECK (bot IN (0, 1)),
     master  INTEGER NOT NULL CHECK (master IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS keys_of_log ON keys(scid, key_id);
@@ -57,6 +56,7 @@ CREATE TABLE IF NOT EXISTS nonces (
     nonce   TEXT PRIMARY KEY,
     seen_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS nonces_seen ON nonces(seen_at);
 CREATE TABLE IF NOT EXISTS feed (
     cursor INTEGER PRIMARY KEY AUTOINCREMENT,
     scid   TEXT NOT NULL,
@@ -86,6 +86,46 @@ CREATE TABLE IF NOT EXISTS claims (
     device_key TEXT NOT NULL,
     claimed_at INTEGER NOT NULL,
     PRIMARY KEY (scid, offer_id)
+);
+CREATE TABLE IF NOT EXISTS inbox (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL UNIQUE,
+    address    TEXT NOT NULL,
+    scid       TEXT NOT NULL,
+    key_id     TEXT,
+    offer_id   TEXT,
+    writer_key TEXT NOT NULL,
+    sealed     TEXT NOT NULL,
+    stored_at  INTEGER NOT NULL,
+    expires    INTEGER NOT NULL,
+    CHECK ((key_id IS NULL) <> (offer_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS inbox_address ON inbox(address, seq);
+CREATE INDEX IF NOT EXISTS inbox_scid ON inbox(scid);
+CREATE INDEX IF NOT EXISTS inbox_expires ON inbox(expires);
+CREATE TABLE IF NOT EXISTS records (
+    scid      TEXT PRIMARY KEY,
+    sealed    TEXT NOT NULL,
+    version   INTEGER NOT NULL,
+    receipt   TEXT NOT NULL,
+    stored_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS requests (
+    id      TEXT PRIMARY KEY,
+    scid    TEXT NOT NULL,
+    by_key  TEXT NOT NULL,
+    kind    TEXT NOT NULL CHECK (kind IN ('send-master', 'confirm-revoke')),
+    posted  TEXT NOT NULL,
+    signed  TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS requests_scid ON requests(scid, created);
+CREATE INDEX IF NOT EXISTS requests_expires ON requests(expires);
+CREATE TABLE IF NOT EXISTS buckets (
+    bucket      TEXT PRIMARY KEY,
+    tokens      INTEGER NOT NULL,
+    refilled_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fork_signers (
     scid   TEXT NOT NULL,
@@ -127,6 +167,12 @@ impl Db {
         self.conn
             .lock()
             .map_err(|_| ApiError::internal("database lock poisoned"))
+    }
+
+    /// Whether a caller holds the lock now.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.conn.try_lock().is_err()
     }
 }
 
@@ -305,6 +351,11 @@ pub fn key_owner(conn: &Connection, sign: &str) -> Result<Option<String>, ApiErr
         .optional()?)
 }
 
+/// A fresh id for a stored row: 16 random bytes, base58btc.
+pub(crate) fn new_id() -> String {
+    bs58::encode(rand::random::<[u8; 16]>()).into_string()
+}
+
 /// The signing keys the key index lists under `key_id` in the log of `scid` (one, unless the
 /// index is damaged). A signed request's signature is checked against these before the log is
 /// read, so a forged request costs one indexed lookup and one signature check.
@@ -314,26 +365,19 @@ pub fn indexed_signs(conn: &Connection, scid: &str, key_id: &str) -> Result<Vec<
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Writes the key-index rows of every key of `state` as they stand at `head_seq`, and the
+/// Writes the key-index rows of every key of `state`, and the
 /// next-key commitment of `state` (`logs.next`, `NULL` once the log has ended). The `logs` row
 /// must exist.
-pub(crate) fn put_keys(conn: &Connection, state: &KeyState, head_seq: u64) -> Result<(), ApiError> {
+pub(crate) fn put_keys(conn: &Connection, state: &KeyState) -> Result<(), ApiError> {
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO keys (sign, scid, key_id, added, revoked, unlinked, bot, expires, master)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO keys (sign, scid, key_id, added, revoked, unlinked, bot, master)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(sign) DO UPDATE SET revoked = excluded.revoked,
-                                         unlinked = excluded.unlinked, bot = excluded.bot,
-                                         expires = excluded.expires
+                                         unlinked = excluded.unlinked
          WHERE keys.scid = excluded.scid",
     )?;
     let masters = state.masters.iter().map(|m| (m, true));
     for (record, master) in masters.chain(state.keys.values().map(|k| (k, false))) {
-        let bot = state.bot_scope_at(&record.id, head_seq);
-        let expires = bot.map(|b| b.expires);
-        let bot = bot
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
         stmt.execute(params![
             record.sign,
             state.scid,
@@ -341,8 +385,7 @@ pub(crate) fn put_keys(conn: &Connection, state: &KeyState, head_seq: u64) -> Re
             to_sql(record.added)?,
             record.revoked.map(to_sql).transpose()?,
             record.unlinked.map(to_sql).transpose()?,
-            bot,
-            expires.map(to_sql).transpose()?,
+            record.bot,
             master,
         ])?;
     }
@@ -487,25 +530,23 @@ pub(crate) fn stored_event(
 /// A key's standing at the stored head of its log, by the key index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Standing {
-    /// Revoked, unlinked, replaced (a master) or ended at or before the head: it signs nothing
+    /// Revoked, unlinked, rotated out (a master) or ended at or before the head: it signs nothing
     /// new.
     pub revoked: bool,
-    /// The `expires` of the bot scope in force at the head; `None` for a key without the bot
-    /// mark.
-    pub bot_expires: Option<u64>,
+    /// The key carries the bot mark.
+    pub bot: bool,
 }
 
 /// The standing of the signing key `sign` at the head of the log that lists it.
 pub(crate) fn standing(conn: &Connection, sign: &str) -> Result<Option<Standing>, ApiError> {
     let mut stmt =
-        conn.prepare_cached("SELECT revoked, unlinked, bot, expires FROM keys WHERE sign = ?1")?;
+        conn.prepare_cached("SELECT revoked, unlinked, bot FROM keys WHERE sign = ?1")?;
     Ok(stmt
         .query_row(params![sign], |row| {
-            let bot: Option<String> = row.get(2)?;
             Ok(Standing {
                 revoked: row.get::<_, Option<i64>>(0)?.is_some()
                     || row.get::<_, Option<i64>>(1)?.is_some(),
-                bot_expires: bot.and(row.get::<_, Option<i64>>(3)?).map(from_sql),
+                bot: row.get(2)?,
             })
         })
         .optional()?)
@@ -513,18 +554,10 @@ pub(crate) fn standing(conn: &Connection, sign: &str) -> Result<Option<Standing>
 
 /// The key-index entry of `sign`, with the head it describes.
 pub fn key_entry(conn: &Connection, sign: &str) -> Result<Option<KeyIndexEntry>, ApiError> {
-    type Row = (
-        String,
-        String,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-    );
+    type Row = (String, String, i64, Option<i64>, Option<i64>, bool);
     let row: Option<Row> = conn
         .query_row(
-            "SELECT scid, key_id, added, revoked, unlinked, bot, expires FROM keys WHERE sign = ?1",
+            "SELECT scid, key_id, added, revoked, unlinked, bot FROM keys WHERE sign = ?1",
             params![sign],
             |r| {
                 Ok((
@@ -534,20 +567,15 @@ pub fn key_entry(conn: &Connection, sign: &str) -> Result<Option<KeyIndexEntry>,
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
-                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((scid, key_id, added, revoked, unlinked, bot, expires)) = row else {
+    let Some((scid, key_id, added, revoked, unlinked, bot)) = row else {
         return Ok(None);
     };
     let head = signed_head(conn, &scid)?
         .ok_or_else(|| ApiError::internal(format!("key of {scid} without a head")))?;
-    let bot = bot
-        .map(|b| serde_json::from_str(&b))
-        .transpose()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Some(KeyIndexEntry {
         did: ad4m_identity_core::did_of(&scid),
         key_id,
@@ -555,8 +583,6 @@ pub fn key_entry(conn: &Connection, sign: &str) -> Result<Option<KeyIndexEntry>,
         revoked: revoked.map(from_sql),
         unlinked: unlinked.map(from_sql),
         bot,
-        expires: expires.map(from_sql),
-        paused: false,
         head,
     }))
 }

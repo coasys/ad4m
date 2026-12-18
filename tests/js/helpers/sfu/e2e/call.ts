@@ -69,9 +69,10 @@ export class Call {
 
   /**
    * Bring `names` into the call: each starts a process and joins. Concurrently unless `oneByOne`.
-   * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail.
+   * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail;
+   * `relayOnly` lets their media take only the relay of the call's ICE servers.
    */
-  async join(names: string[], { oneByOne = false, device, failOffer }: { oneByOne?: boolean; device?: string; failOffer?: boolean } = {}): Promise<void> {
+  async join(names: string[], { oneByOne = false, device, failOffer, relayOnly }: { oneByOne?: boolean; device?: string; failOffer?: boolean; relayOnly?: boolean } = {}): Promise<void> {
     const joinOne = async (name: string) => {
       // A participant whose process ended (killed, or crashed) comes back as a new process.
       const existing = this.who(name, false);
@@ -84,7 +85,7 @@ export class Call {
       this.devices.set(name, device ?? `e2e-${participant.pid}`);
       this.present.add(name);
       this.monitor?.truthChanged();
-      try { await participant.join({ ...this.options(participant, device), ...(failOffer ? { failOffer } : {}) }); }
+      try { await participant.join({ ...this.options(participant, device), ...(failOffer ? { failOffer } : {}), ...(relayOnly ? { relayOnly } : {}) }); }
       catch (error) { this.present.delete(name); for (const other of displaced) this.present.add(other); this.monitor?.truthChanged(); throw error; }
     };
     if (oneByOne) for (const name of names) await joinOne(name);
@@ -191,11 +192,13 @@ export class Call {
     const started = now();
     const deadline = Math.min(started + timeoutMs, cutDeadline);
     let problems: string[] = [];
+    let last = new Map<string, Snapshot>();
     for (;;) {
       if (Number.isFinite(cutDeadline) && now() >= deadline) break;
       const sampling = Number.isFinite(cutDeadline) ? new AbortController() : undefined;
       try {
-        problems = check(await within(deadline - now(), this.snapshots(sampling?.signal), `${label}: snapshots`), false);
+        last = await within(deadline - now(), this.snapshots(sampling?.signal), `${label}: snapshots`);
+        problems = check(last, false);
       } catch (error) {
         // Keep what the last snapshots showed: that, not the late snapshot, is why the check failed.
         problems = [...problems, error instanceof Error ? error.message : String(error)];
@@ -212,7 +215,7 @@ export class Call {
       if (now() >= deadline) break;
     }
     const shown = problems.slice(0, 12).join("; ") + (problems.length > 12 ? `; … ${problems.length - 12} more` : "");
-    throw new Error(`${label}: not true within ${Math.round(deadline - started)} ms — ${shown}`);
+    throw new Error(`${label}: not true within ${Math.round(deadline - started)} ms — ${shown}; ${connectionState(last)}`);
   }
 
   /** `check` is true now, on one set of snapshots: there is no bound to wait out. */
@@ -241,8 +244,9 @@ export class Call {
     );
     const until = typeof durationMs === "number" ? Date.now() + durationMs : Infinity;
     while (!done && Date.now() < until) {
-      const problems = check(await this.snapshots(), true);
-      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
+      const snapshots = await this.snapshots();
+      const problems = check(snapshots, true);
+      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}; ${connectionState(snapshots)}`);
       await Promise.race([sleep(POLL_MS), ...(operation ? [operation] : [])]);
     }
     if (failure) throw failure.error;
@@ -313,7 +317,9 @@ export class Call {
       }
       if (theirs.length === 0) return `hears nothing from ${other}`;
       const heard = theirs.map((s) => (s.tone == null ? "silence" : `${s.tone} Hz (${this.toneOwner(s.tone)})`)).join(", ");
-      return `hears ${heard} from ${other}, who sends ${expected} Hz`;
+      // Where the silence began: the sender's process starved, the sender sent nothing, or only this receiver heard none.
+      const at = (name: string) => `${name} sent ${snapshots.get(name)?.sent?.audio.packets ?? "?"} audio packets, stood still ${snapshots.get(name)?.pausedMs ?? "?"} ms`;
+      return `hears ${heard} from ${other}, who sends ${expected} Hz (${at(other)}; ${at(me)})`;
     }, among);
   }
 
@@ -404,6 +410,19 @@ export class Call {
     await this.monitor?.abort();
     await Promise.all(this.participants.map((p) => p.close()));
   }
+}
+
+/**
+ * What each participant's connections were doing when a check failed: whether a call that never
+ * recovered still looked up, and where its media went (a flake's first question).
+ */
+export function connectionState(snapshots: Map<string, Snapshot>): string {
+  const states = [...snapshots].map(([name, s]) => {
+    const video = Object.values(s.sent?.video ?? {}).reduce((n, layer) => n + layer.packets, 0);
+    const sent = s.sent ? `, sent ${s.sent.audio.packets} audio ${video} video packets` : "";
+    return `${name}: ${s.state}, peers ${JSON.stringify(s.peerStates)}, ${s.recoveries} recoveries, ${s.errors.length} errors${sent}, media via ${s.selectedRemotes.join(" ") || "none"}`;
+  });
+  return `state: ${states.join(" | ")}`;
 }
 
 /** The user a participant name belongs to: `u1:phone` is u1's. */

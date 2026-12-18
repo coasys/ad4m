@@ -125,8 +125,8 @@ describe("proposeFlowTransition — manual proposals, no roles", function () {
     admin = agent.client;
     await admin.runtime.setMultiUserEnabled(true);
 
-    await admin.agent.createUser("alice@propose.local", "pass");
-    await admin.runtime.setUserFreeAccess("alice@propose.local", true);
+    const aliceCreated = await admin.agent.createUser("alice@propose.local", "pass");
+    await admin.runtime.setUserFreeAccess(aliceCreated.did, true);
     const aliceToken = await admin.agent.loginUser("alice@propose.local", "pass");
     alice = new Ad4mClient(baseUrl(agent.apiPort), aliceToken);
     aliceDid = (await alice.agent.me()).did;

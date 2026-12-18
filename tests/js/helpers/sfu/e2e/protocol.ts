@@ -20,6 +20,8 @@ export interface JoinOptions {
   deviceId?: string;
   /** The join fails before it reaches the executor, as one whose offer cannot be made. */
   failOffer?: boolean;
+  /** The process may only use the relay of the ICE servers the SDK passes. */
+  relayOnly?: boolean;
 }
 
 export interface Size {
@@ -74,6 +76,14 @@ export interface SentMedia {
   video: Record<string, Sent>;
 }
 
+/** A local ICE candidate, as WebRTC's stats report it. */
+export interface LocalCandidate {
+  /** `host`, `srflx`, `prflx` or `relay`. */
+  candidateType: string;
+  /** For a relay candidate, how the process reaches the relay: `udp`, `tcp` or `tls`. */
+  relayProtocol: string | null;
+}
+
 export interface Snapshot {
   monitor: Tick;
   joined: boolean;
@@ -98,6 +108,8 @@ export interface Snapshot {
   recoveries: number;
   /** The remote address (`ip:port`) of each connection's selected candidate pair: where media goes. */
   selectedRemotes: string[];
+  /** The local candidate of each connection's selected candidate pair: how media leaves. */
+  selectedLocals: LocalCandidate[];
   /** What this participant's connections sent since the start (outbound-rtp stats). */
   sent: SentMedia;
   /**

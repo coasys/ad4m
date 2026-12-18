@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="0.35">
+      <stop offset="0" stop-color="#1B1D3A"/>
+      <stop offset="0.55" stop-color="#2A1F55"/>
+      <stop offset="1" stop-color="#4A2A7A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.12" cy="1" r="0.55">
+      <stop offset="0" stop-color="#2F6F5F" stop-opacity="0.6"/>
+      <stop offset="1" stop-color="#2F6F5F" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0" y="0" width="640" height="480" rx="16" fill="url(#bg)"/>
+  <rect x="0" y="0" width="640" height="480" rx="16" fill="url(#glow)"/>
+
+  <g fill="none" stroke="#A78BFA" stroke-width="1.5">
+    <line x1="44" y1="64" x2="44" y2="100"/>
+    <polyline points="44,140 44,272"/>
+    <line x1="44" y1="196" x2="64" y2="196"/>
+    <line x1="44" y1="272" x2="64" y2="272"/>
+    <line x1="44" y1="380" x2="44" y2="416" stroke-dasharray="4 3"/>
+  </g>
+  <g fill="#A78BFA">
+    <circle cx="44" cy="64" r="3"/><circle cx="44" cy="100" r="3"/>
+    <circle cx="44" cy="140" r="3"/><circle cx="64" cy="196" r="3"/><circle cx="64" cy="272" r="3"/>
+    <circle cx="44" cy="380" r="3"/><circle cx="44" cy="416" r="3"/>
+  </g>
+
+  <g fill="#0B0B14" stroke="#A78BFA" stroke-width="1" stroke-dasharray="4 3">
+    <rect x="24" y="24" width="180" height="40"/>
+    <rect x="24" y="100" width="180" height="40"/>
+    <rect x="64" y="176" width="180" height="40"/>
+    <rect x="64" y="252" width="180" height="40"/>
+    <rect x="24" y="340" width="180" height="40"/>
+    <rect x="24" y="416" width="180" height="40"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#FFFFFF" text-anchor="middle">
+    <text x="114" y="49">Person identity</text>
+    <text x="114" y="125">Key log</text>
+    <text x="154" y="201">Master key</text>
+    <text x="154" y="277">Device key</text>
+    <text x="114" y="365">Identity store</text>
+    <text x="114" y="441">Private record</text>
+  </g>
+
+  <g stroke="#FFFFFF" stroke-width="1">
+    <line x1="204" y1="44" x2="274" y2="44"/>
+    <line x1="204" y1="120" x2="274" y2="120"/>
+    <line x1="244" y1="196" x2="274" y2="196"/>
+    <line x1="244" y1="272" x2="274" y2="272"/>
+    <line x1="204" y1="360" x2="274" y2="360"/>
+    <line x1="204" y1="436" x2="274" y2="436"/>
+  </g>
+
+  <g font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#FFFFFF">
+    <text x="282" y="40"><tspan text-decoration="underline">Person identity</tspan>:</text>
+    <text x="282" y="60">One DID. It outlives every device.</text>
+
+    <text x="282" y="116"><tspan text-decoration="underline">Key log</tspan>:</text>
+    <text x="282" y="136">Signed, append-only. Says which keys speak.</text>
+
+    <text x="282" y="192"><tspan text-decoration="underline">Master key</tspan>:</text>
+    <text x="282" y="212">From the <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="15">12 words</tspan>. Kept in a <tspan font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="15">vault</tspan>.</text>
+
+    <text x="282" y="268"><tspan text-decoration="underline">Device key</tspan>:</text>
+    <text x="282" y="288">One per device. The master key adds it.</text>
+
+    <text x="282" y="356"><tspan text-decoration="underline">Identity store</tspan>:</text>
+    <text x="282" y="376">Keeps the logs and checks each new event.</text>
+
+    <text x="282" y="432"><tspan text-decoration="underline">Private record</tspan>:</text>
+    <text x="282" y="452">Encrypted. Lists the devices and the master holder.</text>
+  </g>
+</svg>

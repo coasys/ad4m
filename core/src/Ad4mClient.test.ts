@@ -44,7 +44,10 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'agent.status': { did: 'did:test:123', didDocument: 'doc', isInitialized: true, isUnlocked: true, identity: 'did:scid:coasys:1:QmTest' },
     // ── Identity ──
     'identity.status': { did: 'did:scid:coasys:1:QmTest', deviceKey: 'z6MkTest', deviceEnc: 'z6LSTest', keyId: 'd1', revoked: null, head: null, fork: null, storeBehind: null, store: { url: 'https://store.ad4m.dev', trusted: true } },
-    'identity.claimOffer': (p: Record<string, unknown>) => ({ did: 'did:scid:coasys:1:QmTest', offerId: 'offer', matchCode: 'R7K Q2M', kind: 'node', expires: 1, echo: p }),
+    'identity.claimOffer': (p: Record<string, unknown>) => ({ did: 'did:scid:coasys:1:QmTest', offerId: 'offer', matchCode: 'R7K Q2M', kind: 'node', expires: 1, needsAccept: false, echo: p }),
+    'identity.acceptJoin': { accepted: true },
+    'identity.cancelJoin': { cancelled: true },
+    'identity.endPrepared': { state: 'ended', cancelled: ['offer'] },
     'identity.log': (p: Record<string, unknown>) => ({ did: p.did, events: [], head: null, fork: null }),
     'identity.devices': [],
     'identity.rekey': { sign: 'did:key:z6MkNew', enc: 'z6LSNew' },
@@ -91,6 +94,18 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'perspective.snapshot': {
         links: [{ author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } }],
     },
+    'perspective.status': (p: Record<string, unknown>) => ({
+        uuid: p.uuid, state: 'Synced', sync: { lastAt: 1 },
+        outbound: { queuedDiffs: 2, queuedBytes: 40, parkedDiffs: 0 },
+        inbound: {}, store: { links: 3, sharedLinks: 3, linksAdded: 3, linksRemoved: 0 },
+        language: { address: 'lang', loaded: true, storageBytes: 0, calls: 1, errors: 0, inFlight: 0, meanCallMs: 1, report: { cursor: 7 } },
+        sharedWith: 2, lastActivityAt: 5,
+    }),
+    'perspective.languageLog': (p: Record<string, unknown>) => ({
+        lines: [{ seq: Number(p.after ?? 0) + 1, at: 1, level: 'warn', text: 'slow' }],
+        next: Number(p.after ?? 0) + 1,
+        dropped: false,
+    }),
     'perspective.queryLinks': [
         { author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } },
     ],
@@ -264,6 +279,18 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'user.verifyEmail': 'verified-token',
     'user.logout': true,
     'user.revokeAllSessions': true,
+    'user.sessionChallenge': (() => {
+        let n = 0
+        return () => ({ challenge: `challenge-${++n}`.padEnd(43, 'x'), executor: 'did:key:z6MkExecutor', expiresAt: 1060 })
+    })(),
+    'user.loginWithKey': { token: 'key-jwt', expiresAt: 4600, grantId: 'grant-1', role: 'operator', did: 'did:key:z6MkMain', scid: 'did:scid:coasys:1:QmS' },
+    'user.renewSession': { token: 'renewed-jwt', expiresAt: 8200 },
+    'user.currentSession': { role: 'operator', did: 'did:key:z6MkMain', scid: 'did:scid:coasys:1:QmS', keyId: 'd2', grantId: 'grant-1', expiresAt: 4600, operatorSource: 'key' },
+    'user.endAllSessions': { ended: 2 },
+    'agent.signSessionStatement': (p: Record<string, unknown>) => ({
+        statement: { ...(p.statement as object), scid: 'did:scid:coasys:1:QmS', key: 'z6MkDevice' },
+        sig: 'zSig',
+    }),
     'user.requestVerification': { success: true, message: 'Verification email sent', requiresPassword: false, isExistingUser: true },
     'user.list': [{ email: 'user@test.com', credits: 100, freeAccess: false }],
     'user.multiUserEnabled': false,
@@ -278,7 +305,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
 
     // ── Hosting ──
     'hosting.info': {
-        userInfo: { email: 'test@test.com', credits: 5, hotWalletAddress: null, freeAccess: false },
+        userInfo: { did: 'did:test:user', email: 'test@test.com', credits: 5, hotWalletAddress: null, freeAccess: false },
         rates: null,
         version: { dnaHash: null, buildVersion: 'test' },
     },
@@ -290,12 +317,15 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.setHostRates': true,
     'runtime.unytAgentKey': 'unyt-agent-key-123',
     'runtime.unytHotAgentPubkey': 'unyt-hot-pubkey-456',
-    'runtime.unytWalletBalance': '1000.50',
-    'runtime.unytWalletHistory': '[]',
+    'runtime.unytWalletBalance': { balance: '1000.50' },
+    'runtime.unytWalletHistory': [],
+    'runtime.unytIncomingProposals': [{ id: 'uhCkkproposal', tx_type: 'Proposal' }],
+    'runtime.unytCommit': 'uhCkkcommitment',
+    'runtime.unytInitializeNetwork': { globalDefinition: 'uhCkkdefinition', units: [] },
     'runtime.unytVersionInfo': { installed: null, bundled: '0.61.0', installError: 'install failed' },
     'runtime.setUnytMembraneProof': true,
-    'runtime.unytReinstallDna': { success: true, message: 'reinstalled' },
-    'runtime.unytSendHot': { success: true, message: 'sent' },
+    'runtime.unytReinstallDna': true,
+    'runtime.unytSendHot': 'uhCkkProposalHash',
 };
 
 // ===================== MOCK WEBSOCKET =====================
@@ -455,11 +485,17 @@ afterAll(() => {
 
 afterEach(closeClients);
 
-beforeEach(() => {
+beforeEach(async () => {
+    // A new client has a new mirror: no value of an earlier test is read. Its status entry
+    // is read first, with the perspective list and the hosting info, so the client has watched
+    // its events before a test looks at the last call.
+    ad4m.close();
+    ad4m = new Ad4mClient('http://127.0.0.1:12000', 'test-token');
+    await ad4m.agent.status();
+    await ad4m.perspective.all();
+    await ad4m.agent.hostingUserInfo();
     lastRpcCall = null;
     MockWebSocket.instances = [];
-    // Clear caches to prevent cross-test interference
-    ad4m.agent.clearByDidCache();
 });
 
 // ===================== AGENT TESTS =====================
@@ -608,6 +644,25 @@ describe('PerspectiveClient', () => {
         const snapshot = await ad4m.perspective.snapshotByUUID('uuid-1');
         expect(snapshot).not.toBeNull();
         expect(snapshot!.links).toHaveLength(1);
+    });
+
+    test('status() sends the uuid and returns the status', async () => {
+        const status = await ad4m.perspective.status('uuid-1');
+        expect(lastRpcCall!.type).toBe('perspective.status');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
+        expect(status.uuid).toBe('uuid-1');
+        expect(status.sharedWith).toBe(2);
+        expect(status.language!.report).toEqual({ cursor: 7 });
+    });
+
+    test('languageLog() sends after and minLevel and returns the page', async () => {
+        const log = await ad4m.perspective.languageLog('uuid-1', { after: 4, minLevel: 'warn' });
+        expect(lastRpcCall!.type).toBe('perspective.languageLog');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1', after: 4, minLevel: 'warn' });
+        expect(log.lines.map(l => l.seq)).toEqual([5]);
+        expect(log.next).toBe(5);
+        await ad4m.perspective.languageLog('uuid-1');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
     });
 
     test('add() creates a new perspective', async () => {
@@ -927,7 +982,7 @@ describe('PerspectiveClient', () => {
     test('a live query applies updates and resyncs on a revision gap', async () => {
         const freshClient = newClient();
         const subscription = await freshClient.perspective.byUUID('uuid-1')
-            .then(p => p!.liveSparql('SELECT ?s WHERE { ?s ?p ?o }'));
+            .then(p => p!.liveSparql('SELECT ?s WHERE { ?s ?p ?o }', { keepAliveMs: 0 }));
         expect(await subscription.first).toEqual([{ s: 'a' }]);
         const results: unknown[] = [];
         subscription.subscribe(snapshot => results.push(snapshot.data));
@@ -1076,7 +1131,7 @@ describe('NeighbourhoodClient', () => {
         const releaseOffers = freshClient.neighbourhood.subscribeSfuCallRenegotiationOffer('did:me', offers);
         freshClient.neighbourhood.subscribeSfuMigrateEvent('did:me', migrations);
         freshClient.neighbourhood.subscribeSfuDataChannel(data);
-        await freshClient.neighbourhood.sfuStatus();
+        await freshClient.runtime.sfuStatus();
         const ws = lastOf(MockWebSocket.instances);
         expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'sfu.status']);
         expect(ws.rpc[0].params).toEqual({ 'sfu-call-renegotiation-offer': null, 'sfu-data': null, 'sfu-migrate': null });
@@ -1346,6 +1401,25 @@ describe('IdentityClient', () => {
         expect(lastRpcCall!.params.offer).toBe('coasys:offer:1:abc');
         expect(lastRpcCall!.params.hint).toBe('server');
         expect(claimed.matchCode).toBe('R7K Q2M');
+        expect(claimed.needsAccept).toBe(false);
+    });
+
+    test('acceptJoin() and cancelJoin() send the offer id', async () => {
+        const accepted = await ad4m.identity.acceptJoin('offer');
+        expect(lastRpcCall!.type).toBe('identity.acceptJoin');
+        expect(lastRpcCall!.params).toEqual({ offerId: 'offer' });
+        expect(accepted).toEqual({ accepted: true });
+        const cancelled = await ad4m.identity.cancelJoin('offer');
+        expect(lastRpcCall!.type).toBe('identity.cancelJoin');
+        expect(lastRpcCall!.params).toEqual({ offerId: 'offer' });
+        expect(cancelled).toEqual({ cancelled: true });
+    });
+
+    test('endPrepared() sends the device string and answers how its link ended', async () => {
+        const ended = await ad4m.identity.endPrepared('coasys:device:1:abc');
+        expect(lastRpcCall!.type).toBe('identity.endPrepared');
+        expect(lastRpcCall!.params).toEqual({ device: 'coasys:device:1:abc' });
+        expect(ended).toEqual({ state: 'ended', cancelled: ['offer'] });
     });
 
     test('log() sends the did, from and fresh', async () => {
@@ -1384,7 +1458,8 @@ describe('IdentityClient', () => {
     });
 
     test('agent.status() carries the identity beside the device did', async () => {
-        const status = await ad4m.agent.status();
+        // A new client: `ad4m` keeps the status its earlier generate() and import() tests returned.
+        const status = await newClient().agent.status();
         expect(status.did).toBe('did:test:123');
         expect(status.identity).toBe('did:scid:coasys:1:QmTest');
     });
@@ -1491,6 +1566,53 @@ describe('User and Auth', () => {
         expect(lastRpcCall).toEqual({ type: 'user.revokeAllSessions', params: { email: 'test@test.com' } });
     });
 
+    test('a key login: challenge, the executor signs the statement, login, renew', async () => {
+        const challenge = await ad4m.agent.sessionChallenge();
+        expect(challenge.executor).toBe('did:key:z6MkExecutor');
+        expect(lastRpcCall).toEqual({ type: 'user.sessionChallenge', params: {} });
+
+        const unsigned = {
+            v: 1, purpose: 'login' as const, executor: challenge.executor, audience: 'http://127.0.0.1:12000', challenge: challenge.challenge,
+            client: { kind: 'native' as const }, issuedAt: 1000,
+        };
+        const proof = await ad4m.agent.signSessionStatement(unsigned);
+        expect(lastRpcCall).toEqual({ type: 'agent.signSessionStatement', params: { statement: unsigned } });
+        expect(proof.statement.key).toBe('z6MkDevice');
+
+        const app = { appName: 'phone', appDesc: 'the phone app', appDomain: 'coasys.org', capabilities: [] };
+        const session = await ad4m.agent.loginWithKey(proof, app);
+        expect(lastRpcCall).toEqual({ type: 'user.loginWithKey', params: { proof, app } });
+        expect(session.role).toBe('operator');
+        expect(session.grantId).toBe('grant-1');
+
+        // A renewal proves with a fresh challenge and a `renew` statement naming the grant,
+        // not the login proof again.
+        const renewalChallenge = await ad4m.agent.sessionChallenge();
+        expect(renewalChallenge.challenge).not.toBe(challenge.challenge);
+        const unsignedRenewal = {
+            v: 1, purpose: 'renew' as const, executor: renewalChallenge.executor,
+            audience: 'http://127.0.0.1:12000', challenge: renewalChallenge.challenge,
+            client: { kind: 'native' as const }, grant: session.grantId, issuedAt: 2000,
+        };
+        const renewalProof = await ad4m.agent.signSessionStatement(unsignedRenewal);
+        expect(renewalProof.statement.grant).toBe('grant-1');
+        expect((await ad4m.agent.renewSession(renewalProof)).token).toBe('renewed-jwt');
+        expect(lastRpcCall).toEqual({ type: 'user.renewSession', params: { proof: renewalProof } });
+    });
+
+    test('currentSession() answers the caller\'s own session', async () => {
+        const info = await ad4m.agent.currentSession();
+        expect(info.operatorSource).toBe('key');
+        expect(lastRpcCall).toEqual({ type: 'user.currentSession', params: {} });
+    });
+
+    test('endAllSessions() sends keepCurrent, and before only when given', async () => {
+        expect((await ad4m.agent.endAllSessions(true)).ended).toBe(2);
+        expect(lastRpcCall).toEqual({ type: 'user.endAllSessions', params: { keepCurrent: true } });
+        await ad4m.agent.endAllSessions(false, 1700);
+        expect(lastRpcCall).toEqual({ type: 'user.endAllSessions', params: { keepCurrent: false, before: 1700 } });
+    });
+
     test('hostingUserInfo() returns user info', async () => {
         const info = await ad4m.agent.hostingUserInfo();
         expect(info.email).toBe('test@test.com');
@@ -1524,22 +1646,23 @@ describe('Multi-user and Hosting', () => {
     });
 
     test('setUserCredits() sets credits for a user', async () => {
-        const result = await ad4m.runtime.setUserCredits('user@test.com', 500);
+        const result = await ad4m.runtime.setUserCredits('did:test:user', 500);
         expect(result).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('user@test.com');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
         expect(lastRpcCall!.params.amount).toBe(500);
     });
 
     test('setUserFreeAccess() toggles free access', async () => {
-        const result = await ad4m.runtime.setUserFreeAccess('user@test.com', true);
+        const result = await ad4m.runtime.setUserFreeAccess('did:test:user', true);
         expect(result).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('user@test.com');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
         expect(lastRpcCall!.params.enabled).toBe(true);
     });
 
     test('userWalletAddress() returns wallet address', async () => {
-        const addr = await ad4m.runtime.userWalletAddress('user@test.com');
+        const addr = await ad4m.runtime.userWalletAddress('did:test:user');
         expect(addr).toBe('0x1234567890abcdef');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
     });
 
     test('emailTestModeEnable() enables email test mode', async () => {
@@ -1577,7 +1700,7 @@ describe('Multi-user and Hosting', () => {
     });
 });
 
-// ===================== UNYT / mHOT TESTS =====================
+// ===================== UNYT / HOLOFUEL (HF) TESTS =====================
 describe('Unyt Integration', () => {
     test('unytAgentKey() returns agent key', async () => {
         const key = await ad4m.runtime.unytAgentKey();
@@ -1591,12 +1714,24 @@ describe('Unyt Integration', () => {
 
     test('unytWalletBalance() returns balance', async () => {
         const balance = await ad4m.runtime.unytWalletBalance();
-        expect(balance).toBe('1000.50');
+        expect(balance).toEqual({ balance: '1000.50' });
+    });
+
+    test('unytIncomingProposals() lists the proposals', async () => {
+        expect(await ad4m.runtime.unytIncomingProposals()).toEqual([{ id: 'uhCkkproposal', tx_type: 'Proposal' }]);
+    });
+
+    test('unytInitializeNetwork() returns the definition and the units', async () => {
+        expect(await ad4m.runtime.unytInitializeNetwork()).toEqual({ globalDefinition: 'uhCkkdefinition', units: [] });
+    });
+
+    test('unytCommit() returns the commitment hash', async () => {
+        expect(await ad4m.runtime.unytCommit('uhCkkproposal')).toBe('uhCkkcommitment');
     });
 
     test('unytWalletHistory() returns history', async () => {
         const history = await ad4m.runtime.unytWalletHistory();
-        expect(history).toBe('[]');
+        expect(history).toEqual([]);
     });
 
     test('unytVersionInfo() returns version info and the install error', async () => {
@@ -1614,12 +1749,13 @@ describe('Unyt Integration', () => {
 
     test('unytReinstallDna() reinstalls DNA', async () => {
         const result = await ad4m.runtime.unytReinstallDna();
-        expect(result.success).toBe(true);
+        expect(result).toBe(true);
+        expect(lastRpcCall!.type).toBe('runtime.unytReinstallDna');
     });
 
     test('unytSendHot() sends HOT tokens', async () => {
         const result = await ad4m.runtime.unytSendHot('recipient-123', '50');
-        expect(result.success).toBe(true);
+        expect(result).toBe('uhCkkProposalHash');
         expect(lastRpcCall!.params.recipient).toBe('recipient-123');
         expect(lastRpcCall!.params.amount).toBe('50');
     });
@@ -1690,7 +1826,7 @@ describe('Ad4mClient', () => {
             requestId: 'app1', token: 'tok', revoked: null,
             auth: { appName: 'a', appDesc: 'd', appDomain: null, appUrl: null, appIconPath: null, capabilities: null, userEmail: null },
         }));
-        ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
+        ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(perspectiveAdded('uuid-a'));
         ws.emit(event('perspective-updated', { perspectiveUuid: 'uuid-a', perspective: wireHandle('uuid-a') }));
         ws.emit(event('perspective-removed', { perspectiveUuid: 'uuid-a', uuid: 'uuid-a' }));
@@ -1722,7 +1858,7 @@ describe('Ad4mClient', () => {
         await freshClient.agent.me();
 
         const ws = lastOf(MockWebSocket.instances);
-        ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
+        ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(event('exception-occurred', { exception: { addon: null, title: 't', message: 'm', type: 'CAPABILITY_REQUESTED' } }));
 
         expect(hosting).not.toHaveBeenCalled();

@@ -8,6 +8,7 @@ import type { WorldUser } from "./world.js";
 
 const CHILD = fileURLToPath(new URL("./participant-child.ts", import.meta.url));
 const COMMAND_TIMEOUT_MS = 60_000;
+const START_CRASH_RETRIES = 1;
 
 export class Participant {
   /** How the process ended, when it has: a signal is a crash or a kill, never a clean exit. */
@@ -32,17 +33,32 @@ export class Participant {
     });
   }
 
-  static async start(user: WorldUser, name = user.name): Promise<Participant> {
-    const proc = fork(CHILD, [], {
-      execArgv: process.execArgv,
-      env: { ...process.env, E2E_WHO: name },
-      stdio: ["ignore", "inherit", "inherit", "ipc"],
-    });
-    await new Promise<void>((resolve, reject) => {
-      proc.once("message", (message: any) => (message?.ready ? resolve() : reject(new Error("unexpected first message"))));
-      proc.once("exit", (code, signal) => reject(new Error(`${name}'s process ended before it was ready (${signal ?? code})`)));
-    });
-    return new Participant(user, name, proc);
+  /**
+   * Fork the process and wait for its `ready`. The libwebrtc binding sometimes dies of a signal while
+   * it loads, when many processes load it at once. No step has acted on the process by then, so one
+   * start is tried again, in a new process; an exit with a code, or a second signal, is an error.
+   * `child` is the script to fork (the participant child unless a test names another).
+   */
+  static async start(user: WorldUser, name = user.name, child = CHILD): Promise<Participant> {
+    for (let attempt = 0; ; attempt++) {
+      const proc = fork(child, [], {
+        execArgv: process.execArgv,
+        env: { ...process.env, E2E_WHO: name },
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+      const died = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | null>((resolve, reject) => {
+        proc.once("message", (message: any) =>
+          message?.ready ? resolve(null) : reject(new Error("unexpected first message")));
+        proc.once("error", reject);
+        proc.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      if (!died) return new Participant(user, name, proc);
+      if (died.signal && attempt < START_CRASH_RETRIES) {
+        console.warn(`[${name}] process died of ${died.signal} before it was ready; starting it again`);
+        continue;
+      }
+      throw new Error(`${name}'s process ended before it was ready (${died.signal ?? died.code})`);
+    }
   }
 
   get did(): string {

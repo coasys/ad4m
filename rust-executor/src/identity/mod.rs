@@ -3,9 +3,10 @@
 //! `identity.*` calls. See `AGENTS.md` in this directory.
 //!
 //! The executor holds device keys only (the wallet key `main`, one per managed user); master
-//! keys and the 12 words stay with the apps (`ad4m-identity-client`). Logs arrive only through
-//! the agent language ([`backend`]) and are kept, after `fold`, in the executor database
-//! ([`cache`]).
+//! keys and the 12 words stay with the apps (`ad4m-identity-client`). A master key sent to the
+//! desktop app's computer is sealed to its custody service's own key and never opens here: the
+//! custody service reads it sealed (`identity.inboxSealed`, [`inbox`]). Logs arrive only through the agent language ([`backend`]) and are
+//! kept, after `fold`, in the executor database ([`cache`]).
 
 pub mod backend;
 pub mod cache;
@@ -13,12 +14,16 @@ pub mod claim;
 pub mod custody;
 pub mod device;
 pub mod head;
+pub mod inbox;
+pub mod key_login;
 pub mod operator;
 pub mod person;
+pub mod record;
 pub mod rekey;
 pub mod resolver;
 pub mod service;
 pub mod src_fetch;
+pub mod store_protocol;
 pub mod types;
 pub mod unlink;
 pub mod verdict;
@@ -113,9 +118,22 @@ pub struct IdentitySettings {
     pub store_url_source: StoreSource,
     /// Where `store_keys` came from (`Config` when they are unset).
     pub store_keys_source: StoreSource,
+    /// Whether the config set `identity.storeKeys`, even to an empty list. A production build
+    /// refuses it ([`IdentitySettings::check_for`]): an empty list would replace the seed's keys.
+    pub store_keys_set: bool,
     /// `identity.allowPrivateSrc`: let a DID URL's `src` reach loopback and private addresses.
     /// Off by default; for tests and local development only.
     pub allow_private_src: bool,
+    /// `public_origins`: the origins clients reach this executor at, as configured. A key
+    /// statement's `audience` must be one of them (`key_login::Audiences`).
+    pub public_origins: Vec<String>,
+    /// The API port: without `public_origins`, a key statement's `audience` must be one of the
+    /// loopback origins on it.
+    pub api_port: Option<u16>,
+    /// Whether the API answers on a listener the network reaches
+    /// (`Ad4mConfig::listens_on_network`): with it and no `public_origins`, `audiences`
+    /// accepts no origin — key login is refused until `public_origins` names them.
+    pub network_listener: bool,
 }
 
 impl IdentitySettings {
@@ -156,15 +174,53 @@ impl IdentitySettings {
             store_keys,
             store_url_source,
             store_keys_source,
+            store_keys_set: config.identity_store_keys.is_some(),
             allow_private_src: config.identity_allow_private_src.unwrap_or(false),
+            public_origins: config.public_origins.clone().unwrap_or_default(),
+            api_port: config.port,
+            network_listener: config.listens_on_network(),
         }
     }
 
     /// The store keys and URL as the executor can use them ([`check_store_keys`],
     /// [`check_store_url`]), the error naming where each came from. Checked at start.
     pub fn check(&self) -> Result<(), String> {
+        self.check_for(crate::runtime_service::built_for())
+    }
+
+    /// [`IdentitySettings::check`] for a build of `network`. A production build takes its store
+    /// from its seed only: a store URL or keys from the config, the command line or the
+    /// environment would point it at another network's store, so it refuses to start with one.
+    /// A staging build keeps them for tests and local stores.
+    pub fn check_for(&self, network: ad4m_ldk::network::Network) -> Result<(), String> {
+        if network == ad4m_ldk::network::Network::Production {
+            let set = [
+                (self.store_url.is_some() && self.store_url_source == StoreSource::Config)
+                    .then_some("storeUrl (AD4M_IDENTITY_STORE_URL)"),
+                (self.store_keys_set
+                    || (!self.store_keys.is_empty()
+                        && self.store_keys_source == StoreSource::Config))
+                    .then_some("storeKeys (AD4M_IDENTITY_STORE_KEYS)"),
+            ];
+            if let Some(setting) = set.into_iter().flatten().next() {
+                return Err(format!(
+                    "identity.{setting} is set, and this is a production build: it speaks only to \
+                     the production identity store its seed names, and no setting changes that. \
+                     Remove the setting."
+                ));
+            }
+        }
         check_store_keys(&self.store_keys, self.store_keys_source)?;
-        check_store_url(self.store_url.as_deref(), self.store_url_source)
+        check_store_url(self.store_url.as_deref(), self.store_url_source)?;
+        self.audiences().map(|_| ())
+    }
+
+    /// The origins a key statement may name here: `public_origins` normalised, else the
+    /// loopback origins of the API port — and none at all on a network listener without
+    /// `public_origins` (`key_login::Audiences::None`). Fails on a configured value that is
+    /// no origin.
+    pub fn audiences(&self) -> Result<key_login::Audiences, String> {
+        key_login::Audiences::new(&self.public_origins, self.api_port, self.network_listener)
     }
 }
 
@@ -213,6 +269,7 @@ pub fn no_store_keys_cause(store_url: Option<&str>, keys_source: StoreSource) ->
 pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheError> {
     let mut cache = KelCache::open(db_path, settings.store_keys.clone())?;
     cache.set_fork_listener(Box::new(publish_fork));
+    cache.set_change_listener(service::change_listener(|| SERVICE.get().cloned()));
     if let Some(warning) = missing_store_keys_warning(settings) {
         log::warn!("{warning}");
     }
@@ -229,12 +286,24 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         settings.store_url.as_deref(),
         settings.allow_private_src,
     );
+    // `check` refused a bad origin at start; past it, none is accepted.
+    let audiences = settings.audiences().unwrap_or_default();
+    if audiences == key_login::Audiences::None {
+        log::warn!(
+            "identity: key login is off: this executor listens on the network and has no \
+             public_origins (--public-origin)"
+        );
+    }
     let service = IdentityService {
         backend,
         cache,
         store_url: settings.store_url.clone(),
         store_keys_source: settings.store_keys_source,
         resolver: Arc::new(resolver),
+        challenges: Default::default(),
+        inbox: Default::default(),
+        audiences,
+        main_identity: Default::default(),
     };
     let service = Arc::new(service);
     if SERVICE.set(service.clone()).is_err() {
@@ -245,9 +314,23 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         Ok(handle) => {
             // Subscribed here, so no change the cache fires before the task runs is lost.
             let changes = service.cache.subscribe();
-            handle.spawn(run_recheck(service, changes));
+            handle.spawn(run_recheck(service.clone(), changes));
+            handle.spawn(inbox::run_pull(service.clone()));
+            // The key sessions' watcher too: `load_local_identities` replays the held
+            // verdicts before the spawned task may first run. It waits for the main
+            // agent's DID first — its `agent_speaks` reads it and `AgentService` is not
+            // yet initialised — and the subscription, made here before the spawn, holds
+            // what fires meanwhile.
+            let changes = service.cache.subscribe();
+            handle.spawn(key_login::run_key_session_watch(
+                service,
+                changes,
+                crate::agent::agent_ready(),
+            ));
         }
-        Err(_) => log::error!("identity: no runtime for the re-check of links"),
+        Err(_) => log::error!(
+            "identity: no runtime for the re-check of links, the inbox pull and key sessions"
+        ),
     }
     Ok(())
 }
@@ -257,8 +340,7 @@ pub const RECHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// The re-check of stored links: the links of each key whose verdict the cache changed (a
 /// revocation, a key a log lists for the first time), and every [`RECHECK_EVERY`] the links
-/// that could not be checked, and those of each bot key whose scope expired since the last tick
-/// (since start on the first). When the receiver lags, the changes it missed are made up
+/// that could not be checked. When the receiver lags, the changes it missed are made up
 /// for by [`lag_scopes`], which sweeps the marks the cache journaled as well as the key
 /// map, so a lost change of a log the map's bound dropped is found anyway. Each re-check
 /// judges a link again from the key map and rewrites it only when its verdict or person
@@ -270,9 +352,8 @@ async fn run_recheck(
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     // The stored links are there to re-judge once the perspectives are open. Every log the
     // cache holds is read into the key map then: each key that no longer counts fires a change
-    // (a log the map did not hold), so a link stored `valid` by a bot whose scope expired, or
-    // a device revoked, while this executor was down is re-judged though its log may never be
-    // read again otherwise.
+    // (a log the map did not hold), so a link stored `valid` by a device revoked while this
+    // executor was down is re-judged though its log may never be read again otherwise.
     crate::perspectives::opened().await;
     match service.cache.load_held().await {
         Ok(read) => log::debug!("identity: read {read} key logs for the re-check"),
@@ -286,7 +367,6 @@ async fn run_recheck(
     });
     let mut tick = tokio::time::interval(RECHECK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut expired_until = 0;
     // The id of the last journaled mark a lag recovery already swept ([`lag_scopes`]).
     let mut marks_swept = 0;
     // Signers whose re-check failed in some perspective: asked again on the next tick.
@@ -329,7 +409,7 @@ async fn run_recheck(
                     let (scopes, swept) =
                         lag_scopes(&service.cache, signers, marks_swept).await;
                     marks_swept = swept;
-                    retire_spent_marks(&service.cache, marks_swept, expired_until);
+                    retire_spent_marks(&service.cache, marks_swept);
                     scopes
                 } else {
                     vec![crate::perspectives::Recheck::Signers(signers)]
@@ -347,21 +427,7 @@ async fn run_recheck(
                 }
             }
             _ = tick.tick() => {
-                let now = service::now();
-                let (mut signers, logs) =
-                    expired_signers(&service.cache, expired_until, now);
-                expired_until = now;
-                // A journaled scope may belong to a log the map's bound dropped: read it
-                // back, so the re-check judges the bot's links with it.
-                for scid in logs {
-                    if let Err(e) = service.cache.trusted(&scid).await {
-                        log::warn!(
-                            "identity: could not read the journaled log {scid} for the expiry re-check: {e}"
-                        );
-                    }
-                }
-                retire_spent_marks(&service.cache, marks_swept, expired_until);
-                signers.append(&mut failed);
+                let signers = std::mem::take(&mut failed);
                 if !signers.is_empty() {
                     let scope = crate::perspectives::Recheck::Signers(signers);
                     if !crate::perspectives::recheck_links(&scope).await {
@@ -381,38 +447,12 @@ async fn run_recheck(
     }
 }
 
-/// Deletes the journal rows both readers are past ([`KelCache::retire_marks`]): the
-/// change marks the lag recovery swept (`marks_swept`) and the scope marks the expiry tick
-/// read (`expired_until`). A failure only logs; the rows go with the next call.
-pub(crate) fn retire_spent_marks(cache: &KelCache, marks_swept: u64, expired_until: u64) {
-    if let Err(e) = cache.retire_marks(marks_swept, expired_until) {
+/// Deletes the journal rows the lag recovery swept ([`KelCache::retire_marks`]). A failure
+/// only logs; the rows go with the next call.
+pub(crate) fn retire_spent_marks(cache: &KelCache, marks_swept: u64) {
+    if let Err(e) = cache.retire_marks(marks_swept) {
         log::warn!("identity: could not retire the spent journal marks: {e}");
     }
-}
-
-/// The signers (`did:key`) of the bot keys whose scope expired in `(after, upto]` — the
-/// keys the key map still lists and those journaled under the cache's marks for a log the
-/// map has since dropped ([`KelCache::marked_expiring`]) — and the `scid`s of those
-/// journaled logs, for the caller to read back into the map before the re-check.
-pub(crate) fn expired_signers(
-    cache: &KelCache,
-    after: u64,
-    upto: u64,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut signers: BTreeSet<String> = cache::global_key_map()
-        .expiring(after, upto)
-        .into_iter()
-        .map(|key| format!("did:key:{key}"))
-        .collect();
-    let mut logs = BTreeSet::new();
-    match cache.marked_expiring(after, upto) {
-        Ok(marks) => marks.into_iter().for_each(|(key, scid)| {
-            signers.insert(format!("did:key:{key}"));
-            logs.insert(scid);
-        }),
-        Err(e) => log::warn!("identity: could not read the journaled scope expiries: {e}"),
-    }
-    (signers, logs)
 }
 
 /// The re-checks after the receiver lagged (changes were missed): the links of `signers`
@@ -495,14 +535,20 @@ pub fn check_signed_entered<T: serde::Serialize>(
     )
 }
 
-/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]): the
-/// import fetches no log, so a signer the key map does not know leaves its unanchored link
-/// `cantCheck` for the periodic re-check, not `valid`.
+/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]):
+/// `signers` is what the import read about its file's signers before this judgement.
 pub fn check_signed_import<T: serde::Serialize>(
     expr: &Expression<T>,
+    signers: &resolver::ImportSigners,
     received_at: Option<u64>,
 ) -> CheckedLink {
-    resolver::check_signed_import_with(expr, &cache::global_key_map(), received_at, service::now())
+    resolver::check_signed_import_with(
+        expr,
+        &cache::global_key_map(),
+        signers,
+        received_at,
+        service::now(),
+    )
 }
 
 /// [`check_signed_entered`] for a link this executor signs during the call that writes it —
@@ -511,7 +557,7 @@ pub fn check_signed_import<T: serde::Serialize>(
 /// through them). A link one of this executor's own agents signed ([`is_local_agent`]) needs
 /// no head the store confirmed within the window, since no revocation this executor has not
 /// seen can be at stake for a link it signs now. A link a caller hands in already signed
-/// (`perspective.addLinkExpression`, `import_perspective`, a store rebuild) is checked as one
+/// (`perspective.addLinkExpression`, `import_perspective`, a migration) is checked as one
 /// from a peer, whichever key signed it — the exemption is the write's, not the key's: the
 /// same key, copied and revoked, may have signed it elsewhere.
 pub fn check_signed_own<T: serde::Serialize>(
@@ -538,7 +584,7 @@ pub(crate) fn is_local_agent(did: &str) -> bool {
         .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
     main.as_deref() == Some(did)
         || crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_user_by_did(did)
             .ok()
             .flatten()
             .is_some()
@@ -552,14 +598,10 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
     if people.is_empty() {
         return Ok(());
     }
-    #[cfg(test)]
-    if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
-        return resolver.read_logs(people).await;
+    match current_resolver() {
+        Some(resolver) => resolver.read_logs(people).await,
+        None => Ok(()),
     }
-    let Some(service) = SERVICE.get() else {
-        return Ok(());
-    };
-    service.resolver.read_logs(people).await
 }
 
 /// Fills the key map for the signers of `links` before they are checked and stored: the key
@@ -572,27 +614,32 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
 /// answer for is pending ([`cache::KeyMap::hold`]), so its link is `CantCheck`, however long
 /// the prepare took.
 pub async fn prepare_link_signers(links: &[LinkExpression]) -> cache::PendingHold {
+    match current_resolver() {
+        Some(resolver) => resolver.prepare(&signers_to_prepare(links)).await,
+        None => cache::PendingHold::none(),
+    }
+}
+
+/// The resolver that reads signers' logs: the started module's, `None` before [`init`].
+pub(crate) fn current_resolver() -> Option<Arc<Resolver>> {
     #[cfg(test)]
     if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
-        return resolver.prepare(&signers_to_prepare(links)).await;
+        return Some(resolver);
     }
-    let Some(service) = SERVICE.get() else {
-        return cache::PendingHold::none();
-    };
-    service.resolver.prepare(&signers_to_prepare(links)).await
+    SERVICE.get().map(|service| service.resolver.clone())
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Test-only: the resolver [`prepare_link_signers`] uses inside [`with_test_resolver`],
+    /// Test-only: the resolver [`current_resolver`] answers inside [`with_test_resolver`],
     /// in place of the one [`init`] puts in [`SERVICE`]. Scoped to one test's task, so a test
     /// can drive an entry point through the prepare step on a fake store without setting the
     /// process-wide `SERVICE` (a `OnceLock`) under every other test in the binary.
     static TEST_RESOLVER: Arc<Resolver>;
 }
 
-/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver in
-/// [`prepare_link_signers`].
+/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver
+/// ([`current_resolver`]).
 #[cfg(test)]
 pub(crate) async fn with_test_resolver<F: std::future::Future>(
     resolver: Arc<Resolver>,
@@ -870,70 +917,18 @@ mod tests {
     /// Adds a second device key to `log` at the next seq; the agent's d1 stays.
     fn add_device(log: &mut TestLog, seed: u8) {
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        use ad4m_identity_core::{DeviceKey, KeyLife};
+        let added = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let chain = log.chain();
         let device = DeviceKey {
             id: chain.state().next_device_id(),
-            sign: bot.key(),
+            sign: added.key(),
             enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 4_000_000_000,
-            }),
+            life: KeyLife::Bot,
         };
         let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
         cosign(&mut event, "m0", &log.master).unwrap();
         log.events.push(event);
-    }
-
-    /// The tick re-checks the links of each bot key whose scope expired since the last tick:
-    /// once, and never a key without a scope or one whose scope has not expired. The marks
-    /// the cache journaled answer the same after the key map dropped the log.
-    #[tokio::test]
-    async fn the_tick_rechecks_the_bot_keys_whose_scope_expired_since_the_last_one() {
-        use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
-        let mut log = TestLog::new(64);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[66; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[66; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1_500,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
-        let person = TestLog::new(65);
-        let cache = trusting();
-        accept_signed(&cache, &log.events).await;
-        accept_signed(&cache, &person.events).await;
-        let bot_signer = BTreeSet::from([format!("did:key:{}", bot.key())]);
-        assert!(
-            expired_signers(&cache, 0, 1_000).0.is_empty(),
-            "not expired yet"
-        );
-        assert_eq!(expired_signers(&cache, 1_000, 2_000).0, bot_signer);
-        assert!(
-            expired_signers(&cache, 2_000, 3_000).0.is_empty(),
-            "already rechecked"
-        );
-        assert_eq!(
-            expired_signers(&cache, 0, 3_000).0,
-            bot_signer,
-            "after a restart"
-        );
-        // The journaled mark still answers after the key map dropped the log, and names
-        // the log to read back.
-        cache.key_map().forget(&log.scid());
-        let (signers, logs) = expired_signers(&cache, 0, 3_000);
-        assert_eq!(signers, bot_signer, "the map forgot the log");
-        assert_eq!(logs, BTreeSet::from([log.scid()]));
     }
 
     /// After the receiver lags, the journaled marks name every key whose verdict changed —
@@ -978,13 +973,8 @@ mod tests {
         log.revoke_d1();
         accept_signed(&cache, &log.events).await;
         let key = log.device.key().to_string();
-        let rows_of_key = |cache: &KelCache| {
-            cache
-                .mark_rows()
-                .into_iter()
-                .filter(|r| r.1 == key && r.3.is_none())
-                .count()
-        };
+        let rows_of_key =
+            |cache: &KelCache| cache.mark_rows().into_iter().filter(|r| r.1 == key).count();
         assert_eq!(rows_of_key(&cache), 1, "one row for the revocation");
         // Evicted and read back: the load reports the revoked key again.
         for _ in 0..2 {
@@ -998,108 +988,28 @@ mod tests {
         );
     }
 
-    /// Change marks go once the lag sweep passed them, scope marks once the tick read their
-    /// expiry; `marked_expiring` answers exactly the due rows until then.
+    /// Marks go once the lag sweep passed them, and a later change is journaled afresh.
     #[tokio::test]
     async fn spent_marks_are_retired_and_the_rest_kept() {
-        use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::{BotScope, DeviceKey, KeyLife};
         let mut log = TestLog::new(81);
-        let bot = ed25519_dalek::SigningKey::from_bytes(&[82; 32]);
-        let chain = log.chain();
-        let device = DeviceKey {
-            id: chain.state().next_device_id(),
-            sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[82; 32]),
-            life: KeyLife::Bot(BotScope {
-                can: vec!["read".into()],
-                expires: 1_500,
-            }),
-        };
-        let mut event = add_unsigned(&chain, device, "offer", "co-sig").unwrap();
-        cosign(&mut event, "m0", &log.master).unwrap();
-        log.events.push(event);
         let cache = trusting();
         accept_signed(&cache, &log.events).await;
         log.revoke_d1();
         accept_signed(&cache, &log.events).await;
-        let bot_key = bot.key().to_string();
-        let scope_rows = |cache: &KelCache| {
-            cache
-                .mark_rows()
-                .into_iter()
-                .filter(|r| r.3.is_some())
-                .count()
-        };
-        assert_eq!(scope_rows(&cache), 1);
-        let changes = cache
-            .mark_rows()
-            .into_iter()
-            .filter(|r| r.3.is_none())
-            .count();
+        let changes = cache.mark_rows().len();
         assert!(changes > 0, "the revocation is journaled");
 
-        // marked_expiring answers exactly the due rows.
-        assert!(cache.marked_expiring(0, 1_499).unwrap().is_empty());
-        assert_eq!(
-            cache.marked_expiring(1_000, 2_000).unwrap(),
-            vec![(bot_key.clone(), log.scid())]
-        );
-        assert!(cache.marked_expiring(1_500, 2_000).unwrap().is_empty());
-
-        // The tick has not reached the expiry and no sweep ran: nothing goes.
-        assert_eq!(cache.retire_marks(0, 1_000).unwrap(), 0);
-        assert_eq!(cache.mark_rows().len(), changes + 1);
-        // The tick passed the expiry: the scope row goes, the change rows stay.
-        assert_eq!(cache.retire_marks(0, 1_500).unwrap(), 1);
-        assert_eq!(scope_rows(&cache), 0);
-        assert!(cache.marked_expiring(0, 3_000).unwrap().is_empty());
+        // No sweep ran: nothing goes.
+        assert_eq!(cache.retire_marks(0).unwrap(), 0);
         assert_eq!(cache.mark_rows().len(), changes);
-        // A sweep passed them: the change rows go; the journal is empty.
+        // A sweep passed them: the journal is empty.
         let (_, swept) = lag_scopes(&cache, BTreeSet::new(), 0).await;
-        retire_spent_marks(&cache, swept, 1_500);
+        retire_spent_marks(&cache, swept);
         assert!(cache.mark_rows().is_empty());
         // A later change is journaled afresh and found past the sweep's mark.
         cache.key_map().forget(&log.scid());
         cache.trusted(&log.scid()).await.unwrap();
         assert!(!cache.marked_since(swept).unwrap().is_empty());
-    }
-
-    /// A journal an earlier release wrote, with the same NULL-expiry mark many times, is
-    /// collapsed when the cache opens; the newest id of each mark stays, scope rows stay.
-    #[tokio::test]
-    async fn the_migration_collapses_duplicate_marks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ad4m_db.sqlite");
-        {
-            let old = rusqlite::Connection::open(&path).unwrap();
-            old.execute_batch(
-                "CREATE TABLE identity_key_marks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    multikey TEXT NOT NULL,
-                    scid TEXT NOT NULL,
-                    expires INTEGER,
-                    UNIQUE (multikey, scid, expires)
-                );
-                INSERT INTO identity_key_marks (multikey, scid, expires) VALUES
-                    ('k1', 's1', NULL), ('k2', 's1', NULL), ('k1', 's1', NULL),
-                    ('k1', 's1', 900), ('k1', 's1', NULL), ('k1', 's2', NULL);",
-            )
-            .unwrap();
-        }
-        let cache = on_file(&path, vec![store_key().multikey()]);
-        let rows = cache.mark_rows();
-        let key = |r: &(i64, String, String, Option<i64>)| (r.1.clone(), r.2.clone(), r.3);
-        assert_eq!(
-            rows.iter().map(key).collect::<Vec<_>>(),
-            vec![
-                ("k2".into(), "s1".into(), None),
-                ("k1".into(), "s1".into(), Some(900)),
-                ("k1".into(), "s1".into(), None),
-                ("k1".into(), "s2".into(), None),
-            ]
-        );
-        assert_eq!(rows[2].0, 5, "the newest duplicate stays");
     }
 
     /// The anchor of a bound agent is its log's trusted seq, read from the key map with no
@@ -1314,6 +1224,49 @@ mod tests {
         assert_eq!(overridden.check(), Ok(()));
     }
 
+    /// A production build takes its store from its seed only; a staging build keeps the settings.
+    #[test]
+    fn a_production_build_refuses_a_configured_store_and_a_staging_build_keeps_it() {
+        use ad4m_ldk::network::Network;
+        let seed = crate::runtime_service::IdentityStoreSeed {
+            url: "https://seed.store".into(),
+            keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
+        };
+        let seeded = IdentitySettings::from_config(&config(None, None), Some(&seed));
+        assert_eq!(seeded.check_for(Network::Production), Ok(()));
+        assert_eq!(seeded.check_for(Network::Staging), Ok(()));
+
+        let url =
+            IdentitySettings::from_config(&config(Some("https://other.store"), None), Some(&seed));
+        let err = url.check_for(Network::Production).unwrap_err();
+        assert!(
+            err.contains("storeUrl") && err.contains("production build"),
+            "{err}"
+        );
+        assert_eq!(url.check_for(Network::Staging), Ok(()));
+
+        let keys = IdentitySettings::from_config(
+            &config(
+                None,
+                Some(&["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]),
+            ),
+            Some(&seed),
+        );
+        let err = keys.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+
+        // An explicit empty list would replace the seed's keys with none: refused too, while a
+        // staging build keeps it.
+        let empty = IdentitySettings::from_config(&config(None, Some(&[])), Some(&seed));
+        assert!(empty.store_keys.is_empty() && empty.store_keys_set);
+        let err = empty.check_for(Network::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+        assert_eq!(empty.check_for(Network::Staging), Ok(()));
+        // Absent, the seed's keys stay.
+        assert!(!seeded.store_keys_set);
+        assert_eq!(seeded.store_keys, seed.keys);
+    }
+
     fn config(url: Option<&str>, keys: Option<&[&str]>) -> crate::config::Ad4mConfig {
         let mut config = crate::config::Ad4mConfig::unprepared();
         config.identity_store_url = url.map(String::from);
@@ -1490,6 +1443,53 @@ mod tests {
         }
     }
 
+    /// With no `public_origins` on a listener the network reaches (`localhost` off, or
+    /// TLS — that listener binds 0.0.0.0), `audiences` accepts no origin: key login is
+    /// refused until `public_origins` names the origins clients reach the executor at.
+    /// Loopback-only executors keep their own loopback origins, and a configured
+    /// `public_origins` counts on a network listener too.
+    #[test]
+    fn on_a_network_listener_without_public_origins_key_login_accepts_no_audience() {
+        let mut network = config(None, None);
+        network.port = Some(12000);
+        network.localhost = Some(false);
+        let settings = IdentitySettings::from_config(&network, None);
+        assert_eq!(settings.audiences(), Ok(key_login::Audiences::None));
+
+        // The TLS listener binds 0.0.0.0 even when `localhost` stays on.
+        network.localhost = Some(true);
+        network.tls = Some(crate::config::TlsConfig {
+            cert_file_path: "/cert".into(),
+            key_file_path: "/key".into(),
+            tls_port: 12001,
+        });
+        assert_eq!(
+            IdentitySettings::from_config(&network, None).audiences(),
+            Ok(key_login::Audiences::None)
+        );
+
+        // With `public_origins` they alone are the audiences, on a network listener too.
+        network.public_origins = Some(vec!["https://a.example".into()]);
+        assert_eq!(
+            IdentitySettings::from_config(&network, None).audiences(),
+            Ok(key_login::Audiences::Public(vec![
+                "https://a.example".into()
+            ]))
+        );
+
+        // A loopback-only executor keeps its own loopback origins on the API port.
+        let mut local = config(None, None);
+        local.port = Some(12000);
+        for localhost in [None, Some(true)] {
+            local.localhost = localhost;
+            assert_eq!(
+                IdentitySettings::from_config(&local, None).audiences(),
+                Ok(key_login::Audiences::loopback(12000)),
+                "{localhost:?}"
+            );
+        }
+    }
+
     /// A store key the executor cannot match against a head is refused before the executor
     /// starts, named in the error: the cache must never say it trusts a store it cannot check.
     #[test]
@@ -1497,7 +1497,7 @@ mod tests {
         let key = crate::identity::head::test_store_key::TestStoreKey::new(1).multikey();
         for source in [StoreSource::Config, StoreSource::Seed] {
             assert_eq!(check_store_keys(&[], source), Ok(()));
-            assert_eq!(check_store_keys(&[key.clone()], source), Ok(()));
+            assert_eq!(check_store_keys(std::slice::from_ref(&key), source), Ok(()));
             for bad in [
                 format!(" {key}"),
                 format!("did:key:{key}"),
