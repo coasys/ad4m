@@ -52,8 +52,24 @@ impl Executor {
             .tempdir()
             .expect("a temp folder");
         let data = root.path().join("data");
-        let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/js/bootstrapSeed.json");
-        assert!(seed.is_file(), "missing bootstrap seed {}", seed.display());
+        // The committed JS seed leaves `languageLanguageBundle` empty (the JS
+        // suite injects a bundle before init). `init` refuses that field, so
+        // this copy carries the same stub the other fixtures use.
+        let seed_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/js/bootstrapSeed.json");
+        assert!(
+            seed_src.is_file(),
+            "missing bootstrap seed {}",
+            seed_src.display()
+        );
+        let mut seed_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&seed_src).expect("read bootstrap seed"))
+                .expect("bootstrap seed is json");
+        seed_json["languageLanguageBundle"] =
+            json!("export async function init() { return {}; }\n");
+        let seed = root.path().join("bootstrapSeed.json");
+        std::fs::write(&seed, serde_json::to_string(&seed_json).expect("seed json"))
+            .expect("write bootstrap seed");
 
         let init = Command::new(EXECUTOR)
             .args(["init", "--data-path"])
