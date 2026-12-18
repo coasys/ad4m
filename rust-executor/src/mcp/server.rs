@@ -610,9 +610,8 @@ pub(crate) mod tests {
         };
 
         let result = start_tls_listener(&Some("cred".into()), false, plain_port, tls).await;
-        assert_eq!(
-            result.unwrap(),
-            false,
+        assert!(
+            !result.unwrap(),
             "a held port must degrade to Ok(false); Ok(true) means the bind \
              is still inside the spawned task (pre-fix), Err means cert I/O \
              happened before the bind (wrong ordering)"
@@ -858,6 +857,8 @@ pub(crate) mod tests {
 
     /// A plain MCP server on 127.0.0.1 and an initialized MCP session on it.
     pub(crate) async fn local_server_session(admin_credential: Option<Secret>) -> (String, String) {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let (port, _) = free_adjacent_ports();
         let config = McpServerConfig {

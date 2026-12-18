@@ -163,7 +163,7 @@ impl Drop for Registered {
 
 /// The walk tools find a perspective by its id.
 async fn register(p: &PerspectiveInstance) -> Registered {
-    let uuid = p.persisted.lock().await.uuid.clone();
+    let uuid = p.persisted.load().uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), p.clone());
     Registered(uuid)
 }
@@ -207,6 +207,7 @@ async fn pass_with_cursor(
         &DedupStrategy::default(),
         false,
         Some(model),
+        &[],
     )
     .await
     .expect("the pass")
@@ -423,6 +424,7 @@ async fn gated_pass(
         &DedupStrategy::default(),
         false,
         Some(model.clone()),
+        &[],
     )
     .await;
     let titles = graph_titles_lower(&p, &shapes).await;
@@ -521,6 +523,7 @@ async fn a_fallback_whose_batch_overflows_is_split_and_the_item_that_does_not_fi
         &DedupStrategy::default(),
         false,
         Some(model.clone()),
+        &[],
     )
     .await;
     let err = out.expect_err("a source that does not fit fails the pass");

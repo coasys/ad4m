@@ -1,12 +1,27 @@
 use super::types::*;
 use crate::config::get_global_config;
 use crate::wallet::wallet_backend;
-use deno_core::{anyhow::anyhow, error::AnyError};
+use anyhow::{anyhow, Error as AnyError};
 use jsonwebtoken::{encode, Algorithm, DecodingKey, EncodingKey, Header};
 
 /// Resolve the signing key name from global config.
 pub fn signing_key_name() -> String {
     get_global_config().signing_key_name()
+}
+
+/// The executor's DID: the `did:key` of its token signing key, the `iss` of every token it
+/// issues, and the `executor` a key statement names (its `audience` is the origin the client
+/// dialed).
+pub fn issuer_did() -> Result<String, AnyError> {
+    let backend = wallet_backend();
+    let name = signing_key_name();
+    backend
+        .get_did_document(&name)
+        .map(|doc| doc.id)
+        .ok_or(anyhow!(
+            "{} did not found. call createMainKey() first",
+            name
+        ))
 }
 
 /// Signs a token for `audience` that expires `expiration_time` seconds from now and names the
@@ -17,6 +32,41 @@ pub(crate) fn sign_token(
     audience: String,
     expiration_time: u64,
     sub: Option<String>,
+) -> Result<(String, Claims), AnyError> {
+    sign_token_with_id(audience, expiration_time, sub, None)
+}
+
+/// [`sign_token`] with `nonce` as the token's id (`None`: a fresh one). A renewal signs a new
+/// token for the grant it renews, so the token names that grant.
+pub(crate) fn sign_token_with_id(
+    audience: String,
+    expiration_time: u64,
+    sub: Option<String>,
+    nonce: Option<String>,
+) -> Result<(String, Claims), AnyError> {
+    sign_claims(nonce, |issuer| {
+        Claims::new(issuer, audience, expiration_time, sub)
+    })
+}
+
+/// [`sign_token_with_id`] for a token expiring at `expires_at` (Unix seconds) exactly: a
+/// renewal signs the expiry the grant got, so the token and the answered `expiresAt` are one
+/// value whatever the renewal's store read took.
+pub(crate) fn sign_token_expiring_at(
+    audience: String,
+    expires_at: u64,
+    sub: Option<String>,
+    nonce: Option<String>,
+) -> Result<(String, Claims), AnyError> {
+    sign_claims(nonce, |issuer| {
+        Claims::expiring_at(issuer, audience, expires_at, sub)
+    })
+}
+
+/// Signs claims built from the issuer DID, with `nonce` as the id (`None`: a fresh one).
+fn sign_claims(
+    nonce: Option<String>,
+    claims: impl FnOnce(String) -> Claims,
 ) -> Result<(String, Claims), AnyError> {
     let backend = wallet_backend();
     let name = signing_key_name();
@@ -38,7 +88,10 @@ pub(crate) fn sign_token(
         name
     ))?;
 
-    let claims = Claims::new(did_document.id, audience, expiration_time, sub);
+    let mut claims = claims(did_document.id);
+    if let Some(nonce) = nonce {
+        claims = claims.with_nonce(nonce);
+    }
 
     let token = encode(
         &Header::default(),
@@ -47,6 +100,22 @@ pub(crate) fn sign_token(
     )?;
 
     Ok((token, claims))
+}
+
+/// HS256 validation with jsonwebtoken 8's audience rule on every target: a token's `aud` is
+/// checked only against an expected audience, and none is set. jsonwebtoken 10 (the wasm32
+/// build) instead rejects every token that carries an `aud` when none is expected, and every
+/// token this executor signs carries one.
+#[cfg(not(target_arch = "wasm32"))]
+fn hs256_validation() -> jsonwebtoken::Validation {
+    jsonwebtoken::Validation::new(Algorithm::HS256)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hs256_validation() -> jsonwebtoken::Validation {
+    let mut validation = jsonwebtoken::Validation::new(Algorithm::HS256);
+    validation.validate_aud = false;
+    validation
 }
 
 pub fn decode_jwt(token: String) -> Result<Claims, AnyError> {
@@ -71,7 +140,7 @@ pub fn decode_jwt(token: String) -> Result<Claims, AnyError> {
     let result = jsonwebtoken::decode::<Claims>(
         &token,
         &DecodingKey::from_secret(secret_key.as_slice()),
-        &jsonwebtoken::Validation::new(Algorithm::HS256),
+        &hs256_validation(),
     )?;
 
     Ok(result.claims)
@@ -83,12 +152,22 @@ pub fn decode_jwt(token: String) -> Result<Claims, AnyError> {
 /// id, and the operator may revoke it while the wallet is locked. Revoking needs the grant,
 /// which only a token this executor issued has.
 /// `None` when the token does not parse.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_stored_claims(token: &str) -> Option<Claims> {
-    let mut validation = jsonwebtoken::Validation::new(Algorithm::HS256);
+    let mut validation = hs256_validation();
     validation.insecure_disable_signature_validation();
     validation.validate_exp = false;
     validation.required_spec_claims.clear();
     jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_secret(&[]), &validation)
+        .ok()
+        .map(|data| data.claims)
+}
+
+// jsonwebtoken 10's insecure decode: the claims of a token with no signature or
+// claim validation at all, the same answer the native path above gives.
+#[cfg(target_arch = "wasm32")]
+pub fn read_stored_claims(token: &str) -> Option<Claims> {
+    jsonwebtoken::dangerous::insecure_decode::<Claims>(token)
         .ok()
         .map(|data| data.claims)
 }

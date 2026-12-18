@@ -3,7 +3,7 @@ use std::process::Command;
 fn main() {
     // Capture git commit information
     let git_hash = Command::new("git")
-        .args(&["rev-parse", "--short", "HEAD"])
+        .args(["rev-parse", "--short", "HEAD"])
         .output()
         .ok()
         .and_then(|output| String::from_utf8(output.stdout).ok())
@@ -11,7 +11,7 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
 
     let git_dirty = Command::new("git")
-        .args(&["diff", "--quiet"])
+        .args(["diff", "--quiet"])
         .status()
         .map(|status| !status.success())
         .unwrap_or(false);

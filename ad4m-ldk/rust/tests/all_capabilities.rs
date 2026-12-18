@@ -48,6 +48,15 @@ impl PerspectiveSyncCapability for Full {
     }
 }
 
+impl PerspectiveMissingCapability for Full {
+    fn perspective_sync_missing(
+        &mut self,
+        _links: Vec<LinkExpression>,
+    ) -> LanguageResult<Option<Vec<LinkExpression>>> {
+        Ok(None)
+    }
+}
+
 impl PerspectiveQueryCapability for Full {
     fn perspective_query_supported_kinds(&self) -> Vec<String> {
         Vec::new()
@@ -88,6 +97,20 @@ impl TelepresenceCapability for Full {
     }
 }
 
+impl MountCapability for Full {
+    fn mount_shapes(&mut self) -> LanguageResult<MountShapes> {
+        Ok(MountShapes {
+            version: "1".into(),
+            shapes: Vec::new(),
+        })
+    }
+    async fn mount_snapshot(&mut self) -> LanguageResult<MountSnapshot> {
+        Ok(MountSnapshot {
+            entries: Vec::new(),
+        })
+    }
+}
+
 impl LanguageSourceCapability for Full {
     async fn language_get_source(&mut self, _address: Address) -> LanguageResult<String> {
         Ok(String::new())
@@ -103,8 +126,8 @@ impl HolochainSignalHandler for Full {
 ad4m_language! {
     language: Full,
     capabilities: [
-        expression, perspective_commit, perspective_sync, perspective_query,
-        peers, language_source, telepresence,
+        expression, perspective_commit, perspective_sync, perspective_missing, perspective_query,
+        peers, language_source, telepresence, mount,
     ],
     holochain_signal: true,
 }

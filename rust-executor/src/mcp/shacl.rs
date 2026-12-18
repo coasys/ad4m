@@ -8,13 +8,13 @@
 
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::{LinkQuery, LinkStatus};
+use crate::types::LinkStatus;
 
 /// A SHACL subject class with its properties and metadata.
 ///
 /// Contains enough information to construct SPARQL subscription queries
 /// and generate dynamic MCP tools without hardcoding type-specific predicates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaclClass {
     /// Class name (e.g., "Channel", "Message", "Task")
     pub name: String,
@@ -22,29 +22,29 @@ pub struct ShaclClass {
     pub name_lower: String,
     /// Properties defined on this class
     pub properties: Vec<ShaclProperty>,
-    /// The SHACL shape URI (the target of ad4m://shacl_shape_uri link)
+    /// The SHACL shape URI (the target of the class's `ad4m://shape` link)
     pub shape_uri: Option<String>,
-    /// All predicate URIs used by this class's properties (derived from sh://path).
+    /// All predicate URIs used by this class's properties (derived from http://www.w3.org/ns/shacl#path).
     /// Useful for constructing targeted subscription queries.
     pub all_predicates: Vec<String>,
 }
 
 /// A property on a SHACL subject class
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaclProperty {
     /// Property name (e.g., "name", "content", "status")
     pub name: String,
     /// Whether this is a collection (max_count > 1) or a scalar property
     pub is_collection: bool,
-    /// The predicate URI used in links for this property (from sh://path)
+    /// The predicate URI used in links for this property (from http://www.w3.org/ns/shacl#path)
     pub predicate: Option<String>,
-    /// SHACL datatype constraint (e.g., "xsd://string", "xsd://dateTime")
+    /// SHACL datatype constraint (e.g., "http://www.w3.org/2001/XMLSchema#string", "http://www.w3.org/2001/XMLSchema#dateTime")
     pub datatype: Option<String>,
-    /// Minimum cardinality (sh://minCount)
+    /// Minimum cardinality (http://www.w3.org/ns/shacl#minCount)
     pub min_count: Option<u32>,
-    /// Maximum cardinality (sh://maxCount)
+    /// Maximum cardinality (http://www.w3.org/ns/shacl#maxCount)
     pub max_count: Option<u32>,
-    /// Node kind (e.g., "sh://IRI", "sh://Literal")
+    /// Node kind (e.g., "http://www.w3.org/ns/shacl#IRI", "http://www.w3.org/ns/shacl#Literal")
     pub node_kind: Option<String>,
     /// Pre-computed getter expression for reading this property/relation.
     /// For relations with a target model, this encodes conformance filtering.
@@ -55,7 +55,7 @@ pub struct ShaclProperty {
     /// Sole selector of storage mode (`ad4m://resolveLanguage`):
     ///   - `None`             → deterministic typed literal (fast path).
     ///   - `Some("literal")`  → signed envelope on the built-in literal
-    ///                          language.
+    ///     language.
     ///   - `Some(<addr>)`     → expression on that custom language.
     pub resolve_language: Option<String>,
     /// Natural-language hint describing this property (or relation's) meaning.
@@ -104,7 +104,8 @@ impl ShaclProperty {
     /// Human-readable type description for tool documentation
     pub fn type_description(&self) -> String {
         let base = if let Some(ref dt) = self.datatype {
-            dt.replace("xsd://", "").replace("xsd:", "")
+            dt.replace("http://www.w3.org/2001/XMLSchema#", "")
+                .replace("xsd:", "")
         } else if let Some(ref nk) = self.node_kind {
             if nk.contains("IRI") {
                 "URI reference".to_string()
@@ -128,7 +129,7 @@ impl ShaclProperty {
 /// memoized, so repeated MCP tool generation runs are O(class count) rather
 /// than O(class count × predicate count) against the store.
 pub async fn load_classes(perspective: &PerspectiveInstance) -> Vec<ShaclClass> {
-    let class_names = match perspective.get_subject_classes_from_shacl().await {
+    let class_names = match perspective.class_names() {
         Ok(names) => names,
         Err(_) => return vec![],
     };
@@ -153,14 +154,15 @@ pub async fn load_class(perspective: &PerspectiveInstance, class_name: &str) -> 
     Some(shape_to_shacl_class(class_name, &shape))
 }
 
-/// Extract property information from a SHACL shape (convenience wrapper)
+/// The properties of `class_name`'s shape (none for an unknown class).
 pub async fn load_class_properties(
     perspective: &PerspectiveInstance,
     class_name: &str,
 ) -> Vec<ShaclProperty> {
-    load_class_properties_with_uri(perspective, class_name)
+    load_class(perspective, class_name)
         .await
-        .0
+        .map(|class| class.properties)
+        .unwrap_or_default()
 }
 
 /// Translate a `ModelShape` (the canonical in-memory representation derived
@@ -174,7 +176,7 @@ fn shape_to_shacl_class(class_name: &str, shape: &ModelShape) -> ShaclClass {
             let datatype = p.datatype.clone();
             let is_collection = p.is_collection;
             let node_kind = if shape.include_relations.iter().any(|r| r.name == p.name) {
-                Some("sh://IRI".to_string())
+                Some("http://www.w3.org/ns/shacl#IRI".to_string())
             } else {
                 None
             };
@@ -231,314 +233,38 @@ fn shape_to_shacl_class(class_name: &str, shape: &ModelShape) -> ShaclClass {
     }
 }
 
-/// Extract property information from a SHACL shape, also returning the shape URI
-pub async fn load_class_properties_with_uri(
+/// The classes whose shape read fails as if the store errored: the seam the
+/// `instance_create` locality tests fail the read through. Keyed by class
+/// name and cleared by the test, so one test's failure never reaches another's.
+#[cfg(test)]
+pub(crate) static LOCAL_LOOKUP_FAILS_FOR: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+/// The shape of `class_name` for a locality decision: `Ok(None)` when no class
+/// of that name is registered, `Err` when the read itself failed.
+fn shape_for_locality(
     perspective: &PerspectiveInstance,
     class_name: &str,
-) -> (Vec<ShaclProperty>, Option<String>) {
-    // Try both URL-encoded and raw formats (Flux uses raw, Rust Literal encodes)
-    let encoded = ad4m_client::literal::Literal::from_string(format!("shacl://{}", class_name))
-        .to_url()
-        .unwrap_or_else(|_| format!("literal:string:shacl://{}", class_name));
-    let raw = format!("literal:string:shacl://{}", class_name);
-    let mut shape_links = match perspective
-        .get_links(&LinkQuery {
-            source: Some(encoded),
-            predicate: Some("ad4m://shacl_shape_uri".to_string()),
-            ..Default::default()
-        })
-        .await
+) -> Result<Option<std::sync::Arc<ModelShape>>, anyhow::Error> {
+    #[cfg(test)]
+    if LOCAL_LOOKUP_FAILS_FOR
+        .lock()
+        .unwrap()
+        .as_deref()
+        .is_some_and(|fails| fails == class_name)
     {
-        Ok(links) => links,
-        Err(_) => return (vec![], None),
-    };
-    if shape_links.is_empty() {
-        shape_links = match perspective
-            .get_links(&LinkQuery {
-                source: Some(raw),
-                predicate: Some("ad4m://shacl_shape_uri".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) => links,
-            Err(_) => return (vec![], None),
-        };
+        return Err(anyhow::anyhow!("injected locality lookup failure"));
     }
-
-    if shape_links.is_empty() {
-        return (vec![], None);
-    }
-
-    let shape_uri = &shape_links[0].data.target;
-    let prop_links = match perspective
-        .get_links(&LinkQuery {
-            source: Some(shape_uri.clone()),
-            predicate: Some("sh://property".to_string()),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(links) => links,
-        Err(_) => return (vec![], None),
-    };
-
-    let mut properties = Vec::new();
-    for prop_link in &prop_links {
-        let prop_uri = &prop_link.data.target;
-        let prop_name = prop_uri
-            .rsplit_once('.')
-            .map(|(_, name)| name.to_string())
-            .unwrap_or_else(|| prop_uri.clone());
-
-        let is_collection = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("rdf://type".to_string()),
-                target: Some("ad4m://CollectionShape".to_string()),
-                ..Default::default()
-            })
-            .await
+    match perspective.get_shape(class_name) {
+        Ok(shape) => Ok(Some(shape)),
+        Err(e)
+            if e.downcast_ref::<crate::perspectives::model_query::MissingShape>()
+                .is_some() =>
         {
-            Ok(links) => !links.is_empty(),
-            Err(_) => false,
-        };
-
-        // Get the predicate URI (sh://path link)
-        let predicate = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("sh://path".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => Some(links[0].data.target.clone()),
-            _ => None,
-        };
-
-        // Get datatype constraint (sh://datatype)
-        let datatype = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("sh://datatype".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => Some(links[0].data.target.clone()),
-            _ => None,
-        };
-
-        // Get min/max count (sh://minCount, sh://maxCount)
-        let min_count = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("sh://minCount".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => {
-                ad4m_client::literal::Literal::from_url(links[0].data.target.clone())
-                    .ok()
-                    .and_then(|l| l.get().ok())
-                    .and_then(|v| v.to_string().parse::<u32>().ok())
-            }
-            _ => None,
-        };
-
-        let max_count = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("sh://maxCount".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => {
-                ad4m_client::literal::Literal::from_url(links[0].data.target.clone())
-                    .ok()
-                    .and_then(|l| l.get().ok())
-                    .and_then(|v| v.to_string().parse::<u32>().ok())
-            }
-            _ => None,
-        };
-
-        // Get node kind (sh://nodeKind)
-        let node_kind = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("sh://nodeKind".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => Some(links[0].data.target.clone()),
-            _ => None,
-        };
-
-        // Get getter expression (ad4m://getter)
-        let getter = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("ad4m://getter".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => {
-                let raw = links[0].data.target.clone();
-                Some(
-                    raw.strip_prefix("literal://string:")
-                        .or_else(|| raw.strip_prefix("literal:string:"))
-                        .unwrap_or(&raw)
-                        .to_string(),
-                )
-            }
-            _ => None,
-        };
-
-        // Get target shape class (sh://class)
-        let class_uri = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("sh://class".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => Some(links[0].data.target.clone()),
-            _ => None,
-        };
-
-        // Get resolveLanguage (ad4m://resolveLanguage) — the general language selector.
-        let resolve_language = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("ad4m://resolveLanguage".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => {
-                let target = &links[0].data.target;
-                let val = target
-                    .strip_prefix("literal://string:")
-                    .or_else(|| target.strip_prefix("literal:string:"))
-                    .unwrap_or(target);
-                let decoded = urlencoding::decode(val).unwrap_or_default();
-                Some(decoded.to_string())
-            }
-            _ => None,
-        };
-
-        // Interpretation hint (ad4m://interpretation_hint) — natural-language
-        // meaning for this property/relation, used by the harness's tool
-        // schema generation to explain what a predicate is for.
-        let interpretation_hint = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("ad4m://interpretation_hint".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => {
-                let target = &links[0].data.target;
-                let raw = target
-                    .strip_prefix("literal://string:")
-                    .or_else(|| target.strip_prefix("literal:string:"))
-                    .unwrap_or(target);
-                Some(urlencoding::decode(raw).unwrap_or_default().to_string())
-            }
-            _ => None,
-        };
-
-        // `ad4m://local` — executor-private storage for this property's
-        // links. Read here as well as in `load_shape`, because this
-        // link-walking path is what the dynamic per-class tools resolve
-        // against; missing it would leave them writing Shared links for a
-        // property the shape declares local.
-        let local = match perspective
-            .get_links(&LinkQuery {
-                source: Some(prop_uri.clone()),
-                predicate: Some("ad4m://local".to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(links) if !links.is_empty() => links[0]
-                .data
-                .target
-                .rsplit(':')
-                .next()
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
-            _ => false,
-        };
-
-        properties.push(ShaclProperty {
-            name: prop_name,
-            is_collection,
-            predicate,
-            datatype,
-            min_count,
-            max_count,
-            node_kind,
-            getter,
-            class: class_uri,
-            resolve_language,
-            interpretation_hint,
-            local,
-        });
-    }
-
-    (properties, Some(shape_uri.clone()))
-}
-
-/// Find the original-cased class name from a lowercase name
-pub async fn find_class_name(
-    perspective: &PerspectiveInstance,
-    class_name_lower: &str,
-) -> Option<String> {
-    let class_names = match perspective.get_subject_classes_from_shacl().await {
-        Ok(names) => names,
-        Err(_) => return None,
-    };
-
-    for name in &class_names {
-        if name.to_lowercase() == class_name_lower {
-            return Some(name.clone());
+            Ok(None)
         }
+        Err(e) => Err(e),
     }
-
-    // Fallback: direct link query for non-standard URIs
-    let class_links = match perspective
-        .get_links(&LinkQuery {
-            predicate: Some("rdf://type".to_string()),
-            target: Some("ad4m://SubjectClass".to_string()),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(links) => links,
-        Err(_) => return None,
-    };
-
-    for link in &class_links {
-        let name = link
-            .data
-            .source
-            .split("://")
-            .last()
-            .unwrap_or(&link.data.source);
-        if name.to_lowercase() == class_name_lower {
-            return Some(name.to_string());
-        }
-    }
-
-    None
 }
 
 /// Resolve a property name to its predicate URI for a given class.
@@ -601,7 +327,19 @@ pub async fn resolve_property_link_status(
     class_name: &str,
     property_name: &str,
 ) -> LinkStatus {
-    let properties = load_class_properties(perspective, class_name).await;
+    // A shape read that fails (not one that finds no class) answers `Local`: a
+    // write the executor cannot see declared private must not be gossiped.
+    let properties = match shape_for_locality(perspective, class_name) {
+        Ok(Some(shape)) => shape_to_shacl_class(class_name, &shape).properties,
+        Ok(None) => vec![],
+        Err(e) => {
+            log::warn!(
+                "the shape read for `{class_name}` failed ({e}); treating `{property_name}` as \
+                 local, so its next write stays on this executor"
+            );
+            return LinkStatus::Local;
+        }
+    };
     let prop_lower = property_name.to_lowercase();
     let is_local = properties
         .iter()
@@ -613,37 +351,4 @@ pub async fn resolve_property_link_status(
     } else {
         LinkStatus::Shared
     }
-}
-
-/// Resolve a property's resolve_language (the general expression-language
-/// selector) for a given class. Returns `Ok(Some(language))` if set, `Ok(None)`
-/// if the property exists but has no resolve language, or `Err` if the
-/// class/property is not found. Matching is case-insensitive because dynamic
-/// tool names are lowercased.
-#[allow(dead_code)]
-pub async fn resolve_property_resolve_language(
-    perspective: &PerspectiveInstance,
-    class_name: &str,
-    property_name: &str,
-) -> Result<Option<String>, String> {
-    let properties = load_class_properties(perspective, class_name).await;
-    if properties.is_empty() {
-        return Err(format!("No SHACL shape found for class '{}'", class_name));
-    }
-    let prop_lower = property_name.to_lowercase();
-    for prop in &properties {
-        if prop.name == property_name || prop.name.to_lowercase() == prop_lower {
-            return Ok(prop.resolve_language.clone());
-        }
-    }
-    Err(format!(
-        "Property '{}' not found in class '{}'. Available properties: {}",
-        property_name,
-        class_name,
-        properties
-            .iter()
-            .map(|p| p.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
 }

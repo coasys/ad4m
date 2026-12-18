@@ -1,0 +1,54 @@
+name: Nightly trigger
+
+# Starts the CircleCI `nightly-llm-e2e` pipeline (`run-nightly-llm: true`) on `dev` every night.
+# CircleCI's own scheduled-pipeline triggers (Project Settings -> Triggers) are not in the repository,
+# do not show in the API, and stopped firing without a sign (no pipeline on 29 and 30 Nov, and 1 Dec).
+# This schedule lives in the repository and a missed night shows as a red run here.
+#
+# Needs, under Settings -> Secrets and variables -> Actions:
+#   secret   CIRCLECI_TOKEN                a CircleCI personal API token that may start pipelines
+#   variable CIRCLECI_NIGHTLY_DEFINITION_ID  the pipeline definition id (Project Settings -> Pipelines)
+# Without them the run fails and says which one is missing.
+#
+# A second trigger for the same night is harmless: every nightly job has a serial group, so the
+# second pipeline waits for the first, and `coasys-spaces` and `feed-scale` halt green on a commit
+# they already measured. Delete any CircleCI trigger that sets `run-dev-2-hourly`: that parameter
+# no longer exists, and CircleCI refuses such a pipeline.
+on:
+  schedule:
+    # 03:06 UTC. GitHub may start a scheduled run late, never early.
+    - cron: '6 3 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  start-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start the nightly pipeline on CircleCI
+        env:
+          CIRCLECI_TOKEN: ${{ secrets.CIRCLECI_TOKEN }}
+          DEFINITION_ID: ${{ vars.CIRCLECI_NIGHTLY_DEFINITION_ID }}
+        run: |
+          [ -n "$CIRCLECI_TOKEN" ] || { echo "::error::The secret CIRCLECI_TOKEN is not set."; exit 1; }
+          [ -n "$DEFINITION_ID" ] || { echo "::error::The variable CIRCLECI_NIGHTLY_DEFINITION_ID is not set."; exit 1; }
+          body="$(printf '{"definition_id":"%s","config":{"branch":"dev"},"checkout":{"branch":"dev"},"parameters":{"run-nightly-llm":true}}' "$DEFINITION_ID")"
+          # The API answers 5xx now and then: three tries, then fail. A 4xx fails at once.
+          for try in 1 2 3; do
+            code="$(curl -sS -o response.json -w '%{http_code}' -X POST \
+              "https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj/W84Q4MGGTeZwizersNwxB4/pipeline/run" \
+              -H "Circle-Token: $CIRCLECI_TOKEN" -H 'content-type: application/json' \
+              -d "$body")" || code=000
+            case "$code" in
+              # 201 is a created pipeline. 200 means CircleCI created none (for example a
+              # CI-skip commit), so it is no nightly.
+              201) echo "Started: $(cat response.json)"; exit 0 ;;
+              200) echo "::error::CircleCI created no pipeline: $(cat response.json)"; exit 1 ;;
+              5??|000) echo "CircleCI answered $code (attempt $try of 3)"; sleep 30 ;;
+              *) echo "::error::CircleCI answered $code: $(cat response.json)"; exit 1 ;;
+            esac
+          done
+          echo "::error::CircleCI did not start the pipeline after 3 tries."
+          exit 1

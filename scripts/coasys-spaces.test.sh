@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the decisions in scripts/coasys-spaces.sh that need no build and no network: taking the
-# executor from the publish dir (the layout the build job's "Publish the executor on this host"
-# step writes), refusing one that does not match its manifest, skipping a commit pair that already
+# executor from the publish dir (the layout the publish-executor job's "Publish the executor on
+# this host" step writes), refusing one that does not match its manifest, skipping a commit pair that already
 # passed, and the model server check. A fake executor, a local git repository as WE and a small
 # Node server as the model server; about two seconds.
 # Run: bash scripts/coasys-spaces.test.sh

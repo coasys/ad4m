@@ -116,13 +116,13 @@ pub fn create_user(email: &str, password: &str) -> Result<String, String> {
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
         let backend = crate::db_backend::db_backend();
-        if let Ok(Some(_)) = backend.get("shared:platform", "users", email) {
+        if let Ok(Some(_)) = backend.get(SHARED_NAMESPACE, SHARED_EMAIL_INDEX, email) {
             return Err("User already exists".to_string());
         }
     }
 
     // The agent's key, named by its DID
-    let did = AgentService::create_managed_agent_key(email)
+    let did = AgentService::create_managed_agent_key(Some(email))
         .map_err(|e| format!("Failed to create user key: {}", e))?;
 
     // Save wallet
@@ -138,19 +138,26 @@ pub fn create_user(email: &str, password: &str) -> Result<String, String> {
 
     // Add user to local DB
     crate::db_backend::db_backend()
-        .add_user_prehashed(email, &did, &password_hash)
+        .add_user_prehashed(&did, Some(email), Some(&password_hash))
         .map_err(|e| format!("Failed to add user: {}", e))?;
 
     // Also store in shared DB for cross-executor access
     if config.db_backend.as_deref() == Some("shared") {
         let backend = crate::db_backend::db_backend();
         let user_data = serde_json::json!({
-            "username": email,
+            "email": email,
             "did": &did,
             "password_hash": &password_hash,
         });
-        if let Err(e) = backend.upsert("shared:platform", "users", email, user_data) {
+        if let Err(e) = backend.upsert(SHARED_NAMESPACE, SHARED_USERS, &did, user_data) {
             log::warn!("Failed to sync user to shared DB: {}", e);
+        } else if let Err(e) = backend.upsert(
+            SHARED_NAMESPACE,
+            SHARED_EMAIL_INDEX,
+            email,
+            serde_json::json!({ "did": &did }),
+        ) {
+            log::warn!("Failed to index the user's email in the shared DB: {}", e);
         }
     }
 
@@ -179,6 +186,7 @@ pub fn generate_user_jwt(email: &str, app_name: &str) -> Result<String, String> 
         auth_info,
         None,
         DEFAULT_TOKEN_VALID_PERIOD,
+        None,
     )
     .map(|(token, _)| token)
     .map_err(|e| format!("Failed to generate token: {}", e))
@@ -235,15 +243,34 @@ pub fn verify_credentials(email: &str, password: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The record of `email` in the shared database, on an executor that has one.
+/// One namespace for every executor of a shared database, whatever its own agent DID.
+const SHARED_NAMESPACE: &str = "shared:platform";
+/// The shared account records, keyed by the managed agent's DID.
+const SHARED_USERS: &str = "users";
+/// The shared email index: email -> `{ "did": ... }`, for the accounts that have an email.
+const SHARED_EMAIL_INDEX: &str = "user_emails";
+
+/// The record of the user `email` in the shared database, on an executor that has one: the
+/// account record the email index points to.
 fn shared_user_record(email: &str) -> Result<Option<serde_json::Value>, String> {
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() != Some("shared") {
         return Ok(None);
     }
-    crate::db_backend::db_backend()
-        .get("shared:platform", "users", email)
-        .map_err(|e| format!("Shared DB lookup failed: {}", e))
+    let backend = crate::db_backend::db_backend();
+    let lookup = |e: anyhow::Error| format!("Shared DB lookup failed: {}", e);
+    let Some(index) = backend
+        .get(SHARED_NAMESPACE, SHARED_EMAIL_INDEX, email)
+        .map_err(lookup)?
+    else {
+        return Ok(None);
+    };
+    let Some(did) = index.get("did").and_then(|d| d.as_str()) else {
+        return Ok(None);
+    };
+    backend
+        .get(SHARED_NAMESPACE, SHARED_USERS, did)
+        .map_err(lookup)
 }
 
 /// The DID of the user `email` in the shared database, read without adopting the user: for
@@ -263,8 +290,8 @@ pub fn shared_did_for_email(email: &str) -> Option<String> {
 /// ([`adopt_shared_user`] refuses such a record). Reads only.
 fn shared_record_did(email: &str, record: Option<&serde_json::Value>) -> Option<String> {
     let did = record?.get("did")?.as_str().filter(|did| !did.is_empty())?;
-    match AgentService::email_for_did(did) {
-        Ok(owner) if owner != email => None,
+    match crate::db_backend::db_backend().get_user_by_did(did) {
+        Ok(Some(owner)) if owner.email.as_deref() != Some(email) => None,
         _ => Some(did.to_string()),
     }
 }
@@ -273,17 +300,15 @@ fn shared_record_did(email: &str, record: Option<&serde_json::Value>) -> Option<
 /// executor with a shared database, and returns the DID of the user's agent. `None` when
 /// there is no shared database or no such user there. A user created on another executor
 /// reaches this one only this way.
-pub fn import_user_from_shared_db(
-    email: &str,
-) -> Result<Option<String>, deno_core::error::AnyError> {
-    let Some(user_data) = shared_user_record(email).map_err(deno_core::anyhow::Error::msg)? else {
+pub fn import_user_from_shared_db(email: &str) -> Result<Option<String>, anyhow::Error> {
+    let Some(user_data) = shared_user_record(email).map_err(anyhow::Error::msg)? else {
         return Ok(None);
     };
     let did = user_data.get("did").and_then(|d| d.as_str()).unwrap_or("");
     let stored_hash = user_data
         .get("password_hash")
         .and_then(|h| h.as_str())
-        .unwrap_or("");
+        .filter(|hash| !hash.is_empty());
     if did.is_empty() {
         return Ok(None);
     }
@@ -297,22 +322,24 @@ pub fn import_user_from_shared_db(
 fn adopt_shared_user(
     email: &str,
     did: &str,
-    stored_hash: &str,
-) -> Result<String, deno_core::error::AnyError> {
-    if let Err(e) = crate::db_backend::db_backend().add_user_prehashed(email, did, stored_hash) {
+    stored_hash: Option<&str>,
+) -> Result<String, anyhow::Error> {
+    if let Err(e) =
+        crate::db_backend::db_backend().add_user_prehashed(did, Some(email), stored_hash)
+    {
         log::warn!("Failed to import user to local DB: {}", e);
     }
     let local = crate::db_backend::db_backend()
         .get_user(email)
         .map_err(|_| {
-            deno_core::anyhow::anyhow!(
+            anyhow::anyhow!(
                 "The shared record of {} names the agent {}, which is not this user's here",
                 email,
                 did
             )
         })?;
     if local.did != did {
-        return Err(deno_core::anyhow::anyhow!(
+        return Err(anyhow::anyhow!(
             "The shared record of {} names the agent {}, but the local account holds {}",
             email,
             did,
@@ -341,7 +368,7 @@ pub fn login_user(email: &str, password: &str, app_name: &str) -> Result<String,
 /// that (past the client's 30 s RPC timeout on a loaded node). The stored profile is what
 /// reads of the agent need; `publish_agent_to_language` reads it under its lock, so a profile
 /// update made right after still wins.
-pub fn init_user_profile(did: &str) -> Result<tokio::task::JoinHandle<()>, String> {
+pub fn init_user_profile(did: &str) -> Result<crate::rt::JoinHandle<()>, String> {
     use crate::agent::{AgentContext, AgentService};
     use crate::types::domain::{Agent, Perspective as DomainPerspective};
 
@@ -354,7 +381,7 @@ pub fn init_user_profile(did: &str) -> Result<tokio::task::JoinHandle<()>, Strin
         .map_err(|e| format!("Failed to store user agent profile: {}", e))?;
 
     let ctx = AgentContext::managed(did.to_string());
-    Ok(tokio::spawn(async move {
+    Ok(crate::rt::spawn(async move {
         if let Err(e) = AgentService::publish_agent_to_language(&ctx).await {
             log::warn!("Failed to publish new user to agent language: {}", e);
         }
@@ -463,19 +490,22 @@ mod tests {
         setup();
         let victim = "did:key:z6MkSharedVictim";
         crate::db_backend::db_backend()
-            .add_user("victim@example.org", victim, "pw")
+            .add_user(victim, Some("victim@example.org"), Some("pw"))
             .unwrap();
 
-        assert!(adopt_shared_user("other@example.org", victim, "hash").is_err());
+        assert!(adopt_shared_user("other@example.org", victim, Some("hash")).is_err());
         assert!(crate::db_backend::db_backend()
             .get_user("other@example.org")
             .is_err());
-        assert!(
-            adopt_shared_user("victim@example.org", "did:key:z6MkSomeoneElse", "hash").is_err()
-        );
+        assert!(adopt_shared_user(
+            "victim@example.org",
+            "did:key:z6MkSomeoneElse",
+            Some("hash")
+        )
+        .is_err());
 
         assert_eq!(
-            adopt_shared_user("new@example.org", "did:key:z6MkSharedNew", "hash").unwrap(),
+            adopt_shared_user("new@example.org", "did:key:z6MkSharedNew", Some("hash")).unwrap(),
             "did:key:z6MkSharedNew"
         );
     }
@@ -487,7 +517,7 @@ mod tests {
         setup();
         let victim = "did:key:z6MkPeekVictim";
         crate::db_backend::db_backend()
-            .add_user("peek-victim@example.org", victim, "pw")
+            .add_user(victim, Some("peek-victim@example.org"), Some("pw"))
             .unwrap();
         let users = || crate::db_backend::db_backend().list_users().unwrap().len();
         let before = users();

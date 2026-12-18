@@ -143,10 +143,9 @@ async fn rejecting_our_own_settled_vote_regresses_the_state() {
         derived.settled
     );
     assert!(
-        f.links_by_predicate(&proposal)
+        !f.links_by_predicate(&proposal)
             .await
-            .get(ACCEPTED_BY_PREDICATE)
-            .is_none(),
+            .contains_key(ACCEPTED_BY_PREDICATE),
         "our acceptedBy link is gone; Bob's proposal links are untouched"
     );
     let retractions: Vec<_> = links_of(&f, &proposal)
@@ -189,6 +188,7 @@ async fn reject_leaves_a_forged_link_claiming_our_did_alone() {
                 proof: crate::types::ExpressionProof {
                     key: format!("{me}#key"),
                     signature: "not-a-signature".to_string(),
+                    anchor: None,
                 },
                 status: Some(LinkStatus::Shared),
             },
