@@ -6,11 +6,12 @@
 //   1. fresh start     tab 1 (cross-origin isolated, so step 6 can freeze it) boots the shared
 //                      tab executor with the mainnet seed: leader, OPFS, agent.generate.
 //   2. join            neighbourhood.join of the staging neighbourhood (server-link-language).
-//   3. sync            the joined perspective reaches SYNCED with links from the server.
+//   3. sync            the joined perspective reaches SYNCED with links from the server, and the
+//                      count does not grow in the 20 s after (SYNCED means the history is in).
 //   4. reload ×3       each: reload, boot, same DID (locked), unlock, SYNCED again, no link lost.
 //   5. second tab      tab 2 follows tab 1; through the relay it sees the agent and the links.
 //   6. freeze leader   tab 1's main thread busy-blocks (production takeover timings): tab 2
-//                      takes the lock, boots, unlocks, the space is SYNCED again on it.
+//                      takes the lock and answers within 15 s, unlocks, the space is SYNCED.
 //   7. add link        tab 2 adds a shared link: it is in the perspective, and it reaches the
 //                      link server's room log (checked over the server's own sync API);
 //                      after the block ends, tab 1 reads it back through its relay.
@@ -24,8 +25,10 @@
 //   E2E_DEPS        dir with node_modules/playwright-core (default ~/.cache/ad4m-web-e2e)
 //   CHROMIUM        the browser binary
 //   RELIABILITY_NH  neighbourhood URL (default: the staging We test space below)
-//   RELIABILITY_ROOM  the server-link-language room id of that neighbourhood (step 7's server check)
+//   RELIABILITY_ROOM  the server-link-language room id (step 7's server check; default: the
+//                     room the executor's own requests name)
 //   RELIABILITY_LINK_SERVERS  comma list of link servers to check (default staging, then prod)
+//   RELIABILITY_TAKEOVER_MS  step 6's budget from freeze to a usable new leader (default 15000)
 //   RELIABILITY_SYNC_MS  how long a sync may take (default 300000)
 //   RELIABILITY_REPORT  write the step table as JSON here
 //   E2E_HEADED=1, E2E_VERBOSE=1, E2E_CORE_LOG as in run.mjs
@@ -48,10 +51,13 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../../..');
 const PASS = 'reliability-passphrase';
 const NH = process.env.RELIABILITY_NH ?? 'neighbourhood://QmzSYwdgEga6eQYE5t263YLGCf584wtjpwXH9KB76MDDVJrxFJ7';
-const ROOM = process.env.RELIABILITY_ROOM ?? '15e5cb39-c5bb-475c-b650-ae98337a4dbc';
+// Default: the room the executor itself talks to (seen on the wire in corsForStores).
+let ROOM = process.env.RELIABILITY_ROOM ?? null;
+const roomsSeen = new Map();
 const LINK_SERVERS = (process.env.RELIABILITY_LINK_SERVERS ?? 'https://link-staging.ad4m.dev,https://link.ad4m.dev').split(',');
 const SYNC_MS = Number(process.env.RELIABILITY_SYNC_MS ?? 300_000);
 const NAME = 'ad4m-reliability';
+const TAKEOVER_BUDGET_MS = Number(process.env.RELIABILITY_TAKEOVER_MS ?? 15_000);
 
 const esbuild = createRequire(path.join(root, 'link-server/package.json'))('esbuild');
 const depsDir = process.env.E2E_DEPS || path.join(homedir(), '.cache/ad4m-web-e2e');
@@ -120,6 +126,9 @@ const CORS = {
 };
 async function corsForStores(context) {
   await context.route(STORES, async (route) => {
+    const url = new URL(route.request().url());
+    const room = /\/rooms\/([^/?]+)/.exec(url.pathname)?.[1];
+    if (room) roomsSeen.set(`${url.origin} ${room}`, (roomsSeen.get(`${url.origin} ${room}`) ?? 0) + 1);
     if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
     try {
       const response = await route.fetch();
@@ -302,7 +311,11 @@ try {
 
   await step('3', 'wait for sync', ['2'], async () => {
     const s = await synced(tab1);
-    state.links = s.links;
+    // SYNCED means the history is in: the count must not grow once the state says so.
+    await new Promise((r) => setTimeout(r, 20_000));
+    const later = await linkCount(tab1, s.uuid);
+    state.links = Math.max(s.links, later);
+    if (later > s.links) throw new Error(`SYNCED at ${s.links} links, ${later} links 20 s later: SYNCED came before the history was in`);
     await call(tab1, 'files.flush');
     return `SYNCED, ${s.links} links`;
   });
@@ -337,6 +350,10 @@ try {
     if (role !== 'follower') throw new Error(`tab 2 is ${role}, want follower`);
     const status = await rpc(tab2, 'agent.status');
     if (status.did !== state.did) throw new Error(`relay did ${status.did}`);
+    // The same call on the leader beside it: tells a dead relay from a busy Worker.
+    const timed = (page) => { const t = Date.now(); return rpc(page, 'perspective.all', {}, 60_000).then(() => `${Date.now() - t} ms`, (err) => err.message); };
+    const [viaLeader, viaRelay] = await Promise.all([timed(tab1), timed(tab2)]);
+    if (/timed out/.test(viaRelay)) throw new Error(`perspective.all via the relay: ${viaRelay}; on the leader: ${viaLeader}`);
     const p = await nhPerspective(tab2);
     if (!p) throw new Error('tab 2 does not see the neighbourhood perspective');
     const n = await linkCount(tab2, p.uuid);
@@ -359,6 +376,8 @@ try {
     await Promise.race([e(tab2, () => globalThis.e2e.leading()), rejectAfter(60_000, 'leading')]);
     const status = await waitFor('agent.status on the new leader', () => rpc(tab2, 'agent.status', {}, 5_000), 30_000);
     const usable = Date.now() - t;
+    // Production knobs: takeover after 6 s of silence; plus a Worker boot. 15 s is the budget.
+    if (usable > TAKEOVER_BUDGET_MS) throw new Error(`tab 2 usable only after ${usable} ms (budget ${TAKEOVER_BUDGET_MS})`);
     if (status.did !== state.did) throw new Error(`did ${status.did}`);
     if (!status.isUnlocked) await unlock(tab2);
     const storage = await call(tab2, 'storage.status');
@@ -368,7 +387,10 @@ try {
     return `tab 2 leader + usable in ${usable} ms, SYNCED after ${Date.now() - t} ms, ${s.links} links`;
   });
 
-  await step('7', 'add a link', ['6'], async () => {
+  await step('7', 'add a link', ['5'], async () => {
+    if (!(await e(tab2, () => globalThis.e2e.role() === 'leader'))) throw new Error('tab 2 never became leader (step 6)');
+    // Step 6 may have failed on its budget before it unlocked.
+    if (!(await rpc(tab2, 'agent.status')).isUnlocked) await unlock(tab2);
     const target = `literal://string:reliability-${Date.now()}`;
     const added = await rpc(tab2, 'perspective.addLink', {
       uuid: state.uuid,
@@ -379,8 +401,15 @@ try {
     const local = await rpc(tab2, 'perspective.queryLinks', { uuid: state.uuid, query: { source: 'ad4m://reliability-e2e' } });
     if (!local.some((l) => l.data.target === target)) throw new Error('the link is not in the perspective');
     const sign = async (message) => (await rpc(tab2, 'agent.sign', { message }))?.signature;
+    // The server and room the executor itself talks to come first.
+    const [wire] = [...roomsSeen].sort((a, b) => b[1] - a[1])[0]?.[0]?.split(' ') ?? [];
+    ROOM ??= [...roomsSeen].sort((a, b) => b[1] - a[1])[0]?.[0]?.split(' ')[1];
+    if (wire && !process.env.RELIABILITY_LINK_SERVERS) LINK_SERVERS.sort((a, b) => (b === wire) - (a === wire));
+    if (!ROOM) throw new Error('no link-server room seen on the wire; set RELIABILITY_ROOM');
+    console.log(`  rooms seen: ${JSON.stringify([...roomsSeen])}`);
     const auth = await roomAuth(state.did, sign);
     const sequence = await onServer(auth, wireLinkHash(added));
+    // (The 'staging' neighbourhood's room lives on link.ad4m.dev: see the rooms seen.)
     // End the freeze: tab 1 drains into a follower and must read the new link through tab 2.
     await e(tab2, () => globalThis.e2e.releaseBlock());
     if (await blocked !== 'unblocked') throw new Error(`tab 1's block: ${await blocked}`);
@@ -388,7 +417,7 @@ try {
     const back = await waitFor('tab 1 sees the link', async () =>
       (await rpc(tab1, 'perspective.queryLinks', { uuid: state.uuid, query: { source: 'ad4m://reliability-e2e' } }))
         .some((l) => l.data.target === target), 30_000);
-    return `in the perspective, in ${auth.server}'s room log at sequence ${sequence}, tab 1 reads it back: ${back}`;
+    return `room ${ROOM}: in the perspective, in ${auth.server}'s room log at sequence ${sequence}, tab 1 reads it back: ${back}`;
   });
   // Never leave tab 1 spinning.
   if (tab2 && blocked) await e(tab2, () => globalThis.e2e.releaseBlock()).catch(() => {});
