@@ -1573,59 +1573,9 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // sign-in fails.
         let email_chosen = self.opts.email.is_some();
 
-        // The remembered URL names the seed this executor last reported: a
-        // token keyed under it opens a socket of its own at once, and
-        // `runtime.info` verifies the network on that socket in parallel with
-        // the auth read — the check rides along, so the common case has no
-        // anonymous session and no serial round trip before the token is
-        // tried. A mismatch means the URL moved to another network: that token
-        // goes, and the flow re-authenticates.
-        if let Some(seed) = self.remembered_seed(&url)? {
-            if let Some(token) = self.store.token(&url, &seed, &self.opts.app.name)? {
-                match self.open_read_and_seed(&url, &token).await {
-                    Ok((reading, reported, rpc)) => {
-                        if reported.as_deref().is_some_and(|now| now != seed) {
-                            rpc.close().await;
-                            // The real network, for the token lookup below.
-                            self.network_seed = reported;
-                            self.store
-                                .remove_token_if(&url, &self.opts.app.name, &token)?;
-                        } else {
-                            // Same network, or one that will not say: a token
-                            // the executor accepts is its own verdict.
-                            self.network_seed = Some(reported.unwrap_or(seed));
-                            match reading {
-                                Reading::Authenticated if !email_chosen => {
-                                    let _ = self.remember_url(&url);
-                                    let generation = self.adopt(rpc, &token).await;
-                                    return Ok(self.publish(generation, AuthState::Authenticated));
-                                }
-                                Reading::Locked if !email_chosen => {
-                                    let generation = self.adopt(rpc, &token).await;
-                                    return Ok(self.publish(generation, AuthState::Locked));
-                                }
-                                _ => {
-                                    rpc.close().await;
-                                    if let Reading::Unauthenticated { refused: true } = reading {
-                                        self.store.remove_token_if(
-                                            &url,
-                                            &self.opts.app.name,
-                                            &token,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        // The socket never opened: connectivity, not auth — the
-                        // token may still be good next time, so keep it.
-                        eprintln!("[ad4m-connect] stored-token connect failed: {e}");
-                    }
-                }
-            }
-        }
-
+        // No credential goes out before the network is known: the anonymous
+        // socket below reads this executor's seed first, and only a token
+        // stored under that seed is ever sent (its socket URL carries it).
         // The anonymous socket: reads the network (its seed hash keys the
         // token store) and the mode, and serves the auth calls. On an
         // executor without an admin credential a loopback caller is the
@@ -1633,19 +1583,14 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // An explicit email is an account. That session is not it, and a
         // single-user executor has no email sign-in to switch to.
         let anon = self.io.rpc(&url, "").await?;
-        // The seed the verify already read is reused; the auth read is only
-        // asked without `--email` — either read rides along with the other.
-        let (seed, anon_auth) = match (self.network_seed.clone(), email_chosen) {
-            (Some(seed), true) => (Some(seed), None),
-            (Some(seed), false) => {
-                let auth = self.read_auth(&anon).await;
-                (Some(seed), Some(auth))
-            }
-            (None, true) => (self.network_seed(&anon).await, None),
-            (None, false) => {
-                let (seed, auth) = tokio::join!(self.network_seed(&anon), self.read_auth(&anon));
-                (seed, Some(auth))
-            }
+        // This attempt reads its own seed from the executor that answers the
+        // URL now (never a previous connection's); the auth read is only
+        // asked without `--email`, in parallel with it.
+        let (seed, anon_auth) = if email_chosen {
+            (self.network_seed(&anon).await, None)
+        } else {
+            let (seed, auth) = tokio::join!(self.network_seed(&anon), self.read_auth(&anon));
+            (seed, Some(auth))
         };
         self.network_seed = seed.clone();
 
@@ -1926,30 +1871,6 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         let rpc = self.io.rpc(url, token).await?;
         let reading = self.read_auth(&rpc).await;
         Ok((reading, rpc))
-    }
-
-    /// Open a socket with `token` and read its auth and the network's seed in
-    /// parallel — two calls on one socket, so the verify rides along with the
-    /// read instead of adding a round trip.
-    async fn open_read_and_seed(
-        &self,
-        url: &str,
-        token: &str,
-    ) -> Result<(Reading, Option<String>, E::Rpc)> {
-        let rpc = self.io.rpc(url, token).await?;
-        let (reading, seed) = tokio::join!(self.read_auth(&rpc), self.network_seed(&rpc));
-        Ok((reading, seed, rpc))
-    }
-
-    /// The seed hash the remembered URL recorded for `url`
-    /// (`RememberedUrl.seed_hash`), `None` when the remembered URL is another
-    /// executor's: the token store can then be keyed only by a live read.
-    fn remembered_seed(&self, url: &str) -> Result<Option<String>> {
-        Ok(self
-            .store
-            .last_url(&self.opts.app.name)?
-            .filter(|r| stored_url_is(&r.url, url))
-            .and_then(|r| r.seed_hash))
     }
 
     /// TS `readAuth`: `agent.status` first; `agent.isLocked` (open to
@@ -2921,12 +2842,11 @@ mod tests {
         assert_eq!(prompts.asked, vec!["capability_code:req-1".to_string()]);
     }
 
-    /// The seed the remembered URL recorded keys the store before any socket
-    /// opens: the token is tried at once, and `runtime.info` verifies the
-    /// network on the same socket — the common case opens no anonymous session
-    /// and adds no serial round trip.
+    /// No credential goes out before the network is known: even with a
+    /// remembered seed, the anonymous socket reads `runtime.info` first, and
+    /// only then is the token stored under that seed sent.
     #[tokio::test]
-    async fn a_remembered_seed_tries_the_token_before_any_anonymous_session() {
+    async fn no_token_is_sent_before_the_network_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         store
@@ -2944,23 +2864,21 @@ mod tests {
             s.connect(&mut NoPrompts).await.unwrap(),
             AuthState::Authenticated
         );
-        // One socket — the token's — and on it the auth read and the seed
-        // verify in parallel.
+        // The anonymous socket first (it reads the seed), then the token's.
         assert_eq!(
             s.io.opened(),
-            vec![(URL.to_string(), "jwt-stored".to_string())]
+            vec![
+                (URL.to_string(), "".to_string()),
+                (URL.to_string(), "jwt-stored".to_string()),
+            ]
         );
-        let calls = s.io.last_rpc().0.calls.lock().unwrap().clone();
-        assert!(calls.iter().any(|(m, _)| m == "agent.status"));
-        assert!(calls.iter().any(|(m, _)| m == "runtime.info"));
     }
 
     /// The URL may have moved to another network since the token was stored:
-    /// `runtime.info` answers a different seed than the remembered one, the
-    /// token goes, and the flow re-authenticates — even though the token
-    /// itself would have authenticated.
+    /// the anonymous socket reads the seed that is there now, so the token
+    /// stored under the old seed is never sent to this executor.
     #[tokio::test]
-    async fn a_remembered_seed_the_executor_no_longer_reports_drops_the_token() {
+    async fn a_token_of_another_network_is_never_sent() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         store
@@ -2970,7 +2888,7 @@ mod tests {
             .set_last_url("test-app", URL, true, Some("sha256:net-a"))
             .unwrap();
         // The executor answers seed B (the fake's default `runtime.info`), and
-        // it authenticates anyone — the operator on the anonymous socket.
+        // it authenticates anyone: the operator on the anonymous socket.
         let io = FakeIo::new(|_, method, _| match method {
             "agent.status" => Ok(authed_status()),
             other => Err(rpc_err(404, &format!("unexpected {other}"))),
@@ -2980,15 +2898,7 @@ mod tests {
             s.connect(&mut NoPrompts).await.unwrap(),
             AuthState::Authenticated
         );
-        // The token under A was tried and dropped for the network that is
-        // actually there; the remembered URL now records B.
-        assert_eq!(
-            store
-                .token(URL, "sha256:net-a", "test-app")
-                .unwrap()
-                .as_deref(),
-            None
-        );
+        assert_eq!(s.io.opened(), vec![(URL.to_string(), "".to_string())]);
         assert_eq!(
             store
                 .last_url("test-app")
@@ -2996,13 +2906,6 @@ mod tests {
                 .and_then(|r| r.seed_hash)
                 .as_deref(),
             Some(SEED)
-        );
-        assert_eq!(
-            s.io.opened(),
-            vec![
-                (URL.to_string(), "jwt-a".to_string()),
-                (URL.to_string(), "".to_string()),
-            ]
         );
     }
 
