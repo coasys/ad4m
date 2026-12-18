@@ -101,6 +101,20 @@ pub async fn send_verification_email(
 /// Create a new user: create its managed agent's key, save the wallet, add the user to the DB.
 /// Returns the agent's DID.
 pub fn create_user(email: &str, password: &str) -> Result<String, String> {
+    let (did, shared) = create_local_user(email, password)?;
+    publish_user(email, &did, shared);
+    Ok(did)
+}
+
+/// The password hash of a user made by [`create_local_user`], for [`publish_user`].
+pub struct NewUserRecord {
+    password_hash: String,
+}
+
+/// [`create_user`] without its records in the shared database: the agent's key, the saved
+/// wallet and the local user row. The caller publishes them (`publish_user`) once whatever else
+/// must be written with the user is.
+pub fn create_local_user(email: &str, password: &str) -> Result<(String, NewUserRecord), String> {
     check_executor_unlocked()?;
 
     // Check if user already exists (local DB or shared DB) before creating a key: a key made
@@ -141,27 +155,30 @@ pub fn create_user(email: &str, password: &str) -> Result<String, String> {
         .add_user_prehashed(&did, Some(email), Some(&password_hash))
         .map_err(|e| format!("Failed to add user: {}", e))?;
 
-    // Also store in shared DB for cross-executor access
+    Ok((did, NewUserRecord { password_hash }))
+}
+
+/// Stores the user in the shared database for cross-executor access.
+pub fn publish_user(email: &str, did: &str, record: NewUserRecord) {
+    let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
         let backend = crate::db_backend::db_backend();
         let user_data = serde_json::json!({
             "email": email,
-            "did": &did,
-            "password_hash": &password_hash,
+            "did": did,
+            "password_hash": &record.password_hash,
         });
-        if let Err(e) = backend.upsert(SHARED_NAMESPACE, SHARED_USERS, &did, user_data) {
+        if let Err(e) = backend.upsert(SHARED_NAMESPACE, SHARED_USERS, did, user_data) {
             log::warn!("Failed to sync user to shared DB: {}", e);
         } else if let Err(e) = backend.upsert(
             SHARED_NAMESPACE,
             SHARED_EMAIL_INDEX,
             email,
-            serde_json::json!({ "did": &did }),
+            serde_json::json!({ "did": did }),
         ) {
             log::warn!("Failed to index the user's email in the shared DB: {}", e);
         }
     }
-
-    Ok(did)
 }
 
 /// A token for the user `email` with the default user capabilities, for the app `app_name`,

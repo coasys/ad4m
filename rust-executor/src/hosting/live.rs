@@ -160,46 +160,56 @@ impl HostEnv for LiveEnv {
             .map_err(|e| format!("Failed to create the tenant's key: {e}"))?;
         save_wallet()?;
         let name = AgentService::wallet_key_for_did(&did).map_err(db_error)?;
-        let db = crate::db_backend::db_backend();
-        // A rejoin: the kept data is owned by the key the tenant had. The account takes the
-        // new key, and the new key takes its perspectives, notifications, flow bookkeeping,
-        // tasks, AI sessions and billing rows over, as a re-key does. A rejoin with no kept
-        // account is made as a first join is.
-        let previous = previous_did.filter(|old| !old.is_empty() && *old != did);
-        let made = async {
-            let rekeyed = match previous {
-                Some(old) => db.rekey_user(old, &did).map_err(db_error)?,
-                None => false,
-            };
-            if !rekeyed {
-                db.add_user(&did, None, None).map_err(db_error)?;
-            }
-            if let Some(old) = previous.filter(|_| rekeyed) {
-                let failed =
-                    crate::identity::rekey::move_from_retired(&[old.to_string()], &did).await;
-                if !failed.is_empty() {
-                    // The kept data stays with the old key and so does its account, where a
-                    // retry of the join looks for both.
-                    if let Err(e) = db.rekey_user(&did, old) {
-                        log::error!("the account of {old} did not return from {did}: {e}");
-                    }
-                    return Err(format!(
-                        "the kept data did not move to the new key: {}",
-                        failed.join("; ")
-                    ));
+        // A rejoin's key has no account yet: the kept one moves to it once the offer is claimed
+        // (`move_kept_account`).
+        if previous_did.is_none() {
+            // The key belongs to no record yet: a failed make leaves none behind.
+            if let Err(e) = crate::db_backend::db_backend().add_user(&did, None, None) {
+                if let Err(end) = self.end_device(&did, &name) {
+                    log::warn!("the key {did} of a failed join did not end: {end}");
                 }
+                return Err(db_error(e));
             }
-            Ok::<(), String>(())
-        }
-        .await;
-        // The key belongs to no record yet: a failed make leaves none behind.
-        if let Err(e) = made {
-            if let Err(end) = self.end_device(&did, &name) {
-                log::warn!("the key {did} of a failed join did not end: {end}");
-            }
-            return Err(e);
         }
         Ok((name, did))
+    }
+
+    async fn move_kept_account(&self, previous_did: &str, did: &str) -> Result<(), String> {
+        let db = crate::db_backend::db_backend();
+        // The kept data is owned by the key the tenant had. The account takes the new key, and
+        // the new key takes its perspectives, notifications, flow bookkeeping, tasks, AI
+        // sessions and billing rows over, as a re-key does. A rejoin with no kept account is
+        // made as a first join is.
+        let previous = Some(previous_did).filter(|old| !old.is_empty() && *old != did);
+        let rekeyed = match previous {
+            Some(old) => db.rekey_user(old, did).map_err(db_error)?,
+            None => false,
+        };
+        if !rekeyed {
+            db.add_user(did, None, None).map_err(db_error)?;
+        }
+        if let Some(old) = previous.filter(|_| rekeyed) {
+            let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], did).await;
+            if !failed.is_empty() {
+                // The kept data stays with the old key and so does its account, where a retry
+                // of the join looks for both.
+                if let Err(e) = db.rekey_user(did, old) {
+                    log::error!("the account of {old} did not return from {did}: {e}");
+                }
+                return Err(format!(
+                    "the kept data did not move to the new key: {}",
+                    failed.join("; ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn holds_account(&self, did: &str) -> Result<bool, String> {
+        Ok(crate::db_backend::db_backend()
+            .get_user_by_did(did)
+            .map_err(db_error)?
+            .is_some())
     }
 
     async fn claim(&self, device_did: &str, offer: &str) -> Result<ClaimFacts, HostRefusal> {
@@ -603,6 +613,10 @@ mod tests {
             .make_device("t-rejoin-acct", Some(old))
             .await
             .unwrap();
+        // The key alone: nothing moves before the offer is claimed.
+        assert!(db.get_user_by_did(old).unwrap().is_some());
+        assert!(db.get_user_by_did(&new).unwrap().is_none());
+        LiveEnv.move_kept_account(old, &new).await.unwrap();
 
         assert_ne!(new, old);
         assert!(db.get_user_by_did(old).unwrap().is_none());
@@ -631,6 +645,12 @@ mod tests {
             previous_did: Option<&str>,
         ) -> Result<(String, String), String> {
             LiveEnv.make_device(tenant_id, previous_did).await
+        }
+        async fn move_kept_account(&self, previous_did: &str, did: &str) -> Result<(), String> {
+            LiveEnv.move_kept_account(previous_did, did).await
+        }
+        fn holds_account(&self, did: &str) -> Result<bool, String> {
+            LiveEnv.holds_account(did)
         }
         async fn claim(&self, _device_did: &str, _offer: &str) -> Result<ClaimFacts, HostRefusal> {
             Ok(ClaimFacts {

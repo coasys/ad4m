@@ -170,7 +170,7 @@ async fn info(_raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcErro
 /// The address `host.join` budgets by: the client the trusted-proxy rule resolved for the
 /// connection (behind the reverse proxy, the forwarded address, not the proxy's), else the
 /// socket peer.
-fn join_source(ctx: &RequestContext) -> String {
+pub(super) fn join_source(ctx: &RequestContext) -> String {
     ctx.client_ip
         .clone()
         .or_else(|| ctx.peer.map(|p| p.to_string()))
@@ -225,12 +225,8 @@ async fn set_policy(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRp
 
 async fn create_invite(raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: CreateInviteParams = params(raw)?;
-    let (id, secret) = tenants::create_invite(&LiveEnv, "operator", p.expires_in_days, p.note)?;
-    let expires_at = tenants::list_invites()?
-        .into_iter()
-        .find(|i| i.id == id)
-        .map(|i| i.expires_at)
-        .ok_or_else(|| WsRpcError::internal("the invite was not stored"))?;
+    let (id, secret, expires_at) =
+        tenants::create_invite(&LiveEnv, "operator", p.expires_in_days, p.note)?;
     value(CreateInviteResult {
         invite_id: id,
         secret,

@@ -26,6 +26,9 @@ fn stored() -> Result<Option<HostPolicy>, HostRefusal> {
         .map_err(|e| HostRefusal::internal(format!("the stored host policy is unreadable: {e}")))
 }
 
+/// Held by every read-merge-write of the policy row.
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save(policy: &HostPolicy) -> Result<(), HostRefusal> {
     let text = serde_json::to_string(policy).map_err(|e| HostRefusal::internal(e.to_string()))?;
     db_backend()
@@ -45,19 +48,26 @@ pub fn chosen() -> Result<Option<HostPolicy>, HostRefusal> {
 
 /// [`current`] with whether the operator still has to choose.
 pub fn view() -> Result<HostPolicyView, HostRefusal> {
-    let choice_needed = stored()?.is_none();
-    let policy = current()?;
-    Ok(HostPolicyView {
+    // One read: whether a choice is needed and the policy come from the same stored row.
+    Ok(view_of(stored()?))
+}
+
+fn view_of(stored: Option<HostPolicy>) -> HostPolicyView {
+    let choice_needed = stored.is_none();
+    let policy = stored.unwrap_or_default();
+    HostPolicyView {
         signup: policy.signup,
         max_tenants: policy.max_tenants,
         display: policy.display,
         pinned: policy.pinned,
         choice_needed,
-    })
+    }
 }
 
 /// Applies `patch`; `pinned-by-config` for a pinned field, and nothing is written then.
 pub fn set(patch: HostPolicyPatch) -> Result<HostPolicyView, HostRefusal> {
+    // Read, merge and save as one step: two patches do not restore each other's old fields.
+    let _one_writer = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut policy = current()?;
     if patch.signup.is_some() && policy.pinned.contains(&PinnedField::Signup) {
         return Err(HostRefusal::PinnedByConfig);
@@ -72,7 +82,7 @@ pub fn set(patch: HostPolicyPatch) -> Result<HostPolicyView, HostRefusal> {
         policy.display.name = name;
     }
     save(&policy)?;
-    view()
+    Ok(view_of(Some(policy)))
 }
 
 /// Writes every field the config file's `host` section sets into the stored policy (at
@@ -88,6 +98,7 @@ pub fn seed_from_config(section: &HostConfigSection) -> Result<(), HostRefusal> 
     {
         return Ok(());
     }
+    let _one_writer = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut policy = current()?;
     if let Some(signup) = section.signup {
         policy.signup = signup;
@@ -158,6 +169,36 @@ mod tests {
         .unwrap();
         assert_eq!(view.max_tenants, Some(5));
         assert!(!view.choice_needed, "a file that sets signup is a choice");
+    }
+
+    /// Patches that run at once each keep their own field: none writes back the value another
+    /// patch has replaced.
+    #[test]
+    fn concurrent_patches_do_not_restore_each_others_old_fields() {
+        reset();
+        let signup = std::thread::spawn(|| {
+            for _ in 0..40 {
+                set(HostPolicyPatch {
+                    signup: Some(SignupPolicy::Anyone),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+        });
+        let cap = std::thread::spawn(|| {
+            for n in 1..=40 {
+                set(HostPolicyPatch {
+                    max_tenants: Some(n),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+        });
+        signup.join().unwrap();
+        cap.join().unwrap();
+        let view = view().unwrap();
+        assert_eq!(view.signup, SignupPolicy::Anyone);
+        assert_eq!(view.max_tenants, Some(40));
     }
 
     #[test]

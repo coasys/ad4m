@@ -252,13 +252,14 @@ impl Ad4mDb {
         )? == 1)
     }
 
-    /// Turns record `id` into its tombstone: `deleted`, with no identity, key or route.
+    /// Turns record `id`, whose deletion started (`leaving_delete`), into its tombstone:
+    /// `deleted`, with no identity, key or route. `false` for a record in any other state.
     /// `did_scid` becomes the hash the caller gives, so the record names no person.
     pub fn tombstone_tenant(&self, id: &str, did_hash: &str, now: u64) -> Ad4mDbResult<bool> {
         Ok(self.conn.execute(
             "UPDATE tenants SET state = 'deleted', did_scid = ?2, device_key_name = NULL,
                 device_did = NULL, joined_via = '{}', detached_at = ?3, pending_expires_at = NULL
-             WHERE id = ?1 AND state <> 'deleted'",
+             WHERE id = ?1 AND state = 'leaving_delete'",
             params![id, did_hash, now],
         )? == 1)
     }
@@ -565,7 +566,13 @@ mod tests {
                 .unwrap(),
             TenantInsert::LiveExists
         );
-        db.tombstone_tenant("t-1", "hash", 20).unwrap();
+        assert!(
+            !db.tombstone_tenant("t-1", "hash", 20).unwrap(),
+            "only a record whose deletion started becomes a tombstone"
+        );
+        let gone = row("t-1", "did:scid:coasys:1:a", "leaving_delete");
+        assert!(db.transition_tenant("t-1", &["active"], &gone).unwrap());
+        assert!(db.tombstone_tenant("t-1", "hash", 20).unwrap());
         assert_eq!(
             db.insert_tenant(&row("t-2", "did:scid:coasys:1:a", "pending"))
                 .unwrap(),

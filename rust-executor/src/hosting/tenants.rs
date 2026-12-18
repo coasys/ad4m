@@ -228,16 +228,18 @@ pub fn live_tenant_of_device(device_did: &str) -> Result<Option<Tenant>, HostRef
 }
 
 /// Whether a call by the managed agent `device_did` is admitted (AR-05 4.5.7, R64): a `Held`
-/// tenant's session may only read, export (`data.export*`), see its usage and leave; every
-/// other call answers `not-admitted`. A tenant that is leaving (its record says so, so a
+/// tenant's session may only read, export (`data.export*`), see its usage, leave and join (its
+/// own promotion); every other call answers `not-admitted`. A tenant that is leaving (its record says so, so a
 /// restart keeps it) may only read (AR-05 4.9.2 step 1). `read` is whether the method is an idempotent read. Every other
 /// agent, and a tenant in any other state, is admitted here.
 pub fn admit_call(device_did: &str, method: &str, read: bool) -> Result<(), HostRefusal> {
     if read {
         return Ok(());
     }
-    let held_may =
-        method.starts_with("data.export") || method == "host.usage" || method == "host.leave";
+    // `host.join` from the held device is how a guest is promoted: the handler checks that the
+    // caller is the record's own device, the offer, the policy and the key.
+    let held_may = method.starts_with("data.export")
+        || matches!(method, "host.usage" | "host.leave" | "host.join");
     match live_tenant_of_device(device_did)? {
         Some(t) if t.state.is_leaving() || is_leaving(&t.row.id) => Err(HostRefusal::NotAdmitted),
         Some(t) if t.state == TenantState::Held && !held_may => Err(HostRefusal::NotAdmitted),
@@ -290,6 +292,13 @@ impl RateLimiter {
     }
 }
 
+/// The `user.create` limiter of this executor: new email sign-ups per network address, as many
+/// as `host.join` allows.
+pub fn signup_limiter() -> &'static RateLimiter {
+    static LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| RateLimiter::new(JOINS_PER_HOUR, 3600))
+}
+
 /// The `host.join` limiter of this executor.
 pub fn join_limiter() -> &'static RateLimiter {
     static LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
@@ -305,13 +314,14 @@ fn secret_hash(secret: &str) -> Result<Vec<u8>, HostRefusal> {
     Ok(Sha256::digest(bytes).to_vec())
 }
 
-/// Makes an invite; answers its id and its secret (base64url, shown once).
+/// Makes an invite; answers its id, its secret (base64url, shown once) and the exact time it
+/// expires.
 pub fn create_invite(
     env: &dyn HostEnv,
     created_by: &str,
     expires_in_days: Option<u32>,
     note: Option<String>,
-) -> Result<(String, String), HostRefusal> {
+) -> Result<(String, String, u64), HostRefusal> {
     let days = expires_in_days.unwrap_or(7);
     if !(1..=30).contains(&days) {
         return Err(HostRefusal::internal("expiresInDays is 1 to 30"));
@@ -324,19 +334,20 @@ pub fn create_invite(
     }
     let secret: [u8; 32] = rand::random();
     let id = format!("i-{}", uuid::Uuid::new_v4());
+    let expires_at = now + u64::from(days) * 86_400;
     db_backend()
         .insert_invite(&InviteRow {
             id: id.clone(),
             secret_hash: Sha256::digest(secret).to_vec(),
             created_by: created_by.to_string(),
             created_at: now,
-            expires_at: now + u64::from(days) * 86_400,
+            expires_at,
             used_by: None,
             revoked: false,
             note,
         })
         .map_err(db_err)?;
-    Ok((id, URL_SAFE_NO_PAD.encode(secret)))
+    Ok((id, URL_SAFE_NO_PAD.encode(secret), expires_at))
 }
 
 /// Every invite, without secrets.
@@ -512,15 +523,20 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
             env.end_device(did, key).map_err(HostRefusal::internal)?;
         }
         // The record keeps the DID that owns the kept account and data: the new key's once
-        // `make_device` moved them to it, else the key the tenant had.
+        // `move_kept_account` moved them to it, else the key the tenant had.
+        let moved = match device {
+            Some((did, _)) => env.holds_account(did).map_err(HostRefusal::internal)?,
+            None => false,
+        };
         let back = TenantRow {
             device_key_name: None,
-            device_did: row.device_did.clone().or(match &route {
+            device_did: match &route {
+                _ if moved => row.device_did.clone(),
                 JoinRoute::Rejoin {
                     previous_device_did,
                 } if !previous_device_did.is_empty() => Some(previous_device_did.clone()),
                 _ => None,
-            }),
+            },
             state: TenantState::Detached.as_str().into(),
             pending_expires_at: None,
             detached_at: Some(env.now()),
@@ -791,7 +807,7 @@ pub async fn join(
         Ok(false) => {
             // The record changed under this attempt (expired, removed): the key is the only
             // thing this attempt made that is still its own (with the person, for a first
-            // join), and no offer is claimed.
+            // join), and no offer is claimed. A rejoin has moved no account yet.
             if rejoin {
                 env.end_device(&key.1, &key.0)
                     .map_err(HostRefusal::internal)?;
@@ -817,6 +833,13 @@ pub async fn join(
     if !claimed.is_node || claimed.expires <= env.now() {
         abandon(env, &keyed).await?;
         return Err(HostRefusal::OfferInvalid);
+    }
+    // The offer proved the person: only now does the kept account move to the new key.
+    if let Some(previous) = &previous_did {
+        if let Err(e) = env.move_kept_account(previous, &key.1).await {
+            abandon(env, &keyed).await?;
+            return Err(HostRefusal::internal(e));
+        }
     }
     Ok(JoinResult {
         join_handle: new_handle(&row.id),
@@ -938,7 +961,7 @@ async fn sweep_row(
         }
         TenantState::LeavingKeep | TenantState::LeavingDelete => {
             if let Some(_running) = begin_leaving(&t.row.id) {
-                complete_leave(env, &t.row, t.state == TenantState::LeavingKeep).await?;
+                complete_leave(env, &t.row, t.state == TenantState::LeavingKeep, "leave").await?;
                 report.left.push(t.row.id.clone());
             }
         }
@@ -1004,6 +1027,10 @@ pub async fn leave(
     if !matches!(t.state, TenantState::Active | TenantState::Held) {
         return Err(HostRefusal::NotATenant);
     }
+    // An email account has no key log to reattach kept data to: its leave deletes.
+    if keep_data && JoinRoute::of(&t.row)? == JoinRoute::Email {
+        return Err(HostRefusal::KeepDataUnavailable);
+    }
     let Some(_running) = begin_leaving(tenant_id) else {
         return Err(HostRefusal::NotATenant);
     };
@@ -1022,7 +1049,7 @@ pub async fn leave(
     if !moved {
         return Err(HostRefusal::NotATenant);
     }
-    complete_leave(env, &t.row, keep_data).await
+    complete_leave(env, &t.row, keep_data, "leave").await
 }
 
 /// Marks `tenant_id`'s leave as running until the returned guard drops, also when the caller's
@@ -1054,6 +1081,7 @@ async fn complete_leave(
     env: &dyn HostEnv,
     row: &TenantRow,
     keep_data: bool,
+    cause: &str,
 ) -> Result<LeaveResult, HostRefusal> {
     let result = env
         .leave_person(&row.id, keep_data)
@@ -1082,7 +1110,7 @@ async fn complete_leave(
         tenant_id: row.id.clone(),
         did_scid: row.did_scid.clone(),
         kept: keep_data,
-        cause: "leave".into(),
+        cause: cause.into(),
     });
     Ok(result)
 }
@@ -1105,16 +1133,23 @@ pub async fn remove_tenant(env: &dyn HostEnv, tenant_id: &str) -> Result<bool, H
     match t.state {
         TenantState::Deleted => Ok(false),
         TenantState::Detached => {
-            env.leave_person(&t.row.id, false)
-                .await
-                .map_err(HostRefusal::internal)?;
-            tombstone(&t.row, env.now())?;
-            env.emit(HostEvent::TenantLeft {
-                tenant_id: t.row.id.clone(),
-                did_scid: t.row.did_scid.clone(),
-                kept: false,
-                cause: "removed".into(),
-            });
+            let Some(_running) = begin_leaving(tenant_id) else {
+                return Err(HostRefusal::AlreadyATenant);
+            };
+            // The record leaves `detached` before any data is touched: a rejoin that got there
+            // first (the record is `pending` now) is not undone, and one that comes later finds
+            // a live record and joins nothing. The sweep finishes a removal that stops half way.
+            let removing = TenantRow {
+                state: TenantState::LeavingDelete.as_str().into(),
+                ..t.row.clone()
+            };
+            if !db_backend()
+                .transition_tenant(&t.row.id, &["detached"], &removing)
+                .map_err(db_err)?
+            {
+                return Err(HostRefusal::AlreadyATenant);
+            }
+            complete_leave(env, &t.row, false, "removed").await?;
             Ok(true)
         }
         _ => Err(HostRefusal::AlreadyATenant),
@@ -1146,10 +1181,12 @@ pub fn admit_email_signup() -> Result<(), HostRefusal> {
 /// `admit_call` sees it as every other tenant. Its identity is the agent's own DID.
 pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<(), HostRefusal> {
     let now = env.now();
+    // The wallet key of the account, so a leave ends its sessions and destroys it.
+    let (key_name, _) = env.guest_device(agent_did).map_err(HostRefusal::internal)?;
     let row = TenantRow {
         id: format!("t-{}", uuid::Uuid::new_v4()),
         did_scid: agent_did.to_string(),
-        device_key_name: None,
+        device_key_name: Some(key_name),
         device_did: Some(agent_did.to_string()),
         state: TenantState::Active.as_str().into(),
         joined_via: JoinRoute::Email.json(),
@@ -1161,6 +1198,52 @@ pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<(), Hos
     match db_backend().insert_tenant(&row).map_err(db_err)? {
         TenantInsert::LiveExists => Err(HostRefusal::AlreadyATenant),
         _ => Ok(()),
+    }
+}
+
+/// The email sign-up as one step: the setting and the cap (unless `operator` adds the account),
+/// `create` (the account, which answers its DID and what `publish` needs) and the tenant
+/// record, all under the lock `host.join` takes its slot with, so concurrent sign-ups cannot
+/// pass the cap together. A record that cannot be written takes the account and its key back
+/// out, and `publish` (the account's shared records) runs only when both writes are done.
+pub async fn sign_up_email_tenant<T>(
+    env: &dyn HostEnv,
+    operator: bool,
+    create: impl FnOnce() -> Result<(String, T), String>,
+    publish: impl FnOnce(&str, T),
+) -> Result<String, HostRefusal> {
+    // The lock is held in this synchronous step only: nothing is awaited under it.
+    let admitted = || -> Result<(String, T), (Option<String>, HostRefusal)> {
+        let _one_at_a_time = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        if !operator {
+            admit_email_signup().map_err(|e| (None, e))?;
+        }
+        let (did, made) = create().map_err(|e| (None, HostRefusal::internal(e)))?;
+        record_email_tenant(env, &did).map_err(|e| (Some(did.clone()), e))?;
+        Ok((did, made))
+    };
+    match admitted() {
+        Ok((did, made)) => {
+            publish(&did, made);
+            Ok(did)
+        }
+        Err((account, refusal)) => {
+            if let Some(did) = account {
+                undo_email_account(env, &did).await;
+            }
+            Err(refusal)
+        }
+    }
+}
+
+/// Removes the account and the key of an email sign-up whose record was not written.
+async fn undo_email_account(env: &dyn HostEnv, did: &str) {
+    let undone = match env.guest_device(did) {
+        Ok((key_name, _)) => env.undo_first_join(did, Some((did, &key_name))).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = undone {
+        log::error!("the account {did} of a failed sign-up was not removed: {e}");
     }
 }
 

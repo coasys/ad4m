@@ -621,8 +621,8 @@ state, so the app holds no copy.
 **The tenant session is the app's, not the service's.** The app signs in to a host with its own
 executor's `agent.signSessionStatement` under `coasys:session`. The token stays in the page's memory
 and never reaches a store or storage. Usage, leaving, export and import all go through that one
-session. A host that holds a tenant answers every call except reading, exporting, usage and leaving
-with `not-admitted`, and the app then shows the held state. The host side is in
+session. A host that holds a tenant answers every call except reading, exporting, usage, leaving and
+`host.join` (which promotes a held tenant) with `not-admitted`, and the app then shows the held state. The host side is in
 `mental-models/agents/executor/tenants.md`.
 
 ## Known limits
