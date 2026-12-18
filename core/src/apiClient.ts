@@ -477,14 +477,18 @@ export class ApiClient {
         // `runtime.info` reports it again (a restart on the same port can put another
         // network behind the URL), riding along with the watch and the queued calls — it
         // is no extra round trip and nothing waits on it. A `runtime.info` that fails (an
-        // executor that cannot say) leaves the seed unrevealed: the tier then serves the
-        // seed it remembers, and `seedRevealed` on the next good answer compares it.
+        // executor that cannot say) ends the remembered reads for this socket
+        // (`seedUnknown`); the next socket's good answer reveals the seed again.
         this._request('runtime.info', {}, { housekeeping: true }).then(info => {
             // `undefined` when the socket was superseded before the reply (see setToken).
-            if (this._liveWs === ws && (info as any)?.network?.seedHash) {
-                this.mirror.seedRevealed((info as any).network.seedHash)
-            }
-        }).catch(() => {})
+            if (this._liveWs !== ws) return
+            const seed = (info as any)?.network?.seedHash
+            if (seed) this.mirror.seedRevealed(seed)
+            else this.mirror.seedUnknown()
+        }).catch(() => {
+            // A failed read ends the remembered reads for this socket.
+            if (this._liveWs === ws) this.mirror.seedUnknown()
+        })
         this._flushCalls(ws)
         this._armPendingProbe()
         // Whatever went stale without a socket (a loss, a refusal, a close) loads now, once.

@@ -53,6 +53,8 @@ class FakeWebSocket {
     static answered = 0;
     /** While set, `runtime.info` requests get no reply: the socket's seed stays unrevealed. */
     static holdInfo = false;
+    /** While set, `runtime.info` answers with an error: the executor cannot say its network. */
+    static failInfo = false;
     static pendingInfo: { ws: FakeWebSocket; id: number; result: any }[] = [];
     /** Deliver the `runtime.info` replies held back: the seed now reveals, as it would on a slow executor. */
     static releaseInfo(): void {
@@ -90,6 +92,13 @@ class FakeWebSocket {
             : type === 'expression.get' ? { author: 'did:x', timestamp: 't', data: params.url, language: { address: 'l' }, proof: { valid: true } }
             : type === 'runtime.info' ? { ad4mExecutorVersion: 'test', ad4mExecutorCommit: null, isInitialized: true, isUnlocked: true, network: { seedHash: FakeWebSocket.seed } }
             : true;
+        if (type === 'runtime.info' && FakeWebSocket.failInfo) {
+            setTimeout(() => {
+                FakeWebSocket.answered++;
+                this.onmessage?.({ data: JSON.stringify({ id, error: { code: 500, message: 'no network' } }) });
+            }, 0);
+            return;
+        }
         if (type === 'runtime.info' && FakeWebSocket.holdInfo) {
             FakeWebSocket.pendingInfo.push({ ws: this, id, result });
             return;
@@ -110,6 +119,7 @@ beforeEach(() => {
     FakeWebSocket.seed = SEED;
     FakeWebSocket.answered = 0;
     FakeWebSocket.holdInfo = false;
+    FakeWebSocket.failInfo = false;
     FakeWebSocket.pendingInfo = [];
     databases.clear();
 });
@@ -246,6 +256,21 @@ describe('a network that changes under the client', () => {
         const read = await alice.agent.byDID('did:test:friend');
         expect(read.directMessageLanguage).toBe('lang://stored');
         expect(FakeWebSocket.answered).toBe(0);
+        alice.close();
+    });
+
+    test('a failed runtime.info ends the remembered reads for that socket', async () => {
+        storedUnder(SEED);
+        FakeWebSocket.failInfo = true;
+        const alice = new Ad4mClient(ORIGIN, 'alice');
+        alice.agent.status().subscribe(() => {});
+        await alice.agent.status();
+        await seedKnown();
+        // The executor could not say its network: the remembered entry is not served,
+        // the profile is read from the executor instead.
+        const read = await alice.agent.byDID('did:test:friend');
+        expect(read.directMessageLanguage).toBe('lang://net');
+        expect(rpcLog.some((r) => r.type === 'agent.byDIDs')).toBe(true);
         alice.close();
     });
 

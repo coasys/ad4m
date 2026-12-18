@@ -48,6 +48,8 @@ export class Mirror {
     #dataSeed: string | null = null
     /** Counts the socket losses the reported seed went back to `null` on: the remembered meta read is taken again once per epoch. */
     #epoch = 0
+    /** The epoch whose socket's `runtime.info` failed: no remembered read is served in it (see {@link seedUnknown}). */
+    #unknownEpoch = -1
     /** The stores {@link persistent} gave out, so {@link seedRevealed} can reconcile their meta record. */
     #tiers = new Set<{ revealed(seed: string): void }>()
     #listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown
@@ -111,6 +113,26 @@ export class Mirror {
     seedLost(): void {
         this.#seed = null
         this.#epoch++
+    }
+
+    /**
+     * The live socket's `runtime.info` failed, or answered without a seed: this socket cannot
+     * say which network it serves. For the rest of this socket, nothing is read under the
+     * remembered seed (as if none were remembered), and values that came only from such a
+     * read are dropped and their subscribers told, so they read again from the executor.
+     * The next socket reads the remembered seed again until its own `runtime.info` answers.
+     */
+    seedUnknown(): void {
+        this.#unknownEpoch = this.#epoch
+        if (this.#seed !== null || this.#dataSeed === null) return
+        // The held values were served under the remembered seed only: not verifiable now.
+        this.#dataSeed = null
+        this.#resets++
+        const tell: ((current: () => boolean) => void)[] = []
+        for (const entry of this.#entries.values()) entry.drop(tell)
+        for (const { cache } of this.#caches.values()) cache.dropAll(tell)
+        for (const open of [...this.#lives.values()]) for (const shared of [...open]) shared.drop()
+        this.#drain(tell)
     }
 
     /** A persistent read served under `seed`: the values this mirror holds may be that network's. */
@@ -181,6 +203,8 @@ export class Mirror {
             if (!did) return null
             let seed = this.#seed
             if (!seed) {
+                // This socket's runtime.info failed: serve nothing it cannot vouch for.
+                if (this.#unknownEpoch === this.#epoch) return null
                 // No live socket has said which network this origin serves.
                 if (remembered?.epoch !== this.#epoch) {
                     const seed = await raw.get(metaKey)
