@@ -505,3 +505,17 @@ fn a_url_with_a_query_or_a_fragment_is_refused() {
         assert!(matches!(err, IndexError::Malformed(_)), "{url}: {err}");
     }
 }
+
+#[test]
+fn a_session_debug_leaves_the_token_out() {
+    let s = IndexSession {
+        token: "secret-token".into(),
+        expires_at: 1,
+        scid: SCID.into(),
+        run_by_coasys: false,
+        index_url: "http://i.example/v1/index".into(),
+    };
+    let shown = format!("{s:?}");
+    assert!(!shown.contains("secret-token"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+}
