@@ -808,18 +808,11 @@ mod tests {
             "the check must still hit the cache filled at {now} (check {tracked})"
         );
 
+        // `import_from_json` refuses a users payload with no settlement ledger,
+        // and a ledger that omits users already in this shared test database.
         Ad4mDb::with_global_instance(|db| {
-            db.import_from_json(
-                serde_json::json!({
-                    "users": [{
-                        "username": email,
-                        "did": did,
-                        "password_hash": "x",
-                        "last_seen": future,
-                    }]
-                }),
-                None,
-            )
+            db.add_user(did, Some(email), None)?;
+            db.update_agent_last_seen_at(did, future)
         })
         .expect("seed user");
         let stored = || {
@@ -876,18 +869,11 @@ mod tests {
         }
         let _clear = ClearFail;
 
+        // `import_from_json` refuses a users payload with no settlement ledger,
+        // and a ledger that omits users already in this shared test database.
         Ad4mDb::with_global_instance(|db| {
-            db.import_from_json(
-                serde_json::json!({
-                    "users": [{
-                        "username": email,
-                        "did": did,
-                        "password_hash": "x",
-                        "last_seen": seeded,
-                    }]
-                }),
-                None,
-            )
+            db.add_user(did, Some(email), None)?;
+            db.update_agent_last_seen_at(did, seeded)
         })
         .expect("seed user");
         let stored = || {
@@ -929,18 +915,11 @@ mod tests {
         let seeded = filled_at + LAST_SEEN_CLOCK_SKEW_S;
         let stepped = filled_at - 1;
 
+        // `import_from_json` refuses a users payload with no settlement ledger,
+        // and a ledger that omits users already in this shared test database.
         Ad4mDb::with_global_instance(|db| {
-            db.import_from_json(
-                serde_json::json!({
-                    "users": [{
-                        "username": email,
-                        "did": did,
-                        "password_hash": "x",
-                        "last_seen": seeded,
-                    }]
-                }),
-                None,
-            )
+            db.add_user(did, Some(email), None)?;
+            db.update_agent_last_seen_at(did, seeded)
         })
         .expect("seed user");
         let stored = || {
@@ -990,18 +969,11 @@ mod tests {
         }
         let _clear = ClearHook;
 
+        // `import_from_json` refuses a users payload with no settlement ledger,
+        // and a ledger that omits users already in this shared test database.
         Ad4mDb::with_global_instance(|db| {
-            db.import_from_json(
-                serde_json::json!({
-                    "users": [{
-                        "username": email,
-                        "did": did,
-                        "password_hash": "x",
-                        "last_seen": stale,
-                    }]
-                }),
-                None,
-            )
+            db.add_user(did, Some(email), None)?;
+            db.update_agent_last_seen_at(did, stale)
         })
         .expect("seed user");
 
