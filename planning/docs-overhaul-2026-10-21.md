@@ -178,7 +178,7 @@ Inside the current Nextra site. It touches markdown, `_meta.json`, the docs buil
 - A repaired app quickstart (`getAd4mClient`, correct capabilities) and an agent quickstart against the real MCP tools.
 - `model-classes` split into Models and identity, Types and values, Queries, Abstract classes and aliases, Containment, the How-tos and the Reference pages. A migration checklist per page: facts retained, obsolete claims removed, examples that run.
 - `index`, `spanning-layer`, `agents`, `auth`, `expressions` folded as in section 1.
-- Every WRONG item in appendix A fixed on a page the PR touches. SPARQL examples rewritten from `sparql_store.rs` and the tests. The CLI page checked command by command against `cli/src`.
+- Every WRONG item in appendix A fixed on a page the PR touches, including the cross-page query findings the checklists record for `concepts/queries.mdx` and `reference/model-query.mdx`. SPARQL examples rewritten from `sparql_store.rs` and the tests. The CLI page checked command by command against `cli/src`.
 - **Old URLs and anchors preserved** **[Lal]**: an inventory of today's 25 routes and the section anchors of the big pages, a redirect registry (one file, reused at the domain move), alias pages at every old route (a static export cannot send HTTP redirects, so these are meta-refresh pages with a canonical link), and a check that every old URL resolves.
 - Build script copies the MCP topics into Reference. Spec files rendered from their current paths. `react_backup`, old tutorial, migration plan removed from `docs-src`.
 - Tutorial chapters 1–4 only if they run from a fresh project against the pinned SDK tonight; otherwise the old tutorial stays until they do. Chapters 5–7 follow in a second PR.

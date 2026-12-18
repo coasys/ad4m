@@ -221,7 +221,7 @@ fn resolve_host(requested: Option<&str>, has_credential: bool) -> String {
 ///
 /// Two cases deliberately keep the old binding:
 ///
-/// - **An explicit `--mcp-host` / `MCP_HOST`.** Same rule as [`resolve_host`]:
+/// - **An explicit `MCP_HOST` (environment variable).** Same rule as [`resolve_host`]:
 ///   the operator said where MCP lives, and a deployment fronting the plain
 ///   port with its own TLS gateway is exactly why that escape hatch exists.
 /// - **TLS configured but not listening** — no admin credential, or no port
@@ -455,7 +455,7 @@ async fn start_tls_listener(
                     "MCP HTTPS listener on port {tls_port} stopped: {e}. Remote MCP is now \
                      unavailable: the cleartext listener was narrowed to 127.0.0.1:{plain_port} \
                      because this listener was expected to serve remote clients (unless \
-                     --mcp-host was set explicitly, which overrides that). Free port \
+                     MCP_HOST was set explicitly, which overrides that). Free port \
                      {tls_port} and restart the executor to restore remote access."
                 )
             });

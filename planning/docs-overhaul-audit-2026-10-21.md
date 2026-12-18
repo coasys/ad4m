@@ -1,6 +1,6 @@
 # AD4M docs audit against `origin/dev` 13e1c50b8 (2026-10-21)
 
-Companion to `docs-overhaul-proposal-2026-10-21.md`. Produced by a code audit (Opus subagent, two sub-audits) and spot-checked by Data: `rdf:Statement` never written (`sparql_store.rs:23,430` writes `rdf:reifies`), no `ad4m://initial` / `ad4m://readOnly` predicate anywhere in `rust-executor/src` or `core/src`, auto ids are `ad4m://obj/<id>` (`Ad4mModel.ts:738`), `@coasys/ad4m-connect` has no default export (`connect/src/index.ts:18,54,67`), `resolveLanguage` is not defaulted (`decorators.ts:312-324`), Node `>=22` (`core/package.json:35`), `getSubjectProxy` is not a `PerspectiveProxy` method.
+Companion to `docs-overhaul-2026-10-21.md`. Produced by a code audit (Opus subagent, two sub-audits) and spot-checked by Data: `rdf:Statement` never written (`sparql_store.rs:23,430` writes `rdf:reifies`), no `ad4m://initial` / `ad4m://readOnly` predicate anywhere in `rust-executor/src` or `core/src`, auto ids are `ad4m://obj/<id>` (`Ad4mModel.ts:738`), `@coasys/ad4m-connect` has no default export (`connect/src/index.ts:18,54,67`), `resolveLanguage` is not defaulted (`decorators.ts:312-324`), Node `>=22` (`core/package.json:35`), `getSubjectProxy` is not a `PerspectiveProxy` method.
 
 Paths relative to the repo root. Format: `WRONG | STALE | MISSING — claim — evidence`.
 
@@ -10,7 +10,7 @@ Paths relative to the repo root. Format: `WRONG | STALE | MISSING — claim — 
 - `flows.mdx` and `writing-a-flow.mdx` are correct (derived from `flow-task-handover.test.ts`).
 - `model-classes.mdx` is mostly current; its errors cluster in storage defaults, the SHACL examples, a few removed APIs, and large query features with no docs at all.
 - Worst pages: `sparql-queries` (every query uses a pattern the executor's writer does not produce, and declares no prefixes, so they fail to parse or match nothing; Lal's wording), `cli` (invented subcommands, wrong argument order), `neighbourhoods` (an interface that no longer exists, `uuid` for `uid`), `social-dna` (`getSubjectProxy`, invented storage links).
-- Lal (Astra) independently checked five items at 13e1c50b8: `resolveLanguage` default, the `rdf:Statement` pattern, the connect default export, MCP loopback, built-ins/containment. All confirmed; two wording corrections: the MCP server **defaults** to loopback without a credential, an explicit `--mcp-host` overrides it and presented credentials are still checked (`mcp/server.rs:145-159`, `mcp/tools/mod.rs:225-265`); unset `resolveLanguage` stores a typed literal while `"literal"` gives the value its own signed envelope, the link is signed either way (`core/src/model/query-sparql.ts:233-239`, `Ad4mModel.ts:1645-1655`).
+- Lal (Astra) independently checked five items at 13e1c50b8: `resolveLanguage` default, the `rdf:Statement` pattern, the connect default export, MCP loopback, built-ins/containment. All confirmed; two wording corrections: the MCP server **defaults** to loopback without a credential, an explicit `MCP_HOST` environment variable overrides it (there is no `--mcp-host` flag) and presented credentials are still checked (`mcp/server.rs:145-159`, `mcp/tools/mod.rs:225-265`); unset `resolveLanguage` stores a typed literal while `"literal"` gives the value its own signed envelope, the link is signed either way (`core/src/model/query-sparql.ts:233-239`, `Ad4mModel.ts:1645-1655`).
 
 ## developer-guides/model-classes.mdx
 
@@ -68,7 +68,7 @@ Paths relative to the repo root. Format: `WRONG | STALE | MISSING — claim — 
 - STALE — topics "overview / architecture" (128) — overview, architecture, usage, flux, models. `mcp/tools/docs.rs:29-44`
 - STALE — `AD4M_ADMIN_CREDENTIAL` "required" (29) — without it MCP binds loopback and trusts every caller. `mcp/server.rs:118-145`
 - STALE — static list at 40 omits `instance_remove_from_collection`, `instance_transcript`, `add_child`, `get_children`, `execute_commands`. `mcp/tools/mod.rs:469-480`
-- MISSING — `language_meta`; `--mcp-host`/`MCP_HOST`; loopback vs 0.0.0.0 rule; TLS MCP listener on `--mcp-port + 1`. `tools/languages.rs:28-31`; `server.rs:142-200, 238, 340-350`
+- MISSING — `language_meta`; `MCP_HOST` (env var; no `--mcp-host` flag); loopback vs 0.0.0.0 rule; TLS MCP listener on `--mcp-port + 1`. `tools/languages.rs:28-31`; `server.rs:142-200, 238, 340-350`
 - OK — bootstrap tool list, dynamic tool naming, hidden-tool error, waker tools attributed to the OpenClaw plugin.
 
 ## developer-guides/sparql-queries.mdx
@@ -132,6 +132,6 @@ Paths relative to the repo root. Format: `WRONG | STALE | MISSING — claim — 
 - `@HasMany({ polymorphic, instantiateAs })`; relation `datatype`/`readOnly`; property `identity`/`interpretationHint`/`alias`/`datatype`/`options`. `decorators.ts:358-415, 931-1097`
 - Flow `semanticCheck`; auto flow-spawn; `outputTypes`/`creationHint`/`context`.
 - Interpretation / auto-processor API. `PerspectiveProxy.ts:363-463`; `tests/js/tests/model/auto-processor.test.ts`, `run-interpretation*.test.ts`
-- MCP: `language_meta`, the seven flow tools, `--mcp-host`, TLS listener.
+- MCP: `language_meta`, the seven flow tools, `MCP_HOST`, TLS listener.
 - Telepresence / signals / SFU client API. `NeighbourhoodClient.ts:46-163`
 - AI providers `ANTHROPIC`/`OLLAMA`, `discoverModels`.

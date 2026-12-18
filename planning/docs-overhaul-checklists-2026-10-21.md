@@ -49,7 +49,7 @@ Removed: expressions.mdx "Reference Expressions … `http://example.com/resource
 
 APIs verified: `Literal.from/fromUrl/toUrl/get` (`Literal.ts:13-80`); `fileToDataUri` export (`shacl/index.ts:52`, `index.ts`); `@HasMany/@HasOne/@BelongsToOne/@BelongsToMany` (`decorators.ts:1242-1479`); default `through` `ad4m://has_child` (`1230`); `sh:nodeKind IRI`/`sh:class` (`shacl-gen.ts:318-325`, `SHACLShape.ts:532-536`); `datatype` excludes `target` (`decorators.ts:1142-1151`); `ExpressionProof` fields (`Expression.ts:6-15`). Store typed literals (`sparql_store.rs:104-140`).
 
-Open question: the `image` example uses a `FILE_STORAGE_LANGUAGE` placeholder constant (not an SDK export); the old page did the same. Coordinator may want to name the real address or a comment.
+Open question: the `image` example uses a `FILE_STORAGE_LANGUAGE` placeholder constant (not an SDK export); the old page did the same. Resolved: `concepts/types-and-values.mdx` now defines the constant as a placeholder string with a comment saying the SDK exports none and the reader supplies the address.
 
 ### concepts/queries.mdx
 
@@ -350,7 +350,7 @@ Worktree /home/data/code/ad4m-wt/docs-overhaul at 2f612ec72 (content base origin
 ### Cross-page findings for the coordinator (pages not in my list)
 
 1. `concepts/queries.mdx:130` shows `$latest: { from: "comments", order: { createdAt: "DESC" }, limit: 1 }` and :136 says "one id or null (limit 1 unwraps)". Both are wrong at this commit: projection `order` honours only `id` (#1417, `projection.rs:656-683`), and a typed `from` returns a hydrated plain object, not an id (`projection.rs:304-360`). `reference/model-query.mdx:82` ("`1` unwraps the value to a single id or `null`") has the same id/object error. The SDK's own JSDoc at `core/src/model/types.ts:338` is also stale.
-2. `concepts/queries.mdx:118` / `reference/model-query.mdx:71`: an include sub-query's `limit`/`offset` apply to all parent rows together, not per row (`relations.rs:440-533`). Worth one clause on the reference row.
+2. `concepts/queries.mdx:118` / `reference/model-query.mdx:71`: an include sub-query's `limit`/`offset` apply to all parent rows together, not per row (`relations.rs:440-533`). Done on both pages; polymorphic includes refuse `limit`/`offset`.
 3. `reference/model-query.mdx:19`: "`[]` throws" holds only for `findAll`/`findOne` (`Ad4mModel.ts:1498`).
 4. `concepts/perspectives-and-links.mdx:80` and `reference/model-query.mdx:159-173` on batches agree with the code; no change needed.
 
@@ -522,7 +522,7 @@ Fixes made:
 Verified: bind table server.rs:142-200 (`resolve_host`, `resolve_plain_host`), TLS listener 0.0.0.0 server.rs:370; config-file `mcp_enabled`/`mcp_port` config_file.rs:205-207 + run_config.rs:353-354; eight AUTH_TOOLS mod.rs:126-135; `--dynamic-class-tools` run_config.rs:236-244.
 Audit items: all five mcp.mdx lines (dynamicClassTools key, topics, credential "required", static list, MISSING language_meta/MCP_HOST/loopback rule/TLS +1).
 
-Open question: the audit says "`--mcp-host`/`MCP_HOST`". There is no `--mcp-host` CLI flag (no `mcp_host` in cli/src; lib.rs:806-812 leaves `McpServerConfig.host` at its default `None`). The pages say "no `--mcp-host` flag". But a server.rs:412-417 log message and server.rs:180 doc text still mention `--mcp-host`. Worth a code-side cleanup or a real flag.
+Open question: the audit says "`--mcp-host`/`MCP_HOST`". There is no `--mcp-host` CLI flag (no `mcp_host` in cli/src; lib.rs:806-812 leaves `McpServerConfig.host` at its default `None`). The pages say "no `--mcp-host` flag". But a server.rs:412-417 log message and server.rs:180 doc text still mention `--mcp-host`. Resolved: the server.rs doc comment and log now name `MCP_HOST`; no flag added.
 
 ### how-to/connect-an-agent-framework.mdx (lighter pass)
 
