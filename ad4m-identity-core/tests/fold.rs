@@ -6,8 +6,8 @@
 mod common;
 
 use ad4m_identity_core::{
-    error_code, fold, fold_json, import, ChainError, DeviceKey, Event, FoldError, FormatError,
-    ImportOutcome, KelPolicy, KeyLife, EVENT_MAX_BYTES,
+    error_code, fold, fold_json, import, import_json, ChainError, DeviceKey, Event, FoldError,
+    FormatError, ImportOutcome, KelPolicy, KeyLife, EVENT_MAX_BYTES,
 };
 use common::*;
 use serde_json::json;
@@ -639,4 +639,45 @@ fn import_appends_detects_gaps_and_forks() {
         other => panic!("{other:?}"),
     }
     assert_eq!(short.chain.head(), before);
+}
+
+#[test]
+fn a_later_format_number_past_four_digits_is_not_named() {
+    // The format string goes into user-facing text and a 409: its number is capped.
+    let at = |format: &str| version_of(json!({"format": format, "seq": 3})).later_format();
+    assert_eq!(at("coasys/9999"), Some((3, "coasys/9999".into())));
+    assert_eq!(at("coasys/10000"), None);
+    let long = format!("coasys/{}", "9".repeat(500));
+    assert_eq!(at(&long), None);
+}
+
+/// Spec section 11: a format-1 build cannot verify a later-format event, so whoever serves
+/// the log can stop it signing for this identity with one unsigned `{"format":"coasys/9",
+/// "seq":N}`. Pinned: such an event is only ever "a later format at seq N". It never
+/// moves the held head, never appends, and never makes the log before it invalid.
+#[test]
+fn a_fake_later_format_event_stops_signing_but_never_moves_the_head_or_invalidates() {
+    let log = vector_log();
+    let n = log.events.len() as u64;
+    let fake = json!({"format": "coasys/9", "seq": n});
+    let mut events = log.json();
+    events.push(fake.clone());
+    // Folding the store's log with the fake tail: named as a later format at seq n.
+    let err = fold_json(&events).unwrap_err();
+    assert_eq!(
+        format_of(err).later_format(),
+        Some((n, "coasys/9".to_string()))
+    );
+    // Importing it on the held chain: refused as a later format, the chain unchanged.
+    let mut chain = fold_json(&log.json()).unwrap();
+    let (head, state) = (chain.head(), chain.state().clone());
+    let err = import_json(&mut chain, &[fake]).unwrap_err();
+    assert_eq!(
+        format_of(err).later_format(),
+        Some((n, "coasys/9".to_string()))
+    );
+    assert_eq!(chain.head(), head);
+    assert_eq!(chain.state(), &state);
+    // The prefix before it still folds valid.
+    assert_eq!(fold_json(&log.json()).unwrap().head(), head);
 }

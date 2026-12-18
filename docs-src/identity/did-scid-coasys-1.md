@@ -478,6 +478,14 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   seq. A signature by a key that only the later events list is "can't check" (the key is not
   found), never "not listed", and is judged again once the log reads. Another format at seq 0, or a
   `format` that is not `coasys/<n>`, is a plain invalid event.
+- That refusal trusts bytes a format-1 verifier cannot check: it cannot verify a later-format
+  event, so it reads the `format` and `seq` before any signature. So whoever serves the log
+  (the store) can make old builds stop signing key-log events for an identity with one fake
+  event such as `{"format":"coasys/9","seq":N}`. This is a denial of service only: the fake
+  event never moves the held head, never appends, and never makes the log before it invalid,
+  and the old build tells the person to update. Updating ends it, as the new build checks the
+  event. A `<n>` of more than 4 digits is not a later format (it is a plain invalid event), so
+  the text shown to a person stays short.
 - Only the words make master *n*+1, so whoever holds master *n* cannot rotate alone.
 - `fold` refuses unknown fields so that no personal data enters a log by accident. `offer` and
   `coSig` are opaque to `fold`.
