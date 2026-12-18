@@ -30,7 +30,7 @@ app                                  executor
 
 | The statement's identity | Session |
 |---|---|
-| the operator record's (native statements only; a web login never gets the operator role) | the [operator](../access/operator-and-main-agent.md) |
+| the operator record's | the [operator](../access/operator-and-main-agent.md) |
 | a local agent speaks for it, with its own valid device key (the main agent first) | a grant on that agent, with the capabilities the app names ([Capabilities](../access/capabilities.md)); a managed agent gets at most the default user set |
 | any other | refused (`not-known`) |
 

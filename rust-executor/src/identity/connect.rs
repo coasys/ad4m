@@ -8,16 +8,18 @@
 //!
 //! - [`Codes`]: the open codes, 60 s, single use. A code that is used (right or wrong),
 //!   expires or is dropped ends its grant: the token it held was never released.
-//!
-//! A web login never holds the operator role. No app registry is read: the origin is the one
-//! in the signed statement, and the code is redeemed only from that origin.
+//! - [`AppRegistry`]: `GET <platform>/v1/connect/apps/{appId}` with a 5 minute cache. The
+//!   executor reads it itself (the frame's word is not enough): the statement's origin must be
+//!   one of the app's registered origins, and only a `firstParty` app may hold the operator
+//!   role.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use rand::RngCore;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::key_login::{normalise_origin, EndUnlessAnswered, KeyLoginError};
@@ -25,6 +27,14 @@ use super::types::KeySessionResult;
 
 /// How long a code stays open.
 pub const CODE_TTL: u64 = 60;
+/// How long the registry's answer for an app is kept.
+pub const REGISTRY_TTL: Duration = Duration::from_secs(300);
+/// The registry's most cached apps; a bigger cache drops its expired entries first.
+const REGISTRY_MAX_APPS: usize = 256;
+/// The platform an executor reads its app registry from when `identity.registryUrl` is unset.
+pub const DEFAULT_REGISTRY_URL: &str = "https://api.coasys.app";
+/// A registry read takes at most this long.
+const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -49,9 +59,6 @@ fn is_verifier(verifier: &str) -> bool {
 /// A login waiting for its code to be redeemed.
 struct Pending {
     code_challenge: String,
-    /// The origin the code was issued for. A redeem that arrives with an `Origin` header must
-    /// come from it; PKCE stays the proof, this is a second check.
-    origin: String,
     expires: u64,
     /// The session the code opens; its token is not released before the redeem.
     session: KeySessionResult,
@@ -68,13 +75,12 @@ pub struct Codes {
 
 impl Codes {
     /// A one-time code for the login `session` (whose grant `grant` is not yet answered), bound
-    /// to `code_challenge` and the app's `origin`, open until the expiry it answers with.
+    /// to `code_challenge`, open until the expiry it answers with.
     pub(super) fn issue(
         &self,
         session: KeySessionResult,
         grant: EndUnlessAnswered,
         code_challenge: String,
-        origin: String,
         now: u64,
     ) -> Result<(String, u64), KeyLoginError> {
         let mut bytes = [0u8; 32];
@@ -94,7 +100,6 @@ impl Codes {
             code.clone(),
             Pending {
                 code_challenge,
-                origin,
                 expires,
                 session,
                 grant,
@@ -115,22 +120,16 @@ impl Codes {
     }
 
     /// `user.redeemCode`: the session `code` opened, when `verifier` is the one whose S256 the
-    /// login named, the code has not expired, and `origin` (the request's `Origin` header, when
-    /// it has one) is the origin the code was issued for. A native caller can send any header,
-    /// so this does not replace PKCE; it stops a browser page of another origin. The code is
-    /// used up whatever the answer, and a refusal ends the grant: a wrong guess spends the code.
+    /// login named and the code has not expired. The code is used up whatever the answer, and a
+    /// refusal ends the grant: a wrong guess spends the code.
     pub fn redeem(
         &self,
         code: &str,
         verifier: &str,
-        origin: Option<&str>,
         now: u64,
     ) -> Result<KeySessionResult, KeyLoginError> {
         let pending = self.lock()?.remove(code).ok_or(KeyLoginError::Code)?;
-        let other_origin =
-            origin.is_some_and(|o| normalise_origin(o).map_or(true, |o| o != pending.origin));
-        if other_origin
-            || now > pending.expires
+        if now > pending.expires
             || !is_verifier(verifier)
             || s256(verifier) != pending.code_challenge
         {
@@ -151,6 +150,121 @@ impl Codes {
 #[derive(Default)]
 pub struct Connect {
     pub codes: Codes,
+    pub registry: AppRegistry,
+}
+
+impl Connect {
+    /// Web login state reading the registry at `registry_url`, else the default platform.
+    pub fn new(registry_url: Option<&str>) -> Self {
+        Connect {
+            codes: Codes::default(),
+            registry: registry_url.map_or_else(AppRegistry::default, AppRegistry::new),
+        }
+    }
+}
+
+/// What the registry says of an app (`GET /v1/connect/apps/{appId}`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredApp {
+    /// The origins the app's pages are served from, exactly.
+    pub origins: Vec<String>,
+    /// A Coasys app: it may hold the operator role of an operator's own executor.
+    pub first_party: bool,
+}
+
+impl RegisteredApp {
+    /// Whether `origin` (normalised) is one of the app's origins.
+    pub fn has_origin(&self, origin: &str) -> bool {
+        self.origins
+            .iter()
+            .any(|o| normalise_origin(o).is_ok_and(|o| o == origin))
+    }
+}
+
+/// The platform's app registry, read with a short cache.
+pub struct AppRegistry {
+    base: String,
+    client: reqwest::Client,
+    cache: Mutex<HashMap<String, (Instant, RegisteredApp)>>,
+}
+
+impl Default for AppRegistry {
+    fn default() -> Self {
+        AppRegistry::new(DEFAULT_REGISTRY_URL)
+    }
+}
+
+impl AppRegistry {
+    /// A registry read at `base` (`identity.registryUrl`).
+    pub fn new(base: &str) -> Self {
+        AppRegistry {
+            base: base.trim_end_matches('/').to_string(),
+            client: reqwest::Client::builder()
+                .timeout(REGISTRY_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default(),
+            cache: Mutex::default(),
+        }
+    }
+
+    /// The app `app_id`: from the cache while its answer is fresh, else from the platform.
+    /// `Origin` for an app the registry does not know; `RegistryUnavailable` when it cannot be
+    /// read (nothing is answered from a stale entry: a revoked origin must not linger).
+    pub async fn app(&self, app_id: &str) -> Result<RegisteredApp, KeyLoginError> {
+        if app_id.is_empty()
+            || app_id.len() > 64
+            || !app_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(KeyLoginError::BadRequest(format!(
+                "{app_id:?} is not an app id"
+            )));
+        }
+        if let Some(app) = self.cached(app_id) {
+            return Ok(app);
+        }
+        let unavailable = |why: String| {
+            log::warn!("connect: the app registry did not answer for {app_id}: {why}");
+            KeyLoginError::RegistryUnavailable
+        };
+        let response = self
+            .client
+            .get(format!("{}/v1/connect/apps/{app_id}", self.base))
+            .send()
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        match response.status() {
+            s if s == reqwest::StatusCode::NOT_FOUND => return Err(KeyLoginError::Origin),
+            s if !s.is_success() => return Err(unavailable(format!("status {s}"))),
+            _ => {}
+        }
+        let app: RegisteredApp = response
+            .json()
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| KeyLoginError::Internal("the registry cache is poisoned".into()))?;
+        if cache.len() >= REGISTRY_MAX_APPS {
+            cache.retain(|_, (at, _)| at.elapsed() < REGISTRY_TTL);
+        }
+        if cache.len() < REGISTRY_MAX_APPS {
+            cache.insert(app_id.to_string(), (Instant::now(), app.clone()));
+        }
+        Ok(app)
+    }
+
+    fn cached(&self, app_id: &str) -> Option<RegisteredApp> {
+        let cache = self.cache.lock().ok()?;
+        cache
+            .get(app_id)
+            .filter(|(at, _)| at.elapsed() < REGISTRY_TTL)
+            .map(|(_, app)| app.clone())
+    }
 }
 
 #[cfg(test)]
@@ -177,5 +291,26 @@ mod tests {
         assert!(!is_verifier(&"a".repeat(42)));
         assert!(!is_verifier(&"a".repeat(129)));
         assert!(!is_verifier(&format!("{} ", "a".repeat(42))));
+    }
+
+    #[test]
+    fn an_app_matches_its_origins_after_normalising() {
+        let app = RegisteredApp {
+            origins: vec!["https://Coasys.app/".into()],
+            first_party: true,
+        };
+        assert!(app.has_origin("https://coasys.app"));
+        assert!(!app.has_origin("https://evil.example"));
+    }
+
+    #[tokio::test]
+    async fn a_registry_refuses_an_app_id_that_is_a_path() {
+        let registry = AppRegistry::new("http://127.0.0.1:1");
+        for bad in ["", "a/b", "../x", "a?b", &"a".repeat(65)] {
+            assert!(
+                matches!(registry.app(bad).await, Err(KeyLoginError::BadRequest(_))),
+                "{bad:?}"
+            );
+        }
     }
 }
