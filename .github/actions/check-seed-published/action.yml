@@ -15,8 +15,8 @@ inputs:
     description: Path of the seed JSON.
     default: seeds/development.json
   store:
-    description: Base URL of the bootstrap store worker.
-    default: https://bootstrap-store-gateway.perspect3vism.workers.dev
+    description: Base URL of the bootstrap store worker. Default, the seed's own bootstrapStoreGateway (the gateway its language-language publishes to).
+    default: ''
 
 runs:
   using: composite
@@ -40,6 +40,8 @@ runs:
           curl -fsS --retry 3 -m 120 "$url"
         }
 
+        [ -n "$STORE" ] || STORE=$(jq -er '.bootstrapStoreGateway' "$SEED") || { echo "::error::$SEED has no bootstrapStoreGateway"; exit 1; }
+        STORE="${STORE%/}"
         mapfile -t trusted < <(jq -r '.trustedAgents[]' "$SEED")
         mapfile -t pinned < <(jq -r '(.knownLinkLanguages[], .agentLanguage, .perspectiveLanguage, .neighbourhoodLanguage) | select(. != "")' "$SEED")
         if [ "${#trusted[@]}" -eq 0 ] || [ "${#pinned[@]}" -eq 0 ]; then
