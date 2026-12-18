@@ -2,12 +2,12 @@ name: Services
 
 # The identity store and the link server as container images, deployed on push to a branch:
 #
-#   push to `dev`, `staging` or `main` that touches a service's sources
+#   push to `staging` or `main` that touches a service's sources
 #     -> plan:        the environment of the branch
 #     -> per service: tests, then the image ghcr.io/coasys/<service>:<commit sha> is built and pushed
 #     -> deploy:      each service whose image was pushed, by digest over SSH to the environment of
-#                     the branch (`dev` -> development, `staging` -> staging, `main` -> production),
-#                     then the public health URL. Production waits for a reviewer of the `production` environment.
+#                     the branch (`staging` -> staging, `main` -> production), then the public
+#                     health URL. Production waits for a reviewer of the `production` environment.
 #
 # Every push run deploys both services from the commit it ran for, so the hosts follow the
 # branch head even when an earlier deploy failed. One run per branch at a time: a newer push
@@ -16,7 +16,7 @@ name: Services
 # one, whatever order GitHub starts the runs in. A service whose
 # build fails is not deployed; the other one still is.
 #
-# By hand (Run workflow): pick the branch `dev`, `staging` or `main`, a service and an image digest
+# By hand (Run workflow): pick the branch `staging` or `main`, a service and an image digest
 # (sha256:…) from the step summary of the run that pushed or deployed it. The run deploys that
 # digest to the branch's environment: a redeploy, or a rollback to an older image. The reviewer
 # sees the digest in the run's inputs, and no registry lookup can change it. Any other branch is
@@ -31,9 +31,8 @@ name: Services
 # Each environment holds its own deploy key (secret DEPLOY_SSH_KEY). GitHub gives an
 # environment's secrets only to a job of that environment, on an allowed branch, after its
 # reviewers approve (production). The deployment branch policies of the environments must
-# allow `dev` (environment development), `staging` (environment staging) and `main` (environment
-# production). On the host the key can run only deploy/services/ssh-command.sh, which allows
-# deploy, rollback and status of the
+# allow `staging` (environment staging) and `main` (environment production). On the host the key
+# can run only deploy/services/ssh-command.sh, which allows deploy, rollback and status of the
 # two services for that one environment; the host's own copy of deploy.sh pulls the image by
 # digest, gates on its health URL and rolls back. No job runs on the host, and no GitHub code
 # runs there. Setup of the hosts and the environments: deploy/services/README.md.
@@ -52,7 +51,7 @@ on:
       - '.github/workflows/services.yml'
       - '.github/actions/deploy-service/**'
   push:
-    branches: [dev, staging, main]
+    branches: [staging, main]
     paths:
       - 'identity-store/**'
       - 'ad4m-hash-chain/**'
@@ -110,11 +109,10 @@ jobs:
 
           if [ "$EVENT" != pull_request ]; then
             case "$BRANCH" in
-              dev) environment=development ;;
               staging) environment=staging ;;
               main) environment=production ;;
               *)
-                echo "::error::deploys run from the branch dev, staging or main, not from '$BRANCH'"
+                echo "::error::deploys run from the branch staging or main, not from '$BRANCH'"
                 exit 1 ;;
             esac
           fi
@@ -287,10 +285,8 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           IDENTITY_STORE_DIGEST: ${{ needs.identity-store.outputs.digest }}
           LINK_SERVER_DIGEST: ${{ needs.link-server.outputs.digest }}
-          DEVELOPMENT_IDENTITY_STORE_URL: ${{ vars.DEVELOPMENT_IDENTITY_STORE_URL || 'https://store-dev.coasys.app' }}
           STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store.ad4m.dev' }}
           PRODUCTION_IDENTITY_STORE_URL: ${{ vars.PRODUCTION_IDENTITY_STORE_URL || 'https://store.coasys.id' }}
-          DEVELOPMENT_LINK_SERVER_URL: ${{ vars.DEVELOPMENT_LINK_SERVER_URL || 'https://link-dev.coasys.app' }}
           STAGING_LINK_SERVER_URL: ${{ vars.STAGING_LINK_SERVER_URL || 'https://link.ad4m.dev' }}
           PRODUCTION_LINK_SERVER_URL: ${{ vars.PRODUCTION_LINK_SERVER_URL }}
         run: |
@@ -331,10 +327,8 @@ jobs:
             exit 1
           fi
           case "$SERVICE-$ENVIRONMENT" in
-            identity-store-development) url=$DEVELOPMENT_IDENTITY_STORE_URL; health_path=/v1/health ;;
             identity-store-staging) url=$STAGING_IDENTITY_STORE_URL; health_path=/v1/health ;;
             identity-store-production) url=$PRODUCTION_IDENTITY_STORE_URL; health_path=/v1/health ;;
-            link-server-development) url=$DEVELOPMENT_LINK_SERVER_URL; health_path=/health ;;
             link-server-staging) url=$STAGING_LINK_SERVER_URL; health_path=/health ;;
             link-server-production) url=$PRODUCTION_LINK_SERVER_URL; health_path=/health ;;
           esac

@@ -189,8 +189,6 @@ check "an env file everyone can read is refused" test "$rc" = 0
 chmod 600 "$T/config/$S-production.env"
 check "an unknown service is refused" bash -c "! '$DEPLOY' nothing production x"
 check "an unknown environment is refused" bash -c "! '$DEPLOY' $S dev x"
-check "the name of the branch is not an environment" bash -c "'$DEPLOY' $S dev x 2>&1 | grep -q 'unknown environment'"
-check "the development environment is known" bash -c "! '$DEPLOY' $S development x 2>&1 | grep -q 'unknown environment'"
 
 # --- A first deploy that fails leaves nothing running, and rollback has nothing to go to.
 ! deploy $S staging "$STORE_EXITS" && rc=0 || rc=$?

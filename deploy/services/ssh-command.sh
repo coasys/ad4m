@@ -14,7 +14,7 @@
 set -euo pipefail
 
 ENVIRONMENT=${1:-}
-[[ $ENVIRONMENT =~ ^(development|staging|production)$ ]] || { echo "ssh-command: authorized_keys names no environment" >&2; exit 2; }
+[[ $ENVIRONMENT =~ ^(staging|production)$ ]] || { echo "ssh-command: authorized_keys names no environment" >&2; exit 2; }
 DEPLOY=${COASYS_DEPLOY_SCRIPT:-$(dirname "$(readlink -f "$0")")/deploy.sh}
 
 read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
