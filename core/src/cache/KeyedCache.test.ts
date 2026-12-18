@@ -489,4 +489,23 @@ describe('KeyedCache stored value shown while a subscriber resets', () => {
         // 'a' came from the old network's key space: it is read from the executor now.
         expect(await both).toEqual(['loaded-a', 'loaded-b']);
     });
+
+    test('dropAll() after the batch delivered its stored hit and before the read took it: the awaited read gets the source value', async () => {
+        const persistent = new MapStore<object>();
+        let cache!: KeyedCache<object>;
+        let dropped = false;
+        // The batch hands the stored value over with `instanceof Error`: the one point between its
+        // seed check and the read's own callback. The probe drops the cache there.
+        const oldNetwork = new Proxy({ network: 'old' }, {
+            getPrototypeOf(target) {
+                if (!dropped) { dropped = true; cache.dropAll(); }
+                return Reflect.getPrototypeOf(target);
+            },
+        });
+        persistent.entries.set('a', { value: oldNetwork, ts: Date.now() });
+        const source = { network: 'new' };
+        cache = new KeyedCache<object>({ loadMany: async keys => keys.map(() => source), persistent });
+        expect(await cache.get('a')).toBe(source);
+        expect(dropped).toBe(true);
+    });
 });

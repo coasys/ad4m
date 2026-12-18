@@ -130,7 +130,7 @@ impl RuntimeServiceGuard {
         })
         .unwrap();
         std::fs::write(&seed, empty.to_string()).unwrap();
-        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned());
+        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned()).unwrap();
         assert!(RuntimeService::global_instance().lock().unwrap().is_some());
         RuntimeServiceGuard
     }

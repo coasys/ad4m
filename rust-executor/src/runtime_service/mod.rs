@@ -330,17 +330,14 @@ pub struct RuntimeService {
 }
 
 impl RuntimeService {
-    pub fn init_global_instance(mainnet_seed_file_path: String) {
-        let mut instance = RUNTIME_INSTANCE.lock().unwrap();
-        match RuntimeService::new(&mainnet_seed_file_path) {
-            Ok(service) => *instance = Some(service),
-            Err(e) => {
-                log::warn!(
-                    "Failed to load mainnet seed from '{}': {}. RuntimeService will not be available.",
-                    mainnet_seed_file_path, e
-                );
-            }
-        }
+    /// Loads the seed file into the global instance. A seed that cannot be loaded is an error:
+    /// the caller refuses the start.
+    pub fn init_global_instance(
+        mainnet_seed_file_path: String,
+    ) -> Result<(), deno_core::anyhow::Error> {
+        let service = RuntimeService::new(&mainnet_seed_file_path)?;
+        *RUNTIME_INSTANCE.lock().unwrap() = Some(service);
+        Ok(())
     }
 
     fn new(mainnet_seed_file_path: &str) -> Result<RuntimeService, deno_core::anyhow::Error> {
@@ -540,6 +537,20 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seed_file_that_fails_to_load_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.json");
+        std::fs::write(&seed, "not json").unwrap();
+        let err =
+            RuntimeService::init_global_instance(seed.to_string_lossy().into_owned()).unwrap_err();
+        assert!(err.to_string().contains("Cannot parse seed file"), "{err}");
+        let missing = dir.path().join("missing.json");
+        assert!(
+            RuntimeService::init_global_instance(missing.to_string_lossy().into_owned()).is_err()
+        );
+    }
 
     #[test]
     fn production_and_staging_refuse_transport_and_trust_environment() {

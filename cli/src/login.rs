@@ -148,11 +148,7 @@ pub async fn login(
     let logged_in = session.url().unwrap_or(&url).to_string();
     match state {
         AuthState::Authenticated => {
-            if session.credential_unsaved() {
-                bail!(
-                    "{logged_in} did not report its network, so no credential was saved. Run `ad4m login {url}` again once it does"
-                );
-            }
+            ensure_credential_saved(session.credential_unsaved(), &logged_in, &url)?;
             println!("Logged in to {logged_in}");
             println!("Token file: {}", session.store().path().display());
             Ok(())
@@ -164,6 +160,17 @@ pub async fn login(
             bail!("could not log in to {url}")
         }
     }
+}
+
+/// A login whose token could not be saved did not log in: an executor that reports no network
+/// leaves nothing to key the token by.
+fn ensure_credential_saved(credential_unsaved: bool, logged_in: &str, url: &str) -> Result<()> {
+    if credential_unsaved {
+        bail!(
+            "{logged_in} did not report its network, so no credential was saved. Run `ad4m login {url}` again once it does"
+        );
+    }
+    Ok(())
 }
 
 /// How long the admin login waits for the socket to open. A listener that
@@ -365,6 +372,17 @@ pub(crate) mod transport_probe {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The login path calls this before it prints "Logged in": an unsaved credential is an
+    /// error naming the URL to retry, so the CLI exits non-zero and prints no success line.
+    #[test]
+    fn an_unsaved_credential_fails_the_login() {
+        let err = ensure_credential_saved(true, "http://host:1", "http://host:1").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("no credential was saved"), "{text}");
+        assert!(text.contains("ad4m login http://host:1"), "{text}");
+        assert!(ensure_credential_saved(false, "http://host:1", "http://host:1").is_ok());
+    }
 
     /// `ad4m login http://remote --admin-credential` must refuse before the
     /// credential is placed in a plaintext socket URL.

@@ -915,7 +915,8 @@ pub(crate) mod test_support {
             })
             .expect("a seed serialises");
             std::fs::write(&seed, empty.to_string()).expect("a seed file");
-            Service::init_global_instance(seed.to_string_lossy().into_owned());
+            Service::init_global_instance(seed.to_string_lossy().into_owned())
+                .expect("the seed loads");
             RuntimeService
         }
     }

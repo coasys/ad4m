@@ -273,6 +273,7 @@ export class KeyedCache<V> {
             return held.promise;
         }
         const flight = { valid: true, awaited } as Flight<V>;
+        const dropped = this.#dropped;
         const finish = (): boolean => {
             if (!flight.valid) return false;
             if (this.#flights.get(key) === flight) this.#flights.delete(key);
@@ -302,6 +303,8 @@ export class KeyedCache<V> {
                 }
                 // A refusal came while the stored value was on its way (it cancelled this flight): the read reaches the source.
                 if (loaded.stored && this.#refused) return this.#read(key, this.#loader(key), flight.awaited);
+                // A seed change did too, and the persistent tier may still hold the other network's value: only the source is read.
+                if (loaded.stored && dropped !== this.#dropped) return this.#read(key, () => this.#fromSource(key), flight.awaited);
                 return loaded.value;
             },
             (error) => {
@@ -455,6 +458,12 @@ export class KeyedCache<V> {
             if (entry.value instanceof Error) throw entry.value;
             return entry as Loaded<V>;
         });
+    }
+
+    async #fromSource(key: string): Promise<Loaded<V>> {
+        const value = this.#opts.load ? await this.#opts.load(key) : (await this.#opts.loadMany([key]))[0] ?? null;
+        if (value instanceof Error) throw value;
+        return { value, stored: false };
     }
 
     async #loadAlone(key: string, load: (key: string) => Promise<V | null>, wanted: Wanted): Promise<Loaded<V>> {
