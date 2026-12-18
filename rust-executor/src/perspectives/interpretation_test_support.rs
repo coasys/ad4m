@@ -589,7 +589,7 @@ pub(crate) async fn run_interpretation_harness_e2e(
         .iter()
         .map(|(s, t)| TranscriptTurn::from_speaker_text(*s, *t))
         .collect();
-    let bases = run_interpretation_with_harness_and_model(
+    let outcome = run_interpretation_with_harness_and_model(
         perspective,
         shapes,
         &transcript,
@@ -619,8 +619,15 @@ pub(crate) async fn run_interpretation_harness_e2e(
         false,
     )
     .await
-    .expect("run_interpretation_with_harness against real LLM to succeed")
-    .bases;
+    .expect("run_interpretation_with_harness against real LLM to succeed");
+    // These scenarios test the harness's own query discipline: a pass that fell back
+    // to single-shot did not exercise it, so it fails here instead of passing on the
+    // fallback's placements.
+    assert_eq!(
+        outcome.mode, "harness",
+        "the harness pass fell back to single-shot; the scenario did not run on the harness"
+    );
+    let bases = outcome.bases;
     let placements = read_back_placements(perspective, &bases).await;
     print_placements(&placements);
     placements

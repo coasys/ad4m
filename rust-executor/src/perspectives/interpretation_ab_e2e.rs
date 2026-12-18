@@ -414,12 +414,18 @@ async fn one_pass(arm: &str, run: usize) {
             }
         }
     }
+    // Arm A's single-shot pass does not go through the counting bridge: its counts are
+    // unavailable, not zero.
+    let count = |n: &AtomicUsize| match arm {
+        "A" => "n/a".to_string(),
+        _ => n.load(Ordering::SeqCst).to_string(),
+    };
     eprintln!(
         "AB arm={arm} run={run} mode={} secs={secs:.0} completions={} tool_calls={} \
          new_topics={} duplicates={duplicates} rows={rows} wrong_attaches={} topics={:?} wrong={:?}",
         outcome.mode,
-        counting.completions.load(Ordering::SeqCst),
-        counting.tool_calls.load(Ordering::SeqCst),
+        count(&counting.completions),
+        count(&counting.tool_calls),
         new_topics.len(),
         wrong.len(),
         new_topics.iter().map(|(_, t)| t).collect::<Vec<_>>(),
