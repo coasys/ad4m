@@ -1186,6 +1186,60 @@ fn the_phone_adds_a_device_by_its_code() {
     assert!(me.may_keep_master);
 }
 
+// A browser shows a link (`https://<auth domain>/link#<device string>`), and the phone that scans
+// it lists the device as a browser: the claim says it may keep the master key (it is a key like
+// any other), but a browser never does, so the phone offers no choice and sends nothing.
+#[test]
+fn the_phone_adds_a_browser_from_its_link_and_lists_it_as_one() {
+    let world = world();
+    let laptop = computer(&world, 1);
+    let did = create(&world, &laptop, 48);
+    let phone = phone(&world, "strongbox");
+    join(&world, &laptop, &phone, &did, true);
+    phone.identity.take_master(false).unwrap().unwrap();
+
+    let browser = computer(&world, 5);
+    let prepared = world
+        .on(browser.exec.rpc().call("identity.prepareDevice", json!({})))
+        .unwrap();
+    let string = prepared["device"].as_str().unwrap();
+    let link = phone
+        .identity
+        .scan_device(format!("https://id.coasys.example/link#{string}"))
+        .unwrap();
+    assert!(matches!(link.next().unwrap(), LinkStep::TicketSent { .. }));
+    // The browser reads its inbox, which sends the claim.
+    world
+        .on(browser.exec.rpc().call("identity.inbox", json!({})))
+        .unwrap();
+    let LinkStep::Claimed {
+        can_keep_master, ..
+    } = link.next().unwrap()
+    else {
+        panic!("expected the claim");
+    };
+    assert!(!can_keep_master);
+
+    // Asked to keep the master key, it still gets none.
+    link.confirm(None, true).unwrap();
+    let LinkStep::Linked {
+        key_id,
+        master_sent,
+        ..
+    } = link.next().unwrap()
+    else {
+        panic!("expected the link");
+    };
+    assert_eq!(key_id, "d3");
+    assert!(!master_sent);
+
+    let devices = phone.identity.devices().unwrap();
+    let added = devices.iter().find(|d| d.key_id == "d3").unwrap();
+    assert_eq!(added.kind.as_deref(), Some("browser"));
+    assert_eq!(added.name, "Browser");
+    assert_eq!(added.holds_master, "no");
+}
+
 // The store takes no inbox message while the phone adds a computer, so the master key push stays
 // on the retry list. The next flow the person confirms on the phone sends it, behind a prompt of
 // its own; a read of the phone's screens sends nothing and asks nothing.

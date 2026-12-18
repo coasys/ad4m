@@ -68,9 +68,9 @@ use crate::vault::{DesktopVault, Unlocking};
 // The steps the phone runs too (`ad4m-identity-steps`): make, restore, rotate with the words.
 pub use ad4m_identity_steps::RestoreDevice;
 use ad4m_identity_steps::{
-    enrol_again, finish_restore, joined, listed, lock_out_of, record_note, revoke_again,
-    rotate_with_words as rotate_words, without_denial, words_refused, MakeWords, PublishError,
-    NOT_THESE_WORDS, WRONG_CONFIRM,
+    browser_link, enrol_again, finish_restore, joined, linked_entry, listed, lock_out_of,
+    record_note, revoke_again, rotate_with_words as rotate_words, without_denial, words_refused,
+    MakeWords, NewDevice, PublishError, NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 
 static CLOCK: SystemClock = SystemClock;
@@ -247,6 +247,9 @@ pub enum Screen {
         #[serde(rename = "ownName")]
         own_name: bool,
         bot: bool,
+        /// The new device is a browser, linked from its link: it is listed as one, and never
+        /// keeps the master key.
+        browser: bool,
     },
     /// The device was added (`add` published). `master_sent`: the master key is in its inbox.
     /// `note`: what did not happen yet (the master key, the device's name), in words.
@@ -2456,6 +2459,7 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
         rx,
         reply,
         bot,
+        false,
     )
     .await
 }
@@ -2838,8 +2842,9 @@ fn master_note(vault: &dyn ad4m_identity_client::Vault, key_id: &str) -> &'stati
 /// name the person gives it then: the Devices page shows every device by name from then on.
 ///
 /// Its kind is a guess: ad4m's claim carries a name hint and whether the device may keep the
-/// master key, never what the device is. One that may keep it is written as a computer, any other
-/// as a server; a phone writes its own entry as a phone app once it reads its devices
+/// master key, never what the device is. A device linked from a browser's link (`browser`) is
+/// written as a browser, which runs no executor and never keeps the master key. Of the others, one
+/// that may keep it is written as a computer, any other as a server; a phone writes its own entry as a phone app once it reads its devices
 /// (`ad4m-phone-custody`, `PhoneIdentity::devices`).
 #[allow(clippy::too_many_arguments)]
 async fn follow_link<R: ExecutorRpc>(
@@ -2853,6 +2858,7 @@ async fn follow_link<R: ExecutorRpc>(
     rx: &mut Rx,
     reply: &mut Reply,
     bot: bool,
+    browser: bool,
 ) {
     let own_listed = match (own_key, record::read(executor, unlocking, did).await) {
         (Some(key), Ok(opened)) => opened.is_some_and(|o| o.record.devices.contains_key(key)),
@@ -2876,9 +2882,10 @@ async fn follow_link<R: ExecutorRpc>(
                         let screen = Screen::Match {
                             code: claim.match_code.clone(),
                             hint: claim.hint.clone(),
-                            can_keep: flow.may_keep(&claim),
+                            can_keep: flow.may_keep(&claim) && !browser,
                             own_name: !own_listed,
                             bot,
+                            browser,
                         };
                         claimed = Some(claim);
                         answer(reply, Ok(screen));
@@ -2893,25 +2900,13 @@ async fn follow_link<R: ExecutorRpc>(
                 this_name,
             } if claimed.is_some() => {
                 let claim = claimed.take().expect("checked above");
-                let app = flow.may_keep(&claim);
-                let entry = DeviceEntry {
-                    name: given_name(name)
-                        .or_else(|| claim.hint.clone())
-                        .unwrap_or_else(|| if bot { "A bot" } else { "Another device" }.into()),
-                    kind: match (bot, app) {
-                        (true, _) => DeviceKind::Bot,
-                        (false, true) => DeviceKind::DesktopApp,
-                        (false, false) => DeviceKind::Server,
-                    },
-                    place: (!bot).then_some(if app { Place::Computer } else { Place::Server }),
-                    address: None,
-                    runs_executor: !bot,
-                    holds_master: Holds::No,
-                    master_index: None,
-                    vault: None,
-                    operator: None,
-                    holder_fact: None,
+                let app = flow.may_keep(&claim) && !browser;
+                let device = match (bot, browser) {
+                    (true, _) => NewDevice::Bot,
+                    (false, true) => NewDevice::Browser,
+                    (false, false) => NewDevice::Other,
                 };
+                let entry = linked_entry(given_name(name), claim.hint.clone(), device, app);
                 let linked = match flow.confirm(&claim, entry, keep_master && app).await {
                     Ok(linked) => linked,
                     Err(e) => return answer(reply, Ok(failed(&e))),
@@ -3110,7 +3105,7 @@ async fn run_scan(
 
     // The code first: one that cannot link is said before any passphrase is asked for.
     answer(reply, Ok(Screen::EnterCode { error: None }));
-    let device = loop {
+    let (device, browser) = loop {
         let Some(input) = next_input(vault, address, rx, reply).await else {
             return;
         };
@@ -3119,7 +3114,7 @@ async fn run_scan(
             continue;
         };
         match check_code(&code, &store_url, CLOCK.now()) {
-            Ok(device) => break device,
+            Ok(checked) => break checked,
             Err(error) => answer(reply, Ok(Screen::EnterCode { error: Some(error) })),
         }
     };
@@ -3175,14 +3170,18 @@ async fn run_scan(
         rx,
         reply,
         false,
+        browser,
     )
     .await
 }
 
-/// The device string in `code` (its link, or the bare string), when it can be linked now through
-/// `store_url`; else what to tell the person.
-fn check_code(code: &str, store_url: &str, now: u64) -> Result<DeviceString, String> {
-    let device = DeviceString::parse(code).map_err(|_| {
+/// The device string in `code`, when it can be linked now through `store_url`; else what to tell
+/// the person. `code` is the bare string a desktop or phone shows, or the link a browser shows
+/// (`https://<auth domain>/link#<device string>`): the second is flagged, since a browser is
+/// listed as one and never keeps the master key.
+fn check_code(code: &str, store_url: &str, now: u64) -> Result<(DeviceString, bool), String> {
+    let (text, browser) = browser_link(code);
+    let device = DeviceString::parse(text).map_err(|_| {
         "That isn't a device code. Copy the whole code from the new device.".to_string()
     })?;
     if now >= device.exp {
@@ -3194,7 +3193,7 @@ fn check_code(code: &str, store_url: &str, now: u64) -> Result<DeviceString, Str
             device.store
         ));
     }
-    Ok(device)
+    Ok((device, browser))
 }
 
 // ─── show my code (the new device's side) ────────────────────────────────────────
@@ -11562,8 +11561,17 @@ mod tests {
         };
         let code = device.encode();
         // The same store with or without its trailing slash, and the code pasted with spaces.
-        let checked = check_code(&format!("  {code}\n"), "https://store.example", 999).unwrap();
+        let (checked, browser) =
+            check_code(&format!("  {code}\n"), "https://store.example", 999).unwrap();
         assert_eq!(checked.sign, device.sign);
+        assert!(!browser, "a bare string is a desktop or a phone");
+        // A browser shows a link whose fragment is the string; it is read, and flagged.
+        let link = format!("https://id.coasys.example/link#{code}");
+        let (from_link, browser) = check_code(&link, "https://store.example", 999).unwrap();
+        assert_eq!(from_link.sign, device.sign);
+        assert!(browser);
+        assert!(check_code(&format!("{link}x"), "https://store.example", 999).is_err());
+        assert!(check_code(&format!("ftp://x/#{code}"), "https://store.example", 999).is_err());
         assert!(check_code(&code, "https://store.example", 1_000)
             .unwrap_err()
             .contains("expired"));
@@ -12364,12 +12372,14 @@ mod tests {
             can_keep: true,
             own_name: true,
             bot: false,
+            browser: false,
         })
         .unwrap();
         assert_eq!(
             (&screen["screen"], &screen["canKeep"], &screen["ownName"]),
             (&json!("match"), &json!(true), &json!(true))
         );
+        assert_eq!(screen["browser"], false);
         let screen = serde_json::to_value(Screen::Request {
             id: "r1".into(),
             kind: "send-master",

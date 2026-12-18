@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use ad4m_identity_client::flows::link::LinkFlow;
 use ad4m_identity_client::{Clock, MasterUse, OsRandom, SystemClock};
 use ad4m_identity_core::link::{DeviceString, OfferKind};
-use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster, Place};
+use ad4m_identity_steps::{linked_entry, NewDevice};
 use futures_executor::block_on;
 
 use crate::identity::{phone_error, Parts};
@@ -74,11 +74,14 @@ impl Drop for SetOnDrop {
 
 impl HolderLink {
     /// Checks the code against the clock and the store, then starts the link's thread.
+    /// `browser`: the code came from a browser's link (`ad4m_identity_steps::browser_link`), so
+    /// the device is listed as a browser and never keeps the master key.
     pub(crate) fn start(
         parts: Parts,
         vault: Arc<PhoneVault>,
         did: String,
         device: DeviceString,
+        browser: bool,
     ) -> Result<Arc<HolderLink>, PhoneKeyError> {
         let store_url = parts.store_url();
         if SystemClock.now() >= device.exp {
@@ -111,6 +114,7 @@ impl HolderLink {
                     &did,
                     &device,
                     &store_url,
+                    browser,
                     &flag,
                     &step_tx,
                     &command_rx,
@@ -160,6 +164,7 @@ fn run(
     did: &str,
     device: &DeviceString,
     store_url: &str,
+    browser: bool,
     cancelled: &Arc<AtomicBool>,
     steps: &Sender<Result<LinkStep, PhoneKeyError>>,
     commands: &Receiver<Command>,
@@ -189,7 +194,7 @@ fn run(
             expires: device.exp,
         }));
         let claimed = flow.wait_for_claim().await.map_err(phone_error)?;
-        let can_keep = flow.may_keep(&claimed);
+        let can_keep = flow.may_keep(&claimed) && !browser;
         let _ = steps.send(Ok(LinkStep::Claimed {
             code: claimed.match_code.clone(),
             hint: claimed.hint.clone(),
@@ -200,31 +205,16 @@ fn run(
         if cancelled.load(Ordering::SeqCst) {
             return Err(PhoneKeyError::Cancelled);
         }
-        let entry = DeviceEntry {
-            name: name
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .or_else(|| claimed.hint.clone())
-                .unwrap_or_else(|| "Another device".into()),
-            kind: if can_keep {
-                DeviceKind::DesktopApp
+        let entry = linked_entry(
+            name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+            claimed.hint.clone(),
+            if browser {
+                NewDevice::Browser
             } else {
-                DeviceKind::Server
+                NewDevice::Other
             },
-            place: Some(if can_keep {
-                Place::Computer
-            } else {
-                Place::Server
-            }),
-            address: None,
-            runs_executor: true,
-            holds_master: HoldsMaster::No,
-            master_index: None,
-            vault: None,
-            operator: None,
-            // The device's own signed word: it writes it itself.
-            holder_fact: None,
-        };
+            can_keep,
+        );
         let linked = flow
             .confirm(&claimed, entry, keep_master && can_keep)
             .await
