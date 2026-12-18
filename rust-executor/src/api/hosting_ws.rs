@@ -308,6 +308,72 @@ async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     Ok(Value::Bool(true))
 }
 
+// ── Automatic payout ───────────────────────────────────────────────────────
+
+use crate::hosting_payout::{self as payout, DbStore, UnytWallet};
+
+fn payout_err(e: String) -> WsRpcError {
+    WsRpcError::bad_request(e)
+}
+
+async fn get_payout_config(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    Ok(serde_json::to_value(payout::load_config(&DbStore))?)
+}
+
+async fn set_payout_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    super::runtime_ws::require_admin_credential(&ctx)?;
+    let body: payout::SetPayoutConfigParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let config = payout::set_config(
+        &DbStore,
+        body,
+        |a| check_wallet_address(a).is_ok(),
+        chrono::Utc::now(),
+    )
+    .map_err(payout_err)?;
+    Ok(serde_json::to_value(config)?)
+}
+
+async fn get_payout_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    Ok(serde_json::to_value(payout::status(
+        &DbStore,
+        chrono::Utc::now(),
+    ))?)
+}
+
+async fn get_payout_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: payout::PayoutLogParams = if params.is_null() {
+        Default::default()
+    } else {
+        serde_json::from_value(params)
+            .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?
+    };
+    let offset = body.offset.unwrap_or(0) as usize;
+    let limit = body.limit.unwrap_or(20).min(payout::LOG_CAP as u32) as usize;
+    let page: Vec<_> = payout::load_log(&DbStore)
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    Ok(serde_json::to_value(page)?)
+}
+
+async fn payout_now(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    super::runtime_ws::require_admin_credential(&ctx)?;
+    if payout::load_config(&DbStore).address.is_none() {
+        return Err(WsRpcError::bad_request("Set a payout address first."));
+    }
+    let entry = payout::run_payout(
+        &DbStore,
+        &UnytWallet,
+        payout::PayoutTrigger::Manual,
+        chrono::Utc::now(),
+    )
+    .await
+    .map_err(WsRpcError::internal)?;
+    Ok(serde_json::to_value(entry)?)
+}
+
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // The executor's rates and version, and the caller's own record for a user session.
     map.method::<NoParams, HostingInfoResult>("hosting.info", get_hosting_info)
@@ -333,6 +399,31 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // (403): the operator and apps have no hosting record.
     map.method::<SetHotWalletAddressRequest, bool>("hosting.setHotWallet", set_hot_wallet)
         .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
+    // Automatic payout of the executor's HoloFuel to the host owner. Reads are the
+    // operator's; changing the config and paying out move funds, so they also need the
+    // admin credential (as `runtime.unytSendHot`).
+    map.method::<NoParams, payout::PayoutConfig>("hosting.payoutConfig", get_payout_config)
+        .read()
+        .guard(Guard::Operator);
+    map.method::<payout::SetPayoutConfigParams, payout::PayoutConfig>(
+        "hosting.setPayoutConfig",
+        set_payout_config,
+    )
+    .local_only()
+    .guard(Guard::Operator);
+    map.method::<NoParams, payout::PayoutStatus>("hosting.payoutStatus", get_payout_status)
+        .read()
+        .guard(Guard::Operator);
+    map.method::<payout::PayoutLogParams, Vec<payout::PayoutLogEntry>>(
+        "hosting.payoutLog",
+        get_payout_log,
+    )
+    .read()
+    .guard(Guard::Operator);
+    map.method::<NoParams, payout::PayoutLogEntry>("hosting.payoutNow", payout_now)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
 }
 
 // ── Contracts ───────────────────────────────────────────────────────────────

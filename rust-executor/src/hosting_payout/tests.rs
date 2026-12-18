@@ -1,0 +1,507 @@
+use super::*;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+const ADDR: &str = "uhCAkAddress";
+
+#[derive(Default)]
+struct MemStore(Mutex<HashMap<String, String>>);
+
+impl Store for MemStore {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.0.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+}
+
+struct FakeWallet {
+    balance: Mutex<Result<Hf, String>>,
+    send_result: Mutex<Result<String, String>>,
+    sent: Mutex<Vec<(String, String)>>,
+    pending: Mutex<Vec<(String, String, String)>>,
+}
+
+impl FakeWallet {
+    fn with_balance(b: &str) -> Self {
+        Self {
+            balance: Mutex::new(Ok(Hf::parse(b).unwrap())),
+            send_result: Mutex::new(Ok("uhCkkTx".into())),
+            sent: Mutex::new(vec![]),
+            pending: Mutex::new(vec![]),
+        }
+    }
+    fn sent(&self) -> Vec<(String, String)> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Wallet for FakeWallet {
+    async fn spendable(&self) -> Result<Hf, String> {
+        self.balance.lock().unwrap().clone()
+    }
+    async fn send(&self, address: &str, amount: &str, _note: &str) -> Result<String, String> {
+        let r = self.send_result.lock().unwrap().clone();
+        if r.is_ok() {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((address.into(), amount.into()));
+        }
+        r
+    }
+    fn pending_sends(&self) -> Result<Vec<(String, String, String)>, String> {
+        Ok(self.pending.lock().unwrap().clone())
+    }
+}
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+fn any_addr(_: &str) -> bool {
+    true
+}
+
+/// An armed config (address confirmed), times 02:00 and 14:00, set at `now`.
+fn armed(store: &MemStore, now: DateTime<Utc>) {
+    set_config(
+        store,
+        SetPayoutConfigParams {
+            enabled: Some(true),
+            address: Some(ADDR.into()),
+            ..Default::default()
+        },
+        any_addr,
+        now,
+    )
+    .unwrap();
+    let mut c = load_config(store);
+    c.address_confirmed = true;
+    save(store, CONFIG_KEY, &c).unwrap();
+}
+
+#[test]
+fn hf_parses_and_formats() {
+    assert_eq!(Hf::parse("12").unwrap().to_string(), "12");
+    assert_eq!(Hf::parse("0.5").unwrap().to_string(), "0.5");
+    assert_eq!(Hf::parse("10 HF").unwrap().to_string(), "10");
+    assert_eq!(Hf::parse("1.1234567").unwrap().to_string(), "1.123456");
+    assert_eq!(Hf::parse("-3"), Some(Hf::ZERO));
+    assert_eq!(Hf::parse("abc"), None);
+    assert_eq!(Hf::parse(""), None);
+    assert_eq!(
+        Hf::parse("2.1")
+            .unwrap()
+            .saturating_sub(Hf::parse("0.5").unwrap())
+            .to_string(),
+        "1.6"
+    );
+    assert_eq!(
+        Hf::parse("0.1")
+            .unwrap()
+            .saturating_sub(Hf::parse("1").unwrap()),
+        Hf::ZERO
+    );
+}
+
+#[test]
+fn ledger_balance_is_read_from_common_shapes() {
+    let hf = |v: Value, i: Option<&str>| spendable_from_ledger(&v, i).map(|h| h.to_string());
+    assert_eq!(hf(json!("10 HF"), None).as_deref(), Some("10"));
+    assert_eq!(hf(json!(3.5), None).as_deref(), Some("3.5"));
+    assert_eq!(hf(json!({"balance": "10 HF"}), None).as_deref(), Some("10"));
+    assert_eq!(
+        hf(json!({"balance": {"0": "1", "3": "7.25"}}), Some("3")).as_deref(),
+        Some("7.25")
+    );
+    assert_eq!(hf(json!({"0": "4"}), None).as_deref(), Some("4"));
+    assert_eq!(
+        hf(json!({"spendable": "2", "balance": "9"}), None).as_deref(),
+        Some("2")
+    );
+    assert_eq!(hf(json!({"a": "1", "b": "2"}), None), None);
+    assert_eq!(hf(json!(null), None), None);
+}
+
+#[test]
+fn config_validation() {
+    let base = PayoutConfig::default();
+    assert_eq!(base.times_utc, vec!["02:00", "14:00"]);
+    // Turning on without an address is refused.
+    assert!(apply_config(
+        &base,
+        SetPayoutConfigParams {
+            enabled: Some(true),
+            ..Default::default()
+        },
+        any_addr
+    )
+    .is_err());
+    // A bad address is refused.
+    assert!(apply_config(
+        &base,
+        SetPayoutConfigParams {
+            address: Some("nope".into()),
+            ..Default::default()
+        },
+        |_| false
+    )
+    .is_err());
+    // Times are normalised, sorted, deduplicated; bad ones refused.
+    let (c, changed) = apply_config(
+        &base,
+        SetPayoutConfigParams {
+            address: Some(ADDR.into()),
+            times_utc: Some(vec!["14:00".into(), "2:05".into(), "14:00".into()]),
+            keep_balance: Some("0.25".into()),
+            ..Default::default()
+        },
+        any_addr,
+    )
+    .unwrap();
+    assert!(changed);
+    assert_eq!(c.times_utc, vec!["02:05", "14:00"]);
+    assert_eq!(c.keep_balance, "0.25");
+    for bad in [
+        vec![],
+        vec!["25:00".to_string()],
+        vec!["1:00".to_string(); 5],
+    ] {
+        assert!(apply_config(
+            &base,
+            SetPayoutConfigParams {
+                times_utc: Some(bad),
+                ..Default::default()
+            },
+            any_addr
+        )
+        .is_err());
+    }
+    assert!(apply_config(
+        &base,
+        SetPayoutConfigParams {
+            min_amount: Some("-1".into()),
+            ..Default::default()
+        },
+        any_addr
+    )
+    .is_err());
+    // Changing the address resets the confirmation.
+    let confirmed = PayoutConfig {
+        address_confirmed: true,
+        ..c.clone()
+    };
+    let (c2, changed) = apply_config(
+        &confirmed,
+        SetPayoutConfigParams {
+            address: Some("uhCAkOther".into()),
+            ..Default::default()
+        },
+        any_addr,
+    )
+    .unwrap();
+    assert!(changed && !c2.address_confirmed);
+    let (c3, changed) =
+        apply_config(&confirmed, SetPayoutConfigParams::default(), any_addr).unwrap();
+    assert!(!changed && c3.address_confirmed);
+}
+
+#[test]
+fn config_persists() {
+    let store = MemStore::default();
+    assert_eq!(load_config(&store), PayoutConfig::default());
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let c = load_config(&store);
+    assert!(c.enabled);
+    assert_eq!(c.address.as_deref(), Some(ADDR));
+}
+
+#[test]
+fn slots() {
+    let times = vec!["02:00".to_string(), "14:00".to_string()];
+    let now = at("2026-12-18T10:00:00Z");
+    assert_eq!(latest_slot(&times, now), Some(at("2026-12-18T02:00:00Z")));
+    assert_eq!(next_slot(&times, now), Some(at("2026-12-18T14:00:00Z")));
+    let early = at("2026-12-18T01:00:00Z");
+    assert_eq!(latest_slot(&times, early), Some(at("2026-12-17T14:00:00Z")));
+    assert_eq!(
+        next_slot(&times, at("2026-12-18T15:00:00Z")),
+        Some(at("2026-12-19T02:00:00Z"))
+    );
+    // Due only when the latest slot is newer than the last handled.
+    let last = at("2026-12-18T02:00:00Z").timestamp();
+    assert_eq!(due_slot(&times, Some(last), now), None);
+    assert_eq!(
+        due_slot(&times, Some(last), at("2026-12-18T14:00:00Z")),
+        Some(at("2026-12-18T14:00:00Z"))
+    );
+    // Missed slots (executor off for a day) collapse into one catch-up.
+    let old = at("2026-12-16T02:00:00Z").timestamp();
+    assert_eq!(
+        due_slot(&times, Some(old), now),
+        Some(at("2026-12-18T02:00:00Z"))
+    );
+}
+
+#[tokio::test]
+async fn scheduled_payout_sends_balance_minus_reserve_once_per_slot() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("2.1");
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    // Enabling does not run the slot that already passed.
+    assert!(tick(&store, &wallet, at("2026-12-18T10:01:00Z"))
+        .await
+        .unwrap()
+        .is_none());
+    let entry = tick(&store, &wallet, at("2026-12-18T14:00:30Z"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.outcome, PayoutOutcome::Sent);
+    assert_eq!(entry.amount.as_deref(), Some("1.6"));
+    assert_eq!(wallet.sent(), vec![(ADDR.to_string(), "1.6".to_string())]);
+    // Same slot: no second payout.
+    assert!(tick(&store, &wallet, at("2026-12-18T14:05:00Z"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(wallet.sent().len(), 1);
+    let st = status(&store, at("2026-12-18T14:05:00Z"));
+    assert_eq!(st.phase, PayoutPhase::Armed);
+    assert_eq!(st.next_run_at, Some(at("2026-12-19T02:00:00Z").timestamp()));
+    assert_eq!(st.last_run.unwrap().tx.as_deref(), Some("uhCkkTx"));
+    assert!(load_state(&store).in_flight.is_none());
+}
+
+#[tokio::test]
+async fn small_balance_is_skipped() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("1.2");
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let entry = tick(&store, &wallet, at("2026-12-18T14:00:00Z"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.outcome, PayoutOutcome::Skipped);
+    assert!(wallet.sent().is_empty());
+}
+
+#[tokio::test]
+async fn disarmed_states_do_not_send() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("100");
+    // Address set but not confirmed.
+    set_config(
+        &store,
+        SetPayoutConfigParams {
+            enabled: Some(true),
+            address: Some(ADDR.into()),
+            ..Default::default()
+        },
+        any_addr,
+        at("2026-12-18T10:00:00Z"),
+    )
+    .unwrap();
+    assert_eq!(
+        status(&store, at("2026-12-18T10:00:00Z")).phase,
+        PayoutPhase::AwaitingConfirmation
+    );
+    assert!(tick(&store, &wallet, at("2026-12-18T14:00:00Z"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(wallet.sent().is_empty());
+    // A manual payout confirms the address.
+    let e = run_payout(
+        &store,
+        &wallet,
+        PayoutTrigger::Manual,
+        at("2026-12-18T15:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Sent);
+    assert!(load_config(&store).address_confirmed);
+    // The 14:00 slot passed while disarmed: it is not replayed.
+    assert!(tick(&store, &wallet, at("2026-12-18T15:01:00Z"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(wallet.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn failures_retry_with_backoff_then_pause() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    *wallet.send_result.lock().unwrap() = Err("network down".into());
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let t0 = at("2026-12-18T14:00:00Z");
+    let e = tick(&store, &wallet, t0).await.unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Failed);
+    assert_eq!(load_state(&store).retry_at, Some(t0.timestamp() + 300));
+    // Not yet due.
+    assert!(tick(&store, &wallet, t0 + Duration::seconds(299))
+        .await
+        .unwrap()
+        .is_none());
+    let t1 = t0 + Duration::seconds(300);
+    tick(&store, &wallet, t1).await.unwrap().unwrap();
+    assert_eq!(load_state(&store).retry_at, Some(t1.timestamp() + 900));
+    let t2 = t1 + Duration::seconds(900);
+    tick(&store, &wallet, t2).await.unwrap().unwrap();
+    let st = status(&store, t2);
+    assert_eq!(st.phase, PayoutPhase::Failed);
+    assert_eq!(st.consecutive_failures, 3);
+    assert!(st.paused_reason.unwrap().contains("network down"));
+    // Paused: later slots do nothing.
+    *wallet.send_result.lock().unwrap() = Ok("uhCkkTx".into());
+    assert!(tick(&store, &wallet, at("2026-12-19T02:00:00Z"))
+        .await
+        .unwrap()
+        .is_none());
+    // A manual payout that succeeds re-arms.
+    run_payout(
+        &store,
+        &wallet,
+        PayoutTrigger::Manual,
+        at("2026-12-19T03:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status(&store, at("2026-12-19T03:00:00Z")).phase,
+        PayoutPhase::Armed
+    );
+}
+
+#[tokio::test]
+async fn over_cap_pauses_and_manual_sends() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("1000");
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let e = tick(&store, &wallet, at("2026-12-18T14:00:00Z"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Failed);
+    assert!(wallet.sent().is_empty());
+    assert_eq!(
+        status(&store, at("2026-12-18T14:00:00Z")).phase,
+        PayoutPhase::Failed
+    );
+    let e = run_payout(
+        &store,
+        &wallet,
+        PayoutTrigger::Manual,
+        at("2026-12-18T14:10:00Z"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(e.amount.as_deref(), Some("999.5"));
+    assert_eq!(
+        status(&store, at("2026-12-18T14:10:00Z")).phase,
+        PayoutPhase::Armed
+    );
+}
+
+#[tokio::test]
+async fn pending_send_blocks_a_second_payout() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    wallet
+        .pending
+        .lock()
+        .unwrap()
+        .push((ADDR.into(), "9.5".into(), "uhCkkOld".into()));
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let e = tick(&store, &wallet, at("2026-12-18T14:00:00Z"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Skipped);
+    assert!(wallet.sent().is_empty());
+}
+
+#[test]
+fn restart_mid_payout_is_resolved() {
+    let now = at("2026-12-18T14:01:00Z");
+    let flight = PayoutInFlight {
+        id: "p1".into(),
+        started_at: now.timestamp() - 30,
+        amount: "9.5".into(),
+        address: ADDR.into(),
+        trigger: PayoutTrigger::Scheduled,
+    };
+
+    // The proposal was recorded before the stop: it counts as sent.
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("0.5");
+    wallet
+        .pending
+        .lock()
+        .unwrap()
+        .push((ADDR.into(), "9.5".into(), "uhCkkDone".into()));
+    save(
+        &store,
+        STATE_KEY,
+        &PayoutState {
+            in_flight: Some(flight.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let e = recover(&store, &wallet, now).unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Sent);
+    assert_eq!(e.tx.as_deref(), Some("uhCkkDone"));
+    assert!(load_state(&store).in_flight.is_none());
+    assert!(recover(&store, &wallet, now).unwrap().is_none());
+
+    // Nothing recorded: interrupted, counted as a failure with a retry.
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    save(
+        &store,
+        STATE_KEY,
+        &PayoutState {
+            in_flight: Some(flight),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let e = recover(&store, &wallet, now).unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Interrupted);
+    let st = load_state(&store);
+    assert_eq!(st.consecutive_failures, 1);
+    assert!(st.retry_at.is_some());
+    assert_eq!(load_log(&store).len(), 1);
+}
+
+#[test]
+fn log_is_capped_newest_first() {
+    let store = MemStore::default();
+    for i in 0..(LOG_CAP + 5) {
+        append_log(
+            &store,
+            &PayoutLogEntry {
+                id: i.to_string(),
+                at: i as i64,
+                trigger: PayoutTrigger::Manual,
+                outcome: PayoutOutcome::Skipped,
+                amount: None,
+                address: None,
+                tx: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    }
+    let log = load_log(&store);
+    assert_eq!(log.len(), LOG_CAP);
+    assert_eq!(log[0].id, (LOG_CAP + 4).to_string());
+}

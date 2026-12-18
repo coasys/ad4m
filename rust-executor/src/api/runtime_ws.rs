@@ -16,7 +16,9 @@ use crate::runtime_service::notification_access::{
 };
 use crate::runtime_service::RuntimeService;
 use crate::types::domain::{ComputeLogEntry, ImportResult};
-use crate::types::{LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage};
+use crate::types::{
+    LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage, RUNTIME_FEATURES,
+};
 use crate::types::{Notification, NotificationView};
 
 use super::guards::Guard;
@@ -41,6 +43,7 @@ async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
             is_unlocked: agent_service.is_unlocked(),
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
+            features: RUNTIME_FEATURES.iter().map(|f| f.to_string()).collect(),
         })
     })?;
     Ok(serde_json::to_value(info)?)
@@ -917,7 +920,7 @@ async fn unyt_hot_agent_pubkey(
 /// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
 /// tokenless loopback operator (an executor without an admin credential, where any local
 /// process or web page is the operator) is refused too. Only the admin credential may.
-fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+pub(crate) fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
     match ctx.session.operator_source() {
         Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
         _ => Err(WsRpcError::forbidden(

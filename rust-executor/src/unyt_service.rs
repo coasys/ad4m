@@ -1697,6 +1697,13 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
 }
 
 /// The settings key of the cached HF unit index for the network with `dna_hash`.
+/// The HF unit index of the live alliance cell's network, for reading a balance out of a
+/// `get_ledger` unit map.
+pub async fn live_hf_unit_index() -> Result<String, AnyError> {
+    let cell = live_alliance_cell().await?;
+    resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await
+}
+
 pub fn hf_unit_index_key(dna_hash: &str) -> String {
     format!("unyt_hf_unit_index:{dna_hash}")
 }

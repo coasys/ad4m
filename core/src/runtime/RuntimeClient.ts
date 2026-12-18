@@ -1,7 +1,7 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, PayoutConfig, PayoutLogEntry, PayoutLogParams, PayoutStatus, SetPayoutConfigParams, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
 import type { JsonValue } from "../generated/api/serde_json/JsonValue"
 import type { SfuStatus } from "../generated/api/SfuStatus"
@@ -300,6 +300,32 @@ export class RuntimeClient {
 
     async unytReinstallDna(): Promise<boolean> {
         return this.#apiClient.call('runtime.unytReinstallDna', {})
+    }
+
+    /** Automatic HoloFuel payout to the host owner's Unyt address (`hostingAutoPayout`
+     *  in `info().features`). */
+    async hostingPayoutConfig(): Promise<PayoutConfig> {
+        return this.#apiClient.call('hosting.payoutConfig', {})
+    }
+
+    /** Omitted fields keep their value. A new address pauses automatic payouts until one
+     *  `hostingPayoutNow()` succeeds. Needs the admin credential. */
+    async hostingSetPayoutConfig(params: SetPayoutConfigParams): Promise<PayoutConfig> {
+        return this.#apiClient.call('hosting.setPayoutConfig', params)
+    }
+
+    async hostingPayoutStatus(): Promise<PayoutStatus> {
+        return this.#apiClient.call('hosting.payoutStatus', {})
+    }
+
+    /** Payout attempts, newest first. */
+    async hostingPayoutLog(params: PayoutLogParams = {}): Promise<PayoutLogEntry[]> {
+        return this.#apiClient.call('hosting.payoutLog', params)
+    }
+
+    /** Pays out now, ignoring the threshold and the cap. Needs the admin credential. */
+    async hostingPayoutNow(): Promise<PayoutLogEntry> {
+        return this.#apiClient.call('hosting.payoutNow', {})
     }
 
     /** Returns the proposal hash of the transfer. */
