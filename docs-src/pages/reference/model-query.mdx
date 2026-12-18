@@ -58,11 +58,11 @@ A per-link `author` is refused on a getter property, `timestamp` or `id`, and wh
 | Key | Example | Notes |
 |---|---|---|
 | property | `{ title: "ASC" }` | scalar properties of the class |
-| timestamp | `{ createdAt: "DESC" }`, `updatedAt`, `timestamp` | with `limit`/`offset` all three sort by creation time; only an unpaged query sorts `updatedAt` by the last update |
+| timestamp | `{ createdAt: "DESC" }`, `updatedAt`, `timestamp` | when the store sorts a paged query, all three sort by creation time; otherwise (unpaged, or a fallback plan) `updatedAt` sorts by the last update |
 | projection | `{ $commentCount: "DESC" }` | the `$` key must be declared in `include`; pair with `limit` |
 | relation path | `{ "pinnedComment.body": "ASC" }` | to-one relation then a scalar of its target; pair with `limit`; `as any` in TypeScript |
 
-With `limit` or `offset`, rows without a value sort last in both directions and ties break by id. Without a page, rows without a value sort last ascending and first descending (`sort_instances` in `filtering.rs`). In a traversal with `limitPerAnchor` or `levels`, `order` must be a single key the store can sort by, or the query is refused.
+The store sorts only when the order is a single key it can sort by and the filters can be pushed down; two or more keys, or a filter evaluated after hydration, fall back to sorting the hydrated rows (`order_fully_pushable` in `query.rs`), even with `limit`. When the store sorts a paged query, rows without a value sort last in both directions and ties break by id. Without a page, or in the fallback, rows without a value sort last ascending and first descending (`sort_instances` in `filtering.rs`). In a traversal with `limitPerAnchor` or `levels`, `order` must be a single key the store can sort by, or the query is refused.
 
 ## Include and projections
 

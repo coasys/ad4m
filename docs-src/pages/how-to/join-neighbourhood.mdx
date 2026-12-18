@@ -28,6 +28,9 @@ const shared = (await ad4m.perspective.byUUID(handle.uuid))!;   // null only for
 const release = shared.on("sync-state-change", ({ state }) => {
   if (state === "SYNCED") console.log("caught up");
 });
+// Joining a neighbourhood the executor already has returns its existing perspective,
+// which may already be SYNCED: check the current state after registering the listener.
+if ((await ad4m.perspective.byUUID(handle.uuid))?.state === "SYNCED") console.log("caught up");
 ```
 
 A joined perspective starts at `NEIGHBOURHOOD_JOIN_INITIATED`, moves to `LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED` once the link language is installed (or `LINK_LANGUAGE_FAILED_TO_INSTALL` when an install attempt fails), and reaches `SYNCED` after its first successful sync. You can read and write before `SYNCED`; links the others wrote appear as the diffs arrive. The tests poll `perspective.byUUID(uuid).state` for `SYNCED` or `LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED` before asserting on shared content (`tests/js/tests/neighbourhood.ts`).

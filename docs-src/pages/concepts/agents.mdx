@@ -104,10 +104,10 @@ What the manager does for you: it debounces wakes (2000 ms by default), remember
 An agent authenticates like any other client, with the same capability system ([Agent, executor and capabilities](./agent-executor-capabilities.mdx)):
 
 - The operator's **admin credential**, sent as `Authorization: Bearer <credential>`, gives every capability.
-- On a local node, `request_capability` asks for all capabilities and `generate_jwt` stores the resulting token in the MCP session. The code that `generate_jwt` needs is returned inline only to a session that may permit; otherwise the operator approves the request in the Launcher.
+- On a local node, `request_capability` asks for all capabilities and `generate_jwt` stores the resulting token in the MCP session. The code that `generate_jwt` needs is returned inline only to a session that may permit: the admin credential, or a token that holds `PERMIT` and acts as the requested agent (a hosted user for their own agent). Otherwise the requested agent's owner approves the request: the operator in the Launcher for the main agent, the user for theirs.
 - On a hosted node, `login_email` gives a token scoped to that user's DID and perspectives.
 
-A perspective the token may not read answers `Perspective <id> not found` with `status: 404`, the same as one that does not exist (`rust-executor/src/api/guards.rs`). The tools that need no authentication, and the bind rules for the MCP port, are on [Run the MCP server](../how-to/mcp-server.mdx).
+A token without the capability a call needs (for example `READ` on perspectives) is refused with `status: 403` before ownership is checked. When the capability is there, a perspective the caller does not own answers `Perspective <id> not found` with `status: 404`, the same as one that does not exist (`rust-executor/src/api/guards.rs`). A 403 points at a missing grant, a 404 at a wrong id or another owner's perspective. The tools that need no authentication, and the bind rules for the MCP port, are on [Run the MCP server](../how-to/mcp-server.mdx).
 
 ## Interpretation inside the executor
 

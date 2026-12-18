@@ -54,8 +54,8 @@ What a node's children are, and why one record can have several holders: [Contai
 
 | Tool | Parameters | What it does | Handler | Auth | OpenClaw |
 |---|---|---|---|---|---|
-| `add_flow` | `perspective_id`, `flow_name`, `shacl_json` | Registers a flow (state machine). | `flows.rs` | yes | no |
-| `get_flows` | `perspective_id` | All flow definitions in the perspective. | `flows.rs` | yes | no |
+| `add_flow` | `perspective_id`, `flow_name`, `shacl_json` | Forwards `shacl_json` to `addSdna`, which parses a class shape: it refuses a `SHACLFlow.toJSON()` flow definition. Register flows with the SDK's `perspective.addFlow`. | `flows.rs` | yes | no |
+| `get_flows` | `perspective_id` | The names of the flows registered in the perspective (targets of `ad4m://has_flow` links), not their definitions. | `flows.rs` | yes | no |
 | `flow_state` | `perspective_id`, `flow_name`, `expression_address` | The flow instance URI and current state of an expression. | `flows.rs` | yes | no |
 | `flow_actions` | `perspective_id`, `flow_name`, `expression_address` | The transitions available from the expression's current state. | `flows.rs` | yes | no |
 | `flow_proposal_accept` | `perspective_id`, `proposal_uri` | Adds this agent's DID to a transition proposal's acceptors and runs the consensus pass. | `flows.rs` | yes | no |
@@ -98,7 +98,7 @@ These build a query; they do not subscribe. A host registers the query as a live
 | Tool | Parameters | What it does | Handler | Auth | OpenClaw |
 |---|---|---|---|---|---|
 | `auth_status` | — | Whether the session holds a token, and whether the executor is locked. | `auth.rs` | none | yes |
-| `request_capability` | `app_name`, `app_desc`, `app_domain?`, `app_url?`, `agent?` | Creates a capability request for all capabilities; `agent` (a user's email or an agent's DID) asks to act as that agent on a multi-user executor, default the main agent. Returns `request_id`, and the `code` only when the session may permit (the admin credential or a token holding `PERMIT`, or, on an executor without an admin credential, a tokenless caller on loopback). | `auth.rs` | none | no |
+| `request_capability` | `app_name`, `app_desc`, `app_domain?`, `app_url?`, `agent?` | Creates a capability request for all capabilities; `agent` (a user's email or an agent's DID) asks to act as that agent on a multi-user executor, default the main agent. Returns `request_id`, and the `code` only when the session may permit (the admin credential, a token holding `PERMIT` that acts as the requested agent, or, on an executor without an admin credential, a tokenless caller on loopback). | `auth.rs` | none | no |
 | `generate_jwt` | `request_id`, `code` | Exchanges the permitted request for a JWT and stores it in the session. | `auth.rs` | none | no |
 | `login_email` | `email`, `password` | Multi-user login; stores the JWT in the session. | `auth.rs` | none | yes |
 | `signup` | `email`, `password` | Creates a multi-user account; sends a verification email. | `auth.rs` | none | yes |
@@ -140,5 +140,5 @@ The plugin registers these itself; they are not executor tools (`plugins/ad4m/in
 | `ad4m_get_sample_config` | — | A sample plugin configuration. |
 
 <Callout type="info">
-Permission denial on a perspective reads as `Perspective <id> not found` with `status: 404`, the same answer as a perspective that does not exist, so a caller cannot probe for perspectives it may not read (`api/guards.rs`; `mod.rs`, `get_readable_perspective`).
+A token without the capability a tool needs is refused with `status: 403`. With the capability, a perspective the caller does not own reads as `Perspective <id> not found` with `status: 404`, the same answer as a perspective that does not exist, so a caller cannot probe for perspectives it may not read (`api/guards.rs`; `mod.rs`, `get_readable_perspective`). Some tools, such as `add_link`, report other failures as a labelled error string without a `status` field.
 </Callout>

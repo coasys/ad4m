@@ -48,7 +48,7 @@ the rules below and runs in CI (`.github/workflows/docs.yml`) and as part of
 
    | Component | Use | Nextra 2 | Astro Starlight | Docusaurus |
    |---|---|---|---|---|
-   | `Callout` | `<Callout type="info|warning|error">` short note | `nextra/components` | `<Aside type="note|caution|danger">` from `@astrojs/starlight/components` | `:::note` / `:::warning` / `:::danger` admonitions |
+   | `Callout` | `<Callout type="info\|warning\|error">` short note | `nextra/components` | `<Aside type="note\|caution\|danger">` from `@astrojs/starlight/components` | `:::note` / `:::warning` / `:::danger` admonitions |
    | `Tabs` + `Tab` | `<Tabs items={["TypeScript", "SHACL"]}><Tab>…</Tab></Tabs>` | `nextra/components` | `<Tabs><TabItem label="TypeScript">…</TabItem></Tabs>` from `@astrojs/starlight/components` | `<Tabs><TabItem value="ts" label="TypeScript">` from `@theme/Tabs` |
 
    Every other `import` or `export` in a page fails the check. `import`

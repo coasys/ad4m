@@ -17,8 +17,10 @@ You want an executor on a server or in CI, without the desktop Launcher. The bin
 
 Each GitHub release carries the executor and the CLI client for Linux x64 and macOS arm64; the Windows build is switched off in `.github/workflows/publish.yml`:
 
+This guide needs `--config` and `config print`, which first shipped in the 0.13.1 pre-releases. The latest stable release (v0.12.0, what `releases/latest` returns) does not have them, so pin a pre-release from the [releases page](https://github.com/coasys/ad4m/releases) (v0.13.1-staging.30 or later) until a stable 0.13 is out, or build from a checkout as shown below:
+
 ```bash
-TAG=$(curl -s https://api.github.com/repos/coasys/ad4m/releases/latest | grep '"tag_name"' | sed 's/.*"tag_name": "//;s/".*//')
+TAG=v0.13.1-staging.30   # or a later release; not releases/latest until 0.13 is stable
 VERSION=${TAG#v}
 curl -L -o ad4m-executor "https://github.com/coasys/ad4m/releases/download/${TAG}/ad4m-cli-executor-linux-${VERSION}-x64"
 curl -L -o ad4m          "https://github.com/coasys/ad4m/releases/download/${TAG}/ad4m-cli-client-linux-${VERSION}-x64"

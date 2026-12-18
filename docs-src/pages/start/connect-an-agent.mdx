@@ -11,20 +11,20 @@ An AI agent works with AD4M data through the executor's MCP server. It does not 
 
 ## 1. Enable the MCP server (executor)
 
-The MCP server is off by default. Turn it on in the Launcher (Settings, "MCP" toggle; port 3001) or on the command line:
+The MCP server is off by default. Turn it on in the Launcher (Settings, "MCP" toggle; port 3001) or on the command line. A headless executor needs its setup first: `ad4m-executor init` for the data directory, an agent generated once, and an unlock after every start (or `AD4M_UNLOCK_PASSPHRASE_FILE`). [Run a headless executor](../how-to/headless-executor.mdx) walks through these steps; without them the first session fails.
 
 ```bash
 export AD4M_ADMIN_CREDENTIAL_FILE=/path/to/admin-credential   # mode 0600
 ad4m-executor run --enable-mcp true --mcp-port 3001
 ```
 
-It serves Streamable HTTP at `http://<host>:3001/mcp`. Where it binds follows from whether anything gates access:
+It serves Streamable HTTP at `http://<host>:3001/mcp`. Plain HTTP is for local use: a credential sent over it to another machine travels in cleartext. For a client on the same machine, bind to loopback with `MCP_HOST=127.0.0.1`; a remote client should use the HTTPS listener below or a secure tunnel (SSH, VPN). Where it binds follows from whether anything gates access:
 
 - **With an admin credential** (`AD4M_ADMIN_CREDENTIAL_FILE` or `AD4M_ADMIN_CREDENTIAL`), it binds `0.0.0.0`; callers authenticate with the credential, a capability JWT or a multi-user login.
 - **Without one**, it defaults to `127.0.0.1` and treats every caller on loopback as the executor's owner.
 - `MCP_HOST=<ip>` in the environment overrides the bind address either way (it is an IP literal, not a hostname). Credentials a caller presents are still checked. There is no `--mcp-host` flag.
 
-If the executor has TLS configured and an admin credential, MCP is also served over HTTPS on `--mcp-port + 1`, reachable from other machines. Once that HTTPS listener is up, the plain HTTP listener narrows to `127.0.0.1` unless `MCP_HOST` is set, so a remote client uses `https://<host>:<mcp-port + 1>/mcp`. Details, authentication modes and the per-class tool option are on [Run the MCP server](../how-to/mcp-server.mdx).
+If the executor has TLS configured and an admin credential, MCP is also served over HTTPS on `--mcp-port + 1`, reachable from other machines. Once that HTTPS listener is up, the plain HTTP listener narrows to `127.0.0.1` unless `MCP_HOST` is set, so a remote client uses `https://<host>:<mcp-port + 1>/mcp`. If the HTTPS listener fails to start, the plain listener keeps its wide binding; set `MCP_HOST=127.0.0.1` if you rely on TLS for remote access. Details, authentication modes and the per-class tool option are on [Run the MCP server](../how-to/mcp-server.mdx).
 
 ## 2. Connect a client
 
@@ -78,7 +78,7 @@ Prefer the `instance_*` tools to raw `add_link`. A link no class recognizes is n
 
 **Interpretation (SDK).** Running a model inside the executor over a conversation and turning it into typed records is an SDK call, `perspective.runInterpretation(transcript, basePrefix)`, or a standing auto-processor registered with `perspective.addAutoProcessor(config)`. What the model would overwrite is staged as an overlay a human accepts or rejects. See [Agents](../concepts/agents.mdx) and [Configure AI models](../how-to/ai-models.mdx).
 
-**Flows (executor and SDK).** A flow is a state machine a group agrees on. Over MCP you can read flows (`get_flows`, `flow_state`, `flow_actions`, `flow_valid_outputs`), register one (`add_flow`) and vote on a proposal (`flow_proposal_accept`, `flow_proposal_reject`); proposing a transition is an SDK call. See [Social DNA and flows](../concepts/social-dna-and-flows.mdx) and [Flows](../concepts/flows.mdx).
+**Flows (executor and SDK).** A flow is a state machine a group agrees on. Over MCP you can read flows (`get_flows` lists flow names; `flow_state`, `flow_actions`, `flow_valid_outputs`) and vote on a proposal (`flow_proposal_accept`, `flow_proposal_reject`). Registering a flow (`perspective.addFlow`), starting a run and proposing a transition are SDK calls; the MCP `add_flow` tool parses `shacl_json` as a class shape and refuses a `SHACLFlow.toJSON()` definition. See [Social DNA and flows](../concepts/social-dna-and-flows.mdx) and [Flows](../concepts/flows.mdx).
 
 ## Reference
 

@@ -21,6 +21,9 @@ const templates = await ad4m.runtime.knownLinkLanguageTemplates();
 // Each entry is a LanguageMeta. Pick the Perspective Diff Sync template, the one
 // that takes a `uid` parameter; the list is sorted, so its position is not fixed.
 const template = templates.find((m) => m.possibleTemplateParams?.includes("uid"));
+if (!template) {
+  throw new Error("No known link language template takes a `uid` parameter; check knownLinkLanguages in the executor's seed.");
+}
 const templateAddress = template.address;
 ```
 

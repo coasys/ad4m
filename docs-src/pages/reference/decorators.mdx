@@ -69,7 +69,7 @@ The methods are added at runtime; declare them with `HasManyMethods<"tasks" | "o
 
 | Option | Type | Default | Effect |
 |---|---|---|---|
-| `through` | `string` | `"ad4m://has_child"` | Predicate of the member links. On `@HasMany`, combines with `getter` only with `readOnly: true`; `@HasOne` refuses `through` with `getter` even with `readOnly` |
+| `through` | `string` | `"ad4m://has_child"` | Predicate of the member links. On `@HasMany`, combines with `getter` only with `readOnly: true`; `@HasOne` refuses `through` with `getter` even with `readOnly` and does not keep a `getter` alone (the relation then has no predicate and shape generation skips it): use `@HasMany` for a getter-backed relation |
 | `target` | `() => Ad4mModelLike` | | Target class. Enables `include` hydration and, unless `filter: false`, a conformance filter so only instances of the target are returned. Emits `sh:class` and `ad4m://targetClassName`. Excludes `datatype` |
 | `getter` | `string` | | SPARQL `SELECT ?target` with `<Base>`; replaces link-based reading, relation becomes read-only. Combines with `target` (hydration) and `where` (post-getter filter) |
 | `readOnly` | `boolean` | `false` | No `add`/`remove`/`set` methods and no adder or remover actions. With `getter`, `through` names the predicate the getter reads so subscriptions re-run on it |

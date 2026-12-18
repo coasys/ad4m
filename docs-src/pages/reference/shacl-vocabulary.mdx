@@ -84,7 +84,7 @@ Written when a class is installed, beside the shape:
 
 ## JSON wire format
 
-`shape.toJSON()`; the string `addSdna` and `addShacl` send, and what the MCP tool `add_model` accepts as `shacl_json`. Snake case. Optional keys are omitted when unset.
+`shape.toJSON()` returns this as an object. `addSdna` and the MCP tool `add_model` take it as a string, `JSON.stringify(shape.toJSON())`, in `shacl_json`; `addShacl` takes the `SHACLShape` instance and serializes it itself. Snake case. Optional keys are omitted when unset.
 
 ```json
 {

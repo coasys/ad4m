@@ -43,7 +43,7 @@ A class whose field is already named `text` needs no alias. `implements: [TextCo
 `Mentioning { mentions }`, URI `ad4m://Mentioning` (`hardwired_sdna/mentioning.json`): a record that mentions agents. `mentions` is a `hasMany` relation to their DIDs over `ad4m://mentions`. Every class with a relation named `mentions`, or one aliased to `mentions`, conforms under any predicate, with text or without.
 
 ```typescript
-import { Mentioning } from "@coasys/ad4m";
+import { Ad4mModel, HasMany, Mentioning, Model } from "@coasys/ad4m";
 
 @Model({ name: "Note", implements: [Mentioning] })
 class Note extends Ad4mModel {
@@ -54,7 +54,7 @@ class Note extends Ad4mModel {
 const mentioningMe = await Mentioning.findAll(perspective, { where: { mentions: myDid } });
 ```
 
-The waker's mention subscription reads it: `get_mention_waker_config` returns a query over `Mentioning` beside the one over `TextContent`, so a record whose `mentions` links the agent's DID wakes the agent whatever its text says.
+The waker's mention subscription reads it: `get_mention_waker_config` returns a query over `Mentioning` beside the one over `TextContent`, so a record whose `mentions` links the agent's DID can wake the agent whatever its text says. Only a verified link written by another agent counts; the results a new subscription sees first are treated as history and do not wake; and a record already reported is not reported again (`WakerSubscriptionManager.ts`).
 
 ## Container
 

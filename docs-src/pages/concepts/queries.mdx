@@ -100,7 +100,7 @@ The nested form is the one to use for authority checks. Anyone can add a link to
 
 ## Order, limit and offset
 
-`order: { createdAt: "DESC" }` sorts by a property or by `createdAt` / `updatedAt`. With a page (`limit` or `offset`), `updatedAt` sorts by creation time like `createdAt` and `timestamp` (`query.rs` maps all three to one timestamp key); only an unpaged query sorts by the real `updatedAt`. Two more key forms exist:
+`order: { createdAt: "DESC" }` sorts by a property or by `createdAt` / `updatedAt`. When the store can sort (a single order key, and filters it can push down) and the query has a page (`limit` or `offset`), `updatedAt` sorts by creation time like `createdAt` and `timestamp` (`query.rs` maps all three to one timestamp key); an unpaged query, or one whose order falls back to sorting after hydration (two or more keys, for example), sorts by the real `updatedAt`. Two more key forms exist:
 
 - A dotted relation path, `order: { "pinnedComment.body": "ASC" }`, sorts by a property of a to-one relation's target. It needs `as any` in TypeScript.
 - A projection key, `order: { $commentCount: "DESC" }`, sorts by a `$` projection declared in `include`.
@@ -109,7 +109,7 @@ The executor resolves these two key forms only in the paged plan, so pair them w
 
 ## Eager loading with include
 
-Relations hydrate to id strings by default. `include` turns them into instances, one level or nested, with an optional sub-query (`where`, `order`, `limit`, `offset`, `include`, `properties`, `links`):
+Relations hydrate to id strings by default. `include` turns them into instances, one level or nested, with an optional sub-query (`where`, `order`, `limit`, `offset`, `include`, `properties`, `links`). The sub-query runs once over the targets of all parent rows together, so its `limit` and `offset` apply to that combined result, not per parent; a polymorphic include refuses `limit` and `offset`:
 
 ```typescript
 await Task.findAll(perspective, {
