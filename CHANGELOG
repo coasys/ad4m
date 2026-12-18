@@ -6,6 +6,12 @@ This project _loosely_ adheres to [Semantic Versioning](https://semver.org/spec/
 ## unreleased
 
 ### Changed
+- **Breaking: `@coasys/ad4m-connect` (the `connect/` package) is removed; apps use `@coasys/connect` (`connect-lib/`)** [#1870](https://github.com/coasys/ad4m/pull/1870)
+  - `@coasys/connect` opens the Coasys Connect frame on the auth domain, signs in with the person's device key and PKCE, and renews the one-hour session through the frame. The token stays in memory, never in storage.
+  - The old email/password dialog and host browser have no successor in `@coasys/connect`; a hosted multi-user node is reached as a guest with `connectAsGuest`. `createUser` / `loginUser` in `@coasys/ad4m` are unchanged.
+- **Breaking: `user.loginWithKey` answers a code for a web statement** [#1870](https://github.com/coasys/ad4m/pull/1870)
+  - A native statement still answers the session (`token`, `grantId`, `expiresAt`, …). A statement with `client: { web: { origin } }` answers `{ code, expiresAt }`: a one-time code (60 s) that the app redeems with its PKCE verifier through `user.redeemCode`. A web login names its `appId`; the registry must list the origin for that app, and only a first-party app gets the operator role.
+  - A web session's renewal reads the registry again: an origin the registry no longer lists for the grant's app stops renewing, and an operator grant whose app is no longer first-party ends.
 - A persistent SPARQL store opens with a table-cache cap taken from the SST files it already has: `clamp(count * 3/2 + 10, 266, 4106)` instead of a fixed 266 [#2231](https://github.com/coasys/ad4m/issues/2231)
   - Why: with 266 (four SSTs per RocksDB table-cache shard), a store of about 700 SSTs reopened SST files on every lookup, and a 1M-message import ran past 50 minutes instead of about 17.
   - Operators: an existing large store now opens with more files (up to 4106 descriptors for that store) and keeps their index and filter blocks in memory, so it uses more RAM than before (about 19 GB peak at 1M messages in the nightly's feed-scale). A small store is unchanged at 266.
