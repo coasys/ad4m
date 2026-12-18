@@ -114,6 +114,33 @@ fn tenant_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantRow> {
     })
 }
 
+/// Spends invite `id` for `tenant_id`, once: `false` when it is used, revoked, expired at `now`
+/// or unknown.
+fn spend(conn: &Connection, id: &str, tenant_id: &str, now: u64) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE host_invites SET used_by = ?2
+         WHERE id = ?1 AND used_by IS NULL AND revoked = 0 AND expires_at > ?3",
+        params![id, tenant_id, now],
+    )? == 1)
+}
+
+/// Makes invite `id` usable again, when `tenant_id` spent it: an invite another admission spent
+/// (a rejoin reuses the tenant's id) stays spent.
+fn unspend(conn: &Connection, id: &str, tenant_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE host_invites SET used_by = NULL WHERE id = ?1 AND used_by = ?2",
+        params![id, tenant_id],
+    )? == 1)
+}
+
+/// Removes record `id` while it is `pending` (it never became a tenant).
+fn delete_pending(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM tenants WHERE id = ?1 AND state = 'pending'",
+        [id],
+    )? == 1)
+}
+
 /// The one statement behind the transitions: record `id` in a state of `from` gets the columns of
 /// `to`. With `attempt` it must also hold that attempt's device key and expiry, and a record
 /// never turns `active` while a move of kept data is outstanding.
@@ -162,6 +189,39 @@ fn update_tenant(
     Ok(changed == 1)
 }
 
+/// [`Ad4mDb::insert_tenant`] on `conn`, which may be a transaction.
+fn insert_tenant_on(conn: &Connection, tenant: &TenantRow) -> Ad4mDbResult<TenantInsert> {
+    let live: Option<String> = conn
+        .query_row(
+            "SELECT id FROM tenants WHERE did_scid = ?1 AND state <> 'deleted'",
+            [&tenant.did_scid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if live.is_some() {
+        return Ok(TenantInsert::LiveExists);
+    }
+    conn.execute(
+        &format!(
+            "INSERT INTO tenants ({TENANT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+        ),
+        params![
+            tenant.id,
+            tenant.did_scid,
+            tenant.device_key_name,
+            tenant.device_did,
+            tenant.state,
+            tenant.joined_via,
+            tenant.created_at,
+            tenant.activated_at,
+            tenant.detached_at,
+            tenant.pending_expires_at,
+            tenant.moving_to,
+        ],
+    )?;
+    Ok(TenantInsert::Inserted)
+}
+
 const INVITE_COLUMNS: &str = "id, secret_hash, created_by, created_at, expires_at, used_by, \
      revoked, note";
 
@@ -182,36 +242,30 @@ impl Ad4mDb {
     /// Inserts `tenant`; [`TenantInsert::LiveExists`] when its identity has a record that is
     /// not deleted (the unique index).
     pub fn insert_tenant(&self, tenant: &TenantRow) -> Ad4mDbResult<TenantInsert> {
-        let live: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM tenants WHERE did_scid = ?1 AND state <> 'deleted'",
-                [&tenant.did_scid],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if live.is_some() {
-            return Ok(TenantInsert::LiveExists);
+        insert_tenant_on(&self.conn, tenant)
+    }
+
+    /// [`insert_tenant`](Self::insert_tenant) and, with it in one transaction, the login of the
+    /// account `did` (`users`, as `add_user_prehashed` writes it): both rows are written or
+    /// neither, so a stop between them leaves no record holding a slot for an account nobody
+    /// can sign in to. `LiveExists` writes nothing.
+    pub fn add_user_with_tenant(
+        &self,
+        tenant: &TenantRow,
+        did: &str,
+        email: &str,
+        password_hash: &str,
+    ) -> Ad4mDbResult<TenantInsert> {
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = insert_tenant_on(&tx, tenant)?;
+        if inserted == TenantInsert::Inserted {
+            tx.execute(
+                "INSERT OR IGNORE INTO users (did, email, password_hash) VALUES (?1, ?2, ?3)",
+                params![did, email, password_hash],
+            )?;
+            tx.commit()?;
         }
-        self.conn.execute(
-            &format!(
-                "INSERT INTO tenants ({TENANT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
-            ),
-            params![
-                tenant.id,
-                tenant.did_scid,
-                tenant.device_key_name,
-                tenant.device_did,
-                tenant.state,
-                tenant.joined_via,
-                tenant.created_at,
-                tenant.activated_at,
-                tenant.detached_at,
-                tenant.pending_expires_at,
-                tenant.moving_to,
-            ],
-        )?;
-        Ok(TenantInsert::Inserted)
+        Ok(inserted)
     }
 
     /// The tenant record `id`, in any state.
@@ -304,7 +358,8 @@ impl Ad4mDb {
     /// [`transition_tenant_if`](Self::transition_tenant_if) and, with it in one transaction,
     /// spending invite `spend` (its id and the time) for the record, when given: either both
     /// happen or neither. A record that cannot move leaves the invite unspent, and an invite that
-    /// cannot be spent leaves the record as it was.
+    /// cannot be spent leaves the record as it was. A join writes the route that names the invite
+    /// it reserves in the same step that spends it.
     pub fn promote_tenant(
         &self,
         id: &str,
@@ -315,12 +370,7 @@ impl Ad4mDb {
     ) -> Ad4mDbResult<Promotion> {
         let tx = self.conn.unchecked_transaction()?;
         if let Some((invite_id, now)) = spend {
-            let spent = tx.execute(
-                "UPDATE host_invites SET used_by = ?2
-                 WHERE id = ?1 AND used_by IS NULL AND revoked = 0 AND expires_at > ?3",
-                params![invite_id, id, now],
-            )?;
-            if spent != 1 {
+            if !self::spend(&tx, invite_id, id, now)? {
                 return Ok(Promotion::InviteUnavailable);
             }
         }
@@ -333,19 +383,32 @@ impl Ad4mDb {
 
     /// Removes a record that never became a tenant (a `Pending` one).
     pub fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM tenants WHERE id = ?1 AND state = 'pending'",
-            [id],
-        )? == 1)
+        Ok(delete_pending(&self.conn, id)?)
     }
 
-    /// Removes the record `id` an email sign-up just wrote: `active` and of route `joined_via`,
-    /// no other. `false` when no record is that.
-    pub fn remove_active_tenant_row(&self, id: &str, joined_via: &str) -> Ad4mDbResult<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM tenants WHERE id = ?1 AND state = 'active' AND joined_via = ?2",
-            params![id, joined_via],
-        )? == 1)
+    /// Ends the `Pending` attempt `id`, in one transaction: the record is removed (`back` is
+    /// `None`) or written as `back`, and the invite `release` the attempt reserved is made
+    /// usable again (when `id` spent it). `false`, with nothing changed and the invite still
+    /// spent, when the record is no longer `pending`.
+    pub fn abandon_tenant(
+        &self,
+        id: &str,
+        back: Option<&TenantRow>,
+        release: Option<&str>,
+    ) -> Ad4mDbResult<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = match back {
+            Some(back) => update_tenant(&tx, id, &["pending"], None, back)?,
+            None => delete_pending(&tx, id)?,
+        };
+        if !changed {
+            return Ok(false);
+        }
+        if let Some(invite_id) = release {
+            unspend(&tx, invite_id, id)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Turns record `id`, whose deletion started (`leaving_delete`), into its tombstone:
@@ -424,20 +487,13 @@ impl Ad4mDb {
     /// Spends invite `id` for `tenant_id`, once: `false` when it is used, revoked, expired
     /// at `now` or unknown.
     pub fn spend_invite(&self, id: &str, tenant_id: &str, now: u64) -> Ad4mDbResult<bool> {
-        Ok(self.conn.execute(
-            "UPDATE host_invites SET used_by = ?2
-             WHERE id = ?1 AND used_by IS NULL AND revoked = 0 AND expires_at > ?3",
-            params![id, tenant_id, now],
-        )? == 1)
+        Ok(spend(&self.conn, id, tenant_id, now)?)
     }
 
     /// Makes invite `id` usable again, when `tenant_id` spent it. `false` when it did not: an
     /// invite another admission spent (a rejoin reuses the tenant's id) stays spent.
     pub fn unspend_invite(&self, id: &str, tenant_id: &str) -> Ad4mDbResult<bool> {
-        Ok(self.conn.execute(
-            "UPDATE host_invites SET used_by = NULL WHERE id = ?1 AND used_by = ?2",
-            params![id, tenant_id],
-        )? == 1)
+        Ok(unspend(&self.conn, id, tenant_id)?)
     }
 
     /// Revokes an invite that nobody used. `false` for an unknown or used one.
@@ -842,6 +898,79 @@ mod tests {
             !db.revoke_invite("i1").unwrap(),
             "a used invite is not revoked"
         );
+    }
+
+    #[test]
+    fn abandoning_an_attempt_gives_its_invite_back_only_with_the_row_change() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        let pending = row("t-1", "did:scid:a", "pending");
+        db.insert_tenant(&pending).unwrap();
+        assert!(db.spend_invite("i1", "t-1", 5).unwrap());
+
+        // The record is no longer the pending attempt: nothing changes, the invite stays spent.
+        let active = TenantRow {
+            state: "active".into(),
+            pending_expires_at: None,
+            ..pending.clone()
+        };
+        assert!(db.transition_tenant("t-1", &["pending"], &active).unwrap());
+        assert!(!db.abandon_tenant("t-1", None, Some("i1")).unwrap());
+        assert!(db.tenant("t-1").unwrap().is_some());
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
+            Some("t-1")
+        );
+
+        // The pending attempt: the record goes and the invite comes back in the same write.
+        let again = row("t-2", "did:scid:b", "pending");
+        db.insert_tenant(&again).unwrap();
+        db.insert_invite(&invite_row("i2")).unwrap();
+        assert!(db.spend_invite("i2", "t-2", 5).unwrap());
+        assert!(db.abandon_tenant("t-2", None, Some("i2")).unwrap());
+        assert!(db.tenant("t-2").unwrap().is_none());
+        assert_eq!(db.invite("i2").unwrap().unwrap().used_by, None);
+    }
+
+    #[test]
+    fn a_user_and_its_tenant_record_are_written_together_or_not_at_all() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let tenant = row("t-1", "did:scid:a", "pending");
+        assert_eq!(
+            db.add_user_with_tenant(&tenant, "did:key:u1", "a@x", "h")
+                .unwrap(),
+            TenantInsert::Inserted
+        );
+        assert!(db.tenant("t-1").unwrap().is_some());
+        let users = |db: &Ad4mDb| -> u64 {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(users(&db), 1);
+
+        // A live record of the identity: neither row is written.
+        let second = row("t-2", "did:scid:a", "pending");
+        assert_eq!(
+            db.add_user_with_tenant(&second, "did:key:u2", "b@x", "h")
+                .unwrap(),
+            TenantInsert::LiveExists
+        );
+        assert_eq!(users(&db), 1);
+
+        // A login that cannot be written rolls the record back.
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER no_logins BEFORE INSERT ON users
+                 BEGIN SELECT RAISE(ABORT, 'no login'); END;",
+            )
+            .unwrap();
+        let third = row("t-3", "did:scid:c", "pending");
+        assert!(db
+            .add_user_with_tenant(&third, "did:key:u3", "c@x", "h")
+            .is_err());
+        assert!(db.tenant("t-3").unwrap().is_none());
+        assert_eq!(users(&db), 1);
     }
 
     #[test]

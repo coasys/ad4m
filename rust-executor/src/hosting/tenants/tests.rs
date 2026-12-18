@@ -1885,8 +1885,27 @@ async fn an_email_tenants_leave_ends_its_key_and_deletes_its_account() {
 
 // ---- The email sign-up as one step ------------------------------------------------------------
 
+/// The record of an email sign-up, written alone (the sign-up writes it with its login).
+fn record_email_tenant(env: &FakeEnv, did: &str) -> Result<String, HostRefusal> {
+    let row = email_tenant_row(env, did)?;
+    db_backend().insert_tenant(&row).map_err(db_err)?;
+    Ok(row.id)
+}
+
+/// What `create_local_user` does with the record `record` answered: the record and the login of
+/// the account `did`, written in one transaction.
+fn write_login(did: &str, record: Option<TenantRow>) -> Result<(), String> {
+    match record {
+        Some(row) => db_backend()
+            .add_user_with_tenant(&row, did, &format!("{did}@example.org"), "hash")
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// [`sign_up_email_tenant`] with a `create` that makes the account `did` as `create_local_user`
-/// does: the key, then `record`, then the login (counted in `logins`).
+/// does: the key, then `record`, then the login with the record (counted in `logins`).
 fn sign_up(
     env: &FakeEnv,
     operator: bool,
@@ -1903,7 +1922,7 @@ fn sign_up(
             |record| {
                 // The time a password hash takes: every sign-up has passed the check by now.
                 std::thread::sleep(std::time::Duration::from_millis(30));
-                record(did)?;
+                write_login(did, record(did)?)?;
                 logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok((did.to_string(), ()))
             },
@@ -2474,7 +2493,7 @@ fn an_email_sign_up_and_a_join_that_race_for_the_last_slot_leave_exactly_one_win
                     &env,
                     false,
                     |record| {
-                        record("did:key:email-racer")?;
+                        write_login("did:key:email-racer", record("did:key:email-racer")?)?;
                         Ok(("did:key:email-racer".to_string(), ()))
                     },
                     |_, _| {},
@@ -2543,6 +2562,110 @@ async fn an_abandoned_rejoin_releases_only_the_invite_it_reserved() {
 }
 
 #[tokio::test]
+async fn a_pending_rejoin_retry_accepts_only_the_invite_its_attempt_reserved() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let (first_invite, first_secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let (again_invite, again_secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let first = join_as(&env, "a", Some(&first_secret)).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    sweep(&env).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Unknown;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    let again = join_as(&env, "a", Some(&again_secret)).await.unwrap();
+    // The retry names the invite the first admission spent: the rejoin's id spent it, and it is
+    // not the one this attempt reserved.
+    assert!(matches!(
+        join_again(&env, "a", Some(&first_secret), &again.join_handle).await,
+        Err(HostRefusal::InviteInvalid)
+    ));
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+    assert_eq!(
+        db_backend().invite(&again_invite).unwrap().unwrap().used_by,
+        Some(first.tenant_id.clone()),
+        "the refused retry leaves the attempt and its invite as they were"
+    );
+    assert_eq!(
+        db_backend().invite(&first_invite).unwrap().unwrap().used_by,
+        Some(first.tenant_id.clone())
+    );
+
+    // The invite the attempt reserved is accepted.
+    assert!(
+        join_again(&env, "a", Some(&again_secret), &again.join_handle)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_rejoin_names_its_invite_only_in_the_write_that_spends_it() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let (first_invite, first_secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let (again_invite, again_secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let first = join_as(&env, "a", Some(&first_secret)).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    sweep(&env).await.unwrap();
+    *env.standing.lock().unwrap() = KeyStanding::Unknown;
+    leave(&env, &first.tenant_id, true).await.unwrap();
+
+    // The invite is spent by another before the rejoin reaches it.
+    assert!(db_backend()
+        .spend_invite(&again_invite, "t-other", env.now())
+        .unwrap());
+    assert!(matches!(
+        join_as(&env, "a", Some(&again_secret)).await,
+        Err(HostRefusal::InviteInvalid)
+    ));
+    // The record never named it, so no later undo gives it back to the one that holds it.
+    assert_eq!(
+        db_backend().invite(&again_invite).unwrap().unwrap().used_by,
+        Some("t-other".to_string())
+    );
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+    assert_eq!(
+        db_backend().invite(&first_invite).unwrap().unwrap().used_by,
+        Some(first.tenant_id.clone())
+    );
+}
+
+#[tokio::test]
+async fn the_reversal_waits_while_the_move_forward_runs() {
+    use futures::FutureExt;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+
+    *env.pend_move.lock().unwrap() = true;
+    let mut forward = Box::pin(join_as(&env, "a", None));
+    assert!((&mut forward).now_or_never().is_none());
+    env.advance(PENDING_SECS + 1);
+    // The join still runs its move: the pass at the expiry must not start the move back.
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+    assert!(
+        !env.calls()
+            .iter()
+            .any(|c| *c == format!("move did:key:dev2 {}", first.device_did)),
+        "{:?}",
+        env.calls()
+    );
+
+    // The join is over: the next pass reverses.
+    drop(forward);
+    *env.pend_move.lock().unwrap() = false;
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+}
+
+#[tokio::test]
 async fn a_first_join_whose_account_is_not_made_removes_its_record_and_its_key() {
     fresh();
     open(SignupPolicy::Anyone);
@@ -2590,6 +2713,40 @@ async fn a_move_that_starts_during_the_sweeps_store_call_keeps_the_row_for_the_n
 }
 
 #[test]
+fn a_login_write_that_fails_rolls_back_the_record_written_with_it() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    crate::db::Ad4mDb::with_global_instance(|db| {
+        db.exec_for_test(
+            "CREATE TRIGGER no_logins BEFORE INSERT ON users
+             BEGIN SELECT RAISE(ABORT, 'no login'); END",
+        )
+    })
+    .unwrap();
+    let failed = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(sign_up_email_tenant(
+            &env,
+            false,
+            |record| {
+                write_login("did:key:email-atomic", record("did:key:email-atomic")?)?;
+                Ok(("did:key:email-atomic".to_string(), ()))
+            },
+            |_, _: ()| panic!("nothing is published for a failed sign-up"),
+        ));
+    let dropped =
+        crate::db::Ad4mDb::with_global_instance(|db| db.exec_for_test("DROP TRIGGER no_logins"));
+    dropped.unwrap();
+    assert!(failed.is_err());
+    assert!(live_tenant_of_device("did:key:email-atomic")
+        .unwrap()
+        .is_none());
+    assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
+}
+
+#[test]
 fn a_sign_up_whose_login_write_fails_gives_its_cap_slot_back() {
     fresh();
     open(SignupPolicy::Anyone);
@@ -2606,7 +2763,14 @@ fn a_sign_up_whose_login_write_fails_gives_its_cap_slot_back() {
             &env,
             false,
             |record| {
-                record("did:key:email-nologin")?;
+                let row = record("did:key:email-nologin")?;
+                // The record is written with the login, not before it: a stop between the two
+                // leaves nothing that holds a slot.
+                assert!(live_tenant_of_device("did:key:email-nologin")
+                    .unwrap()
+                    .is_none());
+                assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
+                assert!(row.is_some());
                 Err("the login did not write".to_string())
             },
             |_, _: ()| panic!("nothing is published for a failed sign-up"),

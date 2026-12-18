@@ -34,11 +34,14 @@ fn account_did(tenant_id: &str) -> Result<Option<String>, String> {
         .filter(|did| !did.is_empty()))
 }
 
-/// The uuids of the perspectives `did` owns, in the database: those the start-up did not open
-/// are in it too. A perspective the start-up could not open has no instance to guard its
-/// owners, and its files are not ours to judge: when one is owned by `did`, the answer is an
-/// error, so a leave or a move of the owner's data fails and a later one retries once it opens.
-fn owned_perspectives_all_open(did: &str) -> Result<Vec<String>, String> {
+/// The uuids of the perspectives `did` owns, in the database, once the start-up has opened the
+/// perspectives (`perspectives::opened`): one still opening has no instance to move or to
+/// delete yet. Those the start-up did not open are in the list too. A perspective the start-up
+/// could not open has no instance to guard its owners, and its files are not ours to judge: when
+/// one is owned by `did`, the answer is an error, so a leave or a move of the owner's data fails
+/// and a later one retries once it opens.
+async fn owned_perspectives_all_open(did: &str) -> Result<Vec<String>, String> {
+    crate::perspectives::opened().await;
     let owned: Vec<String> = crate::db_backend::db_backend()
         .get_all_perspectives()
         .map_err(db_error)?
@@ -75,7 +78,7 @@ async fn delete_tenant_data(did: Option<&str>) -> Result<LeaveResult, String> {
     let Some(did) = did.map(str::to_string) else {
         return Ok(left);
     };
-    let owned = owned_perspectives_all_open(&did)?;
+    let owned = owned_perspectives_all_open(&did).await?;
     for uuid in owned {
         // The owners are read again where the write happens: no decision rests on the list above.
         match leave_owner(&uuid, &did).await? {
@@ -201,7 +204,7 @@ impl HostEnv for LiveEnv {
         // The move enumerates the loaded perspectives, so one that did not open at start-up
         // would stay with `from` while the move reports done: nothing moves until it opens.
         if let Some(old) = from {
-            owned_perspectives_all_open(old)?;
+            owned_perspectives_all_open(old).await?;
         }
         let mut has = db.get_user_by_did(to).map_err(db_error)?.is_some();
         if let Some(old) = from {
@@ -521,6 +524,7 @@ mod tests {
         other: &str,
     ) -> (PerspectiveHandle, PerspectiveHandle, PerspectiveHandle) {
         ensure_db_init();
+        crate::perspectives::set_opened(true);
         let db = crate::db_backend::db_backend();
         db.add_user(did, None, None).unwrap();
         db.insert_tenant(&crate::db::TenantRow {
@@ -1045,6 +1049,40 @@ mod tests {
             .unwrap();
         assert!(db
             .get_user_by_did("did:key:move-unopened-new")
+            .unwrap()
+            .is_some());
+    }
+
+    /// A perspective still opening has no instance and is not marked failed: a move or a delete
+    /// waits for the start-up barrier, so it does not pass the perspective by.
+    #[tokio::test]
+    async fn a_move_and_a_delete_wait_for_the_start_up_to_open_the_perspectives() {
+        use futures::FutureExt;
+        let (sole, _, _) = tenant_with_data(
+            "wait-open",
+            "did:key:wait-open-old",
+            "did:key:wait-open-other",
+        );
+        let db = crate::db_backend::db_backend();
+        crate::perspectives::set_opened(false);
+        let mut moving =
+            Box::pin(LiveEnv.move_kept_account("did:key:wait-open-old", "did:key:wait-open-new"));
+        assert!(moving.as_mut().now_or_never().is_none());
+        let mut leaving = Box::pin(delete_tenant_data(Some("did:key:wait-open-old")));
+        assert!(leaving.as_mut().now_or_never().is_none());
+        assert!(db
+            .get_user_by_did("did:key:wait-open-new")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            owners_of(&sole.uuid),
+            Some(vec!["did:key:wait-open-old".to_string()])
+        );
+
+        crate::perspectives::set_opened(true);
+        moving.await.unwrap();
+        assert!(db
+            .get_user_by_did("did:key:wait-open-new")
             .unwrap()
             .is_some());
     }

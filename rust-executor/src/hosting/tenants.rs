@@ -364,12 +364,13 @@ pub fn revoke_invite(id: &str) -> Result<bool, HostRefusal> {
     db_backend().revoke_invite(id).map_err(db_err)
 }
 
-/// The invite `secret` names, when it is not used (other than by `reusable_by`), revoked or
-/// expired.
+/// The invite `secret` names, when it is not used, revoked or expired. A used invite passes for
+/// the retry of a pending attempt that reserved it: `reusable` is that attempt's tenant id and
+/// the invite its route names; an invite another admission of the tenant spent does not.
 fn open_invite(
     secret: &str,
     now: u64,
-    reusable_by: Option<&str>,
+    reusable: Option<(&str, &str)>,
 ) -> Result<InviteRow, HostRefusal> {
     let hash = secret_hash(secret)?;
     let invite = db_backend()
@@ -379,7 +380,7 @@ fn open_invite(
     let used = invite
         .used_by
         .as_deref()
-        .is_some_and(|by| Some(by) != reusable_by);
+        .is_some_and(|by| reusable != Some((by, invite.id.as_str())));
     if used || invite.revoked || invite.expires_at <= now {
         return Err(HostRefusal::InviteInvalid);
     }
@@ -393,14 +394,14 @@ fn setting_gate(
     signup: SignupPolicy,
     invite_secret: Option<&str>,
     now: u64,
-    reusable_by: Option<&str>,
+    reusable: Option<(&str, &str)>,
 ) -> Result<Option<InviteRow>, HostRefusal> {
     match signup {
         SignupPolicy::NoOne => Err(HostRefusal::SignupsClosed),
         SignupPolicy::Anyone => Ok(None),
         SignupPolicy::ByInvite => {
             let secret = invite_secret.ok_or(HostRefusal::InviteInvalid)?;
-            open_invite(secret, now, reusable_by).map(Some)
+            open_invite(secret, now, reusable).map(Some)
         }
     }
 }
@@ -515,7 +516,9 @@ fn pending_row(
 }
 
 /// Undoes a `Pending` record: its key, its person (a first join) and its invite. A record
-/// that reattached kept data goes back to `Detached`; any other is removed.
+/// that reattached kept data goes back to `Detached`; any other is removed. The invite the
+/// attempt reserved is given back in the same transaction as that change, so no stop leaves it
+/// spent with no record to retry from.
 async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> {
     let route = JoinRoute::of(row)?;
     let rejoin = matches!(route, JoinRoute::Rejoin { .. });
@@ -523,13 +526,25 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         .device_did
         .as_deref()
         .zip(row.device_key_name.as_deref());
+    // Only the invite this attempt reserved: a rejoin reuses the tenant's id, and the invite
+    // an earlier admission spent stays spent.
+    let release = match &route {
+        JoinRoute::Invite { invite_id }
+        | JoinRoute::Rejoin {
+            invite_id: Some(invite_id),
+            ..
+        } => Some(invite_id.as_str()),
+        _ => None,
+    };
     if rejoin {
         if let Some((did, key)) = device {
             env.end_device(did, key).map_err(HostRefusal::internal)?;
         }
         // A move of the kept data that was started (the record says so) goes back to the key
         // the tenant had, the part that moved included. A move back that fails leaves the
-        // record `Pending` with its marker, and the next pass tries again.
+        // record `Pending` with its marker, and the next pass tries again. It does not start
+        // while the move forward still runs (the join that started it holds the tenant's mark):
+        // the next pass tries again then too.
         if let (
             Some(to),
             JoinRoute::Rejoin {
@@ -539,6 +554,11 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         ) = (&row.moving_to, &route)
         {
             if !previous_device_did.is_empty() {
+                let Some(_running) = begin_leaving(&row.id) else {
+                    return Err(HostRefusal::internal(
+                        "the kept data of this tenant is moving: it is not moved back yet",
+                    ));
+                };
                 env.move_kept_account(to, previous_device_did)
                     .await
                     .map_err(HostRefusal::internal)?;
@@ -567,24 +587,14 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
             ..row.clone()
         };
         db_backend()
-            .transition_tenant(&row.id, &["pending"], &back)
+            .abandon_tenant(&row.id, Some(&back), release)
             .map_err(db_err)?;
     } else {
         env.undo_first_join(&row.id, device)
             .await
             .map_err(HostRefusal::internal)?;
-        db_backend().remove_tenant_row(&row.id).map_err(db_err)?;
-    }
-    // Only the invite this attempt reserved: a rejoin reuses the tenant's id, and the invite
-    // an earlier admission spent stays spent.
-    if let JoinRoute::Invite { invite_id }
-    | JoinRoute::Rejoin {
-        invite_id: Some(invite_id),
-        ..
-    } = &route
-    {
         db_backend()
-            .unspend_invite(invite_id, &row.id)
+            .abandon_tenant(&row.id, None, release)
             .map_err(db_err)?;
     }
     handles()
@@ -680,15 +690,30 @@ pub async fn join(
 
     // 6 the setting, 7 capacity.
     let policy = policy::current()?;
-    let reusable_by = existing
+    // The retry of a pending attempt may name the invite that attempt reserved, and no other
+    // that is spent.
+    let reserved = match existing
         .as_ref()
         .filter(|t| t.state == TenantState::Pending)
-        .map(|t| t.row.id.as_str());
+        .map(|t| (t, JoinRoute::of(&t.row)))
+    {
+        Some((t, Ok(JoinRoute::Invite { invite_id })))
+        | Some((
+            t,
+            Ok(JoinRoute::Rejoin {
+                invite_id: Some(invite_id),
+                ..
+            }),
+        )) => Some((t.row.id.clone(), invite_id)),
+        _ => None,
+    };
     let invite = setting_gate(
         policy.signup,
         request.invite_secret.as_deref(),
         now,
-        reusable_by,
+        reserved
+            .as_ref()
+            .map(|(tenant, invite)| (tenant.as_str(), invite.as_str())),
     )?;
     let freed = u32::from(state == Some(TenantState::Pending));
     capacity_gate(policy.max_tenants, freed)?;
@@ -760,7 +785,7 @@ pub async fn join(
         Some(detached) if detached.state == TenantState::Detached => {
             let route = JoinRoute::Rejoin {
                 previous_device_did: detached.row.device_did.clone().unwrap_or_default(),
-                invite_id: invite.as_ref().map(|i| i.id.clone()),
+                invite_id: None,
             };
             let next = pending_row(&detached.row, None, &route, now);
             if !take_slot(policy.max_tenants, || {
@@ -781,7 +806,7 @@ pub async fn join(
                 device_key_name: None,
                 device_did: None,
                 state: TenantState::Pending.as_str().into(),
-                joined_via: route.json(),
+                joined_via: JoinRoute::Anyone.json(),
                 created_at: now,
                 activated_at: None,
                 detached_at: None,
@@ -797,15 +822,46 @@ pub async fn join(
             (next, false)
         }
     };
-    if let Some(invite) = &invite {
-        if !db_backend()
-            .spend_invite(&invite.id, &row.id, env.now())
-            .map_err(db_err)?
-        {
-            abandon(env, &row).await?;
-            return Err(HostRefusal::InviteInvalid);
+    // The invite is spent and named by the record in one transaction: a record that names an
+    // invite it did not spend would give back one an earlier admission spent.
+    let row = match &invite {
+        Some(invite) => {
+            let named = match JoinRoute::of(&row)? {
+                JoinRoute::Rejoin {
+                    previous_device_did,
+                    ..
+                } => JoinRoute::Rejoin {
+                    previous_device_did,
+                    invite_id: Some(invite.id.clone()),
+                },
+                _ => JoinRoute::Invite {
+                    invite_id: invite.id.clone(),
+                },
+            };
+            let reserved = TenantRow {
+                joined_via: named.json(),
+                ..row.clone()
+            };
+            match db_backend()
+                .promote_tenant(
+                    &row.id,
+                    &["pending"],
+                    &row,
+                    &reserved,
+                    Some((invite.id.as_str(), env.now())),
+                )
+                .map_err(db_err)?
+            {
+                Promotion::Done => reserved,
+                Promotion::InviteUnavailable => {
+                    abandon(env, &row).await?;
+                    return Err(HostRefusal::InviteInvalid);
+                }
+                Promotion::RowChanged => return Err(HostRefusal::AlreadyATenant),
+            }
         }
-    }
+        None => row,
+    };
 
     // The device key, which the record names before anything else is made for it; then, for a
     // first join, the person; then the claim.
@@ -879,7 +935,15 @@ pub async fn join(
             abandon(env, &keyed).await?;
             return Err(HostRefusal::AlreadyATenant);
         }
-        if let Err(e) = env.move_kept_account(previous, &key.1).await {
+        // The tenant's mark is held while the data moves, so the sweep does not move it back
+        // under this move; it is let go before any abandon, which takes it itself.
+        let moved = {
+            let Some(_running) = begin_leaving(&row.id) else {
+                return Err(HostRefusal::AlreadyATenant);
+            };
+            env.move_kept_account(previous, &key.1).await
+        };
+        if let Err(e) = moved {
             abandon(env, &marked).await?;
             return Err(HostRefusal::internal(e));
         }
@@ -1106,8 +1170,9 @@ pub async fn leave(
     complete_leave(env, &t.row, keep_data, "leave").await
 }
 
-/// Marks `tenant_id`'s leave as running until the returned guard drops, also when the caller's
-/// future is dropped half way. `None` when one runs already.
+/// Marks `tenant_id`'s leave, removal or move of kept data (forward or reversal) as running
+/// until the returned guard drops, also when the caller's future is dropped half way. `None`
+/// when one runs already.
 fn begin_leaving(tenant_id: &str) -> Option<Leaving> {
     leaving()
         .lock()
@@ -1232,13 +1297,17 @@ pub fn admit_email_signup() -> Result<(), HostRefusal> {
 }
 
 /// The `Active` record of the email sign-up `agent_did`, so it counts against the cap and
-/// `admit_call` sees it as every other tenant. Its identity is the agent's own DID. Answers the
-/// record's id.
-pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<String, HostRefusal> {
+/// `admit_call` sees it as every other tenant. Its identity is the agent's own DID. Not written
+/// here: `create_local_user` writes it in the transaction of the account's login, so a stop
+/// between the two leaves neither. `AlreadyATenant` when the identity has a live record.
+fn email_tenant_row(env: &dyn HostEnv, agent_did: &str) -> Result<TenantRow, HostRefusal> {
     let now = env.now();
     // The wallet key of the account, so a leave ends its sessions and destroys it.
     let (key_name, _) = env.guest_device(agent_did).map_err(HostRefusal::internal)?;
-    let row = TenantRow {
+    if live_tenant_of(agent_did)?.is_some() {
+        return Err(HostRefusal::AlreadyATenant);
+    }
+    Ok(TenantRow {
         id: format!("t-{}", uuid::Uuid::new_v4()),
         did_scid: agent_did.to_string(),
         device_key_name: Some(key_name),
@@ -1250,25 +1319,23 @@ pub fn record_email_tenant(env: &dyn HostEnv, agent_did: &str) -> Result<String,
         detached_at: None,
         pending_expires_at: None,
         moving_to: None,
-    };
-    match db_backend().insert_tenant(&row).map_err(db_err)? {
-        TenantInsert::LiveExists => Err(HostRefusal::AlreadyATenant),
-        _ => Ok(row.id),
-    }
+    })
 }
 
 /// The email sign-up as one step: the setting and the cap (unless `operator` adds the account),
 /// `create` (the account, which answers its DID and what `publish` needs) and the tenant
 /// record, all under the lock `host.join` takes its slot with, so concurrent sign-ups cannot
-/// pass the cap together. `create` makes the account's key, calls `record` with its DID, and only
-/// then writes the login (the password row): a sign-up whose record fails leaves no account
-/// anyone can sign in to, even when taking its key back out fails too. A login row that fails
-/// after the record takes the record out. `publish` (the account's shared records) runs only
-/// when every write is done.
+/// pass the cap together. `create` makes the account's key, calls `record` with its DID for the
+/// tenant record, and writes that record and the login (the password row) in one transaction: a
+/// sign-up whose record is refused leaves no account anyone can sign in to, even when taking its
+/// key back out fails too, and a stop between the two writes leaves neither. `publish` (the
+/// account's shared records) runs only when every write is done.
 pub async fn sign_up_email_tenant<T>(
     env: &dyn HostEnv,
     operator: bool,
-    create: impl FnOnce(&mut dyn FnMut(&str) -> Result<(), String>) -> Result<(String, T), String>,
+    create: impl FnOnce(
+        &mut dyn FnMut(&str) -> Result<Option<TenantRow>, String>,
+    ) -> Result<(String, T), String>,
     publish: impl FnOnce(&str, T),
 ) -> Result<String, HostRefusal> {
     // The lock is held in this synchronous step only: nothing is awaited under it.
@@ -1277,17 +1344,13 @@ pub async fn sign_up_email_tenant<T>(
         if !operator {
             admit_email_signup().map_err(|e| (None, e))?;
         }
-        // What `record` saw: the account's DID, the record it wrote, or why it refused.
+        // What `record` saw: the account's DID, or why it refused.
         let mut account = None;
-        let mut recorded = None;
         let mut refused = None;
         let made = create(&mut |did| {
             account = Some(did.to_string());
-            match record_email_tenant(env, did) {
-                Ok(id) => {
-                    recorded = Some(id);
-                    Ok(())
-                }
+            match email_tenant_row(env, did) {
+                Ok(row) => Ok(Some(row)),
                 Err(e) => {
                     let message = e.to_string();
                     refused = Some(e);
@@ -1295,21 +1358,7 @@ pub async fn sign_up_email_tenant<T>(
                 }
             }
         });
-        match made {
-            Ok(made) => Ok(made),
-            Err(e) => {
-                if let Some(id) = recorded {
-                    // That row exactly: it is `active`, and `remove_tenant_row` takes `pending`
-                    // rows only.
-                    if let Err(e) =
-                        db_backend().remove_active_tenant_row(&id, &JoinRoute::Email.json())
-                    {
-                        log::error!("the record {id} of a failed sign-up was not removed: {e}");
-                    }
-                }
-                Err((account, refused.unwrap_or_else(|| HostRefusal::internal(e))))
-            }
-        }
+        made.map_err(|e| (account, refused.unwrap_or_else(|| HostRefusal::internal(e))))
     };
     match admitted() {
         Ok((did, made)) => {

@@ -488,7 +488,19 @@ macro_rules! ad4m_db_methods {
                 spend: Option<(&str, u64)>
             ) -> Ad4mDbResult<Promotion>;
             fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool>;
-            fn remove_active_tenant_row(&self, id: &str, joined_via: &str) -> Ad4mDbResult<bool>;
+            fn abandon_tenant(
+                &self,
+                id: &str,
+                back: Option<&TenantRow>,
+                release: Option<&str>
+            ) -> Ad4mDbResult<bool>;
+            fn add_user_with_tenant(
+                &self,
+                tenant: &TenantRow,
+                did: &str,
+                email: &str,
+                password_hash: &str
+            ) -> Ad4mDbResult<TenantInsert>;
             fn tombstone_tenant(&self, id: &str, did_hash: &str, now: u64) -> Ad4mDbResult<bool>;
             fn insert_invite(&self, invite: &InviteRow) -> Ad4mDbResult<()>;
             fn invite(&self, id: &str) -> Ad4mDbResult<Option<InviteRow>>;

@@ -101,7 +101,7 @@ pub async fn send_verification_email(
 /// Create a new user: create its managed agent's key, save the wallet, add the user to the DB.
 /// Returns the agent's DID.
 pub fn create_user(email: &str, password: &str) -> Result<String, String> {
-    let (did, shared) = create_local_user(email, password, &mut |_| Ok(()))?;
+    let (did, shared) = create_local_user(email, password, &mut |_| Ok(None))?;
     publish_user(email, &did, shared);
     Ok(did)
 }
@@ -114,12 +114,13 @@ pub struct NewUserRecord {
 /// [`create_user`] without its records in the shared database: the agent's key, the saved
 /// wallet and the local user row. `record` runs with the agent's DID after the key is made and
 /// before the user row, the login, is written: a `record` that fails leaves no account anyone can
-/// sign in to. The caller publishes the shared records (`publish_user`) once whatever else must
-/// be written with the user is.
+/// sign in to. A tenant record it answers is written in the same transaction as the login, so a
+/// stop between the two leaves neither. The caller publishes the shared records (`publish_user`)
+/// once whatever else must be written with the user is.
 pub fn create_local_user(
     email: &str,
     password: &str,
-    record: &mut dyn FnMut(&str) -> Result<(), String>,
+    record: &mut dyn FnMut(&str) -> Result<Option<crate::db::TenantRow>, String>,
 ) -> Result<(String, NewUserRecord), String> {
     check_executor_unlocked()?;
 
@@ -156,12 +157,25 @@ pub fn create_local_user(
     let password_hash =
         Ad4mDb::hash_password(password).map_err(|e| format!("Failed to hash password: {}", e))?;
 
-    record(&did)?;
+    let tenant = record(&did)?;
 
     // Add user to local DB: the login, written last
-    crate::db_backend::db_backend()
-        .add_user_prehashed(&did, Some(email), Some(&password_hash))
-        .map_err(|e| format!("Failed to add user: {}", e))?;
+    let db = crate::db_backend::db_backend();
+    match tenant {
+        Some(tenant) => db
+            .add_user_with_tenant(&tenant, &did, email, &password_hash)
+            .map_err(|e| e.to_string())
+            .and_then(|written| match written {
+                crate::db::TenantInsert::Inserted => Ok(()),
+                crate::db::TenantInsert::LiveExists => {
+                    Err("The account already has a tenant record".to_string())
+                }
+            }),
+        None => db
+            .add_user_prehashed(&did, Some(email), Some(&password_hash))
+            .map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("Failed to add user: {}", e))?;
 
     Ok((did, NewUserRecord { password_hash }))
 }
