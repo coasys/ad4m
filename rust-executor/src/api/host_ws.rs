@@ -190,15 +190,14 @@ fn join_source(ctx: &RequestContext) -> String {
 async fn join(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let request: JoinRequest = params(raw)?;
     let peer = join_source(&ctx);
-    let result: JoinResult =
-        tenants::join(
-            &LiveEnv,
-            tenants::join_limiter(),
-            &peer,
-            request,
-            ctx.user_did(),
-        )
-        .await?;
+    let result: JoinResult = tenants::join(
+        &LiveEnv,
+        tenants::join_limiter(),
+        &peer,
+        request,
+        ctx.user_did(),
+    )
+    .await?;
     value(result)
 }
 

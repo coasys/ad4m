@@ -1208,9 +1208,7 @@ async fn a_held_tenant_turns_active_on_a_join_that_passes_the_gate_with_no_new_k
     );
     open(SignupPolicy::Anyone);
     *env.standing.lock().unwrap() = KeyStanding::Valid;
-    let joined = join_from(&env, "g", None, "did:key:guest-1")
-        .await
-        .unwrap();
+    let joined = join_from(&env, "g", None, "did:key:guest-1").await.unwrap();
     assert_eq!(joined.tenant_id, "did:key:guest-1");
     assert_eq!(joined.device_did, "did:key:guest-1");
     assert_eq!(row_of("did:key:guest-1").state, TenantState::Active);
@@ -1565,7 +1563,10 @@ async fn an_email_tenant_is_admitted_as_a_tenant_and_the_sweep_leaves_it_alone()
     open(SignupPolicy::Anyone);
     let env = FakeEnv::new();
     record_email_tenant(&env, "did:key:email-1").unwrap();
-    assert_eq!(admit_call("did:key:email-1", "perspective.add", false), Ok(()));
+    assert_eq!(
+        admit_call("did:key:email-1", "perspective.add", false),
+        Ok(())
+    );
     // It has no key log: the full sweep does not ask the store and does not detach it.
     *env.standing.lock().unwrap() = KeyStanding::Gone;
     assert_eq!(sweep(&env).await.unwrap(), SweepReport::default());

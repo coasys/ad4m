@@ -521,7 +521,11 @@ mod tests {
             ("tasks", "k-b"),
             ("notifications", "n-b"),
         ] {
-            assert_eq!(ids(table), vec![kept], "{table}: only the other agent's row stays");
+            assert_eq!(
+                ids(table),
+                vec![kept],
+                "{table}: only the other agent's row stays"
+            );
         }
     }
 
