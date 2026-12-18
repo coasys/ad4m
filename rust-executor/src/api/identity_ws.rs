@@ -1205,6 +1205,8 @@ mod tests {
     #[tokio::test]
     async fn a_managed_users_claim_never_enters_host_custody() {
         use crate::agent::session::{Principal, Session};
+        // A managed session's call passes the tenant gate, which reads the database.
+        crate::perspectives::interpretation_test_support::ensure_db_init();
         let saved = crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap().clone();
         crate::config::set_global_config(crate::Ad4mConfig {
             custody_channel: Some(true),
