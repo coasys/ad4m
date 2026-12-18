@@ -155,8 +155,12 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `--network-bootstrap-seed`); the seed's optional `identityStore` (`{ url, keys }`,
   `runtime_service::IdentityStoreSeed`, carried from `cli/seed_proto.json` by
   `dev generate-bootstrap`) names its store. The compiled-in seed names
-  `https://store.ad4m.dev`, the store of today's (staging) network; another network is
-  another seed. A seed with no `identityStore` means the store of the network this executor
+  `https://store.ad4m.dev` and is development's (`"network": "development"`; a staging release seals
+  it as `staging`, and a seed with no field is staging's); a production release seals
+  it to `https://store.coasys.id` and `"network": "production"` before the build
+  (`scripts/network-seed.cjs`). A build belongs to that one network:
+  `IdentitySettings::check_for(Network)` refuses `identity.storeUrl`/`storeKeys` in a
+  production build, and `runtime_service::check_seed` refuses a seed of the other network. A seed with no `identityStore` means the store of the network this executor
   was built for, the compiled-in seed's (`RuntimeService::identity_store`, parsed once): a
   seed file written before the field existed keeps working on upgrade without re-running
   `init` (which can wipe agent keys); a seed for another network names its own store. The
@@ -176,7 +180,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   logs `missing_store_keys_warning` at start: "this executor has no identity store" without a
   URL (only when no seed is loaded, or the compiled-in seed names none), else the store's URL
   and where its keys were missing (`identity.storeKeys` or the seed's `identityStore.keys`).
-  `identity.status.store` (`StoreInfo { url, trusted }`, `null` without a store; typed in
+  `identity.status.store` (`StoreInfo { url, trusted, protocol, outdated }`, `null` without a store; `protocol` and `outdated` come from `store_protocol.rs`, one `GET /v1/health` probe per store URL, filled by the RPC handler only; a 404 or a decoded answer without `protocol` is `0` (outdated), a probe that fails, or a 200 whose body does not arrive or decode, is no answer and is not called outdated; a late older or missing answer never replaces a current one; typed in
   `ad4m-identity-client` as `IdentityStatus::store`) tells apps which store this executor uses and
   whether it trusts a key for it. Without a store the agent language answers every identity
   call `invalid` (`store-url`), which reaches callers as an error, never a panic.
@@ -446,7 +450,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   key: its owner), only for a `valid` link, with `byBot` when the log marks the key as a bot's.
   The link store keeps both beside the verdict (`ad4m://ontology/person`,
   `ad4m://ontology/byBot`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
-  exactly for `valid`. A found person stays for good; "no log" holds for 15 minutes.
+  exactly for `valid`. `proofValid` and `byBot` are `xsd:boolean` terms. A found person stays for good; "no log" holds for 15 minutes.
   In a flow's authority checks a bot never acts as its owner: a bot-signed link counts
   under the bot's own `did:key` only (`perspectives::flow_instance::atom::flow_person`), so
   `person` there is display, not authority. The engine reads proposal and role links as

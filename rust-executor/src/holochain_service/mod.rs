@@ -15,7 +15,7 @@ use holochain::conductor::{ConductorBuilder, ConductorHandle};
 use holochain::prelude::hash_type::Agent;
 use holochain::prelude::{
     AppManifest, ExternIO, HoloHash, InstallAppPayload, Kitsune2NetworkMetricsRequest, Signal,
-    Signature, Timestamp, ZomeCallParams, ZomeCallResponse,
+    Timestamp, ZomeCallParams, ZomeCallResponse,
 };
 use holochain::test_utils::itertools::Either;
 
@@ -697,7 +697,7 @@ impl HolochainService {
         let conductor_api_result = self.conductor.call_zome(zome_call_params).await;
         match conductor_api_result {
             Ok(result) => match result {
-                Ok(result) => Ok(result.into()),
+                Ok(result) => Ok(result),
                 Err(err) => {
                     let formatted_err = Self::format_error_with_stacktrace(&err);
                     error!("Error calling zome function:\n{}", formatted_err);
@@ -904,26 +904,6 @@ impl HolochainService {
         }
 
         Ok(())
-    }
-
-    /// Signs with `list_public_keys().first()` — a well-defined "the node's key" only back
-    /// when lair held one Holochain agent key for the whole node. Since #1099 gave every
-    /// language its own key, this is just whichever key lair created earliest, naming no
-    /// particular language. See `HolochainServiceInterface::sign`: no in-tree caller, not
-    /// exposed to language JS.
-    pub async fn sign(&self, data: String) -> Result<Signature, AnyError> {
-        let keystore = self.conductor.keystore();
-        let pub_keys = keystore.list_public_keys().await?;
-        if pub_keys.is_empty() {
-            return Err(anyhow!("No public keys found"));
-        }
-        let agent = pub_keys.first().unwrap();
-
-        let vec_u8 = data.into_bytes();
-        let data = Arc::from(vec_u8.into_boxed_slice());
-
-        let signature = keystore.sign(agent.clone(), data).await?;
-        Ok(signature)
     }
 
     pub async fn shutdown(&self) -> Result<(), AnyError> {
@@ -1251,11 +1231,10 @@ mod tests {
         let bare = &without_auth.network.space_overrides["uhC0kUnytDna"];
         assert!(bare.base64_auth_material.is_none());
         assert!(bare.base64_relay_auth_material.is_none());
-        assert!(without_auth
+        assert!(!without_auth
             .network
             .space_overrides
-            .get("uhC0kOtherDna")
-            .is_none());
+            .contains_key("uhC0kOtherDna"));
     }
 
     /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto

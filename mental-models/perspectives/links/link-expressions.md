@@ -8,17 +8,32 @@ A **link** (`Link`) is a triple of strings, usually URIs: `source`, optional `pr
 
 <details><summary>How it works</summary>
 
-1. A caller sends a `Link` (`perspective.addLink`). `Link::validate` refuses an empty source or target; it does not require URIs, so bare strings such as `"root"` are valid. `Link::normalize` turns an empty predicate into `None`.
+1. A caller sends a `Link` (`perspective.addLink`). The executor expands the terms that the **prefix table** names (below). `Link::validate` refuses an empty source or target; it does not require URIs, so bare strings such as `"root"` are valid. `Link::normalize` turns an empty predicate into `None`.
 2. `create_signed_link(link, context)` signs the normalized link as the agent in the caller's `AgentContext` (main agent or a managed agent; see [Signing and verification](../../agents/identity/signing-and-verification.md)). The result is a `LinkExpression`, with a `proof.anchor` when the agent's key is a device key ([Link verdicts](verdicts.md)).
 3. On read the executor returns a `DecoratedLinkExpression`: the same fields plus `proof.valid` / `proof.invalid`, `verdict`, `person`, `byBot` and `status`.
 4. The store computes the [link verdict](verdicts.md) on every insert (`LinkExpression::check_entered`) and stores it next to the link. It never trusts a verdict from the caller. A local write that is not `valid` is stored, not refused. Model queries leave it out by default; SPARQL returns it, and link queries return it unless it is `invalid`. A link that arrives from a neighbourhood with an `invalid` verdict is dropped before the store (`retain_ingestible`, [Link write path](write-path.md)).
 5. `Literal` ([Literal expressions](../../languages/expressions/literals.md)) encodes a value as `literal:<type>:<percent-encoded value>`.
+
+**The prefix table.** The executor expands these short forms to full IRIs:
+
+| Prefix | IRI |
+|---|---|
+| `rdf:` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` |
+| `rdfs:` | `http://www.w3.org/2000/01/rdf-schema#` |
+| `sh:` | `http://www.w3.org/ns/shacl#` |
+| `xsd:` | `http://www.w3.org/2001/XMLSchema#` |
+| `prov:` | `http://www.w3.org/ns/prov#` |
+| `ldp:` | `http://www.w3.org/ns/ldp#` |
+| `ad4m:` | `ad4m://ontology/` |
+
+A term is expanded when it is exactly `<prefix>:<name>`. The expansion applies to the terms of a link that a client writes, before the link is signed; to the link terms of a link query and a model query; and to prefixed names in SPARQL. A link that arrives signed is not changed.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
 - [types/core.rs](../../../rust-executor/src/types/core.rs): `Link` (`validate`, `normalize`), `LinkExpression` (`check_entered`), `DecoratedLinkExpression`, `DecoratedExpressionProof`, `PerspectiveDiff`.
+- [types/prefixes.rs](../../../rust-executor/src/types/prefixes.rs): the prefix table (`PREFIXES`, `expand`, `expand_link`, `sparql_parser`, `with_prefixes`).
 - [types/domain.rs](../../../rust-executor/src/types/domain.rs): `LinkInput`, `LinkExpressionInput`, `LinkQuery`, `LinkMutations`, `LinkStatus`, `DecoratedPerspectiveDiff`.
 - [agent/mod.rs](../../../rust-executor/src/agent/mod.rs): `create_signed_link`.
 - [ad4m-literal/src/lib.rs](../../../ad4m-literal/src/lib.rs): `Literal`. [languages/literal.rs](../../../rust-executor/src/languages/literal.rs) and [core/src/Literal.ts](../../../core/src/Literal.ts): literal encoding.

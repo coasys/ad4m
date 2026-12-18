@@ -118,6 +118,9 @@ impl ClaimService<'_> {
         hint: Option<String>,
         r: Option<&str>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
+        if custody_enc.is_some() {
+            super::custody::require_main_agent(agent)?;
+        }
         let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         if let Some(enc) = custody_enc {
             check_custody_enc(enc, &key)?;

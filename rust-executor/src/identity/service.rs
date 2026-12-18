@@ -295,7 +295,24 @@ impl IdentityService {
         self.store_url.as_ref().map(|url| StoreInfo {
             url: url.clone(),
             trusted: self.cache.trusts_a_store(),
+            protocol: None,
+            outdated: false,
         })
+    }
+
+    /// [`IdentityService::status`] with the store asked its interface number
+    /// ([`super::store_protocol`]): `store.outdated` is set when it is older than this build needs.
+    /// Apart from `status`, which never reaches the network.
+    pub async fn status_with_store_protocol(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<IdentityStatus, WsRpcError> {
+        let mut status = self.status(agent).await?;
+        if let Some(store) = status.store.as_mut() {
+            store.protocol = super::store_protocol::protocol_of(&store.url).await;
+            store.outdated = super::store_protocol::outdated(store.protocol);
+        }
+        Ok(status)
     }
 
     /// `identity.status` for `agent`.
@@ -413,6 +430,9 @@ impl IdentityService {
         event: &Value,
         custody: bool,
     ) -> Result<Value, WsRpcError> {
+        if custody {
+            super::custody::require_main_agent(agent)?;
+        }
         let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         if let Some(held) = db(|db| db.agent_identity(&agent_did))? {
             return Err(error(
@@ -905,6 +925,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn custody_services_refuse_managed_agents_before_touching_their_keys() {
+        let log = TestLog::new(4);
+        let service = service_on(Arc::new(RecordingStore::new(log.events.clone(), false)));
+        let tenant = AgentContext::managed("did:key:tenant".to_string());
+        let incept = service
+            .cosign_incept(&tenant, &serde_json::json!({}), true)
+            .await
+            .unwrap_err();
+        let offer = OfferString {
+            store: "https://store.example".into(),
+            scid: log.scid(),
+            offer_id: bs58::encode([1u8; 16]).into_string(),
+            s: bs58::encode([2u8; 32]).into_string(),
+        };
+        let claim = service
+            .claims()
+            .claim(&tenant, &offer, Some(CUSTODY_ENC), None)
+            .await
+            .unwrap_err();
+        for refused in [incept, claim] {
+            assert_eq!(refused.code, 403);
+            assert_eq!(
+                refused.message,
+                super::super::custody::MANAGED_USER_CUSTODY_ERROR
+            );
+        }
+    }
+
     #[test]
     fn device_views_follow_the_log() {
         let mut log = TestLog::new(4);
@@ -1201,11 +1250,18 @@ mod tests {
             Some(StoreInfo {
                 url: "https://store.ad4m.dev".into(),
                 trusted: true,
+                protocol: None,
+                outdated: false,
             })
         );
         assert_eq!(
             serde_json::to_value(&status).unwrap()["store"],
-            serde_json::json!({ "url": "https://store.ad4m.dev", "trusted": true })
+            serde_json::json!({
+                "url": "https://store.ad4m.dev",
+                "trusted": true,
+                "protocol": null,
+                "outdated": false
+            })
         );
 
         let keyless = service(in_memory(vec![]), Some("http://127.0.0.1:9"));
@@ -1214,6 +1270,8 @@ mod tests {
             Some(StoreInfo {
                 url: "http://127.0.0.1:9".into(),
                 trusted: false,
+                protocol: None,
+                outdated: false,
             })
         );
 

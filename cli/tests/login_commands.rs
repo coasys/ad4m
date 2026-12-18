@@ -495,8 +495,8 @@ async fn admin_login_stores_one_token_per_executor_and_commands_use_it() {
         "remembered admin login target",
     );
     assert_ok(
-        &run_cli(token_dir.path(), &["perspectives"]),
-        "remembered perspectives target",
+        &run_cli(token_dir.path(), &["runtime", "info"]),
+        "remembered runtime target",
     );
     main_commands(token_dir.path(), &first.url);
     // The same executor under the ws URL: one stored token.
@@ -565,9 +565,12 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     executor.child.wait().unwrap();
     let session = executor._root.path().join("hosting-session.json");
     // The reset child must not inherit this process's home: cleanup deletes
-    // `~/.ad4m-cli/cap_token` there.
+    // `~/.ad4m-cli/cap_token` (this build's network's folder) there.
     let home = tempfile::tempdir().unwrap();
-    let cli_dir = home.path().join(".ad4m-cli");
+    let cli_dir = home.path().join(format!(
+        ".ad4m-cli{}",
+        rust_executor::runtime_service::built_for().folder_suffix()
+    ));
     std::fs::create_dir_all(&cli_dir).unwrap();
     std::fs::write(cli_dir.join("cap_token"), "legacy").unwrap();
     let reset = Command::new(EXECUTOR)
@@ -633,8 +636,8 @@ async fn capability_login_stores_a_token_and_commands_use_it() {
         "remembered login target",
     );
     assert_ok(
-        &run_cli(token_dir.path(), &["perspectives"]),
-        "remembered perspectives target",
+        &run_cli(token_dir.path(), &["runtime", "info"]),
+        "remembered runtime target",
     );
     main_commands(token_dir.path(), &executor.url);
     admin.close().await;
@@ -685,8 +688,8 @@ async fn email_login_stores_a_token_and_commands_use_it() {
         "remembered login target",
     );
     assert_ok(
-        &run_cli(token_dir.path(), &["perspectives"]),
-        "remembered perspectives target",
+        &run_cli(token_dir.path(), &["runtime", "info"]),
+        "remembered runtime target",
     );
     main_commands(token_dir.path(), &executor.url);
     admin.close().await;

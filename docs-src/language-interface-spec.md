@@ -392,7 +392,7 @@ through to `perspective-commit`, and the sender's executor / friend relay
 > once the social-layer conventions (`ad4m-social-conventions.md`) are
 > implemented and deployed.
 
-See `docs/ad4m-social-conventions.md` for the full pattern: the
+See `docs-src/ad4m-social-conventions.md` for the full pattern: the
 well-known `ad4m://inbox` predicate for inbox discovery via the
 agent's public perspective, the `ad4m://friend-of` predicate for
 friends-as-a-perspective, and the friend-relay approach for offline
@@ -514,7 +514,7 @@ Rules for an implementation:
   for that log, and reads at most 64 pages and two pages' worth of bytes. With neither
   `identity.storeUrl` nor `identity.storeKeys` set, the executor fills in the store and keys
   of its network's bootstrap seed (`identityStore`; the seed the executor ships names
-  `https://store.ad4m.dev`), and without one no `storeUrl` (the language has no default
+  `https://store.coasys.id` in a production build, `https://store.ad4m.dev` in every other), and without one no `storeUrl` (the language has no default
   store); a configured `storeUrl` without `storeKeys` gets no key. A signed head
   carries no freshness (an older one verifies as well), so it proves the store held at least
   that log, never that the log ends there.

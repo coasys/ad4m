@@ -1,6 +1,12 @@
 //! `identity-store [serve]` runs the store; `identity-store keygen` makes the head key and
 //! prints its public multikey for the executors' `identity.storeKeys`.
 //!
+//! `identity-store export [--db <file>]` writes every identity of the database (default
+//! `IDENTITY_STORE_DB`) as NDJSON on stdout; `identity-store import [--db <file>]` reads that
+//! NDJSON from stdin into a store database (default `IDENTITY_STORE_DB`) under the head key
+//! file `IDENTITY_STORE_KEY`, which must be the old store's. That is how identities cross a
+//! change the new build cannot read (the store has no migrations); see `transfer.rs`.
+//!
 //! Configuration (environment):
 //!
 //! | Variable | Default | |
@@ -22,7 +28,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use identity_store::{db::Db, router, system_clock, Settings, Store, StoreKey, SWEEP_EVERY_S};
+use identity_store::{
+    db::Db, router, system_clock, transfer, Settings, Store, StoreKey, SWEEP_EVERY_S,
+};
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
@@ -132,16 +140,65 @@ fn keygen() -> Result<(), String> {
     Ok(())
 }
 
+/// The database file named by `--db <file>` in `args`, else `IDENTITY_STORE_DB` as `serve` reads it.
+fn db_path(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [] => Ok(PathBuf::from(env_or(
+            "IDENTITY_STORE_DB",
+            "identity-store.sqlite",
+        ))),
+        [flag, file] if flag == "--db" => Ok(PathBuf::from(file)),
+        _ => Err("the only option is --db <file>".into()),
+    }
+}
+
+/// `export`: every identity of the database as NDJSON on stdout (`transfer.rs`).
+fn export(args: &[String]) -> Result<ExitCode, String> {
+    let path = db_path(args)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let (identities, key_agents) = transfer::export(&path, &mut out)?;
+    eprintln!(
+        "identity-store: exported {identities} identities and {key_agents} did:key agent records"
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `import`: NDJSON from stdin into the database, under the head key file (which must exist: a
+/// new key would sign heads the old receipts do not match). Fails when a line did.
+fn import(args: &[String]) -> Result<ExitCode, String> {
+    let path = db_path(args)?;
+    let key_path = PathBuf::from(env_or("IDENTITY_STORE_KEY", "store-key"));
+    let key = StoreKey::load(&key_path).map_err(|e| e.to_string())?;
+    let db = Db::open(&path).map_err(|e| format!("{:?}", e.body))?;
+    let store = Store::new(db, key, system_clock(), settings()?);
+    let summary = transfer::import(&store, std::io::stdin().lock(), &mut std::io::stderr())?;
+    println!(
+        "imported {} identities and {} did:key agent records, {} lines failed",
+        summary.identities, summary.key_agents, summary.failed
+    );
+    Ok(if summary.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
-    let result = match command.as_str() {
-        "serve" => serve().await,
-        "keygen" => keygen(),
-        other => Err(format!("unknown command {other}; use serve or keygen")),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().map_or("serve", String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+    let result = match command {
+        "serve" => serve().await.map(|()| ExitCode::SUCCESS),
+        "keygen" => keygen().map(|()| ExitCode::SUCCESS),
+        "export" => export(rest),
+        "import" => import(rest),
+        other => Err(format!(
+            "unknown command {other}; use serve, keygen, export or import"
+        )),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("identity-store: {e}");
             ExitCode::FAILURE

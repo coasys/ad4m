@@ -146,7 +146,9 @@ console.log("trustedAgents (from committed seed):");
 for (const did of trustedAgents) console.log("  " + did);
 
 // Build seed JSON
+// The seed carries the committed seed's network: an executor refuses a seed built for another.
 const seed = {
+    ...(committedSeed.network ? { network: committedSeed.network } : {}),
     trustedAgents,
     knownLinkLanguages: [addresses.linkLanguage],
     directMessageLanguage: "",

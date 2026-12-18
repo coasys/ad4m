@@ -123,7 +123,7 @@ enum Domain {
     Log,
     /// Join the HoloFuel (Unyt) network through the AD4M hosting index
     #[command(
-        long_about = "Join HoloFuel through the AD4M hosting index. Typical flow: host-signup -> verify-email -> join -> status. Existing account: login -> join. request-proof is an advanced/debug step.\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status"
+        long_about = "Join HoloFuel through the AD4M hosting index.\n\nNew account:\n  ad4m unyt host-signup --email you@example.org\n  ad4m unyt verify-email --code 123456        # code from the signup email; --resend sends a new one\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nExisting account:\n  ad4m unyt login --email you@example.org\n  ad4m --admin-credential <credential> unyt join\n  ad4m --admin-credential <credential> unyt status\n\nsignup, login, verify-email and delete-host talk only to the index. join and the wallet reads need the executor's admin credential, and join must run on the executor machine. request-proof is an advanced/debug step."
     )]
     Unyt {
         #[command(subcommand)]
@@ -592,7 +592,8 @@ mod client_transport_tests {
         assert_shared_check(true);
     }
 
-    /// `ad4m log` reads `~/.ad4m/ad4m.log`. A plaintext remote URL must not
+    /// `ad4m log` reads `ad4m.log` in the executor's default data folder (`~/.ad4m`, or the
+    /// folder of the network this build belongs to). A plaintext remote URL must not
     /// refuse it, and the command must not dial.
     #[tokio::test]
     async fn log_reads_the_file_without_connecting() {
@@ -600,7 +601,8 @@ mod client_transport_tests {
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("HOME");
         std::env::set_var("HOME", home.path());
-        let log_dir = home.path().join(".ad4m");
+        let log_dir = executor_data_path();
+        assert!(log_dir.starts_with(home.path()));
         std::fs::create_dir_all(&log_dir).unwrap();
         std::fs::write(log_dir.join("ad4m.log"), "hello-from-log\n").unwrap();
         let app = ClapApp {
@@ -730,5 +732,29 @@ mod command_tests {
     fn tui_is_a_command() {
         let app = ClapApp::try_parse_from(["ad4m", "tui"]).unwrap();
         assert!(matches!(app.domain, Domain::Tui));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Lives here, not in unyt.rs: unyt.rs is also compiled into the `ad4m-executor`
+    // binary, whose `ClapApp` has no `unyt` subcommand.
+    #[test]
+    fn unyt_help_shows_the_new_and_existing_account_flows() {
+        use clap::Parser;
+        let help = super::ClapApp::try_parse_from(["ad4m", "unyt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "New account",
+            "host-signup --email",
+            "verify-email --code",
+            "Existing account",
+            "login --email",
+            "unyt join",
+            "unyt status",
+        ] {
+            assert!(help.contains(needle), "{needle}\n{help}");
+        }
     }
 }

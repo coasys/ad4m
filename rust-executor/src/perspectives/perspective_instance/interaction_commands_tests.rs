@@ -369,7 +369,7 @@ async fn a_same_id_link_create_keeps_the_minted_alias() {
         r#"{
             "target_class": "ns://Note",
             "constructor_actions": [
-                {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Note"}
+                {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Note"}
             ],
             "properties": [
                 {"path":"ns://note_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -580,7 +580,7 @@ async fn an_abstract_collection_interaction_carries_every_member() {
     p.add_link(
         Link {
             source: base.clone(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "mounttest://MountThing".to_string(),
         },
         LinkStatus::Local,
@@ -674,7 +674,7 @@ async fn abstract_update_groups_by_concrete_name() {
     p.add_link(
         Link {
             source: base.clone(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "mounttest://MountThing".to_string(),
         },
         LinkStatus::Local,
@@ -716,7 +716,7 @@ async fn an_abstract_interaction_adder_never_runs_the_link_resolver() {
     p.add_link(
         Link {
             source: base.clone(),
-            predicate: Some("rdf://type".to_string()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
             target: "mounttest://MountThing".to_string(),
         },
         LinkStatus::Local,
@@ -798,7 +798,7 @@ async fn an_interaction_adder_on_create_runs_for_an_internal_writer() {
     shape["constructor_actions"] = json!([{
         "action": "addLink",
         "source": "this",
-        "predicate": "rdf://type",
+        "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
         "target": "mounttest://MountThing"
     }]);
     shape["properties"][4]["adder"] = json!([{
