@@ -824,6 +824,59 @@ async fn embeddings_invalid_json_returns_400() {
     test_seam::reset();
 }
 
+// A `Held` tenant's token reaches the embeddings route: the request stops at the session's
+// tenant gate, before the handler bills or calls a provider. Once the tenant is active, the
+// same token passes the gate.
+#[tokio::test]
+async fn embeddings_refuse_a_held_tenant_before_any_ai_work() {
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let router = test_router();
+    crate::config::set_global_config(crate::config::Ad4mConfig::default());
+    let email = format!("held.embed.{}@example.org", uuid::Uuid::new_v4());
+    let did = crate::test_utils::create_test_user(&email);
+    let token = crate::user_management::generate_user_jwt(&email, "test").unwrap();
+    let db = crate::db_backend::db_backend();
+    let held = crate::db::TenantRow {
+        id: format!("t-{did}"),
+        did_scid: format!("did:scid:coasys:1:{did}"),
+        device_key_name: Some(format!("user:{did}")),
+        device_did: Some(did.clone()),
+        state: "held".into(),
+        joined_via: "\"anyone\"".into(),
+        created_at: 10,
+        activated_at: Some(11),
+        detached_at: None,
+        pending_expires_at: None,
+    };
+    db.insert_tenant(&held).unwrap();
+    let embed = || {
+        Request::builder()
+            .uri("/embeddings")
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                serde_json::json!({ "model": "m", "input": "t" }).to_string(),
+            ))
+            .unwrap()
+    };
+
+    test_seam::reset();
+    let resp = router.clone().oneshot(embed()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = String::from_utf8(body_bytes(resp).await).unwrap();
+    assert!(body.contains("not-admitted"), "{body}");
+    assert_eq!(test_seam::call_count(), 0, "a held tenant was billed");
+
+    let mut active = held.clone();
+    active.state = "active".into();
+    assert!(db.transition_tenant(&held.id, &["held"], &active).unwrap());
+    let resp = router.oneshot(embed()).await.unwrap();
+    assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+    test_seam::reset();
+}
+
 #[tokio::test]
 async fn transcriptions_missing_model_returns_400() {
     test_seam::reset();
