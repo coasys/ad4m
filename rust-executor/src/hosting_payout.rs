@@ -1,0 +1,830 @@
+//! Automatic HoloFuel payout: the executor sends its spendable HoloFuel, minus a reserve, to
+//! the host owner's Unyt address on a schedule. It runs inside the executor, so it works with
+//! every app closed.
+//!
+//! State lives in three `settings` rows (JSON): the config, the scheduler state and the log.
+//!
+//! Safety rules:
+//! - One payout runs at a time ([`PAYOUT_LOCK`]); `hosting.payoutNow` and the timer share it.
+//! - A changed address pauses automatic payouts until one manual payout to it succeeds.
+//! - A scheduled payout above `maxAmount` stops and waits for a manual payout.
+//! - Three failed scheduled attempts in a row pause automatic payouts (`failed`).
+//! - Before the transfer, an in-flight marker is written. After a restart, the marker is
+//!   resolved against the `pending_sends` table: a recorded proposal counts as sent, else the
+//!   attempt is logged as `interrupted`. A payout never starts while an earlier transfer to
+//!   the address still waits for settlement, so a restart cannot send twice.
+
+use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+pub const CONFIG_KEY: &str = "hosting_payout_config";
+pub const STATE_KEY: &str = "hosting_payout_state";
+pub const LOG_KEY: &str = "hosting_payout_log";
+/// Log entries kept, newest first.
+pub const LOG_CAP: usize = 200;
+/// Scheduled attempts that fail in a row before automatic payouts pause.
+pub const MAX_FAILURES: u32 = 3;
+/// First retry delay after a failed scheduled attempt; each next one is 3× longer.
+pub const RETRY_BASE_SECS: i64 = 5 * 60;
+/// How often the scheduler wakes up.
+pub const TICK_SECS: u64 = 60;
+/// Decimal places of a HoloFuel amount (as `billing::amount::MAX_AMOUNT_DECIMALS`).
+const DECIMALS: u32 = 6;
+const SCALE: i128 = 10i128.pow(DECIMALS);
+
+static PAYOUT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ── Amounts ─────────────────────────────────────────────────────────────────
+
+/// A non-negative HoloFuel amount in millionths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hf(i128);
+
+impl Hf {
+    pub const ZERO: Hf = Hf(0);
+
+    /// Parses a plain decimal (`12`, `0.5`). Digits after the sixth decimal are dropped
+    /// (rounded down, never up). A leading `-` gives zero: a negative balance has nothing
+    /// to spend. A trailing unit (`10 HF`) is ignored.
+    pub fn parse(s: &str) -> Option<Hf> {
+        let token = s.trim().split_whitespace().next()?;
+        let (negative, token) = match token.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, token.strip_prefix('+').unwrap_or(token)),
+        };
+        let (int, frac) = token.split_once('.').unwrap_or((token, ""));
+        if int.is_empty() && frac.is_empty() {
+            return None;
+        }
+        let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+        if !digits(int) || !digits(frac) || int.len() > 24 {
+            return None;
+        }
+        let whole: i128 = if int.is_empty() { 0 } else { int.parse().ok()? };
+        let mut micros: i128 = 0;
+        for (i, b) in frac.bytes().take(DECIMALS as usize).enumerate() {
+            micros += i128::from(b - b'0') * 10i128.pow(DECIMALS - 1 - i as u32);
+        }
+        if negative {
+            return Some(Hf::ZERO);
+        }
+        Some(Hf(whole * SCALE + micros))
+    }
+
+    pub fn saturating_sub(self, other: Hf) -> Hf {
+        Hf((self.0 - other.0).max(0))
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::fmt::Display for Hf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let whole = self.0 / SCALE;
+        let frac = self.0 % SCALE;
+        if frac == 0 {
+            write!(f, "{whole}")
+        } else {
+            let s = format!("{frac:06}");
+            write!(f, "{whole}.{}", s.trim_end_matches('0'))
+        }
+    }
+}
+
+/// The spendable HoloFuel in a Unyt `get_ledger` answer. The zome's JSON is open, so this
+/// reads, in order: a number or numeric string; the first of `spendable`, `available`,
+/// `spendable_balance`, `available_balance`, `balance`, `balances`, `amount`; else a unit
+/// map, by the HF unit index or its only entry. `None` when nothing reads as an amount.
+pub fn spendable_from_ledger(ledger: &Value, hf_index: Option<&str>) -> Option<Hf> {
+    match ledger {
+        Value::Number(n) => Hf::parse(&n.to_string()),
+        Value::String(s) => Hf::parse(s),
+        Value::Object(map) => {
+            for key in [
+                "spendable",
+                "available",
+                "spendable_balance",
+                "available_balance",
+                "balance",
+                "balances",
+                "amount",
+            ] {
+                if let Some(inner) = map.get(key) {
+                    if let Some(hf) = spendable_from_ledger(inner, hf_index) {
+                        return Some(hf);
+                    }
+                }
+            }
+            if let Some(inner) = hf_index.and_then(|i| map.get(i)) {
+                return spendable_from_ledger(inner, hf_index);
+            }
+            if map.len() == 1 {
+                return spendable_from_ledger(map.values().next()?, hf_index);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+// ── Config ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PayoutConfig {
+    pub enabled: bool,
+    /// The owner's Unyt address (an agent key, `uhCAk…`); `null` until set.
+    pub address: Option<String>,
+    /// Daily payout times, `HH:MM` in UTC. One to four entries.
+    pub times_utc: Vec<String>,
+    /// HoloFuel left on the node after a payout (decimal string).
+    pub keep_balance: String,
+    /// A scheduled payout smaller than this is skipped (decimal string).
+    pub min_amount: String,
+    /// A scheduled payout larger than this stops and waits for `hosting.payoutNow`.
+    pub max_amount: String,
+    /// `false` after the address changed, until one manual payout to it succeeded.
+    /// Read-only: `hosting.setPayoutConfig` ignores it.
+    #[serde(default)]
+    pub address_confirmed: bool,
+}
+
+impl Default for PayoutConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: None,
+            times_utc: vec!["02:00".into(), "14:00".into()],
+            keep_balance: "0.5".into(),
+            min_amount: "1".into(),
+            max_amount: "500".into(),
+            address_confirmed: false,
+        }
+    }
+}
+
+/// `hosting.setPayoutConfig` params: omitted fields keep their value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SetPayoutConfigParams {
+    #[ts(optional)]
+    pub enabled: Option<bool>,
+    /// An empty string clears the address.
+    #[ts(optional)]
+    pub address: Option<String>,
+    #[ts(optional)]
+    pub times_utc: Option<Vec<String>>,
+    #[ts(optional)]
+    pub keep_balance: Option<String>,
+    #[ts(optional)]
+    pub min_amount: Option<String>,
+    #[ts(optional)]
+    pub max_amount: Option<String>,
+}
+
+pub fn parse_time(s: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
+}
+
+fn check_amount(name: &str, s: &str) -> Result<(), String> {
+    let t = s.trim();
+    let ok = !t.is_empty()
+        && !t.starts_with('-')
+        && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && Hf::parse(t).is_some();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("'{name}' must be a decimal number, like 1 or 0.5"))
+    }
+}
+
+/// Applies `params` to `current`. `valid_address` checks an address. Returns the new config
+/// and whether the address changed.
+pub fn apply_config(
+    current: &PayoutConfig,
+    params: SetPayoutConfigParams,
+    valid_address: impl Fn(&str) -> bool,
+) -> Result<(PayoutConfig, bool), String> {
+    let mut next = current.clone();
+    if let Some(enabled) = params.enabled {
+        next.enabled = enabled;
+    }
+    if let Some(address) = params.address {
+        let address = address.trim();
+        next.address = if address.is_empty() {
+            None
+        } else if valid_address(address) {
+            Some(address.to_string())
+        } else {
+            return Err("That is not a HoloFuel wallet address.".into());
+        };
+    }
+    if let Some(times) = params.times_utc {
+        if times.is_empty() || times.len() > 4 {
+            return Err("'timesUtc' needs one to four times".into());
+        }
+        let mut parsed = Vec::new();
+        for t in &times {
+            let time = parse_time(t).ok_or_else(|| format!("'{t}' is not a time like 02:00"))?;
+            parsed.push(time.format("%H:%M").to_string());
+        }
+        parsed.sort();
+        parsed.dedup();
+        next.times_utc = parsed;
+    }
+    for (name, field, value) in [
+        ("keepBalance", &mut next.keep_balance, params.keep_balance),
+        ("minAmount", &mut next.min_amount, params.min_amount),
+        ("maxAmount", &mut next.max_amount, params.max_amount),
+    ] {
+        if let Some(value) = value {
+            check_amount(name, &value)?;
+            *field = value.trim().to_string();
+        }
+    }
+    let address_changed = next.address != current.address;
+    if address_changed {
+        next.address_confirmed = false;
+    }
+    if next.enabled && next.address.is_none() {
+        return Err("Set a payout address before turning payouts on.".into());
+    }
+    Ok((next, address_changed))
+}
+
+// ── Schedule ────────────────────────────────────────────────────────────────
+
+/// The latest slot at or before `now` (today's or yesterday's times).
+pub fn latest_slot(times: &[String], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let today = now.date_naive();
+    [today - Duration::days(1), today]
+        .iter()
+        .flat_map(|day| {
+            times
+                .iter()
+                .filter_map(|t| parse_time(t))
+                .map(move |t| Utc.from_utc_datetime(&day.and_time(t)))
+        })
+        .filter(|slot| *slot <= now)
+        .max()
+}
+
+/// The first slot after `now`.
+pub fn next_slot(times: &[String], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let today = now.date_naive();
+    [today, today + Duration::days(1)]
+        .iter()
+        .flat_map(|day| {
+            times
+                .iter()
+                .filter_map(|t| parse_time(t))
+                .map(move |t| Utc.from_utc_datetime(&day.and_time(t)))
+        })
+        .filter(|slot| *slot > now)
+        .min()
+}
+
+/// The slot to run now: the latest one after `last_slot`. Missed slots collapse into one
+/// catch-up run.
+pub fn due_slot(
+    times: &[String],
+    last_slot: Option<i64>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let slot = latest_slot(times, now)?;
+    match last_slot {
+        Some(last) if slot.timestamp() <= last => None,
+        _ => Some(slot),
+    }
+}
+
+// ── State and log ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PayoutInFlight {
+    pub id: String,
+    pub started_at: i64,
+    pub amount: String,
+    pub address: String,
+    pub trigger: PayoutTrigger,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayoutState {
+    /// The last slot handled (unix seconds), run or not.
+    pub last_slot: Option<i64>,
+    pub consecutive_failures: u32,
+    /// When the next retry of a failed scheduled attempt is due (unix seconds).
+    pub retry_at: Option<i64>,
+    /// Set when automatic payouts paused (3 failures, cap exceeded); cleared by a manual
+    /// payout that succeeds or by `hosting.setPayoutConfig`.
+    pub paused_reason: Option<String>,
+    pub in_flight: Option<PayoutInFlight>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PayoutTrigger {
+    Scheduled,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PayoutOutcome {
+    /// The transfer proposal was created (`tx`); the recipient settles it.
+    Sent,
+    /// Nothing to send, or an earlier transfer still settles.
+    Skipped,
+    Failed,
+    /// The executor stopped during the transfer and no proposal was recorded.
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PayoutLogEntry {
+    pub id: String,
+    /// Unix seconds.
+    pub at: i64,
+    pub trigger: PayoutTrigger,
+    pub outcome: PayoutOutcome,
+    /// The amount sent or attempted; `null` when no amount was computed.
+    pub amount: Option<String>,
+    pub address: Option<String>,
+    /// The proposal's action hash for `sent`.
+    pub tx: Option<String>,
+    /// Why it failed or was skipped.
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PayoutPhase {
+    /// Automatic payouts are off.
+    Disabled,
+    /// On, but no address.
+    NoAddress,
+    /// The address changed: a manual payout must succeed first.
+    AwaitingConfirmation,
+    /// Waiting for the next slot.
+    Armed,
+    /// A payout is running.
+    Running,
+    /// Paused after failures or a cap; see `pausedReason`.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PayoutStatus {
+    pub phase: PayoutPhase,
+    /// Unix seconds of the next automatic attempt; `null` when none is planned.
+    pub next_run_at: Option<i64>,
+    pub consecutive_failures: u32,
+    pub paused_reason: Option<String>,
+    pub last_run: Option<PayoutLogEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PayoutLogParams {
+    /// Entries skipped from the newest; default 0.
+    #[ts(optional)]
+    pub offset: Option<u32>,
+    /// Default 20, max 200.
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+// ── Ports ───────────────────────────────────────────────────────────────────
+
+/// Key-value storage (the `settings` table in the executor).
+pub trait Store: Send + Sync {
+    fn get(&self, key: &str) -> Option<String>;
+    fn set(&self, key: &str, value: &str) -> Result<(), String>;
+}
+
+/// The node's wallet.
+#[async_trait::async_trait]
+pub trait Wallet: Send + Sync {
+    async fn spendable(&self) -> Result<Hf, String>;
+    /// Creates the transfer; returns the proposal hash.
+    async fn send(&self, address: &str, amount: &str, note: &str) -> Result<String, String>;
+    /// Transfers that wait for settlement: `(recipient, amount, proposal hash)`.
+    fn pending_sends(&self) -> Result<Vec<(String, String, String)>, String>;
+}
+
+pub struct DbStore;
+
+impl Store for DbStore {
+    fn get(&self, key: &str) -> Option<String> {
+        crate::db_backend::db_backend()
+            .get_setting(key)
+            .ok()
+            .flatten()
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        crate::db_backend::db_backend()
+            .set_setting(key, value)
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub struct UnytWallet;
+
+#[async_trait::async_trait]
+impl Wallet for UnytWallet {
+    async fn spendable(&self) -> Result<Hf, String> {
+        let ledger = crate::unyt_service::get_ledger()
+            .await
+            .map_err(|e| format!("reading the wallet failed: {e}"))?;
+        let index = crate::unyt_service::live_hf_unit_index().await.ok();
+        spendable_from_ledger(&ledger, index.as_deref())
+            .ok_or_else(|| format!("the wallet answer has no readable balance: {ledger}"))
+    }
+    async fn send(&self, address: &str, amount: &str, note: &str) -> Result<String, String> {
+        crate::unyt_service::send_hot(address, amount, Some(note))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    fn pending_sends(&self) -> Result<Vec<(String, String, String)>, String> {
+        crate::db_backend::db_backend()
+            .get_pending_sends()
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub fn load_config(store: &dyn Store) -> PayoutConfig {
+    store
+        .get(CONFIG_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_state(store: &dyn Store) -> PayoutState {
+    store
+        .get(STATE_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_log(store: &dyn Store) -> Vec<PayoutLogEntry> {
+    store
+        .get(LOG_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save<T: Serialize>(store: &dyn Store, key: &str, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    store.set(key, &json)
+}
+
+fn append_log(store: &dyn Store, entry: &PayoutLogEntry) -> Result<(), String> {
+    let mut log = load_log(store);
+    log.insert(0, entry.clone());
+    log.truncate(LOG_CAP);
+    save(store, LOG_KEY, &log)
+}
+
+// ── Operations ──────────────────────────────────────────────────────────────
+
+/// Writes a new config. Any change clears a pause; turning payouts on starts from the
+/// current slot, so a stale slot never runs as a catch-up.
+pub fn set_config(
+    store: &dyn Store,
+    params: SetPayoutConfigParams,
+    valid_address: impl Fn(&str) -> bool,
+    now: DateTime<Utc>,
+) -> Result<PayoutConfig, String> {
+    let current = load_config(store);
+    let (next, _) = apply_config(&current, params, valid_address)?;
+    let mut state = load_state(store);
+    state.paused_reason = None;
+    state.consecutive_failures = 0;
+    state.retry_at = None;
+    if next.enabled && (!current.enabled || next.times_utc != current.times_utc) {
+        state.last_slot = latest_slot(&next.times_utc, now).map(|s| s.timestamp());
+    }
+    save(store, CONFIG_KEY, &next)?;
+    save(store, STATE_KEY, &state)?;
+    Ok(next)
+}
+
+pub fn status(store: &dyn Store, now: DateTime<Utc>) -> PayoutStatus {
+    let config = load_config(store);
+    let state = load_state(store);
+    let phase = if state.in_flight.is_some() {
+        PayoutPhase::Running
+    } else if !config.enabled {
+        PayoutPhase::Disabled
+    } else if config.address.is_none() {
+        PayoutPhase::NoAddress
+    } else if !config.address_confirmed {
+        PayoutPhase::AwaitingConfirmation
+    } else if state.paused_reason.is_some() {
+        PayoutPhase::Failed
+    } else {
+        PayoutPhase::Armed
+    };
+    let next_run_at = match phase {
+        PayoutPhase::Armed => {
+            let slot = next_slot(&config.times_utc, now).map(|s| s.timestamp());
+            match (state.retry_at, slot) {
+                (Some(r), Some(s)) => Some(r.min(s)),
+                (r, s) => r.or(s),
+            }
+        }
+        _ => None,
+    };
+    PayoutStatus {
+        phase,
+        next_run_at,
+        consecutive_failures: state.consecutive_failures,
+        paused_reason: state.paused_reason,
+        last_run: load_log(store).into_iter().next(),
+    }
+}
+
+/// Resolves an in-flight marker left by a stopped executor: a recorded proposal to the
+/// address with that amount counts as sent; else the attempt is `interrupted` and counts as
+/// a failure.
+pub fn recover(
+    store: &dyn Store,
+    wallet: &dyn Wallet,
+    now: DateTime<Utc>,
+) -> Result<Option<PayoutLogEntry>, String> {
+    let mut state = load_state(store);
+    let Some(flight) = state.in_flight.take() else {
+        return Ok(None);
+    };
+    let found = wallet
+        .pending_sends()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(to, amount, _)| *to == flight.address && *amount == flight.amount);
+    let entry = PayoutLogEntry {
+        id: flight.id.clone(),
+        at: now.timestamp(),
+        trigger: flight.trigger,
+        outcome: if found.is_some() {
+            PayoutOutcome::Sent
+        } else {
+            PayoutOutcome::Interrupted
+        },
+        amount: Some(flight.amount.clone()),
+        address: Some(flight.address.clone()),
+        tx: found.map(|(_, _, hash)| hash),
+        reason: None,
+    };
+    let entry = if entry.outcome == PayoutOutcome::Interrupted {
+        PayoutLogEntry {
+            reason: Some("the executor stopped during the payout; no transfer was recorded".into()),
+            ..entry
+        }
+    } else {
+        entry
+    };
+    record(&mut state, &entry, now);
+    save(store, STATE_KEY, &state)?;
+    append_log(store, &entry)?;
+    Ok(Some(entry))
+}
+
+/// Updates failure counters for a finished attempt.
+fn record(state: &mut PayoutState, entry: &PayoutLogEntry, now: DateTime<Utc>) {
+    match (entry.trigger, entry.outcome) {
+        (_, PayoutOutcome::Sent) | (_, PayoutOutcome::Skipped) => {
+            state.consecutive_failures = 0;
+            state.retry_at = None;
+            if entry.trigger == PayoutTrigger::Manual && entry.outcome == PayoutOutcome::Sent {
+                state.paused_reason = None;
+            }
+        }
+        (PayoutTrigger::Manual, _) => {}
+        (PayoutTrigger::Scheduled, _) => {
+            state.consecutive_failures += 1;
+            if state.consecutive_failures >= MAX_FAILURES {
+                state.retry_at = None;
+                state.paused_reason = Some(format!(
+                    "{MAX_FAILURES} payouts failed in a row: {}",
+                    entry.reason.clone().unwrap_or_default()
+                ));
+            } else {
+                let delay = RETRY_BASE_SECS * 3i64.pow(state.consecutive_failures - 1);
+                state.retry_at = Some(now.timestamp() + delay);
+            }
+        }
+    }
+}
+
+/// Runs one payout. Holds [`PAYOUT_LOCK`]. A manual payout ignores `minAmount` and
+/// `maxAmount` (the owner asked for it) and confirms a new address when it succeeds.
+pub async fn run_payout(
+    store: &dyn Store,
+    wallet: &dyn Wallet,
+    trigger: PayoutTrigger,
+    now: DateTime<Utc>,
+) -> Result<PayoutLogEntry, String> {
+    let _guard = PAYOUT_LOCK.lock().await;
+    let mut config = load_config(store);
+    let mut state = load_state(store);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut entry = PayoutLogEntry {
+        id: id.clone(),
+        at: now.timestamp(),
+        trigger,
+        outcome: PayoutOutcome::Skipped,
+        amount: None,
+        address: config.address.clone(),
+        tx: None,
+        reason: None,
+    };
+
+    let mut over_cap = false;
+    let outcome = attempt(&config, &mut state, wallet, trigger, &id, now, store).await;
+    match outcome {
+        Ok(Attempt::Sent { amount, tx }) => {
+            entry.outcome = PayoutOutcome::Sent;
+            entry.amount = Some(amount);
+            entry.tx = Some(tx);
+            if trigger == PayoutTrigger::Manual && !config.address_confirmed {
+                config.address_confirmed = true;
+                save(store, CONFIG_KEY, &config)?;
+            }
+        }
+        Ok(Attempt::Skipped { amount, reason }) => {
+            entry.amount = amount;
+            entry.reason = Some(reason);
+        }
+        Ok(Attempt::OverCap { amount }) => {
+            over_cap = true;
+            entry.outcome = PayoutOutcome::Failed;
+            entry.reason = Some(format!(
+                "{amount} HF is above the {} HF limit for automatic payouts; send it manually",
+                config.max_amount
+            ));
+            entry.amount = Some(amount);
+            state.paused_reason = entry.reason.clone();
+        }
+        Err((amount, reason)) => {
+            entry.outcome = PayoutOutcome::Failed;
+            entry.amount = amount;
+            entry.reason = Some(reason);
+        }
+    }
+    state.in_flight = None;
+    if over_cap {
+        state.retry_at = None;
+    } else {
+        record(&mut state, &entry, now);
+    }
+    save(store, STATE_KEY, &state)?;
+    append_log(store, &entry)?;
+    Ok(entry)
+}
+
+enum Attempt {
+    Sent {
+        amount: String,
+        tx: String,
+    },
+    Skipped {
+        amount: Option<String>,
+        reason: String,
+    },
+    OverCap {
+        amount: String,
+    },
+}
+
+async fn attempt(
+    config: &PayoutConfig,
+    state: &mut PayoutState,
+    wallet: &dyn Wallet,
+    trigger: PayoutTrigger,
+    id: &str,
+    now: DateTime<Utc>,
+    store: &dyn Store,
+) -> Result<Attempt, (Option<String>, String)> {
+    let address = config
+        .address
+        .clone()
+        .ok_or((None, "no payout address is set".to_string()))?;
+    let pending = wallet.pending_sends().map_err(|e| (None, e))?;
+    if pending.iter().any(|(to, _, _)| *to == address) {
+        return Ok(Attempt::Skipped {
+            amount: None,
+            reason: "an earlier payout to this address still waits for settlement".into(),
+        });
+    }
+    let spendable = wallet.spendable().await.map_err(|e| (None, e))?;
+    let keep = Hf::parse(&config.keep_balance).unwrap_or(Hf::ZERO);
+    let amount = spendable.saturating_sub(keep);
+    let amount_str = amount.to_string();
+    let min = Hf::parse(&config.min_amount).unwrap_or(Hf::ZERO);
+    if amount.is_zero() || (trigger == PayoutTrigger::Scheduled && amount < min) {
+        return Ok(Attempt::Skipped {
+            amount: Some(amount_str),
+            reason: format!("{spendable} HF on the node is below the payout threshold"),
+        });
+    }
+    if trigger == PayoutTrigger::Scheduled {
+        if let Some(max) = Hf::parse(&config.max_amount) {
+            if amount > max {
+                return Ok(Attempt::OverCap { amount: amount_str });
+            }
+        }
+    }
+    state.in_flight = Some(PayoutInFlight {
+        id: id.to_string(),
+        started_at: now.timestamp(),
+        amount: amount_str.clone(),
+        address: address.clone(),
+        trigger,
+    });
+    save(store, STATE_KEY, state).map_err(|e| (Some(amount_str.clone()), e))?;
+    let note = format!("AD4M host payout {id}");
+    match wallet.send(&address, &amount_str, &note).await {
+        Ok(tx) => Ok(Attempt::Sent {
+            amount: amount_str,
+            tx,
+        }),
+        Err(e) => Err((Some(amount_str), e)),
+    }
+}
+
+/// One scheduler step: runs a payout when a slot or a retry is due.
+pub async fn tick(
+    store: &dyn Store,
+    wallet: &dyn Wallet,
+    now: DateTime<Utc>,
+) -> Result<Option<PayoutLogEntry>, String> {
+    let config = load_config(store);
+    let mut state = load_state(store);
+    let armed = config.enabled
+        && config.address.is_some()
+        && config.address_confirmed
+        && state.paused_reason.is_none();
+    let due = due_slot(&config.times_utc, state.last_slot, now);
+    if !armed {
+        // Slots pass unrun while disarmed, so arming later does not replay them.
+        if let Some(slot) = due {
+            state.last_slot = Some(slot.timestamp());
+            save(store, STATE_KEY, &state)?;
+        }
+        return Ok(None);
+    }
+    let retry_due = state.retry_at.is_some_and(|r| r <= now.timestamp());
+    if due.is_none() && !retry_due {
+        return Ok(None);
+    }
+    if let Some(slot) = due {
+        // A new slot replaces an outstanding retry.
+        state.last_slot = Some(slot.timestamp());
+        state.retry_at = None;
+        save(store, STATE_KEY, &state)?;
+    }
+    run_payout(store, wallet, PayoutTrigger::Scheduled, now)
+        .await
+        .map(Some)
+}
+
+/// Starts the scheduler task. Call once, after the Unyt service started.
+pub fn spawn_scheduler() {
+    tokio::spawn(async {
+        match recover(&DbStore, &UnytWallet, Utc::now()) {
+            Ok(Some(entry)) => log::warn!("Recovered an interrupted host payout: {:?}", entry),
+            Ok(None) => {}
+            Err(e) => log::error!("Host payout recovery failed: {e}"),
+        }
+        loop {
+            match tick(&DbStore, &UnytWallet, Utc::now()).await {
+                Ok(Some(entry)) => log::info!("Host payout: {:?}", entry),
+                Ok(None) => {}
+                Err(e) => log::error!("Host payout scheduler: {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;
