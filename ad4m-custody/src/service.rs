@@ -1046,9 +1046,9 @@ fn failed(e: &ClientError) -> Screen {
             log::warn!("custody: the device list served is behind: {e}");
             "This computer got an old copy of your device list. Try again in a moment.".into()
         }
-        ClientError::NewerFormat { .. } => {
-            format!("{} Nothing was changed.", ad4m_identity_steps::NEWER_FORMAT)
-        }
+        // Nothing was signed after the read that refused, but an earlier step of this flow
+        // (a rotation whose reply was lost) may stand: do not say that nothing changed.
+        ClientError::NewerFormat { .. } => ad4m_identity_steps::NEWER_FORMAT.to_string(),
         ClientError::RotatedNotRevoked { pending, cause } => {
             let rotated = format!(
                 "Your master key was rotated (master #{}), but the devices are not revoked yet.",
@@ -10950,10 +10950,8 @@ mod tests {
         let Screen::Failed { message } = failed(&newer()) else {
             panic!("expected a failure");
         };
-        assert_eq!(
-            message,
-            format!("{} Nothing was changed.", ad4m_identity_steps::NEWER_FORMAT)
-        );
+        assert_eq!(message, ad4m_identity_steps::NEWER_FORMAT);
+        assert!(!message.contains("Nothing was changed"));
 
         let pending = PendingRevoke {
             did: "did:scid:coasys:1:Qm".into(),
