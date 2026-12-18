@@ -79,8 +79,9 @@ Whitespace and object-key order do not change the hash. Array order and exact bu
 
 One URL can answer for different networks over time (an executor restart on the same port can put another network behind it). So clients key what they keep by seed hash:
 
-- The TypeScript client (`core/src/apiClient.ts`) reads `runtime.info.network.seedHash` on every socket. The persistent mirror cache (`core/src/mirror/Mirror.ts`) keys on it; when the seed changes, the held data is not used, and while no seed hash is known, the persistent cache is not read.
-- The Rust client (`rust-client/src/connect.rs`) stores session tokens per executor URL + seed hash + app. A token minted on one network is never presented to another. Older keys without a seed hash are ignored.
+- The TypeScript client (`core/src/apiClient.ts`) sends `runtime.info` on every socket open. The persistent mirror cache (`core/src/mirror/Mirror.ts`) keys on `origin|seedHash|did|key`. Before `runtime.info` answers on a socket, the mirror reads under the seed hash it remembered for that origin (`{origin}|meta`), so a reload shows the last values at once. That is a cache read, not a check: the executor may serve another network by then. When the answer names another seed, every entry, keyed value and live result is dropped, subscribers are told, and the old seed's stored entries are cleared. When `runtime.info` fails, the remembered reads stop for that socket (`seedUnknown`) and the persistent cache is not read until a seed is known. A persistent write started under another seed or DID is discarded.
+- The Rust client (`rust-client/src/connect.rs`) stores session tokens per executor URL + seed hash + app. Before it presents a stored token, it reads the live seed with `runtime.info` on an anonymous socket and selects only that seed's token (`ad4m` CLI: `login::verified_token`). When one URL has tokens for several seeds, the live seed picks; without an answer no token is sent. A token an older CLI of the same minor line stored is adopted only under the live seed. Older keys without a seed hash are ignored.
+- `runtime.info` is open to every caller. The service URLs it reports never carry a user name, password, query or fragment: an executor refuses to start with such an `hcBootstrapUrl`, `hcRelayUrl`, `hcProxyUrl` or `identity.storeUrl`, and the descriptor strips those parts again. `holochainBootstrap` is the URL the conductor uses: the configured `hcBootstrapUrl` only while `hcUseBootstrap` is on, else the seed's.
 
 ## Regenerating seeds
 
@@ -93,6 +94,7 @@ The script never commits. In CI, the `bootstrap-publish` workflow commits regene
 
 ## Current limits
 
+- The anonymous `runtime.info` read and the authenticated socket are two sockets. The token goes out on the second one; an executor that is replaced between the two reads (same URL, other network) could receive it. Binding the token to the socket that answered `runtime.info` needs a new executor call (follow-up).
 - All three seeds currently share the Holochain bootstrap and relay, the bootstrap-language hashes and the language-language bundle. So the networks can still find each other's neighbourhoods, and they share the link server and file gateway that are built into those bundles. The `linkServer` and `bootstrapStoreGateway` in the descriptor are the configured values for the network, not proof that these bundles use them.
 - The development hosting index `https://hosting-dev.coasys.app` runs in test-signer mode (private Unyt network seed `coasys-dev-hf-1`). Its signed provision carries that payment network's modifiers; the AD4M seed is not a second source of Unyt DNA modifiers.
 - The development identity-store key is the head key that `store-dev.coasys.app` serves. If it is replaced, update `networks.json` and regenerate the development seed.
