@@ -1313,6 +1313,8 @@ async fn one_rows_failed_cleanup_does_not_stop_the_sweep_of_the_others() {
     env.knows(&did("a"));
     env.knows(&did("b"));
     let a = join_as(&env, "a", None).await.unwrap();
+    // A sorts first (it is older), so a sweep that stopped at its error would miss B.
+    env.advance(1);
     let b = join_as(&env, "b", None).await.unwrap();
     env.advance(PENDING_SECS);
     *env.fail_undo.lock().unwrap() = Some(a.tenant_id.clone());
