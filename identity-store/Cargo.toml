@@ -36,3 +36,6 @@ thiserror = "2.0.12"
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
+
+[lints]
+workspace = true

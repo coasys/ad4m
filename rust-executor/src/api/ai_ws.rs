@@ -21,36 +21,9 @@ use crate::types::{
 use base64::Engine;
 
 use super::guards::{Guard, IdParam, Owner};
+use super::perspectives_ws::check_credits;
 use super::types::*;
 use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
-
-/// Refuses a request whose user has no compute credits left. A caller without a user
-/// (the operator, an app) pays nothing. `agent_did` is the managed agent the request acts as.
-fn check_compute_credits_ws(agent_did: Option<&str>) -> Result<(), WsRpcError> {
-    if agent_did.is_none() {
-        return Ok(());
-    }
-    let global_free = crate::db_backend::db_backend()
-        .get_free_hosting_enabled()
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    if global_free {
-        return Ok(());
-    }
-    if let Some(did) = agent_did {
-        let free = crate::db_backend::db_backend()
-            .get_agent_free_access(did)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        if !free {
-            let credits = crate::db_backend::db_backend()
-                .get_agent_credits(did)
-                .map_err(|e| WsRpcError::internal(e.to_string()))?;
-            if credits <= 0.0 {
-                return Err(WsRpcError::forbidden("Insufficient compute credits"));
-            }
-        }
-    }
-    Ok(())
-}
 
 // ── Models ──
 
@@ -441,7 +414,7 @@ fn without_endpoint_urls(message: &str, endpoints: &[crate::types::Endpoint]) ->
 }
 
 async fn ai_prompt(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_compute_credits_ws(ctx.user_did())?;
+    check_credits(ctx.user_did())?;
 
     // The task the guard checked.
     let task_id = PROMPT_TASK_ID.require(&params)?;
@@ -461,7 +434,7 @@ async fn ai_prompt(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 }
 
 async fn ai_embed(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    check_compute_credits_ws(ctx.user_did())?;
+    check_credits(ctx.user_did())?;
 
     let body: EmbedRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -489,7 +462,7 @@ async fn open_transcription_stream(
     params: Value,
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    check_compute_credits_ws(ctx.user_did())?;
+    check_credits(ctx.user_did())?;
 
     let body: AiTranscriptionOpenParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -736,8 +709,8 @@ pub async fn feed_transcription_stream(
 ) -> Result<Json<String>, ApiError> {
     context
         .require(&AI_TRANSCRIBE_CAPABILITY)
-        .map_err(|e| ApiError::Forbidden(e))?;
-    check_compute_credits_ws(context.user_did()).map_err(|e| ApiError::Forbidden(e.message))?;
+        .map_err(ApiError::Forbidden)?;
+    check_credits(context.user_did()).map_err(|e| ApiError::Forbidden(e.message))?;
 
     let stream_ids_header = headers
         .get("x-stream-ids")
@@ -759,17 +732,16 @@ pub async fn feed_transcription_stream(
         return Err(ApiError::BadRequest("Too many stream IDs (max 32)".into()));
     }
 
-    // Limit audio buffer to 10 MB (2.5M float32 samples)
-    const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
-    if body.len() > MAX_AUDIO_BYTES {
+    // The same 10 MiB float32 ceiling as service admission and realtime.
+    if body.len() > crate::ai_service::transcription::MAX_UTTERANCE_BYTES {
         return Err(ApiError::BadRequest(format!(
             "Audio buffer too large ({} bytes, max {})",
             body.len(),
-            MAX_AUDIO_BYTES
+            crate::ai_service::transcription::MAX_UTTERANCE_BYTES
         )));
     }
 
-    if body.len() % 4 != 0 {
+    if !body.len().is_multiple_of(4) {
         return Err(ApiError::BadRequest(
             "Body length must be a multiple of 4 (Float32 samples)".into(),
         ));
@@ -1140,9 +1112,9 @@ mod compute_credit_tests {
         let broke_did = format!("did:key:broke-{id}");
         let funded_did = format!("did:key:funded-{id}");
         let was_free = Ad4mDb::with_global_instance(|db| {
-            db.add_user(&broke, &broke_did, "pw")?;
-            db.add_user(&funded, &funded_did, "pw")?;
-            db.set_user_credits(&funded, 5.0)?;
+            db.add_user(&broke_did, Some(&broke), Some("pw"))?;
+            db.add_user(&funded_did, Some(&funded), Some("pw"))?;
+            db.set_agent_credits(&funded_did, 5.0)?;
             let was_free = db.get_free_hosting_enabled()?;
             db.set_free_hosting_enabled(false)?;
             Ok::<_, anyhow::Error>(was_free)
@@ -1150,9 +1122,9 @@ mod compute_credit_tests {
         .unwrap();
 
         let results = (
-            check_compute_credits_ws(Some(&broke_did)),
-            check_compute_credits_ws(Some(&funded_did)),
-            check_compute_credits_ws(None),
+            check_credits(Some(&broke_did)),
+            check_credits(Some(&funded_did)),
+            check_credits(None),
         );
         crate::db_backend::db_backend()
             .set_free_hosting_enabled(was_free)
@@ -1174,7 +1146,11 @@ mod compute_credit_tests {
         let id = uuid::Uuid::new_v4();
         let broke_did = format!("did:key:broke-feeder-{id}");
         let was_free = Ad4mDb::with_global_instance(|db| {
-            db.add_user(&format!("broke-feeder-{id}@example.org"), &broke_did, "pw")?;
+            db.add_user(
+                &broke_did,
+                Some(&format!("broke-feeder-{id}@example.org")),
+                Some("pw"),
+            )?;
             let was_free = db.get_free_hosting_enabled()?;
             db.set_free_hosting_enabled(false)?;
             Ok::<_, anyhow::Error>(was_free)
@@ -1211,9 +1187,9 @@ mod compute_credit_tests {
     #[test]
     fn a_closed_database_is_not_free_hosting() {
         let _closed = crate::test_utils::DbClosed::now();
-        assert!(check_compute_credits_ws(Some("did:key:z6MkClosedDbUser")).is_err());
+        assert!(check_credits(Some("did:key:z6MkClosedDbUser")).is_err());
         assert!(
-            check_compute_credits_ws(None).is_ok(),
+            check_credits(None).is_ok(),
             "a caller without a user pays nothing and reads no setting"
         );
     }

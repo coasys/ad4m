@@ -110,12 +110,16 @@ export class VerificationRequestResult {
 }
 
 export class HostingUserInfo {
-    email: string;
+    /** The hosted account's DID: the key of its credits, wallet and free access. */
+    did: string;
+    /** The email the operator gave the account, when it has one. */
+    email?: string;
     remainingCredits: string;
     hotWalletAddress?: string;
     freeAccess: boolean;
 
-    constructor(email: string, remainingCredits: string, hotWalletAddress?: string, freeAccess: boolean = false) {
+    constructor(did: string, email: string | undefined, remainingCredits: string, hotWalletAddress?: string, freeAccess: boolean = false) {
+        this.did = did;
         this.email = email;
         this.remainingCredits = remainingCredits;
         this.hotWalletAddress = hotWalletAddress;
@@ -135,16 +139,18 @@ export class PaymentRequestResult {
 
 export class ComputeLogEntry {
     id: number;
-    userEmail: string;
+    agentDid: string;
+    email?: string;
     timestamp: string;
     operation: string;
     summary?: string;
     cost: number;
     creditsAfter: number;
 
-    constructor(id: number, userEmail: string, timestamp: string, operation: string, cost: number, creditsAfter: number, summary?: string) {
+    constructor(id: number, agentDid: string, email: string | undefined, timestamp: string, operation: string, cost: number, creditsAfter: number, summary?: string) {
         this.id = id;
-        this.userEmail = userEmail;
+        this.agentDid = agentDid;
+        this.email = email;
         this.timestamp = timestamp;
         this.operation = operation;
         this.cost = cost;

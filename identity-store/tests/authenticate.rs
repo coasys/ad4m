@@ -11,7 +11,7 @@ mod common;
 
 use ad4m_identity_core::build;
 use ad4m_identity_core::link::{sign_offer, OfferKind};
-use ad4m_identity_core::{BotScope, Event, Op};
+use ad4m_identity_core::{Event, Op};
 use axum::http::StatusCode;
 use identity_store::held::held_bytes_of;
 use identity_store::log::MAX_LOG_EVENTS;
@@ -50,7 +50,7 @@ fn stripped(alice: &Person) -> Event {
 
 /// A revocation of d1 at alice's head with one proof naming `key_id`, made by `signer`.
 fn signed_as(alice: &Person, key_id: &str, signer: &ed25519_dalek::SigningKey) -> Event {
-    let mut event = build::revoke_unsigned(&alice.chain, &["d1".to_string()]).unwrap();
+    let mut event = build::revoke_unsigned(&alice.chain, &["d1".to_string()], None).unwrap();
     build::cosign(&mut event, key_id, signer).unwrap();
     event
 }
@@ -169,7 +169,7 @@ async fn cheap_logs_evict_a_victim_and_junk_still_replays_nothing() {
     }
     // A rival to a stored event and an event past the head, both unsigned: plain conflicts.
     let prefix = ad4m_identity_core::fold(&alice.events[..2]).unwrap();
-    let mut rival = build::revoke_unsigned(&prefix, &["d1".to_string()]).unwrap();
+    let mut rival = build::revoke_unsigned(&prefix, &["d1".to_string()], None).unwrap();
     build::cosign(&mut rival, "m0", &key("mallory")).unwrap();
     assert_eq!(rival.seq, 2);
     let reply = t.append(&alice.scid(), &[&rival]).await;
@@ -213,7 +213,7 @@ async fn a_log_holds_at_most_what_its_readers_read() {
 async fn an_offer_the_master_did_not_sign_replays_nothing() {
     let (t, mut alice) = unheld_alice().await;
     let folds = t.store.held.folds();
-    let (offer, _) = alice.offer(OfferKind::Device, None, None, t.now() + 300);
+    let (offer, _) = alice.offer(OfferKind::Device, None, t.now() + 300);
     let forged = sign_offer(offer.offer.clone(), offer.by.clone(), &key("mallory")).unwrap();
     for _ in 0..5 {
         let reply = t.open_offer(&forged).await;
@@ -237,17 +237,7 @@ async fn an_offer_the_master_did_not_sign_replays_nothing() {
 async fn a_request_by_a_bot_key_replays_nothing() {
     let (t, mut alice) = unheld_alice().await;
     let bot = Device::new("alice bot");
-    let bot_id = t
-        .link(
-            &mut alice,
-            &bot,
-            OfferKind::Bot,
-            Some(BotScope {
-                can: vec!["read".into()],
-                expires: t.now() + 86_400,
-            }),
-        )
-        .await;
+    let bot_id = t.link(&mut alice, &bot, OfferKind::Bot).await;
     assert!(!t.store.held.holds(&alice.scid()));
     let folds = t.store.held.folds();
     let path = format!("/v1/notes/{}", alice.scid());

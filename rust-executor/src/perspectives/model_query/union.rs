@@ -17,7 +17,7 @@
 //!                      │      execute_model_query_inner and reads its rows
 //!                      ▼
 //!              2. count; a record one class returned is read as it, one several
-//!                      │      returned goes to subject_classes_of ──▶ choose()
+//!                      │      returned goes to indexed_class_iris_of ──▶ choose()
 //!                      │      among those classes; each record is kept once
 //!                      ▼
 //!              3. sort once (nulls last, then id), limit/offset once
@@ -31,7 +31,7 @@
 //! step 1 reads is the value the record's hydrated row carries, whichever way
 //! its class answers, so the order is the one hydrating every row would give.
 //! Creation time (`timestamp`, `createdAt`, and the default order) is the
-//! earliest link hydration reads ([`SortKey::CreatedAt`]), not the conformance
+//! earliest link hydration reads (`sparql_builder::created_at_query`), not the conformance
 //! link a paged single-class read sorts on.
 //!
 //! Membership comes from step 1, as on a paged single-class read: under an
@@ -51,8 +51,9 @@
 //!   `__subjectClass` / `__subjectClasses`, which sort on the values below.
 //! - `limit` / `offset` apply once over the union; `totalCount` is the union
 //!   after `where`.
-//! - Every row carries `__subjectClass` (the class it was hydrated as) and
-//!   `__subjectClasses` (every class it conforms to), as polymorphic members do.
+//! - Every row carries `__subjectClass` (the class it was hydrated as: the key
+//!   it was asked for by) and `__subjectClasses` (every class it conforms to,
+//!   by target class IRI), as polymorphic members do.
 
 use super::filtering::{compare_values, extract_sort_value};
 use super::projection::resolve_projections;
@@ -60,10 +61,13 @@ use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk}
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
 use super::types::{
     ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, ProjectionInput, Scope,
-    ShapeResolver, SortKey, WhereCondition,
+    ShapeResolver, WhereCondition,
 };
+use crate::perspectives::shacl_parser::class_name_of;
+use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use deno_core::anyhow::{anyhow, Error};
+use crate::perspectives::subject_classes_of::indexed_class_iris_of;
+use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -73,7 +77,7 @@ use std::sync::Arc;
 ///
 /// A one-element union is still a union: its rows carry `__subjectClass`, which
 /// a single-class query's rows do not.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum QueryClasses {
     One(String),
     Union(Vec<String>),
@@ -174,10 +178,10 @@ fn subject_classes_value(classified: Option<&Vec<String>>, chosen: &str) -> Valu
 /// Where a class's value for one order key comes from when the class's id
 /// phase answers it, so the record is not hydrated to be sorted.
 enum KeySource {
-    /// Creation time: `?_first_ts` of [`SortKey::CreatedAt`], the earliest
+    /// Creation time: `?_first_ts` of `sparql_builder::created_at_query`, the earliest
     /// link hydration reads, so the `timestamp` the class's rows carry.
     CreatedAt,
-    /// A scalar property, as `?_sort_str`: the lexical value `parse_literal`
+    /// A scalar property, as `?_sort_str`: the lexical value `expression_data`
     /// reads, which [`compare_values`] orders as it orders the hydrated one.
     Property(String),
     /// The record's id.
@@ -247,17 +251,17 @@ async fn members_from_ids(
         KeySource::Property(p) => Some(p),
         _ => None,
     });
-    let sort_key = match predicates.next() {
+    let property = match predicates.next() {
         Some(p) if predicates.all(|q| q == p) => {
             if sources.iter().any(|s| matches!(s, KeySource::CreatedAt)) {
                 return Ok(None);
             }
-            SortKey::Property(p.clone())
+            Some(p.as_str())
         }
         Some(_) => return Ok(None),
-        None => SortKey::CreatedAt,
+        None => None,
     };
-    let Some(rows) = select_ids(stop, store, shape, select, resolver, sort_key).await? else {
+    let Some(rows) = select_ids(stop, store, shape, select, resolver, property).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -332,6 +336,24 @@ fn refuse_unanswerable(classes: &[String], query: &ModelQueryInput) -> Result<()
 /// abstract class (#1435) checks these before it resolves its classes, so
 /// whether it is refused does not depend on what happens to be installed.
 pub(crate) fn refuse_union_reads(query: &ModelQueryInput) -> Result<(), Error> {
+    // The keyset is one class's `(first timestamp, id)` order in the store;
+    // the union sorts and pages its rows in the executor. An abstract class
+    // is read as a union of the classes it resolves to, so it is refused too.
+    if query.after.is_some() {
+        return Err(anyhow!(
+            "classNames / abstract class: `after` cursors are not supported over several \
+             classes. Page the union with `limit`/`offset`, or query one class at a time."
+        ));
+    }
+    // An `include` cursor is refused here too: the selection query clears
+    // `include`, and an empty page never reaches the per-class fetch that
+    // refuses it (query.rs), so whether it errored would depend on the rows.
+    if super::cursor::include_sends_cursor(query) {
+        return Err(anyhow!(
+            "classNames / abstract class: `after` cursors page a top-level query only. \
+             An `include` sub-query takes `limit`/`offset`."
+        ));
+    }
     // A per-anchor limit and a walk pick their rows inside the store, once per
     // class, so `limitPerAnchor: 5` would keep five per anchor *per class*.
     if let Some(Scope::Traverse {
@@ -365,7 +387,8 @@ pub(crate) fn refuse_union_reads(query: &ModelQueryInput) -> Result<(), Error> {
 
 /// Execute one model query over several classes.
 ///
-/// `classes` are bare class names, each resolved through `resolver`; a missing
+/// `classes` are class IRIs or names, each resolved through `resolver`; a
+/// row's `__subjectClass` is the key it was asked for by. A missing
 /// shape surfaces as the resolver's error, so the caller's shape-wait loop
 /// treats it exactly as it treats a single class.
 pub async fn execute_union_query(
@@ -412,6 +435,18 @@ pub async fn execute_union_query_with_views(
         if !requested.contains(c) {
             requested.push(c.clone());
         }
+    }
+
+    // The id phase reads the index before any class goes through the read pipeline.
+    #[cfg(test)]
+    {
+        let shapes = requested
+            .iter()
+            .map(|class| shape_of(class))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let roots: Vec<&ModelShape> = shapes.iter().map(Arc::as_ref).collect();
+        let include_unverified = query.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &roots, resolver, include_unverified);
     }
 
     let order = effective_order(query);
@@ -485,6 +520,7 @@ pub async fn execute_union_query_with_views(
         return Ok(ModelQueryResult {
             instances: vec![],
             total_count,
+            next_cursor: None,
         });
     }
     // The requested classes whose step-1 query returned each record.
@@ -521,7 +557,7 @@ pub async fn execute_union_query_with_views(
     let mut classified: HashMap<String, Vec<String>> = if shared.is_empty() {
         HashMap::new()
     } else {
-        crate::perspectives::subject_classes_of::subject_classes_of(stop, store, resolver, &shared)?
+        indexed_class_iris_of(store, ALL_GRAPH, resolver, &shared)
     };
     let preferred = query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut union: Vec<Member> = Vec::with_capacity(all_ids.len());
@@ -532,18 +568,20 @@ pub async fn execute_union_query_with_views(
         let chosen = if readers.len() == 1 {
             (*first).clone()
         } else {
-            let conforms: Vec<String> = classified
-                .get(id)
-                .map(|all| {
-                    all.iter()
-                        .filter(|c| readers.contains(c))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            // Classification is structural and skips a class with no required
-            // triples; the store's conformance query still answers for it. Such
-            // a record falls back to the first requested class that returned it.
+            // Classified by class IRI; a requested key (an IRI or a name) is a
+            // reading of the record when one of its classes is that IRI or has
+            // that name.
+            let mut conforms: Vec<String> = Vec::new();
+            for class in classified.get(id).into_iter().flatten() {
+                for key in readers {
+                    if (*key == class || **key == class_name_of(class)) && !conforms.contains(key) {
+                        conforms.push((*key).clone());
+                    }
+                }
+            }
+            // The type index has no entry for a class with no flag value and no
+            // required property; the id query still answers for it. Such a
+            // record falls back to the first requested class that returned it.
             choose(&conforms, preferred)
                 .cloned()
                 .unwrap_or_else(|| (*first).clone())
@@ -589,12 +627,12 @@ pub async fn execute_union_query_with_views(
         .map(|m| m.id.clone())
         .collect();
     if !unclassified.is_empty() {
-        classified.extend(crate::perspectives::subject_classes_of::subject_classes_of(
-            stop,
+        classified.extend(indexed_class_iris_of(
             store,
+            ALL_GRAPH,
             resolver,
             &unclassified,
-        )?);
+        ));
     }
 
     // 4. Hydrate the page as the caller asked, one query per chosen class.
@@ -618,6 +656,7 @@ pub async fn execute_union_query_with_views(
             order: None,
             limit: None,
             offset: None,
+            after: None,
             count: None,
             ..query.clone()
         };
@@ -641,6 +680,7 @@ pub async fn execute_union_query_with_views(
     Ok(ModelQueryResult {
         instances: page.iter().filter_map(|m| hydrated.remove(&m.id)).collect(),
         total_count,
+        next_cursor: None,
     })
 }
 
