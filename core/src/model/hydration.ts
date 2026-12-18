@@ -56,12 +56,14 @@ export function isPropertyOnly(
  * relation) is one JSON value, e.g. an array of objects from
  * `fromJSONSchema`. It is compared whole, as its JSON text: reducing its
  * elements to `.id` would hide an edit that keeps the ids, sorting would hide
- * a reorder, and `save()` would then skip the field.
+ * a reorder, and `save()` would then skip the field. The text is wrapped in
+ * `{ jsonArray }` so it never equals a scalar string with the same contents
+ * (`["x"]` vs `'["x"]'`); `sameValue` compares the wrappers by content.
  */
 export function snapshotOf(value: any, propertyOnly: boolean): any {
   if (propertyOnly && Array.isArray(value)) {
     try {
-      return JSON.stringify(value);
+      return { jsonArray: JSON.stringify(value) };
     } catch {
       // Not JSON (e.g. a cycle): fall back to the relation form.
     }
