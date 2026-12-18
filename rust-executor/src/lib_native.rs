@@ -657,15 +657,18 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // A turn left `running` by the process that just died is interrupted, not still going.
     ai_sessions::service::startup_sweep();
 
-    // The seed names the network's identity store, which the identity module reads below.
+    // The seed names the network's identity store, which the identity module reads below. A
+    // folder without a seed file starts without the runtime service, as before; a seed file
+    // that is there and fails to load refuses the start.
     info!("Initializing Runtime service...");
-    if let Err(handle) = load_runtime_seed(
-        config
-            .network_bootstrap_seed
-            .clone()
-            .expect("prepare sets the seed path"),
-    ) {
-        return handle;
+    let seed_path = config
+        .network_bootstrap_seed
+        .clone()
+        .expect("prepare sets the seed path");
+    if std::path::Path::new(&seed_path).exists() {
+        if let Err(handle) = load_runtime_seed(seed_path) {
+            return handle;
+        }
     }
 
     // Grants are the allowlist of tokens: load them before the identity module starts its
@@ -1128,7 +1131,7 @@ fn failed_start(reason: String) -> JoinHandle<Result<(), AnyError>> {
 }
 
 /// Loads the seed into the runtime service. A seed that fails to load refuses the start
-/// (`ConfigRefused`, exit 78), so the executor never runs without its network's seed.
+/// (`ConfigRefused`, exit 78), so the executor never runs with a seed file it could not read.
 fn load_runtime_seed(path: String) -> Result<(), JoinHandle<Result<(), AnyError>>> {
     RuntimeService::init_global_instance(path).map_err(|e| {
         refused_start(
