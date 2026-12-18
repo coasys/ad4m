@@ -385,7 +385,7 @@ macro_rules! ad4m_db_methods {
                 additions: &[LinkRow]
             ) -> Ad4mDbResult<()>;
             fn replace_link_rows(&self, perspective_uuid: &str, rows: &[LinkRow]) -> Ad4mDbResult<()>;
-            fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<(LinkExpression, bool)>>;
+            fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkRow>>;
             fn add_pending_diff(&self, perspective_uuid: &str, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn get_pending_diffs(
                 &self,

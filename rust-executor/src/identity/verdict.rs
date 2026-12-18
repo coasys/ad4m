@@ -9,6 +9,11 @@
 //! | `Invalid(reason)` | exclude | hide |
 //! | `CantCheck` | exclude until a re-check | show, with the verdict |
 //! | `Flagged` | exclude | show, with the verdict |
+//!
+//! On wasm32 the web executor counts every shown verdict instead ([`LinkVerdict::counts`]):
+//! no key log can be fetched in a tab, so `cantCheck` is the best verdict an anchored link
+//! gets there — the interim of `web/stubs/AGENTS.md`, until native identity lands on wasm32
+//! and `cantCheck` is a transient verdict again.
 
 use ad4m_identity_core::KeyState;
 use serde::{Deserialize, Serialize};
@@ -80,7 +85,28 @@ impl InvalidReason {
 
 impl LinkVerdict {
     /// Logic reads count the link.
+    ///
+    /// The web executor's interim policy: on wasm32 every shown verdict counts (`cantCheck`
+    /// included, `invalid` never). A tab can never fetch a key log, so `cantCheck` is the
+    /// best verdict an anchored link gets there, and its links must still hydrate the models
+    /// a UI reads. Temporary until native identity lands on wasm32 — see
+    /// `web/stubs/AGENTS.md`.
     pub fn counts(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.shown()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, LinkVerdict::Valid)
+        }
+    }
+
+    /// The link may decide an authority question: which SDNA action a write runs, whether a
+    /// role grant or tombstone holds, whether a signed expression verifies. `Valid` only, on
+    /// every target: the wasm32 interim policy of [`Self::counts`] lets `cantCheck` hydrate
+    /// models, but a link no one verified must not grant, revoke or define anything.
+    pub fn authorizes(&self) -> bool {
         matches!(self, LinkVerdict::Valid)
     }
 
@@ -112,7 +138,34 @@ impl LinkVerdict {
                 .map(LinkVerdict::Invalid),
         }
     }
+
+    /// The verdict with the judge's version, `<stored>@<VERIFIER_VERSION>`: what the link rows
+    /// persist (`perspectives/link_rows.rs`), so a reload can tell whether a stored verdict is
+    /// this judge's own or one a rebuild must decide again.
+    pub fn versioned(&self) -> String {
+        format!("{}@{}", self.stored(), VERIFIER_VERSION)
+    }
+
+    /// The verdict a link row persisted, or `None` when it must be judged again: no stored
+    /// verdict, an older [`VERIFIER_VERSION`], or a stored form [`LinkVerdict::from_stored`]
+    /// rejects.
+    pub fn from_versioned(s: Option<&str>) -> Option<LinkVerdict> {
+        let (stored, version) = s?.rsplit_once('@')?;
+        if version.parse::<u32>().ok() != Some(VERIFIER_VERSION) {
+            return None;
+        }
+        LinkVerdict::from_stored(stored)
+    }
 }
+
+/// The version of the judge a persisted verdict carries (`versioned`): `1` since verdicts
+/// were persisted with the link rows.
+///
+/// The web executor keeps the store's `ad4m:linkVerdict` with each link row it mirrors to
+/// SQLite, so a restart reloads the store without re-judging every proof. A row whose
+/// verdict another version wrote is judged once more on load and re-persisted; changing how
+/// [`judge`] decides means bumping this number.
+pub const VERIFIER_VERSION: u32 = 1;
 
 /// What the signer's log says, as the key map holds it.
 #[derive(Clone, Copy, Debug)]
@@ -740,6 +793,25 @@ mod tests {
         assert_eq!(LinkVerdict::from_stored("invalid:other"), None);
     }
 
+    /// A link row's verdict is trusted only at the version of the judge that wrote it:
+    /// a missing verdict, another version's, or a stored form `from_stored` rejects is
+    /// judged again on reload.
+    #[test]
+    fn a_versioned_verdict_reads_back_only_at_its_own_version() {
+        for v in [
+            LinkVerdict::Valid,
+            LinkVerdict::CantCheck,
+            LinkVerdict::Flagged,
+            LinkVerdict::Invalid(InvalidReason::BadSignature),
+        ] {
+            assert_eq!(LinkVerdict::from_versioned(Some(&v.versioned())), Some(v));
+        }
+        assert_eq!(LinkVerdict::from_versioned(None), None);
+        assert_eq!(LinkVerdict::from_versioned(Some("valid")), None);
+        assert_eq!(LinkVerdict::from_versioned(Some("valid@0")), None);
+        assert_eq!(LinkVerdict::from_versioned(Some("bogus@1")), None);
+    }
+
     #[test]
     fn logic_reads_count_only_valid_and_display_hides_only_invalid() {
         assert!(LinkVerdict::Valid.counts() && LinkVerdict::Valid.shown());
@@ -748,6 +820,37 @@ mod tests {
         }
         let invalid = LinkVerdict::Invalid(InvalidReason::Revoked);
         assert!(!invalid.counts() && !invalid.shown());
+    }
+
+    /// Authority reads take `valid` only, on every target — the wasm32 display policy of
+    /// `counts` must not let a `cantCheck` link grant, revoke or define an action.
+    #[test]
+    fn only_valid_authorizes() {
+        assert!(LinkVerdict::Valid.authorizes());
+        for v in [
+            LinkVerdict::CantCheck,
+            LinkVerdict::Flagged,
+            LinkVerdict::Invalid(InvalidReason::Revoked),
+        ] {
+            assert!(!v.authorizes(), "{v:?}");
+        }
+    }
+
+    /// A decorated row the wasm32 policy wrote with `proofValid` true and a `cantCheck`
+    /// verdict counts for display but authorises nothing; a native row without a verdict
+    /// field authorises when it counts.
+    #[test]
+    fn a_counted_cant_check_row_does_not_authorize() {
+        let mut row = crate::types::DecoratedLinkExpression::default();
+        row.proof.valid = Some(true);
+        row.verdict = Some(LinkVerdict::CantCheck);
+        assert!(row.counts() && !row.authorizes());
+        row.verdict = Some(LinkVerdict::Valid);
+        assert!(row.authorizes());
+        row.verdict = None;
+        assert!(row.authorizes());
+        row.proof.valid = Some(false);
+        assert!(!row.authorizes());
     }
 
     #[test]

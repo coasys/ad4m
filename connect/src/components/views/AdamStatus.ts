@@ -177,7 +177,7 @@ export class AdamStatus extends LitElement {
       case "ready": return "starting languages";
       case "languages": return "loading languages";
       case "done": return "running";
-      default: return phase;
+      default: return phase.startsWith("perspective ") ? `restoring ${phase.slice(12)}` : phase;
     }
   }
 

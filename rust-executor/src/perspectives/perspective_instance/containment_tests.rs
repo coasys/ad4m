@@ -196,6 +196,49 @@ async fn a_container_row_holds_every_edge_of_every_reading() {
     );
 }
 
+/// A child link's `__links.children` row carries the verdict the store kept for it, not
+/// one guessed from `proofValid`: a `flagged` child link reads `flagged`, so a UI can mark
+/// it, instead of the `invalid:badSignature` the `proofValid` fallback would give.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_rows_child_links_carry_their_stored_verdict() {
+    use crate::identity::verdict::LinkVerdict;
+    let (mut p, ctx) = setup().await;
+    let block = "ad4m://block/v";
+    create(&mut p, &ctx, "Block", block).await;
+    link(&mut p, &ctx, block, HAS_CHILD, "ad4m://c/v").await;
+
+    // Rebuild the store with the child link's row keeping a `flagged` verdict.
+    let rows: Vec<(LinkExpression, bool, Option<LinkVerdict>)> = p
+        .sparql_store
+        .get_all_links(&EvalStop::none())
+        .unwrap()
+        .into_iter()
+        .map(|l| {
+            let flagged = l.data.target == "ad4m://c/v";
+            (
+                LinkExpression::from(l),
+                false,
+                flagged.then_some(LinkVerdict::Flagged),
+            )
+        })
+        .collect();
+    p.sparql_store.reload_rows(rows).unwrap();
+    p.forget_derived_shapes();
+
+    let rows = query(
+        &p,
+        CONTAINER_URI,
+        json!({"where": {"id": block}, "links": ["children"], "includeUnverified": true}),
+    )
+    .await;
+    let row = &rows[0];
+    let links = row["__links"]["children"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{row}"));
+    assert_eq!(links.len(), 1, "{row}");
+    assert_eq!(links[0]["verdict"]["kind"], "flagged", "{row}");
+}
+
 /// A Block whose children are all `has_child` links: its own `we://child`
 /// reading is empty, and hydration leaves an empty relation out of the row.
 /// The Container row still holds the child, as `parent: { id }` says (rule

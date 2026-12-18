@@ -103,7 +103,8 @@ export function resolveSeedUrl(
  * `boot-progress` RPC event carries the same payload). The page reports its own phases
  * first — `download` (the package/files fetch, or `status` `'cached'` when the verified
  * asset cache answered), `verify` (the digest check), `worker` (the Worker start) — then
- * the Worker's `phase` walks wasm → files → storage → boot → ready, then `languages` —
+ * the Worker's `phase` walks wasm → files → storage → boot → ready, then `perspective
+ * <name>` once per stored perspective while its links restore, then `languages` —
  * one update per language install — until `done`. `index`/`total` is the seed's "n of m"
  * plan; `pending` the addresses still installing; `error` a failed step's reason.
  */
@@ -115,6 +116,8 @@ export interface BrowserProgress {
   total?: number;
   pending?: string[];
   error?: string;
+  /** A phase's free-form line (a restore's split); the worker logs it as `[ad4m boot] …`. */
+  detail?: string;
 }
 
 /** What a follower tab knows of the tab that leads it (web-executor's `LeaderInfo`). */

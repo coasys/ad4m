@@ -5750,8 +5750,9 @@ impl PerspectiveInstance {
             // Only a link that counts defines an action — the same
             // `proof.valid == Some(true)` cut every schema reader makes. A
             // definition link a peer sent whose verdict does not count must
-            // not decide what an authorised write runs.
-            .filter(|l| l.counts())
+            // not decide what an authorised write runs — on wasm32 too, where
+            // `cantCheck` counts for display but authorises nothing.
+            .filter(|l| l.authorizes())
             .map(|l| l.data.target)
             .min())
     }
