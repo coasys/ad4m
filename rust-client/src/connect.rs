@@ -753,6 +753,32 @@ impl TokenStore {
             .collect())
     }
 
+    /// The seeds a non-empty token for this executor + app could be read under: this
+    /// version's, and those an older version of the same minor line stored, which
+    /// [`TokenStore::token`] adopts. Sorted, without duplicates. Several seeds mean the URL
+    /// has served several networks: only the executor's live seed picks one.
+    pub fn candidate_seeds(&self, url: &str, app: &str) -> Result<Vec<String>> {
+        let store = self.load()?;
+        let mut seeds = std::collections::BTreeSet::new();
+        for (prefix, session) in &store.versions {
+            if prefix != &self.version && !adoptable_from(prefix, &self.version) {
+                continue;
+            }
+            for (key, token) in &session.tokens {
+                if token.is_empty() {
+                    continue;
+                }
+                let (stored_url, seed, stored_app) = key_parts(key);
+                if unescape(stored_app) == app && stored_url_is(stored_url, url) {
+                    if let Some(seed) = seed {
+                        seeds.insert(unescape(seed));
+                    }
+                }
+            }
+        }
+        Ok(seeds.into_iter().collect())
+    }
+
     pub fn set_token(&self, url: &str, seed: &str, app: &str, token: &str) -> Result<()> {
         let version = self.version.clone();
         let canonical = normalize_base_url(url);
