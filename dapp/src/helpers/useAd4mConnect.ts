@@ -1,9 +1,16 @@
 import { Ad4mClient } from "@coasys/ad4m";
 import { useState } from "react";
 
-// The executor serves this page locally, so its RPC is on the same host; the old Connect used
-// the same default. The token stays in memory: reloading the page asks the person to approve again.
-const EXECUTOR_URL = `http://${window.location.hostname}:12000`;
+// The executor serves this page on its own loopback HTTP port, so its RPC is on the same host,
+// over plain HTTP. Its port is 12000 (the old Connect's default) unless the page names another
+// (`?port=12345`), for an executor started with another `--port`. The token stays in memory:
+// reloading the page asks the person to approve again.
+function executorUrl(): string {
+  const port = new URLSearchParams(window.location.search).get("port");
+  const valid = port !== null && /^\d{1,5}$/.test(port) && Number(port) > 0 && Number(port) < 65536;
+  return `http://${window.location.hostname}:${valid ? port : "12000"}`;
+}
+const EXECUTOR_URL = executorUrl();
 
 const AUTH_INFO = {
   appName: "ADAM 🔗 Web3",
