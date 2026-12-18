@@ -182,7 +182,8 @@ async fn online_status(
 }
 
 /// Sends `message`, signed by `agent`, to `recipient`. Returns the signed message once it is
-/// in the recipient's inbox; an online recipient also gets it signalled, in the background.
+/// in the recipient's inbox. A recipient hosted on this executor is told on `direct-message`
+/// at once; another online recipient gets it signalled, in the background.
 pub async fn send(
     agent: &AgentContext,
     recipient: &str,
@@ -198,6 +199,11 @@ pub async fn send(
         serde_json::to_string(&diff)?
     );
     call(&address, &script, agent).await?;
+
+    if let Some(event) = local_delivery(&address, recipient, &serde_json::to_value(&link)?) {
+        get_global_pubsub_sync().publish_event(event);
+        return Ok(message);
+    }
 
     // Asking for the status reaches the recipient's agents, which takes as long as their
     // timeout when they are offline: the caller does not wait for it.
@@ -331,6 +337,19 @@ pub fn received(message: &PerspectiveExpression, language: &str, recipient: Opti
     }
     get_global_pubsub_sync().publish_event(direct_message_event(recipient, message));
     true
+}
+
+/// The `direct-message` event for the message `link` carries, just committed to `language`,
+/// when `language` is the inbox of `recipient` and `recipient` is hosted on this executor. Such
+/// a recipient needs no status read and no signal routed through the network: it is told
+/// directly, with the message as its inbox will read it. `None` for any other recipient, or for
+/// a link whose message does not hold.
+fn local_delivery(language: &str, recipient: &str, link: &Value) -> Option<Event> {
+    if !inbox_owner(language, recipient) {
+        return None;
+    }
+    let message = message::verified_message_of(link, recipient).ok()?;
+    Some(direct_message_event(recipient, message))
 }
 
 /// The `direct-message` event that announces `message` to `recipient`.

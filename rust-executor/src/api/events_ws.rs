@@ -49,7 +49,7 @@
 //! | `config-changed`              | (inline)      | the operator           | `runtime.setConfig` wrote keys to the config file; they take effect at the next start |
 //! | `link-ticket`                 | (inline)      | the operator on this machine | The executor claimed the offer a holder sent to an open `identity.prepareDevice`: the identity, the match code, and `needsAccept` (a first-run claim binds only after `identity.acceptJoin`) |
 //! | `inbox-message`               | (inline)      | the operator on this machine | A message waits in this executor's inbox (`{id}`, never a body); the custody service reads it sealed with `identity.inboxSealed` |
-//! | `direct-message`              | (inline)      | `recipient`            | A direct message reached the recipient's inbox while it was online (`runtime.inbox` holds it too) |
+//! | `direct-message`              | (inline)      | `recipient`            | A direct message reached the recipient's inbox: at once for a recipient on this executor, else while it was online (`runtime.inbox` holds it too) |
 //!
 //! Every session also needs the event's capability (`Event::capability`).
 

@@ -136,6 +136,28 @@ fn the_inbox_a_profile_names_is_its_agents_inbox() {
 }
 
 #[test]
+fn a_message_sent_to_an_agent_hosted_here_is_announced_to_it_at_once() {
+    let agent = setup();
+    let main = crate::agent::did();
+    let inbox = format!("QmInbox{}", uuid::Uuid::new_v4().simple());
+    name_in_profile(&agent, &inbox).unwrap();
+    let message = signed_perspective(perspective("hello"), &agent).unwrap();
+    let link = serde_json::to_value(message_link(&main, &message, &agent).unwrap()).unwrap();
+
+    let event = local_delivery(&inbox, &main, &link).expect("a local recipient is told");
+    assert_eq!(event.topic, Topic::DirectMessage);
+    assert!(matches!(&event.audience, Audience::Dids(dids) if dids == &vec![main.clone()]));
+    assert_eq!(
+        event.payload["message"]["proof"]["signature"],
+        serde_json::to_value(&message.proof.signature).unwrap()
+    );
+
+    // Not this executor's agent, or not that agent's inbox: left to the network.
+    assert!(local_delivery(&inbox, RECIPIENT, &link).is_none());
+    assert!(local_delivery("QmNotAnInbox", &main, &link).is_none());
+}
+
+#[test]
 fn a_seed_without_a_direct_message_template_refuses_direct_messages() {
     assert!(seed_template(None).is_err());
     assert!(seed_template(Some(String::new())).is_err());
