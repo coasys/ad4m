@@ -352,14 +352,14 @@ async fn a_withdrawal_that_completes_during_a_republish_is_not_undone() {
     // A withdrawal is in flight: it holds the lock; the republisher has already looked at the
     // `listed` record and waits for it.
     let withdrawing = LISTING_LOCK.lock().await;
-    let mut republish = tokio::spawn(async { renew().await });
+    let mut republish = Box::pin(renew());
     // The republish is waiting for the lock, not finished.
-    assert!(tokio::time::timeout(HELD, &mut republish).await.is_err());
+    still_waits(&mut republish).await;
     store_local(&stored_listing("withdrawn")).unwrap();
     drop(withdrawing);
     // Nothing is sent: a send would fail here (no index listens, no operator), and the record
     // would not stay withdrawn.
-    assert!(!republish.await.unwrap().unwrap());
+    assert!(!republish.await.unwrap());
     assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
     configure("", false).await;
 }
@@ -441,22 +441,29 @@ async fn delisting_index() -> IndexClient {
     a
 }
 
-const HELD: std::time::Duration = std::time::Duration::from_millis(300);
+/// Polls `call` here, a few times with yields between, and asserts it has not finished: it has
+/// started and waits (for the listing lock the test holds).
+async fn still_waits<F: std::future::Future + Unpin>(call: &mut F) {
+    for _ in 0..10 {
+        assert!(futures::poll!(&mut *call).is_pending());
+        tokio::task::yield_now().await;
+    }
+}
 
 #[tokio::test]
 async fn a_status_read_waits_for_a_withdrawal_in_flight() {
     let _a = delisting_index().await;
     let withdrawing = LISTING_LOCK.lock().await;
-    let mut status = tokio::spawn(call(
+    let mut status = Box::pin(call(
         "index.status",
         json!({}),
         RequestContext::operator_for_test(),
     ));
     // Its observation cannot land while the withdrawal holds the listing.
-    assert!(tokio::time::timeout(HELD, &mut status).await.is_err());
+    still_waits(&mut status).await;
     assert_eq!(load_local().unwrap().unwrap().state, "listed");
     drop(withdrawing);
-    status.await.unwrap().unwrap();
+    status.await.unwrap();
     assert_eq!(load_local().unwrap().unwrap().state, "delisted");
     *SESSION.lock().await = None;
     configure("", false).await;
@@ -466,7 +473,7 @@ async fn a_status_read_waits_for_a_withdrawal_in_flight() {
 async fn the_hourly_read_waits_for_a_withdrawal_in_flight() {
     let _a = delisting_index().await;
     let withdrawing = LISTING_LOCK.lock().await;
-    let mut tick = tokio::spawn(async {
+    let mut tick = Box::pin(async {
         let mut state = RepublishState::default();
         // Not due for a publish (sent a moment ago, same rates): only the hourly read is.
         let mut local = load_local().unwrap().unwrap();
@@ -478,10 +485,10 @@ async fn the_hourly_read_waits_for_a_withdrawal_in_flight() {
         store_local(&local).unwrap();
         republish_tick(&mut state, 10_000_000).await;
     });
-    assert!(tokio::time::timeout(HELD, &mut tick).await.is_err());
+    still_waits(&mut tick).await;
     assert_eq!(load_local().unwrap().unwrap().state, "listed");
     drop(withdrawing);
-    tick.await.unwrap();
+    tick.await;
     assert_eq!(load_local().unwrap().unwrap().state, "delisted");
     *SESSION.lock().await = None;
     configure("", false).await;
@@ -514,12 +521,12 @@ async fn a_status_answers_from_one_config_and_one_record() {
     store_local(&stored_listing("listed")).unwrap();
     // A configure and a withdrawal are in flight and hold the lock; the status starts now.
     let held = LISTING_LOCK.lock().await;
-    let mut status = tokio::spawn(call(
+    let mut status = Box::pin(call(
         "index.status",
         json!({}),
         RequestContext::operator_for_test(),
     ));
-    assert!(tokio::time::timeout(HELD, &mut status).await.is_err());
+    still_waits(&mut status).await;
     store_config(IndexConfig {
         url: String::new(),
         enabled: false,
@@ -527,7 +534,7 @@ async fn a_status_answers_from_one_config_and_one_record() {
     .unwrap();
     store_local(&stored_listing("withdrawn")).unwrap();
     drop(held);
-    let status = status.await.unwrap().unwrap();
+    let status = status.await.unwrap();
     assert_eq!(status["config"]["enabled"], false);
     assert_eq!(status["local"]["state"], "withdrawn");
 }
@@ -893,15 +900,15 @@ async fn an_update_the_index_took_but_did_not_answer_is_not_renewed_with_older_t
 /// waits (what a call that held the lock did).
 async fn tick_waiting_for_the_lock(change: impl FnOnce()) -> RepublishState {
     let held = LISTING_LOCK.lock().await;
-    let mut tick = tokio::spawn(async {
+    let mut tick = Box::pin(async {
         let mut state = RepublishState::default();
         republish_tick(&mut state, 10_000_000).await;
         state
     });
-    assert!(tokio::time::timeout(HELD, &mut tick).await.is_err());
+    still_waits(&mut tick).await;
     change();
     drop(held);
-    tick.await.unwrap()
+    tick.await
 }
 
 /// Stores the record as a publish that just ran leaves it: sent a moment ago, with these rates.
