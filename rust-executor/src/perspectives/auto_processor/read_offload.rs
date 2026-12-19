@@ -759,9 +759,11 @@ pub(crate) mod probe {
     }
 
     fn enter_hold() {
+        // `entered` is published before `current`, so a reader that sees the
+        // slot taken also sees that this hold was counted.
+        ENTERED.fetch_add(1, Ordering::AcqRel);
         let now = CURRENT.fetch_add(1, Ordering::AcqRel) + 1;
         PEAK.fetch_max(now, Ordering::AcqRel);
-        ENTERED.fetch_add(1, Ordering::AcqRel);
         let mut start = HOLD_START.lock().unwrap_or_else(|e| e.into_inner());
         if start.is_none() {
             *start = Some(Instant::now());
