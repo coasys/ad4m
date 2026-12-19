@@ -11008,6 +11008,59 @@ mod table_cache_files_tests {
                 .is_some());
         }
     }
+
+    /// RocksDB resizes the table cache before it writes the OPTIONS file. A read-only
+    /// store directory makes that write fail after the resize, so the call errors with
+    /// the wider cache in force: the pool must still count the wider grant.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_options_write_keeps_the_wider_grant() {
+        use oxigraph::store::{Store, StoreOptions};
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root can write a read-only directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pool = TableCachePool::new();
+        let limit = Some(65_536);
+        let grant = pool.claim(super::table_cache_files(0), limit);
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions::default().with_max_open_files(grant.allowance()),
+        )
+        .unwrap();
+        let held = super::HeldStore::new(store, grant);
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("extra-{i}.sst")), b"").unwrap();
+        }
+        let derived = table_cache_files(super::sst_file_count(dir.path()).unwrap());
+        assert!(derived > SPARQL_STORE_MAX_OPEN_FILES);
+
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o555);
+        let result = held.widen_table_cache(dir.path(), limit);
+        set_mode(0o755);
+
+        assert!(
+            result.is_err(),
+            "the OPTIONS write fails in a read-only directory"
+        );
+        assert_eq!(
+            held.grant.lock().unwrap().allowance(),
+            derived,
+            "the store keeps the wider grant"
+        );
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES),
+            "the pool counts the wider grant"
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
