@@ -125,7 +125,11 @@ Cancelling a shown code ends it on the executor (`identity.endPrepared`): its ti
 and every claim of it is cancelled, including one whose event has not reached custody yet. A cancel
 that cannot finish answers `{screen, outcome}` instead, and the host shows that screen and keeps the
 window open. That happens when the executor did not answer in 10 seconds, when it refused the call
-or gave an unknown answer before custody saw a claim, or when this computer had already joined.
+or gave an unknown answer before custody saw a claim, when this computer had already joined, or
+when the add of a host was already published (`cloud-added`, with its `note`). The retry of
+pending pushes after an add runs beside that wait: neither the add's reply nor a cancel waits for it.
+The reply goes first, and the retry then runs to its end, so the mark of a push that failed is never
+lost half way. A cancel that comes meanwhile is answered at once (`null`), a state read too, and any other request is refused as busy. A keychain unlock that blocks inside the retry still holds the custody thread.
 When the executor refuses or gives an unknown answer after custody saw a claim, custody cancels that
 claim with `identity.cancelJoin`: the executor stops reading the code after its first claim, so a confirmed
 cancel answers `null`, and an unconfirmed one answers the screen.
@@ -310,6 +314,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | ---------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `add-device`     | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                           |
 | `add-bot`        | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                               |
+| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts) |
 | `scan-device`    | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer                                                                      |
 | `show-code`      | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                          |
 | `take-master`    | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                              |
@@ -590,6 +595,41 @@ they are not listed. The device list (`deviceRows`) follows the same rule. A `co
 request that also asks to rotate the master key goes on, after the yes, to the 12 words, and the
 answer is the same: a `rotate` that unlinks the targets, then a `revoke` of them signed by the new
 master key.
+
+## Cloud devices and hosts
+
+A host is an executor that takes tenants. The `add-cloud-device` step adds one as a device of the
+identity, and the same identity then signs in to it as a tenant. The step is
+`{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
+`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. The
+identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
+up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`).
+The master key stays on the person's own devices: the host gets a device key only.
+
+`host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
+carries its own proof (`src/cloud.rs`). The service reads an invite from a link or from its code
+alone, words every refusal of `host.join` for the person, and follows the join until the host serves
+them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connection has its own,
+`CONNECT_WAIT`, and a cancel ends either wait, as it ends the first `host.joinStatus` look). A host that kept the person's data serves them as
+`host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
+the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
+the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
+an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed or not
+a host is refused before the person unlocks anything. `host.info` takes no identity; a full host
+refuses at `host.join`.
+
+**Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
+`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`
+replaces it (a staging host, or one on this computer); a value that is not an address is an error,
+not a fall back to the default. The service passes the address to the app as `cloudUrl` in its public
+state, so the app holds no copy.
+
+**The tenant session is the app's, not the service's.** The app signs in to a host with its own
+executor's `agent.signSessionStatement` under `coasys:session`. The token stays in the page's memory
+and never reaches a store or storage. Usage, leaving, export and import all go through that one
+session. A host that holds a tenant answers every call except reading, exporting, usage, leaving and
+`host.join` (which promotes a held tenant) with `not-admitted`, and the app then shows the held state. The host side is in
+`mental-models/agents/executor/tenants.md`.
 
 ## Known limits
 

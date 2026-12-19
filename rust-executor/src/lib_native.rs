@@ -14,6 +14,7 @@ pub mod fd_limit;
 mod globals;
 pub mod helpers;
 pub mod holochain_service;
+pub mod hosting;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
@@ -739,6 +740,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // The config file's `host` section becomes the stored host policy (AR-05 4.3). After the
+    // checks above, so a refused start leaves the stored policy as it was.
+    if let Some(section) = &config.host {
+        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
+            return failed_start(format!(
+                "Could not apply the config file's host section: {e}"
+            ));
+        }
+    }
+
     // Before the AI service loads, so the models the config file names start with it.
     if let Some(ai_settings) = &config.ai_settings {
         ai_service::endpoints::config::apply(ai_settings, |var| std::env::var(var).ok());
@@ -776,6 +787,31 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 error!("Failed to cleanup expired verification codes: {}", e);
             } else {
                 debug!("Cleaned up expired verification codes");
+            }
+        }
+    });
+
+    // Tenants: a joining device key becomes active once the person's log lists it, a join
+    // that never completes expires, and a key the log revoked ends its tenant (AR-05 4.6, 4.8).
+    tokio::spawn(async {
+        let env = crate::hosting::live::LiveEnv;
+        // A leave that finishes here deletes perspectives, so they must be open first.
+        crate::perspectives::opened().await;
+        let mut polls = 0u32;
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+            if !crate::user_management::is_multi_user_enabled() {
+                continue;
+            }
+            // Every 120th poll (10 minutes) also asks the store about each active key.
+            polls = (polls + 1) % 120;
+            let swept = if polls == 0 {
+                crate::hosting::tenants::sweep(&env).await
+            } else {
+                crate::hosting::tenants::sweep_pending(&env).await
+            };
+            if let Err(e) = swept {
+                warn!("tenant sweep failed: {}", e);
             }
         }
     });

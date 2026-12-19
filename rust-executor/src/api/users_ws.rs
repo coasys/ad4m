@@ -88,7 +88,7 @@ async fn set_user_free_access(
     Ok(Value::Bool(true))
 }
 
-async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn create_user(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     use crate::user_management as um;
 
     let body: CreateUserRequest = serde_json::from_value(params)
@@ -123,8 +123,26 @@ async fn create_user(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
         }
     }
 
-    let did =
-        um::create_user(&email, &body.password).map_err(|e| WsRpcError::internal(e.to_string()))?;
+    // A new person on a host comes in by the host's sign-up setting and the budget of their
+    // address; the operator adds accounts as before.
+    let operator = ctx.is_operator();
+    let env = crate::hosting::live::LiveEnv;
+    if !operator {
+        crate::hosting::tenants::signup_limiter().check(
+            &super::host_ws::join_source(&ctx),
+            crate::hosting::HostEnv::now(&env),
+        )?;
+    }
+    // The cap is checked and the tenant record written as one step with the account, as
+    // `host.join` takes its slot: it counts against the cap, and `admit_call` and the leave
+    // paths see the person as every other tenant. A record that fails takes the account out.
+    let did = crate::hosting::tenants::sign_up_email_tenant(
+        &env,
+        operator,
+        |record| um::create_local_user(&email, &body.password, record),
+        |did, record| um::publish_user(&email, did, record),
+    )
+    .await?;
 
     // Detached: the reply does not wait for the agent-language publish (see
     // `init_user_profile`).

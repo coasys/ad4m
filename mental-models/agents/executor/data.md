@@ -14,7 +14,7 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`;
 | `ad4m/agent.json.legacy` | backup of a legacy-format keystore, until the next direct unlock | `AgentService::unlock` |
 | `ad4m/agentProfile.json` | main agent profile (read first if present) | `AgentService::store_agent_profile` |
 | `ad4m/users/<email>/profile.json` | managed agent profile | `AgentService::store_managed_agent_profile` |
-| `ad4m_db.sqlite` | `Ad4mDb`: perspective handles, diffs, users, grants, settings, trusted agents, friends, entanglement proofs, notifications, AI endpoints, models, tasks and sessions, billing, email codes, identity rows; and the key-log cache | `Ad4mDb`; the cache: `identity::cache` |
+| `ad4m_db.sqlite` | `Ad4mDb`: perspective handles, diffs, users, grants, settings, trusted agents, friends, entanglement proofs, notifications, AI endpoints, models, tasks and sessions, billing, email codes, identity rows, and a host's tenants, invites and policy ([Tenants](tenants.md)); and the key-log cache | `Ad4mDb`; the cache: `identity::cache` |
 | `executor.lock` | the lock that lets one executor at a time use the folder | `exit::DataFolderLock` ([exit.rs](../../../rust-executor/src/exit.rs)) |
 | `executor-port` | the cleartext API port the process bound, including when the configured port was 0 | `api::start_server` after the listener binds ([api/mod.rs](../../../rust-executor/src/api/mod.rs)); the UI launcher writes the same file. The Rust client's discovery reads this file in the data folder of each network |
 | `perspectives/<uuid>/` | Oxigraph (RocksDB) store of one perspective | see [Oxigraph store](../../perspectives/links/oxigraph-store.md) |
